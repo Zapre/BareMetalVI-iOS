@@ -410,6 +410,17 @@ fn open_stream(path: &PathBuf, m: &Mode) -> Option<Shared> {
         set_errno(EACCES);
         return None;
     }
+    // A title file that exists only as a pack (repacked game data) cannot be read through a
+    // C runtime stream yet: streams are over host files. Fail and say which file, so the gap
+    // shows in the log instead of as a quiet "not found".
+    if !path.exists() && files::has_pack(path) {
+        tracing::error!(
+            path = %path.display(),
+            "the C runtime opened a packed title file: fopen/_open cannot read packs yet"
+        );
+        set_errno(ENOENT);
+        return None;
+    }
     match o.open(path) {
         Ok(f) => {
             let s = Arc::new(Mutex::new(Stream::new(
@@ -426,6 +437,9 @@ fn open_stream(path: &PathBuf, m: &Mode) -> Option<Shared> {
             Some(s)
         }
         Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                files::note_unshipped(path, "fopen");
+            }
             set_errno(win_errno(&e));
             None
         }

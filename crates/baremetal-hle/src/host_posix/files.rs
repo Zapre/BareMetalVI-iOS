@@ -16,8 +16,11 @@
 //!
 //! A title file that has a pack (`modules::gpk`, the repacked game data) is opened from the pack
 //! alone: the original is not on the device. Its size is the original's and reads return the
-//! original's bytes; `GetFileAttributes(W|A|ExW)` answer for it too. Directory listings
-//! (`FindFirstFile`) still show only what is in the host folder.
+//! original's bytes; `GetFileAttributes(W|A|ExW)` answer for it too, and `FindFirstFile` lists
+//! packed files beside what is in the host folder. With packs configured, a path in the game
+//! folder that is neither packed nor present is logged once ([`note_unshipped`]): that list is
+//! what a boot pack still lacks. The C runtime's `fopen` family cannot read a pack yet; such an
+//! open fails and says so.
 //!
 //! Not done: the C runtime's file functions (`fopen`, `_wopen`, `_stat64`,
 //! ...), `GetDiskFreeSpace`, `CreateFile2`, file mappings,
@@ -227,6 +230,87 @@ pub(crate) fn packed_len_of(handle: *mut c_void) -> Option<u64> {
     Some(file_of(handle)?.pack.as_ref()?.original_size())
 }
 
+/// The pack folder and the game folder it mirrors (`BAREMETAL_GPK_DIR`, `BAREMETAL_GPK_GAME`:
+/// the two names `modules::gpk` reads), when both are set.
+fn pack_roots() -> Option<&'static (PathBuf, PathBuf)> {
+    static ROOTS: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let dir = std::env::var_os("BAREMETAL_GPK_DIR").filter(|v| !v.is_empty())?;
+            let game = std::env::var_os("BAREMETAL_GPK_GAME").filter(|v| !v.is_empty())?;
+            Some((PathBuf::from(dir), PathBuf::from(game)))
+        })
+        .as_ref()
+}
+
+/// Says, once per path, that the title asked for a file of the game folder that is not on this
+/// device in either form: it has no pack and is not there as a file. With repacked data that is
+/// how a missing piece of a boot pack shows (or a file the title only probes for). `call` names
+/// the function that was asked. Nothing is logged when packs are not configured, or for paths
+/// outside the game folder.
+pub(crate) fn note_unshipped(path: &Path, call: &str) {
+    let Some((_, game)) = pack_roots() else {
+        return;
+    };
+    let Ok(relative) = path.strip_prefix(game) else {
+        return;
+    };
+    if path.exists() || pack_for(path).is_some() {
+        return;
+    }
+    static SEEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut seen = lock(&SEEN);
+    if seen.iter().any(|p| p == relative) {
+        return;
+    }
+    seen.push(relative.to_owned());
+    tracing::warn!(
+        file = %relative.display(),
+        call,
+        "title file is neither packed nor shipped beside the packs"
+    );
+}
+
+/// The packed title files of the game folder `dir` whose names match `pattern`, with each
+/// pack's metadata (for the times) and the original's length. `have` holds names already found
+/// in the host folder: those are not repeated.
+fn packed_entries(dir: &Path, pattern: &[char], have: &[String]) -> Vec<FindEntry> {
+    let Some((packs, game)) = pack_roots() else {
+        return Vec::new();
+    };
+    let Ok(relative) = dir.strip_prefix(game) else {
+        return Vec::new();
+    };
+    let Ok(read) = std::fs::read_dir(packs.join(relative)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".gpk.done").map(str::to_owned)
+        })
+        .filter(|name| wildcard(pattern, &name.chars().collect::<Vec<_>>()))
+        .filter(|name| !have.iter().any(|h| h.eq_ignore_ascii_case(name)))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let Some(Ok(pack)) = pack_for(&dir.join(&name)) else {
+                return None;
+            };
+            let meta = pack.file().and_then(|f| f.metadata()).ok()?;
+            Some((name, Some(meta), Some(pack.original_size())))
+        })
+        .collect()
+}
+
+/// Whether the title file at host path `path` has a usable pack.
+pub(crate) fn has_pack(path: &Path) -> bool {
+    matches!(pack_for(path), Some(Ok(_)))
+}
+
 /// The pack of the title file at host path `path`, when it has one. A pack that cannot be used
 /// is logged and reported as `Err`: the caller fails, it does not fall back to an original.
 fn pack_for(path: &Path) -> Option<Result<Arc<Pack>, ()>> {
@@ -327,6 +411,9 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
             })))
         }
         Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                note_unshipped(&path, "CreateFile");
+            }
             set_error(win32_error(&e, &path));
             invalid_handle()
         }
@@ -695,6 +782,7 @@ fn attributes(path: Option<PathBuf>) -> u32 {
         // The original is not there but its pack is: a read-only file.
         Err(_) if matches!(pack_for(&path), Some(Ok(_))) => FILE_ATTRIBUTE_READONLY,
         Err(e) => {
+            note_unshipped(&path, "GetFileAttributes");
             set_error(win32_error(&e, &path));
             INVALID_FILE_ATTRIBUTES
         }
@@ -755,6 +843,7 @@ pub extern "system" fn GetFileAttributesExW(path: *const u16, _level: u32, data:
             1
         }
         Err(e) => {
+            note_unshipped(&path, "GetFileAttributesEx");
             set_error(win32_error(&e, &path));
             0
         }
@@ -976,8 +1065,12 @@ pub(super) fn find_metadata(result: io::Result<std::fs::Metadata>) -> Option<std
 }
 
 /// What `FindFirstFile` found: its entries, and the next to give out.
+/// One directory entry: its name, the host's metadata (`None`: answered as a folder), and for
+/// a packed title file the original's length, which replaces the metadata's.
+type FindEntry = (String, Option<std::fs::Metadata>, Option<u64>);
+
 pub(crate) struct Find {
-    entries: Vec<(String, Option<std::fs::Metadata>)>,
+    entries: Vec<FindEntry>,
     next: usize,
 }
 
@@ -1088,13 +1181,18 @@ pub(super) fn matching_entries(
         .filter(|(name, _)| wildcard(pattern, &name.chars().collect::<Vec<_>>()))
 }
 
-fn fill_find_data(entry: &(String, Option<std::fs::Metadata>), data: *mut u8) {
-    let (name, meta) = entry;
+fn fill_find_data(entry: &FindEntry, data: *mut u8) {
+    let (name, meta, packed_len) = entry;
     // SAFETY: the title's 592-byte WIN32_FIND_DATAW.
     unsafe {
         std::ptr::write_bytes(data, 0, 592);
         if let Some(m) = meta {
-            data.cast::<u32>().write_unaligned(attributes_of(m));
+            let attributes = match packed_len {
+                Some(_) => FILE_ATTRIBUTE_READONLY,
+                None => attributes_of(m),
+            };
+            let len = packed_len.unwrap_or(m.len());
+            data.cast::<u32>().write_unaligned(attributes);
             data.add(4)
                 .cast::<u64>()
                 .write_unaligned(filetime(m.created()));
@@ -1106,8 +1204,8 @@ fn fill_find_data(entry: &(String, Option<std::fs::Metadata>), data: *mut u8) {
                 .write_unaligned(filetime(m.modified()));
             data.add(28)
                 .cast::<u32>()
-                .write_unaligned((m.len() >> 32) as u32);
-            data.add(32).cast::<u32>().write_unaligned(m.len() as u32);
+                .write_unaligned((len >> 32) as u32);
+            data.add(32).cast::<u32>().write_unaligned(len as u32);
         } else {
             data.cast::<u32>().write_unaligned(FILE_ATTRIBUTE_DIRECTORY);
         }
@@ -1136,24 +1234,33 @@ fn find_first(path: Option<PathBuf>, data: *mut u8) -> *mut c_void {
         dir
     };
     let pattern: Vec<char> = pattern.chars().collect();
-    let read = match std::fs::read_dir(&dir) {
-        Ok(read) => read,
+    // What the host folder holds; a game folder that exists only as packs has nothing here.
+    let mut entries: Vec<FindEntry> = match std::fs::read_dir(&dir) {
+        Ok(read) => matching_entries(read, &pattern)
+            .map(|(name, entry)| {
+                let meta = match entry {
+                    Some(entry) => entry.metadata(),
+                    None if name == "." => std::fs::metadata(&dir),
+                    None => std::fs::metadata(dir.join("..")),
+                };
+                (name, find_metadata(meta), None)
+            })
+            .collect(),
         Err(e) => {
-            set_error(win32_error(&e, &path));
-            return invalid_handle();
+            let packed = packed_entries(&dir, &pattern, &[]);
+            if packed.is_empty() {
+                note_unshipped(&path, "FindFirstFile");
+                set_error(win32_error(&e, &path));
+                return invalid_handle();
+            }
+            packed
         }
     };
-    let entries: Vec<_> = matching_entries(read, &pattern)
-        .map(|(name, entry)| {
-            let meta = match entry {
-                Some(entry) => entry.metadata(),
-                None if name == "." => std::fs::metadata(&dir),
-                None => std::fs::metadata(dir.join("..")),
-            };
-            (name, find_metadata(meta))
-        })
-        .collect();
+    // Packed title files of this folder are listed as the files they stand for.
+    let have: Vec<String> = entries.iter().map(|(name, ..)| name.clone()).collect();
+    entries.extend(packed_entries(&dir, &pattern, &have));
     if entries.is_empty() {
+        note_unshipped(&path, "FindFirstFile");
         set_error(ERROR_FILE_NOT_FOUND);
         return invalid_handle();
     }
