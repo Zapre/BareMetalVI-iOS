@@ -155,6 +155,32 @@ struct Location {
     name: *const c_char,
 }
 
+/// What [`Msc::locations`] gives for `l`, worked out without the converter, for a host that has
+/// none: the root parameters in their order, each on 8 bytes (root constants inline, 4 bytes a
+/// dword; a root view's address is 8 bytes), then, where the layout has static samplers, the
+/// address of their table (a table with no space and no register). Checked against converter
+/// 4.0.3 on a PC for every layout a conversion ahead of time is made with (`examples/prebake.rs`)
+/// and by `the_layout_worked_out_is_the_converters` where the converter is installed.
+pub fn laid_out(l: &RootLayout) -> Vec<(u32, u32, u32, u32, u64)> {
+    let mut at = 0u32;
+    let mut v = Vec::with_capacity(l.params.len() + 1);
+    for p in &l.params {
+        // IRResourceType: table 0, constant 1, CBV 2, SRV 3, UAV 4.
+        let (kind, space, register, size) = match *p {
+            RootParam::Constants { register, space, dwords } => (1, space, register, dwords * 4),
+            RootParam::Cbv { register, space } => (2, space, register, 8),
+            RootParam::Srv { register, space } => (3, space, register, 8),
+            RootParam::Uav { register, space } => (4, space, register, 8),
+        };
+        v.push((kind, space, register, at, u64::from(size)));
+        at += size.next_multiple_of(8);
+    }
+    if !l.static_samplers.is_empty() {
+        v.push((0, u32::MAX, u32::MAX, at, 8));
+    }
+    v
+}
+
 type Count = unsafe extern "C" fn(*const c_void) -> usize;
 type Locations = unsafe extern "C" fn(*const c_void, *mut Location);
 
@@ -658,6 +684,11 @@ impl Msc {
     /// register, byte offset, size) per resource, as `IRRootSignatureGetResourceLocations` gives.
     pub fn locations(&self, l: &RootLayout) -> Result<Vec<(u32, u32, u32, u32, u64)>, ConvError> {
         let h = self.h;
+        // No converter on this host (iOS): its rule, which the pipelines of every shader with
+        // static samplers need for the samplers' table.
+        if h.is_null() {
+            return Ok(laid_out(l));
+        }
         // SAFETY: the converter's documented C API; the signature is destroyed below.
         unsafe {
             let signature = make_signature(h, l).map_err(|code| ConvError {
@@ -1343,5 +1374,90 @@ mod tests {
         assert!(e.contains("/ue/libmetalirconverter.dylib"), "{e}");
         assert!(e.contains("older than 3.0") && e.contains("3.0 or newer"), "{e}");
         assert_eq!(too_old(DEFAULT_DYLIB, from_3), None);
+    }
+}
+
+#[cfg(test)]
+mod laid_out_tests {
+    use super::laid_out;
+    use baremetal_backend::backend::{RootLayout, RootParam};
+
+    /// The cases of `tests/render.rs`, `the_static_sampler_table_follows_the_root_parameters`,
+    /// which asks the converter where there is one.
+    #[test]
+    fn the_static_sampler_table_follows_the_root_parameters_by_rule() {
+        let point = [0, 3, 3, 3, 0, 1, 1, 0, 0, f32::MAX.to_bits()];
+        let constants = |dwords| RootParam::Constants { register: 0, space: 0, dwords };
+        for (params, samplers, at) in [
+            (vec![constants(4)], 1, 16),
+            (vec![constants(4)], 2, 16),
+            (vec![constants(12), RootParam::Srv { register: 0, space: 9 }], 2, 56),
+            (vec![], 1, 0),
+            // An odd count of dwords: what follows starts on 8 bytes.
+            (vec![constants(3), RootParam::Uav { register: 2, space: 1 }], 1, 24),
+        ] {
+            let l = RootLayout { params, bounds_checked: true, static_samplers: vec![point; samplers] };
+            let table = laid_out(&l).into_iter().find(|r| r.0 == 0 && r.1 == u32::MAX && r.2 == u32::MAX);
+            assert_eq!(table.map(|r| (r.3, r.4)), Some((at, 8)), "{:?}", l.params);
+        }
+    }
+
+    #[test]
+    fn a_layout_with_no_static_samplers_has_no_table() {
+        let l = RootLayout {
+            params: vec![RootParam::Constants { register: 0, space: 3, dwords: 4 }, RootParam::Srv { register: 1, space: 2 }],
+            bounds_checked: true,
+            static_samplers: vec![],
+        };
+        assert_eq!(laid_out(&l), vec![(1, 3, 0, 0, 16), (3, 2, 1, 16, 8)]);
+    }
+
+    /// Against the converter itself, where one is installed (`BAREMETAL_TEST_CONVERTER`, else
+    /// Metal Shader Converter for Windows in its usual place): skipped without it.
+    #[test]
+    fn the_layout_worked_out_is_the_converters() {
+        let path = std::env::var("BAREMETAL_TEST_CONVERTER")
+            .unwrap_or_else(|_| "C:/Program Files/Metal Shader Converter/lib/metalirconverter.dll".to_owned());
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let msc = super::Msc::open_for_ios(&path, "test", 1010, 26).unwrap();
+        let sampler = [0, 3, 3, 3, 0, 1, 1, 0, 0, f32::MAX.to_bits()];
+        let kinds: [fn(u32, u32) -> RootParam; 3] = [
+            |register, space| RootParam::Cbv { register, space },
+            |register, space| RootParam::Srv { register, space },
+            |register, space| RootParam::Uav { register, space },
+        ];
+        let mut checked = 0;
+        for dwords in [0u32, 1, 2, 3, 4, 5, 7, 12, 31, 64] {
+            for views in 0..4usize {
+                for samplers in 0..3usize {
+                    for constants_last in [false, true] {
+                        let mut params: Vec<RootParam> = (0..views).map(|n| kinds[n % 3](n as u32, 5 + n as u32)).collect();
+                        if dwords != 0 {
+                            let c = RootParam::Constants { register: 0, space: 0, dwords };
+                            if constants_last { params.push(c) } else { params.insert(0, c) }
+                        }
+                        let l = RootLayout { params, bounds_checked: true, static_samplers: vec![sampler; samplers] };
+                        assert_eq!(laid_out(&l), msc.locations(&l).unwrap(), "{l:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 240);
+    }
+
+    /// With no converter the places come from the rule, not from a call into a library that
+    /// is not there (a phone's pipelines with static samplers).
+    #[test]
+    fn a_host_with_no_converter_answers_by_rule() {
+        let msc = super::Msc::prebuilt("test", 1010, 26);
+        let l = RootLayout {
+            params: vec![RootParam::Constants { register: 0, space: 0, dwords: 4 }],
+            bounds_checked: true,
+            static_samplers: vec![[0; 10]],
+        };
+        assert_eq!(msc.locations(&l).unwrap(), laid_out(&l));
     }
 }

@@ -16,7 +16,9 @@
 //! `prebuilt::note_miss`); each is converted into the same folder as the phone described it.
 //! `--dxil`: a folder of DXIL containers that need no translation (the GPU tests' fixtures,
 //! `tests/fixtures`): each is converted with no root layout, and those named `*_ms*` and `*_as`
-//! also as the mesh and amplification programs the mesh tests ask for.
+//! also as the mesh and amplification programs the mesh tests ask for; where the folder is the
+//! tests' own, also the conversions tests make with root layouts of their own
+//! (`support/test_layouts.rs`).
 //! `--converter`: Apple's library (`metalirconverter.dll` of Metal Shader Converter for Windows,
 //! `libmetalirconverter.dylib` on a Mac). `--dual`: pixel shaders are also converted for
 //! dual-source blending. Prints counts and refusal messages only.
@@ -33,6 +35,10 @@ fn main() {
 fn main() {
     run::main()
 }
+
+#[cfg(any(target_vendor = "apple", windows))]
+#[path = "support/test_layouts.rs"]
+mod test_layouts;
 
 #[cfg(any(target_vendor = "apple", windows))]
 mod run {
@@ -123,6 +129,14 @@ mod run {
     /// One conversion as the native host asks for it: a mesh program with its reflection, any
     /// other as a plain library.
     fn convert(msc: &Msc, dxil: &[u8], layout: Option<&baremetal_backend::backend::RootLayout>, mesh: bool, dual: bool) -> Result<usize, String> {
+        // The phone works the layout's places out by rule (`msc::laid_out`), having no converter
+        // to ask: the rule must be the converter's for every layout converted here.
+        if let Some(l) = layout {
+            let (rule, theirs) = (baremetal_metal::msc::laid_out(l), msc.locations(l).map_err(|e| e.to_string())?);
+            if rule != theirs {
+                return Err(format!("the layout rule differs from the converter: {rule:?} by rule, {theirs:?} by the converter"));
+            }
+        }
         if mesh {
             msc.convert_mesh_with(dxil, layout, false).map(|(lib, _)| lib.len()).map_err(|e| e.to_string())
         } else {
@@ -246,7 +260,21 @@ mod run {
                     }
                 }
             }
-            println!("{} DXIL files: {made} conversions made, {failed} failed", files.len());
+            // The conversions the GPU tests ask for with root layouts of their own.
+            let mut own = 0;
+            if folder.join("heap_ps.dxil").exists() {
+                for (what, bytes, layout) in crate::test_layouts::conversions(&folder) {
+                    own += 1;
+                    match convert(&msc, &bytes, Some(&layout), false, false) {
+                        Ok(_) => made += 1,
+                        Err(e) => {
+                            failed += 1;
+                            println!("  {what}: {}", reason(&e));
+                        }
+                    }
+                }
+            }
+            println!("{} DXIL files and {own} of the tests' own layouts: {made} conversions made, {failed} failed", files.len());
             return;
         }
 
