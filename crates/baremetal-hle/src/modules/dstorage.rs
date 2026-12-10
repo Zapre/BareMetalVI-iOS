@@ -941,6 +941,7 @@ fn close_lane(id: u64) {
     lane.held.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
+    let _note = baremetal_core::progress::waiting(&"DirectStorage: closing a queue, reads running", id, 0);
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1062,6 +1063,7 @@ fn queue(this: QueueRef, command: Command) {
             lanes.submit(id);
             scheduler.work.notify_all();
         }
+        let _note = baremetal_core::progress::waiting(&"DirectStorage: enqueue into a full queue", id, 0);
         lanes = scheduler
             .finished
             .wait(lanes)

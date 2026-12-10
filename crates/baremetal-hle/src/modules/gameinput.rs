@@ -1469,6 +1469,7 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
         if running.count() == 0 {
             return true;
         }
+        let _note = baremetal_core::progress::waiting(&"GameInput: callbacks still running", 0, 0);
         state = match deadline {
             None => hub
                 .returned

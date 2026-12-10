@@ -142,6 +142,11 @@ impl Port {
     /// (checked whenever the port is woken) says no task will come.
     fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<Task> {
         let waiting = |t: &mut VecDeque<Task>| t.is_empty() && !ended();
+        let _note = baremetal_core::progress::waiting(
+            &"task queue: next task",
+            std::ptr::from_ref(self) as u64,
+            u64::from(timeout_ms),
+        );
         let tasks = lock(&self.tasks);
         let mut tasks = if timeout_ms == INFINITE {
             self.ready
@@ -726,6 +731,7 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         return E_INVALIDARG;
     }
     if wait {
+        let _note = baremetal_core::progress::waiting(&"XAsyncGetStatus(wait)", block as u64, 0);
         if let Some(call) = call(block) {
             let done = lock(&call.done);
             drop(call.finished.wait_while(done, |d| !*d));
