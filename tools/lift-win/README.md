@@ -52,6 +52,51 @@ and bundle them with `build_ipa.py --lift D:\port\bmvi-lift\dist-check`. It prov
 code under the app's signature, `@rpath/librt.dylib`, thread-locals across the two dylibs and execution
 of lifted arm64 code, before the large image exists.
 
+## The lift bench: speed and results of lift options
+
+`tools/lift-win/bench/` builds one small image per lift option set from the same four units of the main
+executable, and `lift_bench.rs` (std only, like `lift_check.rs`) runs them in the app's "Run checks"
+stage: `lift_bench::run_all(frameworks_dir, &mut |line| log(line))`, before the title is loaded. Each
+image holds the same cases, functions the lifted C shows to be self-contained (no indirect call, no
+loop, no `gs:`, no write to a global). Every case runs once and its result (rax, xmm0, 64 KiB of scratch
+memory) is compared with a hash recorded on this PC from an x86-64 build of the same C; then it is
+timed. One line per variant: cases that match, cases that differ (with their addresses), nanoseconds
+for one pass over all cases, and that as a share of the `base` variant.
+
+```
+python tools\lift-win\bench\make_bench.py select        # the candidate cases, from the default lift
+set BENCH_ONLY=base & python tools\lift-win\bench\make_bench.py ref   # an x86-64 DLL of the default lift
+rustc -O --edition 2024 tools\lift-win\bench\bench_pc.rs -o D:\port\bmvi-lift\bench\bench_pc.exe
+D:\port\bmvi-lift\bench\bench_pc.exe record D:\port\bmvi-lift\bench\ref\bench_ref_base.dll D:\port\bmvi-lift\bench\record.txt
+python tools\lift-win\bench\make_bench.py expect D:\port\bmvi-lift\bench\record.txt
+python tools\lift-win\bench\make_bench.py ref           # every lift for x86-64, with the expected hashes
+D:\port\bmvi-lift\bench\bench_pc.exe run D:\port\bmvi-lift\bench\ref   # the PC's check: every lift gives the recorded results
+python tools\lift-win\bench\make_bench.py ios           # libbench_<variant>.dylib in D:\port\bmvi-lift\bench\dist
+```
+
+The lifts it reads (`D:\port\bmvi-lift\opt\<name>\`, `BENCH_LIFTS`) are `lift-split` outputs of the main
+executable, one per option set. The recorder runs the cases in child processes and drops the ones that
+trap, fault or hang on the synthetic input, or whose result does not repeat. The cases' guest memory is
+at fixed addresses (48 GiB up), the same on the PC and the phone, so a case that uses an argument as a
+number gives the recorded result; if the phone has something there, the bench says so and runs nothing.
+The stand-in for the title's image is read-only zeros. A fault inside lifted code ends the process: the
+bench logs `lift bench <variant>: running` first, so the log names the variant. Everything under
+`D:\port\bmvi-lift\bench` is game-derived and stays out of the repository.
+
+## Building again after a change
+
+`lift_win.py` on an existing lift folder does only what changed: `lift-split` leaves a unit's file alone
+when its text is the same, a unit compiles when its `.c` or `rt.h` is newer than its object, an image
+links when an object or `librt.dylib` is newer than its dylib, and `--dist` copies the dylibs that
+changed. Measured on a copy of the phone's lift (4 jobs, beside other builds):
+
+| | wall |
+|---|---|
+| nothing changed | 52 s (49 s of it the lifter going over the main executable again) |
+| one unit of the main executable changed | 93 s (lift 56 s, the unit 29 s, link and nm 5 s, copy 2 s) |
+| n units changed | about 60 s + 60 CPU s a unit (the slowest unit 178 s) |
+| `rt.h` changed, or a lift option | every unit: 5.6 CPU-hours, an hour at 6 jobs |
+
 ## Display values baked into the lift
 
 `lift_input` bakes `BAREMETAL_OUTPUT`, `BAREMETAL_UPSCALER`, `BAREMETAL_RENDER_SCALE` and the watchdog

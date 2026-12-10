@@ -9,3 +9,5 @@ setjmp.h, pthread.h, time.h, signal.h, dlfcn.h, sys/mman.h and sys/ucontext.h ca
 rt_host.c) need. Where a struct layout matters to them it is checked by _Static_assert in the header:
 jmp_buf 192 bytes, pthread_mutex_t 64, struct sigaction 16, siginfo_t 104, the arm64 thread state 272
 with __sp at 248 and __pc at 256, mcontext with __ss at 16.
+sys/sysctl.h declares sysctlbyname alone: a runtime built with BAREMETAL_LIFT_FPCR_AH asks the system for
+hw.optional.arm.FEAT_AFP.

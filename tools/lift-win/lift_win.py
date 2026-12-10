@@ -91,6 +91,19 @@ def stubs(stub_dir, symbols):
 LINK = ['-dylib', '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0']
 
 
+def write_if_changed(path, data):
+    """Keeps a file's modification time when it already holds `data`: what is built from it stays current."""
+    if not (path.exists() and path.read_bytes() == data):
+        path.write_bytes(data)
+        return True
+    return False
+
+
+def newer(out, *inputs):
+    """True if `out` exists and is newer than every input."""
+    return out.exists() and all(out.stat().st_mtime > i.stat().st_mtime for i in inputs)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('game'); ap.add_argument('lift')
@@ -175,12 +188,17 @@ def main():
 
     rt = lift / 'rt'
     if 'runtime' in steps:
-        log('runtime')
-        (rt / 'rt_host.c').write_bytes((RUNTIME_SRC / 'rt_host.c').read_bytes())
-        (rt / 'rt.h').write_bytes((lift / stems[0] / 'rt.h').read_bytes())
-        must([CLANG] + cflags + ['-DRT_MULTI', '-I', rt, '-c', rt / 'rt_host.c', '-o', rt / 'rt_host.o'])
-        must([LLD] + LINK + ['-install_name', '@rpath/librt.dylib', '-o', rt / 'librt.dylib', rt / 'rt_host.o']
-             + stubs(rt / 'stubs', undefined([rt / 'rt_host.o'])))
+        rt.mkdir(exist_ok=True)
+        write_if_changed(rt / 'rt_host.c', (RUNTIME_SRC / 'rt_host.c').read_bytes())
+        write_if_changed(rt / 'rt.h', (lift / stems[0] / 'rt.h').read_bytes())
+        flags_changed = write_if_changed(rt / 'cflags.txt', ' '.join(cflags).encode())
+        if flags_changed or not newer(rt / 'librt.dylib', rt / 'rt_host.c', rt / 'rt.h'):
+            log('runtime')
+            must([CLANG] + cflags + ['-DRT_MULTI', '-I', rt, '-c', rt / 'rt_host.c', '-o', rt / 'rt_host.o'])
+            must([LLD] + LINK + ['-install_name', '@rpath/librt.dylib', '-o', rt / 'librt.dylib', rt / 'rt_host.o']
+                 + stubs(rt / 'stubs', undefined([rt / 'rt_host.o'])))
+        else:
+            log('runtime: current')
         report['runtime'] = dict(bytes=(rt / 'librt.dylib').stat().st_size, code=text_size(rt / 'librt.dylib'))
         save()
 
@@ -227,6 +245,8 @@ def main():
             missing = [o for o in objs if not o.exists()]
             if missing:
                 sys.exit(f'{stem}: {len(missing)} objects are missing (compile first)')
+            if newer(d / f'lib{stem}.dylib', rt / 'librt.dylib', *objs):
+                continue                                    # nothing it is made of changed
             und = undefined(objs)
             # what neither the image's own objects nor the runtime define comes from the system
             system = und - defined(rt / 'librt.dylib') - defined(*objs)
@@ -249,13 +269,16 @@ def main():
             if dist == root or root in dist.parents:
                 sys.exit('The dist directory must be outside the game folder and the repository.')
         dist.mkdir(parents=True, exist_ok=True)
-        total = 0
+        total, copied = 0, 0
         for src in [rt / 'librt.dylib'] + [lift / stem / f'lib{stem}.dylib' for stem in stems]:
             if not src.exists():
                 sys.exit(f'{src} is missing (link first)')
-            (dist / src.name).write_bytes(src.read_bytes())
+            dst = dist / src.name
+            if not (newer(dst, src) and dst.stat().st_size == src.stat().st_size):
+                dst.write_bytes(src.read_bytes())
+                copied += 1
             total += src.stat().st_size
-        log(f'dist: {len(stems) + 1} dylibs, {total / (1 << 20):.1f} MB in {dist}')
+        log(f'dist: {len(stems) + 1} dylibs, {total / (1 << 20):.1f} MB in {dist} ({copied} copied)')
     log('done')
 
 
