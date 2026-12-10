@@ -479,8 +479,8 @@ fn write_at(file: &std::fs::File, mut at: u64, mut data: &[u8]) -> std::io::Resu
     Ok(())
 }
 
-/// One fetched range in the overlay: original offset and length, where its bytes are in the file, their CRC and
-/// whether this run has checked it.
+/// One range in an overlay: original offset and length, where its bytes are in the file, their CRC, whether
+/// this run has checked it, and which file it is in (`added`: the one made on the PC, `<pack>.gpk.add`).
 #[derive(Clone, Copy, Debug)]
 struct Piece {
     offset: u64,
@@ -488,11 +488,14 @@ struct Piece {
     at: u64,
     crc: u32,
     checked: bool,
+    added: bool,
 }
 
 struct MoreState {
     loaded: bool,
     file: Option<std::fs::File>,
+    /// `<pack>.gpk.add`, if there is one: only ever read.
+    added: Option<std::fs::File>,
     /// Where the next record goes: the end of the last whole record.
     end: u64,
     /// By offset, never overlapping.
@@ -522,9 +525,16 @@ struct MoreState {
 ///   again.
 /// - **Threads:** reads of several threads fetch at the same time; a read that needs bytes another thread is
 ///   already fetching waits for them instead of asking twice.
+/// - **`<pack>.gpk.add`**, beside it: the same format, made on the PC (gta6-port `tools/make_more.py`) from what a
+///   newer pack build holds and the pack on the phone does not. Read like the overlay, before it, and never
+///   written, cut or started over here, so it can be carried or synced like a pack and replaced by a newer one;
+///   a piece of it that fails its check is fetched (into `.gpk.more`). It is how additions reach the phone
+///   without every changed pack travelling whole.
 struct More {
     archive: String,
     path: std::path::PathBuf,
+    /// `path` with `add` for `more`.
+    add_path: std::path::PathBuf,
     state: Mutex<MoreState>,
     arrived: std::sync::Condvar,
 }
@@ -554,15 +564,51 @@ fn uncovered(pieces: &[Piece], a: u64, b: u64) -> Vec<(u64, u64)> {
 
 impl More {
     fn new(archive: String, path: std::path::PathBuf) -> More {
-        More { archive, path, state: Mutex::new(MoreState { loaded: false, file: None, end: MORE_HEAD, pieces: Vec::new(), in_flight: Vec::new(), said: false, listed: std::collections::HashSet::new() }), arrived: std::sync::Condvar::new() }
+        let add_path = path.with_extension("add");
+        More { archive, path, add_path, state: Mutex::new(MoreState { loaded: false, file: None, added: None, end: MORE_HEAD, pieces: Vec::new(), in_flight: Vec::new(), said: false, listed: std::collections::HashSet::new() }), arrived: std::sync::Condvar::new() }
     }
 
-    /// Opens the overlay at the first miss: the file is made if it is not there, and walked by its record heads.
+    /// Walks an overlay file's records by their heads from behind its header and takes them as pieces; returns
+    /// where the last whole record ends.
+    fn walk(file: &std::fs::File, len: u64, original_size: u64, pieces: &mut Vec<Piece>, added: bool) -> u64 {
+        let mut at = MORE_HEAD;
+        let mut rec = [0u8; MORE_RECORD];
+        while at + MORE_RECORD as u64 <= len && Source::read_at(file, at, &mut rec).is_ok() {
+            let (n, offset) = (u32_at(&rec, 4), u64_at(&rec, 8));
+            if &rec[..4] != b"MORE" || u32_at(&rec, 20) != crc32(&rec[..20]) || at + MORE_RECORD as u64 + n as u64 > len {
+                break; // a torn or foreign tail: not a record
+            }
+            // (pieces never overlap when they are written; one that overlaps what is here already is not taken)
+            if n != 0 && offset.checked_add(n as u64).is_some_and(|e| e <= original_size) && uncovered(pieces, offset, offset + n as u64) == [(offset, offset + n as u64)] {
+                let k = pieces.partition_point(|p| p.offset < offset);
+                pieces.insert(k, Piece { offset, len: n, at: at + MORE_RECORD as u64, crc: u32_at(&rec, 16), checked: false, added });
+            }
+            at += MORE_RECORD as u64 + n as u64;
+        }
+        at
+    }
+
+    /// Opens the overlays at the first miss: the PC-made one if it is there (read only), then the one for fetched
+    /// ranges, which is made if it is not there; both are walked by their record heads.
     fn load(&self, st: &mut MoreState, original_size: u64) {
         if st.loaded {
             return;
         }
         st.loaded = true;
+        let mut head = [0u8; MORE_HEAD as usize];
+        if let Ok(file) = std::fs::File::open(&self.add_path) {
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if len >= MORE_HEAD && Source::read_at(&file, 0, &mut head).is_ok() && &head[..8] == MORE_MAGIC && u64_at(&head, 8) == original_size {
+                let end = Self::walk(&file, len, original_size, &mut st.pieces, true);
+                if end < len {
+                    tracing::warn!(overlay = %self.add_path.display(), left = len - end, "gpk: the added overlay ends in something that is no record (cut short on the way?): what follows its last whole record is not used");
+                }
+                tracing::info!(overlay = %self.add_path.display(), ranges = st.pieces.len(), bytes = st.pieces.iter().map(|p| p.len as u64).sum::<u64>(), "gpk: ranges added on the PC are served beside the pack");
+                st.added = Some(file);
+            } else {
+                tracing::warn!(overlay = %self.add_path.display(), "gpk: the added overlay is not one of this archive: not used");
+            }
+        }
         let file = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.path) {
             Ok(f) => f,
             Err(error) => {
@@ -571,7 +617,6 @@ impl More {
             }
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut head = [0u8; MORE_HEAD as usize];
         let ours = len >= MORE_HEAD && Source::read_at(&file, 0, &mut head).is_ok() && &head[..8] == MORE_MAGIC && u64_at(&head, 8) == original_size;
         if !ours {
             if len != 0 {
@@ -584,27 +629,15 @@ impl More {
                 return;
             }
         } else {
-            let mut at = MORE_HEAD;
-            let mut rec = [0u8; MORE_RECORD];
-            while at + MORE_RECORD as u64 <= len && Source::read_at(&file, at, &mut rec).is_ok() {
-                let (n, offset) = (u32_at(&rec, 4), u64_at(&rec, 8));
-                if &rec[..4] != b"MORE" || u32_at(&rec, 20) != crc32(&rec[..20]) || at + MORE_RECORD as u64 + n as u64 > len {
-                    break; // a torn or foreign tail: not a record
-                }
-                // (pieces never overlap when they are written; one that does is not taken)
-                if n != 0 && offset.checked_add(n as u64).is_some_and(|e| e <= original_size) && uncovered(&st.pieces, offset, offset + n as u64) == [(offset, offset + n as u64)] {
-                    let k = st.pieces.partition_point(|p| p.offset < offset);
-                    st.pieces.insert(k, Piece { offset, len: n, at: at + MORE_RECORD as u64, crc: u32_at(&rec, 16), checked: false });
-                }
-                at += MORE_RECORD as u64 + n as u64;
-            }
+            let before = st.pieces.len();
+            let at = Self::walk(&file, len, original_size, &mut st.pieces, false);
             st.end = at;
             if at < len {
                 tracing::warn!(overlay = %self.path.display(), cut = len - at, "gpk: the overlay ends in a torn record: cut off");
                 let _ = file.set_len(at);
             }
-            if !st.pieces.is_empty() {
-                tracing::info!(overlay = %self.path.display(), ranges = st.pieces.len(), bytes = st.pieces.iter().map(|p| p.len as u64).sum::<u64>(), "gpk: ranges fetched in earlier runs are served from the overlay");
+            if st.pieces.len() != before {
+                tracing::info!(overlay = %self.path.display(), ranges = st.pieces.len() - before, bytes = st.pieces.iter().filter(|p| !p.added).map(|p| p.len as u64).sum::<u64>(), "gpk: ranges fetched in earlier runs are served from the overlay");
             }
         }
         st.file = Some(file);
@@ -632,7 +665,7 @@ impl More {
         rec.extend_from_slice(data);
         write_at(file, st.end, &rec)?;
         let k = st.pieces.partition_point(|p| p.offset < offset);
-        st.pieces.insert(k, Piece { offset, len: data.len() as u32, at: st.end + MORE_RECORD as u64, crc, checked: true });
+        st.pieces.insert(k, Piece { offset, len: data.len() as u32, at: st.end + MORE_RECORD as u64, crc, checked: true, added: false });
         st.end += rec.len() as u64;
         Ok(())
     }
@@ -645,7 +678,7 @@ impl More {
         let mut k = first;
         while k < st.pieces.len() && st.pieces[k].offset < end {
             let p = st.pieces[k];
-            let Some(file) = &st.file else { return bad("no overlay file") };
+            let Some(file) = (if p.added { &st.added } else { &st.file }) else { return bad("no overlay file") };
             let (a, b) = (pos.max(p.offset), end.min(p.offset + p.len as u64));
             let out = &mut dst[(a - pos) as usize..(b - pos) as usize];
             if p.checked {
@@ -653,7 +686,7 @@ impl More {
             } else {
                 let mut whole = vec![0u8; p.len as usize];
                 if Source::read_at(file, p.at, &mut whole).is_err() || crc32(&whole) != p.crc {
-                    tracing::error!(overlay = %self.path.display(), offset = p.offset, len = p.len, "gpk: a fetched range in the overlay fails its check: forgotten, it will be fetched again");
+                    tracing::error!(overlay = %(if p.added { &self.add_path } else { &self.path }).display(), offset = p.offset, len = p.len, "gpk: a range in the overlay fails its check: forgotten, it will be fetched again");
                     st.pieces.remove(k);
                     return Err(Error::Absent { offset: p.offset });
                 }
@@ -2111,6 +2144,90 @@ mod tests {
         assert_eq!(pack.zlib_request(at as u64, stream.len() as u32, &mut out).unwrap(), plain.len());
         assert_eq!(out, plain);
         clear_miss_source();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An overlay file as the PC makes it: the header and one record per range.
+    fn overlay_of(original_size: u64, ranges: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(MORE_MAGIC);
+        f.extend_from_slice(&original_size.to_le_bytes());
+        for (offset, data) in ranges {
+            let mut head = Vec::new();
+            head.extend_from_slice(b"MORE");
+            head.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            head.extend_from_slice(&offset.to_le_bytes());
+            head.extend_from_slice(&crc32(data).to_le_bytes());
+            let crc = crc32(&head);
+            f.extend_from_slice(&head);
+            f.extend_from_slice(&crc.to_le_bytes());
+            f.extend_from_slice(data);
+        }
+        f
+    }
+
+    /// `<pack>.gpk.add`, made on the PC, is read like the overlay and before it, without a source, and is never
+    /// written: not when it ends torn, not when a piece of it is bad (that piece is fetched into `.gpk.more`),
+    /// not when it is another archive's.
+    #[test]
+    fn the_added_overlay_is_read_and_never_written() {
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("added");
+        let (more, add, name) = (dir.join("f.rpf.gpk.more"), dir.join("f.rpf.gpk.add"), "f.rpf");
+        set_miss_list(dir.join("misses.txt"));
+        clear_miss_source();
+        let bytes = |a: u64, n: u64| (a..a + n).map(byte_at).collect::<Vec<u8>>();
+        let made = overlay_of(167_000, &[(20_000, bytes(20_000, 4_096)), (60_000, bytes(60_000, 100))]);
+        std::fs::write(&add, &made).unwrap();
+        let open = || Pack::open(sparse()).unwrap().keep_misses(name, more.clone());
+        // no source: what the PC added is served, the rest is refused
+        let pack = open();
+        let before = miss_use();
+        reads_right(&pack, 20_000, 100);
+        reads_right(&pack, 60_000, 100);
+        reads_right(&pack, 9_000, 1_000);
+        assert!(matches!(pack.read_plain(40_000, &mut [0u8; 8]), Err(Error::Absent { offset: 40_000 })));
+        assert!(matches!(pack.read_plain(24_000, &mut [0u8; 200]), Err(Error::Absent { offset: 24_096 })));
+        assert_eq!(miss_use().from_overlay, before.from_overlay + 2);
+        // with a source: only what neither holds is asked for, and it goes to the overlay of fetched ranges
+        set_miss_source(Box::new(FromOrigin));
+        reads_right(&pack, 23_000, 2_000);
+        assert_eq!(asked(name), [(24_096, 4_576)]);
+        drop(pack);
+        assert_eq!(std::fs::read(&add).unwrap(), made, "the added overlay is as the PC made it");
+        assert_eq!(std::fs::metadata(&more).unwrap().len(), 16 + 24 + 4_576);
+        // cut short on the way (a torn tail): its whole records serve, and the file is left alone
+        let mut torn = made.clone();
+        torn.extend_from_slice(&overlay_of(167_000, &[(70_000, bytes(70_000, 5_000))])[16..16 + 24 + 300]);
+        std::fs::write(&add, &torn).unwrap();
+        let pack = open();
+        reads_right(&pack, 20_000, 8_000);
+        reads_right(&pack, 60_000, 100);
+        assert_eq!(asked(name).len(), 1);
+        reads_right(&pack, 70_000, 100);
+        assert_eq!(asked(name)[1..], [(69_632, 4_096)], "the torn record's range is fetched");
+        drop(pack);
+        assert_eq!(std::fs::read(&add).unwrap(), torn);
+        // a piece whose data is bad: found by its check, fetched instead, the file left alone
+        let mut damaged = made.clone();
+        damaged[16 + 24 + 100] ^= 1;
+        std::fs::write(&add, &damaged).unwrap();
+        let pack = open();
+        reads_right(&pack, 60_000, 100);
+        reads_right(&pack, 20_000, 100);
+        assert_eq!(asked(name)[2..], [(16_384, 4_096)], "the read's pages are asked for");
+        reads_right(&pack, 22_000, 100);
+        assert_eq!(asked(name)[3..], [(20_480, 3_616)], "and the rest of the damaged piece when it is read, up to what was fetched before");
+        drop(pack);
+        assert_eq!(std::fs::read(&add).unwrap(), damaged);
+        // another archive's: not used, not touched
+        clear_miss_source();
+        let foreign = overlay_of(999, &[(20_000, bytes(20_000, 4_096))]);
+        let (more2, add2) = (dir.join("g.rpf.gpk.more"), dir.join("g.rpf.gpk.add"));
+        std::fs::write(&add2, &foreign).unwrap();
+        let pack = Pack::open(sparse()).unwrap().keep_misses("g.rpf", more2);
+        assert!(matches!(pack.read_plain(20_000, &mut [0u8; 8]), Err(Error::Absent { .. })));
+        assert_eq!(std::fs::read(&add2).unwrap(), foreign);
         let _ = std::fs::remove_dir_all(dir);
     }
 
