@@ -1,5 +1,5 @@
 //! Which console the title runs on. Titles pick settings (resolution,
-//! memory budgets) by it, so the user chooses; Series X unless told.
+//! memory budgets) by it, so the user chooses; Series X unless told (Series S on iOS).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -52,7 +52,9 @@ impl Console {
     }
 }
 
-static SERIES_S: AtomicBool = AtomicBool::new(false);
+// A phone has about 6.5 GiB for the whole app, GPU memory included: the Series X budget
+// (13.5 GiB of title memory) cannot be the answer there when nobody chose.
+static SERIES_S: AtomicBool = AtomicBool::new(cfg!(target_os = "ios"));
 
 /// Set before the title starts.
 pub fn set(console: Console) {
