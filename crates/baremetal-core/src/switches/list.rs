@@ -346,6 +346,10 @@ super::switches! {
         "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
     POOL_MAP_SIGNATURE: Enum = "off", Gpu, Experimental, Value,
         "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
+    DISPLAY_MODE: String = "auto", Gpu, Experimental, Value,
+        "<w>x<h>: the size of the display mode the host reports to the title; unset: 3840x2160, on iOS 1280x720";
+    POOL_PAIRS: Enum = "live", Gpu, Experimental, Value,
+        "With pool windows, which chunks of a pool get a view for shaders that compute addresses: live (holding data) or all";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
         "MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,

@@ -359,6 +359,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The windows wrapped, by pool, start in the pool and length ([`Self::pool_buffer`]). Heap
     /// entries name them without keeping them, so each stays until its pool is released.
     windows: RefCell<CacheMap<(usize, usize, usize), Rc<B::Buffer>>>,
+    /// With windows: which chunks of the pools hold data, and so get a view pair in the page
+    /// table ([`super::live`]). `None`: every pool has its pairs, 2 GiB apart, as without windows.
+    live: Option<Arc<super::live::Live>>,
+    /// Chunks this host has marked live already, `(pool, chunk)`: asked before the shared list.
+    marked: RefCell<CacheSet<(usize, u64)>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -857,6 +862,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// A host over a pool table the pool observer already feeds.
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         let longest = backend.longest_buffer();
+        let window = pool_window_bytes();
+        let live = (window != 0).then(|| {
+            let all = baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "all");
+            let live = Arc::new(super::live::Live::new(PAIR_CHUNK, all));
+            tracing::info!(
+                window_mib = window >> 20,
+                chunk_mib = PAIR_CHUNK >> 20,
+                every_chunk = all,
+                "title pools are shown to the GPU by window, and to shaders that compute addresses by chunk (BAREMETAL_POOL_WINDOW_MB, BAREMETAL_POOL_PAIRS)"
+            );
+            #[cfg(target_vendor = "apple")]
+            super::live::start_scanning(&live);
+            live
+        });
+        let pairs = if live.is_some() { Pairs::chunked(PAIR_CHUNK) } else { Pairs::default() };
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -916,8 +936,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers: RefCell::default(),
             longest,
             buffers_high: RefCell::default(),
-            window: pool_window_bytes(),
+            window,
             windows: RefCell::default(),
+            live,
+            marked: RefCell::default(),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -933,7 +955,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             resource_versions: RefCell::default(),
             dropped: RefCell::default(),
             heaps: RefCell::default(),
-            contract: RefCell::default(),
+            contract: RefCell::new(Contract { pairs, ..Contract::default() }),
             spans: RefCell::default(),
             retired_spans: RefCell::default(),
             // Not a generation the table has: the first submission checks.
@@ -1636,6 +1658,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unmapped()
         })?;
         let buf = Rc::new(buf);
+        self.mark_title_live(start as u64, size as u64);
         let mapped: usize = layout.iter().map(|p| p.1).sum();
         let mut pools: Vec<usize> = layout.iter().map(|p| p.2).collect();
         pools.sort_unstable();
@@ -1812,6 +1835,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 kept.extend(high.remove(&id));
                 let of_pool: Vec<(usize, usize, usize)> = windows.keys().filter(|k| k.0 == id).copied().collect();
                 kept.extend(of_pool.iter().filter_map(|k| windows.remove(k)));
+                if let Some(live) = &self.live {
+                    live.forget(id);
+                    self.marked.borrow_mut().retain(|k| k.0 != id);
+                }
                 freed_pairs.extend(c.pairs.release(id));
             }
             c.heap.clone()
@@ -1962,6 +1989,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let measure = || (footprint(), self.backend.allocated_bytes());
         let before = (len >= LARGE_BYTES).then(measure);
         let buf = Rc::new(self.backend.wrap_title_alias(base as *mut u8, (end - base) as usize).ok()?);
+        self.mark_title_live(base, end - base);
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
@@ -2229,6 +2257,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && piece < len
             && piece <= self.longest
         {
+            self.mark_live(id, base, len, from, piece);
             return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                 std::collections::hash_map::Entry::Vacant(e) => e
@@ -2236,6 +2265,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .clone(),
             });
         }
+        let whole = len;
         let (from, len) = baremetal_backend::backend::pool_piece(len, self.longest, off, size.max(1)).ok_or_else(|| {
             format!(
                 "{size} bytes at {off:#x} of a pool of {} MiB lie in no one buffer of this device ({} MiB at the most)",
@@ -2243,6 +2273,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.longest >> 20
             )
         })?;
+        self.mark_live(id, base, whole, from, len);
         let base = base + from;
         let mut buffers = if from == 0 { self.buffers.borrow_mut() } else { self.buffers_high.borrow_mut() };
         Ok(match buffers.entry(id) {
@@ -4850,7 +4881,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             ));
         }
         if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
+            && *g == self.table_stamp(self.memory.generation())
         {
             return Ok(t.clone());
         }
@@ -4858,6 +4889,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
         let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
+        // With chunks: a view only where a chunk holds data. What is live is read once, with the
+        // stamp taken before it: a chunk that becomes live meanwhile makes this table stale.
+        if let Some(live) = &self.live {
+            let mut pools: Vec<(usize, usize, u64)> = maps.iter().map(|m| (m.pool, m.base, m.pool_len)).collect();
+            pools.sort_unstable();
+            pools.dedup();
+            let anew = live.sync(pools.into_iter());
+            if !anew.is_empty() {
+                self.marked.borrow_mut().retain(|k| !anew.contains(&k.0));
+            }
+            let stamp = self.table_stamp(generation);
+            let bits = live.snapshot();
+            live.note_table();
+            let is_live = |pool: usize, chunk: u64| {
+                bits.get(&pool).is_none_or(|b| b.get((chunk / 64) as usize).is_some_and(|w| w >> (chunk % 64) & 1 != 0))
+            };
+            let words = addr::build_live(&maps, &mut c.pairs, heap.count as u32, &is_live);
+            let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
+            table.write(&words);
+            *heap.table.borrow_mut() = Some((stamp, table.clone()));
+            return Ok(table);
+        }
         if self.memory_table_fast == super::command_verify::PrepMode::On {
             super::fast_trace::memory_table_built(false);
             let mut scratch = self.memory_table_scratch.borrow_mut();
@@ -4973,8 +5026,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
                 None => (null.buf.clone(), null.ptr().cast_const(), 0),
                 Some(key) => {
-                    let (from, size) = Pairs::span(&key);
-                    let buffer = self.pool_buffer(key.pool, key.base, key.len as usize, key.base + from as usize, size as usize)?;
+                    let (from, size) = c.pairs.span(&key);
+                    let buffer = self.pair_buffer(key.pool, key.base, key.len as usize, from as usize, size as usize)?;
                     (buffer, (key.base + from as usize) as *const u8, size)
                 }
             };
@@ -4992,7 +5045,72 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         ROOT_VIEWS.with(|n| n.set(n.get() + 1));
         let mapping = self.memory.mapping_at(a);
-        addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
+        let mut c = self.contract.borrow_mut();
+        let view = addr::mapped_root_view(mapping.as_ref(), &mut c.pairs, heap.count as u32, a);
+        // What the view's pair shows is given to a command: live, so that the table shows it too
+        // and the scan does not take the pages the GPU brings in for the title's.
+        if self.live.is_some()
+            && let Some(m) = &mapping
+            && let Some(Some(key)) = (view.0 as usize).checked_sub(heap.count).and_then(|n| (n / 2).checked_sub(1)).and_then(|n| c.pairs.keys.get(n))
+        {
+            self.mark_live(m.pool, m.base, m.pool_len as usize, c.pairs.start(key) as usize, c.pairs.chunk() as usize);
+        }
+        view
+    }
+
+    /// `[from, from + size)` of pool `id` is given to a command: its chunks are live
+    /// ([`super::live`]). Nothing without windows.
+    fn mark_live(&self, id: usize, base: usize, len: usize, from: usize, size: usize) {
+        let Some(live) = &self.live else { return };
+        let chunk = live.chunk() as usize;
+        if from >= len {
+            return;
+        }
+        let (first, last) = ((from / chunk) as u64, ((from + size.max(1)).min(len) - 1) as u64 / chunk as u64);
+        let mut marked = self.marked.borrow_mut();
+        if (first..=last).all(|c| marked.contains(&(id, c))) {
+            return;
+        }
+        live.mark(id, base, len as u64, from as u64, size as u64);
+        marked.extend((first..=last).map(|c| (id, c)));
+    }
+
+    /// The title's own range `[addr, addr + len)` is given to a command through a wrap of the
+    /// title's pages (an alias, a span): the chunks of the pools behind it are live.
+    fn mark_title_live(&self, addr: u64, len: u64) {
+        let Some(live) = &self.live else { return };
+        for (pool, offset, n) in self.memory.pool_ranges(addr, len) {
+            live.mark_known(pool, offset, n);
+        }
+    }
+
+    /// The buffer of a view pair over `[from, from + size)` of pool `id`: with chunks, a buffer
+    /// of exactly that range (a pair's own, beside the windows; it marks nothing live, as a pair
+    /// is made for a chunk that is); without, the pool's buffer.
+    fn pair_buffer(&self, id: usize, base: usize, len: usize, from: usize, size: usize) -> Result<Rc<B::Buffer>, String> {
+        if self.live.is_none() || (from == 0 && size >= len) {
+            return self.pool_buffer(id, base, len, base + from, size);
+        }
+        Ok(match self.windows.borrow_mut().entry((id, from, size)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::hash_map::Entry::Vacant(e) => e
+                .insert(Rc::new(self.backend.wrap_title_memory((base + from) as *mut u8, size)?))
+                .clone(),
+        })
+    }
+
+    /// What a page table is stamped with: the pool table's generation, and with chunks the
+    /// generation of what is live, so that a chunk that became live makes the table stale.
+    fn table_stamp(&self, generation: u64) -> u64 {
+        match &self.live {
+            Some(live) => generation ^ live.generation().wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            None => generation,
+        }
+    }
+
+    /// The chunks of the pools that hold data, for the memory trace ([`super::live::Census`]).
+    pub(crate) fn live_census(&self) -> Option<(super::live::Census, u64, bool)> {
+        self.live.as_ref().map(|l| (l.census(), l.chunk(), l.all()))
     }
 
     /// The pool table in title-address order, and its generation: made again only
@@ -7626,6 +7744,12 @@ mod tests {
 #[cfg(all(test, target_vendor = "apple"))]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
+
+/// With windows, the length of the chunks of a pool that shaders computing addresses are given
+/// views of ([`addr::Pairs::chunked`]) and that are live or not ([`super::live`]). The title's
+/// pools (7.7 GiB, the largest 3,977 MiB) then need at most 96 pairs for the table and one more
+/// a chunk for root views: under the 255 there are. At 64 MiB they could run out.
+const PAIR_CHUNK: u64 = 128 << 20;
 
 /// `BAREMETAL_POOL_WINDOW_MB=<n>`: the length in MiB of the windows title pools are wrapped by
 /// ([`NativeHost::pool_buffer`]), taken up to a power of two; 0: whole pools. Unset: 32 on a

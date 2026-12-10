@@ -25,6 +25,14 @@
 //! changed since it was made. shortcut: whole, not incrementally; at 64 KiB a page and 8 bytes an
 //! entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page that is not wholly inside one
 //! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
+//!
+//! Short chunks ([`Pairs::chunked`], where the host shows pools a piece at a time): a GPU keeps
+//! a view's whole buffer in memory while a command names it, and every pair is named, so a pair
+//! over 2 GiB of a pool pins 2 GiB. With chunks of 64 MiB a pair pins its chunk, and a chunk the
+//! title has put nothing in gets none ([`build_live`]): its pages are null pages, which read as
+//! the zeros they hold. Pairs then start half a chunk apart, the table using every second one,
+//! so that a root view, whose reach is not known, has a pair that shows at least half a chunk
+//! from its address.
 
 use std::rc::Rc;
 use baremetal_backend::backend::ComputeBackend;
@@ -78,6 +86,8 @@ pub struct Mapping {
 pub struct Pairs {
     pub keys: Vec<Option<PairKey>>,
     pub epoch: u64,
+    /// The length of a short chunk ([`Pairs::chunked`]); 0: [`CHUNK`], one pair after another.
+    short: u64,
 }
 
 #[cfg(test)]
@@ -87,6 +97,40 @@ thread_local! {
 }
 
 impl Pairs {
+    /// Pairs over chunks of `chunk` bytes (a power of two of at least two title pages) that
+    /// start half a chunk apart; [`PairKey::chunk`] then counts half chunks.
+    pub fn chunked(chunk: u64) -> Pairs {
+        Pairs { short: chunk.next_power_of_two().max(2 * PAGE), ..Pairs::default() }
+    }
+
+    /// How much of a pool a pair shows, less the title page it shows of what follows.
+    pub fn chunk(&self) -> u64 {
+        if self.short == 0 { CHUNK } else { self.short }
+    }
+
+    /// How far apart pairs start: what [`PairKey::chunk`] counts.
+    fn step(&self) -> u64 {
+        if self.short == 0 { CHUNK } else { self.short / 2 }
+    }
+
+    /// The key of the pair the table uses for the title page at `pool_at` of a pool: the one
+    /// that starts on the chunk the page is in.
+    fn table_key(&self, m: &Mapping, pool_at: u64) -> PairKey {
+        let chunk = pool_at / self.chunk() * (self.chunk() / self.step());
+        PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk }
+    }
+
+    /// The key of the pair a root view at `pool_at` of a pool is given: the last that starts at
+    /// or before it, so with short chunks the view reaches half a chunk or more from there.
+    fn root_key(&self, m: &Mapping, pool_at: u64) -> PairKey {
+        PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk: pool_at / self.step() }
+    }
+
+    /// Where in its pool the pair of `key` starts.
+    pub fn start(&self, key: &PairKey) -> u64 {
+        key.chunk * self.step()
+    }
+
     fn pair(&mut self, key: PairKey) -> Option<u32> {
         #[cfg(test)]
         SEARCHES.with(|n| n.set(n.get() + 1));
@@ -128,11 +172,11 @@ impl Pairs {
         freed
     }
 
-    /// The bytes of the pool a pair shows: from `chunk * CHUNK`, a chunk and a page long, as far
-    /// as the pool goes.
-    pub fn span(key: &PairKey) -> (u64, u32) {
-        let from = key.chunk * CHUNK;
-        (from, (key.len - from).min(CHUNK + PAGE) as u32)
+    /// The bytes of the pool a pair shows: from its start, a chunk and a page long, as far as
+    /// the pool goes.
+    pub fn span(&self, key: &PairKey) -> (u64, u32) {
+        let from = self.start(key);
+        (from, (key.len - from).min(self.chunk() + PAGE) as u32)
     }
 }
 
@@ -143,7 +187,16 @@ pub fn pair_index(first: u32, n: u32) -> u32 {
 
 /// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
 pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
+    build_live(maps, pairs, first, &|_, _| true)
+}
+
+/// [`build`] where only some chunks of the pools have a view: `live(pool, c)` says whether chunk
+/// `c` (in units of [`Pairs::chunk`]) of pool `pool` does. A page of a chunk that is not live is
+/// a null page, but for the chunk's first title page where the chunk before is live: that one is
+/// inside the view of the chunk before (a view is a chunk and a page long), and is shown there.
+pub fn build_live(maps: &[Mapping], pairs: &mut Pairs, first: u32, live: &dyn Fn(usize, u64) -> bool) -> Vec<u32> {
     let null = pair_index(first, 0);
+    let chunk = pairs.chunk();
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
@@ -152,6 +205,16 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
     // kept instead of searching the list again for every 64 KiB page (a rebuild walks every mapped
     // page; ~3.7 ms a world frame before). `Pairs::pair` changes nothing for a key it has.
     let mut last: Option<(PairKey, Option<u32>)> = None;
+    // The same for whether a chunk is live: (pool, chunk, live).
+    let mut asked: Option<(usize, u64, bool)> = None;
+    let mut is_live = |pool: usize, c: u64| match asked {
+        Some((p, at, l)) if p == pool && at == c => l,
+        _ => {
+            let l = live(pool, c);
+            asked = Some((pool, c, l));
+            l
+        }
+    };
     for m in maps {
         let from = m.at.next_multiple_of(PAGE);
         let end = (m.at + m.len) & !(PAGE - 1);
@@ -164,12 +227,16 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
             if pool_at + PAGE > m.pool_len {
                 continue;
             }
-            let key = PairKey {
-                pool: m.pool,
-                base: m.base,
-                len: m.pool_len,
-                chunk: pool_at / CHUNK,
+            // The chunk whose view shows the page: its own, or the one before for a first page.
+            let c = pool_at / chunk;
+            let shown_by = if is_live(m.pool, c) {
+                c
+            } else if c > 0 && pool_at % chunk == 0 && is_live(m.pool, c - 1) {
+                c - 1
+            } else {
+                continue;
             };
+            let key = pairs.table_key(m, shown_by * chunk);
             let pair = match last {
                 Some((k, pair)) if k == key => pair,
                 _ => {
@@ -185,7 +252,7 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
                 words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
             }
             let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
-            let in_view = pool_at - key.chunk * CHUNK;
+            let in_view = pool_at - pairs.start(&key);
             words[at] = pair_index(first, pair);
             words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
         }
@@ -205,6 +272,7 @@ pub fn build_fast(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
 /// allocation capacity.
 pub fn build_fast_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &mut Vec<u32>) {
     let null = pair_index(first, 0);
+    let chunk_len = pairs.chunk();
     let mut l1_seen = [0u64; LEVEL_1 / 64];
     for m in maps {
         let from = m.at.next_multiple_of(PAGE);
@@ -258,13 +326,8 @@ pub fn build_fast_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &
         let mut page = from;
         while page < run_end {
             let pool_at = m.offset + (page - m.at);
-            let chunk = pool_at / CHUNK;
-            let key = PairKey {
-                pool: m.pool,
-                base: m.base,
-                len: m.pool_len,
-                chunk,
-            };
+            let chunk = pool_at / chunk_len;
+            let key = pairs.table_key(m, pool_at);
             let pair = match last {
                 Some((k, pair)) if k == key => pair,
                 _ => {
@@ -273,7 +336,7 @@ pub fn build_fast_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &
                     pair
                 }
             };
-            let next_pool_chunk = (chunk + 1) * CHUNK;
+            let next_pool_chunk = (chunk + 1) * chunk_len;
             let pages_in_chunk = (next_pool_chunk - pool_at).div_ceil(PAGE);
             let chunk_end = page.saturating_add(pages_in_chunk.saturating_mul(PAGE)).min(run_end);
             let Some(pair) = pair else {
@@ -282,7 +345,7 @@ pub fn build_fast_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &
             };
             let pair_word = pair_index(first, pair);
             let base_word = (m.at as u32)
-                .wrapping_add((chunk * CHUNK) as u32)
+                .wrapping_add((chunk * chunk_len) as u32)
                 .wrapping_sub(m.offset as u32);
             while page < chunk_end {
                 let l1 = (page >> 28) as usize;
@@ -332,14 +395,9 @@ pub(super) fn mapped_root_view(mapping: Option<&Mapping>, pairs: &mut Pairs, fir
     let null = (pair_index(first, 0), 0);
     let Some(m) = mapping else { return null };
     let pool_at = m.offset + (address - m.at);
-    let key = PairKey {
-        pool: m.pool,
-        base: m.base,
-        len: m.pool_len,
-        chunk: pool_at / CHUNK,
-    };
+    let key = pairs.root_key(m, pool_at);
     match pairs.pair(key) {
-        Some(pair) => (pair_index(first, pair), (pool_at - key.chunk * CHUNK) as u32),
+        Some(pair) => (pair_index(first, pair), (pool_at - pairs.start(&key)) as u32),
         None => null,
     }
 }
@@ -531,7 +589,7 @@ mod tests {
     fn resolve(words: &[u32], pairs: &Pairs, va: u64) -> Option<(usize, u64)> {
         let (view, offset) = lookup(words, va)?;
         let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
-        Some((key.pool, key.chunk * CHUNK + u64::from(offset)))
+        Some((key.pool, pairs.start(&key) + u64::from(offset)))
     }
 
     /// A rebuild searches the pair list once a run of pages sharing a pair, not once a page, and
@@ -590,7 +648,7 @@ mod tests {
             // The offset is inside the view of that pair (a chunk and a page long, to the pool's end).
             let (view, o) = lookup(&words, at + off).unwrap();
             let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
-            let (_, size) = Pairs::span(&key);
+            let (_, size) = pairs.span(&key);
             assert!(u64::from(o) + 4 <= u64::from(size), "{off:#x}");
         }
         assert_eq!(pairs.keys.len(), 4);
@@ -674,5 +732,87 @@ mod tests {
         let fast = build_fast(&maps, &mut p_fast, FIRST);
         assert_eq!(fast, legacy);
         assert_eq!(p_fast.keys, p_legacy.keys);
+    }
+
+    const SHORT: u64 = 64 << 20;
+
+    /// With short chunks a page resolves to the same place in its pool, through the pair of its
+    /// own chunk, and a read that starts in a chunk's last page reaches the next page.
+    #[test]
+    fn short_chunks_resolve_every_page_to_its_pool_offset() {
+        let mut pairs = Pairs::chunked(SHORT);
+        assert_eq!(pairs.chunk(), SHORT);
+        // A pool of 200 MiB shown whole, and a second mapping into its third chunk.
+        let len = 200 << 20;
+        let maps = [map(0x10_0000_0000, len, 1, len, 0), map(0x20_0000_0000, 4 * PAGE, 1, len, 2 * SHORT + 3 * PAGE)];
+        let words = build(&maps, &mut pairs, FIRST);
+        for at in [0, 8, SHORT - 4, SHORT, SHORT + PAGE + 12, 3 * SHORT + 77, len - 8] {
+            assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + at), Some((1, at)), "{at:#x}");
+        }
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + PAGE + 4), Some((1, 2 * SHORT + 4 * PAGE + 4)));
+        // Four chunks, four pairs, each a chunk and a page long but the last.
+        let keys: Vec<PairKey> = pairs.keys.iter().flatten().copied().collect();
+        assert_eq!(keys.iter().map(|k| k.chunk).collect::<Vec<_>>(), [0, 2, 4, 6]);
+        assert_eq!(pairs.span(&keys[1]), (SHORT, (SHORT + PAGE) as u32));
+        assert_eq!(pairs.span(&keys[3]), (3 * SHORT, (len - 3 * SHORT) as u32));
+        // The offset in the view stays inside it at a chunk's last page.
+        let (_, offset) = lookup(&words, 0x10_0000_0000 + SHORT - 4).unwrap();
+        assert_eq!(u64::from(offset), SHORT - 4);
+        // The fast builder makes the same table.
+        let mut fast = Pairs::chunked(SHORT);
+        assert_eq!(build_fast(&maps, &mut fast, FIRST), words);
+        assert_eq!(fast.keys, pairs.keys);
+    }
+
+    /// A chunk that is not live has no pair and null pages; its first page is shown by the chunk
+    /// before when that one is live.
+    #[test]
+    fn a_chunk_the_title_put_nothing_in_has_no_view() {
+        let mut pairs = Pairs::chunked(SHORT);
+        let len = 4 * SHORT;
+        let maps = [map(0x10_0000_0000, len, 1, len, 0), map(0x30_0000_0000, 2 * SHORT, 2, 2 * SHORT, 0)];
+        // Pool 1: chunks 1 and 3 live. Pool 2: nothing.
+        let live = |pool: usize, c: u64| pool == 1 && (c == 1 || c == 3);
+        let words = build_live(&maps, &mut pairs, FIRST, &live);
+        let at = |o: u64| resolve(&words, &pairs, 0x10_0000_0000 + o);
+        assert_eq!(at(0), None);
+        assert_eq!(at(SHORT - 8), None);
+        assert_eq!(at(SHORT), Some((1, SHORT)));
+        assert_eq!(at(2 * SHORT - 8), Some((1, 2 * SHORT - 8)));
+        // Chunk 2 is not live: its first page is inside chunk 1's view, the rest is null.
+        assert_eq!(at(2 * SHORT + 100), Some((1, 2 * SHORT + 100)));
+        let (view, offset) = lookup(&words, 0x10_0000_0000 + 2 * SHORT + 100).unwrap();
+        assert_eq!((view, u64::from(offset)), (lookup(&words, 0x10_0000_0000 + SHORT).unwrap().0, SHORT + 100));
+        assert_eq!(at(2 * SHORT + PAGE), None);
+        assert_eq!(at(3 * SHORT + 5), Some((1, 3 * SHORT + 5)));
+        assert_eq!(resolve(&words, &pairs, 0x30_0000_0000 + 16), None);
+        // Two pairs in all: nothing was made for a chunk that is not live.
+        assert_eq!(pairs.keys.iter().flatten().count(), 2);
+        // Every chunk live is the plain table.
+        let mut all = Pairs::chunked(SHORT);
+        assert_eq!(build_live(&maps, &mut all, FIRST, &|_, _| true), build(&maps, &mut Pairs::chunked(SHORT), FIRST));
+    }
+
+    /// A root view's pair starts at or before its address and shows half a chunk or more from
+    /// it; with long chunks it is the table's pair, as before.
+    #[test]
+    fn a_root_view_with_short_chunks_reaches_half_a_chunk() {
+        let mut pairs = Pairs::chunked(SHORT);
+        let len = 4 * SHORT;
+        let maps = [map(0x10_0000_0000, len, 1, len, 0)];
+        for o in [0, 5, SHORT / 2 - 1, SHORT / 2, SHORT - 1, SHORT, 3 * SHORT + SHORT / 2 + 9] {
+            let (view, offset) = root_view(&maps, &mut pairs, FIRST, 0x10_0000_0000 + o);
+            let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
+            let (from, size) = pairs.span(&key);
+            assert_eq!(from + u64::from(offset), o);
+            let reach = u64::from(size) - u64::from(offset);
+            assert!(reach >= (len - o).min(SHORT / 2 + PAGE), "{o:#x}: reach {reach:#x}");
+        }
+        // An address in a chunk's second half has the pair that starts there, not the table's.
+        let (view, _) = root_view(&maps, &mut pairs, FIRST, 0x10_0000_0000 + SHORT - 1);
+        assert_eq!(pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap().chunk, 1);
+        let mut long = Pairs::default();
+        let (view, offset) = root_view(&maps, &mut long, FIRST, 0x10_0000_0000 + SHORT - 1);
+        assert_eq!((long.keys[((view - FIRST) / 2 - 1) as usize].unwrap().chunk, u64::from(offset)), (0, SHORT - 1));
     }
 }

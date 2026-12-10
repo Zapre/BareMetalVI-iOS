@@ -34,6 +34,7 @@ pub(crate) fn pass_on() -> bool {
 #[cfg(target_vendor = "apple")]
 mod ab;
 pub mod addr;
+pub(crate) mod live;
 pub mod console_state;
 mod command_verify;
 pub(crate) mod content_hash;

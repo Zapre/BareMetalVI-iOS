@@ -16,6 +16,9 @@ fn mib(b: u64) -> u64 {
 
 pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     tracing::info!("memory by kind: pools: {}", pools(&title.host));
+    if let Some(line) = views_of_title_memory(&title.host) {
+        tracing::info!("memory by kind: title memory views: {line}");
+    }
     let (spans, bytes) = super::super::host::span_pruning::retired_totals();
     tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
     tracing::info!("memory by kind: blank textures: {}", blank(title));
@@ -80,11 +83,36 @@ fn pools<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
 }
 
 /// The texture copies (each once) whose last upload was blank.
+/// With pool windows: how many chunks of the pools shaders that compute addresses are given
+/// views of, and how each got there (`native::live`). `late` is the figure to watch: chunks the
+/// scan found data in after a page table had been given out without them.
+fn views_of_title_memory<B: DescriptorBackend>(host: &NativeHost<B>) -> Option<String> {
+    let (c, chunk, all) = host.live_census()?;
+    Some(if all {
+        format!("every chunk has a view (BAREMETAL_POOL_PAIRS=all): {} chunks of {} MiB", c.chunks, mib(chunk))
+    } else {
+        format!(
+            "{} of {} chunks of {} MiB hold data and have a view ({} MiB); {} given to a command, {} found by the scan, {} of those late (a table was out without them); the last scan asked about {} chunks in {} ms",
+            c.live,
+            c.chunks,
+            mib(chunk),
+            c.live * mib(chunk),
+            c.by_command,
+            c.by_scan,
+            c.late,
+            c.scanned,
+            c.scan_ms,
+        )
+    })
+}
+
 /// The texture copies by size, format and what they are, those of one kind together, the 24
 /// kinds with the most bytes first: `3840x2160 Rgba8Unorm target 10 (316 MiB)`. The sizes are
 /// the title's own (the host makes each copy as its description says), so this names what the
-/// title asked for; the layers or depth follow the size where there are more than one.
+/// title asked for; the layers or depth follow the size where there are more than one. A plane
+/// the title presented last is a kind of its own: `plane 0` is the bottom one.
 fn largest<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
+    const PLANES: [&str; 4] = ["plane 0", "plane 1", "plane 2", "plane 3"];
     let mut seen = HashSet::new();
     let mut kinds: HashMap<(u32, u32, u32, u32, &'static str), (u64, u64)> = HashMap::new();
     for (&key, t) in &title.textures {
@@ -92,7 +120,10 @@ fn largest<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
             continue;
         }
         let i = &t.info;
-        let what = if i.flags & super::DEPTH_STENCIL != 0 {
+        let plane = title.presented.iter().position(|&k| k == key).and_then(|n| PLANES.get(n));
+        let what = if let Some(plane) = plane {
+            *plane
+        } else if i.flags & super::DEPTH_STENCIL != 0 {
             "depth"
         } else if i.flags & super::RENDER_TARGET != 0 {
             "target"

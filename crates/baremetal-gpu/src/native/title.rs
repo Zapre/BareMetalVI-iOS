@@ -477,6 +477,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) covered_history: super::textures::CoveredHistory,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
+    /// The title textures of the planes last presented, bottom first ([`Self::present`]).
+    pub(super) presented: Vec<usize>,
     /// `BAREMETAL_PLACED_AGAIN=1`: a description placed again over other bytes than its copy holds
     /// is read again at once ([`Self::placed_again`]). Off by default: not shown to help in a
     /// run, and it writes into host textures work in flight may use (docs/native-host.md, "The
@@ -640,6 +642,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
             covered_history: Default::default(),
             memory_logged: None,
+            presented: Vec::new(),
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
             queues: Default::default(),
@@ -1307,6 +1310,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let tex: Vec<_> = keys.iter().filter_map(|&k| self.texture_of(k)).collect();
         if tex.is_empty() {
             return Ok(false);
+        }
+        if self.presented != keys {
+            self.presented = keys.to_vec();
         }
         let q = self.queue(queue)?;
         if let Some(surface) = &self.surface {
