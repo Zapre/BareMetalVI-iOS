@@ -111,7 +111,18 @@ fn mapped_for_the_gpu<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
 fn views_of_title_memory<B: DescriptorBackend>(host: &NativeHost<B>) -> Option<String> {
     let (c, chunk, all) = host.live_census()?;
     let mapped = mapped_for_the_gpu(host);
-    Some(mapped + &if all {
+    let by_use = if c.shown != 0 || c.dropped != 0 {
+        format!(
+            "; views follow commands (BAREMETAL_POOL_PAIRS=commands): {} chunks have one ({} MiB), {} lost theirs as idle, {} had it back",
+            c.shown,
+            c.shown * mib(chunk),
+            c.dropped,
+            c.again,
+        )
+    } else {
+        String::new()
+    };
+    let views = if all {
         format!("every chunk has a view (BAREMETAL_POOL_PAIRS=all): {} chunks of {} MiB", c.chunks, mib(chunk))
     } else {
         format!(
@@ -126,7 +137,8 @@ fn views_of_title_memory<B: DescriptorBackend>(host: &NativeHost<B>) -> Option<S
             c.scanned,
             c.scan_ms,
         )
-    })
+    };
+    Some(mapped + &views + &by_use)
 }
 
 /// The texture copies by size, format and what they are, those of one kind together, the 24

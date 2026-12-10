@@ -172,6 +172,29 @@ impl Pairs {
         freed
     }
 
+    /// Frees the pairs `keep` does not keep (their chunks lost their views): the slots are for
+    /// other chunks. `keep` is given a pair's key and the first and last chunk its view lies
+    /// over ([`Self::chunks_of`]). Returns the 1-based pair indices that were cleared.
+    pub fn release_where(&mut self, keep: impl Fn(&PairKey, u64, u64) -> bool) -> Vec<u32> {
+        let mut freed = Vec::new();
+        let over: Vec<Option<(u64, u64)>> = self.keys.iter().map(|k| k.as_ref().map(|k| self.chunks_of(k))).collect();
+        for (idx, k) in self.keys.iter_mut().enumerate() {
+            if k.is_some_and(|k| over[idx].is_some_and(|(first, last)| !keep(&k, first, last))) {
+                *k = None;
+                self.epoch += 1;
+                freed.push(idx as u32 + 1);
+            }
+        }
+        freed
+    }
+
+    /// The chunks (in units of [`Pairs::chunk`]) a pair's view lies over: one, or two for a
+    /// pair that starts at a half chunk.
+    pub fn chunks_of(&self, key: &PairKey) -> (u64, u64) {
+        let from = self.start(key);
+        (from / self.chunk(), (from + self.chunk() - 1).min(key.len.saturating_sub(1)) / self.chunk())
+    }
+
     /// The bytes of the pool a pair shows: from its start, a chunk and a page long, as far as
     /// the pool goes.
     pub fn span(&self, key: &PairKey) -> (u64, u32) {
@@ -814,6 +837,28 @@ mod tests {
         let mut long = Pairs::default();
         let (view, offset) = root_view(&maps, &mut long, FIRST, 0x10_0000_0000 + SHORT - 1);
         assert_eq!((long.keys[((view - FIRST) / 2 - 1) as usize].unwrap().chunk, u64::from(offset)), (0, SHORT - 1));
+    }
+
+    /// Pairs of chunks that lost their views are freed, the others keep their numbers, and a
+    /// pair at a half chunk lies over two chunks.
+    #[test]
+    fn pairs_of_chunks_without_a_view_are_freed() {
+        let mut pairs = Pairs::chunked(SHORT);
+        let len = 4 * SHORT;
+        let m = map(0x10_0000_0000, len, 1, len, 0);
+        let keys = [pairs.table_key(&m, 0), pairs.root_key(&m, SHORT + SHORT / 2 + 1), pairs.table_key(&m, 3 * SHORT)];
+        let numbers: Vec<u32> = keys.iter().map(|k| pairs.pair(*k).unwrap()).collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        assert_eq!(pairs.chunks_of(&keys[0]), (0, 0));
+        assert_eq!(pairs.chunks_of(&keys[1]), (1, 2));
+        let epoch = pairs.epoch;
+        // Chunk 2 keeps its view: the pair over chunks 1 and 2 stays, the others go.
+        let freed = pairs.release_where(|_, first, last| (first..=last).any(|c| c == 2));
+        assert_eq!(freed, [1, 3]);
+        assert_eq!(pairs.keys, [None, Some(keys[1]), None]);
+        assert_ne!(pairs.epoch, epoch);
+        // A freed slot is the next pair's.
+        assert_eq!(pairs.pair(keys[2]), Some(1));
     }
 
     /// The buffer a command is given for a range of a pool is, byte for byte, the buffer of the

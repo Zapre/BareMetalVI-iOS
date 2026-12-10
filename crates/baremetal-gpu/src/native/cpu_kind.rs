@@ -84,7 +84,7 @@ fn on() -> bool {
         matches!(baremetal_core::switches::TEXTURE_BACK.value().as_str(), "1" | "water" | "all")
             || trace_on()
             || cfg!(target_os = "ios")
-            || baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "graphics")
+            || baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.split(',').any(|w| w.trim() == "graphics"))
     })
 }
 

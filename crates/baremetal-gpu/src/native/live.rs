@@ -32,9 +32,23 @@ struct Pool {
     bits: Vec<u64>,
     /// A table has been built since this pool was known: a chunk found by scan now is late.
     in_a_table: bool,
+    /// Per chunk, the frame after the one a command was last given a range of it; 0: never.
+    used: Vec<u64>,
+    /// With views by use ([`Live::by_use`]): the chunks that have a view now.
+    shown: Vec<u64>,
 }
 
 impl Pool {
+    fn new(base: usize, len: u64, chunk: u64, fill: u64) -> Pool {
+        let chunks = len.div_ceil(chunk) as usize;
+        let words = chunks.div_ceil(64);
+        Pool { base, len, bits: vec![fill; words], in_a_table: false, used: vec![0; chunks], shown: vec![0; words] }
+    }
+
+    fn has_view(&self, c: u64) -> bool {
+        self.shown.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0)
+    }
+
     fn chunks(&self, chunk: u64) -> u64 {
         self.len.div_ceil(chunk)
     }
@@ -66,6 +80,11 @@ pub struct Census {
     /// The last scan: chunks asked about, and how long it took, in ms.
     pub scanned: u64,
     pub scan_ms: u64,
+    /// With views by use: chunks that have a view now, views taken away as idle, and views
+    /// given again to a chunk that had lost its own.
+    pub shown: u64,
+    pub dropped: u64,
+    pub again: u64,
 }
 
 pub struct Live {
@@ -76,7 +95,12 @@ pub struct Live {
     pools: Mutex<HashMap<usize, Pool>>,
     /// Changes whenever a chunk becomes live: tables made before are stale.
     generation: AtomicU64,
-    counts: [AtomicU64; 5],
+    counts: [AtomicU64; 7],
+    /// Views by use: a chunk has a view while a command was given a range of it within `idle`
+    /// frames (0: ever), whatever the scan finds.
+    by_use: bool,
+    idle: u64,
+    now: AtomicU64,
 }
 
 const BY_COMMAND: usize = 0;
@@ -84,10 +108,70 @@ const BY_SCAN: usize = 1;
 const LATE: usize = 2;
 const SCANNED: usize = 3;
 const SCAN_MS: usize = 4;
+const DROPPED: usize = 5;
+const AGAIN: usize = 6;
 
 impl Live {
     pub fn new(chunk: u64, all: bool) -> Live {
-        Live { chunk: chunk.max(PAGE), all, pools: Mutex::default(), generation: AtomicU64::new(0), counts: Default::default() }
+        Live {
+            chunk: chunk.max(PAGE),
+            all,
+            pools: Mutex::default(),
+            generation: AtomicU64::new(0),
+            counts: Default::default(),
+            by_use: false,
+            idle: 0,
+            now: AtomicU64::new(0),
+        }
+    }
+
+    /// Views by use: only the chunks commands are given ranges of have a view, and with `idle`
+    /// not 0 only while one was within that many frames. A shader that computes an address
+    /// into another chunk reads zeros there: the title's data that no command was handed is
+    /// taken not to be what such shaders read.
+    pub fn by_use(mut self, idle: u64) -> Live {
+        self.by_use = !self.all;
+        self.idle = idle;
+        self
+    }
+
+    pub fn uses(&self) -> bool {
+        self.by_use
+    }
+
+    /// The frame commands are being recorded for; `true` when it is another than before.
+    pub fn set_frame(&self, frame: u64) -> bool {
+        self.now.swap(frame, Relaxed) != frame
+    }
+
+    /// With views by use and an idle limit: takes the view from every chunk no command was
+    /// given a range of within the limit. Returns how many lost theirs.
+    pub fn expire(&self) -> u64 {
+        if !self.by_use || self.idle == 0 {
+            return 0;
+        }
+        let now = self.now.load(Relaxed) + 1;
+        let mut dropped = 0;
+        for p in self.pools().values_mut() {
+            for c in 0..p.used.len() {
+                let (w, bit) = (c / 64, 1u64 << (c % 64));
+                if p.shown[w] & bit != 0 && now.saturating_sub(p.used[c]) > self.idle {
+                    p.shown[w] &= !bit;
+                    dropped += 1;
+                }
+            }
+        }
+        if dropped != 0 {
+            self.counts[DROPPED].fetch_add(dropped, Relaxed);
+            self.generation.fetch_add(1, Relaxed);
+        }
+        dropped
+    }
+
+    /// The chunks a page table gives views of, per pool: those that hold data, or with views by
+    /// use those commands use.
+    pub fn views(&self) -> HashMap<usize, Vec<u64>> {
+        self.pools().iter().map(|(&id, p)| (id, if self.by_use { p.shown.clone() } else { p.bits.clone() })).collect()
     }
 
     pub fn generation(&self) -> u64 {
@@ -109,9 +193,7 @@ impl Live {
         for (id, base, len) in now {
             let known = pools.get(&id).is_some_and(|p| p.base == base && p.len == len);
             if !known {
-                let words = len.div_ceil(self.chunk).div_ceil(64) as usize;
-                let bits = vec![if self.all { u64::MAX } else { 0 }; words];
-                pools.insert(id, Pool { base, len, bits, in_a_table: false });
+                pools.insert(id, Pool::new(base, len, self.chunk, if self.all { u64::MAX } else { 0 }));
                 anew.push(id);
             }
         }
@@ -149,17 +231,30 @@ impl Live {
         }
         let mut pools = self.pools();
         let chunk = self.chunk;
-        let p = pools.entry(id).or_insert_with(|| Pool { base, len, bits: vec![0; len.div_ceil(chunk).div_ceil(64) as usize], in_a_table: false });
+        let p = pools.entry(id).or_insert_with(|| Pool::new(base, len, chunk, 0));
         let last = (off.saturating_add(size.max(1)).min(len) - 1) / chunk;
-        let mut new = 0;
+        let now = self.now.load(Relaxed) + 1;
+        let (mut new, mut shown, mut again) = (0, 0, 0);
         for c in off / chunk..=last {
             new += u64::from(p.set(c));
+            let Some(used) = p.used.get_mut(c as usize) else { continue };
+            let before = std::mem::replace(used, now);
+            if self.by_use && !p.has_view(c) {
+                p.shown[(c / 64) as usize] |= 1 << (c % 64);
+                shown += 1;
+                again += u64::from(before != 0);
+            }
         }
         if new != 0 {
             self.counts[BY_COMMAND].fetch_add(new, Relaxed);
+        }
+        if again != 0 {
+            self.counts[AGAIN].fetch_add(again, Relaxed);
+        }
+        if new != 0 || shown != 0 {
             self.generation.fetch_add(1, Relaxed);
         }
-        new != 0
+        new != 0 || shown != 0
     }
 
     /// [`Self::mark`] for a pool this module knows already; one it does not know is left alone.
@@ -227,7 +322,19 @@ impl Live {
         let chunks: u64 = pools.values().map(|p| p.chunks(self.chunk)).sum();
         let live: u64 = pools.values().map(|p| (0..p.chunks(self.chunk)).filter(|&c| p.is(c)).count() as u64).sum();
         let n = |i: usize| self.counts[i].load(Relaxed);
-        Census { chunks, live, by_command: n(BY_COMMAND), by_scan: n(BY_SCAN), late: n(LATE), scanned: n(SCANNED), scan_ms: n(SCAN_MS) }
+        let shown: u64 = pools.values().map(|p| p.shown.iter().map(|w| u64::from(w.count_ones())).sum::<u64>()).sum();
+        Census {
+            chunks,
+            live,
+            by_command: n(BY_COMMAND),
+            by_scan: n(BY_SCAN),
+            late: n(LATE),
+            scanned: n(SCANNED),
+            scan_ms: n(SCAN_MS),
+            shown,
+            dropped: n(DROPPED),
+            again: n(AGAIN),
+        }
     }
 
     pub fn chunk(&self) -> u64 {
@@ -346,6 +453,49 @@ mod tests {
         assert_eq!(live.scan(&in_memory), [(1, 0, true)]);
         let c = live.census();
         assert_eq!((c.live, c.by_scan, c.late), (2, 2, 1));
+    }
+
+    /// Views by use: what the scan finds gets no view, what a command is given does, and with
+    /// an idle limit a chunk loses its view when no command used it for that long and has it
+    /// back at its next use.
+    #[test]
+    fn with_views_by_use_a_chunk_has_a_view_while_commands_use_it() {
+        let live = Live::new(CHUNK, false).by_use(10);
+        let base = 0x4000_0000usize;
+        live.sync([(1, base, 4 * CHUNK)].into_iter());
+        let shown = |c: u64| live.views()[&1][0] >> c & 1 != 0;
+        // The title wrote into chunk 2: live, and without a view.
+        let written = base + 2 * CHUNK as usize + 5;
+        live.scan(&|at: usize, len: usize| Some(at <= written && written < at + len));
+        assert!(live.is_live(1, 2) && !shown(2));
+        // A command is given a range of chunk 1 in frame 3.
+        live.set_frame(3);
+        let before = live.generation();
+        assert!(live.mark(1, base, 4 * CHUNK, CHUNK + 7, 100));
+        assert!(shown(1) && live.generation() != before);
+        // Used again in frame 9: nothing changes but the time.
+        live.set_frame(9);
+        let before = live.generation();
+        assert!(!live.mark(1, base, 4 * CHUNK, CHUNK + 7, 100));
+        assert_eq!((live.expire(), live.generation()), (0, before));
+        // Ten frames on it still has its view, eleven on it does not.
+        live.set_frame(19);
+        assert_eq!(live.expire(), 0);
+        live.set_frame(20);
+        assert_eq!(live.expire(), 1);
+        assert!(!shown(1) && live.generation() != before && live.is_live(1, 1));
+        // The next command that is given it brings the view back.
+        assert!(live.mark(1, base, 4 * CHUNK, CHUNK, 1));
+        let c = live.census();
+        assert!(shown(1));
+        assert_eq!((c.shown, c.dropped, c.again), (1, 1, 1));
+        // Without a limit nothing is taken away, and without views by use the scan's finds show.
+        let ever = Live::new(CHUNK, false).by_use(0);
+        ever.mark(1, base, 4 * CHUNK, 0, 1);
+        ever.set_frame(1_000_000);
+        assert_eq!(ever.expire(), 0);
+        assert_eq!(ever.views()[&1][0], 1);
+        assert_eq!(live.snapshot()[&1][0] & 0b110, 0b110);
     }
 
     #[test]

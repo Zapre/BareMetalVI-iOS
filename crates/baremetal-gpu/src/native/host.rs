@@ -865,12 +865,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let window = pool_window_bytes();
         let live = (window != 0).then(|| {
             let all = baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "all");
-            let live = Arc::new(super::live::Live::new(pair_chunk(), all));
+            let by_use = pairs_asked("commands");
+            let idle = baremetal_core::switches::POOL_PAIRS_IDLE.var().ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+            let live = super::live::Live::new(pair_chunk(), all);
+            let live = Arc::new(if by_use { live.by_use(idle) } else { live });
             tracing::info!(
                 window_mib = window >> 20,
                 chunk_mib = pair_chunk() >> 20,
                 every_chunk = all,
                 only_mapped_for_the_gpu = graphics_pairs(),
+                only_given_to_commands = live.uses(),
+                idle_frames = idle,
                 "title pools are shown to the GPU by window, and to shaders that compute addresses by chunk (BAREMETAL_POOL_WINDOW_MB, BAREMETAL_POOL_CHUNK_MB, BAREMETAL_POOL_PAIRS)"
             );
             #[cfg(target_vendor = "apple")]
@@ -4891,7 +4896,56 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
     /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
+    /// With views by use (`BAREMETAL_POOL_PAIRS=commands`): once a frame, what commands marked
+    /// is forgotten so that each use is seen again, and chunks idle past the limit lose their
+    /// views ([`super::live::Live::expire`]).
+    fn tick_live(&self) {
+        if let Some(live) = self.live.as_ref().filter(|l| l.uses())
+            && live.set_frame(crate::frame::current())
+        {
+            self.marked.borrow_mut().clear();
+            live.expire();
+        }
+    }
+
+    /// With views by use: frees the pairs over chunks that have no view any more and puts the
+    /// null view in their heap entries at once, so that no heap goes on naming the chunks'
+    /// buffers (as for a released pool, `released_pools`).
+    fn free_idle_pairs(&self) {
+        let Some(live) = self.live.as_ref().filter(|l| l.uses()) else { return };
+        self.tick_live();
+        let views = live.views();
+        let shown = |pool: usize, c: u64| {
+            views.get(&pool).is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
+        };
+        let (freed, contract_heap) = {
+            let mut c = self.contract.borrow_mut();
+            let freed = c.pairs.release_where(|k, first, last| (first..=last).any(|chunk| shown(k.pool, chunk)));
+            (freed, c.heap.clone())
+        };
+        if freed.is_empty() {
+            return;
+        }
+        let Ok(null) = self.null_view() else { return };
+        let clear_pairs = |heap: &NativeHeap<B>| {
+            let have = heap.pairs.get().1;
+            for &n in freed.iter().filter(|&&n| (n as usize) < have) {
+                let index = addr::pair_index(heap.count as u32, n) as usize;
+                for i in [index, index + 1] {
+                    self.backend.write_buffer(&heap.heap, i, &null.buf, null.ptr().cast_const(), 0);
+                }
+            }
+        };
+        for heap in self.heaps.borrow().iter() {
+            clear_pairs(heap);
+        }
+        if let Some(heap) = &contract_heap {
+            clear_pairs(heap);
+        }
+    }
+
     pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+        self.tick_live();
         if !addr::fits(heap.count) {
             return Err(format!(
                 "a resource heap of {} entries has no room for title memory views",
@@ -4906,6 +4960,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_vendor = "apple")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
         let (generation, maps) = self.mapping_list();
+        self.free_idle_pairs();
         let mut c = self.contract.borrow_mut();
         // With chunks: a view only where a chunk holds data. What is live is read once, with the
         // stamp taken before it: a chunk that becomes live meanwhile makes this table stale.
@@ -4918,7 +4973,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.marked.borrow_mut().retain(|k| !anew.contains(&k.0));
             }
             let stamp = self.table_stamp(generation);
-            let bits = live.snapshot();
+            let bits = live.views();
             live.note_table();
             let is_live = |pool: usize, chunk: u64| {
                 bits.get(&pool).is_none_or(|b| b.get((chunk / 64) as usize).is_some_and(|w| w >> (chunk % 64) & 1 != 0))
@@ -5090,6 +5145,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// ([`super::live`]). Nothing without windows.
     fn mark_live(&self, id: usize, base: usize, len: usize, from: usize, size: usize) {
         let Some(live) = &self.live else { return };
+        self.tick_live();
         let chunk = live.chunk() as usize;
         if from >= len {
             return;
@@ -7784,7 +7840,13 @@ pub(super) mod mirror_tests;
 /// get views only of memory the title mapped for the GPU ([`super::cpu_kind::gpu_access`]).
 fn graphics_pairs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "graphics"))
+    *ON.get_or_init(|| pairs_asked("graphics"))
+}
+
+/// Whether `BAREMETAL_POOL_PAIRS` names `what` (its values can be joined by commas:
+/// `graphics,commands`).
+fn pairs_asked(what: &str) -> bool {
+    baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.split(',').any(|w| w.trim() == what))
 }
 
 fn pair_chunk() -> u64 {
