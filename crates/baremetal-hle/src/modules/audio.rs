@@ -140,7 +140,10 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
     let mut heap = lock(&HEAP);
     let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-    let mapping = (layout.size() >= MAPPED_FROM && layout.align() > 16).then(|| map_block(layout)).flatten();
+    // `BAREMETAL_LAZY_BLOCKS=0`: from the host heap, as it was.
+    let mapping = (layout.size() >= MAPPED_FROM && layout.align() > 16 && baremetal_core::switches::LAZY_BLOCKS.on())
+        .then(|| map_block(layout))
+        .flatten();
     let (ptr, mapped) = match mapping {
         Some((ptr, mapping)) => (ptr, Some(mapping)),
         // SAFETY: non-zero size.

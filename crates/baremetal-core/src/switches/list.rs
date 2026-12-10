@@ -19,6 +19,8 @@ super::switches! {
         "Logs the memory footprint and (iOS) what is left before the limit every N seconds and at boot milestones; 0 = off";
     GAME_DIR: String = "unset", Host, Stable, Value,
         "Folder of the user's dump of the title";
+    LAZY_BLOCKS: Bool = "on", Host, KillSwitch, UnlessZero,
+        "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,

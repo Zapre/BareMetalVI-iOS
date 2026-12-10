@@ -117,8 +117,8 @@ struct ThreadTeb {
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
     /// Initial TLS blocks.
     blocks: Vec<(*mut u8, Layout)>,
-    /// The guest stack and the emergency stack: mappings of their own ([`map_zeroed`]).
-    stacks: [(*mut u8, usize); 2],
+    /// The guest stack and the emergency stack ([`zeroed`]).
+    stacks: [Zeroed; 2],
 }
 
 impl ThreadTeb {
@@ -128,7 +128,8 @@ impl ThreadTeb {
         // SAFETY: a non-zero layout.
         let teb = unsafe { alloc_zeroed(layout) };
         assert!(!teb.is_null(), "out of memory for a TEB");
-        let emergency_stack = map_zeroed(EMERGENCY_STACK_SIZE, "an SEH emergency stack");
+        let emergency = zeroed(EMERGENCY_STACK_SIZE, "an SEH emergency stack");
+        let emergency_stack = emergency.at;
         let tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]> =
             Box::new(std::array::from_fn(|_| AtomicUsize::new(0)));
         let mut blocks = Vec::new();
@@ -138,8 +139,8 @@ impl ThreadTeb {
             tls_array[i].store(block as usize, Ordering::Relaxed);
             blocks.push((block, layout));
         }
-        let guest_stack = map_zeroed(GUEST_STACK, "a guest stack");
-        let (top, size) = (guest_stack as usize + GUEST_STACK, GUEST_STACK);
+        let guest = zeroed(GUEST_STACK, "a guest stack");
+        let (top, size) = (guest.at as usize + GUEST_STACK, GUEST_STACK);
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -168,7 +169,7 @@ impl ThreadTeb {
             teb,
             tls_array,
             blocks,
-            stacks: [(guest_stack, GUEST_STACK), (emergency_stack, EMERGENCY_STACK_SIZE)],
+            stacks: [guest, emergency],
         }
     }
 }
@@ -192,9 +193,15 @@ impl Drop for ThreadTeb {
             // SAFETY: allocated in `new` with this layout.
             unsafe { dealloc(block, layout) };
         }
-        for (stack, len) in self.stacks {
-            // SAFETY: mapped in `new` with this length; the thread that ran on them has ended.
-            let _ = unsafe { baremetal_platform::mem::release(stack, len) };
+        for stack in &self.stacks {
+            // SAFETY: made in `new` this way and with this length; the thread that ran on it has ended.
+            unsafe {
+                if stack.mapped {
+                    let _ = baremetal_platform::mem::release(stack.at, stack.len);
+                } else {
+                    dealloc(stack.at, stack_layout(stack.len));
+                }
+            }
         }
         let layout = Layout::from_size_align(TEB_SIZE, 0x1000).expect("layout");
         // SAFETY: allocated in `new`.
@@ -238,19 +245,36 @@ pub fn tls_slots() -> *mut usize {
 /// Lifted code uses a separate stack, owned by the thread along with its TEB.
 const GUEST_STACK: usize = 16 << 20;
 
-/// `len` bytes of zeroed memory in a mapping of its own, whose pages cost nothing until they are
+/// Zeroed memory of a thread: where it is, and whether it is a mapping of its own or a heap block.
+struct Zeroed {
+    at: *mut u8,
+    len: usize,
+    mapped: bool,
+}
+
+fn stack_layout(len: usize) -> Layout {
+    Layout::from_size_align(len, 0x4000).expect("stack layout")
+}
+
+/// `len` bytes of zeroed memory: a mapping of its own, whose pages cost nothing until they are
 /// written.
 ///
-/// Not the heap: a zeroed block aligned past 16 bytes is written over whole there (`alloc_zeroed`
-/// can only use `calloc` up to that alignment), so every thread's 16 MiB guest stack counted in
-/// full in the footprint from its first instruction, about 0.9 GiB for the 59 threads of a title
-/// in its world.
-fn map_zeroed(len: usize, what: &str) -> *mut u8 {
-    // SAFETY: a fresh mapping wherever the system has room.
-    match unsafe { baremetal_platform::mem::alloc(None, len, baremetal_platform::mem::Protect::READ_WRITE) } {
-        Ok(at) => at,
-        Err(error) => panic!("out of memory for {what}: {error}"),
+/// Not the heap, unless `BAREMETAL_LAZY_BLOCKS=0` asks for it as it was: a zeroed block aligned past
+/// 16 bytes is written over whole there (`alloc_zeroed` can only use `calloc` up to that alignment),
+/// so every thread's 16 MiB guest stack counted in full in the footprint from its first instruction,
+/// 928 MiB for the 58 threads of a title in its world.
+fn zeroed(len: usize, what: &str) -> Zeroed {
+    if baremetal_core::switches::LAZY_BLOCKS.on() {
+        // SAFETY: a fresh mapping wherever the system has room.
+        match unsafe { baremetal_platform::mem::alloc(None, len, baremetal_platform::mem::Protect::READ_WRITE) } {
+            Ok(at) => return Zeroed { at, len, mapped: true },
+            Err(error) => tracing::warn!(%error, len, "no mapping for {what}: it comes from the host heap"),
+        }
     }
+    // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
+    let at = unsafe { alloc_zeroed(stack_layout(len)) };
+    assert!(!at.is_null(), "out of memory for {what}");
+    Zeroed { at, len, mapped: false }
 }
 
 #[cfg(test)]
