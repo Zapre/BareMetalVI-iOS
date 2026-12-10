@@ -286,6 +286,11 @@ pub fn asked_stream_pool() -> Option<u64> {
     if pool.is_none() {
         eprintln!("baremetal: BAREMETAL_STREAM_POOL_MIB={spec}: expected a number of MiB from 256 to 16384");
     }
+    // Measured with the title as a Series S on a PC (2026-12-11): a new story loaded at 1,792 MiB and never
+    // did at 1,536 MiB.
+    if pool.is_some_and(|p| p < 1792 << 20) {
+        eprintln!("baremetal: BAREMETAL_STREAM_POOL_MIB={spec}: under 1792 a new story's load did not end on a PC; used as asked");
+    }
     pool
 }
 
