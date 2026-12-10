@@ -148,6 +148,31 @@ pub enum RangeError {
     Link(String),
 }
 
+/// The PC's answer to a convert request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Converted {
+    /// The library: its size, and its first bytes (all of it when `head.len() == size`).
+    Library { size: u64, head: Vec<u8> },
+    /// The PC's converter cannot convert this one, and why.
+    Cannot(String),
+}
+
+/// What a failed convert request means: a refusal that asking again will not change, or a fault
+/// (of the link, or of the PC's server on its own account) that it may.
+fn convert_error(e: String) -> RangeError {
+    match e.as_str() {
+        "the PC answered 404" => RangeError::Refused(
+            "the PC converts no shader libraries (its server runs without --convert-cache), or has no such library"
+                .into(),
+        ),
+        "the PC answered 400" | "the PC answered 413" | "the PC answered 416" => {
+            RangeError::Refused("the PC refused the request as malformed".into())
+        }
+        _ if e.starts_with("the PC refused the app's key") => RangeError::Refused(e),
+        _ => RangeError::Link(e),
+    }
+}
+
 /// How a failed connection attempt's message starts (`crate::miss` reads it to stop asking a PC
 /// that is not there).
 pub const NO_ANSWER: &str = "the PC does not answer";
@@ -425,6 +450,63 @@ impl Link {
                 _ if e.starts_with("the PC refused the app's key") => RangeError::Refused(e),
                 _ => RangeError::Link(e),
             }),
+        }
+    }
+
+    /// Asks the PC for the shader library of `key` (64 hex digits), sending the miss: its record
+    /// text and the DXIL it is converted from. The PC answers with the library it has or converts
+    /// one (`tools/ios/transfer_server.py --convert-cache`). See `crate::miss`.
+    pub fn convert(
+        &mut self,
+        key: &str,
+        record: &str,
+        dxil: &[u8],
+    ) -> Result<Converted, RangeError> {
+        if 4 + record.len() + dxil.len() > CHUNK * 2 {
+            return Err(RangeError::Refused(
+                "the miss is larger than one request may be (8 MiB)".into(),
+            ));
+        }
+        let mut body = Vec::with_capacity(4 + record.len() + dxil.len());
+        body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        body.extend_from_slice(record.as_bytes());
+        body.extend_from_slice(dxil);
+        let path = format!("/v1/convert?key={}", percent(key));
+        let answer = self
+            .request("POST", &path, Some(&body))
+            .map_err(convert_error)?;
+        match answer.split_first() {
+            Some((0, rest)) if rest.len() >= 8 => {
+                let (size, head) = rest.split_at(8);
+                let size = u64::from_le_bytes(size.try_into().unwrap_or_default());
+                if head.len() as u64 > size {
+                    return Err(RangeError::Link(
+                        "the PC's answer is longer than the library it describes".into(),
+                    ));
+                }
+                Ok(Converted::Library {
+                    size,
+                    head: head.to_vec(),
+                })
+            }
+            Some((1, why)) => Ok(Converted::Cannot(String::from_utf8_lossy(why).into_owned())),
+            _ => Err(RangeError::Link(
+                "the PC's answer to a convert request is not one this app knows".into(),
+            )),
+        }
+    }
+
+    /// Bytes `[offset, offset + len)` of the converted library of `key` (what `convert`'s answer
+    /// did not carry).
+    pub fn converted(&mut self, key: &str, offset: u64, len: u32) -> Result<Vec<u8>, RangeError> {
+        let path = format!("/v1/converted?key={}&o={offset}&n={len}", percent(key));
+        match self.request("GET", &path, None) {
+            Ok(bytes) if bytes.len() == len as usize => Ok(bytes),
+            Ok(bytes) => Err(RangeError::Link(format!(
+                "the PC sent {} bytes where {len} were asked for",
+                bytes.len()
+            ))),
+            Err(e) => Err(convert_error(e)),
         }
     }
 

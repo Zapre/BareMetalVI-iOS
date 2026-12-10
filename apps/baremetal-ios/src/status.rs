@@ -62,8 +62,13 @@ pub fn text() -> String {
         (fetched, _, 0) => format!("   misses fetched {fetched}"),
         (fetched, _, failed) => format!("   misses fetched {fetched}, NOT {failed}"),
     };
+    // Shader libraries the cache lacked that the PC converted and sent.
+    let shaders = match crate::miss::libraries() {
+        0 => String::new(),
+        n => format!("   shaders fetched {n}"),
+    };
     format!(
-        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}{misses}"
+        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}{misses}{shaders}"
     )
 }
 

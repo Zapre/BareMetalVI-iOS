@@ -32,6 +32,9 @@ Protocol (version 1), all over HTTP/1.1:
   GET  /v1/range?a=<archive>&o=<offset>&n=<length>   -> those bytes of one of the title's ORIGINAL
                                              files (only with --originals DIR; see below)
   GET  /v1/hello?quiet=1                   -> as hello, without a line here (keeps a connection warm)
+  POST /v1/convert?key=<64 hex>            -> a shader library the phone lacks, converted here (only with
+                                             --convert-cache; see below)
+  GET  /v1/converted?key=<64 hex>&o=<offset>&n=<length>   -> more bytes of that library
 
 `--originals DIR` names the folder of the title's original files. The packs on the phone are sparse:
 they hold what recorded runs read. When the title reads something else, the app asks for exactly
@@ -41,6 +44,19 @@ confined to DIR: a name with "..", a drive, a backslash or an absolute path is r
 anything that resolves outside DIR. Every request is written to <uploads>\miss-requests.log
 (time, phone, archive, offset, length, outcome), so the PC has the list of what the pack lacks even
 if the phone dies. Without the option the request answers 404.
+
+`--convert-cache DIR --prebake EXE --converter DLL`: shader libraries converted on request. The title on
+the phone meets a shader whose Metal library is not in its cache; the app sends the miss (/v1/convert,
+body: 4-byte little-endian length, the miss record's text of that length, then the DXIL). If DIR\<key>
+exists it is the answer. Otherwise the server writes DIR\missing\<key>.txt and <key>.dxil, runs
+`EXE --misses DIR --only <key> --converter DLL` (no shell; nothing of the request but the checked key is
+on the command line; one run at a time) and answers with DIR\<key>. The answer's first byte says which:
+0, then the file's size (8 bytes, little-endian) and its first 64 KiB at most (the app fetches the rest
+with /v1/converted, several pieces at once); 1, then the reason, when EXE says it cannot convert this
+one (exit code 3: the last line it wrote). Anything else (another exit code, no output file, 60 s
+without an end) is status 500: a fault here, and the app may ask again. Each request is a line of
+<uploads>\convert-requests.log. DIR is usually also mapped as library-cache, so a later sync carries what
+was converted; `--exclude-dir missing` keeps the misses themselves out of what is served.
 
 Needs the `cryptography` package (pip install cryptography).
 """
@@ -64,6 +80,8 @@ DEFAULT_UPLOADS = Path(r"D:\port\ios\device-logs")
 DEFAULT_PORT = 8765
 CHUNK_MAX = 8 << 20
 SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SHADER_KEY = re.compile(r"^[0-9a-f]{64}$")
+CONVERT_HEAD = 64 << 10
 TAILSCALE = r"C:\Program Files\Tailscale\tailscale.exe"
 
 
@@ -101,8 +119,9 @@ def safe_relative(name: str) -> bool:
 class Tree:
     """The files on offer, with their hashes (cached by size and modification time)."""
 
-    def __init__(self, maps, files, cache: Path, exclude=()):
+    def __init__(self, maps, files, cache: Path, exclude=(), exclude_dirs=()):
         self.maps, self.files, self.cache_path, self.exclude = maps, files, cache, tuple(exclude)
+        self.exclude_dirs = frozenset(exclude_dirs)
         self.lock = threading.Lock()
         try:
             self.cache = json.loads(cache.read_text())
@@ -117,9 +136,11 @@ class Tree:
             for path in sorted(root.rglob("*")):
                 # Unfinished files and build logs stay here. A pack marker (<pack>.gpk.done) is served:
                 # the packed-data reader takes a pack only when its marker is beside it.
+                inside = path.relative_to(root)
                 if path.is_file() and not path.name.endswith((".part", ".log")) \
-                        and not any(fnmatch.fnmatch(path.name, pattern) for pattern in self.exclude):
-                    found[f"{name}/{path.relative_to(root).as_posix()}"] = path
+                        and not any(fnmatch.fnmatch(path.name, pattern) for pattern in self.exclude) \
+                        and self.exclude_dirs.isdisjoint(inside.parts[:-1]):
+                    found[f"{name}/{inside.as_posix()}"] = path
         for name, path in self.files:
             if path.is_file():
                 found[name] = path
@@ -199,7 +220,63 @@ class Originals:
             print(f"{time.strftime('%H:%M:%S')} range {count}: {archive} at {offset}, {length} bytes: {outcome}")
 
 
-def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, originals=None):
+class Converter:
+    """Shader libraries converted for the phone on request (see --convert-cache)."""
+
+    def __init__(self, cache: Path, prebake: Path, dll: Path, log: Path):
+        self.cache, self.prebake, self.dll, self.log_path = cache.resolve(), prebake, dll, log
+        self.lock, self.log_lock, self.count = threading.Lock(), threading.Lock(), 0
+
+    def library(self, key: str):
+        """The converted library of `key`, or None. `key` is checked by the caller."""
+        path = self.cache / key
+        return path if path.is_file() else None
+
+    def convert(self, key: str, record: bytes, dxil: bytes):
+        """(0, path): the library is there; (1, text): it cannot be converted; (2, text): a fault here."""
+        with self.lock:
+            out = self.library(key)
+            if out is not None:
+                return 0, out, "already there"
+            started = time.monotonic()
+            missing = self.cache / "missing"
+            try:
+                missing.mkdir(exist_ok=True)
+                for ext, data in ((".txt", record), (".dxil", dxil)):
+                    part = missing / f"{key}{ext}.part"
+                    part.write_bytes(data)
+                    os.replace(part, missing / f"{key}{ext}")
+                done = subprocess.run(
+                    [str(self.prebake), "--misses", str(self.cache), "--only", key, "--converter", str(self.dll)],
+                    capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return 2, None, f"{type(e).__name__}: {e}"
+            said = [line.strip() for line in done.stderr.splitlines() if line.strip()] \
+                or [line.strip() for line in done.stdout.splitlines() if line.strip()]
+            last = said[-1][:400] if said else ""
+            out = self.library(key)
+            if done.returncode == 0 and out is not None:
+                return 0, out, f"converted in {time.monotonic() - started:.2f} s"
+            if done.returncode == 3:
+                return 1, None, last or "the converter gave no reason"
+            return 2, None, f"exit code {done.returncode}" + (", no output file" if done.returncode == 0 else "") + f": {last}"
+
+    def note(self, client: str, key: str, outcome: str):
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {client} {key} {outcome}\n"
+        with self.log_lock:
+            self.count += 1
+            count = self.count
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError as e:
+                print(f"  cannot write {self.log_path}: {e}")
+        if count <= 20 or count % 100 == 0 or not outcome.startswith(("converted", "already")):
+            print(f"{time.strftime('%H:%M:%S')} convert {count}: {key[:16]}: {outcome}")
+
+
+def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, originals=None, converter=None):
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
     aead = ChaCha20Poly1305(enc_key)
@@ -296,6 +373,21 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
                 outcome = {200: "ok", 404: "refused (no such file in the folder)", 416: "refused (past the end of the file)"}[status]
                 originals.note(client, archive if status != 404 else repr(archive[:200]), offset, length, outcome)
                 return self.reply(status, data)
+            if url.path == "/v1/converted" and converter is not None:
+                key = q.get("key", "")
+                try:
+                    offset, length = int(q["o"]), int(q["n"])
+                except (KeyError, ValueError):
+                    return self.reply(400)
+                path = converter.library(key) if SHADER_KEY.match(key) else None
+                if path is None:
+                    return self.reply(404)
+                if offset < 0 or not 0 < length <= CHUNK_MAX:
+                    return self.reply(400)
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    data = f.read(length)
+                return self.reply(200, data) if len(data) == length else self.reply(416)
             self.reply(404)
 
         def do_POST(self):
@@ -307,13 +399,33 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
                 length = int(self.headers.get("Content-Length", "-1"))
             except ValueError:
                 length = -1
-            if url.path != "/v1/upload" or not 12 + 16 <= length <= CHUNK_MAX + 64:
-                return self.reply(400)
+            convert = url.path == "/v1/convert" and converter is not None
+            if not (url.path == "/v1/upload" or convert) or not 12 + 16 <= length <= CHUNK_MAX + 64:
+                return self.reply(400 if 0 <= length <= CHUNK_MAX + 64 else 413)
             body = self.rfile.read(length)
             try:
                 plain = aead.decrypt(body[:12], body[12:], b"req:" + self.path.encode())
             except InvalidTag:
                 return self.reply(403)
+            if convert:
+                key, client = q.get("key", ""), self.client_address[0]
+                text = int.from_bytes(plain[:4], "little") if len(plain) >= 4 else -1
+                if not SHADER_KEY.match(key) or not 0 <= text <= len(plain) - 4 or len(plain) == 4 + text:
+                    converter.note(client, repr(key[:80]), "refused (bad request)")
+                    return self.reply(400)
+                what, path, said = converter.convert(key, plain[4:4 + text], plain[4 + text:])
+                if what == 0:
+                    with open(path, "rb") as f:
+                        size = f.seek(0, 2)
+                        f.seek(0)
+                        head = f.read(CONVERT_HEAD)
+                    converter.note(client, key, f"{said} ({size} bytes)")
+                    return self.reply(200, b"\x00" + size.to_bytes(8, "little") + head)
+                if what == 1:
+                    converter.note(client, key, f"cannot be converted: {said}")
+                    return self.reply(200, b"\x01" + said.encode())
+                converter.note(client, key, f"FAULT: {said}")
+                return self.reply(500)
             build, run, name = q.get("build", ""), q.get("run", ""), q.get("name", "")
             try:
                 offset = int(q.get("o", "0"))
@@ -338,6 +450,14 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    """A phone that drops a connection (the app closed, the link went) is no fault to print a trace for."""
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--key", type=Path, default=DEFAULT_KEY)
@@ -348,6 +468,13 @@ def main():
     ap.add_argument("--file", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                     help="file names (shell pattern) to leave out of mapped folders; *.part and *.log always are")
+    ap.add_argument("--exclude-dir", action="append", default=[], metavar="NAME",
+                    help="folders of this name inside mapped folders are not served (e.g. missing)")
+    ap.add_argument("--convert-cache", type=Path, default=None, metavar="DIR",
+                    help="the shader library cache: the app may ask for a library it lacks, converted here on request "
+                         "(needs --prebake and --converter)")
+    ap.add_argument("--prebake", type=Path, default=None, metavar="EXE", help="the converter program (prebake)")
+    ap.add_argument("--converter", type=Path, default=None, metavar="DLL", help="the Metal shader converter library")
     ap.add_argument("--uploads", type=Path, default=DEFAULT_UPLOADS)
     ap.add_argument("--originals", type=Path, default=None, metavar="DIR",
                     help="the folder of the title's original files: the app may read ranges of them (read-only, "
@@ -378,7 +505,7 @@ def main():
             sys.exit(f"--file {item}: expected NAME=PATH of an existing file")
         files.append((name, Path(src)))
     print("hashing the files on offer (cached after the first time)...")
-    tree = Tree(maps, files, a.key.parent / "manifest-cache.json", a.exclude)
+    tree = Tree(maps, files, a.key.parent / "manifest-cache.json", a.exclude, a.exclude_dir)
     print(f"manifest {tree.id}: {len(tree.entries)} files, {sum(e[1] for e in tree.entries) >> 20} MB")
     a.uploads.mkdir(parents=True, exist_ok=True)
     originals = None
@@ -388,7 +515,19 @@ def main():
         originals = Originals(a.originals, a.uploads / "miss-requests.log")
         print(f"ranges of the original files under {originals.root} are served on request (read-only); "
               f"requests are listed in {originals.log_path}")
-    server = ThreadingHTTPServer((bind, a.port), make_handler(tree, token, enc_key, a.uploads, originals))
+    converter = None
+    if a.convert_cache is not None:
+        if not a.convert_cache.is_dir():
+            sys.exit(f"--convert-cache {a.convert_cache}: not a folder")
+        if a.prebake is None or a.converter is None:
+            sys.exit("--convert-cache needs --prebake EXE and --converter DLL")
+        converter = Converter(a.convert_cache, a.prebake, a.converter, a.uploads / "convert-requests.log")
+        for what, path in (("--prebake", a.prebake), ("--converter", a.converter)):
+            if not path.is_file():
+                print(f"  NOTE: {what} {path} is not there now; a convert request fails until it is")
+        print(f"shader libraries missing from {converter.cache} are converted on request; "
+              f"requests are listed in {converter.log_path}")
+    server = Server((bind, a.port), make_handler(tree, token, enc_key, a.uploads, originals, converter))
     print(f"listening on {bind}:{a.port} (tailnet only); uploads go to {a.uploads}; Ctrl+C stops")
     try:
         server.serve_forever()

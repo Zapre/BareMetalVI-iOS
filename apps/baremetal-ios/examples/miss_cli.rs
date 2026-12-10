@@ -7,6 +7,11 @@
 //! folder, forward slashes) `<times>` times over, `<at once>` side by side, and prints one line per
 //! fetch and a SHA-256 of the bytes: never the bytes themselves. With `<original file>` in
 //! `MISS_CHECK`, the bytes are compared with that file's.
+//!
+//!     cargo run -p baremetal-ios --example miss_cli -- <key file> <host[:port]> convert <key> <record file> <dxil file>
+//!
+//! Asks for the shader library of a miss (`--convert-cache` on the server) and prints its size and
+//! hash; `MISS_CHECK=<library file>` compares the whole answer with that file.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -21,8 +26,59 @@ fn number(text: &str) -> Option<u64> {
     }
 }
 
+/// `miss_cli <key file> <host[:port]> convert <key> <record file> <dxil file>`: asks the PC for
+/// the shader library of a miss, as the Metal backend's live source does on the phone.
+fn convert(args: &[String]) -> ! {
+    let parsed = (|| {
+        let key = key_from_hex(&std::fs::read_to_string(args.first()?).ok()?)?;
+        let record = std::fs::read_to_string(args.get(4)?).ok()?;
+        let dxil = std::fs::read(args.get(5)?).ok()?;
+        Some((key, args.get(1)?, args.get(3)?, record, dxil))
+    })();
+    let Some((key, host, shader, record, dxil)) = parsed else {
+        eprintln!(
+            "usage: miss_cli <key file> <host[:port]> convert <key> <record file> <dxil file>"
+        );
+        std::process::exit(2);
+    };
+    let fetcher = Fetcher::new(
+        Link::new(&key, host, &[]),
+        CONNECTIONS,
+        Box::new(|line| println!("{line}")),
+    );
+    match fetcher.convert(shader, &record, &dxil) {
+        Ok(bytes) => {
+            let hash: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            println!("sha256 of the {} bytes: {hash}", bytes.len());
+            if let Ok(path) = std::env::var("MISS_CHECK") {
+                let same = std::fs::read(&path).is_ok_and(|want| want == bytes);
+                println!(
+                    "{}",
+                    if same {
+                        "equal to the file named in MISS_CHECK"
+                    } else {
+                        "THE BYTES DIFFER from the file named in MISS_CHECK"
+                    }
+                );
+                std::process::exit(i32::from(!same));
+            }
+            std::process::exit(0)
+        }
+        Err(e) => {
+            println!("{e:?}");
+            std::process::exit(1)
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.get(2).map(String::as_str) == Some("convert") {
+        convert(&args);
+    }
     let parsed = (|| {
         let key = key_from_hex(&std::fs::read_to_string(args.first()?).ok()?)?;
         let (offset, len) = (

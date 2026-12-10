@@ -201,13 +201,35 @@ them from the PC, and the reader keeps them beside the pack (`<pack>.gpk.more`) 
 - App: `miss source: the PC answers (N ms); ...` before the title starts, or `miss source: none,
   ...` and a miss fails as before. Four connections are opened ahead and kept warm, at most eight
   are used (`BAREMETAL_MISS_CONNECTIONS`), so a small miss is one round trip; a read above 64 KiB
-  travels in pieces side by side. A fetch gives up after 20 s (plus 2 s per piece); a PC that does
-  not answer a connection attempt is not asked again for 10 s, and reads fail at once meanwhile.
+  travels in pieces side by side. A fetch gives up after 20 s (plus 2 s per piece). A PC that is
+  away for a moment (its server restarted) is waited for inside that time, so the read does not
+  fail; once a fetch has waited it out, the PC is not asked again for 10 s and reads fail at once.
 - Log: `miss fetched: <archive>, offset 0x..., N bytes, M ms` or `miss NOT fetched: ..., after
   M ms: <why>`, one line each. The memory line on screen shows `misses fetched N` (and `NOT M`).
 - Test from the PC, with the phone's own client code:
   `cargo run -p baremetal-ios --example miss_cli -- <key file> <host> levels.rpf 0x1000 4096`
   (`MISS_CHECK=<original file>` compares the bytes; it prints a hash, never the bytes).
+
+### Shader libraries the phone lacks, converted on request
+
+The phone has no shader converter: it reads Metal libraries from `Documents/library-cache`, and a
+shader with no library there used to be refused until its miss was converted on the PC and synced.
+With the PC reachable at Boot the app is also the Metal backend's live source
+(`baremetal_metal::live_source::set_source`): the backend hands over the miss, the app sends it to
+the PC over the miss source's connections, and the PC answers with its cache file.
+
+- PC: `--convert-cache DIR --prebake EXE --converter DLL` (`serve.cmd` has them). `POST
+  /v1/convert?key=<64 hex>` carries the miss (record text and DXIL). If `DIR\<key>` exists it is
+  the answer; otherwise the server writes `DIR\missing\<key>.txt` and `.dxil` and runs `EXE --misses
+  DIR --only <key> --converter DLL`: no shell, one run at a time, nothing of the request on the
+  command line but the checked key. Each request is a line of `<uploads>\convert-requests.log`.
+  `--exclude-dir missing` keeps the misses out of what a sync fetches; the converted library is in
+  the served folder, so a later sync carries it too.
+- App: `shader library fetched: <key start>, N bytes, M ms` or `shader library NOT fetched: ...`,
+  one line each; the memory line on screen shows `shaders fetched N`. A library above 64 KiB has
+  its rest fetched in pieces side by side.
+- Test from the PC: `cargo run -p baremetal-ios --example miss_cli -- <key file> <host> convert
+  <key> <record file> <dxil file>` (`MISS_CHECK=<library file>` compares the answer).
 
 ## Signing
 
