@@ -275,7 +275,8 @@ fn log_heap() {
             live_mib = place.live_bytes >> 20,
             made = place.made,
             made_mib = place.made_bytes >> 20,
-            "footprint: heap owner (blocks of 128 KiB and more asked for at): {at}"
+            "footprint: heap owner (blocks of {} KiB and more asked for at): {at}",
+            crate::heap_watch::followed_from() >> 10
         );
     }
     if unplaced != 0 {
@@ -312,6 +313,11 @@ pub fn start() {
         let Some(seconds) = period() else {
             return;
         };
+        // `BAREMETAL_HEAP_OWNERS_KIB`: 1 MiB unless set; a lower size names more owners and walks more stacks.
+        if let Some(kib) = baremetal_core::switches::HEAP_OWNERS_KIB.var().ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            let from = crate::heap_watch::follow_from(kib.saturating_mul(1024));
+            tracing::info!(from_kib = from >> 10, "footprint: heap blocks are followed by the place that asked for them from this size");
+        }
         let spawned = std::thread::Builder::new()
             .name("footprint".into())
             .spawn(move || {

@@ -5,8 +5,10 @@
 //! system's, with counting in front; nothing changes elsewhere) and what it counts:
 //!
 //! - the live blocks of 128 KiB and more (what the system's allocator calls large), by size class;
-//! - for blocks of 128 KiB and more, where they were asked for: the return addresses of the call, so that a report
-//!   can name the functions, with the live bytes and the number of blocks made at each such place.
+//! - for blocks of 1 MiB and more, where they were asked for: the return addresses of the call, so that a report
+//!   can name the functions, with the live bytes and the number of blocks made at each such place. The size can
+//!   be lowered to 128 KiB for a run that has to name the smaller blocks' owners ([`follow_from`],
+//!   `BAREMETAL_HEAP_OWNERS_KIB`): each block followed costs a stack walk, so that is not the default.
 //!
 //! Memory that C code asks for (the lifted runtime, the system's frameworks, the title's C runtime heap) does not
 //! pass through here; the footprint line has the whole heap from the system, so the difference is theirs.
@@ -21,7 +23,20 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 /// Blocks counted by size class: from this size on.
 const LARGE: usize = 128 << 10;
 /// Blocks whose place of allocation is kept: from this size on.
-const SITED: usize = LARGE;
+static SITED: AtomicUsize = AtomicUsize::new(1 << 20);
+
+/// The size from which a block's place of allocation is kept, in bytes: 1 MiB until this is called, never under
+/// the smallest block counted (128 KiB). Blocks made before the call keep what they were made with.
+pub fn follow_from(bytes: usize) -> usize {
+    let bytes = bytes.max(LARGE);
+    SITED.store(bytes, Ordering::Relaxed);
+    bytes
+}
+
+/// [`follow_from`]'s size now.
+pub fn followed_from() -> usize {
+    SITED.load(Ordering::Relaxed)
+}
 /// The lower bounds of the size classes, in bytes.
 pub const CLASSES: [usize; 5] = [LARGE, 1 << 20, 4 << 20, 16 << 20, 64 << 20];
 /// Return addresses kept for a place, and how many of them (after the allocator's own) make its identity.
@@ -166,7 +181,7 @@ fn made(ptr: *mut u8, size: usize) {
     }
     CLASS_BLOCKS[class].fetch_add(1, Ordering::Relaxed);
     CLASS_BYTES[class].fetch_add(size as u64, Ordering::Relaxed);
-    if size >= SITED {
+    if size >= SITED.load(Ordering::Relaxed) {
         let site = site_of(&callers());
         let s = &SITE_TABLE[site];
         s.made.fetch_add(1, Ordering::Relaxed);
@@ -182,7 +197,7 @@ fn freed(ptr: *mut u8, size: usize) {
     let Some(class) = class_of(size) else { return };
     CLASS_BLOCKS[class].fetch_sub(1, Ordering::Relaxed);
     CLASS_BYTES[class].fetch_sub(size as u64, Ordering::Relaxed);
-    if size >= SITED
+    if size >= SITED.load(Ordering::Relaxed)
         && let Some(site) = forget(ptr as usize)
     {
         SITE_TABLE[site]

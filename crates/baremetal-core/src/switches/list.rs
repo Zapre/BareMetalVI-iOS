@@ -19,6 +19,8 @@ super::switches! {
         "Logs the memory footprint and (iOS) what is left before the limit every N seconds and at boot milestones; 0 = off";
     GAME_DIR: String = "unset", Host, Stable, Value,
         "Folder of the user's dump of the title";
+    HEAP_OWNERS_KIB: Int = "1024", Host, Diagnostic, Value,
+        "Host heap blocks from this many KiB are followed by who asked for them, a stack walk each; 128 names more owners";
     LAZY_BLOCKS: Bool = "on", Host, KillSwitch, UnlessZero,
         "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
     LOG: String = "default level", Host, Stable, Value,
