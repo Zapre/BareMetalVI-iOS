@@ -715,6 +715,9 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
     let mut done = pack.clone();
     done.push(".done");
     if !std::path::Path::new(&done).exists() {
+        if std::path::Path::new(&pack).exists() {
+            marker_missing(&pack);
+        }
         return None;
     }
     static OPEN: Mutex<Vec<(std::ffi::OsString, Arc<Pack<std::fs::File>>)>> = Mutex::new(Vec::new());
@@ -722,11 +725,50 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
     if let Some((_, p)) = open.iter().find(|(k, _)| *k == pack) {
         return Some(Ok(p.clone()));
     }
-    Some(std::fs::File::open(&pack).map_err(Error::Io).and_then(Pack::open).map(|p| {
-        let p = Arc::new(p);
-        open.push((pack, p.clone()));
-        p
-    }))
+    Some(
+        std::fs::File::open(&pack)
+            .map_err(Error::Io)
+            .and_then(|f| {
+                // A boot pack's marker records the pack's size: a pack of another size is not the one the marker
+                // was written for (cut short on the way, or one of the two is from another build).
+                let (len, said) = (f.metadata().map_err(Error::Io)?.len(), std::fs::read(&done).ok().and_then(|m| marker_pack_size(&m)));
+                match said {
+                    Some(n) if n != len => bad(format!("the pack is {len} bytes and its marker says {n}: one of the two is stale, or the pack was cut short on the way")),
+                    _ => Pack::open(f),
+                }
+            })
+            .map(|p| {
+                let p = Arc::new(p);
+                open.push((pack, p.clone()));
+                p
+            }),
+    )
+}
+
+/// Says, once per pack, that a pack is there without its marker and is therefore not used. The marker
+/// (`<pack>.done`) is the last thing the pack's builder writes, so a pack without one may be half built: the reader
+/// requires it on every host, the phone included, where the pack's whole file arrived but the builder's word that it
+/// was finished did not. To the title the file is then absent, which is why this is an error line and names the fix.
+fn marker_missing(pack: &std::ffi::OsStr) {
+    static SAID: Mutex<Vec<std::ffi::OsString>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|p| p == pack) {
+        return;
+    }
+    said.push(pack.to_owned());
+    tracing::error!(
+        pack = %std::path::Path::new(pack).display(),
+        "pack present WITHOUT its marker: NOT used, and the title is told its file is absent. Copy <pack>.done beside the pack (the builder writes it last; a transfer that leaves *.done files out loses it)"
+    );
+}
+
+/// The pack size a marker records (`"pack": <bytes>`, what `bootpack.py` writes); `None` for the other markers
+/// (empty files, or JSON without that field).
+fn marker_pack_size(marker: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(marker).ok()?;
+    let rest = text[text.find("\"pack\"")? + 6..].trim_start().strip_prefix(':')?.trim_start();
+    let digits = &rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())];
+    digits.parse().ok()
 }
 
 impl Pack<std::fs::File> {
@@ -739,6 +781,15 @@ impl Pack<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marker_gives_the_pack_size_only_when_it_records_one() {
+        assert_eq!(marker_pack_size(br#"{"boot": true, "original": 4407626384, "kept": 147748799, "pack": 136505820, "entries": 4092}"#), Some(136505820));
+        assert_eq!(marker_pack_size(br#"{"pack":7}"#), Some(7));
+        assert_eq!(marker_pack_size(b""), None);
+        assert_eq!(marker_pack_size(br#"{"out_size": 168927338, "post": null}"#), None);
+        assert_eq!(marker_pack_size(br#"{"pack": "x"}"#), None);
+    }
 
     fn fnv(b: &[u8]) -> u64 {
         b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3))
