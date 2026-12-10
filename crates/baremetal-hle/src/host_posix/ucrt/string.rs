@@ -23,6 +23,11 @@ pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
     unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
     #[cfg(target_vendor = "apple")]
     baremetal_gpu::native::note_texture_copy(dst as usize, n);
+    // `BAREMETAL_UI_SIZE`: the title's graphics init copies its device configuration with this call.
+    #[cfg(target_vendor = "apple")]
+    if n == crate::modules::ui_size::CONFIG_LEN {
+        crate::modules::ui_size::config_copied(dst);
+    }
     dst
 }
 

@@ -35,6 +35,8 @@ super::switches! {
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
+    UI_SIZE: String = "the title's", Host, Experimental, Value,
+        "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 

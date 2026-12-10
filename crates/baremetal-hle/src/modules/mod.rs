@@ -26,6 +26,8 @@ pub mod speech;
 pub mod storage;
 #[cfg(target_vendor = "apple")]
 pub mod stream_budget;
+#[cfg(target_vendor = "apple")]
+pub mod ui_size;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
