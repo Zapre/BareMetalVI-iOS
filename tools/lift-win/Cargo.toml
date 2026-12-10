@@ -1,0 +1,23 @@
+# `lift_input` for hosts that cannot build apps/baremetal (Windows): the patched copy of the title's
+# executable that the lift is made from. See src/main.rs. Not a workspace member; build with
+# `cargo build --release --manifest-path tools/lift-win/Cargo.toml` (lift_win.py does).
+[package]
+name = "lift-input"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "lift_input"
+path = "src/main.rs"
+
+[dependencies]
+baremetal-core = { path = "../../crates/baremetal-core" }
+baremetal-pe = { path = "../../crates/baremetal-pe" }
+baremetal-loader = { path = "../../crates/baremetal-loader" }
+baremetal-game = { path = "../../crates/baremetal-game" }
+anyhow = "1"
+blake3 = "1"
+
+[workspace]

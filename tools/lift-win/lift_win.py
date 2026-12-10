@@ -1,0 +1,252 @@
+r"""Lift the title on a Windows PC and build the lifted code for arm64 iOS, with no Mac and no Apple SDK.
+The Windows counterpart of tools/macos/lift-all.sh (docs/recompiler.md, "Running the lifted title"):
+
+    <lift>/input/<name>.exe        the main executable with the load-time patches applied (lift_input)
+    <lift>/<stem>/tu_*.c table.c   baremetal-recomp lift-split, one folder per image
+    <lift>/rt/librt.dylib          the runtime (rt_host.c, -DRT_MULTI)
+    <lift>/<stem>/lib<stem>.dylib  each image, linked against librt.dylib
+    <lift>/build.json              per-unit CPU time and object size, sizes of every dylib
+
+    python tools/lift-win/lift_win.py <game folder> <lift dir> [--jobs N] [--only stem,stem] [--steps a,b]
+                                      [--sample K] [--mcpu apple-m1] [--target arm64-apple-ios17.0]
+
+--steps   any of: tools,input,lift,runtime,compile,link (default: all, in that order)
+--sample  compile only every K-th unit of each image (to measure; no link)
+--jobs    parallel clang processes (default 4: this PC is shared)
+
+Compiler and linker: clang and ld64.lld from D:\port\ios\toolchain (LLVM 19.1.7, override with LIFT_LLVM).
+C library declarations: crates/baremetal-recomp/ios-sdkless/include. System symbols are bound through a
+generated libSystem.tbd that lists exactly what the objects import.
+
+The lift folder holds code made from the game: keep it outside the repository and the game folder
+(D:\port\bmvi-lift\lift); the script refuses anything else. The display switches baked into the main
+executable are BAREMETAL_OUTPUT (default 1280x720), BAREMETAL_UPSCALER (default 6) and
+BAREMETAL_RENDER_SCALE, as in lift-all.sh; they are recorded in <lift>/.settings.
+"""
+import argparse, concurrent.futures as cf, ctypes, json, os, subprocess, sys, time
+from ctypes import wintypes
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+LLVM = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin'))
+CLANG, LLD, NM = LLVM / 'clang.exe', LLVM / 'ld64.lld.exe', LLVM / 'llvm-nm.exe'
+RUNTIME_SRC = ROOT / 'crates' / 'baremetal-recomp' / 'src'
+SDKLESS = ROOT / 'crates' / 'baremetal-recomp' / 'ios-sdkless' / 'include'
+TARGET_DIR = Path(os.environ.get('CARGO_TARGET_DIR', r'D:\port\bmvi-lift\cargo-target'))
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def cpu_seconds(p):
+    c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+    if not ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(p._handle)), *(ctypes.byref(x) for x in (c, e, k, u))):
+        return 0.0
+    f = lambda t: ((t.dwHighDateTime << 32) | t.dwLowDateTime) / 1e7
+    return f(k) + f(u)
+
+
+def run(cmd, **kw):
+    """Runs a tool; returns (returncode, wall seconds, cpu seconds, output tail)."""
+    t = time.perf_counter()
+    p = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
+    out, _ = p.communicate()
+    return p.returncode, time.perf_counter() - t, cpu_seconds(p), out[-4000:]
+
+
+def must(cmd, **kw):
+    rc, wall, cpu, out = run(cmd, **kw)
+    if rc != 0:
+        sys.exit(f'FAILED ({rc}): {" ".join(str(c) for c in cmd)}\n{out}')
+    return wall, cpu, out
+
+
+def text_size(path):
+    """Bytes of code (__text) in a Mach-O object or dylib, from the section table."""
+    out = subprocess.run([str(LLVM / 'llvm-objdump.exe'), '-h', str(path)], capture_output=True, text=True).stdout
+    return sum(int(l.split()[2], 16) for l in out.splitlines() if len(l.split()) >= 4 and l.split()[1] == '__text')
+
+
+def undefined(paths):
+    out = subprocess.run([str(NM), '-u', '--just-symbol-name'] + [str(p) for p in paths], capture_output=True, text=True).stdout
+    return {l.strip() for l in out.splitlines() if l.strip() and not l.rstrip().endswith(':')}
+
+
+def defined(path):
+    out = subprocess.run([str(NM), '-g', '--defined-only', '--just-symbol-name', str(path)], capture_output=True, text=True).stdout
+    return {l.strip() for l in out.splitlines() if l.strip() and not l.rstrip().endswith(':')}
+
+
+def write_tbd(path, symbols):
+    """A link stub for libSystem: names only, exactly the ones our objects import."""
+    path.write_text('\n'.join([
+        '--- !tapi-tbd',
+        '# Link stub for /usr/lib/libSystem.B.dylib: names only, written by tools/lift-win/lift_win.py from the',
+        '# symbols the lifted objects and the runtime import. Bound at load time to the system library.',
+        'tbd-version:     4',
+        'targets:         [ arm64-ios ]',
+        "install-name:    '/usr/lib/libSystem.B.dylib'",
+        'current-version: 1',
+        'compatibility-version: 1',
+        'exports:',
+        '  - targets:     [ arm64-ios ]',
+        f"    symbols:     [ {', '.join(sorted(symbols | {'dyld_stub_binder'}))} ]",
+        '...', '']), newline='\n')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('game'); ap.add_argument('lift')
+    ap.add_argument('--jobs', type=int, default=4)
+    ap.add_argument('--only', default='')
+    ap.add_argument('--steps', default='tools,input,lift,runtime,compile,link')
+    ap.add_argument('--sample', type=int, default=0)
+    ap.add_argument('--mcpu', default='apple-m1')
+    ap.add_argument('--target', default='arm64-apple-ios17.0')
+    ap.add_argument('--per-unit', type=int, default=2000)
+    a = ap.parse_args()
+    game, lift = Path(a.game).resolve(), Path(a.lift).resolve()
+    for root in (game, ROOT):
+        if lift == root or root in lift.parents or lift in root.parents:
+            sys.exit('The lift directory must be separate from the game folder and the repository.')
+    steps = a.steps.split(',')
+    lift.mkdir(parents=True, exist_ok=True)
+    (lift / 'input').mkdir(exist_ok=True); (lift / 'rt').mkdir(exist_ok=True)
+    os.environ.setdefault('BAREMETAL_UPSCALER', '6')
+    os.environ.setdefault('BAREMETAL_OUTPUT', '1280x720')
+    os.environ['BAREMETAL_LIFT_JOBS'] = str(a.jobs)
+    recomp, lift_input = TARGET_DIR / 'release' / 'baremetal-recomp.exe', TARGET_DIR / 'release' / 'lift_input.exe'
+    images = sorted(list(game.glob('*.exe')) + list(game.glob('*.dll')), key=lambda p: (p.suffix.lower() != '.exe', p.name.lower()))
+    only = {s.lower() for s in a.only.split(',') if s}
+    images = [p for p in images if not only or p.stem.lower() in only]
+    if not images:
+        sys.exit(f'No input images in {game}')
+    cflags = [f'--target={a.target}', '-O2', '-ffp-contract=off', f'-mcpu={a.mcpu}', '-mllvm', '-disable-machine-sink',
+              '-mllvm', '-enable-misched=false', '-DRT_TSO', '-w', '-isystem', str(SDKLESS)]
+    if os.environ.get('BAREMETAL_LIFT_NEON_HELPERS', '1') != '0':
+        cflags.append('-DRT_NEON_HELPERS')
+    report_path = lift / 'build.json'
+    report = json.loads(report_path.read_text()) if report_path.exists() else {}
+    report.setdefault('units', {}); report.setdefault('images', {})
+    report['cflags'] = cflags; report['jobs'] = a.jobs
+    save = lambda: report_path.write_text(json.dumps(report, indent=1))
+
+    if 'tools' in steps:
+        log('build the lifter and lift_input')
+        env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET_DIR))
+        must(['cargo', 'build', '--release', '--locked', '-j', a.jobs, '--manifest-path', ROOT / 'Cargo.toml', '-p', 'baremetal-recomp'], env=env)
+        must(['cargo', 'build', '--release', '-j', a.jobs, '--manifest-path', ROOT / 'tools' / 'lift-win' / 'Cargo.toml'], env=env)
+
+    stems, inputs = [], []
+    for pe in images:
+        stem = pe.stem.lower()
+        stems.append(stem)
+        if pe.suffix.lower() == '.exe':
+            patched = lift / 'input' / pe.name
+            if 'input' in steps:
+                _, _, out = must([lift_input, pe, patched])
+                print(''.join('  ' + l + '\n' for l in out.splitlines()), end='')
+            pe = patched
+        inputs.append(pe)
+    (lift / '.settings').write_text(''.join(f'{k}={os.environ.get(k, "")}\n' for k in
+                                    ('BAREMETAL_OUTPUT', 'BAREMETAL_RENDER_SCALE', 'BAREMETAL_UPSCALER', 'BAREMETAL_NO_HANG_WATCHDOG')))
+
+    if 'lift' in steps:
+        for pe, stem in zip(inputs, stems):
+            d = lift / stem
+            d.mkdir(exist_ok=True)
+            args = [recomp, 'lift-split', pe, d, a.per_unit]
+            seeds = lift / 'runtime-seeds.txt'
+            if seeds.exists():
+                rvas = sorted({l.split()[1] for l in seeds.read_text().splitlines() if len(l.split()) >= 2 and l.split()[0] == stem})
+                (d / 'seeds.txt').write_text('\n'.join(rvas) + '\n')
+                args.append(d / 'seeds.txt')
+            known = Path(str(pe) + '.known')
+            if known.exists():
+                args += ['--known', known]
+            rc, wall, cpu, out = run(args)
+            (d / 'lift.log').write_text(out)
+            summary = [l for l in out.splitlines() if ' functions, ' in l]
+            log(f'lift {stem}: {summary[-1] if summary else out[-200:]} ({wall:.0f} s)')
+            if rc != 0:
+                sys.exit(f'lift FAILED {stem} (see {d / "lift.log"})')
+            (d / 'rt_host.c').unlink(missing_ok=True)   # only the shared runtime defines rt_host.c
+            report['images'].setdefault(stem, {})['lift'] = summary[-1] if summary else ''
+            report['images'][stem]['c_bytes'] = sum(f.stat().st_size for f in d.glob('*.c'))
+        save()
+
+    rt = lift / 'rt'
+    if 'runtime' in steps:
+        log('runtime')
+        (rt / 'rt_host.c').write_bytes((RUNTIME_SRC / 'rt_host.c').read_bytes())
+        (rt / 'rt.h').write_bytes((lift / stems[0] / 'rt.h').read_bytes())
+        must([CLANG] + cflags + ['-DRT_MULTI', '-I', rt, '-c', rt / 'rt_host.c', '-o', rt / 'rt_host.o'])
+        write_tbd(rt / 'libSystem.tbd', undefined([rt / 'rt_host.o']))
+        must([LLD, '-dylib', '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0', '-install_name', '@rpath/librt.dylib',
+              '-o', rt / 'librt.dylib', rt / 'rt_host.o', rt / 'libSystem.tbd'])
+        report['runtime'] = dict(bytes=(rt / 'librt.dylib').stat().st_size, code=text_size(rt / 'librt.dylib'))
+        save()
+
+    if 'compile' in steps:
+        work = []
+        for stem in stems:
+            d = lift / stem
+            units = sorted(d.glob('tu_*.c'))
+            if a.sample:
+                units = units[::a.sample]
+            for c in units + ([] if a.sample else [d / 'table.c', d / 'rt_unit.c']):
+                o = c.with_suffix('.o')
+                if not (o.exists() and o.stat().st_mtime > c.stat().st_mtime and o.stat().st_mtime > (d / 'rt.h').stat().st_mtime):
+                    work.append((stem, c, o))
+        log(f'compile {len(work)} units with {a.jobs} jobs')
+        t0 = time.perf_counter()
+        failed = []
+
+        def one(job):
+            stem, c, o = job
+            rc, wall, cpu, out = run([CLANG] + cflags + ['-I', c.parent, '-c', c, '-o', o])
+            if rc != 0:
+                o.unlink(missing_ok=True)
+                failed.append((c, out))
+                return
+            report['units'][f'{stem}/{c.name}'] = dict(c_bytes=c.stat().st_size, cpu=round(cpu, 1), wall=round(wall, 1),
+                                                       object=o.stat().st_size, code=text_size(o))
+
+        with cf.ThreadPoolExecutor(a.jobs) as ex:
+            for i, _ in enumerate(ex.map(one, work), 1):
+                if i % 10 == 0 or i == len(work):
+                    log(f'  {i}/{len(work)} units, {time.perf_counter() - t0:.0f} s')
+                    save()
+        save()
+        if failed:
+            for c, out in failed[:5]:
+                print(f'COMPILE FAILED {c}\n{out}')
+            sys.exit(f'{len(failed)} units failed')
+
+    if 'link' in steps and not a.sample:
+        for stem in stems:
+            d = lift / stem
+            objs = [c.with_suffix('.o') for c in sorted(d.glob('tu_*.c')) + [d / 'table.c', d / 'rt_unit.c']]
+            missing = [o for o in objs if not o.exists()]
+            if missing:
+                sys.exit(f'{stem}: {len(missing)} objects are missing (compile first)')
+            und = undefined(objs)
+            system = und - defined(rt / 'librt.dylib') - {s for s in und if s.startswith(('_f_', '_fb_'))}
+            write_tbd(d / 'libSystem.tbd', system)
+            lst = d / 'objects.txt'
+            lst.write_text('\n'.join(str(o) for o in objs) + '\n')
+            rc, wall, cpu, out = run([LLD, '-dylib', '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0',
+                                      '-install_name', f'@rpath/lib{stem}.dylib', '-o', d / f'lib{stem}.dylib',
+                                      '-filelist', lst, rt / 'librt.dylib', d / 'libSystem.tbd'])
+            if rc != 0:
+                sys.exit(f'link FAILED {stem}\n{out}')
+            lib = d / f'lib{stem}.dylib'
+            report['images'].setdefault(stem, {}).update(dylib=lib.stat().st_size, code=text_size(lib), link_wall=round(wall, 1),
+                                                         link_cpu=round(cpu, 1), objects=sum(o.stat().st_size for o in objs))
+            log(f'link {stem}: {lib.stat().st_size / (1 << 20):.1f} MB ({text_size(lib) / (1 << 20):.1f} MB code), {wall:.0f} s')
+            save()
+    log('done')
+
+
+main()
