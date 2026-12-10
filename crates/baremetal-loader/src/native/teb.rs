@@ -114,10 +114,11 @@ pub fn set_image_base(base: usize) {
 
 struct ThreadTeb {
     teb: *mut u8,
-    emergency_stack: *mut u8,
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
-    /// Initial TLS blocks and, on the lifted path, the guest stack.
+    /// Initial TLS blocks.
     blocks: Vec<(*mut u8, Layout)>,
+    /// The guest stack and the emergency stack: mappings of their own ([`map_zeroed`]).
+    stacks: [(*mut u8, usize); 2],
 }
 
 impl ThreadTeb {
@@ -127,11 +128,7 @@ impl ThreadTeb {
         // SAFETY: a non-zero layout.
         let teb = unsafe { alloc_zeroed(layout) };
         assert!(!teb.is_null(), "out of memory for a TEB");
-        let emerg_layout =
-            Layout::from_size_align(EMERGENCY_STACK_SIZE, 0x1000).expect("emergency stack layout");
-        // SAFETY: a non-zero layout.
-        let emergency_stack = unsafe { alloc_zeroed(emerg_layout) };
-        assert!(!emergency_stack.is_null(), "out of memory for an SEH emergency stack");
+        let emergency_stack = map_zeroed(EMERGENCY_STACK_SIZE, "an SEH emergency stack");
         let tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]> =
             Box::new(std::array::from_fn(|_| AtomicUsize::new(0)));
         let mut blocks = Vec::new();
@@ -141,7 +138,8 @@ impl ThreadTeb {
             tls_array[i].store(block as usize, Ordering::Relaxed);
             blocks.push((block, layout));
         }
-        let (top, size) = alloc_guest_stack(&mut blocks);
+        let guest_stack = map_zeroed(GUEST_STACK, "a guest stack");
+        let (top, size) = (guest_stack as usize + GUEST_STACK, GUEST_STACK);
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -168,9 +166,9 @@ impl ThreadTeb {
         drop(modules);
         ThreadTeb {
             teb,
-            emergency_stack,
             tls_array,
             blocks,
+            stacks: [(guest_stack, GUEST_STACK), (emergency_stack, EMERGENCY_STACK_SIZE)],
         }
     }
 }
@@ -194,10 +192,10 @@ impl Drop for ThreadTeb {
             // SAFETY: allocated in `new` with this layout.
             unsafe { dealloc(block, layout) };
         }
-        let emerg_layout =
-            Layout::from_size_align(EMERGENCY_STACK_SIZE, 0x1000).expect("emergency stack layout");
-        // SAFETY: allocated in `new` with `emerg_layout`.
-        unsafe { dealloc(self.emergency_stack, emerg_layout) };
+        for (stack, len) in self.stacks {
+            // SAFETY: mapped in `new` with this length; the thread that ran on them has ended.
+            let _ = unsafe { baremetal_platform::mem::release(stack, len) };
+        }
         let layout = Layout::from_size_align(TEB_SIZE, 0x1000).expect("layout");
         // SAFETY: allocated in `new`.
         unsafe { dealloc(self.teb, layout) };
@@ -238,14 +236,21 @@ pub fn tls_slots() -> *mut usize {
 }
 
 /// Lifted code uses a separate stack, owned by the thread along with its TEB.
-fn alloc_guest_stack(blocks: &mut Vec<(*mut u8, Layout)>) -> (usize, usize) {
-    const GUEST_STACK: usize = 16 << 20;
-    let layout = Layout::from_size_align(GUEST_STACK, 0x4000).expect("layout");
-    // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
-    let lo = unsafe { alloc_zeroed(layout) };
-    assert!(!lo.is_null(), "out of memory for a guest stack");
-    blocks.push((lo, layout));
-    (lo as usize + GUEST_STACK, GUEST_STACK)
+const GUEST_STACK: usize = 16 << 20;
+
+/// `len` bytes of zeroed memory in a mapping of its own, whose pages cost nothing until they are
+/// written.
+///
+/// Not the heap: a zeroed block aligned past 16 bytes is written over whole there (`alloc_zeroed`
+/// can only use `calloc` up to that alignment), so every thread's 16 MiB guest stack counted in
+/// full in the footprint from its first instruction, about 0.9 GiB for the 59 threads of a title
+/// in its world.
+fn map_zeroed(len: usize, what: &str) -> *mut u8 {
+    // SAFETY: a fresh mapping wherever the system has room.
+    match unsafe { baremetal_platform::mem::alloc(None, len, baremetal_platform::mem::Protect::READ_WRITE) } {
+        Ok(at) => at,
+        Err(error) => panic!("out of memory for {what}: {error}"),
+    }
 }
 
 #[cfg(test)]
