@@ -314,6 +314,11 @@ impl Link {
             Err(e) => return Err(e),
         };
         let sealed = sealed.as_slice();
+        if status != 200 {
+            // A server that refuses may not have read what was sent (a request's body), and what
+            // follows on this connection is then not an answer to the next request.
+            self.stream = None;
+        }
         match status {
             200 => {}
             401 => {

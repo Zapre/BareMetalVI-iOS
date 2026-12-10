@@ -300,6 +300,8 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Content-Type", "application/octet-stream")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -402,8 +404,12 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
             except ValueError:
                 length = -1
             convert = url.path == "/v1/convert" and converter is not None
-            if not (url.path == "/v1/upload" or convert) or not 12 + 16 <= length <= CHUNK_MAX + 64:
-                return self.reply(400 if 0 <= length <= CHUNK_MAX + 64 else 413)
+            known = url.path == "/v1/upload" or convert
+            if not known or not 12 + 16 <= length <= CHUNK_MAX + 64:
+                # The body is not read, so this connection cannot carry another request: what follows
+                # the header would be taken for one. Closed after the answer.
+                self.close_connection = True
+                return self.reply(404 if not known else 413 if length > CHUNK_MAX + 64 else 400)
             body = self.rfile.read(length)
             try:
                 plain = aead.decrypt(body[:12], body[12:], b"req:" + self.path.encode())

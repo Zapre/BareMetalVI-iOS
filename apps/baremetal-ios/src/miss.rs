@@ -9,13 +9,16 @@
 //!   small miss costs one round trip. Idle ones are kept warm (the server drops a silent one).
 //! - Several reads go at once, each on its own connection, up to a limit; a large read is split
 //!   into pieces that travel side by side (one connection of this path carries little).
-//! - A fetch has a time limit. After one fetch waited it out for a PC that is not there, the PC
-//!   is not asked again for some seconds: reads then fail at once, as without a miss source.
+//! - A fetch has a time limit by its size, under the title's own 30 s watchdog; a large read
+//!   that outlasts it goes on only while pieces keep arriving ([`Budget`]).
+//! - A PC that is away is waited for 10 s at most, then given up on: reads then fail at once, as
+//!   without a miss source, until it answers again.
+//! - Shader libraries use at most half of the connections, so title reads never wait for all.
 //! - Every fetch and every failure is one log line, and what is wrong with the link right now
 //!   (the PC not reached, fetches slow, a title started without a source) is on the screen
 //!   ([`trouble`]).
-//! - A PC that is away for a moment (its server restarted) is waited for, up to a fetch's time
-//!   limit: the read does not fail.
+//! - A PC that is away for a moment (its server restarted) is waited for: the read does not
+//!   fail.
 //!
 //! The same connections carry shader libraries the phone's cache lacks ([`Fetcher::convert`]): the
 //! Metal backend hands over the miss, the PC converts it and answers with its cache file.
@@ -36,13 +39,18 @@ pub const PIECE: u32 = 64 << 10;
 pub const CONNECTIONS: usize = 8;
 /// Connections opened before the title starts and kept open while it runs.
 const WARM: usize = 4;
-/// How long a read or write on a connection may stall.
-const IO: Duration = Duration::from_secs(8);
-/// How long a fetch may take in all before the read fails, plus `PER_PIECE` for each piece.
-const PATIENCE: Duration = Duration::from_secs(20);
-const PER_PIECE: Duration = Duration::from_secs(2);
-/// After a fetch waited its whole time limit for a PC that is not there, fetches fail at once for
-/// this long.
+/// How long a read or write on a connection may stall before the request is tried again.
+const IO: Duration = Duration::from_secs(5);
+/// What a fetch may take: this, plus a second per 100 KB, [`ALLOWANCE_MAX`] at most (the title's
+/// own watchdog is 30 s). See [`Budget`].
+const ALLOWANCE: Duration = Duration::from_secs(10);
+const ALLOWANCE_MAX: Duration = Duration::from_secs(25);
+/// A fetch past its allowance goes on while pieces arrive, and ends when none has for this long.
+const STALL: Duration = Duration::from_secs(15);
+/// How long a fetch waits for a PC that is away before it is given up on.
+const AWAY_LIMIT: Duration = Duration::from_secs(10);
+/// After the PC was given up on, fetches fail at once for this long; then each gets one
+/// connection attempt until the PC answers again.
 const DOWN: Duration = Duration::from_secs(10);
 /// How long a fetch waits between connection attempts while the PC is away.
 const AWAY_PAUSE: Duration = Duration::from_millis(500);
@@ -160,9 +168,29 @@ pub fn counts() -> (u64, u64, u64) {
 /// Asks for one piece on a connection: its offset and length.
 type AskPiece<'a> = dyn Fn(&mut Link, u64, u32) -> Result<Vec<u8>, RangeError> + Sync + 'a;
 
+/// Whose request a connection carries. Title reads and shader libraries share the pool, but
+/// shader work may hold only part of it, so a burst of libraries never keeps a read waiting for
+/// all the connections.
+#[derive(Clone, Copy, PartialEq)]
+enum Lane {
+    Data,
+    Shader,
+}
+
+/// How a request on a connection ended, for [`Fetcher::give`].
+enum Ended<'a> {
+    /// Answered with what was asked: the connection is kept.
+    Fine,
+    /// The PC answered with a refusal: it is there, but the link has dropped the connection.
+    Refused,
+    /// The link failed, and why.
+    Broken(&'a str),
+}
+
 struct Conn {
     link: Link,
     used: Instant,
+    lane: Lane,
 }
 
 struct Pool {
@@ -170,10 +198,70 @@ struct Pool {
     template: Link,
     /// Open connections nobody uses, the last used at the end.
     idle: Vec<Conn>,
-    /// Connections in use.
+    /// Connections in use, and how many of them by shader work.
     out: usize,
-    /// The PC did not answer a connection attempt: until when fetches fail at once, and why.
+    shader_out: usize,
+    /// The PC was given up on: until when requests fail at once, and why. Stays set (the time
+    /// passes) until the PC answers again; a request after the time gets one connection attempt.
     down: Option<(Instant, String)>,
+}
+
+/// How long one fetch may take.
+///
+/// The reader asked for an answer in time for the title's own 30 s watchdog. So a fetch has an
+/// allowance by its size ([`ALLOWANCE`] plus a second per 100 KB, [`ALLOWANCE_MAX`] at most).
+/// Past it, it goes on only while pieces keep arriving (a large read on a slow but live link:
+/// failing it ends the title for certain, waiting may not), and ends when none has arrived for
+/// [`STALL`], or at a hard limit if one is set.
+struct Budget {
+    started: Instant,
+    allowance: Duration,
+    hard: Option<Duration>,
+    /// When the last piece arrived, in milliseconds after `started`, plus one (0: none yet).
+    progress: AtomicU64,
+    /// Bytes arrived.
+    bytes: AtomicU64,
+    /// Whether "still arriving" was logged.
+    said: AtomicU8,
+}
+
+impl Budget {
+    fn new(base: Duration, bytes: u64, hard: Option<Duration>) -> Budget {
+        let by_size = base + Duration::from_millis(bytes / 100);
+        Budget {
+            started: Instant::now(),
+            allowance: by_size.min(ALLOWANCE_MAX.max(base)),
+            hard,
+            progress: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            said: AtomicU8::new(0),
+        }
+    }
+
+    fn arrived(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.progress.store(
+            self.started.elapsed().as_millis() as u64 + 1,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// When the fetch ends if nothing more arrives.
+    fn end(&self) -> Instant {
+        let mut end = self.started + self.allowance;
+        match self.progress.load(Ordering::Relaxed) {
+            0 => {}
+            ms => end = end.max(self.started + Duration::from_millis(ms - 1) + STALL),
+        }
+        match self.hard {
+            Some(hard) => end.min(self.started + hard),
+            None => end,
+        }
+    }
+
+    fn over(&self) -> bool {
+        Instant::now() >= self.end()
+    }
 }
 
 /// The miss source. One for the app; shared by every thread of the title that reads.
@@ -181,7 +269,9 @@ pub struct Fetcher {
     pool: Mutex<Pool>,
     free: Condvar,
     max: usize,
-    patience: Duration,
+    shader_max: usize,
+    base: Duration,
+    hard: Option<Duration>,
     report: Box<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -203,23 +293,33 @@ impl Fetcher {
     ) -> Fetcher {
         link.set_io_timeout(IO);
         let template = link.fork();
+        let max = connections.clamp(1, 64);
         Fetcher {
             pool: Mutex::new(Pool {
                 template,
                 idle: Vec::new(),
                 out: 0,
+                shader_out: 0,
                 down: None,
             }),
             free: Condvar::new(),
-            max: connections.clamp(1, 64),
-            patience: PATIENCE,
+            max,
+            shader_max: (max / 2).max(1),
+            base: ALLOWANCE,
+            hard: None,
             report,
         }
     }
 
-    /// Another time limit for a fetch than [`PATIENCE`] (the tests use a short one).
+    /// Another allowance for a fetch than [`ALLOWANCE`] (the tests use a short one).
     pub fn with_patience(mut self, patience: Duration) -> Fetcher {
-        self.patience = patience;
+        self.base = patience;
+        self
+    }
+
+    /// A limit no fetch outlives, however much of it keeps arriving (`BAREMETAL_MISS_HARD_S`).
+    pub fn with_hard_limit(mut self, limit: Option<Duration>) -> Fetcher {
+        self.hard = limit;
         self
     }
 
@@ -228,107 +328,127 @@ impl Fetcher {
     }
 
     /// A connection to use: an idle one, else a new one while under the limit, else the first
-    /// that comes free before `deadline`.
-    fn take(&self, deadline: Instant) -> Result<Conn, String> {
+    /// that comes free before the budget ends. Shader work also waits while it holds its share.
+    fn take(&self, budget: &Budget, lane: Lane) -> Result<Conn, String> {
         let mut pool = self.pool();
         loop {
             let now = Instant::now();
-            if let Some((until, why)) = &pool.down {
-                if now < *until {
-                    return Err(format!("{why} (not asked again for {} s)", DOWN.as_secs()));
+            if let Some((until, why)) = &pool.down
+                && now < *until
+            {
+                return Err(format!("{why} (not asked again for {} s)", DOWN.as_secs()));
+            }
+            if lane == Lane::Data || pool.shader_out < self.shader_max {
+                let conn = match pool.idle.pop() {
+                    Some(conn) => Some(Conn { lane, ..conn }),
+                    None if pool.out < self.max => Some(Conn {
+                        link: pool.template.fork(),
+                        used: now,
+                        lane,
+                    }),
+                    None => None,
+                };
+                if let Some(conn) = conn {
+                    pool.out += 1;
+                    pool.shader_out += usize::from(lane == Lane::Shader);
+                    return Ok(conn);
                 }
-                pool.down = None;
             }
-            if let Some(conn) = pool.idle.pop() {
-                pool.out += 1;
-                return Ok(conn);
-            }
-            if pool.out < self.max {
-                pool.out += 1;
-                return Ok(Conn {
-                    link: pool.template.fork(),
-                    used: now,
-                });
-            }
-            if now >= deadline {
+            let end = budget.end();
+            if now >= end {
                 return Err("every connection to the PC stayed busy".to_owned());
             }
             pool = self
                 .free
-                .wait_timeout(pool, deadline - now)
+                .wait_timeout(pool, end - now)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
 
-    /// Returns a connection after use. One whose request failed is dropped (the next is new).
-    fn give(&self, mut conn: Conn, failure: Option<&str>) {
+    /// Returns a connection after use. Only one whose request was answered as asked is kept.
+    fn give(&self, mut conn: Conn, ended: Ended<'_>) {
         // For the screen: whether the PC is there.
-        match failure {
-            None => note_answer(true),
-            Some(why) if why.starts_with(NO_ANSWER) => note_answer(false),
-            Some(_) => {}
+        match ended {
+            Ended::Fine | Ended::Refused => note_answer(true),
+            Ended::Broken(why) if why.starts_with(NO_ANSWER) => note_answer(false),
+            Ended::Broken(_) => {}
         }
         let mut pool = self.pool();
         pool.out = pool.out.saturating_sub(1);
-        match failure {
-            None => {
+        if conn.lane == Lane::Shader {
+            pool.shader_out = pool.shader_out.saturating_sub(1);
+        }
+        match ended {
+            Ended::Fine => {
+                pool.down = None;
                 conn.used = Instant::now();
                 pool.idle.push(conn);
             }
+            Ended::Refused => pool.down = None,
             // Connections opened before the PC went away are of no use either.
-            Some(why) if why.starts_with(NO_ANSWER) => pool.idle.clear(),
-            Some(_) => {}
+            Ended::Broken(why) if why.starts_with(NO_ANSWER) => pool.idle.clear(),
+            Ended::Broken(_) => {}
         }
         drop(pool);
-        self.free.notify_one();
+        // All who wait: a connection freed by a read may be one shader work cannot take.
+        self.free.notify_all();
     }
 
-    /// One request on a connection of the pool, asked again on a failed link while `deadline`
+    /// One request on a connection of the pool, asked again on a failed link while the budget
     /// allows. A PC that is away (its server restarting, the link down for a moment) is waited
-    /// for until the deadline; only then do later requests fail at once for [`DOWN`].
+    /// for, [`AWAY_LIMIT`] at most; then it is given up on, and requests fail at once for
+    /// [`DOWN`] and after that get a single connection attempt each until the PC answers again.
     fn ask<T>(
         &self,
-        deadline: Instant,
+        budget: &Budget,
+        lane: Lane,
         request: &dyn Fn(&mut Link) -> Result<T, RangeError>,
     ) -> Result<T, RangeError> {
         let mut broken = 0;
+        let mut away_since: Option<Instant> = None;
         loop {
-            let mut conn = self.take(deadline).map_err(RangeError::Link)?;
+            let mut conn = self.take(budget, lane).map_err(RangeError::Link)?;
             let result = request(&mut conn.link);
-            let failure = match &result {
-                // Ok, or refused: the PC answered, so the connection is fine.
-                Ok(_) | Err(RangeError::Refused(_)) => None,
-                Err(RangeError::Link(e)) => Some(e.as_str()),
+            let ended = match &result {
+                Ok(_) => Ended::Fine,
+                Err(RangeError::Refused(_)) => Ended::Refused,
+                Err(RangeError::Link(e)) => Ended::Broken(e.as_str()),
             };
-            self.give(conn, failure);
+            self.give(conn, ended);
             let e = match result {
                 Err(RangeError::Link(e)) => e,
                 other => return other,
             };
-            let away = e.starts_with(NO_ANSWER);
-            if !away {
-                broken += 1;
-            }
             let now = Instant::now();
-            if now >= deadline || broken >= 3 {
-                if away {
-                    self.pool().down = Some((now + DOWN, e.clone()));
+            if e.starts_with(NO_ANSWER) {
+                let since = *away_since.get_or_insert(now);
+                let mut pool = self.pool();
+                // Given up on before and still not there: no second wait.
+                if pool.down.is_some() || now >= since + AWAY_LIMIT || budget.over() {
+                    pool.down = Some((now + DOWN, e.clone()));
+                    return Err(RangeError::Link(e));
                 }
-                return Err(RangeError::Link(e));
-            }
-            if away {
-                std::thread::sleep(AWAY_PAUSE.min(deadline - now));
+                drop(pool);
+                std::thread::sleep(AWAY_PAUSE);
+            } else {
+                broken += 1;
+                if broken >= 3 || budget.over() {
+                    return Err(RangeError::Link(format!("{e} (after {broken} tries)")));
+                }
             }
         }
     }
 
     /// `len` bytes from `start`, in pieces of [`PIECE`] side by side; `piece` asks for one.
+    /// `what` names the fetch for the log line of one that outlasts its allowance.
     fn pieces(
         &self,
         start: u64,
         len: u64,
-        deadline: Instant,
+        budget: &Budget,
+        lane: Lane,
+        what: &str,
         piece: &AskPiece<'_>,
     ) -> Result<Vec<u8>, RangeError> {
         let step = u64::from(PIECE);
@@ -336,15 +456,19 @@ impl Fetcher {
             .map(|i| (start + i * step, step.min(len - i * step) as u32))
             .collect();
         if let [(offset, len)] = list[..] {
-            return self.ask(deadline, &|link| piece(link, offset, len));
+            return self.ask(budget, lane, &|link| piece(link, offset, len));
         }
         // Every thread takes the next piece nobody has taken.
         let mut out = vec![0u8; len as usize];
         let slots: Vec<Mutex<&mut [u8]>> = out.chunks_mut(PIECE as usize).map(Mutex::new).collect();
         let next = AtomicUsize::new(0);
         let failed: Mutex<Option<RangeError>> = Mutex::new(None);
+        let threads = match lane {
+            Lane::Data => self.max,
+            Lane::Shader => self.shader_max,
+        };
         std::thread::scope(|scope| {
-            for _ in 0..list.len().min(self.max) {
+            for _ in 0..list.len().min(threads) {
                 scope.spawn(|| {
                     loop {
                         let i = next.fetch_add(1, Ordering::SeqCst);
@@ -353,11 +477,15 @@ impl Fetcher {
                             break;
                         }
                         let (offset, len) = list[i];
-                        match self.ask(deadline, &|link| piece(link, offset, len)) {
-                            Ok(bytes) => slots[i]
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .copy_from_slice(&bytes),
+                        match self.ask(budget, lane, &|link| piece(link, offset, len)) {
+                            Ok(bytes) => {
+                                slots[i]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .copy_from_slice(&bytes);
+                                budget.arrived(u64::from(len));
+                                self.still_arriving(budget, what, list.len() as u64 * step);
+                            }
                             Err(e) => {
                                 failed
                                     .lock()
@@ -377,8 +505,18 @@ impl Fetcher {
         }
     }
 
-    fn deadline(&self, bytes: u64) -> Instant {
-        Instant::now() + self.patience + PER_PIECE * bytes.div_ceil(u64::from(PIECE)) as u32
+    /// One log line for a fetch that has outlasted its allowance and goes on because pieces
+    /// keep arriving.
+    fn still_arriving(&self, budget: &Budget, what: &str, about: u64) {
+        let elapsed = budget.started.elapsed();
+        if elapsed >= budget.allowance && budget.said.swap(1, Ordering::Relaxed) == 0 {
+            let bytes = budget.bytes.load(Ordering::Relaxed);
+            (self.report)(&format!(
+                "{what}: still arriving after {} s ({bytes} of about {about} bytes, {} KB/s); it goes on while pieces arrive",
+                elapsed.as_secs(),
+                bytes / (elapsed.as_millis() as u64).max(1)
+            ));
+        }
     }
 
     /// The original file's bytes at `[offset, offset + len)`. `archive` is the file's path in the
@@ -392,7 +530,9 @@ impl Fetcher {
             self.pieces(
                 offset,
                 u64::from(len),
-                self.deadline(u64::from(len)),
+                &Budget::new(self.base, u64::from(len), self.hard),
+                Lane::Data,
+                &format!("miss {archive}, offset {offset:#x}, {len} bytes"),
                 &|link, offset, len| link.range(archive, offset, len),
             )
         };
@@ -429,9 +569,11 @@ impl Fetcher {
         // The conversion itself takes a fraction of a second; the allowance is for a queue of
         // them on the PC.
         let answer = self
-            .ask(Instant::now() + self.patience + CONVERTING, &|link| {
-                link.convert(key, record, dxil)
-            })
+            .ask(
+                &Budget::new(self.base + CONVERTING, 0, self.hard),
+                Lane::Shader,
+                &|link| link.convert(key, record, dxil),
+            )
             .map_err(unreached)?;
         let (size, mut library) = match answer {
             Converted::Cannot(why) => return Err(ConvertError::Refused(why)),
@@ -448,7 +590,9 @@ impl Fetcher {
                 .pieces(
                     have,
                     size - have,
-                    self.deadline(size - have),
+                    &Budget::new(self.base, size - have, self.hard),
+                    Lane::Shader,
+                    &format!("shader library {}", key.get(..16).unwrap_or(key)),
                     &|link, offset, len| link.converted(key, offset, len),
                 )
                 .map_err(unreached)?;
@@ -484,6 +628,11 @@ impl Fetcher {
         result
     }
 
+    /// A budget that is over at once: for work that only uses what is free now.
+    fn now_or_never() -> Budget {
+        Budget::new(Duration::ZERO, 0, Some(Duration::ZERO))
+    }
+
     /// Opens connections until `count` are open (side by side: each costs a round trip or two).
     /// Returns how many are open and idle afterwards.
     pub fn warm(&self, count: usize) -> usize {
@@ -496,11 +645,17 @@ impl Fetcher {
         std::thread::scope(|scope| {
             for _ in 0..lacking {
                 scope.spawn(|| {
-                    let Ok(mut conn) = self.take(Instant::now()) else {
+                    let Ok(mut conn) = self.take(&Self::now_or_never(), Lane::Data) else {
                         return;
                     };
                     let result = conn.link.keep_warm();
-                    self.give(conn, result.as_ref().err().map(String::as_str));
+                    self.give(
+                        conn,
+                        match &result {
+                            Ok(()) => Ended::Fine,
+                            Err(e) => Ended::Broken(e),
+                        },
+                    );
                 });
             }
         });
@@ -517,11 +672,21 @@ impl Fetcher {
                     break;
                 };
                 pool.out += 1;
-                pool.idle.remove(at)
+                let conn = pool.idle.remove(at);
+                Conn {
+                    lane: Lane::Data,
+                    ..conn
+                }
             };
             let mut conn = conn;
             let result = conn.link.keep_warm();
-            self.give(conn, result.as_ref().err().map(String::as_str));
+            self.give(
+                conn,
+                match &result {
+                    Ok(()) => Ended::Fine,
+                    Err(e) => Ended::Broken(e),
+                },
+            );
         }
         self.warm(WARM);
     }
@@ -568,11 +733,16 @@ pub fn register() {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(CONNECTIONS);
-    let fetcher = Arc::new(Fetcher::new(
-        link,
-        connections,
-        Box::new(|line| crate::logln!("{line}")),
-    ));
+    // BAREMETAL_MISS_HARD_S=<seconds>: no fetch outlives this, however much of it keeps arriving.
+    let hard = std::env::var("BAREMETAL_MISS_HARD_S")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs);
+    let fetcher = Arc::new(
+        Fetcher::new(link, connections, Box::new(|line| crate::logln!("{line}")))
+            .with_hard_limit(hard),
+    );
     let open = fetcher.warm(fetcher.warm_count());
     crate::logln!(
         "miss source: the PC answers ({answer} ms); a read the pack lacks and a shader library the cache lacks are fetched from it ({open} connections open, {} at most)",
@@ -635,6 +805,10 @@ mod tests {
         accepted: Arc<AtomicUsize>,
         ranges: Arc<AtomicUsize>,
     }
+
+    /// Shader requests the stand-in PC is answering now, and the most there were at once.
+    static SHADER_NOW: AtomicUsize = AtomicUsize::new(0);
+    static SHADER_PEAK: AtomicUsize = AtomicUsize::new(0);
 
     fn pc() -> Pc {
         pc_on(TcpListener::bind("127.0.0.1:0").unwrap())
@@ -743,6 +917,11 @@ mod tests {
                 }
             } else if let Some(query) = path.strip_prefix("/v1/converted?") {
                 ranges.fetch_add(1, Ordering::SeqCst);
+                // Slow enough for requests to overlap, and counted while they do.
+                let now = SHADER_NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                SHADER_PEAK.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(15));
+                SHADER_NOW.fetch_sub(1, Ordering::SeqCst);
                 let field = |name: &str| {
                     query
                         .split('&')
@@ -782,6 +961,12 @@ mod tests {
                 body.len()
             );
             if stream.write_all(answer.as_bytes()).is_err() || stream.write_all(&body).is_err() {
+                return;
+            }
+            if status == 404 {
+                // As a server that refused without reading a request's body: a second, stray
+                // answer on the same connection, then the connection is closed.
+                let _ = stream.write_all(b"HTTP/1.1 400 X\r\nContent-Length: 0\r\n\r\n");
                 return;
             }
         }
@@ -875,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_pc_refuses_is_not_asked_twice() {
+    fn what_the_pc_refuses_is_not_asked_twice_and_its_connection_is_not_used_again() {
         let pc = pc();
         let (fetcher, lines) = fetcher(&pc.addr, 2);
         let e = fetcher.fetch("nothing.rpf", 0, 16).unwrap_err().to_string();
@@ -883,13 +1068,63 @@ mod tests {
         let e = fetcher.fetch("short.rpf", 0, 16).unwrap_err().to_string();
         assert!(e.contains("15 bytes where 16"), "{e}");
         assert_eq!(pc.ranges.load(Ordering::SeqCst), 2);
-        // The connection is kept: the PC answered.
-        assert_eq!(fetcher.fetch("levels.rpf", 5, 5).unwrap(), expected(5, 5));
-        assert_eq!(pc.accepted.load(Ordering::SeqCst), 1);
+        // The stand-in left a stray answer on the refused connection: a read that used it again
+        // would take that answer for its own and fail.
+        for i in 0..4 {
+            assert_eq!(fetcher.fetch("levels.rpf", i, 5).unwrap(), expected(i, 5));
+        }
+        assert_eq!(pc.accepted.load(Ordering::SeqCst), 3);
         assert!(
             lines.lock().unwrap()[0]
                 .starts_with("miss NOT fetched: nothing.rpf, offset 0x0, 16 bytes, after ")
         );
+    }
+
+    #[test]
+    fn shader_libraries_hold_at_most_half_of_the_connections() {
+        let pc = pc();
+        let (fetcher, _) = fetcher(&pc.addr, 4);
+        SHADER_PEAK.store(0, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let fetcher = &fetcher;
+                scope.spawn(move || {
+                    let key = key(&format!("aa{t}"));
+                    assert_eq!(convert(fetcher, &key).unwrap(), expected(0, 5 * PIECE + 77));
+                });
+            }
+            // Title reads meanwhile are served.
+            for i in 0..20 {
+                assert_eq!(fetcher.fetch("data.rpf", i, 64).unwrap(), expected(i, 64));
+            }
+        });
+        let peak = SHADER_PEAK.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&peak), "{peak} shader requests at once");
+    }
+
+    #[test]
+    fn a_fetch_has_an_allowance_by_its_size_and_goes_on_only_while_pieces_arrive() {
+        let s = Duration::from_secs;
+        assert_eq!(Budget::new(ALLOWANCE, 4096, None).allowance.as_secs(), 10);
+        assert_eq!(Budget::new(ALLOWANCE, 500_000, None).allowance, s(15));
+        assert_eq!(Budget::new(ALLOWANCE, 4 << 20, None).allowance, s(25));
+        assert_eq!(Budget::new(ALLOWANCE, 27 << 20, None).allowance, s(25));
+        // Past its allowance with nothing arrived: over. A piece arrives: it goes on.
+        let budget = Budget::new(Duration::from_millis(10), 0, None);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(budget.over());
+        budget.arrived(65536);
+        assert!(!budget.over());
+        assert!(budget.end() >= Instant::now() + STALL - s(1));
+        // A hard limit ends it whatever arrives.
+        let budget = Budget::new(
+            Duration::from_millis(10),
+            0,
+            Some(Duration::from_millis(15)),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        budget.arrived(65536);
+        assert!(budget.over());
     }
 
     #[test]

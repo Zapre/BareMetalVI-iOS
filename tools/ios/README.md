@@ -201,9 +201,15 @@ them from the PC, and the reader keeps them beside the pack (`<pack>.gpk.more`) 
 - App: `miss source: the PC answers (N ms); ...` before the title starts, or `miss source: none,
   ...` and a miss fails as before. Four connections are opened ahead and kept warm, at most eight
   are used (`BAREMETAL_MISS_CONNECTIONS`), so a small miss is one round trip; a read above 64 KiB
-  travels in pieces side by side. A fetch gives up after 20 s (plus 2 s per piece). A PC that is
-  away for a moment (its server restarted) is waited for inside that time, so the read does not
-  fail; once a fetch has waited it out, the PC is not asked again for 10 s and reads fail at once.
+  travels in pieces side by side.
+- Time limits (the title's own watchdog is 30 s): a fetch may take 10 s plus a second per 100 KB,
+  25 s at most. Past that it goes on only while pieces keep arriving (a large read on a slow but
+  live link) and ends when none has for 15 s; the log then says `... still arriving after N s`.
+  `BAREMETAL_MISS_HARD_S=<seconds>` sets a limit no fetch outlives. A request that stalls for 5 s
+  is tried again on a new connection. A PC that is away (its server restarted) is waited for 10 s
+  at most; then it is given up on: reads fail at once for 10 s, and after that each read gets one
+  connection attempt until the PC answers again.
+- Shader libraries hold at most half of the connections, so title reads never wait for all.
 - Log: `miss fetched: <archive>, offset 0x..., N bytes, M ms` or `miss NOT fetched: ..., after
   M ms: <why>`, one line each. The memory line on screen shows `misses fetched N` (and `NOT M`).
 - Test from the PC, with the phone's own client code:
