@@ -16,6 +16,9 @@ const MAX_ENCODED_RUN: usize = 512;
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "c", "h",
     "cpp", "def", "m", "swift",
+    // Build and packaging scripts for the phone, run on a PC (tools/ios, tools/lift-win): our own
+    // text like the shell scripts above, still under every other check here.
+    "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
