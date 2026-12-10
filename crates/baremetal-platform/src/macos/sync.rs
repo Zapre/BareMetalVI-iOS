@@ -73,6 +73,12 @@ impl Event {
         *lock(&self.state) = false;
     }
 
+    /// Whether the event is signalled now, without waiting for anyone: `None` if its state is being changed at
+    /// this instant. For reports.
+    pub fn peek(&self) -> Option<bool> {
+        self.state.try_lock().ok().map(|set| *set)
+    }
+
     /// Waits until signalled; `false` if `timeout` passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
         let manual = self.manual;
@@ -122,6 +128,11 @@ impl Semaphore {
             _ => self.cv.notify_all(),
         }
         Some(before)
+    }
+
+    /// The count now, without waiting for anyone: `None` if it is being changed at this instant. For reports.
+    pub fn peek(&self) -> Option<u32> {
+        self.count.try_lock().ok().map(|count| *count)
     }
 
     /// Takes one from the count, waiting for it; `false` on timeout.

@@ -1286,6 +1286,11 @@ impl MutexObject {
     }
 
     /// Takes it for the calling thread (again, if it has it).
+    /// The id of the thread that holds the mutex, 0 when it is free. For reports.
+    pub(crate) fn owner_now(&self) -> u32 {
+        self.owner.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn acquire(&self, timeout: Option<Duration>) -> bool {
         let me = thread::current_id();
         if self.owner.load(Ordering::Acquire) == me {

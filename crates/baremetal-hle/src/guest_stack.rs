@@ -38,7 +38,7 @@ const SIGNALS: [(c_int, &str); 6] = [
 
 /// Frames walked at most, and of those the ones written one per line (the summary line has every guest frame that
 /// fits).
-const MAX_FRAMES: usize = 400;
+pub(crate) const MAX_FRAMES: usize = 400;
 const MAX_LINES: usize = 96;
 
 struct Previous(std::cell::UnsafeCell<[libc::sigaction; 32]>);
@@ -124,7 +124,7 @@ impl Line {
 /// The guest address a lifted function's symbol names: `f_2236e00` and `fb_2236e00` give `0x2236e00`. A symbol
 /// that only looks like one (`f_open`, `f_`) gives `None`. The symbol may carry the leading underscore of a
 /// Mach-O name.
-fn lifted_rva(symbol: &[u8]) -> Option<u64> {
+pub(crate) fn lifted_rva(symbol: &[u8]) -> Option<u64> {
     let symbol = symbol
         .strip_prefix(b"_")
         .filter(|s| s.starts_with(b"f"))
@@ -141,33 +141,39 @@ fn lifted_rva(symbol: &[u8]) -> Option<u64> {
 }
 
 /// The title image a lifted dylib holds: `.../libgame.dylib` gives `game`; any other file gives its file name.
-fn image_of(path: &[u8]) -> &[u8] {
+pub(crate) fn image_of(path: &[u8]) -> &[u8] {
     let file = &path[path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1)..];
     file.strip_prefix(b"lib")
         .and_then(|f| f.strip_suffix(b".dylib"))
         .unwrap_or(file)
 }
 
-/// The frame record at `fp` (the caller's frame pointer, the return address), if it can be read.
-fn frame_at(fp: u64) -> Option<(u64, u64)> {
-    let mut record = [0u64; 2];
-    let mut got = 0u64;
-    // SAFETY: the kernel copies 16 bytes into `record`, or reports that it cannot read them.
+/// Fills `out` with the 64-bit words at `address`, if all of them can be read: the kernel does the read, so an
+/// address that is not mapped is an answer, not a fault.
+pub(crate) fn read_words(address: u64, out: &mut [u64]) -> bool {
+    let (bytes, mut got) = (8 * out.len() as u64, 0u64);
+    // SAFETY: the kernel copies `bytes` bytes into `out`, or reports that it cannot read them.
     let status = unsafe {
         mach_vm_read_overwrite(
             mach_task_self_,
-            fp,
-            16,
-            record.as_mut_ptr() as u64,
+            address,
+            bytes,
+            out.as_mut_ptr() as u64,
             &mut got,
         )
     };
-    (status == 0 && got == 16).then_some((record[0], record[1]))
+    status == 0 && got == bytes
+}
+
+/// The frame record at `fp` (the caller's frame pointer, the return address), if it can be read.
+fn frame_at(fp: u64) -> Option<(u64, u64)> {
+    let mut record = [0u64; 2];
+    read_words(fp, &mut record).then_some((record[0], record[1]))
 }
 
 /// The return addresses of the frames from `fp` outwards, after `first` (the interrupted instruction and, when it is
 /// not also the first record's, its link register). Returns how many of `out` were filled.
-fn walk(first: &[u64], mut fp: u64, out: &mut [u64; MAX_FRAMES]) -> usize {
+pub(crate) fn walk(first: &[u64], mut fp: u64, out: &mut [u64; MAX_FRAMES]) -> usize {
     // A return address in a process without pointer authentication is a plain address; the mask drops what a
     // signing system library may leave in the top bits.
     const ADDRESS: u64 = 0x0000_7fff_ffff_ffff;
@@ -202,10 +208,10 @@ fn walk(first: &[u64], mut fp: u64, out: &mut [u64; MAX_FRAMES]) -> usize {
 }
 
 /// A symbol and the offset of an address into it.
-type Symbol = (&'static [u8], u64);
+pub(crate) type Symbol = (&'static [u8], u64);
 
 /// What `dladdr` knows of `addr`: the file of its image, its nearest symbol and the offset into it.
-unsafe fn named(addr: u64) -> Option<(&'static [u8], Option<Symbol>)> {
+pub(crate) unsafe fn named(addr: u64) -> Option<(&'static [u8], Option<Symbol>)> {
     // SAFETY: dladdr fills the structure it is given; the strings it points to live as long as the images do.
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();

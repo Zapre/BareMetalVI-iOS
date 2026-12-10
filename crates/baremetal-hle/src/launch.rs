@@ -677,6 +677,8 @@ fn prepare(start: Start) -> Result<Running> {
         .spawn(move || {
             let launch = launch;
             baremetal_gpu::native::cpu_watch::start();
+            // From here on a title that stops getting anywhere is reported, thread by thread.
+            crate::stall::start();
             if let Some(before) = before_title {
                 before();
                 stage("before-title work done");

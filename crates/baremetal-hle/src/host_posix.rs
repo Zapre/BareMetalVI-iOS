@@ -116,6 +116,8 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
+    // Noted for the stall report (a thread that polls with Sleep shows as sleeping); never progress.
+    let _note = (ms != 0).then(|| baremetal_core::progress::waiting(&"Sleep", u64::from(ms), 0));
     sleep_with(ms, std::thread::yield_now, thread::sleep);
 }
 
@@ -591,6 +593,49 @@ fn handle_get<R>(handle: *mut c_void, f: impl FnOnce(Option<&Object>) -> R) -> R
 }
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
+/// What `handle` is and the state it is in, for a report about threads that wait: an event and whether it is set,
+/// a semaphore and its count, a thread with its id and where it started, a mutex and its owner. Reads without
+/// waiting for anyone (the threads being reported on may hold what a plain read would wait for), so a part that is
+/// busy at this instant shows as `?`.
+pub(crate) fn describe_handle(handle: usize) -> String {
+    let Ok(table) = HANDLES.try_read() else {
+        return "? (the handle table is in use)".to_owned();
+    };
+    let state = |set: Option<bool>| match set {
+        Some(true) => "set",
+        Some(false) => "not set",
+        None => "?",
+    };
+    match table.get(&handle) {
+        None => "not an open handle".to_owned(),
+        Some(Object::Event(e)) => {
+            format!("{} event, {}", if e.is_manual() { "manual-reset" } else { "auto-reset" }, state(e.peek()))
+        }
+        Some(Object::Semaphore(s)) => match s.peek() {
+            Some(count) => format!("semaphore, count {count}"),
+            None => "semaphore, count ?".to_owned(),
+        },
+        Some(Object::Thread(t)) => format!(
+            "thread id {} started at {:#x}, {}",
+            t.tid.load(Ordering::Relaxed),
+            t.start,
+            match t.done.peek() {
+                Some(true) => "ended",
+                Some(false) => "running",
+                None => "?",
+            }
+        ),
+        Some(Object::Mutex(m)) => match m.owner_now() {
+            0 => "mutex, free".to_owned(),
+            owner => format!("mutex, held by thread id {owner}"),
+        },
+        Some(Object::Timer(_)) => "timer".to_owned(),
+        Some(Object::File(_)) => "file".to_owned(),
+        Some(Object::Find(_)) => "file search".to_owned(),
+        Some(Object::Process) => "process".to_owned(),
+    }
+}
+
 fn new_handle(object: Object) -> *mut c_void {
     let handle = (NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as usize) << 2;
     if baremetal_core::switch_on!(baremetal_core::switches::TRACE_HANDLES) {
@@ -783,7 +828,13 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let note = baremetal_core::progress::waiting(&"WaitForSingleObject", handle as u64, u64::from(ms));
     let got = object.wait(timeout);
+    if got {
+        note.got();
+    } else {
+        drop(note);
+    }
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0
@@ -851,9 +902,18 @@ pub extern "system" fn WaitForMultipleObjects(
         return WAIT_FAILED;
     };
     let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
+    // The note has the array's address (the report reads the handles from it) and the count over the timeout.
+    let note = baremetal_core::progress::waiting(
+        if wait_all != 0 { &"WaitForMultipleObjects(all)" } else { &"WaitForMultipleObjects(any)" },
+        handles.as_ptr() as u64,
+        u64::from(count) << 32 | u64::from(ms),
+    );
     let r = sync::wait_multiple(&objects, wait_all != 0, timeout);
     if let Some(&h) = handles.get(r as usize) {
+        note.got();
         watched(h as usize, "multi wait got it", count);
+    } else {
+        drop(note);
     }
     r
 }
@@ -942,6 +1002,7 @@ pub extern "system" fn CreateThread(
     thread_id: *mut u32,
 ) -> *mut c_void {
     crate::footprint::milestone("first title thread");
+    baremetal_core::progress::tick();
     let suspended = flags & CREATE_SUSPENDED != 0;
     let object = Arc::new(ThreadObject {
         done: Arc::new(Event::new(true, false).expect("event")),

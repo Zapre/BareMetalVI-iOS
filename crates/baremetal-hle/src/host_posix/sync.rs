@@ -128,9 +128,11 @@ impl Cs {
             return;
         }
         // 2 means locked with waiters, so unlocking knows to wake one.
+        let note = baremetal_core::progress::waiting(&"EnterCriticalSection", self.0 as u64, self.owner().load(Ordering::Relaxed));
         while word.swap(2, Ordering::Acquire) != 0 {
             wait_on_address(word, 2, None);
         }
+        note.got();
     }
 
     fn release(&self) {
@@ -270,6 +272,11 @@ fn srw_wait(word: &AtomicU32, seen: u32, shared: bool) {
             .compare_exchange(seen, held, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
     if marked {
+        let _note = baremetal_core::progress::waiting(
+            if shared { &"AcquireSRWLockShared" } else { &"AcquireSRWLockExclusive" },
+            std::ptr::from_ref(word) as u64,
+            u64::from(seen),
+        );
         wait_on_address(word, held, None);
     }
 }
@@ -327,6 +334,8 @@ fn sleep_condition(
     let ticket = word.load(Ordering::Acquire);
     release();
     let deadline = (ms != u32::MAX).then(|| Instant::now() + Duration::from_millis(u64::from(ms)));
+    // Dropped at every return; a wake counts as progress where the caller sees it (the functions below).
+    let _note = baremetal_core::progress::waiting(&"SleepConditionVariable", cv as u64, u64::from(ms));
     loop {
         // A wake between the load and the wait changes the word, and the
         // wait returns at once. A spurious return leaves the word alone:
@@ -353,6 +362,7 @@ fn sleep_condition(
         }
         if deadline.is_none() || word.load(Ordering::Acquire) != ticket {
             reacquire();
+            baremetal_core::progress::tick();
             return 1;
         }
         // The word did not change, a spurious return. wait_on_address also
@@ -510,6 +520,7 @@ pub extern "system" fn WaitOnAddress(
         stripe.push(Arc::clone(&waiter));
         waiter
     };
+    let _note = baremetal_core::progress::waiting(&"WaitOnAddress", addr as u64, u64::from(ms));
     while waiter.woken.load(Ordering::Acquire) == 0 {
         let left = match deadline {
             None => None,

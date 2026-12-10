@@ -21,6 +21,8 @@ super::switches! {
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,
         "Title page pools: anon = anonymous memory; file = an unlinked file in the temp folder (not counted in an iOS footprint)";
+    STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
+        "Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,

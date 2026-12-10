@@ -21,6 +21,9 @@ mod host;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub mod launch;
 mod minidump;
+/// Where every thread is when the title stops getting anywhere.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub mod stall;
 #[cfg(target_vendor = "apple")]
 mod host_posix;
 pub mod modules;

@@ -517,6 +517,7 @@ pub extern "system" fn ReadFile(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    baremetal_core::progress::tick();
     if baremetal_core::switches::TRACE_FILES.on() {
         trace_read(&f.file, len);
     }
