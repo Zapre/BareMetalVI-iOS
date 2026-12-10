@@ -207,8 +207,9 @@ pub fn folder_size(dir: &Path) -> (usize, u64) {
     (files.len(), bytes)
 }
 
-/// Copies `<bundle>/data/<name>` to `Documents/<name>` for every file that is missing there or has
-/// another size. Never deletes: what the app wrote beside the copies (`missing/`) stays. On the
+/// Copies `<bundle>/data/<name>` to `Documents/<name>` for every file that is not there yet. A
+/// file already in Documents is left alone whatever its size: the link to the PC is the source of
+/// newer versions, and what it brought must not be put back to the bundle's. Never deletes. On the
 /// phone's file system a copy is a clone, so it takes no time and no extra space.
 pub fn install_bundle_data() {
     let source = bundle().join("data");
@@ -225,7 +226,7 @@ pub fn install_bundle_data() {
         };
         let target = documents().join(relative);
         let size = std::fs::metadata(file).map_or(0, |m| m.len());
-        if std::fs::metadata(&target).is_ok_and(|m| m.len() == size) {
+        if target.exists() {
             continue;
         }
         if let Some(parent) = target.parent() {
