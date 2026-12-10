@@ -183,6 +183,32 @@ lifted DLLs, the boot shader cache (345 MB) and `D:\port\bootpack` at 2.3 GB giv
 lift (about 1.3 GB of code, which deflates about 2.5 times) expect 3.1 to 3.2 GB, still under the
 4 GB limit of a plain zip. Results then come back by hand with the **Zip** button.
 
+### Reads the packs lack, fetched while the title runs
+
+The packs on the phone are sparse: they hold what recorded runs read. The phone's own run reads
+other things too, and without help such a read fails and the title ends. With the PC reachable when
+Boot is tapped, the app becomes the packed-data reader's miss source (`src/miss.rs`,
+`gpk::set_miss_source`): the reader asks for the original file's bytes of the range, the app gets
+them from the PC, and the reader keeps them beside the pack (`<pack>.gpk.more`) and lists the miss
+(`bootpack/gpk-misses.txt`, uploaded with the logs).
+
+- PC: start the server with `--originals DIR`, the folder of the title's original files
+  (`serve.cmd` does). `GET /v1/range?a=<archive>&o=<offset>&n=<length>` answers with those bytes
+  over the same key and encryption as everything else. It only reads, and only inside DIR: a name
+  with `..`, a drive, a backslash or an absolute path is refused, and so is one that resolves
+  outside DIR (a link or junction). Every request is a line of `<uploads>\miss-requests.log`
+  (time, phone, archive, offset, length, outcome): the PC has the list even if the phone dies.
+- App: `miss source: the PC answers (N ms); ...` before the title starts, or `miss source: none,
+  ...` and a miss fails as before. Four connections are opened ahead and kept warm, at most eight
+  are used (`BAREMETAL_MISS_CONNECTIONS`), so a small miss is one round trip; a read above 64 KiB
+  travels in pieces side by side. A fetch gives up after 20 s (plus 2 s per piece); a PC that does
+  not answer a connection attempt is not asked again for 10 s, and reads fail at once meanwhile.
+- Log: `miss fetched: <archive>, offset 0x..., N bytes, M ms` or `miss NOT fetched: ..., after
+  M ms: <why>`, one line each. The memory line on screen shows `misses fetched N` (and `NOT M`).
+- Test from the PC, with the phone's own client code:
+  `cargo run -p baremetal-ios --example miss_cli -- <key file> <host> levels.rpf 0x1000 4096`
+  (`MISS_CHECK=<original file>` compares the bytes; it prints a hash, never the bytes).
+
 ## Signing
 
 The owner signs and installs each `.ipa` with their signing service. On this PC, zsign 1.1.3

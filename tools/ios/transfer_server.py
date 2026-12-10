@@ -29,6 +29,18 @@ Protocol (version 1), all over HTTP/1.1:
   GET  /v1/pack?i=<line>,<line>,...&m=<manifest id>   -> several small files in one answer: for each, a
                                              4-byte little-endian length, then its bytes (at most 8 MiB in all)
   POST /v1/upload?build=<id>&run=<id>&name=<path>&o=<offset>     -> "ok <size now>"
+  GET  /v1/range?a=<archive>&o=<offset>&n=<length>   -> those bytes of one of the title's ORIGINAL
+                                             files (only with --originals DIR; see below)
+  GET  /v1/hello?quiet=1                   -> as hello, without a line here (keeps a connection warm)
+
+`--originals DIR` names the folder of the title's original files. The packs on the phone are sparse:
+they hold what recorded runs read. When the title reads something else, the app asks for exactly
+those bytes with /v1/range (`a` is the file's path under DIR with forward slashes, e.g. levels.rpf
+or pack/story000/story000.rpf) and keeps the answer beside the pack. The request is read-only and
+confined to DIR: a name with "..", a drive, a backslash or an absolute path is refused, and so is
+anything that resolves outside DIR. Every request is written to <uploads>\miss-requests.log
+(time, phone, archive, offset, length, outcome), so the PC has the list of what the pack lacks even
+if the phone dies. Without the option the request answers 404.
 
 Needs the `cryptography` package (pip install cryptography).
 """
@@ -140,7 +152,54 @@ class Tree:
         return len(entries), sum(e[1] for e in entries)
 
 
-def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path):
+class Originals:
+    """The title's original files, read by range for the app (see --originals)."""
+
+    def __init__(self, root: Path, log: Path):
+        self.root, self.log_path, self.lock = root.resolve(), log, threading.Lock()
+        self.count = 0
+
+    def locate(self, archive: str):
+        """The file `archive` names, or None if the name is not allowed or leads out of the folder."""
+        if not safe_relative(archive):
+            return None
+        try:
+            path = (self.root / archive).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not path.is_relative_to(self.root) or not path.is_file():
+            return None
+        return path
+
+    def read(self, archive: str, offset: int, length: int):
+        """(status, bytes): 200 with exactly `length` bytes, 404 no such file, 416 past its end."""
+        path = self.locate(archive)
+        if path is None:
+            return 404, b""
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            if offset + length > size:
+                return 416, b""
+            f.seek(offset)
+            data = f.read(length)
+        return (200, data) if len(data) == length else (416, b"")
+
+    def note(self, client: str, archive: str, offset, length, outcome: str):
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {client} {archive} {offset} {length} {outcome}\n"
+        with self.lock:
+            self.count += 1
+            count = self.count
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError as e:
+                print(f"  cannot write {self.log_path}: {e}")
+        # The screen gets the first ones and then every hundredth; the file has every one.
+        if count <= 20 or count % 100 == 0 or outcome != "ok":
+            print(f"{time.strftime('%H:%M:%S')} range {count}: {archive} at {offset}, {length} bytes: {outcome}")
+
+
+def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, originals=None):
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
     aead = ChaCha20Poly1305(enc_key)
@@ -179,7 +238,8 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path):
             url = urlsplit(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             if url.path == "/v1/hello":
-                print(f"{time.strftime('%H:%M:%S')} hello from {self.client_address[0]}")
+                if "quiet" not in q:
+                    print(f"{time.strftime('%H:%M:%S')} hello from {self.client_address[0]}")
                 return self.reply(200, f"ok {int(time.time())} {tree.id}".encode())
             if url.path == "/v1/manifest":
                 count, size = tree.refresh()
@@ -223,6 +283,19 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path):
                         return self.reply(409)  # changed since the manifest was made
                     out += len(data).to_bytes(4, "little") + data
                 return self.reply(200, bytes(out))
+            if url.path == "/v1/range" and originals is not None:
+                archive, client = q.get("a", ""), self.client_address[0]
+                try:
+                    offset, length = int(q["o"]), int(q["n"])
+                except (KeyError, ValueError):
+                    offset = length = None
+                if offset is None or offset < 0 or not 0 < length <= CHUNK_MAX:
+                    originals.note(client, repr(archive[:200]), q.get("o", "?")[:24], q.get("n", "?")[:24], "refused (bad request)")
+                    return self.reply(400)
+                status, data = originals.read(archive, offset, length)
+                outcome = {200: "ok", 404: "refused (no such file in the folder)", 416: "refused (past the end of the file)"}[status]
+                originals.note(client, archive if status != 404 else repr(archive[:200]), offset, length, outcome)
+                return self.reply(status, data)
             self.reply(404)
 
         def do_POST(self):
@@ -276,6 +349,9 @@ def main():
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                     help="file names (shell pattern) to leave out of mapped folders; *.part and *.log always are")
     ap.add_argument("--uploads", type=Path, default=DEFAULT_UPLOADS)
+    ap.add_argument("--originals", type=Path, default=None, metavar="DIR",
+                    help="the folder of the title's original files: the app may read ranges of them (read-only, "
+                         "confined to DIR) for what a sparse pack lacks; each request is logged under --uploads")
     a = ap.parse_args()
     if a.new_key:
         if a.key.exists():
@@ -305,7 +381,14 @@ def main():
     tree = Tree(maps, files, a.key.parent / "manifest-cache.json", a.exclude)
     print(f"manifest {tree.id}: {len(tree.entries)} files, {sum(e[1] for e in tree.entries) >> 20} MB")
     a.uploads.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer((bind, a.port), make_handler(tree, token, enc_key, a.uploads))
+    originals = None
+    if a.originals is not None:
+        if not a.originals.is_dir():
+            sys.exit(f"--originals {a.originals}: not a folder")
+        originals = Originals(a.originals, a.uploads / "miss-requests.log")
+        print(f"ranges of the original files under {originals.root} are served on request (read-only); "
+              f"requests are listed in {originals.log_path}")
+    server = ThreadingHTTPServer((bind, a.port), make_handler(tree, token, enc_key, a.uploads, originals))
     print(f"listening on {bind}:{a.port} (tailnet only); uploads go to {a.uploads}; Ctrl+C stops")
     try:
         server.serve_forever()

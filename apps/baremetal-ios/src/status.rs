@@ -1,7 +1,8 @@
 //! One line on screen with the memory figures, so that they can be read without the log:
 //! the app's footprint, what is left before iOS's limit for the app, the phone's wired memory
-//! (all processes: what cannot be paged out or compressed, the figure the story load runs into)
-//! and the count of memory warnings. Updated once a second on the main thread; the same timer
+//! (all processes: what cannot be paged out or compressed, the figure the story load runs into),
+//! the count of memory warnings and, once there are any, the count of reads the packs lacked that
+//! were fetched from the PC. Updated once a second on the main thread; the same timer
 //! draws the log at its low rate while a title has the screen.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -55,7 +56,15 @@ pub fn text() -> String {
     let left = baremetal_platform::mem::available().map_or(0, |b| b as u64 >> 20);
     let wired = wired_mb().map_or("?".to_owned(), |mb| mb.to_string());
     let warnings = WARNINGS.load(Ordering::Relaxed);
-    format!("app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}")
+    // Reads the packs lacked that the PC supplied (and those it could not), once there are any.
+    let misses = match crate::miss::counts() {
+        (0, _, 0) => String::new(),
+        (fetched, _, 0) => format!("   misses fetched {fetched}"),
+        (fetched, _, failed) => format!("   misses fetched {fetched}, NOT {failed}"),
+    };
+    format!(
+        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}{misses}"
+    )
 }
 
 /// The label for the line. Main thread; the caller puts it in the layout.

@@ -40,6 +40,8 @@ const UP_TAIL: u64 = 48 << 10;
 /// How long one round spends on one file's backlog before the next file, and the next tail.
 const UP_ROUND: Duration = Duration::from_secs(4);
 const INDEX: &str = ".sync-index";
+/// The reader's miss list, under the data root (`gpk::miss_list` beside the packs).
+const MISS_LIST: &str = "bootpack/gpk-misses.txt";
 const PUSHED: &str = ".sync-pushed";
 
 /// The 32-byte key from its 64 hex digits.
@@ -55,11 +57,11 @@ pub fn key_from_hex(hex: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p);
@@ -136,6 +138,19 @@ pub struct Pulled {
     /// Bytes each connection of the last pull carried.
     pub per_connection: Vec<u64>,
 }
+
+/// Why a range of an original file did not arrive.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RangeError {
+    /// The PC answered, and would answer the same again (no such file, past its end, another key).
+    Refused(String),
+    /// The link failed: another try may work.
+    Link(String),
+}
+
+/// How a failed connection attempt's message starts (`crate::miss` reads it to stop asking a PC
+/// that is not there).
+pub const NO_ANSWER: &str = "the PC does not answer";
 
 /// The link to one server.
 pub struct Link {
@@ -231,7 +246,7 @@ impl Link {
             }
         }
         self.reached = None;
-        Err(format!("the PC does not answer: {}", why.join("; ")))
+        Err(format!("{NO_ANSWER}: {}", why.join("; ")))
     }
 
     /// One request. `path` includes the query. Returns the decrypted body of a 200 answer.
@@ -383,6 +398,40 @@ impl Link {
             (Some("ok"), Some(_), Some(id)) => Ok(id.to_owned()),
             _ => Err("unexpected answer to hello".into()),
         }
+    }
+
+    /// Bytes `[offset, offset + len)` of one of the title's original files on the PC (`archive`
+    /// is its path under the server's `--originals` folder, forward slashes). For what a sparse
+    /// pack lacks: see `crate::miss`.
+    pub fn range(&mut self, archive: &str, offset: u64, len: u32) -> Result<Vec<u8>, RangeError> {
+        let path = format!("/v1/range?a={}&o={offset}&n={len}", percent(archive));
+        match self.request("GET", &path, None) {
+            Ok(bytes) if bytes.len() == len as usize => Ok(bytes),
+            Ok(bytes) => Err(RangeError::Refused(format!(
+                "the PC sent {} bytes where {len} were asked for",
+                bytes.len()
+            ))),
+            Err(e) => Err(match e.as_str() {
+                "the PC answered 404" => RangeError::Refused(
+                    "the PC has no such original file (or its server runs without --originals)"
+                        .into(),
+                ),
+                "the PC answered 416" => {
+                    RangeError::Refused("the range is past the end of the PC's file".into())
+                }
+                "the PC answered 400" => RangeError::Refused(
+                    "the PC refused the request (a length of 0 or above 8 MiB)".into(),
+                ),
+                _ if e.starts_with("the PC refused the app's key") => RangeError::Refused(e),
+                _ => RangeError::Link(e),
+            }),
+        }
+    }
+
+    /// A request that only keeps this connection open and warm (the server drops one that was
+    /// silent for three minutes); it leaves no line on the PC.
+    pub fn keep_warm(&mut self) -> Result<(), String> {
+        self.request("GET", "/v1/hello?quiet=1", None).map(|_| ())
     }
 
     /// Fetches what `root` lacks of the server's files over `connections` connections at once
@@ -886,7 +935,8 @@ impl Link {
     }
 
     /// Sends what a run leaves behind: `logs/` (only what was added since the last push of this
-    /// launch), the seeds file, and shader misses not sent before. Returns files and bytes sent.
+    /// launch), the seeds file, the list of reads the packs lacked, and shader misses not sent
+    /// before. Returns files and bytes sent.
     ///
     /// The newest lines come first. A log with more to send than fits in a round has its tail
     /// sent as `<name>.tail` before the round's share of the backlog, so a flood of lines or a
@@ -903,9 +953,13 @@ impl Link {
         let (mut files, mut bytes) = (0usize, 0u64);
         let mut live = Vec::new();
         walk(&root.join("logs"), &mut live);
-        let seeds = root.join("runtime-seeds.txt");
-        if seeds.is_file() {
-            live.push(seeds);
+        // The seeds file, and the packed-data reader's list of what the packs lacked (a line per
+        // miss, appended; the next pack build is made from it).
+        for name in ["runtime-seeds.txt", MISS_LIST] {
+            let path = root.join(name);
+            if path.is_file() {
+                live.push(path);
+            }
         }
         // Logs first: their tails are what the PC waits for.
         live.sort_by_key(|p| (p.extension().is_none_or(|e| e != "log"), p.clone()));

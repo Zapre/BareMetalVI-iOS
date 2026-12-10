@@ -545,6 +545,8 @@ fn boot(layer: *mut AnyObject) {
     crate::log::stage_begin("boot");
     audio_session();
     crate::metal::prepare_layer_for_title(layer);
+    // Before the title reads anything: what the packs lack comes from the PC, if it is there.
+    crate::miss::register();
     crate::log::set_quiet(true);
     let outcome = crate::boot::run(layer.cast());
     crate::log::set_quiet(false);
