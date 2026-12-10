@@ -348,6 +348,8 @@ super::switches! {
         "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
     DISPLAY_MODE: String = "auto", Gpu, Experimental, Value,
         "<w>x<h>: the size of the display mode the host reports to the title; unset: 3840x2160, on iOS 1280x720";
+    POOL_CHUNK_MB: Int = "64", Gpu, Experimental, Value,
+        "With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out";
     POOL_PAIRS: Enum = "live", Gpu, Experimental, Value,
         "With pool windows, which chunks of a pool get a view for shaders that compute addresses: live (holding data) or all";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,

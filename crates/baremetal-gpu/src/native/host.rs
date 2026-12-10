@@ -865,18 +865,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let window = pool_window_bytes();
         let live = (window != 0).then(|| {
             let all = baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "all");
-            let live = Arc::new(super::live::Live::new(PAIR_CHUNK, all));
+            let live = Arc::new(super::live::Live::new(pair_chunk(), all));
             tracing::info!(
                 window_mib = window >> 20,
-                chunk_mib = PAIR_CHUNK >> 20,
+                chunk_mib = pair_chunk() >> 20,
                 every_chunk = all,
-                "title pools are shown to the GPU by window, and to shaders that compute addresses by chunk (BAREMETAL_POOL_WINDOW_MB, BAREMETAL_POOL_PAIRS)"
+                "title pools are shown to the GPU by window, and to shaders that compute addresses by chunk (BAREMETAL_POOL_WINDOW_MB, BAREMETAL_POOL_CHUNK_MB, BAREMETAL_POOL_PAIRS)"
             );
             #[cfg(target_vendor = "apple")]
             super::live::start_scanning(&live);
             live
         });
-        let pairs = if live.is_some() { Pairs::chunked(PAIR_CHUNK) } else { Pairs::default() };
+        let pairs = if live.is_some() { Pairs::chunked(pair_chunk()) } else { Pairs::default() };
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -7746,10 +7746,32 @@ mod tests {
 pub(super) mod mirror_tests;
 
 /// With windows, the length of the chunks of a pool that shaders computing addresses are given
-/// views of ([`addr::Pairs::chunked`]) and that are live or not ([`super::live`]). The title's
-/// pools (7.7 GiB, the largest 3,977 MiB) then need at most 96 pairs for the table and one more
-/// a chunk for root views: under the 255 there are. At 64 MiB they could run out.
-const PAIR_CHUNK: u64 = 128 << 20;
+/// views of ([`addr::Pairs::chunked`]) and that are live or not ([`super::live`]):
+/// `BAREMETAL_POOL_CHUNK_MB`, a power of two, 64 unless set. A live chunk is pinned whole, so
+/// shorter pins less; but there are 255 pairs. At 64 MiB the title's pools (7.7 GiB, the largest
+/// 3,977 MiB) take 156 for the table if every chunk is live, and one more for each chunk with a
+/// root view in its second half. Should they run out, `addr` says so once ("every title memory
+/// view pair is taken") and 128 is the value to set.
+fn pair_chunk() -> u64 {
+    chunk_bytes(baremetal_core::switches::POOL_CHUNK_MB.var().ok().as_deref())
+}
+
+/// [`pair_chunk`] for the switch's value `asked`: between 1 MiB and 2 GiB, 64 MiB otherwise.
+fn chunk_bytes(asked: Option<&str>) -> u64 {
+    let mib = asked.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (1..=2048).contains(n)).unwrap_or(64);
+    mib.next_power_of_two() << 20
+}
+
+#[cfg(test)]
+#[test]
+fn the_pair_chunk_is_64_mib_unless_asked() {
+    assert_eq!(chunk_bytes(None), 64 << 20);
+    assert_eq!(chunk_bytes(Some("128")), 128 << 20);
+    assert_eq!(chunk_bytes(Some("100")), 128 << 20);
+    assert_eq!(chunk_bytes(Some("0")), 64 << 20);
+    assert_eq!(chunk_bytes(Some("4096")), 64 << 20);
+    assert_eq!(chunk_bytes(Some("x")), 64 << 20);
+}
 
 /// `BAREMETAL_POOL_WINDOW_MB=<n>`: the length in MiB of the windows title pools are wrapped by
 /// ([`NativeHost::pool_buffer`]), taken up to a power of two; 0: whole pools. Unset: 32 on a

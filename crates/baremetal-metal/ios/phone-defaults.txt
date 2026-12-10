@@ -45,3 +45,11 @@ BAREMETAL_TRACE_MEMORY=10
 # two). The GPU pins a whole buffer for any byte a command uses of it, and whole pools pinned
 # 4 GB at the first story frame. 0 wraps whole pools again, as a Mac does.
 # BAREMETAL_POOL_WINDOW_MB=32
+
+# Shaders that compute addresses are given views of the chunks of a pool that hold data (64 MiB
+# each; BAREMETAL_POOL_CHUNK_MB=128 if the log says the view pairs ran out). To tell a wrong
+# picture from the memory this saves, give every chunk a view, at the old cost:
+# BAREMETAL_POOL_PAIRS=all
+
+# The display mode the host reports to the title is 1280x720 on a phone; the console's is:
+# BAREMETAL_DISPLAY_MODE=3840x2160
