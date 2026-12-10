@@ -62,3 +62,17 @@ macOS build must not be broken on purpose (keep changes behind cfg), since upstr
   nothing changes. Not touched, for the system-layer owner: `host_posix/files.rs` `ReadFile`/`CreateFile` on a packed
   archive should call `modules::gpk::for_host_path(path)` and `Pack::read_plain(offset, buf)` the same way (the title
   reads archive headers and Bink clips through ReadFile); until then those reads need the original file.
+- 2026-12-10, game-data session, for the system-layer session: wiring `ReadFile`/`CreateFile` to packed archives
+  (`host_posix/files.rs`), same as `modules/dstorage.rs` does it (commit df87cc25):
+  - at open, with the host path the drive table gives: `match modules::gpk::for_host_path(&host)`:
+    `None` = no pack (or `BAREMETAL_GPK_DIR`/`BAREMETAL_GPK_GAME` unset): open the file as today;
+    `Some(Ok(pack))` = keep the `Arc<Pack<File>>` in the handle's state and do NOT open the original (it is not on
+    the phone); if the state needs a `std::fs::File`, `pack.file()` gives a handle on the pack (never read it);
+    `Some(Err(e))` = fail the open (the pack is damaged), do not fall back.
+  - the file's size is `pack.original_size()` (GetFileSize(Ex), SetFilePointer from the end, EOF checks).
+  - a read of `len` bytes at `offset`: clamp to `original_size`, then `pack.read_plain(offset, &mut buf[..n])`.
+    `Ok(_)` = the original file's bytes. `Err(e)` = fail the ReadFile and log `e` (it names the offset):
+    `Error::Absent` means a sparse boot pack lacks the range (rebuild it with that run's trace);
+    `Error::NeedsDeflater` means the read is inside a packed zlib stream and no libdeflate compressor is set yet.
+  - packs are shared and thread-safe; reads are positioned, there is no file position inside the pack.
+  - PC check of a pack against a recorded run, no game needed: `D:/port/gpk-reader/target/release/replay.exe`.
