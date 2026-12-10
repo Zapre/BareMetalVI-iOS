@@ -239,23 +239,25 @@ fn union_bytes(mut ranges: Vec<(usize, usize)>) -> usize {
     total
 }
 
-/// Bytes of `[base, base + len)` in memory now (`mincore`, 4 KiB pages as a Rosetta process sees
-/// them); 0 where it cannot tell.
+/// Bytes of `[base, base + len)` in memory now (`mincore`, a byte per page of the host's size:
+/// counted as 4 KiB pages it said a quarter of the truth on arm64); 0 where it cannot tell.
 fn resident_bytes(base: usize, len: usize) -> u64 {
     unsafe extern "C" {
         fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut std::ffi::c_char) -> i32;
+        fn getpagesize() -> i32;
     }
-    const PAGE: usize = 4096;
     if base == 0 || len == 0 {
         return 0;
     }
-    let mut vec = vec![0 as std::ffi::c_char; len.div_ceil(PAGE)];
+    // SAFETY: takes nothing and returns the page size.
+    let page = (unsafe { getpagesize() }).max(4096) as usize;
+    let mut vec = vec![0 as std::ffi::c_char; len.div_ceil(page)];
     // SAFETY: the pool's own mapping, which stays while the host holds the pool; vec has one byte
     // per page.
     if unsafe { mincore(base as *const _, len, vec.as_mut_ptr()) } != 0 {
         return 0;
     }
-    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * PAGE as u64
+    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * page as u64
 }
 
 #[cfg(test)]

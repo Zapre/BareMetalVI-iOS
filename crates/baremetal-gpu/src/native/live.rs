@@ -239,6 +239,14 @@ impl Live {
     }
 }
 
+/// Whether a page's `mincore` byte says the page holds data: it is in memory (bit 0) or went
+/// from there to the compressor (0x20). Not "any bit": the kernel sets 0x80 on every page that
+/// is not a file's, touched or not (xnu `bsd/kern/kern_mman.c`), which would make every chunk of
+/// a pool that is not on a file live.
+pub fn holds_data(state: u8) -> bool {
+    state & (0x01 | 0x20) != 0
+}
+
 /// Whether the kernel has a page of `[at, at + len)` in memory, or had and moved it out
 /// (`mincore`): any page the title wrote. `None` if the range is not mapped.
 #[cfg(target_vendor = "apple")]
@@ -255,7 +263,7 @@ pub fn in_memory(at: usize, len: usize) -> Option<bool> {
     if unsafe { mincore(from as *const _, len, pages.as_mut_ptr()) } != 0 {
         return None;
     }
-    Some(pages.iter().any(|&p| p != 0))
+    Some(pages.iter().any(|&p| holds_data(p as u8)))
 }
 
 /// The thread that scans `live` until the host that made it is gone: a pass, then a rest of
@@ -338,6 +346,12 @@ mod tests {
         assert_eq!(live.scan(&in_memory), [(1, 0, true)]);
         let c = live.census();
         assert_eq!((c.live, c.by_scan, c.late), (2, 2, 1));
+    }
+
+    #[test]
+    fn a_page_holds_data_when_it_is_in_memory_or_compressed_not_when_it_is_only_not_a_files() {
+        assert!(holds_data(0x01) && holds_data(0x07) && holds_data(0x20) && holds_data(0x81));
+        assert!(!holds_data(0) && !holds_data(0x80) && !holds_data(0x40));
     }
 
     #[test]
