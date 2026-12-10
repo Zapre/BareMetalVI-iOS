@@ -10,6 +10,10 @@
 pub mod cpu;
 #[cfg(target_vendor = "apple")]
 pub mod mem;
+/// Memory checks to run on a device before any title code (an app's "Run checks" stage).
+#[cfg(target_vendor = "apple")]
+#[path = "macos/selftest.rs"]
+pub mod selftest;
 #[cfg(target_vendor = "apple")]
 pub mod sync;
 #[cfg(target_vendor = "apple")]

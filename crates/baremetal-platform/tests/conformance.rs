@@ -426,3 +426,14 @@ fn next_region_finds_the_following_mapping() {
     // The kernel's lifetime maximum, read after: never below a footprint seen before it.
     assert!(mem::footprint_peak() >= now);
 }
+
+/// The checks an app runs on a device before any title code (`selftest::run`), here. Not in the
+/// default run: it reserves tens of GiB of address space and writes 128 MiB.
+#[test]
+#[ignore = "device memory checks: cargo test -p baremetal-platform --test conformance -- --ignored the_device_memory_checks_pass"]
+fn the_device_memory_checks_pass() {
+    let mut lines = Vec::new();
+    let (passed, failed) = baremetal_platform::selftest::run(&std::env::temp_dir(), &mut |line| lines.push(line.to_owned()));
+    assert_eq!(failed, 0, "{lines:#?}");
+    assert_eq!(passed, 12, "{lines:#?}");
+}
