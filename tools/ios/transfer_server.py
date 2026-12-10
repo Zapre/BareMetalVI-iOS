@@ -103,7 +103,9 @@ class Tree:
         found = {}
         for name, root in self.maps:
             for path in sorted(root.rglob("*")):
-                if path.is_file() and not path.name.endswith((".part", ".done", ".log")) \
+                # Unfinished files and build logs stay here. A pack marker (<pack>.gpk.done) is served:
+                # the packed-data reader takes a pack only when its marker is beside it.
+                if path.is_file() and not path.name.endswith((".part", ".log")) \
                         and not any(fnmatch.fnmatch(path.name, pattern) for pattern in self.exclude):
                     found[f"{name}/{path.relative_to(root).as_posix()}"] = path
         for name, path in self.files:
@@ -272,7 +274,7 @@ def main():
     ap.add_argument("--map", action="append", default=[], metavar="NAME=DIR")
     ap.add_argument("--file", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
-                    help="file names (shell pattern) to leave out of mapped folders; *.part, *.done, *.log always are")
+                    help="file names (shell pattern) to leave out of mapped folders; *.part and *.log always are")
     ap.add_argument("--uploads", type=Path, default=DEFAULT_UPLOADS)
     a = ap.parse_args()
     if a.new_key:
