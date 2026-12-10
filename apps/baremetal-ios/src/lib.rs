@@ -1,5 +1,5 @@
-//! The iPhone app. Everything is behind `target_os = "ios"`; on other targets this crate is empty,
-//! so the workspace's macOS and Windows builds are unaffected.
+//! The iPhone app. Everything but the network link (`sync`, plain Rust, tested on the PC) is behind
+//! `target_os = "ios"`, so the workspace's macOS and Windows builds are unaffected.
 //!
 //! No binding crate for UIKit is used: the shell is a handful of messages, sent through the
 //! Objective-C runtime as `apps/baremetal/src/window.rs` does for AppKit. Nothing here needs Apple's
@@ -9,15 +9,24 @@
 //! - `log`: the log in `Documents/logs`, and the record of how the last run ended.
 //! - `data`: folders on the phone, data shipped in the bundle, switch defaults, the report zip.
 //! - `metal`, `memcheck`, `lift`: the checks that need no title.
+//! - `sync`: the network link to the PC: data in, logs and shader misses out.
 //! - `boot`: starting the title (the iOS counterpart of `apps/baremetal/src/native_run.rs`).
-#![cfg(target_os = "ios")]
+pub mod sync;
 
+#[cfg(target_os = "ios")]
 mod app;
+#[cfg(target_os = "ios")]
 mod boot;
+#[cfg(target_os = "ios")]
 mod data;
+#[cfg(target_os = "ios")]
 mod lift;
+#[cfg(target_os = "ios")]
 mod log;
+#[cfg(target_os = "ios")]
 mod memcheck;
+#[cfg(target_os = "ios")]
 mod metal;
 
+#[cfg(target_os = "ios")]
 pub use log::line as log_line;

@@ -31,6 +31,9 @@ static ROOT_CONTROLLER: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut
 static METAL_VIEW: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 static STARTED: AtomicBool = AtomicBool::new(false);
 static LAST_RUN_UNFINISHED: AtomicBool = AtomicBool::new(false);
+static SERVER_FIELD: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+/// The link answered at least once in this launch (the uploader then keeps sending).
+static LINK_UP: AtomicBool = AtomicBool::new(false);
 /// A title was started in this process (it can be started once).
 static BOOTED: AtomicBool = AtomicBool::new(false);
 
@@ -162,11 +165,27 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         let guide: *mut AnyObject = msg_send![root, safeAreaLayoutGuide];
 
         let stages = stack(&[
+            button("Sync", target, sel!(sync:)),
             button("Checks", target, sel!(runChecks:)),
             button("Boot", target, sel!(boot:)),
-            button("Share log", target, sel!(shareLog:)),
-            button("Share zip", target, sel!(shareZip:)),
+            button("Log", target, sel!(shareLog:)),
+            button("Zip", target, sel!(shareZip:)),
         ]);
+        // The PC's address on the private network; Return saves it and syncs.
+        let server: *mut AnyObject = msg_send![class!(UITextField), new];
+        let _: () = msg_send![server, setTranslatesAutoresizingMaskIntoConstraints: Bool::NO];
+        let _: () = msg_send![server, setText: &*ns(&crate::data::server_setting())];
+        let _: () = msg_send![server, setPlaceholder: &*ns("PC address (port-pc)")];
+        let _: () = msg_send![server, setBorderStyle: 3isize];
+        let _: () = msg_send![server, setAutocapitalizationType: 0isize];
+        let _: () = msg_send![server, setAutocorrectionType: 1isize];
+        let _: () = msg_send![server, setKeyboardType: 3isize];
+        let _: () = msg_send![server, setReturnKeyType: 9isize];
+        let small: *mut AnyObject = msg_send![class!(UIFont), systemFontOfSize: 13.0f64];
+        let _: () = msg_send![server, setFont: small];
+        // Event 1 << 19: editing ended by Return.
+        let _: () = msg_send![server, addTarget: target, action: sel!(serverChanged:), forControlEvents: 1usize << 19];
+        SERVER_FIELD.store(server, Ordering::Release);
         // Live keys for the title until controllers are wired (the pad's A is Enter, B is Esc).
         let keys = stack(&[
             button("Up", target, sel!(keyPress:)),
@@ -187,16 +206,17 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         if !font.is_null() {
             let _: () = msg_send![text, setFont: font];
         }
-        for v in [stages, metal, keys, text] {
+        for v in [stages, server, metal, keys, text] {
             let _: () = msg_send![root, addSubview: v];
         }
-        // From the top: the stage buttons, the picture (16:9), the keys, the log.
-        for row in [stages, metal, keys, text] {
+        // From the top: the stage buttons, the PC's address, the picture (16:9), the keys, the log.
+        for row in [stages, server, metal, keys, text] {
             pin(row, sel!(leadingAnchor), guide, sel!(leadingAnchor), 0.0);
             pin(row, sel!(trailingAnchor), guide, sel!(trailingAnchor), 0.0);
         }
         pin(stages, sel!(topAnchor), guide, sel!(topAnchor), 2.0);
-        pin(metal, sel!(topAnchor), stages, sel!(bottomAnchor), 2.0);
+        pin(server, sel!(topAnchor), stages, sel!(bottomAnchor), 2.0);
+        pin(metal, sel!(topAnchor), server, sel!(bottomAnchor), 2.0);
         let height: *mut AnyObject = msg_send![metal, heightAnchor];
         let width: *mut AnyObject = msg_send![metal, widthAnchor];
         let ratio: *mut AnyObject =
@@ -222,12 +242,14 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         }
     }
     show_log(&crate::log::screen_text());
+    start_uploader();
     if LAST_RUN_UNFINISHED.load(Ordering::SeqCst) {
+        // What the last run left goes to the PC by itself; nothing else starts.
         logln!(
-            "Tap 'Checks' or 'Boot' to run again, 'Share log' or 'Share zip' to send what the last run left."
+            "Tap 'Sync', 'Checks' or 'Boot' to go on. The last run's log goes to the PC by itself if the link is up; 'Zip' shares it by hand."
         );
     } else {
-        start_stage(Stage::Checks);
+        start_stage(Stage::Launch);
     }
 }
 
@@ -250,6 +272,9 @@ unsafe fn stack(views: &[*mut AnyObject]) -> *mut AnyObject {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
+    /// What a launch does by itself: sync, then checks, then boot if `Documents/autoboot` is there.
+    Launch,
+    Sync,
     Checks,
     Boot,
 }
@@ -266,6 +291,14 @@ fn start_stage(stage: Stage) {
         .spawn(move || {
             let layer = layer as *mut AnyObject;
             let boot_next = match stage {
+                Stage::Launch => {
+                    sync();
+                    checks(layer)
+                }
+                Stage::Sync => {
+                    sync();
+                    false
+                }
                 Stage::Checks => checks(layer),
                 Stage::Boot => true,
             };
@@ -277,6 +310,90 @@ fn start_stage(stage: Stage) {
     if let Err(e) = spawned {
         logln!("cannot start the stage thread: {e}");
         STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The sync stage: fetch from the PC what Documents lacks (packs, shader libraries, settings).
+fn sync() {
+    let Some(mut link) = crate::data::link() else {
+        logln!("sync: this build has no link key (built without one): data must be in the bundle");
+        return;
+    };
+    crate::log::stage_begin("sync");
+    let outcome = match link.hello() {
+        Err(e) => {
+            logln!("sync: {e}");
+            logln!(
+                "sync: is Tailscale switched ON on this phone? Switch it on, then tap 'Sync'. Address used: {}",
+                crate::data::server_setting()
+            );
+            "the PC was not reached".to_owned()
+        }
+        Ok(_) => {
+            LINK_UP.store(true, Ordering::SeqCst);
+            logln!("sync: connected to {}", link.reached().unwrap_or("the PC"));
+            match link.pull(&crate::data::documents(), &mut |line| logln!("{line}")) {
+                Ok(pulled) => {
+                    let settings = pulled
+                        .changed
+                        .iter()
+                        .any(|p| p == "baremetal.env" || p == "phone-defaults.txt");
+                    if settings && !BOOTED.load(Ordering::SeqCst) {
+                        for line in crate::data::reapply_environment() {
+                            logln!("{line}");
+                        }
+                    }
+                    format!(
+                        "{} of {} files fetched ({} MB)",
+                        pulled.fetched,
+                        pulled.files,
+                        pulled.fetched_bytes >> 20
+                    )
+                }
+                Err(e) => {
+                    logln!("sync: {e}");
+                    "stopped early; 'Sync' continues where it stopped".to_owned()
+                }
+            }
+        }
+    };
+    crate::log::stage_end("sync", &outcome);
+}
+
+/// Sends the log, the seeds file and new shader misses to the PC every few seconds while the link
+/// is up, so that a run's results arrive without anyone tapping anything, and a run that ends by
+/// being killed has already sent all but its last seconds.
+fn start_uploader() {
+    if crate::data::link_key().is_none() {
+        return;
+    }
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .to_string();
+    let spawned = std::thread::Builder::new().name("uploader".into()).spawn(move || {
+        let mut sent = std::collections::HashMap::new();
+        let mut announced = false;
+        loop {
+            // A fresh link each round: the address may have been edited.
+            if let Some(mut link) = crate::data::link() {
+                match link.push_reports(&crate::data::documents(), crate::data::build_id(), &run, &mut sent) {
+                    Ok((files, _)) => {
+                        LINK_UP.store(true, Ordering::SeqCst);
+                        if !announced && files > 0 {
+                            announced = true;
+                            logln!("upload: this run's log and misses go to the PC as they are written (run {run})");
+                        }
+                    }
+                    Err(_) => LINK_UP.store(false, Ordering::SeqCst),
+                }
+            }
+            let pause = if LINK_UP.load(Ordering::SeqCst) { 5 } else { 20 };
+            std::thread::sleep(std::time::Duration::from_secs(pause));
+        }
+    });
+    if let Err(e) = spawned {
+        logln!("cannot start the uploader thread: {e}");
     }
 }
 
@@ -336,7 +453,9 @@ fn checks(layer: *mut AnyObject) -> bool {
             logln!("  - {line}");
         }
     }
-    logln!("'Share log' sends the log; 'Share zip' sends logs and shader misses in one file.");
+    logln!(
+        "Results go to the PC by themselves while the link is up; 'Zip' shares logs and shader misses by hand."
+    );
     failed == 0 && missing.is_empty() && autoboot && !booted
 }
 
@@ -444,6 +563,36 @@ extern "C-unwind" fn run_checks_action(_this: &AnyObject, _cmd: Sel, _sender: *m
     start_stage(Stage::Checks);
 }
 
+extern "C-unwind" fn sync_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    save_server_field();
+    start_stage(Stage::Sync);
+}
+
+/// Return in the address field: keep the address, put the keyboard away, sync.
+extern "C-unwind" fn server_changed_action(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    // SAFETY: the sender is the UITextField.
+    let _: bool = unsafe { msg_send![sender, resignFirstResponder] };
+    save_server_field();
+    start_stage(Stage::Sync);
+}
+
+fn save_server_field() {
+    let field = SERVER_FIELD.load(Ordering::Acquire);
+    if field.is_null() {
+        return;
+    }
+    // SAFETY: a UITextField on the main thread.
+    let text: *mut NSString = unsafe { msg_send![field, text] };
+    if !text.is_null() {
+        // SAFETY: a live NSString.
+        let text = unsafe { (*text).to_string() };
+        if text.trim() != crate::data::server_setting() {
+            crate::data::set_server_setting(&text);
+            logln!("PC address set to {}", text.trim());
+        }
+    }
+}
+
 extern "C-unwind" fn boot_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
     start_stage(Stage::Boot);
 }
@@ -534,6 +683,11 @@ unsafe fn add_actions(class: &mut ClassBuilder) {
             run_checks_action as extern "C-unwind" fn(_, _, _),
         );
         class.add_method(sel!(boot:), boot_action as extern "C-unwind" fn(_, _, _));
+        class.add_method(sel!(sync:), sync_action as extern "C-unwind" fn(_, _, _));
+        class.add_method(
+            sel!(serverChanged:),
+            server_changed_action as extern "C-unwind" fn(_, _, _),
+        );
         class.add_method(
             sel!(shareLog:),
             share_log_action as extern "C-unwind" fn(_, _, _),

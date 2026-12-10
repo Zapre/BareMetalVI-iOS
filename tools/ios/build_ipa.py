@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMetal.ipa.
+r"""Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMetal.ipa.
 
     python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [-j N]
                                   [--lift DIR] [--data NAME=DIR ...] [--blob-mb N]
+                                  [--link-key FILE] [--server HOST[:PORT]] [--server-fallback ADDRESS]
 
 1. cargo builds `baremetal-ios` for aarch64-apple-ios as a static library (tools/ios/ios_env.py sets
    the compiler, archiver and header root).
@@ -15,6 +16,10 @@
    lift leaves them), data/NAME/ from each --data NAME=DIR (the app copies it to Documents/NAME at
    first launch; the same NAME may be given twice to merge folders), and with --blob-mb a generated
    code library of that size (NOPs) for the "does the phone take an image this large" check.
+The network link: the key file made by `transfer_server.py --new-key` (default
+D:\port\ios\transfer\key.txt) is baked into the app, with the server's name (default port-pc) and
+a numeric fallback address (default: this PC's tailnet address). Without a key file the app is
+built with no link and takes its data from the bundle only.
 Lifted code, packs and shader libraries are game-derived: an .ipa that holds them is for the
 owner's phone only and never goes anywhere else.
 The result is unsigned: sign it with the owner's signing service, or locally with zsign (README).
@@ -115,6 +120,14 @@ def info_plist(build_id: str) -> dict:
             },
         },
         "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
+        # The link to the PC is plain TCP inside a private (VPN) network, encrypted by the app itself.
+        # Plain sockets are outside App Transport Security; the keys are here so that a later move to
+        # the system's HTTP stack, or a prompt for local network access, does not need a new look.
+        "NSLocalNetworkUsageDescription": "Fetches the app's data from, and sends its logs to, the owner's own PC on their private network.",
+        "NSAppTransportSecurity": {
+            "NSAllowsLocalNetworking": True,
+            "NSExceptionDomains": {"port-pc": {"NSExceptionAllowsInsecureHTTPLoads": True, "NSIncludesSubdomains": True}},
+        },
     }
 
 
@@ -193,11 +206,33 @@ def main():
     ap.add_argument("--data", action="append", default=[], metavar="NAME=DIR",
                     help="ship DIR as data/NAME in the bundle; the app copies it to Documents/NAME (repeatable, merges)")
     ap.add_argument("--blob-mb", type=int, default=0, help="add Frameworks/libblob.dylib: this many MiB of generated code")
+    ap.add_argument("--link-key", type=Path, default=Path(r"D:\port\ios\transfer\key.txt"),
+                    help="key file shared with transfer_server.py (never in the repository)")
+    ap.add_argument("--server", default="port-pc", help="the PC's name on the private network, optionally :port")
+    ap.add_argument("--server-fallback", default=None, help="numeric address tried after the name (default: tailscale ip -4)")
     ap.add_argument("-j", type=int, default=4)
     a = ap.parse_args()
     env = ios_env.env()
     build_id = time.strftime("%Y%m%d%H%M")
     env["BAREMETAL_IOS_BUILD"] = build_id
+    if a.link_key.is_file():
+        key = a.link_key.read_text().strip()
+        if len(key) != 64 or any(c not in "0123456789abcdefABCDEF" for c in key):
+            sys.exit(f"{a.link_key}: expected 64 hex digits")
+        fallback = a.server_fallback
+        if fallback is None:
+            tailscale = r"C:\Program Files\Tailscale\tailscale.exe"
+            try:
+                fallback = subprocess.run([tailscale if Path(tailscale).exists() else "tailscale", "ip", "-4"],
+                                          capture_output=True, text=True, timeout=10).stdout.split()[0]
+            except (OSError, IndexError, subprocess.TimeoutExpired):
+                fallback = ""
+        env["BAREMETAL_IOS_TRANSFER_KEY"] = key
+        env["BAREMETAL_IOS_SERVER"] = a.server
+        env["BAREMETAL_IOS_SERVER_FALLBACK"] = fallback
+        print(f"link: key from {a.link_key}, server {a.server}, fallback {fallback or '(none)'}")
+    else:
+        print(f"link: no key file at {a.link_key}: this build has no network link")
     # Panic messages carry source paths. Keep this machine's folders (and the user name in them) out
     # of the binary.
     cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))

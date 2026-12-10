@@ -46,24 +46,42 @@ pub fn bootpack_dir() -> PathBuf {
 /// Sets `name` unless the owner's switch file or the environment already did.
 fn default_env(name: &str, value: &str, set: &mut Vec<String>) {
     if std::env::var_os(name).is_none() {
-        // SAFETY: called from `main` before any other thread exists.
+        // SAFETY: called from `main` before any other thread exists, or between stages while no
+        // title runs (see `reapply_environment`).
         unsafe { std::env::set_var(name, value) };
         set.push(format!("{name}={value}"));
     }
 }
 
+/// `BAREMETAL_*` names that were in the environment before the app set anything: those are never
+/// touched when the settings are read again.
+static ORIGINAL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 /// The settings file (`Documents/baremetal.env`), then the phone defaults for what it leaves unset.
 /// Call first in `main`, before any thread starts: the runtime reads its switches from the
 /// environment. Returns lines for the log.
+///
+/// Everything here is data the PC can replace over the link without a new build: the settings
+/// file, and `Documents/phone-defaults.txt`, which stands in for the copy compiled into the app.
 pub fn apply_environment() -> Vec<String> {
+    ORIGINAL.get_or_init(|| {
+        std::env::vars_os()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .filter(|k| k.starts_with("BAREMETAL_"))
+            .collect()
+    });
     let docs = documents();
-    // SAFETY: called from `main` before any other thread exists.
+    // SAFETY: called from `main` before any other thread exists (or as `reapply_environment` says).
     let mut set = unsafe { baremetal_hle::launch::read_settings(&docs) };
-    // The GPU side's defaults (crates/baremetal-metal/ios/phone-defaults.txt), with the cache folder
-    // agreed in IOS_PORT.md.
-    let (pairs, _) = baremetal_core::sandbox::parse_env_file(include_str!(
+    // The GPU side's defaults, with the cache folder agreed in IOS_PORT.md.
+    let fetched = std::fs::read_to_string(docs.join("phone-defaults.txt")).ok();
+    if fetched.is_some() {
+        set.push("settings: phone defaults from Documents/phone-defaults.txt".to_owned());
+    }
+    let defaults = fetched.as_deref().unwrap_or(include_str!(
         "../../../crates/baremetal-metal/ios/phone-defaults.txt"
     ));
+    let (pairs, _) = baremetal_core::sandbox::parse_env_file(defaults);
     for (name, value) in pairs {
         if name == "BAREMETAL_MSC_PREBUILT" {
             default_env(&name, &library_cache().to_string_lossy(), &mut set);
@@ -94,6 +112,61 @@ pub fn apply_environment() -> Vec<String> {
         &mut set,
     );
     set
+}
+
+/// Reads the settings again after the link brought new ones: every `BAREMETAL_*` name the app set
+/// itself is removed and set afresh. Only between stages and before a title has started (the
+/// runtime reads each switch once, at its first use, and other threads must not be reading the
+/// environment meanwhile: the app's own threads are idle then).
+pub fn reapply_environment() -> Vec<String> {
+    let original = ORIGINAL.get().cloned().unwrap_or_default();
+    let ours: Vec<String> = std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|k| k.starts_with("BAREMETAL_") && !original.contains(k))
+        .collect();
+    for name in ours {
+        // SAFETY: as the function's comment says.
+        unsafe { std::env::remove_var(&name) };
+    }
+    apply_environment()
+}
+
+// ---- the link to the PC ----
+
+/// The key shared with the PC's server, baked in at build time (`tools/ios/build_ipa.py`); `None`
+/// in a build made without one, which then has no link.
+pub fn link_key() -> Option<[u8; 32]> {
+    option_env!("BAREMETAL_IOS_TRANSFER_KEY").and_then(crate::sync::key_from_hex)
+}
+
+/// The server's address as the owner set it (`Documents/server.txt`), else the build's default.
+pub fn server_setting() -> String {
+    std::fs::read_to_string(documents().join("server.txt"))
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            option_env!("BAREMETAL_IOS_SERVER")
+                .unwrap_or("port-pc")
+                .to_owned()
+        })
+}
+
+pub fn set_server_setting(text: &str) {
+    let _ = std::fs::write(documents().join("server.txt"), format!("{}\n", text.trim()));
+}
+
+/// A link to the PC, or `None` in a build without a key. The build's fallback address (the PC's
+/// numeric tailnet address) is tried after the name.
+pub fn link() -> Option<crate::sync::Link> {
+    let key = link_key()?;
+    let fallback = option_env!("BAREMETAL_IOS_SERVER_FALLBACK").unwrap_or("");
+    Some(crate::sync::Link::new(&key, &server_setting(), &[fallback]))
+}
+
+/// This build's id, as the PC files uploads under it.
+pub fn build_id() -> &'static str {
+    option_env!("BAREMETAL_IOS_BUILD").unwrap_or("dev")
 }
 
 /// One live key press for the running title (`BAREMETAL_KEYS_FILE`).

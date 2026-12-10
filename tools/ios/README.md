@@ -9,7 +9,7 @@ need are our own (`sysroot/`).
 | `ios_env.py` | Runs a command with the cross-build environment: clang, ld64.lld, llvm-ar, `SDKROOT=tools/ios/sysroot`, deployment target 17.0 |
 | `link_stubs.py` | Turns the list of symbols a binary imports into `.tbd` stubs, one per system library, classified by name |
 | `build_ipa.py` | cargo build of `apps/baremetal-ios` (static library), two-pass link with ld64.lld, bundle (lifted code, data folders), unsigned `.ipa` |
-| `device.py` | the phone over USB (pymobiledevice3): install, push data into Documents, pull logs and shader misses back |
+| `transfer_server.py` | the PC end of the phone's network link: serves data to the app, receives its logs and shader misses |
 | `sysroot/usr/include` | Minimal hand-written C library declarations (string.h, stdlib.h, stdio.h, math.h, ...) for C compiled for the phone; the lifted code's build uses the same set |
 
 ## One-time setup on the PC
@@ -88,99 +88,98 @@ library (5 s). The lifted dylibs have no signature slot of their own (they are l
 
 ## What the app does
 
+At launch the app does, by itself: **Sync**, then **Checks**, then **Boot** if `Documents/autoboot`
+exists and the checks passed. If the last launch was in a stage when the process went away, it
+says so and starts nothing by itself. Each stage also has a button.
+
 | Button | Stage |
 |---|---|
-| **Checks** (also runs by itself at launch, unless the last run did not end in order) | copies bundle data to Documents; inventory of what is on the phone; Metal device values and 3 s of frames through the layer; the GPU host's device report and constructor; the GPU tests (`baremetal_metal::selftest::run`) over `Documents/library-cache`; memory checks through `baremetal_platform::mem` (reservation, commit/protect, a page pool mapped twice over the reservation, a walked fixed address, the title's 6.1 GiB pool, address space left, a 16 GiB sparse file from tmp mapped twice); every lifted dylib loaded; the large generated library loaded and paged; one lifted function called (the lifter's `lift_check`, only when a boot is not possible anyway, because the runtime can serve one main image per process) |
-| **Boot** (starts by itself after passing checks if `Documents/autoboot` exists) | `baremetal_hle::launch::start` with the app's `CAMetalLayer`, `Documents` as the data root, `Documents/game` as the title folder and the bundle's `Frameworks` as the lift folder; waits for the title and logs how it ended |
-| **Share log** | the share sheet for `Documents/logs/baremetal.log` |
-| **Share zip** | writes `Documents/logs/*`, `Documents/library-cache/missing/*` and the two settings files into one zip and opens the share sheet for it: the way back for shader misses without a cable |
+| **Sync** | fetches from the PC what `Documents` lacks or has in another version: packs, shader libraries, settings (see "The network link"). New settings are read at once. Without the link the app goes on with what it has |
+| **Checks** | copies bundle data to Documents; inventory; Metal device values and 3 s of frames; the GPU host's device report and constructor; the GPU tests (`baremetal_metal::selftest::run`) over `Documents/library-cache`; memory checks through `baremetal_platform::mem` (reservation, commit/protect, a page pool mapped twice over the reservation, a walked fixed address, the title's 6.1 GiB pool, address space left, a 16 GiB sparse file from tmp mapped twice); every lifted dylib loaded; the large generated library loaded and paged; one lifted function called (the lifter's `lift_check`, only when a boot is not possible anyway, because the runtime serves one main image per process) |
+| **Boot** | `baremetal_hle::launch::start` with the app's `CAMetalLayer`, `Documents` as the data root, `Documents/game` as the title folder and the bundle's `Frameworks` as the lift folder; waits for the title and logs how it ended |
+| **Log** | the share sheet for `Documents/logs/baremetal.log` |
+| **Zip** | `Documents/logs/*`, `Documents/library-cache/missing/*` and the settings files in one zip, in the share sheet: the way back by hand when the link is down |
 | **Up Down Left Right Enter Esc** | one live key each for the running title (`BAREMETAL_KEYS_FILE`), until controllers are wired |
 
-Every log line is written to the file at once. `Documents/logs/state.txt` names the stage in
-progress; if a stage is still named there at the next launch, the app says that the last run did
-not finish it (killed by iOS, crashed or closed) and starts nothing by itself.
+The text field under the buttons is the PC's address on the private network (default `port-pc`;
+Return saves it to `Documents/server.txt` and syncs).
 
-Before any thread starts, `main` reads `Documents/baremetal.env` (the owner's switches) and then
-sets what is still unset: the GPU side's phone defaults (`crates/baremetal-metal/ios/phone-defaults.txt`),
-`BAREMETAL_MSC_PREBUILT=Documents/library-cache`, `BAREMETAL_GPK_DIR` / `BAREMETAL_GPK_GAME` when a
-pack folder is there, Enter every 2 s from 4 s to 80 s (`BAREMETAL_KEYS`, as upstream's launcher),
-and the live key file.
+While the link is up, an uploader sends the log (only what was added), `runtime-seeds.txt` and new
+shader misses to the PC every 5 seconds. A run that iOS kills has therefore already delivered all
+but its last seconds, and the rest goes at the next launch. Every log line is written to the file
+at once; `Documents/logs/state.txt` names the stage in progress.
+
+Before any thread starts, `main` reads `Documents/baremetal.env` and then sets what is still unset:
+the GPU side's phone defaults (`Documents/phone-defaults.txt` if the PC sent one, else the copy
+compiled in), `BAREMETAL_MSC_PREBUILT=Documents/library-cache`, `BAREMETAL_GPK_DIR` /
+`BAREMETAL_GPK_GAME` when a pack folder is there, Enter every 2 s from 4 s to 80 s
+(`BAREMETAL_KEYS`), and the live key file.
 
 ## Folders on the phone
 
 | Folder | What | How it gets there |
 |---|---|---|
 | `Documents/logs` | log, previous log, state, live keys | written by the app |
-| `Documents/game` | the title's loose files: executable, DLLs, `MicrosoftGame.config` | `--data game=DIR` or `device.py push game=DIR` |
-| `Documents/bootpack` | packed title data (GPK2) | `--data bootpack=DIR` or `device.py push bootpack=DIR` |
-| `Documents/library-cache` | Metal libraries converted on the PC, with `PREBUILT`; the app writes `missing/` inside | `--data library-cache=DIR` or `device.py push library-cache=DIR` |
-| `Documents/baremetal.env`, `baremetal.toml`, `autoboot` | settings the owner may add | Files app, or `device.py push` |
+| `Documents/game` | the title's loose files: executable, DLLs, `MicrosoftGame.config` | the link (`--map game=DIR`) or the bundle (`--data game=DIR`) |
+| `Documents/bootpack` | packed title data (GPK2) | the link (`--map bootpack=DIR`) or the bundle |
+| `Documents/library-cache` | Metal libraries converted on the PC, with `PREBUILT`; the app writes `missing/` inside | the link (`--map library-cache=DIR`) or the bundle |
+| `Documents/baremetal.env`, `phone-defaults.txt`, `baremetal.toml`, `autoboot` | settings | the link (`--file NAME=PATH`), or the Files app |
+| `Documents/server.txt` | the PC's address | the text field in the app |
 | `Documents/runtime-seeds.txt` | functions the lift missed, for the next lift | written by the runtime |
 
-## Getting data onto the phone: two routes
+## The network link
 
-| | (a) inside the `.ipa` (`--data`) | (b) over USB (`device.py push`) |
-|---|---|---|
-| Owner's effort | none beyond the usual sign and install | once: install Apple Devices, trust the PC |
-| Size of each sideload | lifted code + all data: about 3 to 4 GB, uploaded to the signing service every time anything changes | lifted code only (the app with the 16 DLLs is 17 MB; the main executable's lift adds about 1.3 GB of code) |
-| Changing data (a new shader library set after a miss round, a rebuilt pack) | a full re-sign and reinstall | one push, no re-sign: the app keeps Documents across updates |
-| Getting misses back | Share zip | `device.py pull`, or Share zip |
-| Risk | unknown upload limit and time at the signing service; an archive over 4 GB needs zip64, which installers may not read | pymobiledevice3 against iOS 27 is untested here |
-
-Recommendation: **(b) for everything that is data**, with (a) kept working as the fallback for a
-first run before the cable is set up. The miss loop is what decides it: every round of it would
-otherwise be a multi-gigabyte upload.
-
-## Signing and the device loop from Windows
-
-Two tools, both installed under `D:\port\ios\devtools` on this PC (outside the repository):
-
-| Tool | Source | Licence | Use |
-|---|---|---|---|
-| zsign 1.1.3 | github.com/zhlynn/zsign release `zsign-windows-x64.zip`, SHA-256 checked against the release's `SHA256SUMS.txt` | MIT | sign an `.ipa` locally |
-| pymobiledevice3 11.75.0 | PyPI, in its own venv | GPL-3.0 | install, file push/pull, syslog, crash reports, launch |
-
-What works today without the phone: both tools run; `zsign -a` re-signs the probe app's bundle;
-`pymobiledevice3 doctor` reports one missing piece, the USB service (below).
-
-### What only the owner can do (once)
-
-1. **Install Apple's device support**: the "Apple Devices" app from the Microsoft Store (or iTunes
-   for Windows from apple.com). It brings the USB driver and the service pymobiledevice3 talks to.
-   Check: `pymobiledevice3 doctor` no longer says "usbmux daemon not reachable".
-2. **Connect and trust**: plug the phone in, unlock it, tap Trust, enter the passcode.
-   Check: `pymobiledevice3 usbmux list` shows the phone.
-3. **Developer Mode** on the phone (Settings, Privacy & Security, Developer Mode), if it is not
-   already on. Launching with console output and mounting the developer disk image need it.
-4. **Signing files, if the signing service lets you download them**: the certificate with its
-   private key (`.p12`) and the provisioning profile (`.mobileprovision`) that lists this phone.
-   Put them in `D:\port\ios\signing\` (never in a repository). Then convert the `.p12` once, so
-   that no password has to be stored or typed by anyone else:
-
-   ```
-   openssl pkcs12 -in cert.p12 -nodes -nocerts -out key.pem
-   openssl pkcs12 -in cert.p12 -nokeys -out cert.pem
-   ```
-
-   (You type the `.p12` password yourself; nothing else needs it afterwards.)
-   If the service does not hand these out, keep uploading the `.ipa` to it as before: the build
-   and everything else here still work.
-
-### The loop, once those are done
+The phone is never near this PC, so there is no cable: builds reach it as an `.ipa` the owner signs
+and installs, and everything else travels over a private network (Tailscale on both; this PC is
+`port-pc`). `transfer_server.py` is the PC end, `apps/baremetal-ios/src/sync.rs` the phone end.
 
 ```
-set S=D:\port\ios\signing
-D:\port\ios\devtools\zsign\bin\zsign.exe -k %S%\key.pem -c %S%\cert.pem -m %S%\profile.mobileprovision -o signed.ipa BareMetal.ipa
-python tools/ios/device.py install signed.ipa
-python tools/ios/device.py push game=<loose files> bootpack=D:\port\bootpack library-cache=D:\port\bmvi-data\metal-cache-boot
-python tools/ios/device.py launch
-python tools/ios/device.py pull D:\port\ios\from-phone
+python tools/ios/transfer_server.py --new-key            (once; D:\port\ios\transfer\key.txt, never in a repository)
+D:\port\ios\transfer\serve.cmd                            (the server, as it is run on this PC)
 ```
 
-Not tested yet: everything after `zsign` needs the phone attached. The bundle id on the phone is
-whatever the profile dictates (`device.py apps` lists it; pass `--bundle-id`). zsign's own archive
-has no Unix file modes when made on Windows; if an install made from it fails to start, sign the
-unpacked `Payload` folder and zip it with `build_ipa.write_ipa`.
+- **Where it listens:** on this PC's tailnet address only (`tailscale ip -4`), port 8765. It refuses to
+  bind to every interface. On this PC it runs under the system Python, which Windows already allows
+  inbound on private networks (the Tailscale adapter is one); another Python needs its own rule.
+- **Who may talk to it:** every request carries a token derived from the key file; a request without
+  it gets 401 before anything is read. The app has the key baked in by `build_ipa.py`
+  (`--link-key`), so a new key needs a new build.
+- **What passes:** every body, both ways, is encrypted and authenticated (ChaCha20-Poly1305 under a
+  key derived from the same file, bound to the request it belongs to), on top of the private
+  network's own encryption.
+- **Down:** the server offers one tree in the layout of the app's Documents (`--map NAME=DIR`,
+  `--file NAME=PATH`). The app takes the list (path, size, SHA-256), fetches what it lacks in 4 MiB
+  pieces, resumes a broken file at the last whole piece, and checks every file's hash. Files already
+  there with the right hash (from the bundle, say) are not fetched again.
+- **Up:** `D:\port\ios\device-logs\<build>\<launch time>\` gets `logs/`, `runtime-seeds.txt` and
+  `library-cache/missing/` (`prebake --misses` reads that folder's parent as a cache).
+- **Test without a phone:** `cargo run -p baremetal-ios --example sync_cli -- <key file> <host> <folder>
+  [push <build> <run>]` is the app's client on the PC. Run on 2026-12-10 against the server on the
+  tailnet address: pull by name and by address, a second pull that fetches nothing, a resume from a
+  partial file, a wrong key (refused), loopback (not served), a push.
+
+**What can change without a new `.ipa`:** everything that is data. The packs, the shader library
+cache (so a round of the miss loop is: misses arrive here by themselves, `prebake --misses`, the
+next launch fetches the new libraries), the title's loose files, every switch
+(`baremetal.env`), the GPU side's phone defaults (`phone-defaults.txt`), `baremetal.toml`, and
+whether a launch boots by itself (`autoboot`). **What needs a new `.ipa`:** the app's own code, any
+crate of the runtime, and the lifted code (iOS runs only code signed inside the app).
+
+**Fallback with no network: everything in the `.ipa`** (`--data`). The app copies bundle data to
+Documents at first launch (a clone on the phone: no time, no second copy). Measured: the app, 16
+lifted DLLs, the boot shader cache (345 MB) and `D:\port\bootpack` at 2.3 GB give a 2,643 MB `.ipa`
+(packs and libraries barely compress); built and zipped in 2 minutes. With the main executable's
+lift (about 1.3 GB of code, which deflates about 2.5 times) expect 3.1 to 3.2 GB, still under the
+4 GB limit of a plain zip. Results then come back by hand with the **Zip** button.
+
+## Signing
+
+The owner signs and installs each `.ipa` with their signing service. On this PC, zsign 1.1.3
+(github.com/zhlynn/zsign release `zsign-windows-x64.zip`, MIT, SHA-256 checked against the release's
+`SHA256SUMS.txt`; in `D:\port\ios\devtools`) is used only as an acceptance test: `zsign -a`
+(ad-hoc) re-signs the whole bundle, lifted dylibs and the 1.3 GB generated library included, in 5 s.
+It could sign for real with the owner's certificate and profile, if their service hands those out;
+nothing depends on it.
 
 ## Lifted code in the bundle (agreed layout, see IOS_PORT.md)
 

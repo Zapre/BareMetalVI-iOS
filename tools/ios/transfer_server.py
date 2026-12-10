@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+r"""The PC end of the phone's network link: serves data to the app and receives its logs.
+
+    python tools/ios/transfer_server.py --new-key                       (once: writes the key file)
+    python tools/ios/transfer_server.py ^
+        --map library-cache=D:\port\bmvi-data\metal-cache-boot ^
+        --map bootpack=D:\port\bootpack ^
+        --file baremetal.env=D:\port\ios\transfer\baremetal.env
+
+The phone and this PC are in one private Tailscale network. The server listens on this PC's
+tailnet address only (never the LAN or all interfaces), every request must carry the token derived
+from the key, and every body, in both directions, is encrypted and authenticated with
+ChaCha20-Poly1305 under a key derived from the same key file. The app has the key baked in at build
+time (tools/ios/build_ipa.py reads the same file). The key file lives outside the repository.
+
+What the app sees is one tree, the layout of its Documents folder: `--map NAME=DIR` puts a folder
+there under NAME (the same NAME twice merges), `--file NAME=PATH` one file. The app fetches the
+manifest (path, size, SHA-256 of every file), downloads what it lacks in 4 MiB pieces (a broken
+download resumes), and checks each file's hash. Uploads go to
+<uploads>\<build>\<run>\<name>, appended at the offset the app names.
+
+Protocol (version 1), all over HTTP/1.1:
+  header  X-BM-Auth: first 32 hex digits of SHA-256("baremetal-transfer-auth-v1" + key)
+  body    12-byte nonce, then ChaCha20-Poly1305(key = SHA-256("baremetal-transfer-enc-v1" + key),
+          associated data = "req:" or "resp:" + the request's path and query)
+  GET  /v1/hello                           -> "ok <unix time> <manifest id>"
+  GET  /v1/manifest                        -> "# manifest v1 <id>", then "<sha256> <size> <path>" lines
+  GET  /v1/file?i=<line>&o=<offset>&n=<length>&m=<manifest id>   -> the bytes (409 if the manifest changed)
+  GET  /v1/pack?i=<line>,<line>,...&m=<manifest id>   -> several small files in one answer: for each, a
+                                             4-byte little-endian length, then its bytes (at most 8 MiB in all)
+  POST /v1/upload?build=<id>&run=<id>&name=<path>&o=<offset>     -> "ok <size now>"
+
+Needs the `cryptography` package (pip install cryptography).
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+DEFAULT_KEY = Path(r"D:\port\ios\transfer\key.txt")
+DEFAULT_UPLOADS = Path(r"D:\port\ios\device-logs")
+DEFAULT_PORT = 8765
+CHUNK_MAX = 8 << 20
+SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+TAILSCALE = r"C:\Program Files\Tailscale\tailscale.exe"
+
+
+def read_key(path: Path) -> bytes:
+    text = path.read_text().strip()
+    key = bytes.fromhex(text)
+    if len(key) != 32:
+        sys.exit(f"{path}: expected 64 hex digits")
+    return key
+
+
+def derive(key: bytes):
+    token = hashlib.sha256(b"baremetal-transfer-auth-v1" + key).hexdigest()[:32]
+    enc = hashlib.sha256(b"baremetal-transfer-enc-v1" + key).digest()
+    return token, enc
+
+
+def tailnet_address() -> str:
+    exe = TAILSCALE if os.path.exists(TAILSCALE) else "tailscale"
+    try:
+        out = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=10).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        out = []
+    if not out:
+        sys.exit("no tailnet address: is Tailscale running and signed in? (or pass --bind ADDRESS)")
+    return out[0]
+
+
+def safe_relative(name: str) -> bool:
+    parts = name.split("/")
+    return bool(name) and not name.startswith("/") and "\\" not in name and ":" not in name \
+        and all(p not in ("", ".", "..") for p in parts) and len(name) < 512
+
+
+class Tree:
+    """The files on offer, with their hashes (cached by size and modification time)."""
+
+    def __init__(self, maps, files, cache: Path):
+        self.maps, self.files, self.cache_path = maps, files, cache
+        self.lock = threading.Lock()
+        try:
+            self.cache = json.loads(cache.read_text())
+        except (OSError, ValueError):
+            self.cache = {}
+        self.entries, self.text, self.id = [], "", ""
+        self.refresh()
+
+    def refresh(self):
+        found = {}
+        for name, root in self.maps:
+            for path in sorted(root.rglob("*")):
+                if path.is_file() and not path.name.endswith((".part", ".done", ".log")):
+                    found[f"{name}/{path.relative_to(root).as_posix()}"] = path
+        for name, path in self.files:
+            if path.is_file():
+                found[name] = path
+        entries = []
+        for rel in sorted(found):
+            path = found[rel]
+            if not safe_relative(rel):
+                print(f"  skipped (name not allowed): {rel}")
+                continue
+            st = path.stat()
+            key = f"{path}|{st.st_size}|{st.st_mtime_ns}"
+            digest = self.cache.get(key)
+            if digest is None:
+                h = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for block in iter(lambda: f.read(1 << 20), b""):
+                        h.update(block)
+                digest = self.cache[key] = h.hexdigest()
+            entries.append((digest, st.st_size, rel, path))
+        body = "".join(f"{d} {s} {r}\n" for d, s, r, _ in entries)
+        ident = hashlib.sha256(body.encode()).hexdigest()[:16]
+        with self.lock:
+            self.entries, self.id = entries, ident
+            self.text = f"# manifest v1 {ident}\n{body}"
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_path.write_text(json.dumps(self.cache))
+        except OSError:
+            pass
+        return len(entries), sum(e[1] for e in entries)
+
+
+def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    aead = ChaCha20Poly1305(enc_key)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "bm"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def reply(self, status: int, plain: bytes = b""):
+            body = b""
+            if status == 200:
+                nonce = secrets.token_bytes(12)
+                body = nonce + aead.encrypt(nonce, plain, b"resp:" + self.path.encode())
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", "application/octet-stream")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def authorised(self) -> bool:
+            given = self.headers.get("X-BM-Auth", "")
+            if not secrets.compare_digest(given, token):
+                self.reply(401)
+                print(f"{time.strftime('%H:%M:%S')} refused (no valid token) from {self.client_address[0]}: {self.path[:60]}")
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.authorised():
+                return
+            url = urlsplit(self.path)
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            if url.path == "/v1/hello":
+                print(f"{time.strftime('%H:%M:%S')} hello from {self.client_address[0]}")
+                return self.reply(200, f"ok {int(time.time())} {tree.id}".encode())
+            if url.path == "/v1/manifest":
+                count, size = tree.refresh()
+                print(f"{time.strftime('%H:%M:%S')} manifest {tree.id}: {count} files, {size >> 20} MB")
+                return self.reply(200, tree.text.encode())
+            if url.path == "/v1/file":
+                try:
+                    index, offset, length = int(q["i"]), int(q["o"]), int(q["n"])
+                except (KeyError, ValueError):
+                    return self.reply(400)
+                with tree.lock:
+                    stale = q.get("m") != tree.id or not 0 <= index < len(tree.entries)
+                    entry = None if stale else tree.entries[index]
+                if entry is None:
+                    return self.reply(409)
+                _, size, rel, path = entry
+                if not 0 <= offset <= size or not 0 < length <= CHUNK_MAX:
+                    return self.reply(400)
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    data = f.read(min(length, size - offset))
+                if offset == 0:
+                    print(f"{time.strftime('%H:%M:%S')} sending {rel} ({size >> 10} KB)")
+                return self.reply(200, data)
+            if url.path == "/v1/pack":
+                try:
+                    indices = [int(x) for x in q["i"].split(",")]
+                except (KeyError, ValueError):
+                    return self.reply(400)
+                with tree.lock:
+                    stale = q.get("m") != tree.id or any(not 0 <= i < len(tree.entries) for i in indices)
+                    chosen = [] if stale else [tree.entries[i] for i in indices]
+                if stale:
+                    return self.reply(409)
+                if not chosen or len(chosen) > 256 or sum(e[1] for e in chosen) > CHUNK_MAX:
+                    return self.reply(400)
+                out = bytearray()
+                for _, size, rel, path in chosen:
+                    data = path.read_bytes()
+                    if len(data) != size:
+                        return self.reply(409)  # changed since the manifest was made
+                    out += len(data).to_bytes(4, "little") + data
+                return self.reply(200, bytes(out))
+            self.reply(404)
+
+        def do_POST(self):
+            if not self.authorised():
+                return
+            url = urlsplit(self.path)
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            try:
+                length = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                length = -1
+            if url.path != "/v1/upload" or not 12 + 16 <= length <= CHUNK_MAX + 64:
+                return self.reply(400)
+            body = self.rfile.read(length)
+            try:
+                plain = aead.decrypt(body[:12], body[12:], b"req:" + self.path.encode())
+            except InvalidTag:
+                return self.reply(403)
+            build, run, name = q.get("build", ""), q.get("run", ""), q.get("name", "")
+            try:
+                offset = int(q.get("o", "0"))
+            except ValueError:
+                return self.reply(400)
+            if not SAFE_ID.match(build) or not SAFE_ID.match(run) or not safe_relative(name) or offset < 0:
+                return self.reply(400)
+            target = uploads / build / run / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "r+b" if target.exists() else "w+b") as f:
+                f.seek(0, 2)
+                if offset > f.tell():
+                    return self.reply(409)  # a gap: the app starts this file again from 0
+                f.seek(offset)
+                f.write(plain)
+                f.truncate()
+                size = f.tell()
+            if offset == 0:
+                print(f"{time.strftime('%H:%M:%S')} receiving {build}/{run}/{name}")
+            self.reply(200, f"ok {size}".encode())
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--key", type=Path, default=DEFAULT_KEY)
+    ap.add_argument("--new-key", action="store_true", help="write a fresh key file and exit (a new key needs a new app build)")
+    ap.add_argument("--bind", default=None, help="address to listen on (default: this PC's tailnet address)")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--map", action="append", default=[], metavar="NAME=DIR")
+    ap.add_argument("--file", action="append", default=[], metavar="NAME=PATH")
+    ap.add_argument("--uploads", type=Path, default=DEFAULT_UPLOADS)
+    a = ap.parse_args()
+    if a.new_key:
+        if a.key.exists():
+            sys.exit(f"{a.key} exists: delete it yourself if you really want another key")
+        a.key.parent.mkdir(parents=True, exist_ok=True)
+        a.key.write_text(secrets.token_hex(32) + "\n")
+        print(f"key written to {a.key}; build the app after this so that it carries the same key")
+        return
+    if not a.key.exists():
+        sys.exit(f"no key at {a.key}: run with --new-key once")
+    token, enc_key = derive(read_key(a.key))
+    bind = a.bind or tailnet_address()
+    if bind in ("0.0.0.0", "::", ""):
+        sys.exit("refusing to listen on every interface: give the tailnet address")
+    maps, files = [], []
+    for item in a.map:
+        name, _, src = item.partition("=")
+        if not name or not Path(src).is_dir():
+            sys.exit(f"--map {item}: expected NAME=DIR")
+        maps.append((name, Path(src)))
+    for item in a.file:
+        name, _, src = item.partition("=")
+        if not name or not Path(src).is_file():
+            sys.exit(f"--file {item}: expected NAME=PATH of an existing file")
+        files.append((name, Path(src)))
+    print("hashing the files on offer (cached after the first time)...")
+    tree = Tree(maps, files, a.key.parent / "manifest-cache.json")
+    print(f"manifest {tree.id}: {len(tree.entries)} files, {sum(e[1] for e in tree.entries) >> 20} MB")
+    a.uploads.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer((bind, a.port), make_handler(tree, token, enc_key, a.uploads))
+    print(f"listening on {bind}:{a.port} (tailnet only); uploads go to {a.uploads}; Ctrl+C stops")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
