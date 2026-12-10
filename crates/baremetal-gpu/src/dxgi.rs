@@ -227,8 +227,44 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
+/// `BAREMETAL_DISPLAY_MODE=<w>x<h>`: the size of the one display mode the host reports. Unset:
+/// 3840x2160, the console's, but 1280x720 on a phone, where a second set of display-sized targets
+/// at 3840x2160 (13 textures, 403 MiB at a story load) was all the title made at that size.
+fn display_mode() -> (u32, u32) {
+    static MODE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let asked = baremetal_core::switches::DISPLAY_MODE.var().ok();
+        let mode = mode_asked(asked.as_deref(), cfg!(target_os = "ios"));
+        tracing::info!(width = mode.0, height = mode.1, "display mode reported to the title (BAREMETAL_DISPLAY_MODE)");
+        mode
+    })
+}
+
+/// [`display_mode`] for the switch's value `asked`, on a phone or not. A value that is not two
+/// sizes between 16 and 16384 is not taken.
+fn mode_asked(asked: Option<&str>, phone: bool) -> (u32, u32) {
+    let unset = if phone { (1280, 720) } else { (3840, 2160) };
+    let size = |v: &str| v.trim().parse::<u32>().ok().filter(|n| (16..=16384).contains(n));
+    asked
+        .and_then(|v| v.trim().split_once(['x', 'X']))
+        .and_then(|(w, h)| Some((size(w)?, size(h)?)))
+        .unwrap_or(unset)
+}
+
+#[cfg(test)]
+#[test]
+fn the_display_mode_is_the_consoles_unless_asked_or_on_a_phone() {
+    assert_eq!(mode_asked(None, false), (3840, 2160));
+    assert_eq!(mode_asked(None, true), (1280, 720));
+    assert_eq!(mode_asked(Some("1920x1080"), true), (1920, 1080));
+    assert_eq!(mode_asked(Some(" 2560 X 1440 "), false), (2560, 1440));
+    assert_eq!(mode_asked(Some("3840x2160"), true), (3840, 2160));
+    assert_eq!(mode_asked(Some("0x720"), true), (1280, 720));
+    assert_eq!(mode_asked(Some("big"), false), (3840, 2160));
+}
+
+/// The console's mode list: one mode at 60 Hz, 4K unless [`display_mode`] says otherwise (the
+/// title looks for a 120 Hz one to allow 120 Hz frame intervals).
 /// shortcut: fixed mode, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
@@ -250,9 +286,10 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
+    let (width, height) = display_mode();
     let mode = Mode {
-        width: 3840,
-        height: 2160,
+        width,
+        height,
         refresh: [60, 1],
         format: 0,
         scanlines: 1, // progressive
