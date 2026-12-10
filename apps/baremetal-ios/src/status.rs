@@ -1,8 +1,10 @@
-//! One line on screen with the memory figures, so that they can be read without the log:
+//! Two lines on screen. The first has the memory figures, so that they can be read without the log:
 //! the app's footprint, what is left before iOS's limit for the app, the phone's wired memory
 //! (all processes: what cannot be paged out or compressed, the figure the story load runs into),
 //! the count of memory warnings and, once there are any, the count of reads the packs lacked that
-//! were fetched from the PC. Updated once a second on the main thread; the same timer
+//! were fetched from the PC. The second names the lift in this build and says how the link to the
+//! PC is: `PC ok`, or in red what is wrong (not reached, slow, no link at all), then what it
+//! supplied. Updated once a second on the main thread; the same timer
 //! draws the log at its low rate while a title has the screen.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -56,19 +58,26 @@ pub fn text() -> String {
     let left = baremetal_platform::mem::available().map_or(0, |b| b as u64 >> 20);
     let wired = wired_mb().map_or("?".to_owned(), |mb| mb.to_string());
     let warnings = WARNINGS.load(Ordering::Relaxed);
-    // Reads the packs lacked that the PC supplied (and those it could not), once there are any.
+    // The second line: the lift in this build, then the link to the PC. What is wrong with it
+    // comes first (a long line loses its end); then what the PC supplied: reads the packs lacked
+    // (and those it could not give) and shader libraries the cache lacked.
+    let link = match crate::miss::trouble() {
+        Some(trouble) => format!("   {trouble}"),
+        None if crate::miss::registered() => "   PC ok".to_owned(),
+        None => String::new(),
+    };
     let misses = match crate::miss::counts() {
         (0, _, 0) => String::new(),
         (fetched, _, 0) => format!("   misses fetched {fetched}"),
         (fetched, _, failed) => format!("   misses fetched {fetched}, NOT {failed}"),
     };
-    // Shader libraries the cache lacked that the PC converted and sent.
     let shaders = match crate::miss::libraries() {
         0 => String::new(),
         n => format!("   shaders fetched {n}"),
     };
     format!(
-        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}{misses}{shaders}"
+        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}\nlift {}{link}{misses}{shaders}",
+        crate::data::lift_name()
     )
 }
 
@@ -92,6 +101,8 @@ pub unsafe fn make_label() -> *mut AnyObject {
         let _: () = msg_send![label, setTextColor: white];
         let _: () = msg_send![label, setTextAlignment: 1isize];
         let _: () = msg_send![label, setAdjustsFontSizeToFitWidth: Bool::YES];
+        let _: () = msg_send![label, setMinimumScaleFactor: 0.6f64];
+        let _: () = msg_send![label, setNumberOfLines: 2isize];
         let _: () = msg_send![label, setText: &*NSString::from_str(&text())];
         LABEL.store(label, Ordering::Release);
         label
@@ -102,8 +113,16 @@ extern "C-unwind" fn status_tick(_this: &AnyObject, _cmd: Sel, _timer: *mut AnyO
     let label = LABEL.load(Ordering::Acquire);
     if !label.is_null() {
         autoreleasepool(|_| {
-            // SAFETY: a UILabel on the main thread.
-            let _: () = unsafe { msg_send![label, setText: &*NSString::from_str(&text())] };
+            // SAFETY: a UILabel on the main thread. Red while the link to the PC is in trouble.
+            unsafe {
+                let _: () = msg_send![label, setText: &*NSString::from_str(&text())];
+                let color: *mut AnyObject = if crate::miss::trouble().is_some() {
+                    msg_send![objc2::class!(UIColor), systemRedColor]
+                } else {
+                    msg_send![objc2::class!(UIColor), whiteColor]
+                };
+                let _: () = msg_send![label, setTextColor: color];
+            }
         });
     }
     crate::log::tick();

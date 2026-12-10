@@ -250,6 +250,29 @@ lift folder next to the executable (`<bundle>/Frameworks`) before any path under
 Support. They are game-derived: they never enter this repository and an `.ipa` that contains them
 is for the owner's phone only.
 
+## Two builds from one compile (`--variant`)
+
+`build_ipa.py --variant NAME=DIR` (repeatable) compiles and links once and writes one `.ipa` per
+variant, `BareMetal-<build>-<NAME>.ipa`: the same executable, bundle and data, with the lifted dylibs
+of DIR and a file `lift.txt` holding NAME. `--lift` folders (the bench images) go into every variant.
+The bundle id and version are the same, so either installs over the other. The app shows the name
+on the second status line (`lift NAME`), in the first line of the log
+(`=== baremetal-ios 0.1.0 (<build>-<NAME>, lift <NAME>) started`), and files its uploads on the PC
+under `<build>-<NAME>`. A build made without a variant says `lift unnamed`.
+
+```
+python tools/ios/build_ipa.py --lift <bench folder> --variant a-dist=<lift folder> --variant b-aw=<other lift folder>
+```
+
+## The status lines
+
+Under the picture: `app N MB   left N MB   phone wired N MB   warnings N`, then
+`lift NAME   PC ok   misses fetched N   shaders fetched N`. In place of `PC ok`, in red:
+`PC NOT REACHED for N s, K waiting` (connection attempts find no PC; fetches wait up to their time
+limit, then fail), `PC SLOW: K waiting, N s` (a fetch has taken 3 s or more), or `NO PC LINK: what
+the pack lacks will fail` (the title was started while the PC did not answer; close the app, switch
+Tailscale on, open it and tap Boot). The screen stays awake for as long as the app is open.
+
 ## Input, and what became of the last run
 
 - **Controller.** A Bluetooth or wired pad with an extended gamepad (Xbox, DualShock 4, DualSense, MFi) drives the

@@ -11,7 +11,9 @@
 //!   into pieces that travel side by side (one connection of this path carries little).
 //! - A fetch has a time limit. After one fetch waited it out for a PC that is not there, the PC
 //!   is not asked again for some seconds: reads then fail at once, as without a miss source.
-//! - Every fetch and every failure is one log line.
+//! - Every fetch and every failure is one log line, and what is wrong with the link right now
+//!   (the PC not reached, fetches slow, a title started without a source) is on the screen
+//!   ([`trouble`]).
 //! - A PC that is away for a moment (its server restarted) is waited for, up to a fetch's time
 //!   limit: the read does not fail.
 //!
@@ -21,7 +23,7 @@
 //! Plain Rust: tested on the PC against a stand-in server (below) and the real one
 //! (`examples/miss_cli.rs`).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -55,6 +57,91 @@ static FETCHED: AtomicU64 = AtomicU64::new(0);
 static FETCHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static LIBRARIES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title was given a source: 0 not asked yet, 1 asked and the PC was not there,
+/// 2 registered.
+static SOURCE: AtomicU8 = AtomicU8::new(0);
+/// Since when connection attempts find no PC (cleared by the first answer).
+static AWAY: Mutex<Option<Instant>> = Mutex::new(None);
+/// Fetches under way: an id and when each began.
+static WAITING: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(0);
+/// A fetch that has taken this long shows on screen as slow.
+const SLOW: Duration = Duration::from_secs(3);
+
+/// One fetch under way, from `begin` until it is dropped.
+struct Waiting(u64);
+
+impl Waiting {
+    fn begin() -> Waiting {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Instant::now()));
+        Waiting(id)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+fn note_answer(answered: bool) {
+    let mut away = AWAY.lock().unwrap_or_else(|e| e.into_inner());
+    match (answered, away.is_some()) {
+        (true, true) => *away = None,
+        (false, false) => *away = Some(Instant::now()),
+        _ => {}
+    }
+}
+
+/// What is wrong with the link to the PC right now, in a few words for the screen; `None` while
+/// nothing is: the PC is not reached, a title runs without a source, or fetches are slow.
+pub fn trouble() -> Option<String> {
+    let (count, oldest) = {
+        let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            waiting.len(),
+            waiting
+                .iter()
+                .map(|(_, began)| began.elapsed())
+                .max()
+                .unwrap_or_default(),
+        )
+    };
+    let away = AWAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|since| since.elapsed());
+    describe(away, SOURCE.load(Ordering::Relaxed), count, oldest)
+}
+
+/// [`trouble`] of a given state: how long the PC has not been reached, the source's state, and
+/// the fetches under way with the age of the oldest.
+fn describe(away: Option<Duration>, source: u8, count: usize, oldest: Duration) -> Option<String> {
+    let waits = match count {
+        0 => String::new(),
+        n => format!(", {n} waiting"),
+    };
+    if let Some(away) = away {
+        return Some(format!("PC NOT REACHED for {} s{waits}", away.as_secs()));
+    }
+    if source == 1 {
+        return Some("NO PC LINK: what the pack lacks will fail".to_owned());
+    }
+    (oldest >= SLOW).then(|| format!("PC SLOW: {count} waiting, {} s", oldest.as_secs()))
+}
+
+/// Whether the title was given the PC as its source (after Boot).
+pub fn registered() -> bool {
+    SOURCE.load(Ordering::Relaxed) == 2
+}
 
 /// Shader libraries fetched from the PC since the app started.
 pub fn libraries() -> u64 {
@@ -176,6 +263,12 @@ impl Fetcher {
 
     /// Returns a connection after use. One whose request failed is dropped (the next is new).
     fn give(&self, mut conn: Conn, failure: Option<&str>) {
+        // For the screen: whether the PC is there.
+        match failure {
+            None => note_answer(true),
+            Some(why) if why.starts_with(NO_ANSWER) => note_answer(false),
+            Some(_) => {}
+        }
         let mut pool = self.pool();
         pool.out = pool.out.saturating_sub(1);
         match failure {
@@ -292,6 +385,7 @@ impl Fetcher {
     /// title's folder, forward slashes ("levels.rpf", "pack/story000/story000.rpf").
     pub fn fetch(&self, archive: &str, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
         let started = Instant::now();
+        let _waiting = Waiting::begin();
         let result = if len == 0 {
             Ok(Vec::new())
         } else {
@@ -368,6 +462,7 @@ impl Fetcher {
     /// converted from). Safe from any number of threads; shares the pool's connections.
     pub fn convert(&self, key: &str, record: &str, dxil: &[u8]) -> Result<Vec<u8>, ConvertError> {
         let started = Instant::now();
+        let _waiting = Waiting::begin();
         let result = self.library(key, record, dxil);
         let ms = started.elapsed().as_millis();
         let short = key.get(..16).unwrap_or(key);
@@ -456,6 +551,7 @@ pub fn register() {
         crate::logln!(
             "miss source: none (this build has no link key): a read the pack lacks fails"
         );
+        SOURCE.store(1, Ordering::Relaxed);
         return;
     };
     link.set_io_timeout(Duration::from_secs(5));
@@ -464,6 +560,7 @@ pub fn register() {
         crate::logln!(
             "miss source: none, the PC is not reachable ({e}): a read the pack lacks fails"
         );
+        SOURCE.store(1, Ordering::Relaxed);
         return;
     }
     let answer = started.elapsed().as_millis();
@@ -508,6 +605,7 @@ pub fn register() {
             })
     }));
     gpk::set_miss_source(Box::new(Source(fetcher)));
+    SOURCE.store(2, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -886,6 +984,42 @@ mod tests {
         fetcher.tick();
         assert_eq!(fetcher.fetch("levels.rpf", 1, 9).unwrap(), expected(1, 9));
         assert_eq!(pc.accepted.load(Ordering::SeqCst), WARM);
+    }
+
+    #[test]
+    fn the_screen_says_what_is_wrong_with_the_link() {
+        let s = Duration::from_secs;
+        // Nothing wrong: no fetch, or fetches that have just begun.
+        assert_eq!(describe(None, 2, 0, s(0)), None);
+        assert_eq!(describe(None, 2, 5, s(2)), None);
+        assert_eq!(describe(None, 0, 0, s(0)), None);
+        assert_eq!(
+            describe(None, 2, 3, s(7)).as_deref(),
+            Some("PC SLOW: 3 waiting, 7 s")
+        );
+        assert_eq!(
+            describe(Some(s(12)), 2, 2, s(12)).as_deref(),
+            Some("PC NOT REACHED for 12 s, 2 waiting")
+        );
+        assert_eq!(
+            describe(Some(s(40)), 2, 0, s(0)).as_deref(),
+            Some("PC NOT REACHED for 40 s")
+        );
+        assert_eq!(
+            describe(None, 1, 0, s(0)).as_deref(),
+            Some("NO PC LINK: what the pack lacks will fail")
+        );
+    }
+
+    #[test]
+    fn a_fetch_under_way_is_counted_until_it_ends() {
+        let before = WAITING.lock().unwrap().len();
+        let one = Waiting::begin();
+        let id = one.0;
+        assert!(WAITING.lock().unwrap().iter().any(|(i, _)| *i == id));
+        drop(one);
+        assert!(!WAITING.lock().unwrap().iter().any(|(i, _)| *i == id));
+        let _ = before;
     }
 
     #[test]

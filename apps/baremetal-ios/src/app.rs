@@ -54,9 +54,10 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     crate::memwarn::start();
     logln!(" ");
     logln!(
-        "=== baremetal-ios {} ({}) started, unix time {} ===",
+        "=== baremetal-ios {} ({}, lift {}) started, unix time {} ===",
         env!("CARGO_PKG_VERSION"),
-        option_env!("BAREMETAL_IOS_BUILD").unwrap_or("dev"),
+        crate::data::build_id(),
+        crate::data::lift_name(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())

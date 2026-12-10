@@ -180,9 +180,38 @@ pub fn link() -> Option<crate::sync::Link> {
     Some(crate::sync::Link::new(&key, &server_setting(), &[fallback]))
 }
 
-/// This build's id, as the PC files uploads under it.
+/// The name of the lift in this bundle: `lift.txt`, which `tools/ios/build_ipa.py --variant
+/// NAME=DIR` writes (two builds from one compile differ only in their lifted code and this name).
+/// "unnamed" in a build made without a variant.
+pub fn lift_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let name: String = std::fs::read_to_string(bundle().join("lift.txt"))
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(24)
+            .collect();
+        if name.is_empty() {
+            "unnamed".to_owned()
+        } else {
+            name
+        }
+    })
+}
+
+/// This build's id, as the PC files uploads under it: the compile's id, and the lift's name
+/// when the bundle has one (so the two variants of one compile upload to two folders).
 pub fn build_id() -> &'static str {
-    option_env!("BAREMETAL_IOS_BUILD").unwrap_or("dev")
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let build = option_env!("BAREMETAL_IOS_BUILD").unwrap_or("dev");
+        match lift_name() {
+            "unnamed" => build.to_owned(),
+            lift => format!("{build}-{lift}"),
+        }
+    })
 }
 
 /// One live key press for the running title (`BAREMETAL_KEYS_FILE`).

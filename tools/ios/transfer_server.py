@@ -252,8 +252,10 @@ class Converter:
                     creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
             except (OSError, subprocess.TimeoutExpired) as e:
                 return 2, None, f"{type(e).__name__}: {e}"
-            said = [line.strip() for line in done.stderr.splitlines() if line.strip()] \
-                or [line.strip() for line in done.stdout.splitlines() if line.strip()]
+            # The verdict is the last line the converter prints ("refused: <why>"); its stderr only if
+            # it printed nothing.
+            said = [line.strip() for line in done.stdout.splitlines() if line.strip()] \
+                or [line.strip() for line in done.stderr.splitlines() if line.strip()]
             last = said[-1][:400] if said else ""
             out = self.library(key)
             if done.returncode == 0 and out is not None:

@@ -26,6 +26,7 @@ The result is unsigned: sign it with the owner's signing service, or locally wit
 """
 import argparse
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -204,6 +205,10 @@ def main():
     ap.add_argument("--features", default="", help="cargo features of baremetal-ios")
     ap.add_argument("--lift", type=Path, action="append", default=[],
                     help="folder of lifted dylibs to put in Frameworks/ (never in the repo); may be given more than once")
+    ap.add_argument("--variant", action="append", default=[], metavar="NAME=DIR",
+                    help="one .ipa per variant from the same compile and link: the bundle plus the lifted dylibs of "
+                         "DIR, named NAME on the app's screen and in its log (BareMetal-<build>-<NAME>.ipa); "
+                         "--lift folders go into every variant")
     ap.add_argument("--data", action="append", default=[], metavar="NAME=DIR",
                     help="ship DIR as data/NAME in the bundle; the app copies it to Documents/NAME (repeatable, merges)")
     ap.add_argument("--blob-mb", type=int, default=0, help="add Frameworks/libblob.dylib: this many MiB of generated code")
@@ -213,6 +218,14 @@ def main():
     ap.add_argument("--server-fallback", default=None, help="numeric address tried after the name (default: tailscale ip -4)")
     ap.add_argument("-j", type=int, default=4)
     a = ap.parse_args()
+    variants = []
+    for item in a.variant:
+        name, _, src = item.partition("=")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", name) or not Path(src).is_dir():
+            sys.exit(f"--variant {item}: expected NAME=DIR, NAME of letters, digits, '.', '_', '-' (24 at most)")
+        if name in [n for n, _ in variants]:
+            sys.exit(f"--variant {name}: named twice")
+        variants.append((name, Path(src)))
     env = ios_env.env()
     build_id = time.strftime("%Y%m%d%H%M")
     env["BAREMETAL_IOS_BUILD"] = build_id
@@ -278,22 +291,28 @@ def main():
     (app / "PkgInfo").write_bytes(b"APPL????")
     (app / "AppIcon60x60@2x.png").write_bytes(png(120))
     (app / "AppIcon60x60@3x.png").write_bytes(png(180))
-    if a.lift:
-        unsigned = []
-        for dylib in [d for folder in a.lift for d in lifted_dylibs(folder)]:
-            if (app / "Frameworks" / dylib.name).exists():
-                sys.exit(f"--lift: {dylib.name} is in two of the folders")
-            shutil.copy2(dylib, app / "Frameworks" / dylib.name)
+    def add_lift(folders):
+        """Copies the folders' dylibs into Frameworks; returns the copies."""
+        added, unsigned = [], []
+        for dylib in [d for folder in folders for d in lifted_dylibs(folder)]:
+            target = app / "Frameworks" / dylib.name
+            if target.exists():
+                sys.exit(f"--lift/--variant: {dylib.name} is in two of the folders")
+            shutil.copy2(dylib, target)
+            added.append(target)
             print(f"  + Frameworks/{dylib.name} ({dylib.stat().st_size / 1e6:.1f} MB)")
             if not has_signature_slot(env, dylib):
                 unsigned.append(dylib.name)
         if unsigned:
             print(f"  note: {len(unsigned)} lifted dylibs have no code signature slot (link them with -adhoc_codesign);"
                   " re-signers add one, but a slot is what the tested bundles had")
+        return added
+
+    add_lift(a.lift)
     if a.blob_mb:
         write_blob(env, work, app / "Frameworks" / "libblob.dylib", a.blob_mb, work / "stubs")
         print(f"  + Frameworks/libblob.dylib ({a.blob_mb} MiB of generated code)")
-    if not any((app / "Frameworks").iterdir()):
+    if not variants and not any((app / "Frameworks").iterdir()):
         (app / "Frameworks").rmdir()
     for item in a.data:
         name, _, src = item.partition("=")
@@ -309,15 +328,28 @@ def main():
                 count, size = count + 1, size + f.stat().st_size
         print(f"  + data/{name}: {count} files, {size / 1e6:.1f} MB from {src}")
 
-    ipa = work / f"{APP_NAME}.ipa"
-    write_ipa(app.parent, ipa)
-    with zipfile.ZipFile(ipa) as z:
-        infos = z.infolist()
-        for i in infos:
-            if len(infos) <= 60 or i.filename.count("/") <= 3 and not i.filename.startswith(f"Payload/{APP_NAME}.app/data/"):
-                print(f"  {i.external_attr >> 16:o} {i.file_size:>13,} {i.filename}")
-        print(f"  {len(infos)} entries, {sum(i.file_size for i in infos) / 1e6:.1f} MB unpacked")
-    print(f"done: {ipa} ({ipa.stat().st_size / 1e6:.2f} MB, build {build_id})")
+    def package(ipa: Path, what: str):
+        write_ipa(app.parent, ipa)
+        with zipfile.ZipFile(ipa) as z:
+            infos = z.infolist()
+            for i in infos:
+                if len(infos) <= 60 or i.filename.count("/") <= 3 and not i.filename.startswith(f"Payload/{APP_NAME}.app/data/"):
+                    print(f"  {i.external_attr >> 16:o} {i.file_size:>13,} {i.filename}")
+            print(f"  {len(infos)} entries, {sum(i.file_size for i in infos) / 1e6:.1f} MB unpacked")
+        print(f"done: {ipa} ({ipa.stat().st_size / 1e6:.2f} MB, {ipa.stat().st_size:,} bytes, {what})")
+
+    if not variants:
+        package(work / f"{APP_NAME}.ipa", f"build {build_id}")
+    # One .ipa per variant: the same executable, bundle and data; the variant's lifted dylibs and its
+    # name (lift.txt: the app shows it and files its uploads under <build>-<name>).
+    for name, folder in variants:
+        print(f"variant {name}: lifted code from {folder}")
+        added = add_lift([folder])
+        (app / "lift.txt").write_text(name + "\n", newline="\n")
+        package(work / f"{APP_NAME}-{build_id}-{name}.ipa", f"build {build_id}, lift {name}; uploads as {build_id}-{name}")
+        for path in added:
+            path.unlink()
+        (app / "lift.txt").unlink()
 
 
 if __name__ == "__main__":
