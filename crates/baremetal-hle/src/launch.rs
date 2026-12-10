@@ -559,6 +559,9 @@ fn prepare(start: Start) -> Result<Running> {
     let runtime = lift.runtime();
     baremetal_rt::open(&runtime).with_context(|| format!("loading {}", runtime.display()))?;
     baremetal_rt::set_fallback(unresolved)?;
+    // Before the runtime's fault handlers, so that a fault they pass on reaches it: a trap, an abort or a host
+    // fault under a title call then leaves the thread's guest call stack in the log.
+    crate::guest_stack::install();
     crate::arm64::install();
     tracing::info!(runtime = %runtime.display(), "boot: runtime loaded");
     stage("runtime loaded");

@@ -13,6 +13,9 @@
 
 pub mod abi;
 pub mod footprint;
+/// The guest call stack of a thread that ends the process, written at that moment.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub mod guest_stack;
 mod host;
 /// Starting a title as a library call (an app that owns the process: the iPhone app).
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
