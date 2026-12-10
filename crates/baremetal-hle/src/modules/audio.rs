@@ -40,6 +40,35 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// The mapping the block is in (base, length) when it is not from the host heap ([`map_block`]).
+    mapped: Option<(usize, usize)>,
+}
+
+/// From this size a block aligned past 16 bytes is a mapping of its own.
+const MAPPED_FROM: usize = 1 << 20;
+
+/// Zeroed memory for `layout` in a mapping of its own, whose pages cost nothing until the title writes
+/// them: the block's address and the mapping. `None` where the host has no such call or it fails.
+///
+/// The host heap writes zeros over a block aligned past 16 bytes (`alloc_zeroed` can only use `calloc`
+/// up to that alignment), so the 251 MiB a title asks for at once as its audio heap counted whole in
+/// the footprint whatever part of it the title went on to use.
+fn map_block(layout: Layout) -> Option<(*mut u8, (usize, usize))> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use baremetal_platform::mem;
+        let page = mem::page_size();
+        let align = layout.align().max(page);
+        let len = layout.size().checked_next_multiple_of(page)?.checked_add(align - page)?;
+        // SAFETY: a fresh mapping wherever the system has room.
+        let base = unsafe { mem::alloc(None, len, mem::Protect::READ_WRITE) }.ok()? as usize;
+        Some((base.next_multiple_of(align) as *mut u8, (base, len)))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = layout;
+        None
+    }
 }
 
 struct Heap {
@@ -111,15 +140,19 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
     let mut heap = lock(&HEAP);
     let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-    // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let mapping = (layout.size() >= MAPPED_FROM && layout.align() > 16).then(|| map_block(layout)).flatten();
+    let (ptr, mapped) = match mapping {
+        Some((ptr, mapping)) => (ptr, Some(mapping)),
+        // SAFETY: non-zero size.
+        None => (unsafe { std::alloc::alloc_zeroed(layout) }, None),
+    };
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
     APU_HEAP_BYTES.fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, mapped });
     heap.by_apu.insert(apu, ptr as usize);
     Some((ptr, apu))
 }
@@ -133,8 +166,15 @@ fn heap_free(ptr: *mut u8) {
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     APU_HEAP_BYTES.fetch_sub(block.layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    match block.mapped {
+        #[cfg(target_vendor = "apple")]
+        // SAFETY: mapped by `map_block` with this length; the title has freed the block.
+        Some((base, len)) => drop(unsafe { baremetal_platform::mem::release(base as *mut u8, len) }),
+        #[cfg(not(target_vendor = "apple"))]
+        Some(_) => {}
+        // SAFETY: allocated by `heap_alloc` with this layout.
+        None => unsafe { std::alloc::dealloc(ptr, block.layout) },
+    }
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -1654,6 +1694,7 @@ mod tests {
                     size: BLOCK_BYTES,
                     apu: low_apu,
                     layout: Layout::from_size_align(BLOCK_BYTES, 16).unwrap(),
+                    mapped: None,
                 },
             );
             heap.by_apu.insert(low_apu, host_addr);
