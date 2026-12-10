@@ -216,8 +216,9 @@ static void show(const char *n, const u8 *o) {
 }
 int main(int argc, char **argv) {
   (void)argc; setvbuf(stdout, 0, _IOLBF, 0); load_image(argv[1]);
-  /* 64-aligned: the ymm forms of vmovaps/vmovapd/vmovdqa fault on a real CPU otherwise (Rosetta 2 does not check). */
-  _Alignas(64) u8 out[1024];
+  /* 64-aligned: the ymm forms of vmovaps/vmovapd/vmovdqa fault on a real CPU otherwise (Rosetta 2 does not check).
+   * 2 KiB: the instruction-form snippets keep their inputs at out+0x340..0x700, past the 1 KiB that is printed. */
+  _Alignas(64) u8 out[2048];
   int sel = argc > 2 ? atoi(argv[2]) : -1; /* only call number `sel` (to find the one that crashes) */
   int calln;
   for (int it = 0; it < 300; it++) {
