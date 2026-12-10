@@ -46,6 +46,8 @@ const SETTER_BYTES: [u8; 48] = [
 const BUDGET: usize = 0x9C3_E060;
 const USED: usize = 0x98D_26D8;
 const PEAK: usize = 0x75D_DB98;
+/// One byte the title sets when it refuses a hand-out for the budget (+0x14c6db) and clears once a frame.
+const STARVED: usize = 0x98D_26D0;
 /// The category budgets, eight bytes each.
 const CATEGORIES: usize = 0x98D_26E0;
 pub const CATEGORY_COUNT: usize = 10;
@@ -130,12 +132,36 @@ unsafe fn word(base: usize, at: usize) -> *mut u64 {
     (base + at) as *mut u64
 }
 
-/// The pool's use, budget and peak use in bytes, as the title has them now; `None` before the image is
-/// mapped and for another build.
-pub fn figures() -> Option<[u64; 3]> {
+/// The pool's use, budget and peak use in bytes, as the title has them now, and whether it has refused a
+/// hand-out for the budget since its last frame; `None` before the image is mapped and for another build.
+pub fn figures() -> Option<([u64; 3], bool)> {
     let base = title()??;
-    // SAFETY: the title's own words in its mapped image, read as it reads them.
-    Some([USED, BUDGET, PEAK].map(|at| unsafe { word(base, at).read_volatile() }))
+    // SAFETY: the title's own words and byte in its mapped image, read as it reads them.
+    unsafe {
+        let starved = ((base + STARVED) as *const u8).read_volatile() != 0;
+        Some(([USED, BUDGET, PEAK].map(|at| word(base, at).read_volatile()), starved))
+    }
+}
+
+/// Counts footprint lines in a row on which the title was refusing hand-outs, and says so after six (half
+/// a minute at the default period), then at each doubling: a budget too low for a load shows as a load
+/// that never ends (on a PC a budget of 1,024 MiB stopped the story's load for good).
+pub fn note_starved(starved: bool, used: u64, budget: u64) {
+    use std::sync::atomic::AtomicU32;
+    static IN_A_ROW: AtomicU32 = AtomicU32::new(0);
+    if !starved {
+        IN_A_ROW.store(0, Ordering::Relaxed);
+        return;
+    }
+    let n = IN_A_ROW.fetch_add(1, Ordering::Relaxed) + 1;
+    if n >= 6 && (n / 6).is_power_of_two() && n.is_multiple_of(6) {
+        tracing::warn!(
+            lines = n,
+            "streamed memory: the title is refusing its own streaming requests for its budget ({} of {} MiB in use): detail is lower; if a load does not end, serve a higher BAREMETAL_STREAM_BUDGET_MIB (title = its own)",
+            used / MIB,
+            budget / MIB
+        );
+    }
 }
 
 /// What [`lower_in`] did.

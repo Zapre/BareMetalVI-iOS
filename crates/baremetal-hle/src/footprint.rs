@@ -33,7 +33,8 @@
 //! heap (its blocks of 1 MiB and more are mappings of their own, outside the host heap);
 //! `pack_cache` the packed-data reader's. `stream_used`, `stream_budget` and `stream_peak` are
 //! the title's own count of its pool of streamed textures and geometry, its budget
-//! (`BAREMETAL_STREAM_BUDGET_MIB`) and the use's peak. A line that counted the pools' pages is
+//! (`BAREMETAL_STREAM_BUDGET_MIB`) and the use's peak; `stream_starved` says it refused a request
+//! for the budget since its last frame. A line that counted the pools' pages is
 //! preceded by `footprint: pools of 64 MiB and more`: each pool's MiB in memory of its size. Every sixth line is followed by `footprint: heap`
 //! lines: those blocks by size, and the places that hold the most (`heap_watch`).
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
@@ -194,8 +195,13 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
     let (xmem_blocks, xmem_heap, xmem_pooled) = crate::modules::xmem::host_heap();
     let file_pools = pools.iter().filter(|p| p.file_backed).count();
     // The title's pool of streamed memory as it counts it (`BAREMETAL_STREAM_BUDGET_MIB`); -1: not known.
-    let [stream_used, stream_budget, stream_peak] = crate::modules::stream_budget::figures()
-        .map_or([-1i64; 3], |f| f.map(|bytes| (bytes >> 20) as i64));
+    let stream = crate::modules::stream_budget::figures();
+    let [stream_used, stream_budget, stream_peak] =
+        stream.map_or([-1i64; 3], |(f, _)| f.map(|bytes| (bytes >> 20) as i64));
+    let stream_starved = stream.is_some_and(|(_, starved)| starved);
+    if let Some(([used, budget, _], starved)) = stream {
+        crate::modules::stream_budget::note_starved(starved, used, budget);
+    }
     let (dropped, untouched, written) = xmem_physical::decommit_zeroed();
     let zeroing = if mem::zero_drop_failed() {
         "write (the host's drop did not zero)"
@@ -224,6 +230,7 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         stream_used,
         stream_budget,
         stream_peak,
+        stream_starved,
         dstorage_running = running,
         dstorage_staged_kib = staged >> 10,
         decommit_dropped = dropped >> 20,
