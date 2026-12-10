@@ -175,7 +175,7 @@ fn run_state(state: i32) -> &'static str {
 
 /// A frame by name: `image symbol+0xoff`, or `image +0xoff` when the image has no symbol near it (a stripped
 /// application: the offset is into the file, for a symbol table kept on the build machine).
-fn host_frame(out: &mut String, addr: u64) {
+pub(crate) fn host_frame(out: &mut String, addr: u64) {
     // SAFETY: see `guest_stack::named`.
     match unsafe { guest_stack::named(addr) } {
         Some((file, Some((symbol, offset)))) => {

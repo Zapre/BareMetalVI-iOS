@@ -52,6 +52,8 @@ pub struct PoolInfo {
     /// macOS: the Mach memory entry (a send right the pool owns), which
     /// `mach_vm_map` can map elsewhere too.
     pub memory_entry: Option<u32>,
+    /// Its pages are a file's (`BAREMETAL_POOL_BACKING`), not anonymous memory.
+    pub file_backed: bool,
 }
 
 /// Told, synchronously and with the title's page table locked (so it must
@@ -166,6 +168,10 @@ impl Pool {
             memory_entry: Some(pool.memory_entry()),
             #[cfg(not(target_vendor = "apple"))]
             memory_entry: None,
+            #[cfg(target_vendor = "apple")]
+            file_backed: pool.backing() == mem::PoolBacking::File,
+            #[cfg(not(target_vendor = "apple"))]
+            file_backed: false,
         };
         POOLS
             .lock()

@@ -28,6 +28,10 @@
 //! `pool_resident` and `pool_paged` are the title's page pools (`pool_mib` of address space in
 //! `pools` pools) as far as they were written to: pages in memory, and pages the compressor (or
 //! a pool's file) holds. Their sum is what the title has touched and not given back.
+//! `rust_large` is the live blocks of 128 KiB and more that Rust code asked for; `xmem_heap` the
+//! title's `XMemAllocDefault` blocks on the host heap and `apu_heap` its audio heap, both part of
+//! it; `pack_cache` the packed-data reader's. Every sixth line is followed by `footprint: heap`
+//! lines: those blocks by size, and the places that hold the most (`heap_watch`).
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
 //! zeroed, `BAREMETAL_DECOMMIT_ZERO`). Counting the pools' pages costs a lookup per page
 //! (`pool_scan_ms`); when that passes 200 ms it is done on every fourth line only.
@@ -124,6 +128,13 @@ fn log(milestone: Option<&str>) {
         Ordering::Relaxed,
     );
     log_parts(footprint, compressed, scan);
+    if milestone.is_none()
+        && PARTS_LINES
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(6)
+    {
+        log_heap();
+    }
     if let Some(available) = available
         && let Some(step) = warning_step(available, WARNED_BELOW.load(Ordering::Relaxed))
     {
@@ -164,6 +175,12 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         LAST_SCAN_MS.store(scan_ms as u64, Ordering::Relaxed);
     }
     let (running, staged) = dstorage::in_flight();
+    let rust_large: u64 = crate::heap_watch::classes()
+        .iter()
+        .map(|&(_, bytes)| bytes)
+        .sum();
+    let (xmem_blocks, xmem_heap, xmem_pooled) = crate::modules::xmem::host_heap();
+    let file_pools = pools.iter().filter(|p| p.file_backed).count();
     let (dropped, untouched, written) = xmem_physical::decommit_zeroed();
     let zeroing = if mem::zero_drop_failed() {
         "write (the host's drop did not zero)"
@@ -177,7 +194,14 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         graphics = mb(counts.graphics),
         heap,
         heap_held,
+        rust_large = rust_large >> 20,
+        xmem_heap = xmem_heap >> 20,
+        xmem_heap_blocks = xmem_blocks,
+        xmem_pooled = xmem_pooled >> 20,
+        apu_heap = crate::modules::audio::apu_heap_bytes() >> 20,
+        pack_cache = crate::modules::gpk::cache_use().bytes >> 20,
         pools = pools.len(),
+        file_pools,
         pool_mib,
         pool_resident = resident,
         pool_paged = paged,
@@ -191,6 +215,54 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         "footprint: parts"
     );
 }
+
+/// Every sixth line: the host heap's large blocks by size, and the places that hold the most.
+#[cfg(target_vendor = "apple")]
+fn log_heap() {
+    use std::fmt::Write as _;
+    let names = ["128K", "1M", "4M", "16M", "64M"];
+    let mut classes = String::new();
+    for (name, (blocks, bytes)) in names.iter().zip(crate::heap_watch::classes()) {
+        let _ = write!(
+            classes,
+            " from {name}: {blocks} blocks {} MiB;",
+            bytes >> 20
+        );
+    }
+    tracing::info!("footprint: heap large blocks made by Rust code, live, by size:{classes}");
+    let (places, unplaced) = crate::heap_watch::places(8);
+    for place in places.iter().filter(|p| p.live_bytes >= 8 << 20) {
+        let mut at = String::new();
+        #[cfg(target_arch = "aarch64")]
+        for (i, &frame) in place
+            .frames
+            .iter()
+            .take_while(|&&f| f != 0)
+            .take(7)
+            .enumerate()
+        {
+            if i > 0 {
+                at.push_str(" < ");
+            }
+            crate::stall::host_frame(&mut at, frame);
+        }
+        tracing::info!(
+            live_mib = place.live_bytes >> 20,
+            made = place.made,
+            made_mib = place.made_bytes >> 20,
+            "footprint: heap owner (blocks of 1 MiB and more asked for at): {at}"
+        );
+    }
+    if unplaced != 0 {
+        tracing::info!(
+            unplaced,
+            "footprint: heap blocks that could not be followed (their owners' live figures are too high)"
+        );
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+static PARTS_LINES: AtomicU64 = AtomicU64::new(0);
 
 /// How long the last count of the pools' pages took, and how many lines since one was made.
 #[cfg(target_vendor = "apple")]

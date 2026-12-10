@@ -165,6 +165,25 @@ pub fn graphics_free(address: *mut u8) {
     super::xmem_posix::release_reservation(address as usize);
 }
 
+/// `XMemAllocDefault`'s blocks on the host heap: how many live, their bytes; and the bytes of blocks made in
+/// pool-backed memory instead (`BAREMETAL_XMEM_HEAP_POOL_MIB`).
+static HOST_HEAP: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// [`HOST_HEAP`]: live blocks on the host heap, their bytes, bytes made in pool-backed memory so far.
+pub fn host_heap() -> (usize, usize, usize) {
+    let get = |i: usize| HOST_HEAP[i].load(Ordering::Relaxed);
+    (get(0), get(1), get(2))
+}
+
+/// The size in bytes from which `XMemAllocDefault` blocks are made in pool-backed memory; `None`: never.
+fn pool_from() -> Option<usize> {
+    static FROM: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let raw = baremetal_core::switches::XMEM_HEAP_POOL_MIB.var().ok()?;
+        raw.trim().parse::<usize>().ok().map(|mib| mib.saturating_mul(1 << 20))
+    })
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -190,6 +209,17 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             return block.cast();
         }
     }
+    // `BAREMETAL_XMEM_HEAP_POOL_MIB=<n>`: a block of at least n MiB comes from pool-backed memory like the
+    // graphics allocator's, not from the host heap: it is then counted with the pools, follows their backing
+    // (`BAREMETAL_POOL_BACKING`) and goes back to the system when freed.
+    if pool_from().is_some_and(|from| size >= from) {
+        let block = graphics_alloc(size, 1 << (attributes >> ALIGNMENT_SHIFT & 0x1f));
+        if !block.is_null() {
+            graphics_blocks().insert(block as usize);
+            HOST_HEAP[2].fetch_add(size, Ordering::Relaxed);
+            return block.cast();
+        }
+    }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -211,6 +241,11 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
         baremetal_gpu::native::freed::record_alloc(user as u64, size as u64);
+        HOST_HEAP[0].fetch_add(1, Ordering::Relaxed);
+        HOST_HEAP[1].fetch_add(layout.size(), Ordering::Relaxed);
+        if size >= 16 << 20 {
+            tracing::info!(mib = size >> 20, attributes = format_args!("{attributes:#x}"), "XMemAllocDefault: a large block from the host heap");
+        }
         user.cast()
     }
 }
@@ -235,6 +270,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         // The layout's size includes the alignment prefix before `user`; the freed payload is the rest.
         baremetal_gpu::native::freed::record_free(user as u64, (size - align) as u64);
+        HOST_HEAP[0].fetch_sub(1, Ordering::Relaxed);
+        HOST_HEAP[1].fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),

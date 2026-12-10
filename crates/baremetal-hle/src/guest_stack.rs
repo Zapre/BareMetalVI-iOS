@@ -173,18 +173,27 @@ fn frame_at(fp: u64) -> Option<(u64, u64)> {
 
 /// The return addresses of the frames from `fp` outwards, after `first` (the interrupted instruction and, when it is
 /// not also the first record's, its link register). Returns how many of `out` were filled.
-pub(crate) fn walk(first: &[u64], mut fp: u64, out: &mut [u64; MAX_FRAMES]) -> usize {
+pub(crate) fn walk(first: &[u64], fp: u64, out: &mut [u64; MAX_FRAMES]) -> usize {
+    walk_up_to(first, fp, out, MAX_FRAMES)
+}
+
+/// The first `most` return addresses of the frames from `fp` outwards (see [`walk`]).
+pub(crate) fn walk_some(fp: u64, out: &mut [u64; MAX_FRAMES], most: usize) -> usize {
+    walk_up_to(&[], fp, out, most.min(MAX_FRAMES))
+}
+
+fn walk_up_to(first: &[u64], mut fp: u64, out: &mut [u64; MAX_FRAMES], most: usize) -> usize {
     // A return address in a process without pointer authentication is a plain address; the mask drops what a
     // signing system library may leave in the top bits.
     const ADDRESS: u64 = 0x0000_7fff_ffff_ffff;
     let mut n = 0;
     for &a in first {
-        if a != 0 && n < out.len() {
+        if a != 0 && n < most {
             out[n] = a & ADDRESS;
             n += 1;
         }
     }
-    while n < out.len() && fp != 0 && fp.is_multiple_of(8) {
+    while n < most && fp != 0 && fp.is_multiple_of(8) {
         let Some((next, ret)) = frame_at(fp) else {
             break;
         };

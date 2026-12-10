@@ -98,6 +98,14 @@ impl Heap {
     }
 }
 
+/// Bytes of the title's audio heap blocks, which live on the host heap.
+static APU_HEAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The live bytes of the title's audio heap (`ApuAlloc`), on the host heap.
+pub fn apu_heap_bytes() -> u64 {
+    APU_HEAP_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
@@ -109,6 +117,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
+    APU_HEAP_BYTES.fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
     heap.blocks
         .insert(ptr as usize, Block { size, apu, layout });
     heap.by_apu.insert(apu, ptr as usize);
@@ -122,6 +131,7 @@ fn heap_free(ptr: *mut u8) {
     };
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    APU_HEAP_BYTES.fetch_sub(block.layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
     drop(heap);
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };

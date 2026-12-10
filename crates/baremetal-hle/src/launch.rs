@@ -443,6 +443,15 @@ fn connect_gpu() {
     baremetal_gpu::native::set_pool_release_hook(crate::modules::xmem_physical::let_go_of_pool);
 }
 
+/// The system told the app that memory is short: gives back what this layer can do without (the packed-data
+/// reader's cache, the allocator's free memory, file-backed pool pages in physical memory) and logs the amounts
+/// in one `memory warning:` line. Returns at once; the work is done on a thread of its own, and warnings within
+/// ten seconds of one that was acted on are only counted. Call it from the application's memory-warning
+/// callback, on any thread.
+pub fn memory_warning() {
+    crate::relief::memory_warning();
+}
+
 /// Tells the host whether the app is in front. A phone ends an app that draws from the
 /// background: call with `false` when the scene resigns active, `true` when it is active again.
 pub fn set_foreground(active: bool) {

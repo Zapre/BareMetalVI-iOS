@@ -13,6 +13,17 @@
 
 pub mod abi;
 pub mod footprint;
+/// The system's allocator with large blocks counted by size and by where they were asked for.
+#[cfg(target_vendor = "apple")]
+pub mod heap_watch;
+/// On the phone, Rust code allocates through [`heap_watch`] (the system's allocator, counting). An application
+/// that sets a global allocator of its own cannot be linked with this crate for iOS.
+#[cfg(target_os = "ios")]
+#[global_allocator]
+static HEAP: heap_watch::Counting = heap_watch::Counting;
+/// What the host can give back when the system says memory is short.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub mod relief;
 /// The guest call stack of a thread that ends the process, written at that moment.
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub mod guest_stack;
