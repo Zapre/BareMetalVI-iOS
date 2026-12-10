@@ -86,6 +86,12 @@ fn main() -> Result<()> {
     if let Some(kind) = resolution::asked_upscaler() {
         groups.push((vec![(&resolution::PICKER, resolution::picker_code(kind))], format!("returns {kind}")));
     }
+    // `resolution::apply_asked`: the streaming pool and its budgets (`BAREMETAL_STREAM_POOL_MIB`).
+    if let Some(pool) = resolution::asked_stream_pool()
+        && let Some(code) = resolution::stream_budgets_code(pool)
+    {
+        groups.push((vec![(&resolution::STREAM_BUDGETS, code)], format!("{} MiB", pool >> 20)));
+    }
     for (group, value) in &groups {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
         // SAFETY: as above.
