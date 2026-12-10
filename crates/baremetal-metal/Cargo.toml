@@ -14,6 +14,8 @@ baremetal-backend.workspace = true
 baremetal-shader.workspace = true
 blake3.workspace = true
 tracing.workspace = true
+# The mesh tests make a cache folder of their own (feature `selftest`).
+tempfile = { workspace = true, optional = true }
 
 # The backend is Apple-only. On Windows the crate still builds the shader converter's caller
 # (`msc`, `disk`, `prebuilt`), which makes a phone's libraries ahead of time (`examples/prebake.rs`);
@@ -27,6 +29,11 @@ block2 = "0.6"
 libc = "0.2"
 objc2-quartz-core = "0.3"
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+
+[features]
+# The GPU tests of `tests/*.rs` built into the library as one call (`selftest::run`), for a host
+# where cargo's test executables cannot run: the iOS app.
+selftest = ["dep:tempfile"]
 
 [lints]
 workspace = true

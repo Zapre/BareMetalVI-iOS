@@ -35,6 +35,11 @@ mod dl;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod msc;
 pub mod prebuilt;
+// The test files name this crate as cargo's test executables do.
+#[cfg(all(target_vendor = "apple", feature = "selftest"))]
+extern crate self as baremetal_metal;
+#[cfg(all(target_vendor = "apple", feature = "selftest"))]
+pub mod selftest;
 #[cfg(target_vendor = "apple")]
 mod pass_timing;
 #[cfg(target_vendor = "apple")]
