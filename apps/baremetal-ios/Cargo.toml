@@ -1,0 +1,24 @@
+[package]
+name = "baremetal-ios"
+description = "The iPhone app: UIKit shell, Metal layer, log in Documents. Built on any host, linked without the Apple SDK (tools/ios)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A static library with a C `main`: tools/ios/build_ipa.py links it with ld64.lld against generated
+# .tbd stubs (no Apple SDK, no Mac) and packages the .ipa. On every other target the crate is empty.
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+baremetal-core.workspace = true
+baremetal-metal = { path = "../../crates/baremetal-metal" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

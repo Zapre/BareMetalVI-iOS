@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMetal.ipa.
+
+    python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [--lift DIR] [-j N]
+
+1. cargo builds `baremetal-ios` for aarch64-apple-ios as a static library (tools/ios/ios_env.py sets
+   the compiler, archiver and header root).
+2. ld64.lld links it once with undefined symbols allowed; what remains undefined is exactly what the
+   app imports from the system. tools/ios/link_stubs.py turns that list into .tbd stubs.
+3. ld64.lld links again, strictly, against the stubs: the app executable, with the linker's ad-hoc
+   signature (a re-signer replaces it).
+4. Payload/BareMetal.app is assembled (Info.plist, icons, Frameworks/*.dylib from --lift) and zipped
+   with Unix permissions.
+The result is unsigned: sign it with the owner's signing service, or locally with zsign (README).
+"""
+import argparse
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import zipfile
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ios_env
+import link_stubs
+
+REPO = ios_env.REPO
+APP_NAME = "BareMetal"
+BUNDLE_ID = "org.baremetalvi.ios"
+MIN_OS = ios_env.MIN_OS
+SDK_VERSION = "17.0"  # recorded in LC_BUILD_VERSION; no SDK is used
+
+
+def run(args, **kw):
+    args = [str(a) for a in args]
+    print("  $", " ".join(args))
+    return subprocess.run(args, check=True, creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0), **kw)
+
+
+def lld(env, args, cwd):
+    exe = ".exe" if sys.platform == "win32" else ""
+    run([ios_env.llvm_bin() / f"ld64.lld{exe}", "-arch", "arm64", "-platform_version", "ios", MIN_OS, SDK_VERSION, *args],
+        env=env, cwd=cwd)
+
+
+def undefined(env, binary: Path):
+    exe = ".exe" if sys.platform == "win32" else ""
+    out = subprocess.run([str(ios_env.rust_llvm_tools() / f"llvm-nm{exe}"), "-u", "-j", str(binary)],
+                         check=True, capture_output=True, text=True, env=env).stdout
+    return [s.strip() for s in out.splitlines() if s.strip()]
+
+
+def png(size: int) -> bytes:
+    """A plain generated icon (dark tile, three bars); RGB, no alpha."""
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        for x in range(size):
+            u, v = x / size, y / size
+            r, g, b = 16, 18, 24
+            if 0.2 <= u < 0.8 and any(lo <= v < lo + 0.12 for lo in (0.24, 0.44, 0.64)):
+                r, g, b = 230, 232, 236
+            rows += bytes((r, g, b))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
+
+
+def info_plist(build_id: str) -> dict:
+    return {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": APP_NAME,
+        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": APP_NAME,
+        "CFBundleDisplayName": APP_NAME,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleVersion": build_id,
+        "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        "DTPlatformName": "iphoneos",
+        "MinimumOSVersion": MIN_OS,
+        "LSRequiresIPhoneOS": True,
+        "UIDeviceFamily": [1],
+        "UIRequiredDeviceCapabilities": ["arm64", "metal"],
+        # Documents (log, title data) shows up in the Files app and in file sharing over USB.
+        "UIFileSharingEnabled": True,
+        "LSSupportsOpeningDocumentsInPlace": True,
+        "UILaunchScreen": {},
+        "UISupportedInterfaceOrientations": [
+            "UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
+        "CADisableMinimumFrameDurationOnPhone": True,  # allow 120 Hz presentation
+        "GCSupportsControllerUserInteraction": True,
+        "GCSupportedGameControllers": [{"ProfileName": "ExtendedGamepad"}],
+        "UIApplicationSceneManifest": {
+            "UIApplicationSupportsMultipleScenes": False,
+            "UISceneConfigurations": {
+                "UIWindowSceneSessionRoleApplication": [{
+                    "UISceneConfigurationName": "Default",
+                    "UISceneDelegateClassName": "BMSceneDelegate",
+                }],
+            },
+        },
+        "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
+    }
+
+
+def write_ipa(payload: Path, ipa: Path):
+    """Zip Payload/ with Unix modes (NTFS has none): 0755 for directories and Mach-O files."""
+    def is_macho(p: Path):
+        with open(p, "rb") as f:
+            return f.read(4) in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+
+    stamp = (2026, 1, 1, 0, 0, 0)
+    entries = [payload] + sorted(payload.rglob("*"), key=lambda p: p.relative_to(payload.parent).as_posix())
+    tmp = ipa.with_suffix(".ipa.part")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for p in entries:
+            name = p.relative_to(payload.parent).as_posix()
+            if p.name.startswith("._") or p.name == ".DS_Store":
+                continue
+            if p.is_dir():
+                zi = zipfile.ZipInfo(name + "/", stamp)
+                zi.create_system = 3
+                zi.external_attr = (0o040755 << 16) | 0x10
+                z.writestr(zi, b"")
+            else:
+                zi = zipfile.ZipInfo(name, stamp)
+                zi.create_system = 3
+                zi.external_attr = (0o100755 if is_macho(p) else 0o100644) << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                with open(p, "rb") as src, z.open(zi, "w") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+    tmp.replace(ipa)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--out", type=Path, default=REPO / "target" / "ios", help="work and output folder")
+    ap.add_argument("--target-dir", type=Path, default=None, help="cargo target dir (default: cargo's own)")
+    ap.add_argument("--features", default="", help="cargo features of baremetal-ios")
+    ap.add_argument("--lift", type=Path, default=None, help="folder of lifted *.dylib to put in Frameworks/ (never in the repo)")
+    ap.add_argument("-j", type=int, default=4)
+    a = ap.parse_args()
+    env = ios_env.env()
+    build_id = time.strftime("%Y%m%d%H%M")
+    env["BAREMETAL_IOS_BUILD"] = build_id
+    # Panic messages carry source paths. Keep this machine's folders (and the user name in them) out
+    # of the binary.
+    cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
+    rustup_home = Path(env.get("RUSTUP_HOME", Path.home() / ".rustup"))
+    remaps = [(cargo_home, "/cargo"), (rustup_home, "/rustup"), (REPO, "/baremetal")]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "".join(f"--remap-path-prefix={a}={b}" for a, b in remaps)
+
+    print("cargo build")
+    cargo = ["cargo", "build", "--release", "-p", "baremetal-ios", "--target", ios_env.TARGET, "-j", a.j]
+    if a.features:
+        cargo += ["--features", a.features]
+    if a.target_dir:
+        cargo += ["--target-dir", a.target_dir]
+    run(cargo, env=env, cwd=REPO)
+    target_dir = a.target_dir or REPO / "target"
+    lib = target_dir / ios_env.TARGET / "release" / "libbaremetal_ios.a"
+
+    print("link")
+    work = a.out
+    app = work / "Payload" / f"{APP_NAME}.app"
+    if app.parent.exists():
+        shutil.rmtree(app.parent)
+    (app / "Frameworks").mkdir(parents=True)
+    common = ["-dead_strip", "-e", "_main", "-rpath", "@executable_path/Frameworks", lib]
+    # Pass 1: let everything the system provides stay undefined, then read back what that was.
+    lld(env, ["-undefined", "dynamic_lookup", "-o", "probe_link.bin", *common], cwd=work)
+    imports = undefined(env, work / "probe_link.bin")
+    (work / "probe_link.bin").unlink()
+    (work / "imports.txt").write_text("\n".join(imports) + "\n", newline="\n")
+    by_lib = link_stubs.classify(imports)
+    tbds = link_stubs.write_tbds(work / "stubs", by_lib)
+    print(link_stubs.report(by_lib))
+    # Pass 2: strict. The output name is relative (cwd = the bundle): lld copies it into the signature.
+    # -S: no debug map. It would only list object and source paths of this PC (there is no dsymutil here).
+    lld(env, ["-adhoc_codesign", "-headerpad", "0x4000", "-S", "-o", APP_NAME, *common, *tbds], cwd=app)
+
+    print("bundle")
+    with open(app / "Info.plist", "wb") as f:
+        plistlib.dump(info_plist(build_id), f, fmt=plistlib.FMT_BINARY)
+    (app / "PkgInfo").write_bytes(b"APPL????")
+    (app / "AppIcon60x60@2x.png").write_bytes(png(120))
+    (app / "AppIcon60x60@3x.png").write_bytes(png(180))
+    if a.lift:
+        for dylib in sorted(a.lift.glob("*.dylib")):
+            shutil.copy2(dylib, app / "Frameworks" / dylib.name)
+            print(f"  + Frameworks/{dylib.name} ({dylib.stat().st_size / 1e6:.1f} MB)")
+    if not any((app / "Frameworks").iterdir()):
+        (app / "Frameworks").rmdir()
+
+    ipa = work / f"{APP_NAME}.ipa"
+    write_ipa(app.parent, ipa)
+    with zipfile.ZipFile(ipa) as z:
+        for i in z.infolist():
+            print(f"  {i.external_attr >> 16:o} {i.file_size:>11,} {i.filename}")
+    print(f"done: {ipa} ({ipa.stat().st_size / 1e6:.2f} MB, build {build_id})")
+
+
+if __name__ == "__main__":
+    main()

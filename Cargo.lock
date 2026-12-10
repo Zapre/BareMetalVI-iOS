@@ -173,6 +173,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "baremetal-ios"
+version = "0.1.0"
+dependencies = [
+ "baremetal-core",
+ "baremetal-metal",
+ "objc2",
+ "objc2-foundation",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "baremetal-loader"
 version = "0.1.0"
 dependencies = [
