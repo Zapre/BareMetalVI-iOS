@@ -5,7 +5,7 @@
 //! system's, with counting in front; nothing changes elsewhere) and what it counts:
 //!
 //! - the live blocks of 128 KiB and more (what the system's allocator calls large), by size class;
-//! - for blocks of 1 MiB and more, where they were asked for: the return addresses of the call, so that a report
+//! - for blocks of 128 KiB and more, where they were asked for: the return addresses of the call, so that a report
 //!   can name the functions, with the live bytes and the number of blocks made at each such place.
 //!
 //! Memory that C code asks for (the lifted runtime, the system's frameworks, the title's C runtime heap) does not
@@ -21,14 +21,14 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 /// Blocks counted by size class: from this size on.
 const LARGE: usize = 128 << 10;
 /// Blocks whose place of allocation is kept: from this size on.
-const SITED: usize = 1 << 20;
+const SITED: usize = LARGE;
 /// The lower bounds of the size classes, in bytes.
 pub const CLASSES: [usize; 5] = [LARGE, 1 << 20, 4 << 20, 16 << 20, 64 << 20];
 /// Return addresses kept for a place, and how many of them (after the allocator's own) make its identity.
 const FRAMES: usize = 12;
 const KEY_FRAMES: usize = 5;
 /// Places told apart; a place beyond that is counted under the last one.
-const SITES: usize = 96;
+const SITES: usize = 256;
 /// Live blocks whose place is remembered. A block that finds no room in its stretch of the table is still counted
 /// by size, but leaves its place's live bytes too high when it is freed (the report says how many such there were).
 const LIVE: usize = 8192;

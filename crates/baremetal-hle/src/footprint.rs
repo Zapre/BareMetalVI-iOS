@@ -248,7 +248,7 @@ fn log_heap() {
         );
     }
     tracing::info!("footprint: heap large blocks made by Rust code, live, by size:{classes}");
-    let (places, unplaced) = crate::heap_watch::places(8);
+    let (places, unplaced) = crate::heap_watch::places(12);
     for place in places.iter().filter(|p| p.live_bytes >= 8 << 20) {
         let mut at = String::new();
         #[cfg(target_arch = "aarch64")]
@@ -268,7 +268,7 @@ fn log_heap() {
             live_mib = place.live_bytes >> 20,
             made = place.made,
             made_mib = place.made_bytes >> 20,
-            "footprint: heap owner (blocks of 1 MiB and more asked for at): {at}"
+            "footprint: heap owner (blocks of 128 KiB and more asked for at): {at}"
         );
     }
     if unplaced != 0 {
