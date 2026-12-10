@@ -29,8 +29,12 @@
 //! `pools` pools) as far as they were written to: pages in memory, and pages the compressor (or
 //! a pool's file) holds. Their sum is what the title has touched and not given back.
 //! `rust_large` is the live blocks of 128 KiB and more that Rust code asked for; `xmem_heap` the
-//! title's `XMemAllocDefault` blocks on the host heap and `apu_heap` its audio heap, both part of
-//! it; `pack_cache` the packed-data reader's. Every sixth line is followed by `footprint: heap`
+//! title's `XMemAllocDefault` blocks on the host heap, part of it; `apu_heap` the title's audio
+//! heap (its blocks of 1 MiB and more are mappings of their own, outside the host heap);
+//! `pack_cache` the packed-data reader's. `stream_used`, `stream_budget` and `stream_peak` are
+//! the title's own count of its pool of streamed textures and geometry, its budget
+//! (`BAREMETAL_STREAM_BUDGET_MIB`) and the use's peak. A line that counted the pools' pages is
+//! preceded by `footprint: pools of 64 MiB and more`: each pool's MiB in memory of its size. Every sixth line is followed by `footprint: heap`
 //! lines: those blocks by size, and the places that hold the most (`heap_watch`).
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
 //! zeroed, `BAREMETAL_DECOMMIT_ZERO`). Counting the pools' pages costs a lookup per page
@@ -161,15 +165,23 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
     // -1: not counted on this line.
     let (mut resident, mut paged, mut scan_ms) = (-1i64, -1i64, -1i64);
     if scan {
+        use std::fmt::Write as _;
         let began = std::time::Instant::now();
         let (mut r, mut p) = (0usize, 0usize);
+        let mut each = String::new();
         for pool in pools.iter().filter(|p| p.base != 0) {
             // A pool released since the list was taken is refused by the system: left out.
             if let Some(t) = mem::touched(pool.base, pool.len) {
                 r += t.resident;
                 p += t.paged_out;
+                if pool.len >= 64 << 20 {
+                    let _ = write!(each, " {}/{}", mb(t.resident), mb(pool.len));
+                }
             }
         }
+        tracing::info!(
+            "footprint: pools of 64 MiB and more, MiB in memory of MiB, in the order the title made them:{each}"
+        );
         scan_ms = began.elapsed().as_millis() as i64;
         (resident, paged) = (mb(r) as i64, mb(p) as i64);
         LAST_SCAN_MS.store(scan_ms as u64, Ordering::Relaxed);
@@ -181,6 +193,9 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         .sum();
     let (xmem_blocks, xmem_heap, xmem_pooled) = crate::modules::xmem::host_heap();
     let file_pools = pools.iter().filter(|p| p.file_backed).count();
+    // The title's pool of streamed memory as it counts it (`BAREMETAL_STREAM_BUDGET_MIB`); -1: not known.
+    let [stream_used, stream_budget, stream_peak] = crate::modules::stream_budget::figures()
+        .map_or([-1i64; 3], |f| f.map(|bytes| (bytes >> 20) as i64));
     let (dropped, untouched, written) = xmem_physical::decommit_zeroed();
     let zeroing = if mem::zero_drop_failed() {
         "write (the host's drop did not zero)"
@@ -206,6 +221,9 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         pool_resident = resident,
         pool_paged = paged,
         pool_scan_ms = scan_ms,
+        stream_used,
+        stream_budget,
+        stream_peak,
         dstorage_running = running,
         dstorage_staged_kib = staged >> 10,
         decommit_dropped = dropped >> 20,

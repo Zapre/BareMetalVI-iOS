@@ -148,6 +148,9 @@ impl Pool {
         // it is committed whole there. On macOS pages are committed when
         // first touched whichever way.
         let pool = PagePool::new(size)?;
+        // `BAREMETAL_STREAM_BUDGET_MIB`: the title's pager asks for its pool right after the title has set
+        // its streaming budgets.
+        super::stream_budget::pool_asked(size);
         #[cfg(target_vendor = "apple")]
         {
             tracing::info!(mib = size >> 20, backing = pool.backing().name(), "page pool made");

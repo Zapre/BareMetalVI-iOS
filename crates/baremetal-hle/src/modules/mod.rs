@@ -24,6 +24,8 @@ pub mod kernel;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(target_vendor = "apple")]
+pub mod stream_budget;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;

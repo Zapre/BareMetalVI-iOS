@@ -25,6 +25,8 @@ super::switches! {
         "Title page pools: anon = anonymous memory; file = unlinked temp files, outside an iOS footprint; file:<MiB> = large only";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
         "Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off";
+    STREAM_BUDGET_MIB: Int = "2048 on iOS, else the title's", Host, Experimental, Value,
+        "The title's budget for streamed textures and geometry in MiB, only ever lowered; title = its own (3977 as a Series S)";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
