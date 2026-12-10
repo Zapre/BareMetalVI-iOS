@@ -41,12 +41,18 @@ super::switches! {
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
+    LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: a call spills only the registers the Windows x64 ABI lets the callee read or change";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
         "Lift input: most worker threads baremetal-recomp uses; lift-all.sh sets it from its jobs argument";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,
         "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
+    LIFT_TSO: Enum = "ordered", App, Experimental, Value,
+        "Lift input: relaxed = 128-bit shared accesses are plain, with a barrier only where x86 ordering needs one";
+    LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 = a spill stores only the registers its function writes; check = stores all and reports a miss";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,

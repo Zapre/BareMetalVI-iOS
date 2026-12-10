@@ -14,7 +14,13 @@ The Windows counterpart of tools/macos/lift-all.sh (docs/recompiler.md, "Running
 --sample  compile only every K-th unit of each image (to measure; no link)
 --dist    after the link, copy librt.dylib and every lib<stem>.dylib into this one flat folder: what
           tools/ios/build_ipa.py --lift takes (Frameworks/ of the app bundle)
---jobs    parallel clang processes (default 4: this PC is shared)
+--jobs    parallel clang processes (default 4: this PC is shared); the script and what it starts run below
+          normal priority
+
+Lift options are read from the environment by the lifter (docs/switches.md): BAREMETAL_LIFT_ABI_SPILL=1,
+BAREMETAL_LIFT_WRITE_SPILL=1|check, BAREMETAL_LIFT_TSO=relaxed. A lift made with other options is another lift:
+give it its own lift folder and --dist folder. The options are recorded in <lift>/.settings, and the script
+refuses a lift folder that was made with different ones.
 
 Compiler and linker: clang and ld64.lld from D:\port\ios\toolchain (LLVM 19.1.7, override with LIFT_LLVM).
 C library declarations: tools/ios/sysroot (shared with the app build). System symbols are bound through
@@ -35,6 +41,7 @@ CLANG, LLD, NM = LLVM / 'clang.exe', LLVM / 'ld64.lld.exe', LLVM / 'llvm-nm.exe'
 RUNTIME_SRC = ROOT / 'crates' / 'baremetal-recomp' / 'src'
 SYSROOT = ROOT / 'tools' / 'ios' / 'sysroot'     # hand-written C declarations, shared with the app build
 TARGET_DIR = Path(os.environ.get('CARGO_TARGET_DIR', r'D:\port\bmvi-lift\cargo-target'))
+LIFT_OPTIONS = ('BAREMETAL_LIFT_ABI_SPILL', 'BAREMETAL_LIFT_WRITE_SPILL', 'BAREMETAL_LIFT_TSO')   # read by the lifter
 
 
 def log(*a):
@@ -121,7 +128,19 @@ def main():
         if lift == root or root in lift.parents or lift in root.parents:
             sys.exit('The lift directory must be separate from the game folder and the repository.')
     steps = a.steps.split(',')
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetPriorityClass(wintypes.HANDLE(kernel32.GetCurrentProcess()), 0x4000)   # below normal, inherited
     lift.mkdir(parents=True, exist_ok=True)
+    options = {k: os.environ.get(k, '') for k in LIFT_OPTIONS}
+    settings = lift / '.settings'
+    if settings.exists():
+        was = dict(l.split('=', 1) for l in settings.read_text().splitlines() if '=' in l)
+        if any(was.get(k, '') != v for k, v in options.items()):
+            sys.exit(f'{lift} was lifted with ' + ' '.join(f'{k}={was.get(k, "")}' for k in LIFT_OPTIONS)
+                     + '; a lift with other options goes into its own folder.')
+    if any(options.values()):
+        log('lift options:', ' '.join(f'{k}={v}' for k, v in options.items() if v))
     (lift / 'input').mkdir(exist_ok=True); (lift / 'rt').mkdir(exist_ok=True)
     os.environ.setdefault('BAREMETAL_UPSCALER', '6')
     os.environ.setdefault('BAREMETAL_OUTPUT', '1280x720')
@@ -139,7 +158,7 @@ def main():
     report_path = lift / 'build.json'
     report = json.loads(report_path.read_text()) if report_path.exists() else {}
     report.setdefault('units', {}); report.setdefault('images', {})
-    report['cflags'] = cflags; report['jobs'] = a.jobs
+    report['cflags'] = cflags; report['jobs'] = a.jobs; report['options'] = options
     save = lambda: report_path.write_text(json.dumps(report, indent=1))
 
     if 'tools' in steps:
@@ -159,8 +178,8 @@ def main():
                 print(''.join('  ' + l + '\n' for l in out.splitlines()), end='')
             pe = patched
         inputs.append(pe)
-    (lift / '.settings').write_text(''.join(f'{k}={os.environ.get(k, "")}\n' for k in
-                                    ('BAREMETAL_OUTPUT', 'BAREMETAL_RENDER_SCALE', 'BAREMETAL_UPSCALER', 'BAREMETAL_NO_HANG_WATCHDOG')))
+    settings.write_text(''.join(f'{k}={os.environ.get(k, "")}\n' for k in
+                        ('BAREMETAL_OUTPUT', 'BAREMETAL_RENDER_SCALE', 'BAREMETAL_UPSCALER', 'BAREMETAL_NO_HANG_WATCHDOG') + LIFT_OPTIONS))
 
     if 'lift' in steps:
         for pe, stem in zip(inputs, stems):

@@ -250,12 +250,17 @@ int main(int argc, char **argv) {
 /// Assembles, lifts and runs `cases` as x86-64 (Rosetta 2) and arm64, and compares every output line.
 /// `tables` is the number of jump tables the cases contain.
 pub fn run_cases(label: &str, cases: Vec<Case>, tables: usize) {
+    run_cases_with(label, cases, tables, &[]);
+}
+
+/// [`run_cases`], with `flags` added to the lifted arm64 build (a lift option's defines).
+pub fn run_cases_with(label: &str, cases: Vec<Case>, tables: usize, flags: &[&str]) {
     if !have_tools() {
         eprintln!("skipped: needs Rosetta 2 and clang");
         return;
     }
     let (dir, spans) = prepare(label, &cases, tables);
-    let (x86, arm) = run_both(&dir, "driver.c", "unit.c", &["image.bin"]);
+    let (x86, arm) = run_both_with(&dir, "driver.c", "unit.c", &["image.bin"], flags);
     compare(label, &cases, &x86, &arm);
 }
 
@@ -342,6 +347,9 @@ pub fn prepare(
     );
     let starts: std::collections::HashSet<u64> = spans.iter().map(|s| BASE + s.0 as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
+    // BAREMETAL_LIFT_ABI_SPILL=1 runs the suite with the ABI spill at calls (#745).
+    let code = |va: u64| blob.get(usize::try_from(va.checked_sub(BASE)?).ok()?..).filter(|b| !b.is_empty());
+    let reads = |va: u64| baremetal_recomp::saved_regs::reads_saved(&code, va);
     let fins: Vec<FuncIn> = decoded
         .iter()
         .map(|(b, e, ins, t)| FuncIn {
@@ -358,6 +366,7 @@ pub fn prepare(
         &Ctx {
             image_base: BASE,
             is_func: &is_func,
+            saved_reads: baremetal_recomp::abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
         },
         &fins,
     );
