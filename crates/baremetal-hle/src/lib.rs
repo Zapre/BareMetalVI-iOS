@@ -14,6 +14,9 @@
 pub mod abi;
 pub mod footprint;
 mod host;
+/// Starting a title as a library call (an app that owns the process: the iPhone app).
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub mod launch;
 mod minidump;
 #[cfg(target_vendor = "apple")]
 mod host_posix;
