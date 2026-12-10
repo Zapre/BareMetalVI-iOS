@@ -220,3 +220,10 @@ is for the owner's phone only.
   request), and a log with more to send than that has its newest lines sent first, as `logs/<name>.log.tail`
   beside the log, replaced every round. Read the `.tail` file while a run is going; the log itself fills in
   behind it. A log that is already large at launch is sent from its last megabyte on.
+- **Memory warnings.** On a warning from iOS a thread of its own (`apps/baremetal-ios/src/memwarn.rs`) calls each
+  entry of `ENTRIES` and logs what it gave back and the figures before and after. An entry is `fn() -> String`,
+  callable from any thread while the title runs; the GPU and system layers' entries are added there.
+- **Memory on screen.** One line under the picture: the app's footprint, what is left before the app's limit, the
+  phone's wired memory and the count of warnings, once a second (`status.rs`).
+- **The log view while a title runs** shows the last lines only, every 3 s: drawing the whole text for every line
+  cost 8 % of the samples in a CPU report. The file and the PC still get every line.

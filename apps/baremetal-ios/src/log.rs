@@ -22,6 +22,13 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+/// A title has the screen: the log view is drawn at a low rate, last lines only.
+static QUIET: AtomicBool = AtomicBool::new(false);
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// While quiet, the view is drawn every this many seconds and shows this much of the end.
+const QUIET_EVERY: u32 = 3;
+const QUIET_BYTES: usize = 1800;
 
 unsafe extern "C" {
     static _dispatch_main_q: std::ffi::c_void;
@@ -133,6 +140,12 @@ pub fn line(text: &str) {
             state.screen.drain(..cut);
         }
     }
+    if QUIET.load(Ordering::Relaxed) {
+        // Laying out the whole text for every line cost 8 % of the samples in a CPU report of a
+        // boot: `tick` draws the end of it every few seconds instead.
+        DIRTY.store(true, Ordering::Relaxed);
+        return;
+    }
     if !REFRESH_PENDING.swap(true, Ordering::SeqCst) {
         // SAFETY: the main queue exists for the life of the process; the callback takes no context.
         unsafe {
@@ -148,6 +161,45 @@ pub fn line(text: &str) {
 extern "C" fn refresh_on_main(_: *mut std::ffi::c_void) {
     REFRESH_PENDING.store(false, Ordering::SeqCst);
     crate::app::show_log(&screen_text());
+}
+
+/// A title has the screen (`true`) or gave it back: the log view is then drawn rarely, or again
+/// with every line.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Relaxed);
+    if !quiet && !REFRESH_PENDING.swap(true, Ordering::SeqCst) {
+        // SAFETY: as in `line`.
+        unsafe {
+            dispatch_async_f(
+                &raw const _dispatch_main_q,
+                std::ptr::null_mut(),
+                refresh_on_main,
+            )
+        };
+    }
+}
+
+/// Once a second on the main thread: while quiet, draws the last lines every few seconds.
+pub fn tick() {
+    if !QUIET.load(Ordering::Relaxed) {
+        return;
+    }
+    if TICKS.fetch_add(1, Ordering::Relaxed) % QUIET_EVERY != 0
+        || !DIRTY.swap(false, Ordering::Relaxed)
+    {
+        return;
+    }
+    let text = screen_text();
+    let mut from = text.len().saturating_sub(QUIET_BYTES);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let from = text[from..].find('\n').map_or(from, |i| from + i + 1);
+    crate::app::show_log(&format!(
+        "(a title is running: last lines only, drawn every {QUIET_EVERY} s; the log file and the PC have every line)\n{}",
+        &text[from..]
+    ));
 }
 
 pub fn screen_text() -> String {

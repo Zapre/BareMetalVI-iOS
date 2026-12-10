@@ -51,6 +51,7 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     let previous = crate::lastrun::read_previous();
     crate::log::open();
     crate::lastrun::start_heartbeat();
+    crate::memwarn::start();
     logln!(" ");
     logln!(
         "=== baremetal-ios {} ({}) started, unix time {} ===",
@@ -164,6 +165,8 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         let guide: *mut AnyObject = msg_send![root, safeAreaLayoutGuide];
 
         crate::pad::start(target);
+        crate::status::start(target);
+        let status = crate::status::make_label();
         let stages = stack(&[
             button("Sync", target, sel!(sync:)),
             button("Checks", target, sel!(runChecks:)),
@@ -206,11 +209,12 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         if !font.is_null() {
             let _: () = msg_send![text, setFont: font];
         }
-        for v in [stages, server, metal, keys, text] {
+        for v in [stages, server, metal, status, keys, text] {
             let _: () = msg_send![root, addSubview: v];
         }
-        // From the top: the stage buttons, the PC's address, the picture (16:9), the keys, the log.
-        for row in [stages, server, metal, keys, text] {
+        // From the top: the stage buttons, the PC's address, the picture (16:9), the memory line, the
+        // keys, the log.
+        for row in [stages, server, metal, status, keys, text] {
             pin(row, sel!(leadingAnchor), guide, sel!(leadingAnchor), 0.0);
             pin(row, sel!(trailingAnchor), guide, sel!(trailingAnchor), 0.0);
         }
@@ -222,7 +226,8 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         let ratio: *mut AnyObject =
             msg_send![height, constraintEqualToAnchor: width, multiplier: 0.5625f64];
         let _: () = msg_send![ratio, setActive: Bool::YES];
-        pin(keys, sel!(topAnchor), metal, sel!(bottomAnchor), 2.0);
+        pin(status, sel!(topAnchor), metal, sel!(bottomAnchor), 2.0);
+        pin(keys, sel!(topAnchor), status, sel!(bottomAnchor), 2.0);
         pin(text, sel!(topAnchor), keys, sel!(bottomAnchor), 2.0);
         pin(text, sel!(bottomAnchor), guide, sel!(bottomAnchor), 0.0);
 
@@ -525,7 +530,10 @@ fn boot(layer: *mut AnyObject) {
     crate::log::stage_begin("boot");
     audio_session();
     crate::metal::prepare_layer_for_title(layer);
-    match crate::boot::run(layer.cast()) {
+    crate::log::set_quiet(true);
+    let outcome = crate::boot::run(layer.cast());
+    crate::log::set_quiet(false);
+    match outcome {
         Ok(code) => crate::log::stage_end("boot", &format!("the title exited with code {code}")),
         Err(e) => crate::log::stage_end("boot", &format!("stopped: {e}")),
     }
@@ -575,7 +583,9 @@ extern "C-unwind" fn will_terminate(_this: &AnyObject, _cmd: Sel, _app: *mut Any
 
 extern "C-unwind" fn memory_warning(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObject) {
     crate::lastrun::note_memory_warning();
+    crate::status::note_memory_warning();
     logln!("MEMORY WARNING from iOS");
+    crate::memwarn::warn();
 }
 
 extern "C-unwind" fn scene_will_connect(
@@ -757,6 +767,7 @@ unsafe fn add_actions(class: &mut ClassBuilder) {
             key_press_action as extern "C-unwind" fn(_, _, _),
         );
         crate::pad::add_method(class);
+        crate::status::add_method(class);
     }
 }
 

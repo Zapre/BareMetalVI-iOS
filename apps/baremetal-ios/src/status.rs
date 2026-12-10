@@ -1,0 +1,132 @@
+//! One line on screen with the memory figures, so that they can be read without the log:
+//! the app's footprint, what is left before iOS's limit for the app, the phone's wired memory
+//! (all processes: what cannot be paged out or compressed, the figure the story load runs into)
+//! and the count of memory warnings. Updated once a second on the main thread; the same timer
+//! draws the log at its low rate while a title has the screen.
+
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+
+use objc2::rc::autoreleasepool;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::{msg_send, sel};
+use objc2_foundation::NSString;
+
+static LABEL: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+static STARTED: AtomicBool = AtomicBool::new(false);
+static WARNINGS: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" {
+    fn host_page_size(host: libc::mach_port_t, bytes: *mut libc::vm_size_t) -> libc::kern_return_t;
+}
+
+/// The phone's wired memory in MB (every process and the kernel).
+pub fn wired_mb() -> Option<u64> {
+    // SAFETY: plain Mach host queries with out-parameters of the documented sizes.
+    unsafe {
+        #[allow(deprecated)]
+        let host = libc::mach_host_self();
+        let mut page: libc::vm_size_t = 0;
+        if host_page_size(host, &mut page) != libc::KERN_SUCCESS || page == 0 {
+            return None;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let result = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            info.as_mut_ptr().cast(),
+            &mut count,
+        );
+        if result != libc::KERN_SUCCESS || count < libc::HOST_VM_INFO64_COUNT {
+            return None;
+        }
+        Some((u64::from(info.assume_init().wire_count) * page as u64) >> 20)
+    }
+}
+
+/// iOS sent a memory warning (for the count on the line).
+pub fn note_memory_warning() {
+    WARNINGS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The line as text.
+pub fn text() -> String {
+    let footprint = baremetal_platform::mem::footprint() as u64 >> 20;
+    let left = baremetal_platform::mem::available().map_or(0, |b| b as u64 >> 20);
+    let wired = wired_mb().map_or("?".to_owned(), |mb| mb.to_string());
+    let warnings = WARNINGS.load(Ordering::Relaxed);
+    format!("app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}")
+}
+
+/// The label for the line. Main thread; the caller puts it in the layout.
+///
+/// # Safety
+/// UIKit on the main thread.
+pub unsafe fn make_label() -> *mut AnyObject {
+    // SAFETY: a UILabel set up with documented selectors.
+    unsafe {
+        let Some(class) = AnyClass::get(c"UILabel") else {
+            return std::ptr::null_mut();
+        };
+        let label: *mut AnyObject = msg_send![class, new];
+        let _: () = msg_send![label, setTranslatesAutoresizingMaskIntoConstraints: Bool::NO];
+        let font: *mut AnyObject = msg_send![objc2::class!(UIFont), monospacedDigitSystemFontOfSize: 12.0f64, weight: 0.0f64];
+        if !font.is_null() {
+            let _: () = msg_send![label, setFont: font];
+        }
+        let white: *mut AnyObject = msg_send![objc2::class!(UIColor), whiteColor];
+        let _: () = msg_send![label, setTextColor: white];
+        let _: () = msg_send![label, setTextAlignment: 1isize];
+        let _: () = msg_send![label, setAdjustsFontSizeToFitWidth: Bool::YES];
+        let _: () = msg_send![label, setText: &*NSString::from_str(&text())];
+        LABEL.store(label, Ordering::Release);
+        label
+    }
+}
+
+extern "C-unwind" fn status_tick(_this: &AnyObject, _cmd: Sel, _timer: *mut AnyObject) {
+    let label = LABEL.load(Ordering::Acquire);
+    if !label.is_null() {
+        autoreleasepool(|_| {
+            // SAFETY: a UILabel on the main thread.
+            let _: () = unsafe { msg_send![label, setText: &*NSString::from_str(&text())] };
+        });
+    }
+    crate::log::tick();
+    crate::memwarn::watch();
+}
+
+/// Adds the timer's method to `class` (the object `start` is given must be of it).
+///
+/// # Safety
+/// `status_tick` has the signature a timer's selector is called with.
+pub unsafe fn add_method(class: &mut ClassBuilder) {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        class.add_method(
+            sel!(statusTick:),
+            status_tick as extern "C-unwind" fn(_, _, _),
+        );
+    }
+}
+
+/// Starts the once-a-second timer with `target` as its target. Main thread; once.
+pub fn start(target: *mut AnyObject) {
+    if target.is_null() || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Some(timer) = AnyClass::get(c"NSTimer") else {
+        return;
+    };
+    // SAFETY: a repeating timer on the main run loop; the target lives as long as the process.
+    unsafe {
+        let _: *mut AnyObject = msg_send![
+            timer,
+            scheduledTimerWithTimeInterval: 1.0f64,
+            target: target,
+            selector: sel!(statusTick:),
+            userInfo: std::ptr::null_mut::<AnyObject>(),
+            repeats: Bool::YES
+        ];
+    }
+}

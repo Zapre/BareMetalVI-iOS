@@ -31,9 +31,13 @@ mod log;
 #[cfg(target_os = "ios")]
 mod memcheck;
 #[cfg(target_os = "ios")]
+mod memwarn;
+#[cfg(target_os = "ios")]
 mod metal;
 #[cfg(target_os = "ios")]
 mod pad;
+#[cfg(target_os = "ios")]
+mod status;
 
 #[cfg(target_os = "ios")]
 pub use log::line as log_line;
