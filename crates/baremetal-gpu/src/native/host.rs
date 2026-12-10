@@ -2020,6 +2020,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Under memory pressure (`baremetal_metal::pressure`): lets go of every wrap of the title's
+    /// own pages that no heap entry shows, whatever the cache's limits ([`Self::prune_aliases`]
+    /// keeps up to 1,024 small and 64 large ones), and says how many and how many bytes. A view
+    /// that names one again wraps its pages again.
+    pub(crate) fn trim_under_pressure(&self) -> (usize, u64) {
+        let mut shown = std::collections::HashSet::new();
+        for heap in self.heaps.borrow().iter() {
+            shown.extend(heap.title_views.borrow().values().filter_map(|&(addr, len, sig)| {
+                Some((Self::alias_range(addr, len)?, sig?))
+            }));
+        }
+        let mut aliases = self.aliases.borrow_mut();
+        let unused: Vec<(u64, u64)> =
+            aliases.iter().filter(|&(range, &(sig, ..))| !shown.contains(&(*range, sig))).map(|(range, _)| *range).collect();
+        for range in &unused {
+            aliases.remove(range);
+        }
+        (unused.len(), unused.iter().map(|&(base, end)| end - base).sum())
+    }
+
     /// The whole 16 KiB host pages a wrap of `[addr, addr + len)` covers (the alignment the
     /// no-copy wrap needs, also under Rosetta's 4 KiB pages), as `(start, end)`.
     fn alias_range(addr: u64, len: u64) -> Option<(u64, u64)> {

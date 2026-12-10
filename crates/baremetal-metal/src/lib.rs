@@ -29,6 +29,7 @@ pub mod metalfx_temporal;
 pub mod memory_trace;
 #[cfg(any(target_vendor = "apple", test))]
 mod region_walk;
+pub mod pressure;
 /// Loading the converter library (Apple hosts and Windows).
 #[cfg(any(target_vendor = "apple", windows))]
 mod dl;

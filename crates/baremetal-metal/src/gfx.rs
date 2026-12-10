@@ -3091,6 +3091,9 @@ impl GraphicsBackend for Metal {
                         eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
                     }
                 }
+                if e.code() == OUT_OF_MEMORY {
+                    crate::pressure::gpu_out_of_memory();
+                }
                 owed.recover();
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
@@ -3370,6 +3373,9 @@ impl Metal {
                 } else {
                     eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
                 }
+            }
+            if error.as_ref().is_some_and(|e| e.code() == OUT_OF_MEMORY) {
+                crate::pressure::gpu_out_of_memory();
             }
             if dropped || error.is_some() {
                 owed.recover();
@@ -3992,6 +3998,11 @@ fn landed(serial: u64, queue: usize, failed: bool) {
 /// still not reported on, count as lost; and how long any command buffer may go unreported.
 const LOST_BEHIND_A_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
 const LOST_ANYWAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `MTLCommandBufferErrorOutOfMemory`: the GPU found no memory for a command buffer's resources.
+/// Its work is lost like any failed one's; what the host holds idle is given up before the next
+/// ([`crate::pressure`]).
+const OUT_OF_MEMORY: isize = 8;
 
 /// Pays what lost command buffers owe (fence signals, the order event, value writes) from the CPU
 /// and returns how many were lost. The host calls it while work stays held.

@@ -51,6 +51,8 @@ pub(crate) mod helpers;
 #[cfg(target_vendor = "apple")]
 mod memory_trace;
 #[cfg(target_vendor = "apple")]
+mod pressure;
+#[cfg(target_vendor = "apple")]
 pub(super) mod names;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
@@ -5224,6 +5226,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_vendor = "apple")]
         if self.budget.frame_names.in_flight {
             return;
+        }
+        // The system warned, or the GPU failed a command buffer for want of memory: everything
+        // that can be made again goes, whatever the budget.
+        #[cfg(target_vendor = "apple")]
+        if let Some(pressure) = baremetal_metal::pressure::take() {
+            self.release_under_pressure(pressure);
         }
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
