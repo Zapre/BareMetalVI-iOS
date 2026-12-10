@@ -21,7 +21,8 @@ pub enum TitleQos {
 impl TitleQos {
     pub fn from_env_value(value: Option<&str>) -> Self {
         match value.map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("frame") => Self::Frame,
+            // `asked` is `frame` plus the threads that ask for a raised priority (`SetThreadPriority`).
+            Some(v) if v.eq_ignore_ascii_case("frame") || v.eq_ignore_ascii_case("asked") => Self::Frame,
             Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => Self::All,
             _ => Self::Off,
         }

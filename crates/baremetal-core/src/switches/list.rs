@@ -28,7 +28,7 @@ super::switches! {
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
-        "Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers";
+        "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 

@@ -35,7 +35,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_POOL_BACKING` | enum | anon | value | experimental | Title page pools: anon = anonymous memory; file = unlinked temp files, outside an iOS footprint; file:&lt;MiB&gt; = large only |
 | `BAREMETAL_STALL_REPORT` | int | 10 on iOS, else off | value | diagnostic | Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
-| `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers |
+| `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask |
 | `BAREMETAL_XMEM_HEAP_POOL_MIB` | int | unset | value | experimental | XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none |
 
 ## Command-line front end (`apps/baremetal`) (21)

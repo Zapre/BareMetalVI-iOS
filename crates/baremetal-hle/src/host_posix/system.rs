@@ -961,11 +961,14 @@ pub extern "system" fn OpenThread(_access: u32, _inherit: i32, id: u32) -> *mut 
     }
 }
 
-pub extern "system" fn GetThreadPriority(_thread: *mut c_void) -> i32 {
-    0
+pub extern "system" fn GetThreadPriority(thread: *mut c_void) -> i32 {
+    super::thread_priority(thread)
 }
 
-pub extern "system" fn SetThreadPriority(_thread: *mut c_void, _priority: i32) -> i32 {
+/// The priority is remembered (and read back); it changes how the thread is scheduled only under
+/// `BAREMETAL_TITLE_QOS=asked`. A handle that is not a thread's still succeeds, as before.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    super::set_thread_priority(thread, priority);
     1
 }
 

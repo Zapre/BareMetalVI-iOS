@@ -511,6 +511,37 @@ pub(crate) struct ThreadObject {
     tid: std::sync::atomic::AtomicU32,
     start: usize,
     param: usize,
+    /// What `SetThreadPriority` last asked for (0: normal).
+    priority: std::sync::atomic::AtomicI32,
+}
+
+/// `BAREMETAL_TITLE_QOS=asked`: a title thread that asks for a priority above normal runs at the
+/// user-interactive class (the title's audio and render threads ask; its workers do not).
+fn promote_asked() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        baremetal_core::switches::TITLE_QOS.var().is_ok_and(|v| v.trim().eq_ignore_ascii_case("asked"))
+    });
+    *ON
+}
+
+/// `SetThreadPriority`: remembered, and acted on under [`promote_asked`] for the calling thread now, for a
+/// thread that has not started (the usual order: create suspended, set the priority, resume) when it starts.
+pub(crate) fn set_thread_priority(handle: *mut c_void, priority: i32) -> bool {
+    let thread = if handle as isize == -2 { Some(current_thread_object()) } else { thread_of(handle) };
+    let Some(t) = thread else {
+        return false;
+    };
+    t.priority.store(priority, Ordering::Relaxed);
+    if priority >= 1 && promote_asked() && t.tid.load(Ordering::Relaxed) == thread::current_id() {
+        thread::set_user_interactive();
+    }
+    true
+}
+
+/// `GetThreadPriority`: what was last set.
+pub(crate) fn thread_priority(handle: *mut c_void) -> i32 {
+    let thread = if handle as isize == -2 { Some(current_thread_object()) } else { thread_of(handle) };
+    thread.map_or(0, |t| t.priority.load(Ordering::Relaxed))
 }
 
 static THREADS_BY_ID: LazyLock<Mutex<HashMap<u32, std::sync::Weak<ThreadObject>>>> =
@@ -559,6 +590,7 @@ pub(crate) fn current_thread_object() -> Arc<ThreadObject> {
             tid: std::sync::atomic::AtomicU32::new(id),
             start: 0,
             param: 0,
+            priority: std::sync::atomic::AtomicI32::new(0),
         });
         register_thread_id(id, &created);
         *slot.borrow_mut() = Some(created.clone());
@@ -1016,6 +1048,7 @@ pub extern "system" fn CreateThread(
         tid: std::sync::atomic::AtomicU32::new(0),
         start,
         param: param as usize,
+        priority: std::sync::atomic::AtomicI32::new(0),
     });
     let (me, finished) = (object.clone(), object.clone());
     // SAFETY: `start` is the title's own thread routine.
@@ -1042,6 +1075,10 @@ pub extern "system" fn CreateThread(
                     me.gate.reset();
                     drop(state);
                     me.gate.wait(None);
+                }
+                // A priority asked for before the thread ran.
+                if promote_asked() && me.priority.load(Ordering::Relaxed) >= 1 {
+                    thread::set_user_interactive();
                 }
             },
             move |code| {
