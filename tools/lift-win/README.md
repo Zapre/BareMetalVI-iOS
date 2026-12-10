@@ -46,10 +46,10 @@ and one 118 KB lifted image from `Frameworks/` and calls one lifted function thr
 (expected result 1). Make the two dylibs with
 
 ```
-python tools\lift-win\lift_win.py "<game folder>" D:\portmvi-lift\check-lift --only msvcp140_codecvt_ids --jobs 1 --dist D:\portmvi-lift\dist-check
+python tools\lift-win\lift_win.py "<game folder>" D:\port\bmvi-lift\check-lift --only msvcp140_codecvt_ids --jobs 1 --dist D:\port\bmvi-lift\dist-check
 ```
 
-and bundle them with `build_ipa.py --lift D:\portmvi-lift\dist-check`. It proves dlopen of lifted
+and bundle them with `build_ipa.py --lift D:\port\bmvi-lift\dist-check`. It proves dlopen of lifted
 code under the app's signature, `@rpath/librt.dylib`, thread-locals across the two dylibs and execution
 of lifted arm64 code, before the large image exists.
 
