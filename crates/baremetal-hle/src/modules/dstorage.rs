@@ -421,6 +421,15 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
     !pending
 }
 
+/// Requests running on the workers now, and the staging bytes they hold.
+static IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Requests running on the workers now, and the staging bytes they hold (for the footprint line).
+pub fn in_flight() -> (u64, u64) {
+    (IN_FLIGHT.load(Ordering::Relaxed), STAGED.load(Ordering::Relaxed))
+}
+
 /// Pending polls before the first warning.
 const FIRST_PENDING_WARNING: u64 = 5000;
 
@@ -762,6 +771,8 @@ impl Lanes {
             },
         );
         self.staged += staging;
+        IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        STAGED.store(self.staged, Ordering::Relaxed);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -778,6 +789,8 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         baremetal_core::progress::tick();
         self.staged -= job.staging;
+        IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        STAGED.store(self.staged, Ordering::Relaxed);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {

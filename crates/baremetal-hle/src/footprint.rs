@@ -14,6 +14,23 @@
 //! `footprint` is what the limit counts (dirty and compressed pages, and the GPU memory the
 //! process holds); `available` is what is left before the limit (iOS only). A warning is logged
 //! each time `available` falls through 1024, 512 and 256.
+//!
+//! A second line says where the footprint is, as far as this layer can tell (MiB):
+//!
+//! ```text
+//! footprint: parts internal=1180 compressed=2539 gpu_and_other=1537 graphics=0 heap=410 heap_held=520 pools=31 pool_mib=7686 pool_resident=600 pool_paged=2100 pool_scan_ms=40 dstorage_running=3 dstorage_staged_kib=180 decommit_dropped=900 decommit_untouched=40 decommit_written=0 zeroing=drop
+//! ```
+//!
+//! `internal` is anonymous memory in physical memory, `compressed` what the compressor holds of
+//! it; `gpu_and_other` is the footprint less those two: memory the GPU driver holds for the
+//! process, page tables and purgeable memory (`graphics` is the part the kernel tags as
+//! graphics). `heap` is the host heap in use and `heap_held` what the allocator holds for it.
+//! `pool_resident` and `pool_paged` are the title's page pools (`pool_mib` of address space in
+//! `pools` pools) as far as they were written to: pages in memory, and pages the compressor (or
+//! a pool's file) holds. Their sum is what the title has touched and not given back.
+//! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
+//! zeroed, `BAREMETAL_DECOMMIT_ZERO`). Counting the pools' pages costs a lookup per page
+//! (`pool_scan_ms`); when that passes 200 ms it is done on every fourth line only.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -94,6 +111,19 @@ fn log(milestone: Option<&str>) {
             "footprint: memory"
         ),
     }
+    let scan = scan_now(
+        LAST_SCAN_MS.load(Ordering::Relaxed),
+        LINES_SINCE_SCAN.load(Ordering::Relaxed),
+    );
+    LINES_SINCE_SCAN.store(
+        if scan {
+            0
+        } else {
+            LINES_SINCE_SCAN.load(Ordering::Relaxed) + 1
+        },
+        Ordering::Relaxed,
+    );
+    log_parts(footprint, compressed, scan);
     if let Some(available) = available
         && let Some(step) = warning_step(available, WARNED_BELOW.load(Ordering::Relaxed))
     {
@@ -105,6 +135,73 @@ fn log(milestone: Option<&str>) {
             "footprint: close to the system's memory limit"
         );
     }
+}
+
+/// The second line: where the footprint is ([module docs](self)). `scan`: count the pools' pages.
+#[cfg(target_vendor = "apple")]
+fn log_parts(footprint: u64, compressed: u64, scan: bool) {
+    use crate::modules::{dstorage, xmem_physical};
+    let mb = |bytes: usize| (bytes >> 20) as u64;
+    let counts = mem::vm_counts();
+    let internal = mb(counts.internal);
+    let (heap, heap_held) = mem::heap().map_or((0, 0), |(used, held)| (mb(used), mb(held)));
+    let pools = xmem_physical::pools();
+    let pool_mib: u64 = pools.iter().map(|p| mb(p.len)).sum();
+    // -1: not counted on this line.
+    let (mut resident, mut paged, mut scan_ms) = (-1i64, -1i64, -1i64);
+    if scan {
+        let began = std::time::Instant::now();
+        let (mut r, mut p) = (0usize, 0usize);
+        for pool in pools.iter().filter(|p| p.base != 0) {
+            // A pool released since the list was taken is refused by the system: left out.
+            if let Some(t) = mem::touched(pool.base, pool.len) {
+                r += t.resident;
+                p += t.paged_out;
+            }
+        }
+        scan_ms = began.elapsed().as_millis() as i64;
+        (resident, paged) = (mb(r) as i64, mb(p) as i64);
+        LAST_SCAN_MS.store(scan_ms as u64, Ordering::Relaxed);
+    }
+    let (running, staged) = dstorage::in_flight();
+    let (dropped, untouched, written) = xmem_physical::decommit_zeroed();
+    let zeroing = if mem::zero_drop_failed() {
+        "write (the host's drop did not zero)"
+    } else {
+        mem::ZeroMethod::configured().name()
+    };
+    tracing::info!(
+        internal,
+        compressed,
+        gpu_and_other = footprint.saturating_sub(internal + compressed),
+        graphics = mb(counts.graphics),
+        heap,
+        heap_held,
+        pools = pools.len(),
+        pool_mib,
+        pool_resident = resident,
+        pool_paged = paged,
+        pool_scan_ms = scan_ms,
+        dstorage_running = running,
+        dstorage_staged_kib = staged >> 10,
+        decommit_dropped = dropped >> 20,
+        decommit_untouched = untouched >> 20,
+        decommit_written = written >> 20,
+        zeroing,
+        "footprint: parts"
+    );
+}
+
+/// How long the last count of the pools' pages took, and how many lines since one was made.
+#[cfg(target_vendor = "apple")]
+static LAST_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_vendor = "apple")]
+static LINES_SINCE_SCAN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this line counts the pools' pages: always while a count is quick, every fourth line
+/// once one took longer than 200 ms.
+fn scan_now(last_ms: u64, lines_since: u64) -> bool {
+    last_ms <= 200 || lines_since >= 3
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -137,7 +234,9 @@ pub fn start() {
 pub fn milestone(name: &'static str) {
     static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
     {
-        let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if seen.contains(&name) {
             return;
         }
@@ -153,6 +252,15 @@ pub fn milestone(name: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pools_are_counted_on_every_line_until_a_count_is_slow() {
+        assert!(scan_now(0, 0));
+        assert!(scan_now(200, 0));
+        assert!(!scan_now(201, 0));
+        assert!(!scan_now(900, 2));
+        assert!(scan_now(900, 3));
+    }
 
     #[test]
     fn the_period_is_five_seconds_on_a_phone_and_off_elsewhere_unless_set() {

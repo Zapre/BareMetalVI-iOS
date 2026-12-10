@@ -740,6 +740,18 @@ pub(super) fn unbacked_ranges(base: usize, end: usize) -> Vec<(usize, usize)> {
     gaps
 }
 
+/// Bytes of decommitted pool pages so far: given to the system to zero and take back, left alone
+/// because never written, zeroed by writing (`mem::Zeroed`).
+#[cfg(target_vendor = "apple")]
+static DECOMMIT_ZEROED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// [`DECOMMIT_ZEROED`]: dropped, untouched, written.
+#[cfg(target_vendor = "apple")]
+pub fn decommit_zeroed() -> (u64, u64, u64) {
+    let get = |i: usize| DECOMMIT_ZEROED[i].load(Ordering::Relaxed);
+    (get(0), get(1), get(2))
+}
+
 /// `VirtualFree(MEM_DECOMMIT)` of `[base, base + len)`: the physical-page views there stay, so the
 /// GPU's pool table and the aliases keep showing what the title address shows, and are made no
 /// access; the rest of the range is decommitted. Decommitting over the views put anonymous pages
@@ -774,15 +786,33 @@ pub(crate) fn decommit(base: usize, len: usize) -> bool {
             ok = false;
             continue;
         }
-        // shortcut: zeroing touches every page it zeroes, also those never written; skip pages
-        // never touched (mincore) if a title decommits large ranges it did not use.
+        // The pages to zero, as runs: the host drops whole runs instead of writing them where it can
+        // (`mem::zero_range`). Writing zeros put every page of a decommitted range in the footprint, also
+        // pages the title never used, and kept it there: memory a title gives back has to leave the footprint.
+        let mut run: Option<(usize, usize)> = None;
+        let zero = |run: (usize, usize)| {
+            // SAFETY: read-write just above, inside the view.
+            let z = unsafe { mem::zero_range(run.0 as *mut u8, run.1 - run.0) };
+            DECOMMIT_ZEROED[0].fetch_add(z.dropped as u64, Ordering::Relaxed);
+            DECOMMIT_ZEROED[1].fetch_add(z.untouched as u64, Ordering::Relaxed);
+            DECOMMIT_ZEROED[2].fetch_add(z.written as u64, Ordering::Relaxed);
+        };
         for k in (from - at) / PAGE..(to - at).div_ceil(PAGE) {
             let alone = |a: &Addresses| a.as_slice().len() == 1;
             if slice.pool.backs && physical.shown.get(&slice.key(k)).is_some_and(alone) {
                 let (a, b) = ((at + k * PAGE).max(from), (at + (k + 1) * PAGE).min(to));
-                // SAFETY: read-write just above.
-                unsafe { std::ptr::write_bytes(a as *mut u8, 0, b - a) };
+                run = match run {
+                    Some((start, end)) if end == a => Some((start, b)),
+                    Some(done) => {
+                        zero(done);
+                        Some((a, b))
+                    }
+                    None => Some((a, b)),
+                };
             }
+        }
+        if let Some(done) = run {
+            zero(done);
         }
         // SAFETY: as above.
         ok &= unsafe { mem::protect(from as *mut u8, to - from, Protect::NO_ACCESS) }.is_ok();
