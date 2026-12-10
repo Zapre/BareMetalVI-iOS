@@ -30,7 +30,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use baremetal_loader::native::dll::{self, TitleDll, WithTitleDlls};
 use baremetal_loader::native::{self, NativeImage, teb};
-use baremetal_loader::{BindReport, ImportResolver, UnimplementedPolicy, resolution};
+pub use baremetal_loader::UnimplementedPolicy;
+use baremetal_loader::{BindReport, ImportResolver, resolution};
 
 use crate::modules::xmem_physical::{Observer, PoolInfo};
 use crate::{HleResolver, HostPolicy};
