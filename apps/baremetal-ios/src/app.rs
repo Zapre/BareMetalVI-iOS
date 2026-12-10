@@ -416,7 +416,7 @@ fn start_uploader() {
         .map_or(0, |d| d.as_secs())
         .to_string();
     let spawned = std::thread::Builder::new().name("uploader".into()).spawn(move || {
-        let mut sent = std::collections::HashMap::new();
+        let mut sent = crate::sync::Pushed::default();
         let mut announced = false;
         loop {
             // A fresh link each round: the address may have been edited.

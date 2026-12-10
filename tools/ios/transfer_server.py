@@ -258,7 +258,7 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path):
                 f.write(plain)
                 f.truncate()
                 size = f.tell()
-            if offset == 0:
+            if offset == 0 and not name.endswith(".tail"):  # a tail file is replaced every few seconds
                 print(f"{time.strftime('%H:%M:%S')} receiving {build}/{run}/{name}")
             self.reply(200, f"ok {size}".encode())
 

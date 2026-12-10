@@ -6,7 +6,6 @@
 //! Pulls the server's files into `<folder>` (as the app does into Documents); with `push`, then
 //! sends `<folder>/logs`, the seeds file and `<folder>/library-cache/missing` back.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use baremetal_ios::sync::{Link, key_from_hex};
@@ -58,12 +57,26 @@ fn main() {
         }
     }
     if args.get(3).map(String::as_str) == Some("push") && args.len() >= 6 {
-        let mut sent = HashMap::new();
-        match link.push_reports(root, &args[4], &args[5], &mut sent) {
-            Ok((files, bytes)) => println!("pushed: {files} files, {bytes} bytes"),
-            Err(e) => {
-                eprintln!("push failed: {e}");
-                std::process::exit(1);
+        // SYNC_PUSH_ROUNDS rounds, as the app's uploader does every few seconds; SYNC_ROUND_MS is
+        // the time one round gives a file's backlog (0: one piece a round, to watch the tail).
+        let number = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let mut sent = baremetal_ios::sync::Pushed::default().with_round(
+            std::time::Duration::from_millis(number("SYNC_ROUND_MS", 4000)),
+        );
+        for round in 1..=number("SYNC_PUSH_ROUNDS", 1) {
+            match link.push_reports(root, &args[4], &args[5], &mut sent) {
+                Ok((files, bytes)) => {
+                    println!("pushed (round {round}): {files} files, {bytes} bytes")
+                }
+                Err(e) => {
+                    eprintln!("push failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
     }

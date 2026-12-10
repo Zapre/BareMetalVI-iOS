@@ -216,3 +216,7 @@ is for the owner's phone only.
 - **MetricKit.** The system's own reports for the app (a crash diagnostic with its signal and termination reason,
   usually at the next launch; exit counts by cause about once a day) are saved as `logs/metrickit-*.json`, summed
   up in the log as `metrickit:` lines, and reach the PC with the log. No Mac is needed for any of this.
+- **The log on the PC is never far behind.** Uploads go in pieces of 64 KiB at most (smaller after a failed
+  request), and a log with more to send than that has its newest lines sent first, as `logs/<name>.log.tail`
+  beside the log, replaced every round. Read the `.tail` file while a run is going; the log itself fills in
+  behind it. A log that is already large at launch is sent from its last megabyte on.

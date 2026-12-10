@@ -29,6 +29,16 @@ const IO: Duration = Duration::from_secs(60);
 const SMALL: u64 = 1 << 20;
 const PACK_FILES: usize = 128;
 /// Files of the data root that hold the link's own state.
+/// One request's worth of an upload: small, so that it gets through a slow path within the
+/// timeout (64 KiB takes under 2 s at 0.04 MB/s).
+const UP_PIECE: usize = 64 << 10;
+const UP_PIECE_MIN: usize = 4 << 10;
+/// A log first seen larger than this is sent from this far before its end.
+const UP_KEEP: u64 = 1 << 20;
+/// With more than this still to send, a log's newest lines go first, as `<name>.tail`.
+const UP_TAIL: u64 = 48 << 10;
+/// How long one round spends on one file's backlog before the next file, and the next tail.
+const UP_ROUND: Duration = Duration::from_secs(4);
 const INDEX: &str = ".sync-index";
 const PUSHED: &str = ".sync-pushed";
 
@@ -783,52 +793,112 @@ impl Link {
         }
     }
 
-    /// Sends `[from, end)` of `file` to the PC as `name` of this run. Returns the new offset.
-    pub fn push_file(
+    /// Sends `file` from `from` on to the PC as `name` of this run, in pieces small enough for a
+    /// slow path, until its end or `deadline`. The PC's copy starts at `base` of the phone's file.
+    /// Returns the new offset. The piece size in `piece` halves after a failed request and grows
+    /// back after a good one.
+    #[allow(clippy::too_many_arguments)]
+    fn push_range(
         &mut self,
         build: &str,
         run: &str,
         name: &str,
         file: &Path,
+        base: u64,
         from: u64,
+        deadline: Option<Instant>,
+        piece: &mut usize,
     ) -> Result<u64, String> {
+        use std::io::Seek;
         let mut f = std::fs::File::open(file).map_err(|e| format!("{name}: {e}"))?;
         let len = f.metadata().map_err(|e| format!("{name}: {e}"))?.len();
-        // A file that shrank (the log was rotated) goes again from its start.
-        let mut offset = if from > len { 0 } else { from };
-        if offset == len && len > 0 {
-            return Ok(offset);
-        }
-        use std::io::Seek;
+        let mut offset = from.clamp(base, len.max(base));
         f.seek(std::io::SeekFrom::Start(offset))
             .map_err(|e| format!("{name}: {e}"))?;
-        let mut buf = vec![0u8; CHUNK.min((len - offset) as usize).max(1)];
-        loop {
-            let n = f.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
-            if n == 0 && offset > 0 {
+        let mut buf = vec![0u8; UP_PIECE];
+        while offset < len {
+            let want = (*piece).min((len - offset) as usize);
+            let n = f
+                .read(&mut buf[..want])
+                .map_err(|e| format!("{name}: {e}"))?;
+            if n == 0 {
                 break;
             }
             let path = format!(
-                "/v1/upload?build={build}&run={run}&name={}&o={offset}",
-                percent(name)
+                "/v1/upload?build={build}&run={run}&name={}&o={}",
+                percent(name),
+                offset - base
             );
-            self.request("POST", &path, Some(&buf[..n]))?;
+            match self.request("POST", &path, Some(&buf[..n])) {
+                Ok(_) => *piece = (*piece * 2).min(UP_PIECE),
+                Err(e) => {
+                    if e != "stale" {
+                        *piece = (*piece / 2).max(UP_PIECE_MIN);
+                    }
+                    return Err(e);
+                }
+            }
             offset += n as u64;
-            if n == 0 {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
         }
         Ok(offset)
     }
 
+    /// Sends the newest lines of a log that is far from sent, as `<name>.tail` (replaced each
+    /// time), so that the PC always has the latest lines however far behind the log itself is.
+    fn push_tail(
+        &mut self,
+        build: &str,
+        run: &str,
+        name: &str,
+        file: &Path,
+        pc_has: u64,
+        piece: usize,
+    ) -> Result<(), String> {
+        use std::io::Seek;
+        let mut f = std::fs::File::open(file).map_err(|e| format!("{name}: {e}"))?;
+        let len = f.metadata().map_err(|e| format!("{name}: {e}"))?.len();
+        let start = len.saturating_sub(UP_TAIL.min(piece as u64));
+        f.seek(std::io::SeekFrom::Start(start))
+            .map_err(|e| format!("{name}: {e}"))?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)
+            .map_err(|e| format!("{name}: {e}"))?;
+        // From the first whole line.
+        let skip = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(0, |at| at + 1);
+        let mut body = format!(
+            "--- the newest lines of {name}: bytes {} to {} of the phone's file; the copy beside this file holds it up to byte {pc_has} and is catching up ---\n",
+            start + skip as u64,
+            start + bytes.len() as u64,
+        )
+        .into_bytes();
+        body.extend_from_slice(&bytes[skip..]);
+        let path = format!(
+            "/v1/upload?build={build}&run={run}&name={}&o=0",
+            percent(&format!("{name}.tail"))
+        );
+        self.request("POST", &path, Some(&body)).map(|_| ())
+    }
+
     /// Sends what a run leaves behind: `logs/` (only what was added since the last push of this
     /// launch), the seeds file, and shader misses not sent before. Returns files and bytes sent.
+    ///
+    /// The newest lines come first. A log with more to send than fits in a round has its tail
+    /// sent as `<name>.tail` before the round's share of the backlog, so a flood of lines or a
+    /// slow path delays the middle of the log, never its end. A log that is already large when
+    /// first seen (earlier runs' lines) is sent from its last megabyte on: that still holds the
+    /// last words of the run before.
     pub fn push_reports(
         &mut self,
         root: &Path,
         build: &str,
         run: &str,
-        sent: &mut HashMap<String, u64>,
+        pushed: &mut Pushed,
     ) -> Result<(usize, u64), String> {
         let (mut files, mut bytes) = (0usize, 0u64);
         let mut live = Vec::new();
@@ -837,6 +907,8 @@ impl Link {
         if seeds.is_file() {
             live.push(seeds);
         }
+        // Logs first: their tails are what the PC waits for.
+        live.sort_by_key(|p| (p.extension().is_none_or(|e| e != "log"), p.clone()));
         for path in live {
             let Some(name) = relative(root, &path) else {
                 continue;
@@ -844,22 +916,93 @@ impl Link {
             if name.ends_with("keys.txt") || name.ends_with("alive.txt") {
                 continue;
             }
-            let from = sent.get(&name).copied().unwrap_or(0);
-            let to = match self.push_file(build, run, &name, &path, from) {
+            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let is_log = name.ends_with(".log");
+            let mut state = pushed.files.get(&name).copied().unwrap_or_else(|| {
+                let base = if is_log && len > UP_KEEP {
+                    line_start(&path, len - UP_KEEP)
+                } else {
+                    0
+                };
+                Sent {
+                    base,
+                    sent: base,
+                    tail: false,
+                }
+            });
+            if len < state.sent {
+                // The file shrank (the log was rotated): it goes again from its start.
+                state = Sent {
+                    base: 0,
+                    sent: 0,
+                    tail: false,
+                };
+            }
+            if len == state.sent {
+                continue;
+            }
+            if is_log && len - state.sent > UP_TAIL {
+                self.push_tail(
+                    build,
+                    run,
+                    &name,
+                    &path,
+                    state.sent - state.base,
+                    pushed.piece,
+                )?;
+                state.tail = true;
+                pushed.files.insert(name.clone(), state);
+            }
+            let deadline = Some(Instant::now() + pushed.round);
+            let from = state.sent;
+            let to = match self.push_range(
+                build,
+                run,
+                &name,
+                &path,
+                state.base,
+                from,
+                deadline,
+                &mut pushed.piece,
+            ) {
                 // The PC has less of the file than we sent (its folder was cleared, or the server
-                // restarted into another one): send it whole.
-                Err(e) if e == "stale" => self.push_file(build, run, &name, &path, 0)?,
+                // restarted into another one): send it again from where its copy starts.
+                Err(e) if e == "stale" => self.push_range(
+                    build,
+                    run,
+                    &name,
+                    &path,
+                    state.base,
+                    state.base,
+                    deadline,
+                    &mut pushed.piece,
+                )?,
                 other => other?,
             };
+            state.sent = to;
+            if state.tail && to >= len {
+                // Caught up: the tail file must not look newer than the log.
+                let note = format!(
+                    "--- {name} beside this file is complete to byte {}; no newer lines here ---\n",
+                    to - state.base
+                );
+                let path = format!(
+                    "/v1/upload?build={build}&run={run}&name={}&o=0",
+                    percent(&format!("{name}.tail"))
+                );
+                if self.request("POST", &path, Some(note.as_bytes())).is_ok() {
+                    state.tail = false;
+                }
+            }
+            pushed.files.insert(name, state);
             if to != from {
                 files += 1;
                 bytes += to.saturating_sub(from);
-                sent.insert(name, to);
             }
         }
         // Misses are written once and never change: each goes to the PC once, ever.
         let pushed_path = root.join(PUSHED);
-        let mut pushed: std::collections::BTreeSet<String> = std::fs::read_to_string(&pushed_path)
+        let mut done: std::collections::BTreeSet<String> = std::fs::read_to_string(&pushed_path)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -871,26 +1014,79 @@ impl Link {
             let Some(name) = relative(root, &path) else {
                 continue;
             };
-            if pushed.contains(&name) {
+            if done.contains(&name) {
                 continue;
             }
-            let to = self.push_file(build, run, &name, &path, 0)?;
+            let to = self.push_range(build, run, &name, &path, 0, 0, None, &mut pushed.piece)?;
             files += 1;
             bytes += to;
-            pushed.insert(name);
+            done.insert(name);
             if files % 64 == 0 {
                 let _ = std::fs::write(
                     &pushed_path,
-                    pushed.iter().map(|n| format!("{n}\n")).collect::<String>(),
+                    done.iter().map(|n| format!("{n}\n")).collect::<String>(),
                 );
             }
         }
         let _ = std::fs::write(
             &pushed_path,
-            pushed.iter().map(|n| format!("{n}\n")).collect::<String>(),
+            done.iter().map(|n| format!("{n}\n")).collect::<String>(),
         );
         Ok((files, bytes))
     }
+}
+
+/// How far one file has gone to the PC.
+#[derive(Clone, Copy)]
+struct Sent {
+    /// Where the PC's copy starts in the phone's file.
+    base: u64,
+    /// The phone's file is on the PC up to here.
+    sent: u64,
+    /// A `.tail` file stands in for the newest lines.
+    tail: bool,
+}
+
+/// What `push_reports` has sent in this launch.
+pub struct Pushed {
+    files: HashMap<String, Sent>,
+    piece: usize,
+    round: Duration,
+}
+
+impl Default for Pushed {
+    fn default() -> Self {
+        Self {
+            files: HashMap::new(),
+            piece: UP_PIECE,
+            round: UP_ROUND,
+        }
+    }
+}
+
+impl Pushed {
+    /// With another time budget per file and round (tests: zero sends one piece a round).
+    pub fn with_round(mut self, round: Duration) -> Self {
+        self.round = round;
+        self
+    }
+}
+
+/// The start of the first whole line of `file` at or after `at`.
+fn line_start(file: &Path, at: u64) -> u64 {
+    use std::io::Seek;
+    let Ok(mut f) = std::fs::File::open(file) else {
+        return at;
+    };
+    if at == 0 || f.seek(std::io::SeekFrom::Start(at - 1)).is_err() {
+        return at;
+    }
+    let mut buf = [0u8; 4096];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf[..n]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(at, |i| at + i as u64)
 }
 
 /// One unit of a pull's work.
@@ -992,6 +1188,25 @@ fn write_index(path: &Path, index: &HashMap<String, (u64, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_log_starts_at_a_whole_line() {
+        let path = std::env::temp_dir().join(format!("bm-line-start-{}.log", std::process::id()));
+        std::fs::write(
+            &path,
+            "first line
+second line
+third
+",
+        )
+        .unwrap();
+        // In the middle of the first line: the next line's start. At a line's start: that start.
+        assert_eq!(line_start(&path, 3), 11);
+        assert_eq!(line_start(&path, 11), 11);
+        assert_eq!(line_start(&path, 12), 23);
+        assert_eq!(line_start(&path, 0), 0);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn a_manifest_keeps_only_safe_relative_paths() {
