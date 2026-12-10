@@ -173,6 +173,23 @@ impl Protect {
         Protect((VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE) as u32);
 }
 
+/// The protection the kernel is asked for.
+///
+/// An iOS app cannot make memory it allocated executable (that takes a JIT entitlement), and
+/// `mach_vm_protect` fails the whole call if asked to. Nothing in this host needs it: the title's
+/// code runs from the lifted dylibs, and the code sections of the mapped image are only ever
+/// read (jump tables, constants, the title checking its own bytes). So on iOS the execute bit is
+/// dropped and the pages are readable (and writable, if that was asked for) instead.
+/// [`query`] then reports them without it.
+fn kernel_protection(prot: Protect) -> i32 {
+    let bits = prot.0 as i32;
+    if cfg!(target_os = "ios") {
+        bits & !VM_PROT_EXECUTE
+    } else {
+        bits
+    }
+}
+
 /// The host's VM page size: 16 KiB on Apple Silicon.
 pub fn page_size() -> usize {
     // SAFETY: plain libc query.
@@ -262,7 +279,7 @@ pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Pr
     // The maximum protection is left alone: it only ever shrinks.
     // SAFETY: forwarded from the caller.
     check("mach_vm_protect", unsafe {
-        mach_vm_protect(task(), addr as u64, len as u64, 0, prot.0 as i32)
+        mach_vm_protect(task(), addr as u64, len as u64, 0, kernel_protection(prot))
     })?;
     Ok(old)
 }
@@ -335,17 +352,72 @@ pub unsafe fn reserve_in(
     // A gap the walk sees as free may not be (a test binary's page zero is
     // not a region): the next one up then.
     let mut from = lowest;
+    let mut refused = 0usize;
     while let Some(start) = free_gap(from, highest, len, align) {
         // SAFETY: the gap is free as far as the region walk saw; FIXED fails if not.
         if let Ok(p) = unsafe { reserve(Some(start), len) } {
             return Ok(p);
+        }
+        refused += 1;
+        if cfg!(target_os = "ios") && refused >= FIXED_TRIES {
+            // The kernel keeps refusing addresses the region walk saw as free: stop asking for
+            // particular ones (stepping through the whole range would take hours).
+            break;
         }
         let Some(next) = start.checked_add(step) else {
             break;
         };
         from = next;
     }
+    if cfg!(target_os = "ios") {
+        // SAFETY: fresh address space wherever the kernel puts it.
+        return unsafe { reserve_anywhere_in(lowest, highest, len, step) };
+    }
     Err(io::Error::other("no free address range below the limit"))
+}
+
+/// How many free-looking addresses [`reserve_in`] asks for on iOS before it lets the kernel
+/// choose.
+const FIXED_TRIES: usize = 32;
+
+/// Reserves `len` bytes where the kernel chooses, aligned to `align` (a power of two), and keeps
+/// the reservation only if it lies in `[lowest, highest]`.
+///
+/// On an iPhone the user address space ends at 512 GiB and large "anywhere" reservations all land
+/// near `0x70_0000_0000`, which is inside every range the title's memory may be in except the
+/// low 4 GiB one. This is the way out when the kernel will not give out the fixed addresses the
+/// first-fit walk finds.
+///
+/// # Safety
+/// A reservation is the caller's to release.
+unsafe fn reserve_anywhere_in(
+    lowest: usize,
+    highest: usize,
+    len: usize,
+    align: usize,
+) -> io::Result<*mut u8> {
+    let out_of_range = || io::Error::other("no free address range below the limit");
+    let padded = len.checked_add(align).ok_or_else(out_of_range)?;
+    // SAFETY: fresh address space.
+    let raw = unsafe { reserve(None, padded) }? as usize;
+    let start = raw.next_multiple_of(align);
+    let fits = start >= lowest && start.checked_add(len).is_some_and(|end| end - 1 <= highest);
+    if !fits {
+        // SAFETY: the reservation just made.
+        unsafe { mach_vm_deallocate(task(), raw as u64, padded as u64) };
+        return Err(out_of_range());
+    }
+    // Give back the padding before and after the aligned range.
+    let (head, tail) = (start - raw, raw + padded - (start + len));
+    if head != 0 {
+        // SAFETY: the head of the reservation just made.
+        unsafe { mach_vm_deallocate(task(), raw as u64, head as u64) };
+    }
+    if tail != 0 {
+        // SAFETY: the tail of the reservation just made.
+        unsafe { mach_vm_deallocate(task(), (start + len) as u64, tail as u64) };
+    }
+    Ok(start as *mut u8)
 }
 
 /// The lowest address at or above `lowest`, a multiple of `align`, where
@@ -603,7 +675,7 @@ impl PagePool {
                     entry,
                     offset as u64,
                     0,
-                    prot.0 as i32,
+                    kernel_protection(prot),
                     VM_PROT_READ | VM_PROT_WRITE,
                     VM_INHERIT_NONE,
                 )
