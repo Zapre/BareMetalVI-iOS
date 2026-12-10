@@ -19,6 +19,7 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     let (spans, bytes) = super::super::host::span_pruning::retired_totals();
     tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
     tracing::info!("memory by kind: blank textures: {}", blank(title));
+    tracing::info!("memory by kind: largest textures: {}", largest(title));
     tracing::info!(
         "memory by kind: views: {}",
         crate::descriptor::with_views(census)
@@ -79,6 +80,47 @@ fn pools<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
 }
 
 /// The texture copies (each once) whose last upload was blank.
+/// The texture copies by size, format and what they are, those of one kind together, the 24
+/// kinds with the most bytes first: `3840x2160 Rgba8Unorm target 10 (316 MiB)`. The sizes are
+/// the title's own (the host makes each copy as its description says), so this names what the
+/// title asked for; the layers or depth follow the size where there are more than one.
+fn largest<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
+    let mut seen = HashSet::new();
+    let mut kinds: HashMap<(u32, u32, u32, u32, &'static str), (u64, u64)> = HashMap::new();
+    for (&key, t) in &title.textures {
+        if !seen.insert(Rc::as_ptr(&t.texture)) {
+            continue;
+        }
+        let i = &t.info;
+        let what = if i.flags & super::DEPTH_STENCIL != 0 {
+            "depth"
+        } else if i.flags & super::RENDER_TARGET != 0 {
+            "target"
+        } else if t.gpu_written {
+            "GPU-written"
+        } else if title.host.ever_unordered(key) {
+            "unordered"
+        } else {
+            "sampled"
+        };
+        let e = kinds.entry((i.width, i.height, i.depth_or_layers, i.format, what)).or_default();
+        e.0 += 1;
+        e.1 += title.host.backend.texture_bytes(&t.texture);
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_by_key(|&(key, (_, bytes))| (std::cmp::Reverse(bytes), key));
+    let lines: Vec<String> = kinds
+        .iter()
+        .take(24)
+        .map(|&((w, h, layers, format, what), (count, bytes))| {
+            let name = super::format(format).map_or_else(|| format!("dxgi{format}"), |f| format!("{f:?}"));
+            let layers = if layers > 1 { format!("x{layers}") } else { String::new() };
+            format!("{w}x{h}{layers} {name} {what} {count} ({} MiB)", mib(bytes))
+        })
+        .collect();
+    lines.join(", ")
+}
+
 fn blank<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
     let mut seen = HashSet::new();
     let (mut count, mut host, mut bytes) = (0u64, 0u64, 0u64);
