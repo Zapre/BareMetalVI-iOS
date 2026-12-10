@@ -36,13 +36,18 @@ fn main() {
             std::process::exit(1);
         }
     }
-    match link.pull(root, &mut |line| println!("{line}")) {
-        Ok(p) => println!(
-            "pulled: {} files listed, {} fetched ({} bytes)",
-            p.files, p.fetched, p.fetched_bytes
+    let mut pulled = baremetal_ios::sync::Pulled::default();
+    let started = std::time::Instant::now();
+    match link.pull(root, &mut pulled, &mut |line| println!("{line}")) {
+        Ok(()) => println!(
+            "pulled: {} files listed, {} fetched ({} bytes) in {:.1} s",
+            pulled.files,
+            pulled.fetched,
+            pulled.fetched_bytes,
+            started.elapsed().as_secs_f64()
         ),
         Err(e) => {
-            eprintln!("pull failed: {e}");
+            eprintln!("pull failed after {} files: {e}", pulled.fetched);
             std::process::exit(1);
         }
     }

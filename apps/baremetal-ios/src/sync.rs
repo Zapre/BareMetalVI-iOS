@@ -133,6 +133,8 @@ pub struct Link {
     cipher: ChaCha20Poly1305,
     /// The host that answered last.
     reached: Option<String>,
+    /// The open connection, kept between requests.
+    stream: Option<TcpStream>,
 }
 
 impl Link {
@@ -156,6 +158,7 @@ impl Link {
             token: hex(&sha256(&[b"baremetal-transfer-auth-v1", key]))[..32].to_owned(),
             cipher: ChaCha20Poly1305::new(Key::from_slice(&enc)),
             reached: None,
+            stream: None,
         }
     }
 
@@ -223,30 +226,19 @@ impl Link {
             }
             None => Vec::new(),
         };
-        let mut stream = self.connect()?;
-        let host = self.reached.clone().unwrap_or_default();
-        let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}:{}\r\nX-BM-Auth: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.port,
-            self.token,
-            body.len()
-        );
-        let io = |e: std::io::Error| format!("the link broke: {e}");
-        stream.write_all(head.as_bytes()).map_err(io)?;
-        stream.write_all(&body).map_err(io)?;
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).map_err(io)?;
-        let split = answer
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or("the answer is not HTTP (is something else listening on that port?)")?;
-        let head = String::from_utf8_lossy(&answer[..split]);
-        let status: u16 = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let sealed = &answer[split + 4..];
+        // One connection for the whole exchange: on a slow link a new connection for every piece
+        // would start from a cold congestion window each time. A connection the PC has closed
+        // meanwhile shows as an error on its first reuse: then one fresh connection is tried.
+        let reused = self.stream.is_some();
+        let (status, sealed) = match self.exchange(method, path, &body) {
+            Ok(answer) => answer,
+            Err(_) if reused => {
+                self.stream = None;
+                self.exchange(method, path, &body)?
+            }
+            Err(e) => return Err(e),
+        };
+        let sealed = sealed.as_slice();
         match status {
             200 => {}
             401 => {
@@ -273,6 +265,80 @@ impl Link {
             .map_err(|_| "the answer does not decrypt with this build's key".to_owned())
     }
 
+    /// Sends one request on the open connection (opening one if there is none) and reads the
+    /// answer: its status and body.
+    fn exchange(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), String> {
+        if self.stream.is_none() {
+            self.stream = Some(self.connect()?);
+        }
+        let host = self.reached.clone().unwrap_or_default();
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}:{}\r\nX-BM-Auth: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            self.port,
+            self.token,
+            body.len()
+        );
+        let result = (|| {
+            let stream = self.stream.as_mut().ok_or("no connection")?;
+            let io = |e: std::io::Error| format!("the link broke: {e}");
+            stream.write_all(head.as_bytes()).map_err(io)?;
+            stream.write_all(body).map_err(io)?;
+            // The header, then exactly the body it announces.
+            let mut answer = Vec::with_capacity(8192);
+            let mut buf = [0u8; 8192];
+            let split = loop {
+                if let Some(at) = answer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at;
+                }
+                if answer.len() > 64 * 1024 {
+                    return Err(
+                        "the answer is not HTTP (is something else listening on that port?)"
+                            .to_owned(),
+                    );
+                }
+                let n = stream.read(&mut buf).map_err(io)?;
+                if n == 0 {
+                    return Err("the link broke: the PC closed the connection".to_owned());
+                }
+                answer.extend_from_slice(&buf[..n]);
+            };
+            let head = String::from_utf8_lossy(&answer[..split]).into_owned();
+            let status: u16 = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())?
+                })
+                .ok_or("the answer has no length")?;
+            if length > CHUNK * 2 + 1024 {
+                return Err("the answer is larger than any this app asks for".to_owned());
+            }
+            let mut body = answer.split_off(split + 4);
+            let have = body.len();
+            if have > length {
+                return Err("the answer is longer than it says".to_owned());
+            }
+            body.resize(length, 0);
+            stream.read_exact(&mut body[have..]).map_err(io)?;
+            Ok((status, body))
+        })();
+        if result.is_err() {
+            self.stream = None;
+        }
+        result
+    }
+
     /// Is the server there, with our key? Returns its manifest id.
     pub fn hello(&mut self) -> Result<String, String> {
         let answer = self.request("GET", "/v1/hello", None)?;
@@ -284,22 +350,27 @@ impl Link {
         }
     }
 
-    /// Fetches what `root` lacks of the server's files. `report` gets progress lines.
-    pub fn pull(&mut self, root: &Path, report: &mut dyn FnMut(&str)) -> Result<Pulled, String> {
-        let mut pulled = Pulled::default();
+    /// Fetches what `root` lacks of the server's files. `report` gets progress lines; `pulled`
+    /// counts what arrived, also when the pull ends in an error (a later pull goes on from there).
+    pub fn pull(
+        &mut self,
+        root: &Path,
+        pulled: &mut Pulled,
+        report: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
         for attempt in 0..3 {
             let text = self.request("GET", "/v1/manifest", None)?;
             let (id, entries) = parse_manifest(&String::from_utf8_lossy(&text));
             pulled.files = entries.len();
-            match self.pull_entries(root, &id, &entries, &mut pulled, report) {
+            match self.pull_entries(root, &id, &entries, pulled, report) {
                 // The server's files changed under us: take the new manifest.
                 Err(e) if e == "stale" && attempt < 2 => {
                     report("sync: the PC's file list changed, starting over")
                 }
-                other => return other.map(|()| pulled),
+                other => return other,
             }
         }
-        Ok(pulled)
+        Ok(())
     }
 
     fn pull_entries(

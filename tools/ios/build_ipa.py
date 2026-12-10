@@ -238,6 +238,8 @@ def main():
     cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
     rustup_home = Path(env.get("RUSTUP_HOME", Path.home() / ".rustup"))
     remaps = [(cargo_home, "/cargo"), (rustup_home, "/rustup"), (REPO, "/baremetal")]
+    if a.target_dir:
+        remaps.append((a.target_dir.resolve(), "/target"))
     env["CARGO_ENCODED_RUSTFLAGS"] = "".join(f"--remap-path-prefix={a}={b}" for a, b in remaps)
 
     print("cargo build")

@@ -332,28 +332,54 @@ fn sync() {
         Ok(_) => {
             LINK_UP.store(true, Ordering::SeqCst);
             logln!("sync: connected to {}", link.reached().unwrap_or("the PC"));
-            match link.pull(&crate::data::documents(), &mut |line| logln!("{line}")) {
-                Ok(pulled) => {
-                    let settings = pulled
-                        .changed
-                        .iter()
-                        .any(|p| p == "baremetal.env" || p == "phone-defaults.txt");
-                    if settings && !BOOTED.load(Ordering::SeqCst) {
-                        for line in crate::data::reapply_environment() {
-                            logln!("{line}");
+            // A phone's link drops now and then: go on from where it stopped, and give up only
+            // after a long run of attempts that brought nothing.
+            let started = std::time::Instant::now();
+            let mut pulled = crate::sync::Pulled::default();
+            let mut barren = 0;
+            let finished = loop {
+                let before = pulled.fetched_bytes;
+                match link.pull(&crate::data::documents(), &mut pulled, &mut |line| {
+                    logln!("{line}")
+                }) {
+                    Ok(()) => break true,
+                    Err(e) => {
+                        logln!("sync: {e}");
+                        barren = if pulled.fetched_bytes > before {
+                            0
+                        } else {
+                            barren + 1
+                        };
+                        if barren >= 12 {
+                            break false;
                         }
+                        logln!(
+                            "sync: trying again in 5 s (keep the app open; Tailscale must stay on)"
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(5));
                     }
-                    format!(
-                        "{} of {} files fetched ({} MB)",
-                        pulled.fetched,
-                        pulled.files,
-                        pulled.fetched_bytes >> 20
-                    )
                 }
-                Err(e) => {
-                    logln!("sync: {e}");
-                    "stopped early; 'Sync' continues where it stopped".to_owned()
+            };
+            // What arrived may be settings, or folders the settings depend on (a pack folder turns
+            // the pack switches on): read them again unless a title is already running.
+            if pulled.fetched > 0 && !BOOTED.load(Ordering::SeqCst) {
+                for line in crate::data::reapply_environment() {
+                    logln!("{line}");
                 }
+            }
+            let seconds = started.elapsed().as_secs_f64();
+            let mb = pulled.fetched_bytes as f64 / 1048576.0;
+            logln!(
+                "RESULT sync: {} of {} files fetched, {mb:.0} MB in {seconds:.0} s ({:.2} MB/s){}",
+                pulled.fetched,
+                pulled.files,
+                mb / seconds.max(0.001),
+                if finished { "" } else { "; NOT finished" }
+            );
+            if finished {
+                "everything on the PC's list is on the phone".to_owned()
+            } else {
+                "stopped early; 'Sync' continues where it stopped".to_owned()
             }
         }
     };

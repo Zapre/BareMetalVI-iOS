@@ -33,6 +33,7 @@ Protocol (version 1), all over HTTP/1.1:
 Needs the `cryptography` package (pip install cryptography).
 """
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -88,8 +89,8 @@ def safe_relative(name: str) -> bool:
 class Tree:
     """The files on offer, with their hashes (cached by size and modification time)."""
 
-    def __init__(self, maps, files, cache: Path):
-        self.maps, self.files, self.cache_path = maps, files, cache
+    def __init__(self, maps, files, cache: Path, exclude=()):
+        self.maps, self.files, self.cache_path, self.exclude = maps, files, cache, tuple(exclude)
         self.lock = threading.Lock()
         try:
             self.cache = json.loads(cache.read_text())
@@ -102,7 +103,8 @@ class Tree:
         found = {}
         for name, root in self.maps:
             for path in sorted(root.rglob("*")):
-                if path.is_file() and not path.name.endswith((".part", ".done", ".log")):
+                if path.is_file() and not path.name.endswith((".part", ".done", ".log")) \
+                        and not any(fnmatch.fnmatch(path.name, pattern) for pattern in self.exclude):
                     found[f"{name}/{path.relative_to(root).as_posix()}"] = path
         for name, path in self.files:
             if path.is_file():
@@ -142,7 +144,8 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path):
     aead = ChaCha20Poly1305(enc_key)
 
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+        protocol_version = "HTTP/1.1"   # connections are kept open between requests
+        timeout = 180                   # a connection that went silent is dropped
         server_version = "bm"
         sys_version = ""
 
@@ -268,6 +271,8 @@ def main():
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--map", action="append", default=[], metavar="NAME=DIR")
     ap.add_argument("--file", action="append", default=[], metavar="NAME=PATH")
+    ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
+                    help="file names (shell pattern) to leave out of mapped folders; *.part, *.done, *.log always are")
     ap.add_argument("--uploads", type=Path, default=DEFAULT_UPLOADS)
     a = ap.parse_args()
     if a.new_key:
@@ -295,7 +300,7 @@ def main():
             sys.exit(f"--file {item}: expected NAME=PATH of an existing file")
         files.append((name, Path(src)))
     print("hashing the files on offer (cached after the first time)...")
-    tree = Tree(maps, files, a.key.parent / "manifest-cache.json")
+    tree = Tree(maps, files, a.key.parent / "manifest-cache.json", a.exclude)
     print(f"manifest {tree.id}: {len(tree.entries)} files, {sum(e[1] for e in tree.entries) >> 20} MB")
     a.uploads.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer((bind, a.port), make_handler(tree, token, enc_key, a.uploads))
