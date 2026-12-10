@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! cargo run --release -p baremetal-metal --example prebake -- <containers> --converter <library> --out <cache folder>
-//!     [--family 1010] [--ios 26] [--id TEXT] [-j N] [--limit N] [--dual]
+//!     [--family 1010] [--ios 26] [--id TEXT] [-j N] [--limit N] [--dual] [--rect]
+//! cargo run --release -p baremetal-metal --example prebake -- <containers> --pairs <log> --converter <library> --out <cache folder>
 //! cargo run --release -p baremetal-metal --example prebake -- --misses <cache folder> --converter <library>
 //! cargo run --release -p baremetal-metal --example prebake -- --dxil <folder> --converter <library> --out <cache folder>
 //! ```
@@ -21,7 +22,11 @@
 //! (`support/test_layouts.rs`).
 //! `--converter`: Apple's library (`metalirconverter.dll` of Metal Shader Converter for Windows,
 //! `libmetalirconverter.dylib` on a Mac). `--dual`: pixel shaders are also converted for
-//! dual-source blending. Prints counts and refusal messages only.
+//! dual-source blending. `--rect`: vertex shaders are also converted as translated for rectangle
+//! lists. `--pairs`: a run log (or a list of `vertex <hash> pixel <hash>` lines); for each pipeline
+//! it names whose two containers are among `<containers>`, converts what the pipeline can ask for
+//! (`support/pairs.rs`), and with `--match <file>` says which of them has that file's DXIL.
+//! Prints counts and refusal messages only.
 //!
 //! The containers, the translations and the cache are game data: keep them outside the repo.
 
@@ -41,6 +46,10 @@ fn main() {
 mod test_layouts;
 
 #[cfg(any(target_vendor = "apple", windows))]
+#[path = "support/pairs.rs"]
+mod pairs;
+
+#[cfg(any(target_vendor = "apple", windows))]
 mod run {
     use std::collections::BTreeMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -55,7 +64,7 @@ mod run {
     use baremetal_shader::emit::{Options, translate_with};
 
     const USAGE: &str = "usage: prebake <containers> --converter <library> --out <cache folder> [--family N] [--ios N] [--id TEXT] \
-                         [-j N] [--limit N] [--dual]\n       prebake --misses <cache folder> --converter <library> [-j N]";
+                         [-j N] [--limit N] [--dual] [--rect]\n       prebake <containers> --pairs <log> --converter <library> --out <cache folder>\n       prebake --misses <cache folder> --converter <library> [-j N]";
 
     /// The translation settings of the native host on the phone (`baremetal_gpu`'s
     /// `native::shaders::options`, which this mirrors switch for switch). What a phone cannot
@@ -170,6 +179,8 @@ mod run {
         };
         let mut args = std::env::args().skip(1);
         let (mut input, mut converter, mut out, mut misses, mut dxil) = (None, None, None, None, None);
+        let (mut pairs, mut wanted): (Option<PathBuf>, Option<PathBuf>) = (None, None);
+        let mut rect = false;
         let (mut family, mut ios, mut jobs, mut limit, mut dual) = (1010u32, 26u32, 4usize, usize::MAX, false);
         let mut id = "Metal Shader Converter 4.0.3 for Windows, prebaked".to_owned();
         while let Some(a) = args.next() {
@@ -179,12 +190,15 @@ mod run {
                 "--out" => out = Some(PathBuf::from(value())),
                 "--misses" => misses = Some(PathBuf::from(value())),
                 "--dxil" => dxil = Some(PathBuf::from(value())),
+                "--pairs" => pairs = Some(PathBuf::from(value())),
+                "--match" => wanted = Some(PathBuf::from(value())),
                 "--family" => family = value().parse().unwrap_or_else(|_| usage()),
                 "--ios" => ios = value().parse().unwrap_or_else(|_| usage()),
                 "--id" => id = value(),
                 "-j" => jobs = value().parse().unwrap_or_else(|_| usage()),
                 "--limit" => limit = value().parse().unwrap_or_else(|_| usage()),
                 "--dual" => dual = true,
+                "--rect" => rect = true,
                 _ if !a.starts_with('-') && input.is_none() => input = Some(PathBuf::from(a)),
                 _ => usage(),
             }
@@ -286,6 +300,57 @@ mod run {
         Manifest { id: id.clone(), family, ios, options: format!("{options:?}") }.write(&out).expect("the manifest");
         let mut all = containers(&input);
         all.truncate(limit);
+
+        // The pipelines a run log names: what each can ask for beyond its shaders' plain forms.
+        if let Some(log) = pairs {
+            let text = std::fs::read_to_string(&log).expect("the log or list of pairs");
+            let wanted = wanted.map(|p| (p.display().to_string(), std::fs::read(&p).expect("the DXIL to match")));
+            let by_hash: std::collections::HashMap<String, &Vec<u8>> =
+                all.iter().map(|c| (blake3::hash(c).to_hex()[..16].to_owned(), c)).collect();
+            let before = std::fs::read_dir(&out).map_or(0, Iterator::count);
+            let named = crate::pairs::pairs(&text);
+            let (mut absent, mut made, mut refused, mut failed) = (0, 0, BTreeMap::<String, usize>::new(), BTreeMap::<String, usize>::new());
+            for (vertex, pixel) in &named {
+                let (Some(vs), Some(ps)) = (by_hash.get(vertex), by_hash.get(pixel)) else {
+                    absent += 1;
+                    println!("  vertex {vertex} pixel {pixel}: not among the containers");
+                    continue;
+                };
+                for (what, shader) in crate::pairs::translations(vs, ps, &options) {
+                    let shader = match shader {
+                        Ok(shader) => shader,
+                        Err(e) => {
+                            *refused.entry(format!("{what}: {}", reason(&e))).or_default() += 1;
+                            continue;
+                        }
+                    };
+                    if let Some((name, bytes)) = &wanted
+                        && *bytes == shader.dxil
+                    {
+                        println!("  {name} is the {what} of vertex {vertex} pixel {pixel}");
+                    }
+                    let layout = prebuilt::layout_of(&shader);
+                    match convert(&msc, &shader.dxil, layout.as_ref(), false, false) {
+                        Ok(_) => made += 1,
+                        Err(e) => *failed.entry(format!("{what}: {}", reason(&e))).or_default() += 1,
+                    }
+                }
+            }
+            let after = std::fs::read_dir(&out).map_or(0, Iterator::count);
+            println!(
+                "{} pipelines named, {absent} not among the containers; {made} conversions, {} of them new to the cache, in {:.0} s",
+                named.len(),
+                after.saturating_sub(before),
+                started.elapsed().as_secs_f64()
+            );
+            for (why, n) in refused {
+                println!("  translator refused {n}: {why}");
+            }
+            for (why, n) in failed {
+                println!("  converter failed {n}: {why}");
+            }
+            return;
+        }
         println!("{} containers; converter id {id:?}, GPU family {family}, iOS {ios}; {jobs} at a time", all.len());
         let next = AtomicUsize::new(0);
         let total: Mutex<Tally> = Mutex::default();
@@ -322,6 +387,25 @@ mod run {
                                     t.library_bytes += bytes;
                                 }
                                 Err(e) => *t.failed.entry(stage.clone()).or_default().entry(reason(&e)).or_default() += 1,
+                            }
+                        }
+                        // A vertex shader drawn as a rectangle list is translated again for it, at
+                        // the first such draw: made ahead here. One the translator refuses in that
+                        // form is never drawn so.
+                        if rect && shader.stage == HwStage::Vs {
+                            let stage = "Vs for rectangle lists".to_owned();
+                            let o = Options { rect_list: true, ..options.clone() };
+                            let Ok(Ok(shader)) = catch_unwind(AssertUnwindSafe(|| translate_with(container, o))) else {
+                                *t.refused.entry("a vertex shader for rectangle lists".into()).or_default() += 1;
+                                continue;
+                            };
+                            *t.translated.entry(stage.clone()).or_default() += 1;
+                            match convert(&msc, &shader.dxil, prebuilt::layout_of(&shader).as_ref(), false, false) {
+                                Ok(bytes) => {
+                                    *t.converted.entry(stage).or_default() += 1;
+                                    t.library_bytes += bytes;
+                                }
+                                Err(e) => *t.failed.entry(stage).or_default().entry(reason(&e)).or_default() += 1,
                             }
                         }
                     }
