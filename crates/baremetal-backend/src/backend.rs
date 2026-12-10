@@ -370,6 +370,73 @@ pub fn pool_window(len: usize, window: usize, off: usize, size: usize) -> Option
     Some((start, span.min(len - start)))
 }
 
+/// Where the views of a pool's chunks are buffers of their own (one per chunk of `chunk` bytes,
+/// each `reach` bytes longer than its chunk, and one more starting at each half chunk): the one
+/// of those buffers that shows `[off, off + size)` of a pool of `len` bytes, as
+/// `(start, length)`, so that a command is given the buffer a view already is and a page of the
+/// pool is not counted against the GPU once for each. The buffer of the chunk the range starts
+/// in if the range ends in it, else the one that starts at the half chunk at or before the
+/// range. `None` for a range neither holds (longer than half a chunk and across a chunk's end)
+/// or that starts past the pool's end: [`pool_window`] has a window for the first.
+pub fn pool_chunk_window(len: usize, chunk: usize, reach: usize, off: usize, size: usize) -> Option<(usize, usize)> {
+    if off >= len || chunk < 2 {
+        return None;
+    }
+    let end = off + size.max(1).min(len - off);
+    let member = |start: usize| (start, (len - start).min(chunk + reach));
+    [off / chunk * chunk, off / (chunk / 2) * (chunk / 2)]
+        .into_iter()
+        .map(member)
+        .find(|&(start, length)| end <= start + length)
+}
+
+#[cfg(test)]
+mod pool_chunk_window_tests {
+    use super::pool_chunk_window;
+
+    const MIB: usize = 1 << 20;
+    const CHUNK: usize = 64 * MIB;
+    const REACH: usize = 64 << 10;
+
+    #[test]
+    fn a_range_inside_a_chunk_is_shown_by_the_chunks_own_buffer() {
+        let len = 1000 * MIB;
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 0, 1), Some((0, CHUNK + REACH)));
+        // In the second half of the chunk too: no buffer of a half chunk is made for it.
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 100 * MIB, 20 * MIB), Some((64 * MIB, CHUNK + REACH)));
+        // A range longer than half a chunk, as long as it ends in the chunk (or in its reach).
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 70 * MIB, 58 * MIB), Some((64 * MIB, CHUNK + REACH)));
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 127 * MIB, MIB + REACH), Some((64 * MIB, CHUNK + REACH)));
+    }
+
+    #[test]
+    fn a_range_across_a_chunks_end_is_shown_by_the_buffer_of_the_half_chunk() {
+        let len = 1000 * MIB;
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 120 * MIB, 16 * MIB), Some((96 * MIB, CHUNK + REACH)));
+        // Half a chunk always fits wherever it starts.
+        for off in [0, 31 * MIB, 32 * MIB, 63 * MIB, 95 * MIB, 96 * MIB + 5] {
+            let (start, length) = pool_chunk_window(len, CHUNK, REACH, off, 32 * MIB).unwrap();
+            assert!(start <= off && off + 32 * MIB <= start + length, "{off}");
+            assert_eq!(start % (CHUNK / 2), 0);
+        }
+        // Longer than that and across a chunk's end: neither buffer holds it.
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 60 * MIB, 40 * MIB), None);
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 0, 200 * MIB), None);
+    }
+
+    #[test]
+    fn the_last_buffers_end_with_the_pool() {
+        let len = 100 * MIB;
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 90 * MIB, MIB), Some((64 * MIB, 36 * MIB)));
+        // A range that runs past the pool is taken as far as the pool goes.
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 99 * MIB, 5 * MIB), Some((64 * MIB, 36 * MIB)));
+        assert_eq!(pool_chunk_window(len, CHUNK, REACH, 100 * MIB, 1), None);
+        // A pool no longer than a chunk and its reach: the whole pool.
+        assert_eq!(pool_chunk_window(40 * MIB, CHUNK, REACH, 39 * MIB, MIB), Some((0, 40 * MIB)));
+        assert_eq!(pool_chunk_window(CHUNK + REACH, CHUNK, REACH, 5, 5), Some((0, CHUNK + REACH)));
+    }
+}
+
 #[cfg(test)]
 mod pool_window_tests {
     use super::pool_window;

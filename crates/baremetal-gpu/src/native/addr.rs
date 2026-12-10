@@ -815,4 +815,30 @@ mod tests {
         let (view, offset) = root_view(&maps, &mut long, FIRST, 0x10_0000_0000 + SHORT - 1);
         assert_eq!((long.keys[((view - FIRST) / 2 - 1) as usize].unwrap().chunk, u64::from(offset)), (0, SHORT - 1));
     }
+
+    /// The buffer a command is given for a range of a pool is, byte for byte, the buffer of the
+    /// pair that shows the same place: the table's pair for a range inside a chunk, the pair a
+    /// root view at the half chunk has for one across a chunk's end. So the host makes one
+    /// buffer for both and the GPU counts the pool's pages once.
+    #[test]
+    fn a_commands_buffer_is_the_buffer_of_a_pair() {
+        use baremetal_backend::backend::pool_chunk_window;
+        let pairs = Pairs::chunked(SHORT);
+        let len = 3 * SHORT + 5 * PAGE;
+        let m = map(0x10_0000_0000, len, 1, len, 0);
+        let window = |off: u64, size: u64| {
+            pool_chunk_window(len as usize, SHORT as usize, PAGE as usize, off as usize, size as usize)
+                .map(|(from, length)| (from as u64, length as u32))
+        };
+        // Inside a chunk, in either half: the table's pair.
+        for (off, size) in [(0, 1), (SHORT - PAGE, PAGE), (SHORT + SHORT / 2 + 7, SHORT / 4), (3 * SHORT + PAGE, PAGE)] {
+            assert_eq!(window(off, size), Some(pairs.span(&pairs.table_key(&m, off))), "{off:#x}");
+        }
+        // Across a chunk's end: the pair that starts at the half chunk before it.
+        let off = 2 * SHORT - 3 * PAGE;
+        assert_eq!(window(off, SHORT / 2), Some(pairs.span(&pairs.root_key(&m, off))));
+        assert_eq!(pairs.root_key(&m, off).chunk, 3);
+        // The last pair ends with the pool, and so does the command's buffer.
+        assert_eq!(window(3 * SHORT + PAGE, PAGE), Some((3 * SHORT, 5 * PAGE as u32)));
+    }
 }

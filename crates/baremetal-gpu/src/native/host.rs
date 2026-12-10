@@ -2250,14 +2250,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// (`baremetal_backend::backend::pool_window`): the GPU keeps a whole buffer in memory for
     /// any byte of it a command uses, and a buffer over the whole of a 4 GiB pool pinned 4 GiB
     /// on a phone at the first draw that read a vertex buffer from it.
+    ///
+    /// Where the views of the pools' chunks are buffers of their own ([`Self::pair_buffer`]), a
+    /// command is given one of those (`baremetal_backend::backend::pool_chunk_window`) and a
+    /// window only for a range none of them holds: the phone refuses command buffers by the
+    /// lengths of the buffers they name, and a page under a window and a view counted twice.
     fn pool_buffer(&self, id: usize, base: usize, len: usize, at: usize, size: usize) -> Result<Rc<B::Buffer>, String> {
         let off = at.wrapping_sub(base);
-        if self.window != 0
-            && let Some((from, piece)) = baremetal_backend::backend::pool_window(len, self.window, off, size.max(1))
+        let chunk = self.live.as_ref().map_or(0, |l| l.chunk() as usize);
+        let shared = (chunk != 0)
+            .then(|| baremetal_backend::backend::pool_chunk_window(len, chunk, addr::PAGE as usize, off, size.max(1)))
+            .flatten();
+        let window = match shared {
+            // What the buffer shows of its chunks, less the title page past a chunk's end, which
+            // makes nothing live (`live::Live::scan` passes it over too).
+            Some((from, piece)) => Some((from, piece, piece.min(chunk))),
+            None if self.window != 0 => {
+                baremetal_backend::backend::pool_window(len, self.window, off, size.max(1)).map(|(from, piece)| (from, piece, piece))
+            }
+            None => None,
+        };
+        if let Some((from, piece, live)) = window
             && piece < len
             && piece <= self.longest
         {
-            self.mark_live(id, base, len, from, piece);
+            self.mark_live(id, base, len, from, live);
             return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                 std::collections::hash_map::Entry::Vacant(e) => e
