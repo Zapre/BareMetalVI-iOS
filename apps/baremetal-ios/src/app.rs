@@ -490,8 +490,9 @@ fn checks(layer: *mut AnyObject, by_hand: bool) -> bool {
     {
         failed += 1;
     }
-    // Last, and only when Checks was tapped: a fault in a lifted variant ends the app, and in the
-    // checks a launch runs by itself that would be at every start. Never on the way to a boot.
+    // Last, and only when Checks was tapped: the bench catches a fault in a lifted variant itself,
+    // but that path has not run on a phone yet, and in the checks a launch runs by itself a fault
+    // that got through would end the app at every start. Never on the way to a boot.
     if by_hand && !booted {
         failed += crate::lift::bench();
     } else if !booted && crate::lift::bench_present() {

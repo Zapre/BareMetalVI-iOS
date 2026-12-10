@@ -62,18 +62,18 @@ pub fn bench_present() -> bool {
 }
 
 /// Runs the lift bench if its libraries are in the bundle. Returns the number of variants with a
-/// mismatch or a load error. A fault inside lifted code ends the app: this is the last check.
+/// wrong result or a load error (a bench that could not run is not a failure). The bench catches
+/// a fault inside a case itself; that path has its first real run on the phone, so this stays the
+/// last check.
 pub fn bench() -> u32 {
     if !bench_present() {
         return 0;
     }
     let dir = crate::data::frameworks();
-    logln!(
-        "--- lift bench (the lifter's variants against x86-64 results; a fault here ends the app) ---"
-    );
-    let bad = lift_bench::run_all(&dir, &mut |line| logln!("{line}"));
-    logln!("RESULT lift bench: {bad} variants with a mismatch or a load error");
-    bad as u32
+    logln!("--- lift bench (the lifter's variants against x86-64 results, then timed) ---");
+    let summary = lift_bench::bench(&dir, &mut |line| logln!("{line}"));
+    logln!("RESULT lift bench: {}", summary.result);
+    summary.failed as u32
 }
 
 /// Calls one lifted function through the runtime. It registers a stand-in image with the runtime,
