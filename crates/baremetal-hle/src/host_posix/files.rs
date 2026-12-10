@@ -243,12 +243,14 @@ fn pack_roots() -> Option<&'static (PathBuf, PathBuf)> {
         .as_ref()
 }
 
-/// Says, once per path, that the title asked for a file of the game folder that is not on this
-/// device in either form: it has no pack and is not there as a file. With repacked data that is
-/// how a missing piece of a boot pack shows (or a file the title only probes for). `call` names
-/// the function that was asked. Nothing is logged when packs are not configured, or for paths
-/// outside the game folder.
-pub(crate) fn note_unshipped(path: &Path, call: &str) {
+/// Says, at the moment of the call and once per path and function, that the title asked for a
+/// file of the game folder that is not on this device in either form: it has no pack and is not
+/// there as a file. With repacked data that is how a missing piece of a boot pack shows (or a
+/// file the title only probes for). `call` names the function that was asked and `answer` what
+/// it is about to return, so that a title that gives up right after (its own assertion) leaves
+/// the probe and its result as the last lines of the log. Nothing is logged when packs are not
+/// configured, or for paths outside the game folder.
+pub(crate) fn note_unshipped(path: &Path, call: &'static str, answer: &str) {
     let Some((_, game)) = pack_roots() else {
         return;
     };
@@ -258,15 +260,17 @@ pub(crate) fn note_unshipped(path: &Path, call: &str) {
     if path.exists() || pack_for(path).is_some() {
         return;
     }
-    static SEEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
     let mut seen = lock(&SEEN);
-    if seen.iter().any(|p| p == relative) {
+    if seen.iter().any(|(p, c)| p == relative && *c == call) {
         return;
     }
-    seen.push(relative.to_owned());
+    seen.push((relative.to_owned(), call));
+    drop(seen);
     tracing::warn!(
         file = %relative.display(),
         call,
+        answer,
         "title file is neither packed nor shipped beside the packs"
     );
 }
@@ -411,10 +415,11 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
             })))
         }
         Err(e) => {
+            let error = win32_error(&e, &path);
             if e.kind() == io::ErrorKind::NotFound {
-                note_unshipped(&path, "CreateFile");
+                note_unshipped(&path, "CreateFile", &format!("INVALID_HANDLE_VALUE, error {error}"));
             }
-            set_error(win32_error(&e, &path));
+            set_error(error);
             invalid_handle()
         }
     }
@@ -782,8 +787,9 @@ fn attributes(path: Option<PathBuf>) -> u32 {
         // The original is not there but its pack is: a read-only file.
         Err(_) if matches!(pack_for(&path), Some(Ok(_))) => FILE_ATTRIBUTE_READONLY,
         Err(e) => {
-            note_unshipped(&path, "GetFileAttributes");
-            set_error(win32_error(&e, &path));
+            let error = win32_error(&e, &path);
+            note_unshipped(&path, "GetFileAttributes", &format!("INVALID_FILE_ATTRIBUTES, error {error}"));
+            set_error(error);
             INVALID_FILE_ATTRIBUTES
         }
     }
@@ -843,8 +849,9 @@ pub extern "system" fn GetFileAttributesExW(path: *const u16, _level: u32, data:
             1
         }
         Err(e) => {
-            note_unshipped(&path, "GetFileAttributesEx");
-            set_error(win32_error(&e, &path));
+            let error = win32_error(&e, &path);
+            note_unshipped(&path, "GetFileAttributesEx", &format!("FALSE, error {error}"));
+            set_error(error);
             0
         }
     }
@@ -1249,8 +1256,9 @@ fn find_first(path: Option<PathBuf>, data: *mut u8) -> *mut c_void {
         Err(e) => {
             let packed = packed_entries(&dir, &pattern, &[]);
             if packed.is_empty() {
-                note_unshipped(&path, "FindFirstFile");
-                set_error(win32_error(&e, &path));
+                let error = win32_error(&e, &path);
+                note_unshipped(&path, "FindFirstFile", &format!("INVALID_HANDLE_VALUE, error {error}"));
+                set_error(error);
                 return invalid_handle();
             }
             packed
@@ -1260,7 +1268,7 @@ fn find_first(path: Option<PathBuf>, data: *mut u8) -> *mut c_void {
     let have: Vec<String> = entries.iter().map(|(name, ..)| name.clone()).collect();
     entries.extend(packed_entries(&dir, &pattern, &have));
     if entries.is_empty() {
-        note_unshipped(&path, "FindFirstFile");
+        note_unshipped(&path, "FindFirstFile", "INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND (nothing matches)");
         set_error(ERROR_FILE_NOT_FOUND);
         return invalid_handle();
     }

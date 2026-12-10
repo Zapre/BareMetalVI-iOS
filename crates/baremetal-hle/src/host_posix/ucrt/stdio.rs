@@ -438,7 +438,7 @@ fn open_stream(path: &PathBuf, m: &Mode) -> Option<Shared> {
         }
         Err(e) => {
             if e.kind() == std::io::ErrorKind::NotFound {
-                files::note_unshipped(path, "fopen");
+                files::note_unshipped(path, "fopen", "null, ENOENT");
             }
             set_errno(win_errno(&e));
             None
