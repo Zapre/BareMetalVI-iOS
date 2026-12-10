@@ -25,8 +25,14 @@ pub mod metal;
 pub mod metalfx_temporal;
 #[cfg(target_vendor = "apple")]
 pub mod memory_trace;
-#[cfg(target_vendor = "apple")]
+/// Loading the converter library (Apple hosts and Windows).
+#[cfg(any(target_vendor = "apple", windows))]
+mod dl;
+#[cfg(any(target_vendor = "apple", windows))]
+// A Windows host only converts for a phone: what reads this Mac's GPU and OS is unused there.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod msc;
+pub mod prebuilt;
 #[cfg(target_vendor = "apple")]
 mod pass_timing;
 #[cfg(target_vendor = "apple")]

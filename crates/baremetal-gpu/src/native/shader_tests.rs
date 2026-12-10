@@ -563,3 +563,53 @@ fn byte_identical_dxil_across_translator_builds_reuses_metal_library_and_crash_c
     assert_eq!(baremetal_metal::disk::read(&metal_b, &changed_v2_key), None);
     assert!(!baremetal_metal::disk::crashed_in(&metal_b, &changed_v2_dxil));
 }
+
+/// The layout a PC converts a shader with ahead of time (`baremetal_metal::prebuilt::layout_of`,
+/// for a phone, which has no converter) is the layout the host asks the converter for
+/// (`Binding::layout`): the library cache's key holds its text, so one that differs is a library
+/// the phone never finds.
+#[test]
+fn the_layout_converted_ahead_of_time_is_the_hosts() {
+    use crate::native::list::Binding;
+    use baremetal_shader::RootType;
+    use baremetal_shader::emit::{StaticSampler, UserData};
+    let plain = host_shader(HwStage::Vs, b"not a container".to_vec());
+    assert_eq!(Binding::of(&plain).layout(), None);
+    assert_eq!(baremetal_metal::prebuilt::layout_of(&plain), None);
+
+    let mut shader = host_shader(HwStage::Ps, b"not a container".to_vec());
+    shader.user_data = vec![
+        UserData { index: 0, slot: 2, root: RootType::Constants, dword: 0 },
+        UserData { index: 9, slot: 3, root: RootType::Table, dword: 4 },
+    ];
+    shader.root_cbvs = vec![3];
+    shader.root_srvs = vec![255, 1];
+    shader.root_uavs = vec![7];
+    (shader.memory, shader.view_addresses, shader.view_marks) = (true, true, true);
+    // An anisotropic filter with a point mip filter (0x54): the host makes it linear-mip.
+    shader.static_samplers = vec![StaticSampler {
+        filter: 0x54,
+        address: [1, 2, 3],
+        mip_lod_bias: -0.5,
+        max_anisotropy: 8,
+        comparison: 0,
+        border: 0,
+        min_lod: 0.0,
+        max_lod: f32::MAX,
+    }];
+    let host = Binding::of(&shader).layout().expect("a shader with arguments has a layout");
+    assert_eq!(Some(&host), baremetal_metal::prebuilt::layout_of(&shader).as_ref());
+    assert_eq!(host.params.len(), 8, "user data, four root views, the page table, the view addresses, the lock words");
+    assert_eq!(host.static_samplers[0][0], 0x55);
+
+    // Each argument on its own, so that a flag one side forgets shows.
+    for flag in 0..3 {
+        let mut one = host_shader(HwStage::Cs, b"not a container".to_vec());
+        match flag {
+            0 => one.memory = true,
+            1 => one.view_addresses = true,
+            _ => one.view_marks = true,
+        }
+        assert_eq!(Binding::of(&one).layout(), baremetal_metal::prebuilt::layout_of(&one), "flag {flag}");
+    }
+}

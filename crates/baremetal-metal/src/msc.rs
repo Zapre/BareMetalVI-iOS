@@ -29,6 +29,8 @@ type SetFamily = unsafe extern "C" fn(*mut c_void, u32);
 type SetDeployment = unsafe extern "C" fn(*mut c_void, u32, *const c_char);
 /// `IROperatingSystem_macOS`.
 const OS_MACOS: u32 = 0;
+/// `IROperatingSystem_iOS`: libraries converted ahead of time for a phone ([`Msc::open_for_ios`]).
+const OS_IOS: u32 = 1;
 
 /// `IRDualSourceBlendingConfigurationForceEnabled`: one target's two sources are shader outputs
 /// 0 and 1, both `[[color(0)]]` (`index(0)` and `index(1)`).
@@ -231,7 +233,10 @@ struct Target {
     /// `IRGPUFamily`, whose numbers are `MTLGPUFamily`'s: AppleN is 1000 + N, Metal3 5001.
     family: u32,
     /// The macOS version, `<major>.0.0`; none leaves the converter's own (15.0.0 for 4.0.3).
+    /// With [`Target::os`] `OS_IOS`, the iOS version.
     macos: Option<CString>,
+    /// `IROperatingSystem` of the version: macOS, or iOS for libraries a phone loads.
+    os: u32,
     /// Both, as the library cache keys hold them.
     key: String,
 }
@@ -243,12 +248,25 @@ impl Target {
             family,
             key: format!("min-gpu-family {family} macos {macos}"),
             macos: Some(CString::new(macos).unwrap()),
+            os: OS_MACOS,
+        }
+    }
+
+    /// A phone: GPU family `family` (`IRGPUFamily`, 1010 for Apple10) and iOS `ios_major`. A
+    /// library made for macOS does not load on iOS, so this target is never optional there.
+    fn ios(family: u32, ios_major: u32) -> Target {
+        let version = format!("{ios_major}.0.0");
+        Target {
+            family,
+            key: format!("min-gpu-family {family} ios {version}"),
+            macos: Some(CString::new(version).unwrap()),
+            os: OS_IOS,
         }
     }
 
     /// The family alone, which check mode also compares.
     fn family_only(&self) -> Target {
-        Target { family: self.family, macos: None, key: format!("min-gpu-family {}", self.family) }
+        Target { family: self.family, macos: None, os: self.os, key: format!("min-gpu-family {}", self.family) }
     }
 
     /// The default Metal device's newest family the converter knows, and the running macOS.
@@ -256,6 +274,7 @@ impl Target {
     /// the OS that runs them is the target, at `.0` so a point update keeps the cache warm. The
     /// header warns that a target newer than the converter's SDK may fail to link: check mode
     /// counts that as a refusal.
+    #[cfg(target_vendor = "apple")]
     fn of_this_mac() -> Option<Target> {
         use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
         let dev = MTLCreateSystemDefaultDevice()?;
@@ -326,9 +345,13 @@ fn check_target(counts: &CheckCounts, off: &[u8], on: Result<Vec<u8>, ConvError>
             changed.fetch_add(1, Relaxed);
             off_bytes.fetch_add(off.len() as u64, Relaxed);
             on_bytes.fetch_add(on.len() as u64, Relaxed);
+            #[cfg(target_vendor = "apple")]
             let loaded = objc2_metal::MTLCreateSystemDefaultDevice()
                 .ok_or_else(|| "no Metal device".to_string())
                 .and_then(|dev| crate::metal::load_library(&dev, &on).map(drop));
+            // No Metal on the host that converts for a phone: nothing to load it with.
+            #[cfg(not(target_vendor = "apple"))]
+            let loaded: Result<(), String> = Ok(());
             if let Err(e) = loaded {
                 unloaded.fetch_add(1, Relaxed);
                 tracing::warn!("metal: converter target check: Metal refused a library made with the target: {e}");
@@ -354,6 +377,9 @@ unsafe impl Send for Msc {}
 // SAFETY: as above, no state is shared between calls.
 unsafe impl Sync for Msc {}
 
+/// [`ConvError::code`] of a library a converter-less host ([`Msc::prebuilt`]) does not find.
+pub const NOT_PREBUILT: u32 = u32::MAX - 1;
+
 /// A converter failure: the `IRError` code and the converter's own message.
 #[derive(Debug)]
 pub struct ConvError {
@@ -369,8 +395,7 @@ impl std::fmt::Display for ConvError {
 
 fn sym<T: Copy>(h: *mut c_void, name: &str) -> T {
     let n = CString::new(name).unwrap();
-    // SAFETY: h is a live dlopen handle and T is the function-pointer type of the named C symbol.
-    let p = unsafe { libc::dlsym(h, n.as_ptr()) };
+    let p = crate::dl::sym(h, &n);
     assert!(!p.is_null(), "missing symbol {name}");
     // SAFETY: T is a pointer-sized fn pointer type.
     unsafe { std::mem::transmute_copy(&p) }
@@ -453,6 +478,32 @@ impl Msc {
     /// Logs, once per run, which converter it loaded (#295: a non-Apple copy drew no loading art),
     /// or why none was.
     pub fn try_open_default() -> Result<Msc, String> {
+        // `BAREMETAL_MSC_PREBUILT=<library cache folder>`: no converter is loaded, and every
+        // library is read from that folder as a PC made it (`examples/prebake.rs`). The only
+        // way on iOS, where an app cannot load the converter; on a Mac, a test of the same path.
+        if let Some(dir) = std::env::var_os("BAREMETAL_MSC_PREBUILT").filter(|v| !v.is_empty()) {
+            let dir = std::path::PathBuf::from(dir);
+            let manifest = crate::prebuilt::Manifest::read(&dir)
+                .ok_or_else(|| format!("BAREMETAL_MSC_PREBUILT: no readable {} in {}", crate::prebuilt::MANIFEST, dir.display()))?;
+            // The libraries are looked up there, unless a cache folder was already chosen.
+            if crate::disk::dir().is_none() {
+                crate::disk::use_dir(dir.clone());
+            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    "metal: no shader converter: libraries come prebuilt from {} (converter {:?}, GPU family {}, iOS {})",
+                    dir.display(),
+                    manifest.id,
+                    manifest.family,
+                    manifest.ios
+                );
+            });
+            return Ok(Msc::prebuilt(&manifest.id, manifest.family, manifest.ios));
+        }
+        if cfg!(target_os = "ios") {
+            return Err("an iOS app cannot load the shader converter: BAREMETAL_MSC_PREBUILT must name the shipped library cache".into());
+        }
         let (path, from_var) = dylib_path(std::env::var("BAREMETAL_MSC_DYLIB").ok());
         let opened = Msc::open(&path);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -475,28 +526,13 @@ impl Msc {
     }
 
     pub fn open(path: &str) -> Result<Msc, String> {
-        let c = CString::new(path).unwrap();
-        // SAFETY: dlopen of a user-named library.
-        let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW) };
-        if h.is_null() {
-            // SAFETY: dlerror returns a C string or null.
-            let e = unsafe { libc::dlerror() };
-            let e = if e.is_null() {
-                "?".into()
-            } else {
-                // SAFETY: non-null NUL-terminated string from dlerror.
-                unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
-            };
-            return Err(format!("dlopen {path}: {e}"));
-        }
+        let h = crate::dl::open(path)?;
         let has = |name: &str| {
             let n = CString::new(name).unwrap();
-            // SAFETY: h is a live dlopen handle.
-            !unsafe { libc::dlsym(h, n.as_ptr()) }.is_null()
+            !crate::dl::sym(h, &n).is_null()
         };
         if let Some(e) = too_old(path, has) {
-            // SAFETY: h came from dlopen above and nothing from it is kept.
-            unsafe { libc::dlclose(h) };
+            crate::dl::close(h);
             return Err(e);
         }
         let id = std::fs::metadata(path)
@@ -506,9 +542,46 @@ impl Msc {
         let switch = baremetal_core::switches::MSC_TARGET.var().ok();
         let target = target_mode(switch.as_deref(), || match settable {
             false => Err("the shader converter lacks IRCompilerSetMinimumGPUFamily or IRCompilerSetMinimumDeploymentTarget"),
+            #[cfg(target_vendor = "apple")]
             true => Target::of_this_mac().ok_or("no Apple or Metal 3 GPU family, or no macOS version"),
+            #[cfg(not(target_vendor = "apple"))]
+            true => Err("not an Apple host: the target is named by the caller (Msc::open_for_ios)"),
         });
         Ok(Msc { h, id, target })
+    }
+
+    /// Opens the converter at `path` to make libraries for a phone: every conversion targets GPU
+    /// family `family` (`IRGPUFamily`: 1010 is Apple10) and iOS `ios_major`, and the cache keys
+    /// carry `id` in place of the library file's path, size and date, so that a phone, which has
+    /// no converter, makes the same keys ([`Msc::prebuilt`]).
+    pub fn open_for_ios(path: &str, id: &str, family: u32, ios_major: u32) -> Result<Msc, String> {
+        let h = crate::dl::open(path)?;
+        let has = |name: &str| {
+            let n = CString::new(name).unwrap();
+            !crate::dl::sym(h, &n).is_null()
+        };
+        if let Some(e) = too_old(path, has) {
+            crate::dl::close(h);
+            return Err(e);
+        }
+        if !(has("IRCompilerSetMinimumGPUFamily") && has("IRCompilerSetMinimumDeploymentTarget")) {
+            crate::dl::close(h);
+            return Err("the shader converter lacks IRCompilerSetMinimumGPUFamily or IRCompilerSetMinimumDeploymentTarget".into());
+        }
+        Ok(Msc { h, id: id.to_owned(), target: TargetMode::On(Target::ios(family, ios_major)) })
+    }
+
+    /// No converter: every conversion is read from the library cache ([`crate::disk`]) under the
+    /// keys [`Msc::open_for_ios`] wrote with the same `id`, family and iOS version, and one that
+    /// is not there is refused ([`NOT_PREBUILT`]) and noted for the next round
+    /// ([`crate::prebuilt::note_miss`]). An iOS app cannot load the converter library.
+    pub fn prebuilt(id: &str, family: u32, ios_major: u32) -> Msc {
+        Msc { h: std::ptr::null_mut(), id: id.to_owned(), target: TargetMode::On(Target::ios(family, ios_major)) }
+    }
+
+    /// Whether this is [`Msc::prebuilt`]'s reader, which converts nothing.
+    pub fn is_prebuilt(&self) -> bool {
+        self.h.is_null()
     }
 
     /// The target every conversion is made with: [`TargetMode::On`]'s, none otherwise.
@@ -538,7 +611,7 @@ impl Msc {
         static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let wanted = *WANTED.get_or_init(|| std::env::var_os("BAREMETAL_MSC_UNALIGNED_TYPED").is_none_or(|v| v != "0"));
         // SAFETY: `h` is a live dlopen handle.
-        wanted && !unsafe { libc::dlsym(self.h, UNALIGNED_TYPED.as_ptr()) }.is_null()
+        wanted && !self.h.is_null() && !crate::dl::sym(self.h, UNALIGNED_TYPED).is_null()
     }
 
     /// The cache key of [`Self::convert_with`]'s library (`layout`: the root layout's `Debug`
@@ -643,6 +716,9 @@ impl Msc {
             note(started, dxil.len(), true);
             return Ok((stage, lib));
         }
+        if self.h.is_null() {
+            crate::prebuilt::note_miss(dir, &key, dxil, layout, dual_source, false);
+        }
         let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target())?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
@@ -683,6 +759,11 @@ impl Msc {
             && let Some((stage, lib)) = decode_mesh_cache(&b, wanted)
         {
             return Ok((lib, stage));
+        }
+        if self.h.is_null()
+            && let Some(dir) = crate::disk::dir()
+        {
+            crate::prebuilt::note_miss(dir, &key, dxil, layout, false, true);
         }
         let mut reflection = None;
         let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection), self.applied_target())?;
@@ -798,6 +879,9 @@ impl Msc {
         mut reflection: Option<&mut Option<MeshStage>>,
         target: Option<&Target>,
     ) -> Result<(i32, Vec<u8>), ConvError> {
+        if self.h.is_null() {
+            return Err(ConvError { code: NOT_PREBUILT, msg: "not in the prebuilt library cache (no converter on this host)".into() });
+        }
         let h = self.h;
         self.compiled(dxil, entry, layout, dual_source, target, |out| {
             // SAFETY: the converter's documented C API; the binary is destroyed below.
@@ -842,7 +926,7 @@ impl Msc {
         unsafe {
             let comp = sym::<Create>(h, "IRCompilerCreate")();
             if self.unaligned_typed(dxil) {
-                let set = libc::dlsym(h, UNALIGNED_TYPED.as_ptr());
+                let set = crate::dl::sym(h, UNALIGNED_TYPED);
                 let set: SetBool = std::mem::transmute_copy(&set);
                 set(comp, true);
             }
@@ -850,13 +934,13 @@ impl Msc {
             if let Some(t) = target {
                 sym::<SetFamily>(h, "IRCompilerSetMinimumGPUFamily")(comp, t.family);
                 if let Some(macos) = &t.macos {
-                    sym::<SetDeployment>(h, "IRCompilerSetMinimumDeploymentTarget")(comp, OS_MACOS, macos.as_ptr());
+                    sym::<SetDeployment>(h, "IRCompilerSetMinimumDeploymentTarget")(comp, t.os, macos.as_ptr());
                 }
             }
             // Older converters have no dual-source switch; those keep refusing such pipelines.
             // Every other conversion leaves the option alone, as before.
             if dual_source {
-                let set = libc::dlsym(h, c"IRCompilerSetDualSourceBlendingConfiguration".as_ptr());
+                let set = crate::dl::sym(h, c"IRCompilerSetDualSourceBlendingConfiguration");
                 if !set.is_null() {
                     let set: SetDualSource = std::mem::transmute_copy(&set);
                     set(comp, DUAL_SOURCE_ON);
@@ -1012,7 +1096,8 @@ fn decode_mesh_cache(bytes: &[u8], wanted: i32) -> Option<(MeshStage, Vec<u8>)> 
     ))
 }
 
-#[cfg(test)]
+// The tests need Apple's converter and a Metal device.
+#[cfg(all(test, target_vendor = "apple"))]
 mod tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of};

@@ -13,8 +13,11 @@ baremetal-platform.workspace = true
 baremetal-backend.workspace = true
 baremetal-shader.workspace = true
 blake3.workspace = true
+tracing.workspace = true
 
-# Everything is macOS-only; on other targets the crate builds as an empty binary.
+# The backend is Apple-only. On Windows the crate still builds the shader converter's caller
+# (`msc`, `disk`, `prebuilt`), which makes a phone's libraries ahead of time (`examples/prebake.rs`);
+# on other targets it builds as an empty binary.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
@@ -22,7 +25,6 @@ objc2-metal = "0.3"
 objc2-metal-fx = { version = "0.3", default-features = false, features = ["std", "MTLFXTemporalScaler"] }
 block2 = "0.6"
 libc = "0.2"
-tracing.workspace = true
 objc2-quartz-core = "0.3"
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
 
