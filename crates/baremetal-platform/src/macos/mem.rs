@@ -560,6 +560,28 @@ pub fn heap() -> Option<(usize, usize)> {
     (stats.size_allocated != 0).then_some((stats.size_in_use, stats.size_allocated))
 }
 
+/// Asks every malloc zone to give the free memory it holds back to the system; returns the bytes it says it
+/// gave. For a memory warning.
+pub fn heap_relief() -> usize {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: a null zone is every zone, a goal of 0 is as much as possible.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
+}
+
+/// Asks the system to move the pages of `[addr, addr + len)` out of physical memory now (a file mapping's dirty
+/// pages go to the file, anonymous ones to the compressor). `false` if it refuses. For a memory warning: the
+/// pages are read back, slowly, when next touched.
+///
+/// # Safety
+/// The range must be mapped.
+pub unsafe fn page_out(addr: usize, len: usize) -> bool {
+    const MADV_PAGEOUT: i32 = 10;
+    // SAFETY: advice about the caller's own mapping; no content changes.
+    unsafe { madvise(addr as *mut _, len, MADV_PAGEOUT) == 0 }
+}
+
 const MINCORE_INCORE: u8 = 0x1;
 const MINCORE_PAGED_OUT: u8 = 0x20;
 /// `madvise`: zero the pages, giving up what backs them where the system can (XNU 10002 on).
@@ -949,28 +971,50 @@ pub enum PoolBacking {
 }
 
 impl PoolBacking {
-    /// From the switch's value: `file` is the file; unset, empty or `anon` is anonymous memory.
-    fn of(raw: Option<&str>) -> io::Result<PoolBacking> {
+    /// From the switch's value, the size in bytes from which a pool is file-backed: `file` is
+    /// every pool (0), `file:<MiB>` the pools of at least that many MiB (the large ones, while
+    /// the small or busy ones stay anonymous and are never read back from storage); unset, empty
+    /// or `anon` is none (`None`).
+    fn file_from(raw: Option<&str>) -> io::Result<Option<usize>> {
+        let bad = |v: &str| io::Error::other(format!("BAREMETAL_POOL_BACKING={v}: anon, file or file:<MiB>"));
         match raw.map(str::trim) {
-            None | Some("" | "anon") => Ok(PoolBacking::Anonymous),
-            Some("file") => Ok(PoolBacking::File),
-            Some(other) => Err(io::Error::other(format!(
-                "BAREMETAL_POOL_BACKING={other}: anon or file"
-            ))),
+            None | Some("" | "anon") => Ok(None),
+            Some("file") => Ok(Some(0)),
+            Some(v) => match v.strip_prefix("file:").map(|mib| mib.trim().parse::<usize>()) {
+                Some(Ok(mib)) => Ok(Some(mib.saturating_mul(1 << 20))),
+                _ => Err(bad(v)),
+            },
         }
     }
 
-    /// What new pools are made of. A value that is neither word is an error at the first pool,
-    /// not a quiet default.
-    pub fn configured() -> io::Result<PoolBacking> {
-        static CHOICE: std::sync::OnceLock<Result<PoolBacking, String>> = std::sync::OnceLock::new();
+    /// The size from which new pools are file-backed (`None`: never). A value that is not
+    /// understood is an error at the first pool, not a quiet default.
+    fn configured_from() -> io::Result<Option<usize>> {
+        static CHOICE: std::sync::OnceLock<Result<Option<usize>, String>> = std::sync::OnceLock::new();
         CHOICE
             .get_or_init(|| {
                 let raw = baremetal_core::switches::POOL_BACKING.var().ok();
-                PoolBacking::of(raw.as_deref()).map_err(|e| e.to_string())
+                PoolBacking::file_from(raw.as_deref()).map_err(|e| e.to_string())
             })
             .clone()
             .map_err(io::Error::other)
+    }
+
+    /// What pools are made of when the switch names a backing for all of them or for the large
+    /// ones: [`PoolBacking::File`] if any pool can be file-backed.
+    pub fn configured() -> io::Result<PoolBacking> {
+        Ok(match PoolBacking::configured_from()? {
+            Some(_) => PoolBacking::File,
+            None => PoolBacking::Anonymous,
+        })
+    }
+
+    /// What a new pool of `len` bytes is made of.
+    pub fn for_pool(len: usize) -> io::Result<PoolBacking> {
+        Ok(match PoolBacking::configured_from()? {
+            Some(from) if len >= from => PoolBacking::File,
+            _ => PoolBacking::Anonymous,
+        })
     }
 
     pub fn name(self) -> &'static str {
@@ -985,7 +1029,7 @@ impl PagePool {
     /// A pool of `len` bytes (rounded up to 16 KiB), zero filled, committed
     /// as it is first touched. Its pages are what `BAREMETAL_POOL_BACKING` says.
     pub fn new(len: usize) -> io::Result<PagePool> {
-        match PoolBacking::configured()? {
+        match PoolBacking::for_pool(len)? {
             PoolBacking::Anonymous => PagePool::new_anonymous(len),
             // A host that cannot make the file-backed pool still runs the title: the pool is
             // anonymous, [`PagePool::backing`] says so and [`file_pool_failure`] says why.
@@ -1317,11 +1361,15 @@ mod tests {
 
     #[test]
     fn pool_backing_is_anonymous_unless_the_switch_says_file() {
-        assert_eq!(PoolBacking::of(None).unwrap(), PoolBacking::Anonymous);
-        assert_eq!(PoolBacking::of(Some("")).unwrap(), PoolBacking::Anonymous);
-        assert_eq!(PoolBacking::of(Some(" anon ")).unwrap(), PoolBacking::Anonymous);
-        assert_eq!(PoolBacking::of(Some("file")).unwrap(), PoolBacking::File);
-        assert!(PoolBacking::of(Some("disk")).is_err());
+        assert_eq!(PoolBacking::file_from(None).unwrap(), None);
+        assert_eq!(PoolBacking::file_from(Some("")).unwrap(), None);
+        assert_eq!(PoolBacking::file_from(Some(" anon ")).unwrap(), None);
+        assert_eq!(PoolBacking::file_from(Some("file")).unwrap(), Some(0));
+        assert_eq!(PoolBacking::file_from(Some("file:2048")).unwrap(), Some(2048 << 20));
+        assert_eq!(PoolBacking::file_from(Some(" file: 64 ")).unwrap(), Some(64 << 20));
+        assert!(PoolBacking::file_from(Some("disk")).is_err());
+        assert!(PoolBacking::file_from(Some("file:big")).is_err());
+        assert!(PoolBacking::file_from(Some("file:")).is_err());
     }
 
     #[test]
