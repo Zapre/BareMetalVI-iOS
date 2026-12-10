@@ -862,6 +862,18 @@ pub fn next_region(addr: usize) -> Option<Region> {
 #[derive(Debug)]
 pub struct PagePool {
     mapping: PoolMapping<MachCleanup>,
+    /// What its pages are: not always what was asked for ([`PagePool::new`]).
+    backing: PoolBacking,
+}
+
+/// The first reason a file-backed pool could not be made, and how many pools fell back to
+/// anonymous memory because of it.
+static FILE_POOL_FAILED: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+
+/// Why file-backed pools are anonymous after all, and how many are: `None` when every pool is
+/// what `BAREMETAL_POOL_BACKING` asked for.
+pub fn file_pool_failure() -> Option<(String, u64)> {
+    FILE_POOL_FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[derive(Debug)]
@@ -975,8 +987,19 @@ impl PagePool {
     pub fn new(len: usize) -> io::Result<PagePool> {
         match PoolBacking::configured()? {
             PoolBacking::Anonymous => PagePool::new_anonymous(len),
-            PoolBacking::File => PagePool::new_file_backed(len, &std::env::temp_dir()),
+            // A host that cannot make the file-backed pool still runs the title: the pool is
+            // anonymous, [`PagePool::backing`] says so and [`file_pool_failure`] says why.
+            PoolBacking::File => PagePool::new_file_backed(len, &std::env::temp_dir()).or_else(|e| {
+                let mut failed = FILE_POOL_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+                failed.get_or_insert_with(|| (e.to_string(), 0)).1 += 1;
+                PagePool::new_anonymous(len)
+            }),
         }
+    }
+
+    /// What this pool's pages are.
+    pub fn backing(&self) -> PoolBacking {
+        self.backing
     }
 
     /// A pool over an unlinked file of `len` bytes with holes, made in `dir`. Everything else is
@@ -1075,6 +1098,7 @@ impl PagePool {
                 base: base as usize,
                 cleanup: MachCleanup,
             },
+            backing: PoolBacking::File,
         })
     }
 
@@ -1097,7 +1121,10 @@ impl PagePool {
             // SAFETY: map the entire new entry anywhere, without replacing a caller's range.
             unsafe { Self::map_entry(entry, 0, len, None, Protect::READ_WRITE) }
         })?;
-        Ok(PagePool { mapping })
+        Ok(PagePool {
+            mapping,
+            backing: PoolBacking::Anonymous,
+        })
     }
 
     /// As [`new`](PagePool::new). Memory is committed on first touch here

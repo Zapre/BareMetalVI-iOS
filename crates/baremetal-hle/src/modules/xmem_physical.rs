@@ -147,11 +147,16 @@ impl Pool {
         // first touched whichever way.
         let pool = PagePool::new(size)?;
         #[cfg(target_vendor = "apple")]
-        tracing::info!(
-            mib = size >> 20,
-            backing = mem::PoolBacking::configured().map_or("?", mem::PoolBacking::name),
-            "page pool made"
-        );
+        {
+            tracing::info!(mib = size >> 20, backing = pool.backing().name(), "page pool made");
+            if let Some((why, 1)) = mem::file_pool_failure()
+                && pool.backing() == mem::PoolBacking::Anonymous
+            {
+                tracing::error!(
+                    "BAREMETAL_POOL_BACKING=file: a file-backed pool could not be made ({why}); this pool and the ones after it that fail are anonymous memory and count in the footprint"
+                );
+            }
+        }
         static IDS: AtomicUsize = AtomicUsize::new(1);
         let info = PoolInfo {
             id: IDS.fetch_add(1, Ordering::Relaxed),
