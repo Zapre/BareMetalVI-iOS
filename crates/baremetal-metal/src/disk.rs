@@ -134,9 +134,35 @@ fn is_seedable_entry(name: &str) -> bool {
         || (name.starts_with("pipelines-") && name.ends_with(".metalarchive"))
 }
 
+/// The folder a host without a converter reads its libraries from ([`use_prebuilt`]).
+static PREBUILT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Libraries are read from `dir` from now on, whatever [`use_dir`] named before or names later:
+/// a host without a converter ([`crate::msc::Msc::prebuilt`]) has them nowhere else. The native
+/// host names its own cache folder at start-up, before the backend is made; were that one kept,
+/// a phone would find no library at all and drop every draw.
+pub fn use_prebuilt(dir: PathBuf) {
+    let _ = PREBUILT.set(dir);
+}
+
 /// The folder, if libraries are kept.
 pub fn dir() -> Option<&'static Path> {
-    DIR.get().map(PathBuf::as_path)
+    chosen(PREBUILT.get(), DIR.get()).map(PathBuf::as_path)
+}
+
+/// The prebuilt folder where there is one, else the cache folder.
+fn chosen<'a>(prebuilt: Option<&'a PathBuf>, cache: Option<&'a PathBuf>) -> Option<&'a PathBuf> {
+    prebuilt.or(cache)
+}
+
+#[cfg(test)]
+#[test]
+fn a_prebuilt_folder_is_the_one_read_whatever_cache_folder_was_named() {
+    let (prebuilt, cache) = (PathBuf::from("prebuilt"), PathBuf::from("cache"));
+    assert_eq!(chosen(Some(&prebuilt), Some(&cache)), Some(&prebuilt));
+    assert_eq!(chosen(Some(&prebuilt), None), Some(&prebuilt));
+    assert_eq!(chosen(None, Some(&cache)), Some(&cache));
+    assert_eq!(chosen(None, None), None);
 }
 
 /// The key of a conversion: every part that its output depends on.

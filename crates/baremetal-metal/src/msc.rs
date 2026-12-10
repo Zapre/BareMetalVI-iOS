@@ -518,10 +518,9 @@ impl Msc {
                     dir.display()
                 )
             })?;
-            // The libraries are looked up there, unless a cache folder was already chosen.
-            if crate::disk::dir().is_none() {
-                crate::disk::use_dir(dir.clone());
-            }
+            // The libraries are looked up there, also where a cache folder was named already
+            // (the native host names its own before the backend is made).
+            crate::disk::use_prebuilt(dir.clone());
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::info!(
