@@ -16,6 +16,7 @@ pub mod display;
 pub mod dsp;
 #[cfg(target_vendor = "apple")]
 pub mod dstorage;
+pub mod gpk;
 #[cfg(target_vendor = "apple")]
 mod read_cache;
 pub mod gameinput;

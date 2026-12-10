@@ -164,6 +164,7 @@ dependencies = [
  "baremetal-pe",
  "baremetal-platform",
  "baremetal-rt",
+ "bcdec_rs",
  "libc",
  "miniz_oxide",
  "opus-pure",
@@ -265,6 +266,12 @@ dependencies = [
  "windows",
  "windows-sys",
 ]
+
+[[package]]
+name = "bcdec_rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d521509f38a9ab0fce76656a0416161ee5d42c1eab6672b958391e2ac7a0e31"
 
 [[package]]
 name = "bitflags"

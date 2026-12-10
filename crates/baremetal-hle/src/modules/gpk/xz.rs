@@ -1,0 +1,395 @@
+//! A small .xz decoder: the container (stream header, blocks, index) with one LZMA2 filter per block, which is
+//! what the pack builder writes (`lzma.compress(FORMAT_XZ, CHECK_NONE, LZMA2)`). Pure Rust, no dependencies.
+//! Header and index CRCs are not checked (the pack is verified when it is built); a block check, if present, is
+//! skipped. The output size is known to the caller: the whole stream is decoded into one buffer, which is also
+//! the LZMA dictionary.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XzError(pub &'static str);
+
+impl std::fmt::Display for XzError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "xz: {}", self.0)
+    }
+}
+
+impl std::error::Error for XzError {}
+
+type R<T> = Result<T, XzError>;
+
+fn varint(d: &[u8], at: &mut usize) -> R<u64> {
+    let (mut v, mut shift) = (0u64, 0);
+    loop {
+        let b = *d.get(*at).ok_or(XzError("truncated number"))?;
+        *at += 1;
+        v |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok(v);
+        }
+        shift += 7;
+        if shift > 56 {
+            return Err(XzError("number too long"));
+        }
+    }
+}
+
+/// Decodes a whole .xz stream; `size_hint` is the expected decoded size (the buffer grows if it is wrong).
+pub fn decode(src: &[u8], size_hint: usize) -> R<Vec<u8>> {
+    if src.len() < 12 || src[..6] != [0xFD, b'7', b'z', b'X', b'Z', 0] {
+        return Err(XzError("not an xz stream"));
+    }
+    let check_len = match src[7] & 0x0F {
+        0 => 0,
+        1 => 4,
+        4 => 8,
+        10 => 32,
+        _ => return Err(XzError("unknown check")),
+    };
+    let mut out = Vec::with_capacity(size_hint);
+    let mut at = 12;
+    loop {
+        let first = *src.get(at).ok_or(XzError("truncated"))?;
+        if first == 0 {
+            break; // the index: every block is decoded
+        }
+        let header_len = (first as usize + 1) * 4;
+        let header = src.get(at..at + header_len).ok_or(XzError("truncated block header"))?;
+        let flags = header[1];
+        let mut p = 2;
+        if flags & 0x40 != 0 {
+            varint(header, &mut p)?;
+        }
+        if flags & 0x80 != 0 {
+            varint(header, &mut p)?;
+        }
+        if flags & 3 != 0 {
+            return Err(XzError("more than one filter"));
+        }
+        if varint(header, &mut p)? != 0x21 {
+            return Err(XzError("filter is not LZMA2"));
+        }
+        let props = varint(header, &mut p)? as usize;
+        p += props;
+        if p > header_len - 4 {
+            return Err(XzError("bad block header"));
+        }
+        at += header_len;
+        let used = lzma2(&src[at..], &mut out)?;
+        at += (used + 3) & !3;
+        at += check_len;
+    }
+    Ok(out)
+}
+
+/// Decodes LZMA2 chunks from `src` onto the end of `out` (earlier bytes of `out` are not referenced: every
+/// block starts with a dictionary reset). Returns the bytes of `src` used, including the end marker.
+fn lzma2(src: &[u8], out: &mut Vec<u8>) -> R<usize> {
+    let mut at = 0;
+    let mut lzma: Option<Lzma> = None;
+    let base = out.len();
+    loop {
+        let control = *src.get(at).ok_or(XzError("truncated chunk"))?;
+        at += 1;
+        if control == 0 {
+            return Ok(at);
+        }
+        let be16 = |at: usize| -> R<usize> { Ok(((*src.get(at).ok_or(XzError("truncated chunk"))? as usize) << 8) | *src.get(at + 1).ok_or(XzError("truncated chunk"))? as usize) };
+        if control < 0x80 {
+            if control > 2 {
+                return Err(XzError("bad chunk"));
+            }
+            let n = be16(at)? + 1;
+            at += 2;
+            out.extend_from_slice(src.get(at..at + n).ok_or(XzError("truncated chunk"))?);
+            at += n;
+            continue;
+        }
+        let unpacked = (((control & 0x1F) as usize) << 16 | be16(at)?) + 1;
+        let packed = be16(at + 2)? + 1;
+        at += 4;
+        let reset = (control >> 5) & 3;
+        if reset >= 2 {
+            let b = *src.get(at).ok_or(XzError("truncated chunk"))?;
+            at += 1;
+            if b >= 225 {
+                return Err(XzError("bad properties"));
+            }
+            let (lc, rest) = (b % 9, b / 9);
+            let (lp, pb) = (rest % 5, rest / 5);
+            if lc + lp > 4 {
+                return Err(XzError("bad properties"));
+            }
+            lzma = Some(Lzma::new(lc as u32, lp as u32, pb as u32));
+        } else if reset == 1 {
+            lzma.as_mut().ok_or(XzError("chunk without properties"))?.reset();
+        }
+        let l = lzma.as_mut().ok_or(XzError("chunk without properties"))?;
+        let chunk = src.get(at..at + packed).ok_or(XzError("truncated chunk"))?;
+        l.decode(chunk, out, base, unpacked)?;
+        at += packed;
+    }
+}
+
+const STATES: usize = 12;
+
+struct Len {
+    choice: u16,
+    choice2: u16,
+    low: [[u16; 8]; 16],
+    mid: [[u16; 8]; 16],
+    high: [u16; 256],
+}
+
+impl Len {
+    fn new() -> Len {
+        Len { choice: 1024, choice2: 1024, low: [[1024; 8]; 16], mid: [[1024; 8]; 16], high: [1024; 256] }
+    }
+}
+
+struct Lzma {
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    state: usize,
+    reps: [u32; 4],
+    lit: Vec<u16>,
+    is_match: [[u16; 16]; STATES],
+    is_rep: [u16; STATES],
+    is_rep_g0: [u16; STATES],
+    is_rep_g1: [u16; STATES],
+    is_rep_g2: [u16; STATES],
+    is_rep0_long: [[u16; 16]; STATES],
+    slot: [[u16; 64]; 4],
+    special: [u16; 128],
+    align: [u16; 16],
+    len: Len,
+    rep_len: Len,
+}
+
+struct Rc<'a> {
+    src: &'a [u8],
+    at: usize,
+    range: u32,
+    code: u32,
+}
+
+impl Rc<'_> {
+    #[inline(always)]
+    fn normalize(&mut self) {
+        if self.range < 1 << 24 {
+            self.range <<= 8;
+            // past the end reads zeros; the caller checks the position when the chunk is done
+            let b = if self.at < self.src.len() { self.src[self.at] } else { 0 };
+            self.at += 1;
+            self.code = (self.code << 8) | b as u32;
+        }
+    }
+
+    #[inline(always)]
+    fn bit(&mut self, p: &mut u16) -> u32 {
+        self.normalize();
+        let bound = (self.range >> 11) * *p as u32;
+        if self.code < bound {
+            self.range = bound;
+            *p += (2048 - *p) >> 5;
+            0
+        } else {
+            self.range -= bound;
+            self.code -= bound;
+            *p -= *p >> 5;
+            1
+        }
+    }
+
+    #[inline(always)]
+    fn tree(&mut self, probs: &mut [u16], bits: u32) -> u32 {
+        let mut m = 1usize;
+        for _ in 0..bits {
+            m = (m << 1) | self.bit(&mut probs[m]) as usize;
+        }
+        m as u32 - (1 << bits)
+    }
+
+    #[inline(always)]
+    fn reverse(&mut self, probs: &mut [u16], offset: usize, bits: u32) -> u32 {
+        let (mut m, mut v) = (1usize, 0u32);
+        for i in 0..bits {
+            let b = self.bit(&mut probs[offset + m - 1]);
+            m = (m << 1) | b as usize;
+            v |= b << i;
+        }
+        v
+    }
+
+    #[inline(always)]
+    fn direct(&mut self, bits: u32) -> u32 {
+        let mut v = 0u32;
+        for _ in 0..bits {
+            self.normalize();
+            self.range >>= 1;
+            self.code = self.code.wrapping_sub(self.range);
+            let t = 0u32.wrapping_sub(self.code >> 31);
+            self.code = self.code.wrapping_add(self.range & t);
+            v = (v << 1).wrapping_add(t.wrapping_add(1));
+        }
+        v
+    }
+
+    #[inline(always)]
+    fn length(&mut self, l: &mut Len, pos_state: usize) -> u32 {
+        if self.bit(&mut l.choice) == 0 {
+            self.tree(&mut l.low[pos_state], 3)
+        } else if self.bit(&mut l.choice2) == 0 {
+            8 + self.tree(&mut l.mid[pos_state], 3)
+        } else {
+            16 + self.tree(&mut l.high, 8)
+        }
+    }
+}
+
+impl Lzma {
+    fn new(lc: u32, lp: u32, pb: u32) -> Lzma {
+        Lzma {
+            lc,
+            lp,
+            pb,
+            state: 0,
+            reps: [0; 4],
+            lit: vec![1024; 0x300 << (lc + lp)],
+            is_match: [[1024; 16]; STATES],
+            is_rep: [1024; STATES],
+            is_rep_g0: [1024; STATES],
+            is_rep_g1: [1024; STATES],
+            is_rep_g2: [1024; STATES],
+            is_rep0_long: [[1024; 16]; STATES],
+            slot: [[1024; 64]; 4],
+            special: [1024; 128],
+            align: [1024; 16],
+            len: Len::new(),
+            rep_len: Len::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Lzma::new(self.lc, self.lp, self.pb);
+    }
+
+    /// One LZMA2 chunk: `unpacked` bytes appended to `out`; matches reach back to `base` at most.
+    fn decode(&mut self, src: &[u8], out: &mut Vec<u8>, base: usize, unpacked: usize) -> R<()> {
+        if src.len() < 5 || src[0] != 0 {
+            return Err(XzError("bad range coder start"));
+        }
+        let mut rc = Rc { src, at: 5, range: 0xFFFF_FFFF, code: u32::from_be_bytes([src[1], src[2], src[3], src[4]]) };
+        let end = out.len() + unpacked;
+        out.reserve(unpacked);
+        let (pb_mask, lp_mask) = ((1usize << self.pb) - 1, (1usize << self.lp) - 1);
+        let mut state = self.state;
+        let [mut rep0, mut rep1, mut rep2, mut rep3] = self.reps;
+        while out.len() < end {
+            let pos = out.len() - base;
+            let pos_state = pos & pb_mask;
+            if rc.bit(&mut self.is_match[state][pos_state]) == 0 {
+                let prev = if out.len() > base { out[out.len() - 1] as usize } else { 0 };
+                let at = (((pos & lp_mask) << self.lc) + (prev >> (8 - self.lc))) * 0x300;
+                let probs = &mut self.lit[at..at + 0x300];
+                let mut symbol = 1usize;
+                if state >= 7 {
+                    let mut match_byte = out[out.len() - rep0 as usize - 1] as usize;
+                    while symbol < 0x100 {
+                        let match_bit = (match_byte >> 7) & 1;
+                        match_byte <<= 1;
+                        let bit = rc.bit(&mut probs[((1 + match_bit) << 8) + symbol]) as usize;
+                        symbol = (symbol << 1) | bit;
+                        if match_bit != bit {
+                            break;
+                        }
+                    }
+                }
+                while symbol < 0x100 {
+                    symbol = (symbol << 1) | rc.bit(&mut probs[symbol]) as usize;
+                }
+                out.push(symbol as u8);
+                state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 };
+                continue;
+            }
+            let len;
+            if rc.bit(&mut self.is_rep[state]) != 0 {
+                if out.len() == base {
+                    return Err(XzError("repeat with no history"));
+                }
+                if rc.bit(&mut self.is_rep_g0[state]) == 0 {
+                    if rc.bit(&mut self.is_rep0_long[state][pos_state]) == 0 {
+                        state = if state < 7 { 9 } else { 11 };
+                        if rep0 as usize >= out.len() - base {
+                            return Err(XzError("distance past the start"));
+                        }
+                        let b = out[out.len() - rep0 as usize - 1];
+                        out.push(b);
+                        continue;
+                    }
+                } else {
+                    let dist;
+                    if rc.bit(&mut self.is_rep_g1[state]) == 0 {
+                        dist = rep1;
+                    } else {
+                        if rc.bit(&mut self.is_rep_g2[state]) == 0 {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
+                    }
+                    rep1 = rep0;
+                    rep0 = dist;
+                }
+                len = rc.length(&mut self.rep_len, pos_state) + 2;
+                state = if state < 7 { 8 } else { 11 };
+            } else {
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                let l = rc.length(&mut self.len, pos_state);
+                len = l + 2;
+                state = if state < 7 { 7 } else { 10 };
+                let slot = rc.tree(&mut self.slot[l.min(3) as usize], 6);
+                if slot < 4 {
+                    rep0 = slot;
+                } else {
+                    let direct = (slot >> 1) - 1;
+                    let mut dist = (2 | (slot & 1)) << direct;
+                    if slot < 14 {
+                        dist += rc.reverse(&mut self.special, (dist - slot) as usize, direct);
+                    } else {
+                        dist = dist.wrapping_add(rc.direct(direct - 4) << 4);
+                        dist = dist.wrapping_add(rc.reverse(&mut self.align, 0, 4));
+                    }
+                    rep0 = dist;
+                }
+            }
+            let (dist, len) = (rep0 as usize + 1, len as usize);
+            if dist > out.len() - base {
+                return Err(XzError("distance past the start"));
+            }
+            if out.len() + len > end {
+                return Err(XzError("match past the chunk"));
+            }
+            let from = out.len() - dist;
+            if dist >= len {
+                out.extend_from_within(from..from + len);
+            } else {
+                for i in 0..len {
+                    let b = out[from + i];
+                    out.push(b);
+                }
+            }
+        }
+        rc.normalize();
+        if rc.at > src.len() {
+            return Err(XzError("chunk data ends early"));
+        }
+        self.state = state;
+        self.reps = [rep0, rep1, rep2, rep3];
+        Ok(())
+    }
+}

@@ -156,13 +156,29 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
-    let file = match open_for_reading(path, &name) {
+    // Packed game data (`gpk`): a file that has a pack is read from the pack alone; the original need not exist.
+    let pack = match pack_host_path(path, &name).and_then(|host| super::gpk::for_host_path(&host)) {
+        Some(Ok(pack)) => Some(pack),
+        Some(Err(error)) => {
+            tracing::error!(path = name, %error, "dstorage: the file's pack cannot be used");
+            return INVALID_DATA;
+        }
+        None => None,
+    };
+    let opened = match &pack {
+        Some(pack) => pack.file(),
+        None => open_for_reading(path, &name),
+    };
+    let file = match opened {
         Ok(file) => file,
         Err(error) => {
             tracing::warn!(path = name, %error, "dstorage: opening a file failed");
             return from_win32(&error);
         }
     };
+    if let Some(pack) = &pack {
+        tracing::info!(path = name, entries = pack.entries().len(), "dstorage: file served from its pack");
+    }
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     #[cfg(target_vendor = "apple")]
     // SAFETY: `path` is the title's NUL-terminated wide string, read above.
@@ -174,12 +190,28 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         Object::new("dstorage file", &FILE_VTABLE),
         File {
             file,
+            pack,
             path: name,
             #[cfg(target_vendor = "apple")]
             cache,
         },
     );
     put(out, file)
+}
+
+/// Where the title's `path` is on the host, for the lookup of its pack.
+#[cfg(target_vendor = "apple")]
+fn pack_host_path(path: *const u16, _name: &str) -> Option<std::path::PathBuf> {
+    // SAFETY: the title passes a NUL-terminated path.
+    let wide = unsafe {
+        std::slice::from_raw_parts(path, (0..).take_while(|&i| *path.add(i) != 0).count())
+    };
+    crate::host_posix::files::translate(wide)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn pack_host_path(_path: *const u16, name: &str) -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(name))
 }
 
 /// Goes through the POSIX host's drive table, so virtual drives work too.
@@ -314,7 +346,10 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    /// The file; for a packed file ([`super::gpk`]) a handle on the pack, never read directly.
     file: std::fs::File,
+    /// The pack that stands for the file: every read is answered from it.
+    pack: Option<std::sync::Arc<super::gpk::Pack<std::fs::File>>>,
     /// As the title named it (diagnostics).
     path: String,
     #[cfg(target_vendor = "apple")]
@@ -1159,6 +1194,32 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
             None => fail(hr, "copying"),
         });
     }
+    if options & MEMORY_SOURCE == 0 {
+        // SAFETY: a file object we created; the title keeps it open.
+        let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        // A packed stream: the pack holds its decoded bytes (zlib requests), or rebuilds them (a texture level the
+        // pack dropped, whatever the request's codec). Other requests read their source through `read_into`.
+        let stored = file.pack.as_ref().and_then(|pack| match pack.entry_at(request.offset)?.1.codec {
+            super::gpk::DROPPED => Some(pack.decoded(request.offset)),
+            super::gpk::XZ | super::gpk::BLOCK if bc == 0 => Some(pack.decoded(request.offset)),
+            _ => None,
+        });
+        if let Some(decoded) = stored {
+            let bytes = match decoded {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(fail(INVALID_DATA, "pack: no stream at the request's offset")),
+                Err(error) => return Err(fail(INVALID_DATA, &error.to_string())),
+            };
+            into_destination(request, size, |out| {
+                let n = bytes.len().min(out.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })?;
+            TOTALS.add(PACKED_BYTES, u64::from(request.source_size));
+            TOTALS.add(DECODED_BYTES, size as u64);
+            return Ok(());
+        }
+    }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1315,6 +1376,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> std::io::Result<()> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if let Some(pack) = &file.pack {
+        // the original bytes of the range, rebuilt from the pack; what it cannot answer is an error
+        return pack.read_plain(request.offset, out).map(|_| ()).map_err(std::io::Error::other);
+    }
     let started = std::time::Instant::now();
     let result = fill_at(out, request.offset, |buf, at| file.read_at(buf, at));
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);

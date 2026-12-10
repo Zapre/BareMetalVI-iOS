@@ -52,3 +52,13 @@ macOS build must not be broken on purpose (keep changes behind cfg), since upstr
 ## Log (append: date, who, what)
 
 - 2026-12-10: working copy created; port plan written.
+- 2026-12-10, game-data session: adding the packed-data reader as ONE module, `crates/baremetal-hle/src/modules/gpk.rs`
+  (+ `gpk/xz.rs`, `gpk/textures.rs`; no OS APIs, own xz decoder, miniz_oxide for deflate, baremetal-formats for
+  BCPack and texture layouts). Outside the module I touch only: `modules/mod.rs` (one `pub mod gpk;` line),
+  `crates/baremetal-hle/Cargo.toml` + workspace `Cargo.toml` + `Cargo.lock` (new dependency `bcdec_rs` 0.2, MIT, pure
+  Rust: BC block decoding for rebuilt texture levels), and three call sites in `modules/dstorage.rs`: `open_file`
+  (a file with a pack is opened from the pack alone; new `File::pack` field), `read_into` (plain bytes come from the
+  pack), `execute` (a zlib/BCPack request on a packed stream gets its decoded bytes). Without `BAREMETAL_GPK_DIR`
+  nothing changes. Not touched, for the system-layer owner: `host_posix/files.rs` `ReadFile`/`CreateFile` on a packed
+  archive should call `modules::gpk::for_host_path(path)` and `Pack::read_plain(offset, buf)` the same way (the title
+  reads archive headers and Bink clips through ReadFile); until then those reads need the original file.
