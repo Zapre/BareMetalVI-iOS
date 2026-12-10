@@ -454,6 +454,8 @@ super::switches! {
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
+    TRACE_CREATE: Int = "off", Gpu, Diagnostic, Value,
+        "Logs each texture the title creates that is this wide or high or more, with the title functions that asked";
     TRACE_DESCRIPTORS: Enum = "unset", Gpu, Diagnostic, Value,
         "Logs the descriptor table entries the host mirrors again; sites also logs the title's store sites";
     TRACE_DISPATCH_FLAGS: Bool = "off", Gpu, Diagnostic, Set,

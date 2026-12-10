@@ -1107,6 +1107,14 @@ fn hand_out_resource(
     out: *mut This,
 ) -> HRESULT {
     let _ = (state, clear);
+    if desc.dimension != BUFFER {
+        let backing = match &backing {
+            Backing::Committed(_) => "committed",
+            Backing::Placed { .. } => "placed",
+            Backing::Address(_) => "at an address",
+        };
+        crate::created::texture(desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.format, desc.flags, backing);
+    }
     RESOURCE_OBJECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
