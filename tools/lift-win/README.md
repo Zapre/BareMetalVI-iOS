@@ -94,6 +94,63 @@ back), so it is a line in the log, not the end of the app. The stand-in for the 
 read-only zeros. Everything under
 `D:\port\bmvi-lift\bench` is game-derived and stays out of the repository.
 
+## Lift options
+
+The lifter reads three options from the environment (`docs/switches.md`); with none set it writes what it
+always wrote. A lift made with options is another lift: it gets its own lift folder and its own `--dist`
+folder, `lift_win.py` records the options in `<lift>\.settings` and refuses a folder made with others.
+
+| option | what changes in the lifted C |
+|---|---|
+| `BAREMETAL_LIFT_ABI_SPILL=1` | a call stores and reloads only the registers the Windows x64 ABI lets the callee read or change; the full spill stays in functions with landing pads, at import calls and for callees that read a saved register on entry |
+| `BAREMETAL_LIFT_WRITE_SPILL=1` | a spill stores only the registers its function assigns; `=check` stores all and reports a register the narrow form would have left out wrongly |
+| `BAREMETAL_LIFT_TSO=relaxed` | 128-bit shared accesses are plain, with a barrier only where x86 ordering needs one (measured: nothing on the phone; not used) |
+
+```
+set BAREMETAL_RENDER_SCALE=0.5
+set BAREMETAL_LIFT_ABI_SPILL=1
+set BAREMETAL_LIFT_WRITE_SPILL=1
+python tools\lift-win\lift_win.py "D:\Games\...\game" D:\port\bmvi-lift\lift-aw --jobs 4 --dist D:\port\bmvi-lift\dist-aw
+```
+
+Measured on the title (2026-12-11, 4 jobs beside other builds), the default lift beside `ABI_SPILL=1
+WRITE_SPILL=1`:
+
+| | default (`lift`, `dist`) | both options (`lift-aw`, `dist-aw`) |
+|---|---|---|
+| lifted C, 332 units | 1,754 MB | 2,065 MB (the stores are written out) |
+| compile, CPU | 20,308 s (5.6 h) | 11,774 s (3.3 h), 58 % |
+| the slowest unit | 178 s | 103 s |
+| whole run, wall | about 1 h at 6 jobs | 52 min at 4 jobs (compile 50 min) |
+| objects | 1,493 MB | 679 MB |
+| code (`__text`), all images | 1,309 MB | 551 MB, 42 % |
+| the 18 dylibs | 1,286 MiB | 561 MiB |
+| the main executable's dylib | 1,262 MiB | 549 MiB |
+
+The app's build takes one or the other with `build_ipa.py --lift <dist folder>`; the two `librt.dylib`
+differ by one function, so a dist folder is used whole. `rt.h` changed when the options went in: a
+default lift made from now on recompiles every unit once (the objects come out the same, checked on one
+unit), so the default `lift` folder of 2026-12-10 is best left as it is.
+
+Checks for a lift made with the options, all on this PC:
+
+```
+rem the differential suites with the options, and with the check form (0 reports)
+set BAREMETAL_LIFT_ABI_SPILL=1 & set BAREMETAL_LIFT_WRITE_SPILL=1
+cargo test --release -p baremetal-recomp --no-fail-fast --test diff --test diff_vex --test diff_bits --test diff_legacy --test kat --test diff_forms
+rem every spill of every function, without running any: clang expands the macros, the tool reads the result
+rustc -O --edition 2024 tools\lift-win\check\spill_check.rs -o D:\port\bmvi-lift\checks-aw\spill_check.exe
+spill_check.exe --jobs 2 D:\port\bmvi-lift\lift-aw\game_scarlett_master ... -- clang.exe --target=arm64-apple-ios17.0 -DRT_TSO -DRT_NEON_HELPERS -isysroot tools\ios\sysroot
+rem the bench cases from the new lift and from a WRITE_SPILL=check lift of it (BENCH_LIFTS, BENCH_WORK, BENCH_ONLY=aw,base)
+python tools\lift-win\bench\make_bench.py ref  &  bench_pc.exe run <folder of the DLLs>
+```
+
+`spill_check` is a second reading of the question `write_spill.rs` answers from the unexpanded C: after
+`clang -E`, a register is written when it is assigned or its address is taken (a load from its own `Cpu`
+slot does not count), and every spill must store the written ones: all of them before a return, a jump or
+a runtime call, those the ABI spill names at a call that is followed by the ABI reload. The spill inside
+`RT_DE` never held the ymm upper halves and is asked only for the rest.
+
 ## Building again after a change
 
 `lift_win.py` on an existing lift folder does only what changed: `lift-split` leaves a unit's file alone
