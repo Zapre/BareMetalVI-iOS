@@ -29,8 +29,7 @@ Differences from the Mac build, all in `lift_win.py`:
   `signal.h`, `sys/ucontext.h`, `sys/mman.h`, `time.h`, `dlfcn.h`) carry layout asserts. System symbols
   bind through the `.tbd` stubs `tools/ios/link_stubs.py` writes from each dylib's own import list
   (the lifted units need `memcpy`, `_setjmp`, the 128-bit division helpers `__udivti3`/`__divti3`/...,
-  which libSystem exports). `crates/baremetal-recomp/ios-sdkless/include` is the old copy of those
-  headers; it goes away when the build that started with it has finished.
+  which libSystem exports).
 - **Explicit linking.** Each image links against `librt.dylib` (install name `@rpath/librt.dylib`)
   instead of `-undefined dynamic_lookup`; install names are `@rpath/lib<stem>.dylib`. The app bundle
   needs those on its rpath (or loads `librt.dylib` first by path, as the Mac host does).
@@ -65,3 +64,14 @@ only). The phone lift uses the GPU track's `crates/baremetal-metal/ios/phone-def
 
 `crates/baremetal-recomp/tests/win-compat/README.md`: the same snippets as on the Mac, with the real
 CPU as the oracle instead of Rosetta 2.
+
+## Measured (2026-12-10, this PC, 6 jobs beside other work)
+
+| | |
+|---|---|
+| lift, 17 images | about 2 minutes (the main executable: 440,610 functions, 280 units, 1.7 GB of C) |
+| compile, main executable | 5.55 CPU-hours, 1 hour wall; mean 71 CPU s a unit, slowest 178 s; 1.46 GB of objects |
+| compile, 16 DLLs | 325 CPU s |
+| link (`ld64.lld`) | 3 to 6 s for the main image, under a second for each DLL |
+| `libgame_scarlett_master.dylib` | 1,323,289,832 bytes; 1,285,853,404 of code; 18 imported symbols |
+| all 18 dylibs (`--dist`) | 1,348.6 MB |
