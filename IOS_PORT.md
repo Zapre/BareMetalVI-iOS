@@ -76,3 +76,12 @@ macOS build must not be broken on purpose (keep changes behind cfg), since upstr
     `Error::NeedsDeflater` means the read is inside a packed zlib stream and no libdeflate compressor is set yet.
   - packs are shared and thread-safe; reads are positioned, there is no file position inside the pack.
   - PC check of a pack against a recorded run, no game needed: `D:/port/gpk-reader/target/release/replay.exe`.
+- 2026-12-10, game-data session: boot data. `D:/port/bootpack` (2.37 GB, game data: never in this repository) holds
+  launch -> intro clips -> start screen -> load menu as sparse packs (same tree as the game, `<file>.gpk` +
+  `.gpk.done`; the boot's Bink clips are whole, original Bink). Set `BAREMETAL_GPK_DIR` to it and
+  `BAREMETAL_GPK_GAME` to the folder the title's paths translate into; the original files are then not needed for
+  anything DirectStorage reads. A read outside what the recorded boots touched fails with "the pack does not hold
+  the data at <offset> (sparse pack)": send the offset/file, the pack is rebuilt from a trace of that run
+  (gta6-port `tools/bootpack.py`, ~3 min). Loading a save and the world are NOT in it yet. ReadFile on archives is
+  still unwired (note above), and the boot reads 107,000 times through ReadFile (shaders.rpf, archive headers,
+  the Bink clips), so the first device run needs that hook.
