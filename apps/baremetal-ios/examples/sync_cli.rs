@@ -38,7 +38,13 @@ fn main() {
     }
     let mut pulled = baremetal_ios::sync::Pulled::default();
     let started = std::time::Instant::now();
-    match link.pull(root, &mut pulled, &mut |line| println!("{line}")) {
+    let connections = std::env::var("SYNC_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    match link.pull(root, connections, &mut pulled, &mut |line| {
+        println!("{line}")
+    }) {
         Ok(()) => println!(
             "pulled: {} files listed, {} fetched ({} bytes) in {:.1} s",
             pulled.files,

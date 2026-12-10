@@ -336,12 +336,21 @@ fn sync() {
             // after a long run of attempts that brought nothing.
             let started = std::time::Instant::now();
             let mut pulled = crate::sync::Pulled::default();
+            // How many connections fetch at once: the path to the PC is long and loses a packet now
+            // and then, which holds one connection to a trickle; the total grows with their number.
+            let connections = std::env::var("BAREMETAL_SYNC_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(16);
             let mut barren = 0;
             let finished = loop {
                 let before = pulled.fetched_bytes;
-                match link.pull(&crate::data::documents(), &mut pulled, &mut |line| {
-                    logln!("{line}")
-                }) {
+                match link.pull(
+                    &crate::data::documents(),
+                    connections,
+                    &mut pulled,
+                    &mut |line| logln!("{line}"),
+                ) {
                     Ok(()) => break true,
                     Err(e) => {
                         logln!("sync: {e}");
@@ -369,13 +378,22 @@ fn sync() {
             }
             let seconds = started.elapsed().as_secs_f64();
             let mb = pulled.fetched_bytes as f64 / 1048576.0;
+            let per: Vec<String> = pulled
+                .per_connection
+                .iter()
+                .map(|&b| format!("{:.2}", b as f64 / 1048576.0 / seconds.max(0.001)))
+                .collect();
             logln!(
-                "RESULT sync: {} of {} files fetched, {mb:.0} MB in {seconds:.0} s ({:.2} MB/s){}",
+                "RESULT sync: {} of {} files fetched, {mb:.0} MB in {seconds:.0} s ({:.2} MB/s over {} connections){}",
                 pulled.fetched,
                 pulled.files,
                 mb / seconds.max(0.001),
+                per.len(),
                 if finished { "" } else { "; NOT finished" }
             );
+            if mb >= 1.0 {
+                logln!("RESULT sync per connection, MB/s: {}", per.join(" "));
+            }
             if finished {
                 "everything on the PC's list is on the phone".to_owned()
             } else {
@@ -403,6 +421,9 @@ fn start_uploader() {
         loop {
             // A fresh link each round: the address may have been edited.
             if let Some(mut link) = crate::data::link() {
+                // Small requests on a connection of their own: one that stalls is given up
+                // quickly, so the log on the PC is never far behind while a sync is fetching.
+                link.set_io_timeout(std::time::Duration::from_secs(15));
                 match link.push_reports(&crate::data::documents(), crate::data::build_id(), &run, &mut sent) {
                     Ok((files, _)) => {
                         LINK_UP.store(true, Ordering::SeqCst);
@@ -414,7 +435,7 @@ fn start_uploader() {
                     Err(_) => LINK_UP.store(false, Ordering::SeqCst),
                 }
             }
-            let pause = if LINK_UP.load(Ordering::SeqCst) { 5 } else { 20 };
+            let pause = if LINK_UP.load(Ordering::SeqCst) { 3 } else { 15 };
             std::thread::sleep(std::time::Duration::from_secs(pause));
         }
     });

@@ -123,6 +123,8 @@ pub struct Pulled {
     pub fetched_bytes: u64,
     /// Paths fetched in this pull (settings among them tell the app to read them again).
     pub changed: Vec<String>,
+    /// Bytes each connection of the last pull carried.
+    pub per_connection: Vec<u64>,
 }
 
 /// The link to one server.
@@ -135,6 +137,8 @@ pub struct Link {
     reached: Option<String>,
     /// The open connection, kept between requests.
     stream: Option<TcpStream>,
+    /// How long a read or a write may stall before the request counts as failed.
+    io_timeout: Duration,
 }
 
 impl Link {
@@ -159,7 +163,28 @@ impl Link {
             cipher: ChaCha20Poly1305::new(Key::from_slice(&enc)),
             reached: None,
             stream: None,
+            io_timeout: IO,
         }
+    }
+
+    /// Another link to the same server with a connection of its own (the pull uses several at once).
+    pub fn fork(&self) -> Link {
+        Link {
+            hosts: self.hosts.clone(),
+            port: self.port,
+            token: self.token.clone(),
+            cipher: self.cipher.clone(),
+            reached: self.reached.clone(),
+            stream: None,
+            io_timeout: self.io_timeout,
+        }
+    }
+
+    /// A shorter patience for small requests (the uploader's), so that one stalled request does
+    /// not hold up the next for a minute.
+    pub fn set_io_timeout(&mut self, timeout: Duration) {
+        self.io_timeout = timeout;
+        self.stream = None;
     }
 
     pub fn reached(&self) -> Option<&str> {
@@ -185,8 +210,8 @@ impl Link {
             for addr in addrs {
                 match TcpStream::connect_timeout(&addr, CONNECT) {
                     Ok(stream) => {
-                        let _ = stream.set_read_timeout(Some(IO));
-                        let _ = stream.set_write_timeout(Some(IO));
+                        let _ = stream.set_read_timeout(Some(self.io_timeout));
+                        let _ = stream.set_write_timeout(Some(self.io_timeout));
                         let _ = stream.set_nodelay(true);
                         self.reached = Some(host);
                         return Ok(stream);
@@ -350,11 +375,14 @@ impl Link {
         }
     }
 
-    /// Fetches what `root` lacks of the server's files. `report` gets progress lines; `pulled`
-    /// counts what arrived, also when the pull ends in an error (a later pull goes on from there).
+    /// Fetches what `root` lacks of the server's files over `connections` connections at once
+    /// (a long, slightly lossy path carries little per connection, and the total grows with their
+    /// number). `report` gets progress lines; `pulled` counts what arrived, also when the pull ends
+    /// in an error (a later pull goes on from there).
     pub fn pull(
         &mut self,
         root: &Path,
+        connections: usize,
         pulled: &mut Pulled,
         report: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
@@ -362,7 +390,14 @@ impl Link {
             let text = self.request("GET", "/v1/manifest", None)?;
             let (id, entries) = parse_manifest(&String::from_utf8_lossy(&text));
             pulled.files = entries.len();
-            match self.pull_entries(root, &id, &entries, pulled, report) {
+            match self.pull_entries(
+                root,
+                &id,
+                &entries,
+                connections.clamp(1, 64),
+                pulled,
+                report,
+            ) {
                 // The server's files changed under us: take the new manifest.
                 Err(e) if e == "stale" && attempt < 2 => {
                     report("sync: the PC's file list changed, starting over")
@@ -378,6 +413,7 @@ impl Link {
         root: &Path,
         manifest: &str,
         entries: &[Entry],
+        connections: usize,
         pulled: &mut Pulled,
         report: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
@@ -391,32 +427,36 @@ impl Link {
                 .filter(|m| m.is_file())
                 .map(|m| m.len());
             if on_disk == Some(entry.size) {
-                if index
+                let known = index
                     .get(&entry.path)
-                    .is_some_and(|(size, hash)| *size == entry.size && *hash == entry.hash)
-                {
-                    continue;
-                }
-                // There from another source (the bundle, an earlier build): keep it if it is the same file.
-                if hash_file(&target).is_ok_and(|h| h == entry.hash) {
+                    .is_some_and(|(size, hash)| *size == entry.size && *hash == entry.hash);
+                // There from another source (the bundle, a zip the owner unpacked, an earlier build):
+                // keep it if it is the same file.
+                if known || hash_file(&target).is_ok_and(|h| h == entry.hash) {
                     index.insert(entry.path.clone(), (entry.size, entry.hash.clone()));
+                    // What an interrupted download of it left behind.
+                    let _ = std::fs::remove_file(part_path(&target));
+                    let _ = std::fs::remove_file(chunks_path(&target));
                     continue;
                 }
             }
             needed.push(i);
         }
+        write_index(&root.join(INDEX), &index);
         let need_bytes: u64 = needed.iter().map(|&i| entries[i].size).sum();
         report(&format!(
-            "sync: {} files on the PC ({} MB); {} to fetch ({} MB)",
+            "sync: {} files on the PC ({} MB); {} to fetch ({} MB) over {connections} connections",
             entries.len(),
             total >> 20,
             needed.len(),
             need_bytes >> 20
         ));
-        let started = Instant::now();
-        let mut last_report = Instant::now();
-        let mut done = 0u64;
-        // Small files first, many to a request.
+
+        // The work: small files many to a request, large files in pieces that any connection
+        // may take in any order. A large file is written in place into `<name>.part`, with the
+        // pieces that arrived noted in `<name>.part.chunks`, so that a later pull fetches only
+        // the rest; its hash is checked when it is whole.
+        let mut jobs = std::collections::VecDeque::new();
         let small: Vec<usize> = needed
             .iter()
             .copied()
@@ -424,8 +464,7 @@ impl Link {
             .collect();
         let mut at = 0;
         while at < small.len() {
-            let mut batch = Vec::new();
-            let mut bytes = 0u64;
+            let (mut batch, mut bytes) = (Vec::new(), 0u64);
             while at < small.len()
                 && batch.len() < PACK_FILES
                 && bytes + entries[small[at]].size <= CHUNK as u64
@@ -434,146 +473,158 @@ impl Link {
                 batch.push(small[at]);
                 at += 1;
             }
-            let list: Vec<String> = batch.iter().map(usize::to_string).collect();
-            let path = format!("/v1/pack?i={}&m={manifest}", list.join(","));
-            let mut tries = 0;
-            let answer = loop {
-                match self.request("GET", &path, None) {
-                    Ok(answer) => break answer,
-                    Err(e) if e == "stale" => return Err(e),
-                    Err(e) if tries < 4 => {
-                        tries += 1;
-                        report(&format!("sync: {e}; trying again ({tries})"));
-                        std::thread::sleep(Duration::from_secs(2 * tries));
-                    }
-                    Err(e) => return Err(format!("{e} (the sync resumes where it stopped)")),
-                }
-            };
-            let mut rest = answer.as_slice();
-            for &i in &batch {
-                let entry = &entries[i];
-                let damaged = || {
-                    format!(
-                        "{}: the file arrived damaged; it will be fetched again",
-                        entry.path
-                    )
-                };
-                if rest.len() < 4 {
-                    return Err(damaged());
-                }
-                let len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-                if len as u64 != entry.size || rest.len() < 4 + len {
-                    return Err(damaged());
-                }
-                let data = &rest[4..4 + len];
-                rest = &rest[4 + len..];
-                if hex(&sha256(&[data])) != entry.hash {
-                    return Err(damaged());
-                }
-                let target = root.join(&entry.path);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", entry.path))?;
-                }
-                std::fs::write(&target, data).map_err(|e| format!("{}: {e}", entry.path))?;
-                index.insert(entry.path.clone(), (entry.size, entry.hash.clone()));
-                pulled.fetched += 1;
-                pulled.fetched_bytes += entry.size;
-                pulled.changed.push(entry.path.clone());
-                done += entry.size;
-            }
-            write_index(&root.join(INDEX), &index);
-            if last_report.elapsed() >= Duration::from_secs(2) {
-                last_report = Instant::now();
-                let rate = done as f64 / 1048576.0 / started.elapsed().as_secs_f64().max(0.001);
-                report(&format!(
-                    "sync: {} of {} MB, {rate:.1} MB/s ({} small files so far)",
-                    done >> 20,
-                    need_bytes >> 20,
-                    pulled.fetched
-                ));
-            }
+            jobs.push_back(Job::Pack(batch));
         }
-        for &i in needed.iter().filter(|&&i| entries[i].size > SMALL) {
+        let large: Vec<usize> = needed
+            .iter()
+            .copied()
+            .filter(|&i| entries[i].size > SMALL)
+            .collect();
+        let mut already = 0u64;
+        for &i in &large {
             let entry = &entries[i];
             let target = root.join(&entry.path);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", entry.path))?;
             }
-            let part = PathBuf::from(format!("{}.part", target.display()));
-            // Resume a broken download at the last whole piece.
-            let have = std::fs::metadata(&part)
-                .map_or(0, |m| m.len())
-                .min(entry.size);
-            let mut offset = have / CHUNK as u64 * CHUNK as u64;
-            let mut hasher = Sha256::new();
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&part)
-                .map_err(|e| format!("{}: {e}", entry.path))?;
-            file.set_len(offset)
-                .map_err(|e| format!("{}: {e}", entry.path))?;
-            if offset > 0 {
-                let mut buf = vec![0u8; 1 << 20];
-                let mut left = offset;
-                while left > 0 {
-                    let n = file
-                        .read(&mut buf)
+            let part = part_path(&target);
+            // Pieces noted as arrived count only if the part file has its full size.
+            let have: std::collections::HashSet<u64> =
+                if std::fs::metadata(&part).is_ok_and(|m| m.len() == entry.size) {
+                    std::fs::read_to_string(chunks_path(&target))
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| l.trim().parse().ok())
+                        .collect()
+                } else {
+                    let _ = std::fs::remove_file(chunks_path(&target));
+                    let file =
+                        std::fs::File::create(&part).map_err(|e| format!("{}: {e}", entry.path))?;
+                    file.set_len(entry.size)
                         .map_err(|e| format!("{}: {e}", entry.path))?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                    left -= n as u64;
-                }
-                done += offset;
-            }
-            while offset < entry.size {
-                let want = (entry.size - offset).min(CHUNK as u64);
-                let path = format!("/v1/file?i={i}&o={offset}&n={want}&m={manifest}");
-                let mut tries = 0;
-                let piece = loop {
-                    match self.request("GET", &path, None) {
-                        Ok(piece) => break piece,
-                        Err(e) if e == "stale" => return Err(e),
-                        Err(e) if tries < 4 => {
-                            tries += 1;
-                            report(&format!("sync: {e}; trying again ({tries})"));
-                            std::thread::sleep(Duration::from_secs(2 * tries));
-                        }
-                        Err(e) => {
-                            return Err(format!("{e} (the download resumes at the next sync)"));
-                        }
-                    }
+                    Default::default()
                 };
-                if piece.len() as u64 != want {
-                    return Err(format!(
-                        "{}: a piece of {} bytes where {want} were asked",
-                        entry.path,
-                        piece.len()
-                    ));
+            let mut offset = 0;
+            while offset < entry.size {
+                let len = (entry.size - offset).min(CHUNK as u64);
+                if have.contains(&offset) {
+                    already += len;
+                } else {
+                    jobs.push_back(Job::Piece {
+                        file: i,
+                        offset,
+                        len,
+                    });
                 }
-                file.write_all(&piece)
-                    .map_err(|e| format!("{}: {e}", entry.path))?;
-                hasher.update(&piece);
-                offset += want;
-                done += want;
-                if last_report.elapsed() >= Duration::from_secs(2) {
-                    last_report = Instant::now();
-                    let rate = done as f64 / 1048576.0 / started.elapsed().as_secs_f64().max(0.001);
+                offset += len;
+            }
+        }
+        if already > 0 {
+            report(&format!(
+                "sync: {} MB of the large files are already here from an earlier sync",
+                already >> 20
+            ));
+        }
+
+        let shared = Shared {
+            jobs: std::sync::Mutex::new(jobs),
+            index: std::sync::Mutex::new(index),
+            changed: std::sync::Mutex::new(Vec::new()),
+            error: std::sync::Mutex::new(None),
+            stale: std::sync::atomic::AtomicBool::new(false),
+            bytes: (0..connections)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            files: std::sync::atomic::AtomicU64::new(0),
+            active: std::sync::atomic::AtomicUsize::new(connections),
+        };
+        let started = Instant::now();
+        let to_fetch = need_bytes - already;
+        std::thread::scope(|scope| {
+            for n in 0..connections {
+                let mut link = self.fork();
+                let shared = &shared;
+                scope.spawn(move || {
+                    link.work(root, manifest, entries, n, shared);
+                    shared
+                        .active
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            // Progress while they work.
+            let mut last = (Instant::now(), 0u64);
+            while shared.active.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_millis(250));
+                if last.0.elapsed() >= Duration::from_secs(2) {
+                    let done = shared.total();
+                    let now_rate =
+                        (done - last.1) as f64 / 1048576.0 / last.0.elapsed().as_secs_f64();
+                    let left = to_fetch.saturating_sub(done) as f64 / 1048576.0;
                     report(&format!(
-                        "sync: {} of {} MB, {rate:.1} MB/s: {}",
+                        "sync: {} of {} MB, {now_rate:.2} MB/s now ({:.2} average, {} connections working){}",
                         done >> 20,
-                        need_bytes >> 20,
-                        entry.path
+                        to_fetch >> 20,
+                        done as f64 / 1048576.0 / started.elapsed().as_secs_f64().max(0.001),
+                        shared.active.load(std::sync::atomic::Ordering::SeqCst),
+                        if now_rate > 0.01 {
+                            format!(", about {:.0} min left", left / now_rate / 60.0)
+                        } else {
+                            String::new()
+                        }
                     ));
+                    last = (Instant::now(), done);
+                    write_index(
+                        &root.join(INDEX),
+                        &shared.index.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
                 }
             }
-            drop(file);
-            if hex(&hasher.finalize()) != entry.hash {
+        });
+        let mut index = shared.index.into_inner().unwrap_or_else(|e| e.into_inner());
+        pulled.fetched += shared.files.load(std::sync::atomic::Ordering::SeqCst) as usize;
+        pulled.fetched_bytes += shared
+            .bytes
+            .iter()
+            .map(|b| b.load(std::sync::atomic::Ordering::SeqCst))
+            .sum::<u64>();
+        pulled.changed.extend(
+            shared
+                .changed
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        pulled.per_connection = shared
+            .bytes
+            .iter()
+            .map(|b| b.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        write_index(&root.join(INDEX), &index);
+        if shared.stale.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("stale".into());
+        }
+        let left = shared
+            .jobs
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        if left > 0 {
+            let why = shared
+                .error
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|| "the link broke".into());
+            return Err(format!(
+                "{why} ({left} pieces still to fetch; the sync resumes where it stopped)"
+            ));
+        }
+        // Every piece of every large file is here: check each whole file, then give it its name.
+        for &i in &large {
+            let entry = &entries[i];
+            let target = root.join(&entry.path);
+            let part = part_path(&target);
+            if hash_file(&part).map_err(|e| format!("{}: {e}", entry.path))? != entry.hash {
                 let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(chunks_path(&target));
                 return Err(format!(
                     "{}: the file arrived damaged (hash differs); it will be fetched again",
                     entry.path
@@ -581,14 +632,155 @@ impl Link {
             }
             let _ = std::fs::remove_file(&target);
             std::fs::rename(&part, &target).map_err(|e| format!("{}: {e}", entry.path))?;
+            let _ = std::fs::remove_file(chunks_path(&target));
             index.insert(entry.path.clone(), (entry.size, entry.hash.clone()));
-            write_index(&root.join(INDEX), &index);
             pulled.fetched += 1;
-            pulled.fetched_bytes += entry.size;
             pulled.changed.push(entry.path.clone());
         }
         write_index(&root.join(INDEX), &index);
         Ok(())
+    }
+
+    /// One connection's share of a pull: takes jobs until none are left, the manifest turns
+    /// out stale, or this connection has failed too often in a row (its job goes back for the
+    /// others).
+    fn work(&mut self, root: &Path, manifest: &str, entries: &[Entry], n: usize, shared: &Shared) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut failures = 0u64;
+        loop {
+            if shared.stale.load(SeqCst) {
+                return;
+            }
+            let Some(job) = shared
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            else {
+                return;
+            };
+            match self.run(root, manifest, entries, &job, shared) {
+                Ok(bytes) => {
+                    failures = 0;
+                    shared.bytes[n].fetch_add(bytes, SeqCst);
+                }
+                Err(e) => {
+                    shared
+                        .jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(job);
+                    if e == "stale" {
+                        shared.stale.store(true, SeqCst);
+                        return;
+                    }
+                    *shared.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    failures += 1;
+                    if failures >= 6 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs((2 * failures).min(10)));
+                }
+            }
+        }
+    }
+
+    /// Fetches and stores one job. Returns the bytes it brought.
+    fn run(
+        &mut self,
+        root: &Path,
+        manifest: &str,
+        entries: &[Entry],
+        job: &Job,
+        shared: &Shared,
+    ) -> Result<u64, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match job {
+            Job::Pack(batch) => {
+                let list: Vec<String> = batch.iter().map(usize::to_string).collect();
+                let answer = self.request(
+                    "GET",
+                    &format!("/v1/pack?i={}&m={manifest}", list.join(",")),
+                    None,
+                )?;
+                let mut rest = answer.as_slice();
+                let mut bytes = 0;
+                for &i in batch {
+                    let entry = &entries[i];
+                    let damaged = || {
+                        format!(
+                            "{}: the file arrived damaged; it will be fetched again",
+                            entry.path
+                        )
+                    };
+                    if rest.len() < 4 {
+                        return Err(damaged());
+                    }
+                    let len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+                    if len as u64 != entry.size || rest.len() < 4 + len {
+                        return Err(damaged());
+                    }
+                    let data = &rest[4..4 + len];
+                    rest = &rest[4 + len..];
+                    if hex(&sha256(&[data])) != entry.hash {
+                        return Err(damaged());
+                    }
+                    let target = root.join(&entry.path);
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("{}: {e}", entry.path))?;
+                    }
+                    std::fs::write(&target, data).map_err(|e| format!("{}: {e}", entry.path))?;
+                    shared
+                        .index
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(entry.path.clone(), (entry.size, entry.hash.clone()));
+                    shared
+                        .changed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(entry.path.clone());
+                    shared.files.fetch_add(1, SeqCst);
+                    bytes += entry.size;
+                }
+                Ok(bytes)
+            }
+            Job::Piece { file, offset, len } => {
+                use std::io::Seek;
+                let entry = &entries[*file];
+                let piece = self.request(
+                    "GET",
+                    &format!("/v1/file?i={file}&o={offset}&n={len}&m={manifest}"),
+                    None,
+                )?;
+                if piece.len() as u64 != *len {
+                    return Err(format!(
+                        "{}: a piece of {} bytes where {len} were asked",
+                        entry.path,
+                        piece.len()
+                    ));
+                }
+                let target = root.join(&entry.path);
+                let io = |e: std::io::Error| format!("{}: {e}", entry.path);
+                let mut part = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(part_path(&target))
+                    .map_err(io)?;
+                part.seek(std::io::SeekFrom::Start(*offset)).map_err(io)?;
+                part.write_all(&piece).map_err(io)?;
+                drop(part);
+                // Noted only once the bytes are written: one short line, appended in one write.
+                let mut note = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(chunks_path(&target))
+                    .map_err(io)?;
+                note.write_all(format!("{offset}\n").as_bytes())
+                    .map_err(io)?;
+                Ok(*len)
+            }
+        }
     }
 
     /// Sends `[from, end)` of `file` to the PC as `name` of this run. Returns the new offset.
@@ -699,6 +891,48 @@ impl Link {
         );
         Ok((files, bytes))
     }
+}
+
+/// One unit of a pull's work.
+enum Job {
+    /// Small files, many to a request (manifest lines).
+    Pack(Vec<usize>),
+    /// One piece of a large file.
+    Piece { file: usize, offset: u64, len: u64 },
+}
+
+/// What the connections of one pull share.
+struct Shared {
+    jobs: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    index: std::sync::Mutex<HashMap<String, (u64, String)>>,
+    changed: std::sync::Mutex<Vec<String>>,
+    /// The last error any connection saw, for the message if the pull does not finish.
+    error: std::sync::Mutex<Option<String>>,
+    stale: std::sync::atomic::AtomicBool,
+    /// Bytes fetched, per connection.
+    bytes: Vec<std::sync::atomic::AtomicU64>,
+    /// Small files completed.
+    files: std::sync::atomic::AtomicU64,
+    /// Connections still working.
+    active: std::sync::atomic::AtomicUsize,
+}
+
+impl Shared {
+    fn total(&self) -> u64 {
+        self.bytes
+            .iter()
+            .map(|b| b.load(std::sync::atomic::Ordering::SeqCst))
+            .sum()
+    }
+}
+
+/// Where a large file is assembled, and where its arrived pieces are noted.
+fn part_path(target: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.part", target.display()))
+}
+
+fn chunks_path(target: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.part.chunks", target.display()))
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {

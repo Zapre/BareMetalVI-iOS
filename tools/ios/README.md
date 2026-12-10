@@ -105,7 +105,7 @@ The text field under the buttons is the PC's address on the private network (def
 Return saves it to `Documents/server.txt` and syncs).
 
 While the link is up, an uploader sends the log (only what was added), `runtime-seeds.txt` and new
-shader misses to the PC every 5 seconds. A run that iOS kills has therefore already delivered all
+shader misses to the PC every 3 seconds, on a connection of its own. A run that iOS kills has therefore already delivered all
 but its last seconds, and the rest goes at the next launch. Every log line is written to the file
 at once; `Documents/logs/state.txt` names the stage in progress.
 
@@ -148,9 +148,19 @@ D:\port\ios\transfer\serve.cmd                            (the server, as it is 
   key derived from the same file, bound to the request it belongs to), on top of the private
   network's own encryption.
 - **Down:** the server offers one tree in the layout of the app's Documents (`--map NAME=DIR`,
-  `--file NAME=PATH`). The app takes the list (path, size, SHA-256), fetches what it lacks in 4 MiB
-  pieces, resumes a broken file at the last whole piece, and checks every file's hash. Files already
-  there with the right hash (from the bundle, say) are not fetched again.
+  `--file NAME=PATH`). The app takes the list (path, size, SHA-256) and fetches what it lacks over
+  several connections at once (16; `BAREMETAL_SYNC_CONNECTIONS` in `baremetal.env` changes it),
+  each kept open: small files many to a request, large files in 4 MiB pieces that any connection
+  takes in any order. A large file is assembled in `<name>.part` with the arrived pieces noted in
+  `<name>.part.chunks`, so an interrupted sync fetches only the rest; every file's hash is checked
+  before it gets its name. Files already there with the right content are not fetched, wherever
+  they came from (the bundle, a zip the owner unpacked into the app's folder): the comparison is
+  by hash, and `.sync-index` only remembers what was already hashed.
+  Why several connections: the first run on the phone (2026-12-10) carried a steady 0.1 MB/s on one
+  connection over a 191 ms path with some loss, while this PC's uplink is 5.3 MB/s; a single TCP
+  stream is the limit there and the total grows with the number of streams. A bulk mode (one
+  archive per folder) would add nothing to this: the pieces and packs already are that, without a
+  second copy of the data on the PC.
 - **Up:** `D:\port\ios\device-logs\<build>\<launch time>\` gets `logs/`, `runtime-seeds.txt` and
   `library-cache/missing/` (`prebake --misses` reads that folder's parent as a cache).
 - **Test without a phone:** `cargo run -p baremetal-ios --example sync_cli -- <key file> <host> <folder>
