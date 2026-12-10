@@ -298,13 +298,13 @@ fn start_stage(stage: Stage) {
             let boot_next = match stage {
                 Stage::Launch => {
                     sync();
-                    checks(layer)
+                    checks(layer, false)
                 }
                 Stage::Sync => {
                     sync();
                     false
                 }
-                Stage::Checks => checks(layer),
+                Stage::Checks => checks(layer, true),
                 Stage::Boot => true,
             };
             if boot_next {
@@ -451,7 +451,7 @@ fn start_uploader() {
 
 /// The checks stage. Returns whether to go on to boot (everything passed and `Documents/autoboot`
 /// exists).
-fn checks(layer: *mut AnyObject) -> bool {
+fn checks(layer: *mut AnyObject, by_hand: bool) -> bool {
     crate::log::stage_begin("checks");
     crate::data::install_bundle_data();
     crate::data::inventory();
@@ -490,8 +490,12 @@ fn checks(layer: *mut AnyObject) -> bool {
     {
         failed += 1;
     }
-    if !booted {
+    // Last, and only when Checks was tapped: a fault in a lifted variant ends the app, and in the
+    // checks a launch runs by itself that would be at every start. Never on the way to a boot.
+    if by_hand && !booted {
         failed += crate::lift::bench();
+    } else if !booted && crate::lift::bench_present() {
+        logln!("lift bench: in the bundle; it runs when 'Checks' is tapped, not at launch");
     }
     let autoboot = crate::data::documents().join("autoboot").exists();
     let outcome = if failed == 0 {

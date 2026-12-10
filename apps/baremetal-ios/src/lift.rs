@@ -52,18 +52,22 @@ mod check;
 #[path = "../../../tools/lift-win/bench/lift_bench.rs"]
 mod lift_bench;
 
-/// Runs the lift bench if its libraries are in the bundle. Returns the number of variants with a
-/// mismatch or a load error. A fault inside lifted code ends the app: this is the last check.
-pub fn bench() -> u32 {
-    let dir = crate::data::frameworks();
-    let present = std::fs::read_dir(&dir).is_ok_and(|entries| {
+/// Whether the bench's libraries are in the bundle.
+pub fn bench_present() -> bool {
+    std::fs::read_dir(crate::data::frameworks()).is_ok_and(|entries| {
         entries
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("libbench_"))
-    });
-    if !present {
+    })
+}
+
+/// Runs the lift bench if its libraries are in the bundle. Returns the number of variants with a
+/// mismatch or a load error. A fault inside lifted code ends the app: this is the last check.
+pub fn bench() -> u32 {
+    if !bench_present() {
         return 0;
     }
+    let dir = crate::data::frameworks();
     logln!(
         "--- lift bench (the lifter's variants against x86-64 results; a fault here ends the app) ---"
     );

@@ -32,7 +32,9 @@ mod os {
     unsafe extern "C" {
         fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
         fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        #[cfg(not(target_vendor = "apple"))]
         fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        #[cfg(not(target_vendor = "apple"))]
         fn munmap(addr: *mut c_void, len: usize) -> i32;
         fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> i32;
     }
@@ -42,7 +44,24 @@ mod os {
     pub unsafe fn symbol(lib: *mut c_void, name: &CString) -> *mut c_void {
         unsafe { dlsym(lib, name.as_ptr()) }
     }
+    #[cfg(target_vendor = "apple")]
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_allocate(task: u32, addr: *mut u64, size: u64, flags: i32) -> i32;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    }
+    /// Zeroed memory at exactly `addr`: an address in use is refused, never replaced. An iPhone ignores `mmap`'s
+    /// address hint, so on Apple systems the address is asked for as fixed (`VM_FLAGS_FIXED`, 0, without the
+    /// overwrite flag: the call fails where anything is mapped).
+    #[cfg(target_vendor = "apple")]
+    pub unsafe fn alloc_at(addr: usize, len: usize, writable: bool) -> bool {
+        let mut at = addr as u64;
+        // SAFETY: a fresh allocation in this task at an address this file owns; refused if anything is there.
+        let made = unsafe { mach_vm_allocate(mach_task_self_, &mut at, len as u64, 0) } == 0 && at == addr as u64;
+        made && (writable || unsafe { mprotect(addr as *mut c_void, len, 0x1) } == 0)
+    }
     /// Zeroed memory at exactly `addr` (no MAP_FIXED: an address in use is refused, never replaced).
+    #[cfg(not(target_vendor = "apple"))]
     pub unsafe fn alloc_at(addr: usize, len: usize, writable: bool) -> bool {
         let p = unsafe { mmap(addr as *mut c_void, len, if writable { 0x1 | 0x2 } else { 0x1 }, 0x0002 | 0x1000, -1, 0) };
         if p as usize == addr {
