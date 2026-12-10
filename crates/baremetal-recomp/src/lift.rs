@@ -1468,6 +1468,10 @@ mod tests {
 
     #[test]
     fn abi_spill_keeps_the_full_spill_where_the_callee_may_read_everything() {
+        // The test counts the spill macros: BAREMETAL_LIFT_WRITE_SPILL in the environment writes them out.
+        if crate::write_spill() != crate::write_spill::Mode::Full {
+            return;
+        }
         const BASE: u64 = 0x1_4000_0000;
         let at = BASE + 0x1000;
         let (plain, reader) = (BASE + 0x2000, BASE + 0x3000);

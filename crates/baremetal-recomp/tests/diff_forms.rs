@@ -664,11 +664,6 @@ int main(void) {
 "#,
     )
     .unwrap();
-    run(Command::new("clang")
-        .args(["-arch", "arm64", "-O2", "-w", "-I"])
-        .arg(&dir)
-        .arg(dir.join("probe.c"))
-        .arg("-o")
-        .arg(dir.join("probe")));
+    cc_lifted(&dir, "probe", &["probe.c"], &[]);
     assert_eq!(run(&mut Command::new(dir.join("probe"))).trim(), "2 17 5 1");
 }
