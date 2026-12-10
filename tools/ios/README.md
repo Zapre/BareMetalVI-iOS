@@ -228,6 +228,6 @@ is for the owner's phone only.
   phone's wired memory and the count of warnings, once a second (`status.rs`).
 - **The log view while a title runs** shows the last lines only, every 3 s: drawing the whole text for every line
   cost 8 % of the samples in a CPU report. The file and the PC still get every line.
-- **Lift bench.** `--lift` may be given twice: with `D:\portmvi-liftench\dist` as the second folder the
+- **Lift bench.** `--lift` may be given twice: with `D:\port\bmvi-lift\bench\dist` as the second folder the
   bundle carries the lifter's `libbench_*.dylib` variants (46 MB), and Checks runs them last
   (`tools/lift-win/bench/lift_bench.rs`): each against x86-64 results, with its time. Without them Checks skips it.
