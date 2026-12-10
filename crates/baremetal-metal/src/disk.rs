@@ -223,6 +223,49 @@ pub fn write(dir: &Path, key: &str, payload: &[u8]) {
     }
 }
 
+/// Stores `file`, a cache file as [`write`] makes it and another host made it, under `key` if
+/// it is whole (the magic and the sum of its payload) and `key` is a library's name. `false`
+/// if it is not, or could not be written.
+pub fn store_file(dir: &Path, key: &str, file: &[u8]) -> bool {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let whole = file
+        .strip_prefix(MAGIC.as_slice())
+        .and_then(|rest| rest.split_at_checked(32))
+        .is_some_and(|(sum, payload)| blake3::hash(payload).as_bytes() == sum);
+    if !whole || !is_library_name(key) {
+        return false;
+    }
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{key}.{}-f{n}.tmp", std::process::id()));
+    let stored = std::fs::write(&tmp, file).and_then(|()| std::fs::rename(&tmp, dir.join(key))).is_ok();
+    if !stored {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    stored
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_from_another_host_is_stored_only_if_it_is_whole() {
+    let dir = std::env::temp_dir().join(format!("baremetal-store-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = "ab".repeat(32);
+    write(&dir, &key, b"a library");
+    let file = std::fs::read(dir.join(&key)).unwrap();
+    let other = "cd".repeat(32);
+    assert!(store_file(&dir, &other, &file));
+    assert_eq!(read(&dir, &other).as_deref(), Some(&b"a library"[..]));
+    // Cut short, changed, or under a name that is no library's: nothing is written.
+    let third = "ef".repeat(32);
+    assert!(!store_file(&dir, &third, &file[..file.len() - 1]));
+    let mut changed = file.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(!store_file(&dir, &third, &changed));
+    assert!(!store_file(&dir, "../outside", &file));
+    assert!(!dir.join(&third).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn is_library_name(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }

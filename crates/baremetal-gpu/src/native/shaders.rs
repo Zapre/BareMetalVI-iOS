@@ -479,6 +479,12 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
 pub struct Libraries<B: GraphicsBackend> {
     compute: HashMap<[u8; 32], Pipe<B>>,
     render: HashMap<[u8; 32], Pipe<B>>,
+    /// The pipelines put off for a library asked for from the PC (`why::PUT_OFF_FETCH`), kept
+    /// here as put off so that their draws do not each ask again, and `arrivals` as it was when
+    /// the last was: they are forgotten, and so made again, when a library has come since.
+    waiting_compute: Vec<[u8; 32]>,
+    waiting_render: Vec<[u8; 32]>,
+    arrivals: u64,
 }
 
 impl<B: GraphicsBackend> Default for Libraries<B> {
@@ -486,6 +492,9 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
         Libraries {
             compute: HashMap::new(),
             render: HashMap::new(),
+            waiting_compute: Vec::new(),
+            waiting_render: Vec::new(),
+            arrivals: 0,
         }
     }
 }
@@ -501,12 +510,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return Pipe::Refused(why::UNSUPPORTED);
         }
         let key = compute_key(shader);
+        self.retry_fetched();
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
             return p.clone();
         }
         let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
+        if matches!(made, Pipe::Refused(w) if w == why::PUT_OFF_FETCH) {
+            self.libraries.waiting_compute.push(key);
+        }
         #[cfg(target_vendor = "apple")]
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
@@ -539,6 +552,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     binding: Some(binding),
                 }))
             }
+            Err(e) if e.contains(baremetal_backend::backend::LIBRARY_PENDING) => Pipe::Refused(why::PUT_OFF_FETCH),
             Err(e) => {
                 #[cfg(target_vendor = "apple")]
                 self.compile_failed(name, &e);
@@ -628,12 +642,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // The arguments are part of the pipeline's binding.
         h.update(format!("{:?}{:?}", vs.user_data, ps.map(|p| &p.user_data)).as_bytes());
         let key = *h.finalize().as_bytes();
+        self.retry_fetched();
         if let Some(p) = self.libraries.render.get(&key) {
             self.shaders.cached += 1;
             return p.clone();
         }
         let put_off = self.shaders.put_off;
         let made = self.make_render(vs, more, ps, graphics, name);
+        if matches!(made, Pipe::Refused(w) if w == why::PUT_OFF_FETCH) {
+            self.libraries.waiting_render.push(key);
+        }
         #[cfg(target_vendor = "apple")]
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
@@ -642,6 +660,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.libraries.render.insert(key, made.clone());
         }
         made
+    }
+
+    /// Forgets the pipelines put off for a library asked for from the PC once a library has
+    /// come (or was given up) since they were: their next use makes them, or puts them off again
+    /// for one still on its way.
+    fn retry_fetched(&mut self) {
+        #[cfg(target_vendor = "apple")]
+        let arrivals = baremetal_metal::live_source::arrivals();
+        #[cfg(not(target_vendor = "apple"))]
+        let arrivals = 0;
+        let l = &mut self.libraries;
+        if arrivals == l.arrivals || (l.waiting_compute.is_empty() && l.waiting_render.is_empty()) {
+            l.arrivals = arrivals;
+            return;
+        }
+        l.arrivals = arrivals;
+        for key in l.waiting_compute.drain(..) {
+            l.compute.remove(&key);
+        }
+        for key in l.waiting_render.drain(..) {
+            l.render.remove(&key);
+        }
     }
 
     /// A pipeline Metal is still compiling: no pipeline this time, and the caller caches nothing.
@@ -793,6 +833,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     ..vs_binding
                 })))
             }
+            Err(e) if e.contains(baremetal_backend::backend::LIBRARY_PENDING) => Pipe::Refused(why::PUT_OFF_FETCH),
             Err(e) => {
                 #[cfg(target_vendor = "apple")]
                 self.compile_failed(name, &e);

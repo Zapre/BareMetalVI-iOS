@@ -7,7 +7,7 @@
 //! cargo run --release -p baremetal-metal --example prebake -- <containers> --converter <library> --out <cache folder>
 //!     [--family 1010] [--ios 26] [--id TEXT] [-j N] [--limit N] [--dual] [--rect]
 //! cargo run --release -p baremetal-metal --example prebake -- <containers> --pairs <log> --converter <library> --out <cache folder>
-//! cargo run --release -p baremetal-metal --example prebake -- --misses <cache folder> --converter <library>
+//! cargo run --release -p baremetal-metal --example prebake -- --misses <cache folder> --converter <library> [--only <key>]
 //! cargo run --release -p baremetal-metal --example prebake -- --dxil <folder> --converter <library> --out <cache folder>
 //! ```
 //!
@@ -15,6 +15,9 @@
 //! or one file of containers, each behind its 32-bit length, after an 8-byte tag. `--misses`:
 //! the conversions a phone asked for and did not find (`<cache folder>/missing`, written by
 //! `prebuilt::note_miss`); each is converted into the same folder as the phone described it.
+//! `--only <key>`: just the record of that name, for a phone that waits for the answer
+//! (`baremetal_metal::live_source`): exit code 0 when `<cache folder>/<key>` is there, 3 when the
+//! converter refuses it, 2 when there is no such record; the last line printed says why.
 //! `--dxil`: a folder of DXIL containers that need no translation (the GPU tests' fixtures,
 //! `tests/fixtures`): each is converted with no root layout, and those named `*_ms*` and `*_as`
 //! also as the mesh and amplification programs the mesh tests ask for; where the folder is the
@@ -180,6 +183,7 @@ mod run {
         let mut args = std::env::args().skip(1);
         let (mut input, mut converter, mut out, mut misses, mut dxil) = (None, None, None, None, None);
         let (mut pairs, mut wanted): (Option<PathBuf>, Option<PathBuf>) = (None, None);
+        let mut only: Option<String> = None;
         let mut rect = false;
         let (mut family, mut ios, mut jobs, mut limit, mut dual) = (1010u32, 26u32, 4usize, usize::MAX, false);
         let mut id = "Metal Shader Converter 4.0.3 for Windows, prebaked".to_owned();
@@ -189,6 +193,7 @@ mod run {
                 "--converter" => converter = Some(value()),
                 "--out" => out = Some(PathBuf::from(value())),
                 "--misses" => misses = Some(PathBuf::from(value())),
+                "--only" => only = Some(value()),
                 "--dxil" => dxil = Some(PathBuf::from(value())),
                 "--pairs" => pairs = Some(PathBuf::from(value())),
                 "--match" => wanted = Some(PathBuf::from(value())),
@@ -211,7 +216,44 @@ mod run {
             let manifest = Manifest::read(&dir).unwrap_or_else(|| panic!("no {} in {}", prebuilt::MANIFEST, dir.display()));
             let msc = Msc::open_for_ios(&converter, &manifest.id, manifest.family, manifest.ios).unwrap_or_else(|e| panic!("{e}"));
             baremetal_metal::disk::use_dir(dir.clone());
-            let files = prebuilt::misses(&dir);
+            let mut files = prebuilt::misses(&dir);
+            // One record, for a phone that waits for it (`baremetal_metal::live_source`): the
+            // exit code says what became of it, the last line why.
+            if let Some(key) = &only {
+                if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    println!("refused: {key:?} is not a library's name");
+                    std::process::exit(2);
+                }
+                files.retain(|f| f.file_stem().is_some_and(|s| s.to_string_lossy() == *key));
+                let made = dir.join(key).is_file();
+                let outcome = match files.first().map(|f| (f, prebuilt::read_miss(f))) {
+                    // Converted before (the record is deleted when it is): nothing to do.
+                    None if made => Ok(()),
+                    None => Err((2, "no record of that name under missing".to_owned())),
+                    Some((_, None)) => Err((3, "an unreadable record".to_owned())),
+                    Some((file, Some(miss))) => match catch_unwind(AssertUnwindSafe(|| convert(&msc, &miss.dxil, miss.layout.as_ref(), miss.mesh, miss.dual_source))) {
+                        Ok(Ok(_)) if dir.join(key).is_file() => {
+                            let _ = std::fs::remove_file(file);
+                            let _ = std::fs::remove_file(file.with_extension("dxil"));
+                            Ok(())
+                        }
+                        // The phone made the name from another converter id, family or version.
+                        Ok(Ok(_)) => Err((3, "converted, but under another name than the one asked for (the manifest here is not the phone's)".to_owned())),
+                        Ok(Err(e)) => Err((3, reason(&e))),
+                        Err(_) => Err((3, "the converter panicked".to_owned())),
+                    },
+                };
+                match outcome {
+                    Ok(()) => {
+                        println!("converted: {key}");
+                        return;
+                    }
+                    Err((code, why)) => {
+                        println!("refused: {why}");
+                        std::process::exit(code);
+                    }
+                }
+            }
             let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
             let failed: Mutex<BTreeMap<String, usize>> = Mutex::default();
             std::thread::scope(|s| {

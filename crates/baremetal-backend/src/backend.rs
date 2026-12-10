@@ -340,6 +340,11 @@ pub fn pool_piece(len: usize, most: usize, off: usize, size: usize) -> Option<(u
     (off >= start).then_some((start, len - start))
 }
 
+/// In the message of a conversion that failed only because its library is not here yet and was
+/// asked for (a host that reads conversions made elsewhere, `baremetal_metal::live_source`): the
+/// pipeline is put off, not refused, and made at a later use.
+pub const LIBRARY_PENDING: &str = "its library was asked for from the PC";
+
 /// The window of a pool of `len` bytes to wrap so that `[off, off + size)` of it is shown, as
 /// `(start, length)`, where pools are wrapped a window at a time (`window` bytes, a power of
 /// two; 0: whole pools). A GPU keeps a whole buffer in memory while a command uses any byte of

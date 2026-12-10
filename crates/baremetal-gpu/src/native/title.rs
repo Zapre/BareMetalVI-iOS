@@ -203,6 +203,7 @@ pub enum Pipe<B: GraphicsBackend> {
 pub mod why {
     pub const PUT_OFF_TRANSLATION: &str = "put off until its shaders are translated (the frame's pipeline budget is spent)";
     pub const PUT_OFF_COMPILE: &str = "put off until Metal has compiled its pipeline";
+    pub const PUT_OFF_FETCH: &str = "put off until the PC has converted its shaders (not in the prebuilt library cache; asked for)";
     pub const NO_SHADERS: &str = "the title pipeline has no shaders the host registered";
     pub const TRANSLATION: &str = "the translator refused a shader (logged as \"translation: ...\")";
     pub const UNSUPPORTED: &str = "a translated shader needs what the host does not support (logged with the pipeline)";

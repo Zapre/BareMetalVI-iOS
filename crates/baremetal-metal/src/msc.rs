@@ -406,6 +406,30 @@ unsafe impl Sync for Msc {}
 /// [`ConvError::code`] of a library a converter-less host ([`Msc::prebuilt`]) does not find.
 pub const NOT_PREBUILT: u32 = u32::MAX - 1;
 
+/// The refusal of a conversion that is not in the prebuilt library cache, by what asking a live
+/// source for it came to ([`crate::live_source`]): with [`crate::live_source::PENDING`] in its
+/// message while the library is on its way.
+fn not_prebuilt(asked: crate::live_source::Asked) -> ConvError {
+    use crate::live_source::Asked;
+    let msg = match asked {
+        Asked::NoSource => "not in the prebuilt library cache (no converter on this host)".to_owned(),
+        Asked::Pending => format!("not in the prebuilt library cache yet: {}", crate::live_source::PENDING),
+        Asked::GivenUp(why) => format!("not in the prebuilt library cache, and {why}"),
+    };
+    ConvError { code: NOT_PREBUILT, msg }
+}
+
+#[cfg(test)]
+#[test]
+fn a_library_on_its_way_is_told_apart_from_one_that_will_not_come() {
+    use crate::live_source::{Asked, PENDING};
+    assert!(not_prebuilt(Asked::Pending).msg.contains(PENDING));
+    for asked in [Asked::NoSource, Asked::GivenUp("the PC could not convert it: x".into())] {
+        let e = not_prebuilt(asked);
+        assert!(!e.msg.contains(PENDING) && e.code == NOT_PREBUILT, "{}", e.msg);
+    }
+}
+
 /// A converter failure: the `IRError` code and the converter's own message.
 #[derive(Debug)]
 pub struct ConvError {
@@ -755,6 +779,7 @@ impl Msc {
         }
         if self.h.is_null() {
             crate::prebuilt::note_miss(dir, &key, dxil, layout, dual_source, false);
+            return Err(not_prebuilt(crate::live_source::ask(dir, &key, dxil, || crate::prebuilt::describe(layout, dual_source, false))));
         }
         let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target())?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
@@ -801,6 +826,7 @@ impl Msc {
             && let Some(dir) = crate::disk::dir()
         {
             crate::prebuilt::note_miss(dir, &key, dxil, layout, false, true);
+            return Err(not_prebuilt(crate::live_source::ask(dir, &key, dxil, || crate::prebuilt::describe(layout, false, true))));
         }
         let mut reflection = None;
         let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection), self.applied_target())?;

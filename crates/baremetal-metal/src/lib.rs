@@ -38,6 +38,7 @@ mod dl;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod msc;
 pub mod prebuilt;
+pub mod live_source;
 // The test files name this crate as cargo's test executables do.
 #[cfg(all(target_vendor = "apple", feature = "selftest"))]
 extern crate self as baremetal_metal;

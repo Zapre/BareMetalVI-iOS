@@ -104,7 +104,7 @@ pub struct Miss {
     pub mesh: bool,
 }
 
-fn describe(layout: Option<&RootLayout>, dual_source: bool, mesh: bool) -> String {
+pub(crate) fn describe(layout: Option<&RootLayout>, dual_source: bool, mesh: bool) -> String {
     let mut text = format!("v1 dual={} mesh={}\n", u8::from(dual_source), u8::from(mesh));
     let Some(l) = layout else {
         text.push_str("none\n");

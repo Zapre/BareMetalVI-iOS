@@ -24,7 +24,7 @@ impl Skip {
     pub(super) fn from_reason(reason: &str) -> Self {
         match reason {
             why::PUT_OFF_TRANSLATION => Self::TranslationPending,
-            why::PUT_OFF_COMPILE => Self::CompilePending,
+            why::PUT_OFF_COMPILE | why::PUT_OFF_FETCH => Self::CompilePending,
             _ => Self::Refused,
         }
     }
