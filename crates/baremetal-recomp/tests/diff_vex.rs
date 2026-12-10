@@ -6,7 +6,7 @@
 //! from its inputs (`out+128` A, `out+160` B, `out+192` C) and loads them into
 //! ymm1, ymm2, ymm3 (ymm0 and ymm4 get C, so 128-bit forms also prove the upper
 //! half is zeroed). The result ymm0 goes to `out+64`, ymm4 to `out+96`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 #![allow(unused_variables)]
 
 #[macro_use]

@@ -216,7 +216,8 @@ static void show(const char *n, const u8 *o) {
 }
 int main(int argc, char **argv) {
   (void)argc; setvbuf(stdout, 0, _IOLBF, 0); load_image(argv[1]);
-  u8 out[1024];
+  /* 64-aligned: the ymm forms of vmovaps/vmovapd/vmovdqa fault on a real CPU otherwise (Rosetta 2 does not check). */
+  _Alignas(64) u8 out[1024];
   int sel = argc > 2 ? atoi(argv[2]) : -1; /* only call number `sel` (to find the one that crashes) */
   int calln;
   for (int it = 0; it < 300; it++) {
@@ -269,22 +270,7 @@ pub struct Line {
 pub fn run_arm_only(label: &str, cases: Vec<Case>) -> Vec<Line> {
     let (dir, _) = prepare(label, &cases, 0);
     write_runtime(&dir);
-    run(Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-O2",
-            "-ffp-contract=off",
-            "-Wno-unused",
-            "-DLIFTED",
-            "-I",
-        ])
-        .arg(&dir)
-        .arg(dir.join("driver.c"))
-        .arg(dir.join("unit.c"))
-        .arg(dir.join("rt_host.c"))
-        .arg("-o")
-        .arg(dir.join("drv_arm")));
+    cc_lifted(&dir, "drv_arm", &["driver.c", "unit.c", "rt_host.c"], &[]);
     let out = run(Command::new(dir.join("drv_arm"))
         .arg("image.bin")
         .current_dir(&dir));

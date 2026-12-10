@@ -376,6 +376,32 @@ CRY static inline X128 h_vpclmulqdq(X128 a, X128 b, int m) {
   poly128_t p = vmull_p64((poly64_t)a.q[m & 1], (poly64_t)b.q[(m >> 4) & 1]);
   X128 r; memcpy(&r, &p, 16); return r;
 }
+#elif defined(__x86_64__)
+/* An x86-64 build of lifted code (the differential tests on a PC: tests/win-compat/README.md) uses the
+ * instructions themselves. No shipped build takes this branch. */
+#include <immintrin.h>
+#define CRY __attribute__((target("aes,pclmul,sse4.1")))
+CRY static inline __m128i x2v(X128 x) { return _mm_loadu_si128((const __m128i *)&x); }
+CRY static inline X128 v2x(__m128i v) { X128 r; _mm_storeu_si128((__m128i *)&r, v); return r; }
+CRY static inline X128 h_vaesenc(X128 s, X128 k) { return v2x(_mm_aesenc_si128(x2v(s), x2v(k))); }
+CRY static inline X128 h_vaesenclast(X128 s, X128 k) { return v2x(_mm_aesenclast_si128(x2v(s), x2v(k))); }
+CRY static inline X128 h_vaesdec(X128 s, X128 k) { return v2x(_mm_aesdec_si128(x2v(s), x2v(k))); }
+CRY static inline X128 h_vaesdeclast(X128 s, X128 k) { return v2x(_mm_aesdeclast_si128(x2v(s), x2v(k))); }
+CRY static inline X128 h_vaesimc(X128 s) { return v2x(_mm_aesimc_si128(x2v(s))); }
+/* aeskeygenassist with rcon 0 leaves SubWord(dword 1) in dword 0. */
+CRY static inline u32 aes_subword(u32 w) {
+  X128 r = v2x(_mm_aeskeygenassist_si128(_mm_set_epi32(0, 0, (int)w, 0), 0));
+  return r.d[0];
+}
+CRY static inline X128 h_vaeskeygenassist(X128 a, int rcon) {
+  u32 x1 = aes_subword(a.d[1]), x3 = aes_subword(a.d[3]);
+  X128 r; r.d[0] = x1; r.d[1] = (x1 >> 8 | x1 << 24) ^ (u32)rcon; r.d[2] = x3; r.d[3] = (x3 >> 8 | x3 << 24) ^ (u32)rcon;
+  return r;
+}
+CRY static inline X128 h_vpclmulqdq(X128 a, X128 b, int m) {
+  __m128i x = _mm_set_epi64x(0, (long long)a.q[m & 1]), y = _mm_set_epi64x(0, (long long)b.q[(m >> 4) & 1]);
+  return v2x(_mm_clmulepi64_si128(x, y, 0));
+}
 #endif
 /* Smallest of the eight words: value in word 0, its (first) index in word 1, the rest zero. */
 static inline X128 h_vphminposuw(X128 a) { X128 r = xz(); int best = 0; LP(8) if (a.w[k] < a.w[best]) best = k; r.w[0] = a.w[best]; r.w[1] = (u16)best; return r; }

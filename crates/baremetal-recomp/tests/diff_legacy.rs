@@ -3,7 +3,7 @@
 //! The operand buffers and result registers are those of `diff_vex.rs` (`pre`/`vcase`); the result
 //! ymm0 is stored whole, so a legacy form that wrongly touched the upper half would show.
 //! The ymm forms (VAES, VPCLMULQDQ), SSE4a and `adcx`/`adox` raise SIGILL under Rosetta 2; `kat.rs` covers them.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 #![allow(unused_variables)]
 
 #[macro_use]

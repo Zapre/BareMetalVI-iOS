@@ -4,7 +4,7 @@
 //! schedule with `aeskeygenassist`, encrypt, `aesimc` decrypt), a bitwise carry-less multiply and the
 //! SDM/AMD definitions written out in Rust, and, for the ymm forms, the already differentially tested
 //! xmm forms applied to each half.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 #![allow(unused_variables)]
 
 #[macro_use]

@@ -8,7 +8,7 @@
 //! sets the snippets per build (default 400), `VICTORY_FORMS_LIST=<file>` restricts to the forms named in a file of
 //! `Code` names (as `baremetal-recomp forms <pe>` prints them). The report goes to stderr and to
 //! `<target tmp>/diff_forms/report.txt`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 #![allow(unused_variables)]
 
 mod common;
@@ -418,20 +418,8 @@ fn run_batch(label: &str, forms: &[Form]) -> (Vec<Mismatch>, Vec<String>) {
         .collect();
     let (dir, _) = prepare(label, &cases, 0);
     write_runtime(&dir);
-    let cc = |args: &[&str], out: &str, srcs: &[&str]| {
-        let mut c = Command::new("clang");
-        c.args(args).arg("-I").arg(&dir);
-        for s in srcs {
-            c.arg(dir.join(s));
-        }
-        run(c.arg("-o").arg(dir.join(out)));
-    };
-    cc(&["-arch", "x86_64", "-O1"], "drv_x86", &["driver.c"]);
-    cc(
-        &["-arch", "arm64", "-O2", "-ffp-contract=off", "-Wno-unused", "-DLIFTED"],
-        "drv_arm",
-        &["driver.c", "unit.c", "rt_host.c"],
-    );
+    cc_original(&dir, "drv_x86", &["driver.c"], &[]);
+    cc_lifted(&dir, "drv_arm", &["driver.c", "unit.c", "rt_host.c"], &[]);
     let exec = |bin: &str, sel: Option<usize>| -> Option<String> {
         let mut c = Command::new(dir.join(bin));
         c.arg("image.bin").current_dir(&dir);

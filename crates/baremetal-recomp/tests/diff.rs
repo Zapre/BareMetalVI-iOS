@@ -8,7 +8,7 @@
 //! `out[0..5]` = CF ZF SF OF PF bytes, `out[8..16]` = result, `out[16..32]` =
 //! extra result, `out[32..64]` is scratch. Only flags the architecture defines
 //! for the instruction are captured.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 #![allow(unused_variables)]
 
 #[macro_use]
@@ -553,6 +553,9 @@ fn fp_cases(v: &mut Vec<Case>) {
     }));
     v.push(case("sse-mov", "movss_reg_mem", Kind::Fp, |a, _| {
         pre(a)?;
+        // The register form keeps the destination's upper bits: give xmm2 defined ones. The snippet used to
+        // read whatever the caller left there, which a native x86-64 Windows host does not leave zero.
+        a.movaps(xmm2, xmm0)?;
         a.cvtsd2ss(xmm0, xmm0)?;
         a.movss(dword_ptr(r8 + 32), xmm0)?;
         a.movss(xmm2, xmm1)?;

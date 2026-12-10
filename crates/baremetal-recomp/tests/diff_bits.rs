@@ -3,7 +3,7 @@
 //! shld/shrd, flag moves (`pushfq`/`popfq`/`lahf`/`sahf`) and the small leftovers.
 //! Same snippet ABI as `diff.rs`. Atomicity itself cannot be told apart in a
 //! single-threaded run; these tests pin the values and flags.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 #![allow(unused_variables)]
 
 #[macro_use]
