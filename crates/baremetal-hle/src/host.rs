@@ -93,7 +93,7 @@ mod imp {
     /// It used to fail with `ERROR_NOT_SUPPORTED`. Issue #10: after the title's watchdog, its
     /// crash reporter faulted again at `image+0x55e56f8`, in the report path. Whether a dump that
     /// succeeds avoids that is not known yet (docs/native-host.md, "MiniDumpWriteDump").
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[allow(clippy::too_many_arguments)]
     extern "system" fn mini_dump_write_dump(
         _process: *mut std::ffi::c_void,
@@ -126,7 +126,7 @@ mod imp {
 
     pub(super) fn resolve(_dll: &str, _symbol: &baremetal_pe::ImportSymbol) -> Option<usize> {
         // Ordinals look up `#n`, as in the HLE registry.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             if _dll.eq_ignore_ascii_case("dbghelp.dll")
                 && matches!(_symbol, baremetal_pe::ImportSymbol::Name { name, .. } if name == "MiniDumpWriteDump")
@@ -135,7 +135,7 @@ mod imp {
             }
             crate::host_posix::lookup(_dll, &_symbol.to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             None
         }

@@ -131,7 +131,7 @@ struct Pool {
     /// Who allocated it (`BAREMETAL_TRACE_OWNERS`).
     owner: Option<Owner>,
     /// Committed `XMemVirtualAlloc` memory ([`back_with_pool`]): no page numbers reach it.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     backs: bool,
 }
 
@@ -151,9 +151,9 @@ impl Pool {
             id: IDS.fetch_add(1, Ordering::Relaxed),
             base: pool.base().map_or(0, |b| b as usize),
             len: pool.len(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             memory_entry: Some(pool.memory_entry()),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             memory_entry: None,
         };
         POOLS
@@ -167,7 +167,7 @@ impl Pool {
             pool: std::mem::ManuallyDrop::new(pool),
             info,
             owner: tracing_owners().then(Owner::now),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             backs: false,
         })
     }
@@ -352,9 +352,9 @@ fn report_written(shown: &[usize]) {
     for &page in shown {
         #[cfg(test)]
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         baremetal_gpu::native::note_texture_write(page, PAGE);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = page;
     }
 }
@@ -392,15 +392,15 @@ pub(crate) struct Entered(bool);
 
 /// Whether calls are named: for owners, and for the releases `BAREMETAL_FAULT_STACK` keeps.
 fn naming_calls() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let releases = super::xmem_released::on();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let releases = false;
     tracing_owners() || releases
 }
 
 /// The outermost public call this thread is in (empty outside one, or when calls are not named).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn current_call() -> &'static str {
     CALL.with(std::cell::Cell::get)
 }
@@ -487,7 +487,7 @@ impl std::fmt::Display for Held {
         match self.owner {
             Some(o) => {
                 write!(f, " made by {} #{}", if o.call.is_empty() { "?" } else { o.call }, o.seq)?;
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 if let Some(image) = baremetal_loader::native::seh::unwind::image_base_of(o.ret) {
                     return write!(f, " from {image:#x}+{:#x}", o.ret - image);
                 }
@@ -539,7 +539,7 @@ fn number_kept(number: usize) -> Option<usize> {
 }
 
 /// `VirtualFree` of `region` (`case` says how): logs the first view still in it.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn freeing(case: &'static str, region: &Held) {
     let physical = physical();
     if let Some((at, size, slice)) = overlapping(&physical, region.base, region.len) {
@@ -551,14 +551,14 @@ pub(crate) fn freeing(case: &'static str, region: &Held) {
 /// A title mapping of `slice` at `[base, base + len)` outside every region `VirtualAlloc` or
 /// `XMemVirtualAlloc` made: logs it and the nearest region below.
 fn check_region(base: usize, len: usize, slice: &Slice) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if tracing_owners()
         && let Err(near) = crate::host_posix::region_of(base, len)
     {
         let view = Held::view(Some(Owner::now()), base, len, slice);
         conflict("a mapping outside every region", &view, &near);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (base, len, slice);
 }
 
@@ -567,7 +567,7 @@ fn check_region(base: usize, len: usize, slice: &Slice) {
 /// macOS maps with `VM_FLAGS_OVERWRITE`, so anything else there (the host's heap, a library, a
 /// thread's stack) would be replaced without a word; such a mapping is refused, logged once.
 fn may_map(physical: &Physical, base: usize, len: usize) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if crate::host_posix::region_of(base, len).is_ok() {
@@ -589,7 +589,7 @@ fn may_map(physical: &Physical, base: usize, len: usize) -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         // Windows maps only into a placeholder, and fails anywhere else.
         let _ = (physical, base, len);
@@ -687,11 +687,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i
 /// console: physical pages the GPU reaches, here through the pool table.
 /// macOS: the GPU backend resolves title addresses by pool only.
 pub(super) fn back_with_pool(base: usize, len: usize) -> bool {
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
     let Ok(mut pool) = Pool::new(len) else {
         return false;
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         pool.backs = true;
     }
@@ -744,7 +744,7 @@ pub(super) fn unbacked_ranges(base: usize, end: usize) -> Vec<(usize, usize)> {
 /// still read there, and pages `XMemAllocatePhysicalPages` made outlive their mappings, since
 /// the title may map them again. Guess: the console keeps those pages' contents too; what it does
 /// is unknown, and `BAREMETAL_TRACE_OWNERS` names such a decommit.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn decommit(base: usize, len: usize) -> bool {
     let decommit = |at: usize, len| {
         // SAFETY: the title decommits inside its own reservation.
@@ -1013,7 +1013,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         // shortcut: keep Windows scatter views separate, batch if the destination is known to
         // be one placeholder. Even contiguous addresses can be separate placeholders today.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if !address.is_null()
             && (address as usize).is_multiple_of(PAGE)
             && !page.is_null()
@@ -1043,7 +1043,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 }
 
 /// Maps consecutive, previously unbacked scatter destinations with one Mach call.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usize, bool)> {
     let base = addresses[0] as usize;
     // shortcut: replacements and clears stay page by page, batch them if we can preserve
@@ -1306,7 +1306,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if let Some(observer) = observer() {
             observer.unmapped(from, to - from);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         super::xmem_released::note("view unmapped", from, to - from);
         // SAFETY: a view we mapped; it becomes a placeholder, or no access,
         // again.
@@ -1402,7 +1402,7 @@ mod tests {
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
     fn physical_mapping_timing() {
@@ -1669,7 +1669,7 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn scatter_batches_fresh_runs_and_keeps_page_views() {
         let pages = allocate(6);
@@ -1762,7 +1762,7 @@ mod tests {
 
     /// A batched scatter run refused over host memory keeps the pages before the refused one,
     /// as the page-by-page path does (#528, was #499).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn refused_scatter_run_keeps_the_successful_prefix() {
         use super::super::xmem_posix::release_reservation;
@@ -1827,7 +1827,7 @@ mod tests {
 
     /// A batched scatter run across two adjacent reservations maps both, one batch for each
     /// (#528, was #499): one region must hold a run for it to be accepted whole.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn scatter_runs_cross_adjacent_reservations() {
         use super::super::xmem_posix::release_reservation;
@@ -1992,7 +1992,7 @@ mod tests {
     /// macOS: the pool's own mapping shows what the title writes at any of
     /// its addresses, whatever is mapped and unmapped (a GPU buffer over it
     /// stays valid), and a cut of a view leaves the rest in place.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_pool_base_follows_title_mappings() {
         let pages = allocate(4);
@@ -2138,7 +2138,7 @@ mod tests {
             .find(|p| p.len == 7 * PAGE)
             .expect("the pool is listed");
         assert_ne!(info.id, 0);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             assert_ne!(info.base, 0);
             assert_eq!(info.base % 0x4000, 0);

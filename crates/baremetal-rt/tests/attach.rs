@@ -1,6 +1,6 @@
 //! Attaching lifted units and binding imports: a unit lifted from another build of its image is refused, and
 //! registration from several threads at once loses nothing (#166).
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

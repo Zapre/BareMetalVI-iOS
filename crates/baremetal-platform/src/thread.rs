@@ -1,6 +1,6 @@
 //! Threads: start with a chosen stack size, join for an exit code, identify.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[path = "macos/thread.rs"]
 mod imp;
 
@@ -52,7 +52,7 @@ fn pool_for(cores: usize, performance: Option<usize>) -> usize {
 
 /// The performance cores (`hw.perflevel0.physicalcpu`), on macOS.
 fn performance_cores() -> Option<usize> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         unsafe extern "C" {
             fn sysctlbyname(
@@ -77,7 +77,7 @@ fn performance_cores() -> Option<usize> {
         } == 0;
         (ok && n > 0).then_some(n as usize)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     None
 }
 

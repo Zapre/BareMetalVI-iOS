@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 use baremetal_loader::native::teb::{self, OFF_STACK_BASE, OFF_STACK_LIMIT};
 use std::alloc::{GlobalAlloc, Layout, System};

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::xmem_posix::{BOOL, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, find_export};
 pub use super::xmem_posix::{BasicInformation, XMemVirtualAlloc, XMemVirtualQuery};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) use super::xmem_posix::{commit_if_reserved, forget_physical};
 
 use crate::{HleModule, hle_export};
@@ -52,7 +52,7 @@ pub(super) fn address_range(flags: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         // An arm64 macOS process cannot map below 4 GiB (its `__PAGEZERO` is that size and the kernel insists): the
         // request is served from above, and a title that keeps the address in 32 bits fails where it truncates it.
-        _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => return (1 << 32, (1 << 40) - 1),
+        _ if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) => return (1 << 32, (1 << 40) - 1),
         _ => return (0, u32::MAX as usize),
     };
     (1 << 32, (1 << bits) - 1)
@@ -314,7 +314,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 pub(crate) fn module() -> HleModule {
     // BAREMETAL_FAULT_STACK: a fault on title memory the host gave back names the release.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     super::xmem_released::install();
     HleModule {
         name: "xmem",

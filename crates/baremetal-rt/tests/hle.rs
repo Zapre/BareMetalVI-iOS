@@ -5,7 +5,7 @@
 //! console runtime (`QueryApiImpl`, then a method through the object's method table, thunked per slot).
 //!
 //! One test: the runtime keeps its state in the dylib, so one host per process.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

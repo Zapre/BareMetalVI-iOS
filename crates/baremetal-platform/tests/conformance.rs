@@ -1,5 +1,5 @@
 //! The platform seam's checks, run natively on macOS (`cargo test`).
-#![cfg(target_os = "macos")]
+#![cfg(target_vendor = "apple")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -118,7 +118,7 @@ fn a_page_pool_maps_at_several_addresses() {
 
 /// On macOS one VM call changes the protection of many mappings at once; a
 /// Windows view must be protected on its own, so this one is macOS only.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn one_protect_call_covers_many_mappings_of_a_pool() {
     let g = mem::granularity();
@@ -176,7 +176,7 @@ fn a_page_pool_has_one_permanent_base() {
 /// A mapping goes over part of a reservation and comes off it again, at
 /// title addresses: one VM call each, the pool's base undisturbed. macOS
 /// only: a Windows mapping goes over a placeholder (see the `xmem` tests).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_pool_maps_over_a_reservation_and_unmaps_again() {
     let g = mem::granularity();
@@ -240,7 +240,7 @@ fn a_pool_maps_over_a_reservation_and_unmaps_again() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 unsafe extern "C" {
     static mach_task_self_: u32;
     #[allow(clippy::too_many_arguments)]
@@ -265,7 +265,7 @@ fn a_thread_returns_its_exit_code_and_has_its_own_id() {
     let (tx, rx) = std::sync::mpsc::channel();
     let t = thread::spawn("probe", 1 << 20, move || {
         thread::set_user_interactive();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         assert_eq!(thread::current_qos_class(), thread::QOS_CLASS_USER_INTERACTIVE);
         tx.send(thread::current_id()).unwrap();
         42
@@ -289,7 +289,7 @@ fn title_qos_modes_parse_and_scope_promotion() {
     assert_eq!(TitleQos::from_env_value(Some("all")), TitleQos::All);
     assert_eq!(TitleQos::from_env_value(Some("1")), TitleQos::All);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         // Default `Frame` leaves general workers below `QOS_CLASS_USER_INTERACTIVE` while
         // promoting frame-driving threads; `Off` leaves frame threads untouched; `All` promotes workers.
@@ -392,7 +392,7 @@ fn wait_on_address_wakes_and_times_out() {
     assert_eq!(t.join(), 5);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn reserve_in_keeps_to_the_range_and_alignment() {
     const MIB: usize = 1 << 20;
@@ -410,7 +410,7 @@ fn reserve_in_keeps_to_the_range_and_alignment() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn next_region_finds_the_following_mapping() {
     let g = mem::granularity();

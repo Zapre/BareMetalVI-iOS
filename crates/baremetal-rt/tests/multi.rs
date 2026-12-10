@@ -1,7 +1,7 @@
 //! Several lifted images in one process: an exe (`pa.dll`) and two DLLs (`pb.dll`, `pc.dll`), each lifted into a
 //! dylib of its own over one runtime. Calls cross the images through import tables, through function pointers
 //! the images give each other, and through `GetProcAddress` of a lifted DLL.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

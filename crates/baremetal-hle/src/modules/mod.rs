@@ -8,15 +8,15 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod dstorage;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod read_cache;
 pub mod gameinput;
 pub mod kernel;
@@ -29,15 +29,15 @@ pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod xmem;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod xmem_blocks;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod xmem_physical;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod xmem_posix;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) mod xmem_released;
 pub mod xnetworking;
 pub mod xpackage;
@@ -48,7 +48,7 @@ pub mod xuser;
 use crate::HleModule;
 
 /// Method-table slots that take a float by value: the arm64 host calls a slot as eight integers unless told.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn note_methods() {
     gameinput::note_methods();
 }
@@ -63,12 +63,12 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
     ];
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     all.push(apu::module());
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     all.push(dstorage::module());
     all.push(rpcrt4::module());
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     all.push(xmem::module());
     all
 }

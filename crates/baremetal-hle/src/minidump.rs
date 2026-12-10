@@ -12,7 +12,7 @@
 //! The structures are `#pragma pack(4)` in the SDK headers, so the pointers in them can sit at
 //! offset 4. Everything the caller points at is read through `read`, which fails on unmapped
 //! memory instead of faulting: a crash reporter calls this with whatever state the crash left.
-#![cfg(any(target_os = "macos", test))]
+#![cfg(any(target_vendor = "apple", test))]
 
 /// `MINIDUMP_SIGNATURE` ("MDMP") and `MINIDUMP_VERSION`.
 pub(crate) const SIGNATURE: u32 = 0x504D_444D;

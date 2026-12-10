@@ -14,15 +14,15 @@
 pub mod abi;
 mod host;
 mod minidump;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod host_posix;
 pub mod modules;
 pub(crate) mod title;
 /// The arm64 host's side: threads, imports, objects and callbacks for recompiled title code.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use title::arm64;
 /// What the native macOS run path needs of the POSIX host: the drive table.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod posix {
     pub use crate::host_posix::files::{mount, mount_at};
     pub use crate::host_posix::set_windowed_mute;
@@ -37,7 +37,7 @@ mod registry;
 pub mod runtime;
 // shortcut: macOS x86_64 only while `host_posix` is its one user; dstorage's own table (#130)
 // can call it once both land, with the gate widened to `not(windows)`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod win32_errors;
 
 pub use host::HostPolicy;

@@ -1,7 +1,7 @@
 //! Host functions the title calls through pointers it was handed (method-table slots) have no recorded
 //! signature, so they are called with `abi::METHOD_SIG`: sixteen integers, which carries the stack arguments
 //! past the eighth. A twelve-argument host function, reached by pointer from lifted code, sees all twelve.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

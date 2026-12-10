@@ -24,7 +24,7 @@
 //! On macOS there is no Windows loader: [`native`] maps, relocates and binds
 //! the image itself and runs its recompiled arm64 code, with no Wine.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod native;
 pub mod prepare;
 pub mod resolve;

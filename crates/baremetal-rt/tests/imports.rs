@@ -1,7 +1,7 @@
 //! Binding a lifted image the way the loader binds a native one: `NativeImage::map` places and relocates it,
 //! the HLE binder fills its IAT, and what the HLE does not serve (a name, an ordinal) is stubbed to log and
 //! return 0 (`UnimplementedPolicy::ReturnZero`) rather than refused.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

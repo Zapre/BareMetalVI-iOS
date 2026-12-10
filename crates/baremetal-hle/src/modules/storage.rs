@@ -52,9 +52,9 @@ fn folder() -> Option<String> {
     if storage.as_os_str().is_empty() {
         return None;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return crate::host_posix::files::mount(&storage).map(|letter| format!("{letter}:\\"));
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     None
 }
 

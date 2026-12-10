@@ -4,7 +4,7 @@
 //! `EXCEPTION_RECORD`s, and are dispatched as on Windows: vectored handlers, then the frames'
 //! language handlers over the image's unwind data (`RtlVirtualUnwind`), the filters run as guest code, and
 //! the unwinder resumes at the `__except` block of the frame that took it, dropping the host frames below.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

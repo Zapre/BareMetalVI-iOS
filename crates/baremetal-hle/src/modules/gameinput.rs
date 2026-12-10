@@ -1374,7 +1374,7 @@ extern "system" fn register_reading(
 }
 
 /// `register_reading` takes a float by value (its slot's signature is not the arm64 host's default).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn note_methods() {
     let _ = crate::fn_addr!(register_reading);
 }

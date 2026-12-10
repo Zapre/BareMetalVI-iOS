@@ -9,7 +9,7 @@
 //! Every function that takes an address is `unsafe`: the caller owns the
 //! range it names.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[path = "macos/mem.rs"]
 mod imp;
 

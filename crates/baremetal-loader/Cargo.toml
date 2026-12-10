@@ -15,7 +15,7 @@ thiserror.workspace = true
 tracing.workspace = true
 blake3.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
 baremetal-platform.workspace = true
 
 [dev-dependencies]

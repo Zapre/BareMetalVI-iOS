@@ -6,13 +6,13 @@
 //! synchronisation have landed, plus macOS-only `cpu` and `watch` helpers.
 //! On any other OS the crate is empty.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod cpu;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod mem;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod sync;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod thread;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod watch;

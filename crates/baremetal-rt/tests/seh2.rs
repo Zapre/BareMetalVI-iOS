@@ -3,7 +3,7 @@
 //! faulting instruction with the context it modified; and an exception raised in a guest callback that a host
 //! function made is caught by the guest frame above the host function. The callback itself is a frameless leaf that
 //! only `lea` reaches, which discovery seeds.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

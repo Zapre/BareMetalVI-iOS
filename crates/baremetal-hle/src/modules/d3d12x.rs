@@ -17,13 +17,13 @@ extern "system" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         baremetal_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
         baremetal_gpu::resource::use_page_mapper(super::xmem::map_alias);
     }
     // The native GPU reaches title memory through the physical-page pools.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         baremetal_gpu::resource::use_graphics_memory(super::xmem::graphics_alloc, super::xmem::graphics_free);
         baremetal_gpu::resource::use_graphics_blocks(super::xmem_blocks::block_alloc, super::xmem_blocks::block_free);

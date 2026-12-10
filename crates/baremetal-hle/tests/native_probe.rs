@@ -2,7 +2,7 @@
 //! (tests/fixtures/native-probe, built by tools/macos/build-native-probe.sh)
 //! is mapped into this process, relocated, bound against baremetal-hle's
 //! registry. Running its code needs the lifted path (`baremetal-rt`'s tests).
-#![cfg(target_os = "macos")]
+#![cfg(target_vendor = "apple")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

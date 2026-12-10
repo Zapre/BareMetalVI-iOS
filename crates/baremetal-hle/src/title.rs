@@ -25,12 +25,12 @@
 /// other threads' reads.
 #[inline]
 pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *const T {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     // SAFETY: forwarded.
     unsafe {
         arm64::expose_object(this.cast(), len, area)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (len, area);
     this
 }
@@ -42,7 +42,7 @@ pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *cons
 /// # Safety
 /// `f` is a function of that signature, ours or the title's.
 pub unsafe fn call(f: usize, args: &[u64]) -> u64 {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if is_title_code(f) {
         // SAFETY: forwarded.
         return unsafe { call_win64(f, args) };
@@ -58,13 +58,13 @@ pub unsafe fn call(f: usize, args: &[u64]) -> u64 {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) use arm64::{call_win64, host_callbacks, is_title_code, stub_for};
 
 /// The arm64 host: title code is recompiled (`baremetal-rt`) and runs in this process. There is no GS
 /// to swap and no argument remapping in a bridge stub: the runtime marshals a lifted call into one of
 /// our functions from its signature string ([`crate::abi`]), and enters lifted code with `rt_call_guest`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod arm64 {
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
@@ -770,7 +770,7 @@ pub mod arm64 {
 #[cfg(test)]
 mod tests {
     /// Before loading a title, an object keeps the host table that Rust callers use directly.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn objects_keep_their_table_without_a_loaded_title() {
         use std::sync::atomic::{AtomicPtr, Ordering};

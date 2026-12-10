@@ -2,7 +2,7 @@
 //! (it belongs to the title's folder and is never copied into the repository; the test skips without it). Own C++
 //! (`cxx_c.cpp`, `/EHsc` tables, `__CxxFrameHandler3`) throws and catches across frames: destructors of several frames,
 //! a try inside a catch, a throw from a catch, rethrow, catch by base class and a thrown object with a copy constructor.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

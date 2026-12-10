@@ -261,7 +261,7 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// # Safety
 /// The image stays mapped and no thread runs its code yet. On macOS it
 /// must still be writable, before `NativeImage::finalize`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     // SAFETY: the caller's promise.
     unsafe { write_together(base, size, &[(site, code)]) }
@@ -272,7 +272,7 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 ///
 /// # Safety
 /// The whole image is mapped and writable, and no thread runs its code yet.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> Patched {
     for (site, code) in parts {
         if code.len() > site.bytes.len() {
@@ -309,7 +309,7 @@ impl Requested {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn groups(self) -> Vec<(Group, String)> {
         let mut asked = Vec::new();
         // The pool check and resized output must agree.
@@ -334,14 +334,14 @@ impl Requested {
 }
 
 /// Sites written together, each with its replacement.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type Group = Vec<(&'static Site, Vec<u8>)>;
 
 /// Applies the switches for the offline patcher.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and writable. No thread runs its code yet.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     // SAFETY: the caller's promise.
     unsafe { apply_requested(base, size, Requested::from_switches()) };
@@ -352,7 +352,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet. On macOS it must still be writable, before `NativeImage::finalize`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub unsafe fn apply_requested(base: usize, size: usize, asked: Requested) {
     for (group, value) in asked.groups() {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
@@ -395,7 +395,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn native_patch_groups_validate_every_site_before_writing() {
         let first = Site {

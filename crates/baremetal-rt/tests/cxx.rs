@@ -4,7 +4,7 @@
 //! each frame's lifted handler, which finds the catch from `FuncInfo`, has `RtlUnwindEx` run the destructor funclets
 //! of the frames below and enter the catch as a call from the catching frame, and resumes after the `try` at the
 //! continuation address the catch funclet returns: a landing pad the recompiler found from `FuncInfo` and the funclet.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 

@@ -127,7 +127,7 @@ pub fn scan_stack(
 
 /// What the host's address space has at `at`: `unmapped`, or the protection of the region
 /// holding it (`r`, `w`, `x` or `-`), with the region's start and length.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn host_mapping(at: usize) -> String {
     let Some(region) = baremetal_platform::mem::query(at) else {
         return "unmapped".to_string();
@@ -140,7 +140,7 @@ fn host_mapping(at: usize) -> String {
     format!("{flags} region {:#x}+{:#x}", region.base, region.len)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn host_mapping(_at: usize) -> String {
     String::new()
 }
@@ -274,7 +274,7 @@ mod tests {
     /// The whole line for an access violation in a leaf function: the chain through the return
     /// address at `rsp`, the same address found by the scan, and the address read, which nothing
     /// maps any more, with what the describer says about it.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_line_names_the_chain_the_stack_and_the_address() {
         let _turn = address_space();
@@ -312,7 +312,7 @@ mod tests {
     /// An execute fault on a page with no access, inside a function the image's table covers,
     /// past its prologue: the unwinder would look for an epilogue in the code at `rip` with plain
     /// reads and fault in host code. The chain stops at `rip` instead, and the line says why.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_chain_stops_at_code_it_cannot_read() {
         let _turn = address_space();
@@ -362,7 +362,7 @@ mod tests {
 
     /// Committed memory names its protection, a reservation with no access shows `---` (what a
     /// title view becomes once unmapped), and released address space reads as unmapped.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_host_mapping_is_named() {
         let _turn = address_space();

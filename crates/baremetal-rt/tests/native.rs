@@ -3,7 +3,7 @@
 //! (arm64) test process, bind the imports to Rust functions and run exports.
 //!
 //! One test: the runtime keeps its state in the dylib, so one host per process.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 use std::ffi::{CStr, c_char};
 use std::path::{Path, PathBuf};

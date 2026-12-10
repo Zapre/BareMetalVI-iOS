@@ -4,7 +4,7 @@
 //! image by `run_entry_with` (its TLS callbacks, then the entry point, then detach).
 //!
 //! One lifted image per process (the runtime has one image), so the DLL is also the "main" image of the last step.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 
 mod common;
 
