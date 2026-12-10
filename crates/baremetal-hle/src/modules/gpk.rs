@@ -33,9 +33,25 @@
 //! No OS APIs beyond positioned file reads; the xz decoder is this module's own ([`xz`]). The same source is
 //! unit-tested on a PC against expectations made with Python's liblzma/zlib from the original files
 //! (gta6-port `tools/gpk_expect.py`; `GPK_TEST_DIR`).
+//!
+//! What a pack costs in memory (the phone gives the whole app about 6.6 GB, and every archive of the game is
+//! open at once):
+//! - **The entry table stays in the pack.** A row is 32 bytes and the largest archive has 2.2 million of them
+//!   (70 MB as a `Vec`; about 300 MB for all the packs of the game). In memory a pack keeps the original offset
+//!   of every [`PAGE_ROWS`]-th row (8 bytes per 128 rows: 137 KB for that archive) and reads the 4 KB page of the
+//!   table a lookup lands in, with the [`PAGES_KEPT`] pages used last kept parsed.
+//! - **The texture table stays in the pack** too: 4 bytes per texture (where its row is) and 16 per dropped
+//!   stream (which texture, where in its run) are kept; a row is read when a level is rebuilt.
+//! - **Decoded data kept between reads** (solid blocks, rebuilt texture runs, chunks, re-deflated streams) is
+//!   one store for all packs with one budget in bytes ([`set_cache_budget`], `BAREMETAL_GPK_CACHE_MB`, 32 MiB
+//!   unless said otherwise), least recently used out first. It used to be per pack and counted in items (16
+//!   blocks of up to 2 MB, 8 runs of up to 22 MB, 16 chunks of 256 KB, 8 streams, for each of 79 packs).
+//! - A request's own buffers (the stored bytes read, the decoded bytes) live for that request only.
+//!
+//! [`cache_use`] and [`Pack::index_bytes`] give the numbers.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "gpk/textures.rs"]
 mod textures;
@@ -45,9 +61,16 @@ pub mod xz;
 /// Where a pack's bytes come from: positioned reads, callable from several threads.
 pub trait Source: Send + Sync {
     fn read_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()>;
+    /// The pack's length in bytes.
+    fn size(&self) -> std::io::Result<u64>;
 }
 
 impl Source for std::fs::File {
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+
     fn read_at(&self, mut at: u64, mut out: &mut [u8]) -> std::io::Result<()> {
         while !out.is_empty() {
             #[cfg(unix)]
@@ -65,6 +88,10 @@ impl Source for std::fs::File {
 }
 
 impl Source for Vec<u8> {
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.len() as u64)
+    }
+
     fn read_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
         let at = at as usize;
         out.copy_from_slice(self.get(at..at + out.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?);
@@ -185,33 +212,221 @@ pub struct Movie {
 }
 
 type Deflater = Box<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
-type Cache<K> = Mutex<Vec<(K, Arc<Vec<u8>>)>>;
 
-fn cached<K: PartialEq + Copy>(c: &Cache<K>, key: K) -> Option<Arc<Vec<u8>>> {
-    c.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+/// Rows of the entry table read and parsed together: 128 rows are 4,096 bytes of the pack.
+pub const PAGE_ROWS: usize = 128;
+/// Parsed pages of the entry table a pack keeps, the most recently used (4 KB each).
+pub const PAGES_KEPT: usize = 8;
+/// What the store of decoded data may hold when nothing else is said (bytes, all packs together).
+pub const CACHE_DEFAULT: usize = 32 << 20;
+
+/// What a kept buffer is: a solid block (block index), a texture's rebuilt run (texture index), an entry's
+/// re-deflated stream (entry index), a chunk of a CHUNKED entry (entry index, chunk index).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Kind {
+    Block,
+    Run,
+    Zlib,
+    Chunk,
 }
 
-fn keep<K>(c: &Cache<K>, key: K, v: &Arc<Vec<u8>>, max: usize) {
-    let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
-    c.push((key, v.clone()));
-    if c.len() > max {
-        c.remove(0);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Key {
+    pack: u64,
+    kind: Kind,
+    a: u64,
+    b: u64,
+}
+
+/// Decoded data kept between reads, for all packs: bounded in bytes, least recently used out first.
+struct Kept {
+    budget: usize,
+    bytes: usize,
+    peak: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    items: HashMap<Key, (u64, Arc<Vec<u8>>)>,
+    /// Last use (the clock's value then) -> item: the first is the next to go.
+    order: BTreeMap<u64, Key>,
+}
+
+impl Kept {
+    fn shrink_to(&mut self, limit: usize) {
+        while self.bytes > limit {
+            let Some((_, key)) = self.order.pop_first() else { break };
+            if let Some((_, v)) = self.items.remove(&key) {
+                self.bytes -= v.len();
+            }
+        }
     }
+}
+
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
+    KEPT.get_or_init(|| {
+        // megabytes; 0 keeps nothing (every read decodes again)
+        let budget = std::env::var("BAREMETAL_GPK_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(CACHE_DEFAULT, |mb| mb.saturating_mul(1 << 20));
+        Mutex::new(Kept { budget, bytes: 0, peak: 0, clock: 0, hits: 0, misses: 0, items: HashMap::new(), order: BTreeMap::new() })
+    })
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
+fn cached(key: Key) -> Option<Arc<Vec<u8>>> {
+    let mut k = kept();
+    k.clock += 1;
+    let now = k.clock;
+    let Some((used, v)) = k.items.get_mut(&key) else {
+        k.misses += 1;
+        return None;
+    };
+    let (before, v) = (std::mem::replace(used, now), v.clone());
+    k.order.remove(&before);
+    k.order.insert(now, key);
+    k.hits += 1;
+    Some(v)
+}
+
+/// Keeps `v` under `key`; whatever was used longest ago goes until the store is within its budget. A buffer
+/// larger than the whole budget is not kept.
+fn keep(key: Key, v: &Arc<Vec<u8>>) {
+    let mut k = kept();
+    if v.len() > k.budget {
+        return;
+    }
+    k.clock += 1;
+    let now = k.clock;
+    if let Some((before, old)) = k.items.insert(key, (now, v.clone())) {
+        k.order.remove(&before);
+        k.bytes -= old.len();
+    }
+    k.order.insert(now, key);
+    k.bytes += v.len();
+    let budget = k.budget;
+    k.shrink_to(budget);
+    k.peak = k.peak.max(k.bytes);
+}
+
+/// The store of decoded data, all packs together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheUse {
+    pub budget: usize,
+    /// Bytes held now, and the most ever held.
+    pub bytes: usize,
+    pub peak: usize,
+    pub items: usize,
+    /// Lookups answered from the store, and those that had to decode.
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub fn cache_use() -> CacheUse {
+    let k = kept();
+    CacheUse { budget: k.budget, bytes: k.bytes, peak: k.peak, items: k.items.len(), hits: k.hits, misses: k.misses }
+}
+
+/// Sets how many bytes of decoded data the reader may keep between reads (all packs together); what is over
+/// goes at once. 0: nothing is kept.
+pub fn set_cache_budget(bytes: usize) {
+    let mut k = kept();
+    k.budget = bytes;
+    k.shrink_to(bytes);
+}
+
+fn next_pack_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct Pack<S: Source> {
     src: S,
+    /// This pack in the store of decoded data.
+    id: u64,
     original_size: u64,
-    entries: Vec<Entry>,
+    /// The entry table, left in the pack: where it starts, its rows, and the original offset of every
+    /// [`PAGE_ROWS`]-th row.
+    table_at: u64,
+    count: usize,
+    firsts: Vec<u64>,
+    pages: Mutex<Vec<(usize, Arc<Vec<Entry>>)>>,
     blocks: Vec<(u64, u32, u32)>,
-    textures: Vec<Texture>,
-    /// A dropped stream's original offset: its texture and decoded page.
-    dropped: HashMap<u64, (usize, u32)>,
+    /// The texture table, left in the pack: where it starts, its kind, and each row's start relative to it
+    /// (one more than there are textures: the last is the table's end).
+    tex_at: u64,
+    tex2: bool,
+    tex_rows: Vec<u32>,
+    /// Dropped streams by original offset: the texture, and the stream's first 4 KB page inside the texture's run
+    /// (`u32::MAX`: the table puts it before the run).
+    dropped: Vec<(u64, u32, u32)>,
     deflater: Option<Deflater>,
-    block_cache: Cache<u32>,
-    run_cache: Cache<usize>,
-    zlib_cache: Cache<usize>,
-    chunk_cache: Cache<(usize, usize)>,
+}
+
+impl<S: Source> Drop for Pack<S> {
+    fn drop(&mut self) {
+        let mut k = kept();
+        let gone: Vec<(Key, u64)> = k.items.iter().filter(|(key, _)| key.pack == self.id).map(|(key, (used, _))| (*key, *used)).collect();
+        for (key, used) in gone {
+            if let Some((_, v)) = k.items.remove(&key) {
+                k.bytes -= v.len();
+            }
+            k.order.remove(&used);
+        }
+    }
+}
+
+fn parse_row(e: &[u8]) -> Entry {
+    Entry { orig: u64_at(e, 0), osz: u32_at(e, 8), dsz: u32_at(e, 12), at: u64_at(e, 16), len: u32_at(e, 24), codec: e[28], flags: e[29], shift: e[30] }
+}
+
+/// The pack's entries, read from its table as they are asked for.
+pub struct Entries<'a, S: Source>(&'a Pack<S>);
+
+impl<'a, S: Source> Entries<'a, S> {
+    pub fn len(&self) -> usize {
+        self.0.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.count == 0
+    }
+
+    /// Row `i`; `None` past the end or when the table cannot be read.
+    pub fn get(&self, i: usize) -> Option<Entry> {
+        self.0.row(i).ok().flatten()
+    }
+
+    /// Every row in order (ends early if the table cannot be read).
+    pub fn iter(&self) -> impl Iterator<Item = Entry> + 'a {
+        let pack = self.0;
+        (0..pack.count.div_ceil(PAGE_ROWS)).map_while(move |p| pack.page(p).ok()).flat_map(|rows| (0..rows.len()).map(move |k| rows[k]))
+    }
+}
+
+/// Reads a table front to back in pieces of 64 KB or more.
+struct Walk<'a, S: Source> {
+    src: &'a S,
+    at: u64,
+    end: u64,
+    buf: Vec<u8>,
+    from: u64,
+}
+
+impl<S: Source> Walk<'_, S> {
+    fn take(&mut self, n: usize) -> Result<&[u8], Error> {
+        if self.at.checked_add(n as u64).is_none_or(|e| e > self.end) {
+            return bad("a table runs past the end of the pack");
+        }
+        if self.at < self.from || self.at + n as u64 > self.from + self.buf.len() as u64 {
+            let len = (self.end - self.at).min(n.max(1 << 16) as u64) as usize;
+            self.buf.resize(len, 0);
+            self.src.read_at(self.at, &mut self.buf)?;
+            self.from = self.at;
+        }
+        let o = (self.at - self.from) as usize;
+        self.at += n as u64;
+        Ok(&self.buf[o..o + n])
+    }
 }
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
@@ -320,77 +535,147 @@ impl<S: Source> Pack<S> {
         }
         let original_size = u64_at(&h, 8);
         let (n, nb, et, bt, tt) = (u32_at(&h, 16) as usize, u32_at(&h, 20) as usize, u64_at(&h, 24), u64_at(&h, 32), u64_at(&h, 40));
-        let mut t = vec![0u8; n * 32];
-        src.read_at(et, &mut t)?;
-        let entries: Vec<Entry> = t
-            .chunks_exact(32)
-            .map(|e| Entry { orig: u64_at(e, 0), osz: u32_at(e, 8), dsz: u32_at(e, 12), at: u64_at(e, 16), len: u32_at(e, 24), codec: e[28], flags: e[29], shift: e[30] })
-            .collect();
+        let size = src.size()?;
+        // The entry table is walked once, a piece at a time: the rows must tile the original file, and every
+        // PAGE_ROWS-th row's offset is noted. The table itself is not kept (module docs).
+        let mut firsts = Vec::with_capacity(n.div_ceil(PAGE_ROWS));
+        let mut walk = Walk { src: &src, at: et, end: size, buf: Vec::new(), from: 0 };
         let mut pos = 0;
-        for e in &entries {
-            if e.orig != pos {
+        for i in 0..n {
+            let e = walk.take(32)?;
+            let orig = u64_at(e, 0);
+            if orig != pos {
                 return bad(format!("entries do not tile the file at {pos:#x}"));
             }
-            pos += e.osz as u64;
+            if i % PAGE_ROWS == 0 {
+                firsts.push(orig);
+            }
+            pos += u32_at(e, 8) as u64;
         }
-        let mut b = vec![0u8; nb * 16];
-        src.read_at(bt, &mut b)?;
-        let blocks = b.chunks_exact(16).map(|e| (u64_at(e, 0), u32_at(e, 8), u32_at(e, 12))).collect();
-        let (mut textures, mut dropped) = (Vec::new(), HashMap::new());
+        let mut walk = Walk { src: &src, at: bt, end: size, buf: Vec::new(), from: 0 };
+        let mut blocks = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let e = walk.take(16)?;
+            blocks.push((u64_at(e, 0), u32_at(e, 8), u32_at(e, 12)));
+        }
+        let (mut tex_rows, mut dropped, mut tex2) = (Vec::new(), Vec::new(), false);
         if tt != 0 {
-            // the table runs to the end of the file: its length comes from walking it
-            let mut head = [0u8; 8];
-            src.read_at(tt, &mut head)?;
-            let tex2 = match &head[..4] {
+            // The texture table runs to the end of the file. One walk notes where each row starts and which
+            // streams it drops; the rows stay in the pack and are read when a level is rebuilt ([`Pack::texture`]).
+            let mut walk = Walk { src: &src, at: tt, end: size, buf: Vec::new(), from: 0 };
+            let head = walk.take(8)?;
+            tex2 = match &head[..4] {
                 b"TEX2" => true,
                 b"TEX1" => false,
                 _ => return bad("bad texture table"),
             };
-            let mut at = tt + 8;
-            for _ in 0..u32_at(&head, 4) {
-                let mut row = [0u8; 56];
-                src.read_at(at, &mut row[..40])?;
-                let w = |k: usize| u32_at(&row, 4 * k);
-                let (n1, n0) = (w(8) as usize, w(9) as usize);
-                at += 40;
-                let half = if n1 == 0 {
-                    let mut hb = [0u8; 16];
-                    src.read_at(at, &mut hb)?;
-                    at += 16;
-                    Some((u64_at(&hb, 0), u32_at(&hb, 8), u32_at(&hb, 12)))
-                } else {
-                    None
-                };
-                let l1 = if tex2 { 20 } else { 12 };
-                let mut rest = vec![0u8; n1 * l1 + n0 * 12];
-                src.read_at(at, &mut rest)?;
-                at += rest.len() as u64;
-                let level1 = (0..n1)
-                    .map(|i| {
-                        let o = i * l1;
-                        if tex2 { (u64_at(&rest, o), u32_at(&rest, o + 8), u32_at(&rest, o + 12), u32_at(&rest, o + 16) as u8) } else { (u64_at(&rest, o), u32_at(&rest, o + 8), 0, 8) }
-                    })
-                    .collect();
-                for i in 0..n0 {
-                    let o = n1 * l1 + i * 12;
-                    dropped.insert(u64_at(&rest, o), (textures.len(), u32_at(&rest, o + 8)));
+            let count = u32_at(head, 4);
+            let start = |at: u64| u32::try_from(at - tt).map_err(|_| Error::Format("texture table of 4 GiB or more".into()));
+            for k in 0..count {
+                tex_rows.push(start(walk.at)?);
+                let row = walk.take(40)?;
+                let (base, n1, n0) = (u32_at(row, 24), u32_at(row, 32) as usize, u32_at(row, 36) as usize);
+                if n1 == 0 {
+                    walk.take(16)?; // the half copy's place
                 }
-                textures.push(Texture { width: w(0), height: w(1), depth: w(2), mips: w(3), format: w(4), layout: w(5), base: w(6), run_pages: w(7), level1, half });
+                walk.take(n1 * if tex2 { 20 } else { 12 })?;
+                let streams = walk.take(n0 * 12)?;
+                for s in streams.chunks_exact(12) {
+                    dropped.push((u64_at(s, 0), k, u32_at(s, 8).checked_sub(base).unwrap_or(u32::MAX)));
+                }
+            }
+            tex_rows.push(start(walk.at)?);
+            // by offset; of two rows that name one stream the later one counts (as when this was a map)
+            dropped.sort_by_key(|d| d.0);
+            dropped.dedup_by(|later, kept| {
+                let same = later.0 == kept.0;
+                if same {
+                    *kept = *later;
+                }
+                same
+            });
+            dropped.shrink_to_fit();
+        }
+        Ok(Pack { src, id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None })
+    }
+
+    /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
+    fn page(&self, p: usize) -> Result<Arc<Vec<Entry>>, Error> {
+        {
+            let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(k) = pages.iter().position(|(q, _)| *q == p) {
+                let hit = pages.remove(k);
+                let rows = hit.1.clone();
+                pages.push(hit);
+                return Ok(rows);
             }
         }
-        Ok(Pack {
-            src,
-            original_size,
-            entries,
-            blocks,
-            textures,
-            dropped,
-            deflater: None,
-            block_cache: Mutex::new(Vec::new()),
-            run_cache: Mutex::new(Vec::new()),
-            zlib_cache: Mutex::new(Vec::new()),
-            chunk_cache: Mutex::new(Vec::new()),
-        })
+        let first = p * PAGE_ROWS;
+        if first >= self.count {
+            return bad("no such page of the entry table");
+        }
+        let raw = self.read(self.table_at + first as u64 * 32, (self.count - first).min(PAGE_ROWS) * 32)?;
+        let rows: Vec<Entry> = raw.chunks_exact(32).map(parse_row).collect();
+        if rows[0].orig != self.firsts[p] {
+            return bad(format!("the entry table changed since the pack was opened (row {first})"));
+        }
+        let rows = Arc::new(rows);
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        pages.push((p, rows.clone()));
+        if pages.len() > PAGES_KEPT {
+            pages.remove(0);
+        }
+        Ok(rows)
+    }
+
+    /// Row `i` of the entry table; `None` past its end.
+    fn row(&self, i: usize) -> Result<Option<Entry>, Error> {
+        if i >= self.count {
+            return Ok(None);
+        }
+        Ok(self.page(i / PAGE_ROWS)?.get(i % PAGE_ROWS).copied())
+    }
+
+    /// The last row that starts at or before `offset` (the entry `offset` is in, if it is inside the file).
+    fn row_before(&self, offset: u64) -> Result<Option<(usize, Entry)>, Error> {
+        let Some(p) = self.firsts.partition_point(|&f| f <= offset).checked_sub(1) else { return Ok(None) };
+        let rows = self.page(p)?;
+        let Some(k) = rows.partition_point(|e| e.orig <= offset).checked_sub(1) else { return Ok(None) };
+        Ok(Some((p * PAGE_ROWS + k, rows[k])))
+    }
+
+    /// The entry that starts at `offset`.
+    fn find(&self, offset: u64) -> Result<Option<(usize, Entry)>, Error> {
+        Ok(self.row_before(offset)?.filter(|(_, e)| e.orig == offset))
+    }
+
+    /// What this pack keeps in memory for as long as it is open, in bytes: the entry table's index and parsed
+    /// pages, the block table, the texture rows' places and the dropped streams. (Decoded data kept between reads
+    /// is counted by [`cache_use`], for all packs together.)
+    pub fn index_bytes(&self) -> usize {
+        let pages: usize = self.pages.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, rows)| rows.len() * std::mem::size_of::<Entry>()).sum();
+        self.firsts.capacity() * 8 + pages + self.blocks.capacity() * 16 + self.tex_rows.capacity() * 4 + self.dropped.capacity() * 16
+    }
+
+    /// Texture `k` of the texture table, read from the pack.
+    pub fn texture(&self, k: usize) -> Result<Texture, Error> {
+        let (Some(&a), Some(&b)) = (self.tex_rows.get(k), self.tex_rows.get(k + 1)) else { return bad("no such texture") };
+        let row = self.read(self.tex_at + a as u64, (b - a) as usize)?;
+        let short = || Error::Format("short texture row".into());
+        let w = |k: usize| row.get(4 * k..4 * k + 4).map(|b| u32_at(b, 0)).ok_or_else(short);
+        let (n1, n0) = (w(8)? as usize, w(9)? as usize);
+        let mut at = 40;
+        let half = if n1 == 0 {
+            let hb = row.get(at..at + 16).ok_or_else(short)?;
+            at += 16;
+            Some((u64_at(hb, 0), u32_at(hb, 8), u32_at(hb, 12)))
+        } else {
+            None
+        };
+        let l1 = if self.tex2 { 20 } else { 12 };
+        let rest = row.get(at..at + n1 * l1 + n0 * 12).ok_or_else(short)?;
+        let level1 = rest[..n1 * l1].chunks_exact(l1).map(|r| if self.tex2 { (u64_at(r, 0), u32_at(r, 8), u32_at(r, 12), u32_at(r, 16) as u8) } else { (u64_at(r, 0), u32_at(r, 8), 0, 8) }).collect();
+        Ok(Texture { width: w(0)?, height: w(1)?, depth: w(2)?, mips: w(3)?, format: w(4)?, layout: w(5)?, base: w(6)?, run_pages: w(7)?, level1, half })
     }
 
     /// The compressor for plain reads of packed streams: zlib-wrapped libdeflate level 12 of the input (`None`
@@ -403,17 +688,20 @@ impl<S: Source> Pack<S> {
         self.original_size
     }
 
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
+    /// The pack's entries (rows of its table, read as they are asked for).
+    pub fn entries(&self) -> Entries<'_, S> {
+        Entries(self)
     }
 
-    pub fn textures(&self) -> &[Texture] {
-        &self.textures
+    /// Textures in the texture table (those with a dropped top level).
+    pub fn texture_count(&self) -> usize {
+        self.tex_rows.len().saturating_sub(1)
     }
 
-    /// The entry that starts at `offset`.
+    /// The entry that starts at `offset`: its row number and the row. `None` also when the table cannot be read:
+    /// the read of the data that follows fails with the reason.
     pub fn entry_at(&self, offset: u64) -> Option<(usize, Entry)> {
-        self.entries.binary_search_by_key(&offset, |e| e.orig).ok().map(|i| (i, self.entries[i]))
+        self.find(offset).ok().flatten()
     }
 
     fn read(&self, at: u64, len: usize) -> Result<Vec<u8>, Error> {
@@ -423,7 +711,8 @@ impl<S: Source> Pack<S> {
     }
 
     fn block(&self, i: u32) -> Result<Arc<Vec<u8>>, Error> {
-        if let Some(b) = cached(&self.block_cache, i) {
+        let key = Key { pack: self.id, kind: Kind::Block, a: i as u64, b: 0 };
+        if let Some(b) = cached(key) {
             return Ok(b);
         }
         let Some(&(at, len, dsz)) = self.blocks.get(i as usize) else { return bad("no such block") };
@@ -435,7 +724,7 @@ impl<S: Source> Pack<S> {
             return bad("block of another size");
         }
         let d = Arc::new(d);
-        keep(&self.block_cache, i, &d, 16);
+        keep(key, &d);
         Ok(d)
     }
 
@@ -469,7 +758,7 @@ impl<S: Source> Pack<S> {
     /// The decoded bytes of the stream that starts at `offset`: a stored stream (XZ, BLOCK) or a dropped texture
     /// level's stream (rebuilt). `None`: no such stream starts there (RAW/CHUNKED data: read it plain and decode).
     pub fn decoded(&self, offset: u64) -> Result<Option<Vec<u8>>, Error> {
-        let Some((_, e)) = self.entry_at(offset) else { return Ok(None) };
+        let Some((_, e)) = self.find(offset)? else { return Ok(None) };
         match e.codec {
             XZ | BLOCK => self.exact(e).map(Some),
             DROPPED => self.rebuilt(offset, e).map(Some),
@@ -494,7 +783,7 @@ impl<S: Source> Pack<S> {
     /// A DirectStorage BCPack request (`codec` 1-7: the BC format): a dropped level is rebuilt, anything else is
     /// read plain and unpacked.
     pub fn bcpack_request(&self, offset: u64, source_size: u32, codec: u8, out: &mut [u8]) -> Result<usize, Error> {
-        let d = match self.entry_at(offset) {
+        let d = match self.find(offset)? {
             Some((_, e)) if e.codec == DROPPED => self.rebuilt(offset, e)?,
             _ => {
                 let mut src = vec![0u8; source_size as usize];
@@ -509,19 +798,23 @@ impl<S: Source> Pack<S> {
 
     /// A dropped stream: its part of the texture's run, the top level rebuilt from level 1 or the half copy.
     fn rebuilt(&self, offset: u64, e: Entry) -> Result<Vec<u8>, Error> {
-        let Some(&(k, page)) = self.dropped.get(&offset) else { return bad(format!("dropped stream at {offset:#x} is not in the texture table")) };
-        let run = self.run(k)?;
-        let t = &self.textures[k];
-        let at = (page.checked_sub(t.base).ok_or_else(|| Error::Format("dropped stream before its run".into()))?) as usize * 4096;
+        let Ok(i) = self.dropped.binary_search_by_key(&offset, |d| d.0) else { return bad(format!("dropped stream at {offset:#x} is not in the texture table")) };
+        let (_, k, page) = self.dropped[i];
+        if page == u32::MAX {
+            return bad("dropped stream before its run");
+        }
+        let run = self.run(k as usize)?;
+        let at = page as usize * 4096;
         run.get(at..at + e.dsz as usize).map(<[u8]>::to_vec).ok_or_else(|| Error::Format("dropped stream outside its run".into()))
     }
 
     /// Texture `k`'s decoded run with its top level rebuilt (kept: a level is several streams).
     fn run(&self, k: usize) -> Result<Arc<Vec<u8>>, Error> {
-        if let Some(r) = cached(&self.run_cache, k) {
+        let key = Key { pack: self.id, kind: Kind::Run, a: k as u64, b: 0 };
+        if let Some(r) = cached(key) {
             return Ok(r);
         }
-        let t = &self.textures[k];
+        let t = &self.texture(k)?;
         let tex = textures::Tex { width: t.width, height: t.height, depth: t.depth, mips: t.mips, format: t.format, layout: t.layout };
         let mut run = vec![0u8; t.run_pages as usize * 4096];
         if let Some((at, len, dlen)) = t.half {
@@ -532,7 +825,7 @@ impl<S: Source> Pack<S> {
             textures::expand_half(&tex, &half, &mut run).map_err(Error::Format)?;
         } else {
             for &(off, page, dsize, codec) in &t.level1 {
-                let Some((_, e)) = self.entry_at(off) else { return bad("level 1 stream is not an entry") };
+                let Some((_, e)) = self.find(off)? else { return bad("level 1 stream is not an entry") };
                 let d = if (1..=7).contains(&codec) {
                     // a BCPack stream, kept as the title's file has it
                     let raw = match e.codec {
@@ -554,13 +847,14 @@ impl<S: Source> Pack<S> {
             textures::synth_top(&tex, &mut run).map_err(Error::Format)?;
         }
         let run = Arc::new(run);
-        keep(&self.run_cache, k, &run, 8);
+        keep(key, &run);
         Ok(run)
     }
 
     /// Entry `i`'s original zlib bytes: libdeflate 12 of its decoded bytes.
     fn original_zlib(&self, i: usize, e: Entry) -> Result<Arc<Vec<u8>>, Error> {
-        if let Some(z) = cached(&self.zlib_cache, i) {
+        let key = Key { pack: self.id, kind: Kind::Zlib, a: i as u64, b: 0 };
+        if let Some(z) = cached(key) {
             return Ok(z);
         }
         if e.flags & LOSSY != 0 {
@@ -572,12 +866,13 @@ impl<S: Source> Pack<S> {
             return bad(format!("re-deflating the stream at {:#x} gives {} bytes, not {}", e.orig, z.len(), e.osz));
         }
         let z = Arc::new(z);
-        keep(&self.zlib_cache, i, &z, 8);
+        keep(key, &z);
         Ok(z)
     }
 
     fn chunk(&self, i: usize, e: Entry, k: usize) -> Result<Arc<Vec<u8>>, Error> {
-        if let Some(c) = cached(&self.chunk_cache, (i, k)) {
+        let key = Key { pack: self.id, kind: Kind::Chunk, a: i as u64, b: k as u64 };
+        if let Some(c) = cached(key) {
             return Ok(c);
         }
         let size = 1usize << e.shift;
@@ -601,18 +896,26 @@ impl<S: Source> Pack<S> {
             return bad("chunk of another size");
         }
         let d = Arc::new(d);
-        keep(&self.chunk_cache, (i, k), &d, 16);
+        keep(key, &d);
         Ok(d)
     }
 
     /// The original file's bytes `[offset, offset + out.len())`. `Ok(true)`: exactly the original's; `Ok(false)`:
     /// part of the range is a replacement (a re-encoded file image and zeros; a movie's head, locator and zeros).
     pub fn read_plain(&self, offset: u64, out: &mut [u8]) -> Result<bool, Error> {
-        let Some(mut i) = self.entries.partition_point(|e| e.orig <= offset).checked_sub(1) else { return Err(Error::OutOfRange { offset }) };
+        let Some((mut i, _)) = self.row_before(offset)? else { return Err(Error::OutOfRange { offset }) };
         let (mut pos, end) = (offset, offset + out.len() as u64);
         let mut exact = true;
+        // (the page of the table the walk is in: a read that crosses entries takes each page once)
+        let mut rows: Option<(usize, Arc<Vec<Entry>>)> = None;
         while pos < end {
-            let Some(&e) = self.entries.get(i) else { return Err(Error::OutOfRange { offset: pos }) };
+            if i >= self.count {
+                return Err(Error::OutOfRange { offset: pos });
+            }
+            if rows.as_ref().is_none_or(|(p, _)| *p != i / PAGE_ROWS) {
+                rows = Some((i / PAGE_ROWS, self.page(i / PAGE_ROWS)?));
+            }
+            let Some(&e) = rows.as_ref().and_then(|(_, r)| r.get(i % PAGE_ROWS)) else { return Err(Error::OutOfRange { offset: pos }) };
             let e_end = e.orig + e.osz as u64;
             if pos >= e_end {
                 return Err(Error::OutOfRange { offset: pos });
@@ -668,7 +971,7 @@ impl<S: Source> Pack<S> {
 
     /// The replaced clip a locator token names (the low 32 bits: the entry index), or the one at an offset.
     pub fn movie(&self, token: u64) -> Option<Movie> {
-        let e = *self.entries.get(token as u32 as usize)?;
+        let e = self.row(token as u32 as usize).ok()??;
         if e.codec != MOVIE {
             return None;
         }
@@ -843,6 +1146,252 @@ mod tests {
             packs += 1;
         }
         assert!(packs > 0, "no .expect files");
+    }
+
+    /// One row of an entry table: (original size, decoded size, stored offset, stored size, codec, shift).
+    type Row = (u32, u32, u64, u32, u8, u8);
+
+    /// A pack in memory: `data` after the header (a row's stored offset counts from the pack's start, so the first
+    /// byte of `data` is at 48), the rows, and a texture table if one is given.
+    fn pack_of(data: &[u8], rows: &[Row], textures: Option<&[u8]>) -> Vec<u8> {
+        let mut f = vec![0u8; 48];
+        f.extend_from_slice(data);
+        let et = f.len() as u64;
+        let mut orig = 0u64;
+        for &(osz, dsz, at, len, codec, shift) in rows {
+            f.extend_from_slice(&orig.to_le_bytes());
+            f.extend_from_slice(&osz.to_le_bytes());
+            f.extend_from_slice(&dsz.to_le_bytes());
+            f.extend_from_slice(&at.to_le_bytes());
+            f.extend_from_slice(&len.to_le_bytes());
+            f.extend_from_slice(&[codec, 0, shift, 0]);
+            orig += osz as u64;
+        }
+        let bt = f.len() as u64;
+        let tt = textures.map_or(0, |t| {
+            f.extend_from_slice(t);
+            bt
+        });
+        f[..4].copy_from_slice(b"GPK2");
+        f[4..8].copy_from_slice(&2u32.to_le_bytes());
+        f[8..16].copy_from_slice(&orig.to_le_bytes());
+        f[16..20].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+        f[24..32].copy_from_slice(&et.to_le_bytes());
+        f[32..40].copy_from_slice(&bt.to_le_bytes());
+        f[40..48].copy_from_slice(&tt.to_le_bytes());
+        f
+    }
+
+    /// The byte the test packs hold for an original offset.
+    fn byte_at(offset: u64) -> u8 {
+        (offset.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
+    }
+
+    fn step(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        *seed >> 33
+    }
+
+    /// Tests that set the budget of the shared store, one at a time.
+    static BUDGET: Mutex<()> = Mutex::new(());
+
+    fn kept_of(pack: u64) -> Vec<Key> {
+        kept().items.keys().filter(|k| k.pack == pack).copied().collect()
+    }
+
+    /// The table is read a page at a time and only every 128th row's offset is in memory: every lookup and every
+    /// read must give what the whole table gives, also across pages and at their edges.
+    #[test]
+    fn the_paged_table_answers_as_the_whole_table_does() {
+        let mut seed = 7u64;
+        let (mut rows, mut data, mut whole) = (Vec::<Row>::new(), Vec::new(), Vec::new());
+        let mut orig = 0u64;
+        for i in 0..1000usize {
+            let size = 1 + (step(&mut seed) % 5000) as u32;
+            let absent = i % 7 == 3;
+            if absent {
+                rows.push((size, 0, 0, 0, ABSENT, 0));
+            } else {
+                rows.push((size, 0, 48 + data.len() as u64, size, RAW, 0));
+                data.extend((orig..orig + size as u64).map(byte_at));
+            }
+            whole.push((orig, size, absent));
+            orig += size as u64;
+        }
+        let pack = Pack::open(pack_of(&data, &rows, None)).unwrap();
+        assert_eq!(pack.original_size(), orig);
+        assert_eq!(pack.entries().len(), 1000);
+        assert_eq!(pack.firsts.len(), 8, "one offset in memory per {PAGE_ROWS} rows");
+        let listed: Vec<(u64, u32)> = pack.entries().iter().map(|e| (e.orig, e.osz)).collect();
+        assert_eq!(listed, whole.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>());
+        for (i, &(o, size, absent)) in whole.iter().enumerate() {
+            let (k, e) = pack.entry_at(o).unwrap_or_else(|| panic!("row {i} not found at {o:#x}"));
+            assert_eq!((k, e.orig, e.osz, e.codec), (i, o, size, if absent { ABSENT } else { RAW }));
+            assert_eq!(pack.entries().get(i).map(|e| e.orig), Some(o));
+            if size > 1 {
+                assert!(pack.entry_at(o + 1).is_none(), "no entry starts inside row {i}");
+            }
+        }
+        assert!(pack.entry_at(orig).is_none() && pack.entries().get(1000).is_none());
+        // reads of every shape: inside a row, across rows, across pages of the table, up to the last byte
+        for _ in 0..4000 {
+            let at = step(&mut seed) % orig;
+            let len = (1 + step(&mut seed) % 20_000).min(orig - at) as usize;
+            let first = whole.partition_point(|w| w.0 <= at) - 1;
+            let hole = whole[first..].iter().take_while(|w| w.0 < at + len as u64).find(|w| w.2).map(|w| w.0.max(at));
+            let mut out = vec![0u8; len];
+            match (pack.read_plain(at, &mut out), hole) {
+                (Ok(true), None) => assert!(out.iter().enumerate().all(|(k, &b)| b == byte_at(at + k as u64)), "bytes at {at:#x} (+{len})"),
+                (Err(Error::Absent { offset }), Some(h)) => assert_eq!(offset, h, "the first byte the pack does not hold, read at {at:#x} (+{len})"),
+                (got, want) => panic!("read at {at:#x} (+{len}): {got:?}, absent at {want:?}"),
+            }
+        }
+        assert!(matches!(pack.read_plain(orig, &mut [0u8; 1]), Err(Error::OutOfRange { .. })));
+        assert!(matches!(pack.read_plain(orig - 1, &mut [0u8; 2]), Err(Error::OutOfRange { .. }) | Err(Error::Absent { .. })));
+        // in memory: 8 offsets and at most PAGES_KEPT parsed pages, however many rows the table has
+        assert!(pack.pages.lock().unwrap().len() <= PAGES_KEPT);
+        assert!(pack.index_bytes() <= 8 * 8 + PAGES_KEPT * PAGE_ROWS * 32, "{} bytes", pack.index_bytes());
+    }
+
+    /// A table that does not tile the file is refused when the pack is opened, as before the table was paged.
+    #[test]
+    fn a_table_with_a_gap_is_refused() {
+        let mut f = pack_of(&[0u8; 16], &(0..300).map(|_| (16, 0, 48, 16, RAW, 0)).collect::<Vec<Row>>(), None);
+        let et = u64_at(&f, 24) as usize;
+        f[et + 200 * 32..et + 200 * 32 + 8].copy_from_slice(&7u64.to_le_bytes());
+        assert!(matches!(Pack::open(f), Err(Error::Format(m)) if m.contains("do not tile")));
+        // and a table cut short of its rows is an error, not a panic
+        let mut f = pack_of(&[0u8; 16], &(0..300).map(|_| (16, 0, 48, 16, RAW, 0)).collect::<Vec<Row>>(), None);
+        f.truncate(et + 100 * 32);
+        assert!(Pack::open(f).is_err());
+    }
+
+    /// The store of decoded data is one for all packs and bounded in bytes: reads give the same bytes with any
+    /// budget, what is held never exceeds it, the least recently used chunk goes first, and a closed pack leaves
+    /// nothing behind.
+    #[test]
+    fn decoded_data_kept_stays_within_the_budget() {
+        let _one = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        // six CHUNKED entries of ten 4 KB chunks each, stored uncompressed (method 0)
+        const CHUNK: usize = 4096;
+        let (mut rows, mut data) = (Vec::<Row>::new(), Vec::new());
+        let mut orig = 0u64;
+        for _ in 0..6 {
+            let at = 48 + data.len() as u64;
+            for _ in 0..10 {
+                data.extend_from_slice(&(CHUNK as u32).to_le_bytes());
+            }
+            data.extend((orig..orig + 10 * CHUNK as u64).map(byte_at));
+            rows.push((10 * CHUNK as u32, 10 * CHUNK as u32, at, (data.len() as u64 + 48 - at) as u32, CHUNKED, 12));
+            orig += 10 * CHUNK as u64;
+        }
+        let pack = Pack::open(pack_of(&data, &rows, None)).unwrap();
+        let read_all = |pack: &Pack<Vec<u8>>| {
+            let mut seed = 99u64;
+            for _ in 0..600 {
+                let at = step(&mut seed) % orig;
+                let len = (1 + step(&mut seed) % 9000).min(orig - at) as usize;
+                let mut out = vec![0u8; len];
+                assert!(pack.read_plain(at, &mut out).unwrap());
+                assert!(out.iter().enumerate().all(|(k, &b)| b == byte_at(at + k as u64)), "bytes at {at:#x} (+{len})");
+                let held = cache_use();
+                assert!(held.bytes <= held.budget, "{held:?}");
+            }
+        };
+        set_cache_budget(5 * CHUNK);
+        read_all(&pack);
+        let mine = kept_of(pack.id);
+        assert!(!mine.is_empty() && mine.len() <= 5, "{} chunks kept with room for five", mine.len());
+        // least recently used first: with room for two, A B A C leaves A and C
+        set_cache_budget(0);
+        set_cache_budget(2 * CHUNK);
+        let chunk = |k: u64| Key { pack: pack.id, kind: Kind::Chunk, a: 0, b: k };
+        for k in [0u64, 1, 0, 2] {
+            pack.read_plain(k * CHUNK as u64, &mut [0u8; 1]).unwrap();
+        }
+        let mine = kept_of(pack.id);
+        assert!(mine.contains(&chunk(0)) && mine.contains(&chunk(2)) && !mine.contains(&chunk(1)), "{mine:?}");
+        // nothing kept at all: the same bytes, decoded every time
+        set_cache_budget(0);
+        read_all(&pack);
+        assert!(kept_of(pack.id).is_empty());
+        // a buffer larger than the whole budget is not kept, and does not push the others out
+        set_cache_budget(CHUNK + CHUNK / 2);
+        pack.read_plain(0, &mut [0u8; 1]).unwrap();
+        keep(Key { pack: pack.id, kind: Kind::Run, a: 0, b: 0 }, &Arc::new(vec![0u8; 2 * CHUNK]));
+        assert_eq!(kept_of(pack.id), vec![chunk(0)]);
+        // a closed pack's buffers leave the store
+        set_cache_budget(CACHE_DEFAULT);
+        read_all(&pack);
+        let id = pack.id;
+        assert!(!kept_of(id).is_empty());
+        drop(pack);
+        assert!(kept_of(id).is_empty());
+        // and the store's count is what it holds (other tests' packs use it at the same time)
+        let k = kept();
+        assert_eq!(k.bytes, k.items.values().map(|(_, v)| v.len()).sum::<usize>());
+        assert_eq!(k.order.len(), k.items.len());
+    }
+
+    /// The texture table stays in the pack: the walk at opening keeps each row's place and the dropped streams
+    /// (sorted, a stream's page counted from its texture's run), and a row reads back whole.
+    #[test]
+    fn the_texture_table_is_read_from_the_pack() {
+        let u = |v: u32| v.to_le_bytes();
+        let mut t = Vec::new();
+        t.extend_from_slice(b"TEX2");
+        t.extend(u(3));
+        // texture 0: level 1 in two streams, top level dropped as three streams
+        for v in [2048u32, 1024, 1, 12, 98, 0x105, 500, 700, 2, 3] {
+            t.extend(u(v));
+        }
+        for (off, page, size, codec) in [(0x9000u64, 500u32, 0x4000u32, 8u32), (0xA000, 504, 0x2000, 5)] {
+            t.extend(off.to_le_bytes());
+            t.extend(u(page));
+            t.extend(u(size));
+            t.extend(u(codec));
+        }
+        for (off, page) in [(0x30000u64, 600u32), (0x10000, 520), (0x20000, 560)] {
+            t.extend(off.to_le_bytes());
+            t.extend(u(page));
+        }
+        // texture 1: a single level with a half copy, one dropped stream
+        for v in [1024u32, 1024, 1, 1, 71, 0x10a, 2000, 128, 0, 1] {
+            t.extend(u(v));
+        }
+        t.extend(0x1234u64.to_le_bytes());
+        t.extend(u(777));
+        t.extend(u(65536));
+        t.extend(0x50000u64.to_le_bytes());
+        t.extend(u(2000));
+        // texture 2 names a stream texture 0 named too (the later row counts) and one before its own run
+        for v in [512u32, 512, 1, 10, 77, 0x105, 3000, 64, 1, 2] {
+            t.extend(u(v));
+        }
+        t.extend(0xB000u64.to_le_bytes());
+        t.extend(u(3000));
+        t.extend(u(0x1000));
+        t.extend(u(8));
+        for (off, page) in [(0x20000u64, 3010u32), (0x60000, 2999)] {
+            t.extend(off.to_le_bytes());
+            t.extend(u(page));
+        }
+        let pack = Pack::open(pack_of(&[0u8; 16], &[(0x70000, 0, 0, 0, ABSENT, 0)], Some(&t))).unwrap();
+        assert_eq!(pack.texture_count(), 3);
+        assert_eq!(pack.dropped, vec![(0x10000, 0, 20), (0x20000, 2, 10), (0x30000, 0, 100), (0x50000, 1, 0), (0x60000, 2, u32::MAX)]);
+        let a = pack.texture(0).unwrap();
+        assert_eq!((a.width, a.height, a.depth, a.mips, a.format, a.layout, a.base, a.run_pages), (2048, 1024, 1, 12, 98, 0x105, 500, 700));
+        assert_eq!(a.level1, vec![(0x9000, 500, 0x4000, 8), (0xA000, 504, 0x2000, 5)]);
+        assert!(a.half.is_none());
+        let b = pack.texture(1).unwrap();
+        assert_eq!((b.width, b.format, b.base, b.half, b.level1.len()), (1024, 71, 2000, Some((0x1234, 777, 65536)), 0));
+        let c = pack.texture(2).unwrap();
+        assert_eq!((c.width, c.base, c.level1.clone()), (512, 3000, vec![(0xB000, 3000, 0x1000, 8)]));
+        assert!(pack.texture(3).is_err());
+        // a table cut short is refused when the pack is opened
+        let mut f = pack_of(&[0u8; 16], &[(0x70000, 0, 0, 0, ABSENT, 0)], Some(&t));
+        f.truncate(f.len() - 5);
+        assert!(matches!(Pack::open(f), Err(Error::Format(m)) if m.contains("past the end")));
     }
 
     /// A pack built in memory: a RAW entry reads back, an ABSENT one and a read past the end are refused.
