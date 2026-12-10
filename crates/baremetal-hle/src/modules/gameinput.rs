@@ -882,8 +882,27 @@ static LIVE_PAD: Mutex<PadState> = Mutex::new(PadState {
     right_y: 0.0,
 });
 
+/// Whether the host takes live input (pad and keys): off while its window or app is not in front.
+static LIVE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The host's window or app came to the front (`true`) or left it (`false`). Leaving releases every
+/// held key and the pad, and readings handed in while away are dropped: a release that happens
+/// while the host is not in front never reaches it, and the title would see the button held for
+/// as long as it is away. Upstream's window does this in its event loop; a host without one (the
+/// phone app, whose controller timer keeps running) calls this.
+pub fn set_live_input(front: bool) {
+    LIVE_INPUT.store(front, Ordering::Relaxed);
+    if !front {
+        release_live_keys();
+        release_live_pad();
+    }
+}
+
 /// Updates the live macOS controller state from a `GCExtendedGamepad` snapshot.
 pub fn set_live_pad(snapshot: ControllerSnapshot) {
+    if !LIVE_INPUT.load(Ordering::Relaxed) {
+        return;
+    }
     *lock(&LIVE_PAD) = pad_from_snapshot(snapshot);
 }
 
@@ -916,6 +935,9 @@ static LIVE: Mutex<std::collections::BTreeSet<u8>> = Mutex::new(std::collections
 /// A key went down or up in the host window; `vk` is a Windows virtual key.
 pub fn set_live_key(vk: u8, down: bool) {
     let mut live = lock(&LIVE);
+    if down && !LIVE_INPUT.load(Ordering::Relaxed) {
+        return;
+    }
     if down {
         live.insert(vk);
     } else {
@@ -2283,6 +2305,26 @@ mod tests {
         };
         assert_eq!(pad_from_snapshot(both).buttons, VIEW | A);
         assert_eq!(pad_from_snapshot(ControllerSnapshot::default()).buttons, 0);
+    }
+
+    /// A host that leaves the front lets go of what was held, and takes nothing until it is back.
+    #[test]
+    fn live_input_is_released_and_dropped_while_the_host_is_not_in_front() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        release_live_keys();
+        release_live_pad();
+        set_live_key(0x0D, true);
+        set_live_pad(ControllerSnapshot { a: true, left_trigger: 1.0, ..Default::default() });
+        assert!(is_live_key_down(0x0D) && live_pad_active());
+        set_live_input(false);
+        assert!(!is_live_key_down(0x0D) && !live_pad_active());
+        set_live_key(0x0D, true);
+        set_live_pad(ControllerSnapshot { a: true, ..Default::default() });
+        assert!(!is_live_key_down(0x0D) && !live_pad_active());
+        set_live_input(true);
+        set_live_pad(ControllerSnapshot { a: true, ..Default::default() });
+        assert!(live_pad_active());
+        release_live_pad();
     }
 
     /// `BAREMETAL_STICK_DEADZONE` reaches the macOS controller, the one host pad this port has.

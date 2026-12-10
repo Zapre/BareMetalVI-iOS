@@ -447,6 +447,8 @@ fn connect_gpu() {
 /// background: call with `false` when the scene resigns active, `true` when it is active again.
 pub fn set_foreground(active: bool) {
     baremetal_gpu::set_window_hidden(!active);
+    // Held buttons and keys are let go when the app leaves the front, as upstream's window does.
+    crate::modules::gameinput::set_live_input(active);
     tracing::info!(active, "boot: app foreground state");
 }
 
