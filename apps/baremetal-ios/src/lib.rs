@@ -10,6 +10,7 @@
 //! - `data`: folders on the phone, data shipped in the bundle, switch defaults, the report zip.
 //! - `metal`, `memcheck`, `lift`: the checks that need no title.
 //! - `sync`: the network link to the PC: data in, logs and shader misses out.
+//! - `crash`: last words on a fatal signal or an exit.
 //! - `boot`: starting the title (the iOS counterpart of `apps/baremetal/src/native_run.rs`).
 pub mod sync;
 
@@ -17,6 +18,8 @@ pub mod sync;
 mod app;
 #[cfg(target_os = "ios")]
 mod boot;
+#[cfg(target_os = "ios")]
+mod crash;
 #[cfg(target_os = "ios")]
 mod data;
 #[cfg(target_os = "ios")]

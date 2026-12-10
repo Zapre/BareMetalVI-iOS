@@ -46,6 +46,7 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     // Settings before anything else: the runtime reads its switches from the environment, and the
     // environment may only be changed while this is the only thread.
     let settings = crate::data::apply_environment();
+    crate::crash::install();
     crate::log::open();
     logln!(" ");
     logln!(

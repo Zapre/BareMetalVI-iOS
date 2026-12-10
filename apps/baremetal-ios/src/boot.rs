@@ -32,6 +32,20 @@ fn exe_name() -> Result<String, String> {
     }
 }
 
+fn packs_under(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            packs_under(&path, out);
+        } else if path.extension().is_some_and(|e| e == "gpk") {
+            out.push(path);
+        }
+    }
+}
+
 /// What has to be on the phone before a boot can start; each missing piece is one line.
 pub fn missing_pieces() -> Vec<String> {
     let mut missing = Vec::new();
@@ -50,6 +64,27 @@ pub fn missing_pieces() -> Vec<String> {
                 ));
             }
         }
+    }
+    // The packed-data reader takes a pack only when its marker (`<pack>.gpk.done`) is beside it: a
+    // pack without one looks absent to the title, which then stops at its first archive.
+    let mut packs = Vec::new();
+    packs_under(&crate::data::bootpack_dir(), &mut packs);
+    let unmarked: Vec<_> = packs
+        .iter()
+        .filter(|p| !std::path::Path::new(&format!("{}.done", p.display())).is_file())
+        .collect();
+    if packs.is_empty() {
+        missing.push("Documents/bootpack holds no packs (*.gpk)".to_owned());
+    } else if !unmarked.is_empty() {
+        let first = unmarked[0]
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        missing.push(format!(
+            "{} of {} packs in Documents/bootpack have no marker file (<pack>.gpk.done), {first} for one: tap Sync",
+            unmarked.len(),
+            packs.len()
+        ));
     }
     if !crate::data::library_cache()
         .join(baremetal_metal::prebuilt::MANIFEST)

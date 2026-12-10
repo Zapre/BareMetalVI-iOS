@@ -57,6 +57,19 @@ pub fn open() {
         .append(true)
         .open(&path)
         .ok();
+    if let Some(file) = &file {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // The runtime crates and the lifted runtime also print (`println!`, `eprintln!`, C's
+        // `stderr`): a phone shows that to nobody, so it goes to the log file too. And the last
+        // words of a dying process are written to the same file.
+        // SAFETY: duplicating an open descriptor onto standard output and standard error.
+        unsafe {
+            libc::dup2(fd, 1);
+            libc::dup2(fd, 2);
+        }
+        crate::crash::set_log_fd(fd);
+    }
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State { file, path, screen });
     std::panic::set_hook(Box::new(|info| {
         line(&format!("PANIC: {info}"));
