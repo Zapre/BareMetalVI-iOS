@@ -513,12 +513,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.retry_fetched();
         if let Some(p) = self.libraries.compute.get(&key) {
             self.shaders.cached += 1;
-            return p.clone();
+            let p = p.clone();
+            self.count_fetch_put_off(&p);
+            return p;
         }
         let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
         if matches!(made, Pipe::Refused(w) if w == why::PUT_OFF_FETCH) {
+            // Kept here as put off (the draws that follow do not each ask again) and counted as
+            // a put-off, so that no cache above this one keeps it (`glue::pipe_lookup`,
+            // `glue::thread_pipe`): those only go when the title destroys the pipeline.
             self.libraries.waiting_compute.push(key);
+            self.libraries.compute.insert(key, made.clone());
+            self.count_fetch_put_off(&made);
+            return made;
         }
         #[cfg(target_vendor = "apple")]
         if baremetal_metal::metal::render_compile_wait_pending() {
@@ -645,12 +653,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.retry_fetched();
         if let Some(p) = self.libraries.render.get(&key) {
             self.shaders.cached += 1;
-            return p.clone();
+            let p = p.clone();
+            self.count_fetch_put_off(&p);
+            return p;
         }
         let put_off = self.shaders.put_off;
         let made = self.make_render(vs, more, ps, graphics, name);
         if matches!(made, Pipe::Refused(w) if w == why::PUT_OFF_FETCH) {
+            // As for a compute pipeline: kept here, and a put-off to every cache above.
             self.libraries.waiting_render.push(key);
+            self.libraries.render.insert(key, made.clone());
+            self.count_fetch_put_off(&made);
+            return made;
         }
         #[cfg(target_vendor = "apple")]
         if baremetal_metal::metal::render_compile_wait_pending() {
@@ -660,6 +674,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.libraries.render.insert(key, made.clone());
         }
         made
+    }
+
+    /// A pipeline handed out while its library is on its way from the PC counts as put off,
+    /// each time: the callers cache and publish what they are handed unless that count moved,
+    /// and what they cache is never asked for here again.
+    fn count_fetch_put_off(&mut self, pipe: &Pipe<B>) {
+        if matches!(pipe, Pipe::Refused(w) if *w == why::PUT_OFF_FETCH) {
+            self.shaders.put_off += 1;
+        }
     }
 
     /// Forgets the pipelines put off for a library asked for from the PC once a library has

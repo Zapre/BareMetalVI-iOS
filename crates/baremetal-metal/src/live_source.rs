@@ -59,8 +59,27 @@ pub enum Asked {
 #[derive(Clone)]
 enum State {
     Waiting,
-    Stored,
+    /// Stored, and missed again that many times since.
+    Stored(u32),
     GivenUp(String),
+}
+
+/// What a miss of a key in `state` comes to, and the state after it; `true` when the source is
+/// to be asked. A key that was stored and is missed again: the first time it is taken for a
+/// conversion that looked before the file was there (nothing is asked, the waiting pipelines are
+/// made again); after that the file is there and cannot be used (it holds another stage, or is
+/// too short), and asking again would bring the same bytes without end.
+fn missed(state: Option<&State>) -> (Asked, State, bool) {
+    match state {
+        None => (Asked::Pending, State::Waiting, true),
+        Some(State::Waiting) => (Asked::Pending, State::Waiting, false),
+        Some(State::Stored(0)) => (Asked::Pending, State::Stored(1), false),
+        Some(State::Stored(_)) => {
+            let why = "the library the PC sent is stored and cannot be used for this conversion".to_owned();
+            (Asked::GivenUp(why.clone()), State::GivenUp(why), false)
+        }
+        Some(State::GivenUp(why)) => (Asked::GivenUp(why.clone()), State::GivenUp(why.clone()), false),
+    }
 }
 
 struct Job {
@@ -119,13 +138,22 @@ pub(crate) fn ask(dir: &Path, key: &str, dxil: &[u8], record: impl FnOnce() -> S
     }
     let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     let shared = guard.get_or_insert_with(Shared::default);
-    match shared.states.get(key) {
-        // Stored and still not read: the file went again (pruned, or unreadable). Ask anew.
-        Some(State::Waiting) => return Asked::Pending,
-        Some(State::GivenUp(why)) => return Asked::GivenUp(why.clone()),
-        Some(State::Stored) | None => {}
+    let (asked, state, fetch) = missed(shared.states.get(key));
+    let stored_before = matches!(state, State::Stored(_));
+    let gave_up_now = matches!(state, State::GivenUp(_)) && !matches!(shared.states.get(key), Some(State::GivenUp(_)));
+    shared.states.insert(key.to_owned(), state);
+    if !fetch {
+        drop(guard);
+        if stored_before || gave_up_now {
+            // The pipelines that wait are tried again: they find the file, or their refusal.
+            if gave_up_now {
+                GIVEN_UP.fetch_add(1, Relaxed);
+                tracing::warn!(key = &key[..key.len().min(16)], "metal: a library fetched from the PC is stored and still cannot be used; its pipelines are refused");
+            }
+            ARRIVALS.fetch_add(1, Relaxed);
+        }
+        return asked;
     }
-    shared.states.insert(key.to_owned(), State::Waiting);
     shared.queue.push_back(Job { dir: dir.to_owned(), key: key.to_owned(), record: record(), dxil: dxil.to_vec() });
     if shared.workers < WORKERS {
         shared.workers += 1;
@@ -157,7 +185,7 @@ fn work() {
         let state = match &outcome {
             Ok(()) => {
                 STORED.fetch_add(1, Relaxed);
-                State::Stored
+                State::Stored(0)
             }
             Err(why) => {
                 let n = GIVEN_UP.fetch_add(1, Relaxed) + 1;
@@ -266,6 +294,22 @@ mod tests {
     fn bytes_that_are_no_cache_file_are_not_stored() {
         let stored = fetch(|| Ok(b"not a library".to_vec()), |b| store(Path::new("."), "00", b), |_| panic!("no pause"));
         assert!(stored.is_err_and(|e| e.contains("not a library cache file")));
+    }
+
+    /// A key is asked for once. Missed again after its file was stored, it is not asked for
+    /// again: once it is taken for a conversion that looked too early, then it is given up.
+    #[test]
+    fn a_stored_library_that_is_missed_again_is_not_fetched_without_end() {
+        let (asked, state, fetch) = missed(None);
+        assert!(asked == Asked::Pending && fetch && matches!(state, State::Waiting));
+        let (asked, _, fetch) = missed(Some(&State::Waiting));
+        assert!(asked == Asked::Pending && !fetch);
+        let (asked, state, fetch) = missed(Some(&State::Stored(0)));
+        assert!(asked == Asked::Pending && !fetch && matches!(state, State::Stored(1)));
+        let (asked, state, fetch) = missed(Some(&state));
+        assert!(matches!(asked, Asked::GivenUp(_)) && !fetch && matches!(state, State::GivenUp(_)));
+        let (asked, _, fetch) = missed(Some(&state));
+        assert!(matches!(asked, Asked::GivenUp(_)) && !fetch);
     }
 
     #[test]

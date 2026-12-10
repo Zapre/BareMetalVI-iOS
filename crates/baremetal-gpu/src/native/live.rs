@@ -346,6 +346,59 @@ impl Live {
     }
 }
 
+/// The view pairs of chunks that lost their views, until they may be freed. A pair's heap
+/// entries are read by the GPU when a draw runs, and a draw recorded before the chunk lost its
+/// view goes by a page table that still names the pair: freed at once, the entries would read
+/// as nothing for that draw, and once the slot had another chunk, as that chunk's bytes. So a
+/// pair waits [`Idle::FRAMES`] frames (the lists recorded with the old table are submitted by
+/// then), then for the work submitted until then to finish.
+pub struct Idle<K> {
+    /// The pair, the frame it was first seen without a view, and the mark of submitted work
+    /// taken once it had waited its frames (`Some(None)`: the backend gives no mark).
+    waiting: Vec<(K, u64, Option<Option<u64>>)>,
+}
+
+impl<K> Default for Idle<K> {
+    fn default() -> Self {
+        Idle { waiting: Vec::new() }
+    }
+}
+
+impl<K: Copy + PartialEq> Idle<K> {
+    /// Frames a pair waits before the mark is taken.
+    pub const FRAMES: u64 = 2;
+    /// Frames more it waits where the backend cannot say when work has finished.
+    pub const GRACE: u64 = 8;
+
+    /// `gone`: the pairs whose chunks have no view now, in frame `frame`. `mark` gives the mark
+    /// of the work submitted so far, `done` whether the work before a mark has finished.
+    /// Returns the pairs to free now. A pair whose chunk has a view again is forgotten.
+    pub fn step(&mut self, gone: &[K], frame: u64, mark: impl Fn() -> Option<u64>, done: impl Fn(u64) -> bool) -> Vec<K> {
+        self.waiting.retain(|w| gone.contains(&w.0));
+        for k in gone {
+            if !self.waiting.iter().any(|w| w.0 == *k) {
+                self.waiting.push((*k, frame, None));
+            }
+        }
+        let mut free = Vec::new();
+        self.waiting.retain_mut(|(k, seen, marked)| {
+            if marked.is_none() && frame >= *seen + Self::FRAMES {
+                *marked = Some(mark());
+            }
+            let may = match *marked {
+                None => false,
+                Some(Some(m)) => done(m),
+                Some(None) => frame >= *seen + Self::FRAMES + Self::GRACE,
+            };
+            if may {
+                free.push(*k);
+            }
+            !may
+        });
+        free
+    }
+}
+
 /// Whether a page's `mincore` byte says the page holds data: it is in memory (bit 0) or went
 /// from there to the compressor (0x20). Not "any bit": the kernel sets 0x80 on every page that
 /// is not a file's, touched or not (xnu `bsd/kern/kern_mman.c`), which would make every chunk of
@@ -496,6 +549,37 @@ mod tests {
         assert_eq!(ever.expire(), 0);
         assert_eq!(ever.views()[&1][0], 1);
         assert_eq!(live.snapshot()[&1][0] & 0b110, 0b110);
+    }
+
+    /// A pair is freed only after it has waited its frames and the work submitted until then
+    /// has finished; one whose chunk has a view again meanwhile is kept.
+    #[test]
+    fn a_pair_without_a_view_is_freed_only_when_no_work_can_name_it() {
+        let mut idle = Idle::<u32>::default();
+        let finished = std::cell::Cell::new(0u64);
+        let step = |idle: &mut Idle<u32>, gone: &[u32], frame: u64| idle.step(gone, frame, || Some(frame * 10), |m| finished.get() >= m);
+        // Seen without a view in frame 5: nothing for two frames.
+        assert_eq!(step(&mut idle, &[7, 8], 5), []);
+        assert_eq!(step(&mut idle, &[7, 8], 6), []);
+        // Frame 7: the mark is taken (70); the work before it has not finished.
+        assert_eq!(step(&mut idle, &[7, 8], 7), []);
+        // Pair 8's chunk has a view again: forgotten. Pair 7 waits for the work.
+        finished.set(69);
+        assert_eq!(step(&mut idle, &[7], 9), []);
+        finished.set(70);
+        assert_eq!(step(&mut idle, &[7], 10), [7]);
+        assert_eq!(step(&mut idle, &[], 11), []);
+        // Pair 8 goes again: it starts over.
+        assert_eq!(step(&mut idle, &[8], 12), []);
+        assert_eq!(step(&mut idle, &[8], 13), []);
+        finished.set(1000);
+        assert_eq!(step(&mut idle, &[8], 14), [8]);
+        // A backend without marks: the frames and the grace.
+        let mut idle = Idle::<u32>::default();
+        let none = |idle: &mut Idle<u32>, frame: u64| idle.step(&[1], frame, || None, |_| panic!("no mark to ask about"));
+        assert_eq!(none(&mut idle, 0), []);
+        assert_eq!(none(&mut idle, Idle::<u32>::FRAMES + Idle::<u32>::GRACE - 1), []);
+        assert_eq!(none(&mut idle, Idle::<u32>::FRAMES + Idle::<u32>::GRACE), [1]);
     }
 
     #[test]

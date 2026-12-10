@@ -364,6 +364,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     live: Option<Arc<super::live::Live>>,
     /// Chunks this host has marked live already, `(pool, chunk)`: asked before the shared list.
     marked: RefCell<CacheSet<(usize, u64)>>,
+    /// With views by use: the pairs of chunks that lost their views, until the work that may
+    /// still name them has finished ([`super::live::Idle`]).
+    idling: RefCell<super::live::Idle<addr::PairKey>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -946,6 +949,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             windows: RefCell::default(),
             live,
             marked: RefCell::default(),
+            idling: RefCell::default(),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -4909,8 +4913,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// With views by use: frees the pairs over chunks that have no view any more and puts the
-    /// null view in their heap entries at once, so that no heap goes on naming the chunks'
-    /// buffers (as for a released pool, `released_pools`).
+    /// null view in their heap entries, so that no heap goes on naming the chunks' buffers (as
+    /// for a released pool, `released_pools`): not at once but when the draws recorded while
+    /// the chunk still had its view have run ([`super::live::Idle`]), since they read the
+    /// entries when they run and a slot freed under them would show them another chunk.
     fn free_idle_pairs(&self) {
         let Some(live) = self.live.as_ref().filter(|l| l.uses()) else { return };
         self.tick_live();
@@ -4920,7 +4926,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let (freed, contract_heap) = {
             let mut c = self.contract.borrow_mut();
-            let freed = c.pairs.release_where(|k, first, last| (first..=last).any(|chunk| shown(k.pool, chunk)));
+            let gone: Vec<addr::PairKey> = c
+                .pairs
+                .keys
+                .iter()
+                .flatten()
+                .filter(|k| {
+                    let (first, last) = c.pairs.chunks_of(k);
+                    !(first..=last).any(|chunk| shown(k.pool, chunk))
+                })
+                .copied()
+                .collect();
+            let free = self.idling.borrow_mut().step(
+                &gone,
+                crate::frame::current(),
+                || self.backend.work_mark(),
+                |mark| self.backend.work_done(mark),
+            );
+            let freed = if free.is_empty() { Vec::new() } else { c.pairs.release_where(|k, _, _| !free.contains(k)) };
             (freed, c.heap.clone())
         };
         if freed.is_empty() {
