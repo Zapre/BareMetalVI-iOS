@@ -7,8 +7,10 @@ use baremetal_metal::metal::{Buffer, Metal};
 
 /// `None` (and a note on stderr) when Apple's Metal Shader Converter is not installed.
 pub fn backend() -> Option<Metal> {
+    // `BAREMETAL_MSC_PREBUILT`: no converter, the libraries come from a cache made elsewhere.
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        && std::env::var_os("BAREMETAL_MSC_PREBUILT").is_none()
     {
         baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
@@ -78,6 +80,8 @@ pub fn run(m: &Metal, work: &[Dispatch<'_, Metal>]) {
 }
 
 pub fn fixture(name: &str) -> Vec<u8> {
-    let p = format!("{}/tests/fixtures/{name}.dxil", env!("CARGO_MANIFEST_DIR"));
+    // `BAREMETAL_TEST_FIXTURES`: where the fixtures are on a host that has no source tree.
+    let dir = std::env::var("BAREMETAL_TEST_FIXTURES").unwrap_or_else(|_| format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR")));
+    let p = format!("{dir}/{name}.dxil");
     std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
 }

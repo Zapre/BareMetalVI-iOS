@@ -1,0 +1,28 @@
+# Phone defaults for the GPU side: one NAME=VALUE a line, '#' starts a comment.
+# The app sets each as an environment variable before it starts the runtime (the switches are
+# read from the environment, once, at their first use). A value the user sets wins.
+#
+# These are proposals from the switch list (docs/switches.md), not measurements: no run has been
+# traced on a phone yet. BAREMETAL_TRACE_MEMORY is on so that the first runs say where memory goes.
+
+# No shader converter on iOS: libraries come from the cache a PC made (examples/prebake.rs).
+# The app replaces <shaders> by the folder it put that cache in (writable: misses are noted there).
+BAREMETAL_MSC_PREBUILT=<shaders>/metal
+
+# The title creates its pipelines from the containers of its files ("stream pipelines"), which
+# are the containers a PC can translate and convert ahead of time. With the console pipeline
+# methods answered (the default), the host assembles containers of its own, with other bytes.
+BAREMETAL_CONSOLE_PIPELINES=0
+
+# The smallest title output, and the title's upscaler at its lowest scale.
+BAREMETAL_OUTPUT=1280x720
+BAREMETAL_RENDER_SCALE=0.5
+
+# Host texture copies: evict the least recently used past this many MiB, and drop the top two
+# mip levels of large sampled textures (level 0 from 1024 a side, level 1 too from 4096).
+BAREMETAL_METAL_TEXTURE_BUDGET_MB=1024
+BAREMETAL_TEXTURE_DROP_TOP_MIP=2
+BAREMETAL_COLD_HEAP_EVICT=1
+
+# Memory by kind every ten seconds, in the log.
+BAREMETAL_TRACE_MEMORY=10

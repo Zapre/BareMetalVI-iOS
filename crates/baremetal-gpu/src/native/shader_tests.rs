@@ -20,6 +20,7 @@ fn read(path: &str) -> Vec<u8> {
 fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
+        && std::env::var_os("BAREMETAL_MSC_PREBUILT").is_none()
     {
         baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
