@@ -71,7 +71,7 @@ fn residency_sets() -> (usize, u64, u64) {
 /// allocations), 0 untagged (the title's own memory and pools).
 fn task_memory() -> Option<(String, u64)> {
     const TASK_VM_INFO: u32 = 22;
-    const VM_REGION_SUBMAP_INFO_COUNT_64: u32 = 19;
+    const VM_REGION_SUBMAP_INFO_COUNT_64: u32 = crate::region_walk::WORDS as u32;
     unsafe extern "C" {
         fn mach_vm_region_recurse(
             task: libc::mach_port_t,
@@ -94,29 +94,15 @@ fn task_memory() -> Option<(String, u64)> {
     }
     let page = u64::from((info[1] >> 32) as u32).max(4096);
     let mib = |b: u64| b >> 20;
-    // tag -> (resident, swapped out, dirtied) pages
-    let mut tags: std::collections::HashMap<u32, (u64, u64, u64)> = std::collections::HashMap::new();
-    let (mut address, mut depth) = (0u64, 0u32);
-    loop {
-        let (mut size, mut region) = (0u64, [0i32; VM_REGION_SUBMAP_INFO_COUNT_64 as usize]);
+    // tag -> (resident, swapped out, dirtied) pages, each top-level region once.
+    let tags = crate::region_walk::by_tag(|from| {
+        let (mut address, mut size, mut depth) = (from, 0u64, 0u32);
+        let mut region = [0i32; crate::region_walk::WORDS];
         let mut n = VM_REGION_SUBMAP_INFO_COUNT_64;
         // SAFETY: region has room for `n` words of `vm_region_submap_info_64`.
         let kr = unsafe { mach_vm_region_recurse(task, &mut address, &mut size, &mut depth, region.as_mut_ptr(), &mut n) };
-        if kr != libc::KERN_SUCCESS {
-            break;
-        }
-        // `vm_region_submap_info_64`, packed to 4: user_tag at word 5, pages resident 6,
-        // swapped out 8, dirtied 9; is_submap at word 13.
-        if region[13] != 0 {
-            depth += 1;
-            continue;
-        }
-        let e = tags.entry(region[5] as u32).or_default();
-        e.0 += u64::from(region[6] as u32);
-        e.1 += u64::from(region[8] as u32);
-        e.2 += u64::from(region[9] as u32);
-        address += size;
-    }
+        (kr == libc::KERN_SUCCESS).then_some((address, size, region))
+    });
     let mut tags: Vec<(u32, (u64, u64, u64))> = tags.into_iter().collect();
     tags.sort_by_key(|&(_, (r, s, _))| std::cmp::Reverse(r + s));
     let tags: Vec<String> = tags
