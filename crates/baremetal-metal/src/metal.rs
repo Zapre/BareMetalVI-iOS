@@ -1044,6 +1044,10 @@ impl ComputeBackend for Metal {
         notes.insert(at as usize, what);
     }
 
+    fn longest_buffer(&self) -> usize {
+        self.dev.maxBufferLength()
+    }
+
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
         let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
         // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
@@ -1056,7 +1060,7 @@ impl ComputeBackend for Metal {
                     None,
                 )
         }
-        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        .ok_or_else(|| refused_wrap(&self.dev, ptr, len))?;
         let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
             buf,
@@ -1092,7 +1096,7 @@ impl ComputeBackend for Metal {
                     Some(&dealloc),
                 )
         }
-        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        .ok_or_else(|| refused_wrap(&self.dev, ptr, len))?;
         Ok(Buffer {
             buf,
             base: ptr,
@@ -1771,5 +1775,22 @@ mod tests {
         m.signal(&gate, 1);
         assert!(m.wait(&done, 1, 5000), "carried waiter did not wake on Signal(1)");
         assert!((0..N).all(|i| mem.get(2, i) == ((i as u32 + 2) * 5 + 3) * 2));
+    }
+}
+
+/// Why Metal refused to wrap `len` bytes at `ptr`, as far as can be told: a range longer than
+/// the device's longest buffer (6,144 MiB on an iPhone 17 Pro Max, less than the 6.1 GiB
+/// physical pool the title asks for), else its alignment or size.
+fn refused_wrap(dev: &Dev, ptr: *mut u8, len: usize) -> String {
+    let most = dev.maxBufferLength();
+    if len > most {
+        format!(
+            "newBufferWithBytesNoCopy refused {} MiB at {ptr:p}: longer than this device's longest buffer ({} MiB); \
+             a pool of title memory must be no longer than that to be shown to the GPU",
+            len >> 20,
+            most >> 20
+        )
+    } else {
+        format!("newBufferWithBytesNoCopy refused {len} bytes at {ptr:p} (alignment or size; the longest buffer is {} MiB)", most >> 20)
     }
 }

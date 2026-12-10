@@ -32,3 +32,11 @@ BAREMETAL_COLD_HEAP_EVICT=1
 # views, shader containers held and the texture budget (docs/switches.md, BAREMETAL_TRACE_MEMORY).
 # Read against the boot's milestones, this is the backend's own account from the first build on.
 BAREMETAL_TRACE_MEMORY=10
+
+# Residency sets (BAREMETAL_METAL_RESIDENCY_SETS) stay unset for the first boots: the backend then
+# names what each encoder uses ("useResource per encoder"), the path every Mac of 16 GB or less
+# runs. The cost of that path is in the world (about 155 ms of kernel time a drawing pass on a
+# Mac once a heap names 37,000 allocations), not in the menus. The first thing to try when the
+# world's frames show it is the value "heap": the descriptor heaps' sets only. On a phone "1"
+# means the same (the pool's own set needs more than 16 GiB), and neither changes what memory is
+# counted.

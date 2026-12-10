@@ -349,6 +349,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     memory: Arc<PoolTable>,
     /// A buffer over each pool, made the first time the GPU needs it.
     buffers: RefCell<CacheMap<usize, Rc<B::Buffer>>>,
+    /// The backend's longest buffer, in bytes. A longer pool has two buffers: its first part
+    /// in `buffers`, its last in `buffers_high` ([`Self::pool_buffer`]).
+    longest: usize,
+    buffers_high: RefCell<CacheMap<usize, Rc<B::Buffer>>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -846,6 +850,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// A host over a pool table the pool observer already feeds.
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
+        let longest = backend.longest_buffer();
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -903,6 +908,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             trace_mirrors: frame_time::enabled(),
             memory,
             buffers: RefCell::default(),
+            longest,
+            buffers_high: RefCell::default(),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -1305,7 +1312,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         crate::native::freed::check(addr, len, "resolve");
         self.forget_released();
         match self.memory.resolve(addr, len) {
-            Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr)),
+            Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len, ptr as usize, len as usize)?, ptr)),
             None => self.own_buffer(addr, len)
                 .map_or_else(|| self.span(addr, len).map(|(buf, ptr, _)| (buf, ptr)), Ok),
         }
@@ -1321,7 +1328,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         match self.memory.resolve(addr, len) {
             Some((pool, ptr)) => Ok(ResolvedView {
-                buf: self.pool_buffer(pool.id, pool.base, pool.len)?,
+                buf: self.pool_buffer(pool.id, pool.base, pool.len, ptr as usize, len as usize)?,
                 ptr,
                 span: None,
                 own: None,
@@ -1366,8 +1373,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut last = self.last_pool.borrow_mut();
             if last.generation == generation {
                 for i in 0..ways {
+                    // A pool in two buffers: which one depends on the range, not on the mapping.
                     if let Some((m, buf, sig)) = &last.hits[i]
                         && fits(m)
+                        && m.pool_len as usize <= self.longest
                     {
                         let found = (buf.clone(), (m.base as u64 + m.offset + addr - m.at) as *const u8, signature(m, *sig));
                         if i != 0 { last.hits.swap(0, i); }
@@ -1384,8 +1393,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // lookup, so a change after it only makes the hit below stale, never wrong.
         let Some(m) = self.memory.mapping_at(addr) else { return Ok(None) };
         if !fits(&m) { return Ok(None); } // multi-mapping runs/spans use the established resolver
-        let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
         let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
+        let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize, ptr as usize, len as usize)?;
         let of_mapping = self.pool_mapping_signature(&m, generation);
         let mut last = self.last_pool.borrow_mut();
         if last.generation != generation {
@@ -1688,7 +1697,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.forget_released();
         match self.memory.resolve_prefix(addr, len) {
             Some(super::memory::ResolvedPrefix::Linear(pool, ptr)) => {
-                Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr))
+                Ok((self.pool_buffer(pool.id, pool.base, pool.len, ptr as usize, len as usize)?, ptr))
             }
             Some(super::memory::ResolvedPrefix::Scattered(covered)) => {
                 if let Some((buf, ptr, _)) = self.title_alias(addr, covered) {
@@ -1787,8 +1796,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let contract_heap = {
             let mut buffers = self.buffers.borrow_mut();
             let mut c = self.contract.borrow_mut();
+            let mut high = self.buffers_high.borrow_mut();
             for &id in &gone {
                 kept.extend(buffers.remove(&id));
+                kept.extend(high.remove(&id));
                 freed_pairs.extend(c.pairs.release(id));
             }
             c.heap.clone()
@@ -2167,9 +2178,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         format!("title {addr:#x}+{len} own or unknown memory")
     }
 
-    /// The buffer over pool `id`, made the first time the GPU needs it.
-    fn pool_buffer(&self, id: usize, base: usize, len: usize) -> Result<Rc<B::Buffer>, String> {
-        let mut buffers = self.buffers.borrow_mut();
+    /// The buffer over pool `id` that shows `size` bytes at `at` of it, made the first time the
+    /// GPU needs it: the whole pool, or of a pool longer than the backend's longest buffer (an
+    /// iPhone makes 6,144 MiB and the title asks for 6.1 GiB of physical pages at once) its
+    /// first part or its last, which overlap (`baremetal_backend::backend::pool_piece`).
+    fn pool_buffer(&self, id: usize, base: usize, len: usize, at: usize, size: usize) -> Result<Rc<B::Buffer>, String> {
+        let off = at.wrapping_sub(base);
+        let (from, len) = baremetal_backend::backend::pool_piece(len, self.longest, off, size.max(1)).ok_or_else(|| {
+            format!(
+                "{size} bytes at {off:#x} of a pool of {} MiB lie in no one buffer of this device ({} MiB at the most)",
+                len >> 20,
+                self.longest >> 20
+            )
+        })?;
+        let base = base + from;
+        let mut buffers = if from == 0 { self.buffers.borrow_mut() } else { self.buffers_high.borrow_mut() };
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => e
@@ -4690,7 +4713,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let at = gpu(&buf, ptr);
             return Ok((buf, at));
         };
-        let buf = self.pool_buffer(pool.id, pool.base, pool.len)?;
+        let buf = self.pool_buffer(pool.id, pool.base, pool.len, ptr as usize, 1)?;
         let made = (buf.clone(), gpu(&buf, ptr));
         memo.bufs.insert(a, made.clone());
         Ok(made)
@@ -4898,8 +4921,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
                 None => (null.buf.clone(), null.ptr().cast_const(), 0),
                 Some(key) => {
-                    let buffer = self.pool_buffer(key.pool, key.base, key.len as usize)?;
                     let (from, size) = Pairs::span(&key);
+                    let buffer = self.pool_buffer(key.pool, key.base, key.len as usize, key.base + from as usize, size as usize)?;
                     (buffer, (key.base + from as usize) as *const u8, size)
                 }
             };

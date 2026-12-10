@@ -195,6 +195,12 @@ pub trait ComputeBackend {
 
     fn create_queue(&self) -> Result<Self::Queue, String>;
     fn create_fence(&self, initial: u64) -> Result<Self::Fence, String>;
+    /// The longest buffer the device makes, in bytes (Metal's `maxBufferLength`: 6,144 MiB on an
+    /// iPhone 17 Pro Max). A pool of title memory longer than this is wrapped in pieces
+    /// ([`pool_piece`]).
+    fn longest_buffer(&self) -> usize {
+        usize::MAX
+    }
     /// Wrap `ptr..ptr+len` (page-aligned) without copying; it stays mapped while the buffer lives.
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String>;
     /// Like [`Self::wrap_title_memory`], for short-lived host-owned buffer memory: stays
@@ -305,5 +311,92 @@ pub trait ComputeBackend {
     /// `None` when the backend can only be polled (the default).
     fn blocker(&self, _fence: &Self::Fence, _value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
         None
+    }
+}
+
+/// What a piece of a pool starts on: the host's page size (16 KiB on Apple's arm64 devices).
+const PIECE_ALIGN: usize = 1 << 14;
+
+/// The piece of a pool of `len` bytes to wrap so that `[off, off + size)` of it is shown, as
+/// `(start, length)`, where the device's longest buffer is `most` bytes. The whole pool where it
+/// fits. Else the pool's first `most` bytes or its last: the two overlap, so every range lies in
+/// one of them unless it starts before the last piece and ends after the first (in a pool of
+/// 6.1 GiB on a device that makes 6,144 MiB, a range of more than 5.9 GiB) or the pool is more
+/// than twice `most`. `None` for such a range. A range that runs past the pool's end is taken as
+/// far as the pool goes.
+pub fn pool_piece(len: usize, most: usize, off: usize, size: usize) -> Option<(usize, usize)> {
+    if len <= most {
+        return Some((0, len));
+    }
+    let most = most & !(PIECE_ALIGN - 1);
+    if most == 0 || off >= len {
+        return None;
+    }
+    let end = off.checked_add(size)?.min(len);
+    if end <= most {
+        return Some((0, most));
+    }
+    let start = (len - most).next_multiple_of(PIECE_ALIGN);
+    (off >= start).then_some((start, len - start))
+}
+
+#[cfg(test)]
+mod pool_piece_tests {
+    use super::pool_piece;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn a_pool_the_device_can_wrap_is_one_piece() {
+        assert_eq!(pool_piece(4096 * MIB, 6144 * MIB, 4000 * MIB, 96 * MIB), Some((0, 4096 * MIB)));
+        assert_eq!(pool_piece(6144 * MIB, 6144 * MIB, 0, 6144 * MIB), Some((0, 6144 * MIB)));
+        assert_eq!(pool_piece(1 << 16, usize::MAX, 0, 1), Some((0, 1 << 16)));
+    }
+
+    #[test]
+    fn a_longer_pool_is_shown_by_its_first_part_or_its_last() {
+        // The title's 6.1 GiB of physical pages on a phone whose longest buffer is 6,144 MiB.
+        let (len, most) = (6246 * MIB + (1 << 16), 6144 * MIB);
+        let high = len - most;
+        assert_eq!(pool_piece(len, most, 0, 1), Some((0, most)));
+        assert_eq!(pool_piece(len, most, most - 4096, 4096), Some((0, most)));
+        // In both parts: the first.
+        assert_eq!(pool_piece(len, most, high, 2048 * MIB), Some((0, most)));
+        // Past the first part's end: the last.
+        assert_eq!(pool_piece(len, most, most - 1, 2), Some((high, most)));
+        assert_eq!(pool_piece(len, most, len - 1, 1), Some((high, most)));
+        // A chunk and a page (what one pair of views shows) anywhere in the pool.
+        for off in (0..len - (2049 * MIB)).step_by(64 * MIB) {
+            let (start, piece) = pool_piece(len, most, off, 2048 * MIB + (1 << 16)).unwrap();
+            assert!(start <= off && off + 2048 * MIB + (1 << 16) <= start + piece && piece <= most);
+            assert_eq!(start % (1 << 14), 0);
+        }
+    }
+
+    #[test]
+    fn a_range_no_piece_holds_is_refused() {
+        let (len, most) = (6246 * MIB, 6144 * MIB);
+        assert_eq!(pool_piece(len, most, 0, len), None);
+        assert_eq!(pool_piece(len, most, 50 * MIB, 6150 * MIB), None);
+        // More than twice the longest buffer: the middle is in neither part.
+        assert_eq!(pool_piece(20000 * MIB, most, 8000 * MIB, 1), None);
+        assert_eq!(pool_piece(len, most, len, 1), None);
+        assert_eq!(pool_piece(len, 100, 0, 1), None);
+    }
+
+    #[test]
+    fn a_range_past_the_pools_end_is_taken_as_far_as_the_pool_goes() {
+        let (len, most) = (6246 * MIB, 6144 * MIB);
+        assert_eq!(pool_piece(len, most, len - MIB, 64 * MIB), Some((len - most, most)));
+        assert_eq!(pool_piece(len, most, 0, usize::MAX), None);
+    }
+
+    #[test]
+    fn a_piece_starts_on_a_host_page() {
+        // A longest buffer that is no multiple of the page, and a pool that is.
+        let (len, most) = (3 << 20, (2 << 20) + 100);
+        let (start, piece) = pool_piece(len, most, len - 1, 1).unwrap();
+        assert_eq!(start % (1 << 14), 0);
+        assert!(piece <= most && start + piece == len);
     }
 }
