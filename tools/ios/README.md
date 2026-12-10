@@ -201,3 +201,18 @@ executable has `@executable_path/Frameworks` as an rpath, and the runtime should
 lift folder next to the executable (`<bundle>/Frameworks`) before any path under Application
 Support. They are game-derived: they never enter this repository and an `.ipa` that contains them
 is for the owner's phone only.
+
+## Input, and what became of the last run
+
+- **Controller.** A Bluetooth or wired pad with an extended gamepad (Xbox, DualShock 4, DualSense, MFi) drives the
+  title's pad (`apps/baremetal-ios/src/pad.rs`, after upstream's `window.rs`). Pair it in Settings > Bluetooth; the
+  log says `controller: <vendor> ... drives the pad`. The on-screen keys work beside it.
+- **No scripted presses by default.** Upstream's launcher presses Enter every 2 s; on the phone that walks the title
+  out of its first screens unattended. `BAREMETAL_KEYS=<seconds>:<key>,...` in `baremetal.env` brings them back.
+- **Last run.** At each launch the app says how the run before ended (`apps/baremetal-ios/src/lastrun.rs`):
+  `CRASHED` (with the `FATAL:` lines), `ENDED ITSELF` (`exit()`), `CLOSED` (iOS said so), `most likely KILLED BY iOS
+  FOR MEMORY` (no last words, and the last heartbeat shows little memory left or a memory warning just before) or
+  `KILLED OR CLOSED WITH MEMORY TO SPARE`. The heartbeat is `Documents/logs/alive.txt`, rewritten every second.
+- **MetricKit.** The system's own reports for the app (a crash diagnostic with its signal and termination reason,
+  usually at the next launch; exit counts by cause about once a day) are saved as `logs/metrickit-*.json`, summed
+  up in the log as `metrickit:` lines, and reach the PC with the log. No Mac is needed for any of this.

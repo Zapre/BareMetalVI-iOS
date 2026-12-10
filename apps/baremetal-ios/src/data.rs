@@ -102,10 +102,10 @@ pub fn apply_environment() -> Vec<String> {
             &mut set,
         );
     }
-    // Input until controllers are wired: Enter (the pad's A) every 2 s from 4 s to 80 s, as
-    // upstream's launcher does, and the on-screen keys through the live key file.
-    let keys: Vec<String> = (4..=80).step_by(2).map(|s| format!("{s}:Enter")).collect();
-    default_env("BAREMETAL_KEYS", &keys.join(","), &mut set);
+    // Input: a game controller (`pad.rs`) and the on-screen keys, which go through the live key
+    // file. No scripted presses by default: Enter every 2 s, as upstream's launcher does, walks the
+    // title out of its first screens by itself. `BAREMETAL_KEYS` in the settings file brings them
+    // back for an unattended run.
     default_env(
         "BAREMETAL_KEYS_FILE",
         &docs.join("logs").join("keys.txt").to_string_lossy(),

@@ -841,7 +841,7 @@ impl Link {
             let Some(name) = relative(root, &path) else {
                 continue;
             };
-            if name.ends_with("keys.txt") {
+            if name.ends_with("keys.txt") || name.ends_with("alive.txt") {
                 continue;
             }
             let from = sent.get(&name).copied().unwrap_or(0);

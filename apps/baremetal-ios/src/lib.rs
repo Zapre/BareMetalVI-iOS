@@ -23,6 +23,8 @@ mod crash;
 #[cfg(target_os = "ios")]
 mod data;
 #[cfg(target_os = "ios")]
+mod lastrun;
+#[cfg(target_os = "ios")]
 mod lift;
 #[cfg(target_os = "ios")]
 mod log;
@@ -30,6 +32,8 @@ mod log;
 mod memcheck;
 #[cfg(target_os = "ios")]
 mod metal;
+#[cfg(target_os = "ios")]
+mod pad;
 
 #[cfg(target_os = "ios")]
 pub use log::line as log_line;

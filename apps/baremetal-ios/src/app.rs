@@ -47,7 +47,10 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     // environment may only be changed while this is the only thread.
     let settings = crate::data::apply_environment();
     crate::crash::install();
+    // Before the log is opened and the heartbeat starts: both would cover the previous run's traces.
+    let previous = crate::lastrun::read_previous();
     crate::log::open();
+    crate::lastrun::start_heartbeat();
     logln!(" ");
     logln!(
         "=== baremetal-ios {} ({}) started, unix time {} ===",
@@ -60,17 +63,12 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     for line in &settings {
         logln!("{line}");
     }
-    match crate::log::take_unfinished_stage() {
-        Some(stage) => {
-            logln!(
-                "LAST RUN: the app went away during '{stage}' without finishing it (killed by iOS, crashed, or closed)."
-            );
-            logln!(
-                "LAST RUN: the lines above this start are its last words. Nothing starts by itself now."
-            );
-            LAST_RUN_UNFINISHED.store(true, Ordering::SeqCst);
-        }
-        None => logln!("last run: ended in order (or this is the first)"),
+    let unfinished = crate::log::take_unfinished_stage();
+    for line in previous.lines(unfinished.as_deref()) {
+        logln!("{line}");
+    }
+    if unfinished.is_some() {
+        LAST_RUN_UNFINISHED.store(true, Ordering::SeqCst);
     }
     register_classes();
     autoreleasepool(|_| {
@@ -165,6 +163,7 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         let _: () = msg_send![root, setBackgroundColor: background];
         let guide: *mut AnyObject = msg_send![root, safeAreaLayoutGuide];
 
+        crate::pad::start(target);
         let stages = stack(&[
             button("Sync", target, sel!(sync:)),
             button("Checks", target, sel!(runChecks:)),
@@ -565,10 +564,17 @@ extern "C-unwind" fn did_finish_launching(
     _app: *mut AnyObject,
     _options: *mut AnyObject,
 ) -> Bool {
+    crate::lastrun::start_metrics();
     Bool::YES
 }
 
+/// iOS says the app is being closed (swiped away, or ended by the system while in front).
+extern "C-unwind" fn will_terminate(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObject) {
+    crate::log_line("CLOSED: iOS told the app it is being closed (applicationWillTerminate)");
+}
+
 extern "C-unwind" fn memory_warning(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObject) {
+    crate::lastrun::note_memory_warning();
     logln!("MEMORY WARNING from iOS");
 }
 
@@ -591,6 +597,7 @@ extern "C-unwind" fn scene_set_window(_this: &AnyObject, _cmd: Sel, _window: *mu
 
 extern "C-unwind" fn scene_did_become_active(_this: &AnyObject, _cmd: Sel, _scene: *mut AnyObject) {
     logln!("scene active");
+    crate::lastrun::set_foreground(true);
     if BOOTED.load(Ordering::SeqCst) {
         baremetal_hle::launch::set_foreground(true);
     }
@@ -602,6 +609,7 @@ extern "C-unwind" fn scene_will_resign_active(
     _scene: *mut AnyObject,
 ) {
     logln!("scene inactive");
+    crate::lastrun::set_foreground(false);
     if BOOTED.load(Ordering::SeqCst) {
         baremetal_hle::launch::set_foreground(false);
     }
@@ -748,6 +756,7 @@ unsafe fn add_actions(class: &mut ClassBuilder) {
             sel!(keyPress:),
             key_press_action as extern "C-unwind" fn(_, _, _),
         );
+        crate::pad::add_method(class);
     }
 }
 
@@ -759,6 +768,10 @@ fn register_classes() {
         app.add_method(
             sel!(application:didFinishLaunchingWithOptions:),
             did_finish_launching as extern "C-unwind" fn(_, _, _, _) -> _,
+        );
+        app.add_method(
+            sel!(applicationWillTerminate:),
+            will_terminate as extern "C-unwind" fn(_, _, _),
         );
         app.add_method(
             sel!(applicationDidReceiveMemoryWarning:),
