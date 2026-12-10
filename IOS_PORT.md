@@ -1,0 +1,54 @@
+# iPhone port of this tree (coordination file)
+
+Started 2026-12-10. This is a working copy of BareMetalVI (`main` at 36930a80, GPL-3.0) on branch `ios`. Upstream runs
+the title natively on Apple Silicon macOS: the title's x86-64 code lifted ahead of time to arm64 C (baremetal-recomp,
+compiled by clang into dylibs), about 1,000 Windows and console system calls reimplemented in Rust (baremetal-hle),
+the console's D3D12 command stream executed on Metal through objc2-metal (baremetal-gpu, baremetal-metal), shaders
+translated to DXIL and converted with Apple's Metal Shader Converter. Upstream state: boot, movies, menus and setup
+screens work; the open world runs slowly and needs a lot of memory.
+
+**Goal: the same tree boots on an iPhone 17 Pro Max (A19 Pro, iOS 27.0.1), built entirely on a Windows PC with no Mac.**
+First target is boot to the start screen and menus. iOS is the same kernel family, libc, 16 KB pages and Metal API as
+arm64 macOS, so this is a platform port, not a new design.
+
+## Facts measured on the phone (probe app, 2026-12-10)
+
+App memory limit about 6,655 MB (signing service adds increased-memory-limit and extended-virtual-addressing);
+64 GB contiguous address space, mmap hints ignored; 16 KB pages; 2 performance + 4 efficiency cores; storage
+554 MB/s write, 1,584 MB/s read; a 200 MB nested code dylib loads and runs (the signer accepts nested dylibs).
+
+## How we build without a Mac
+
+clang 19 + ld64.lld from `D:\port\ios\toolchain`, generated `.tbd` stubs instead of the Apple SDK (no SDK headers),
+Rust target `aarch64-apple-ios`, unsigned `.ipa`, signed by the owner (Signulous). See `D:\port\ios\README.md`.
+
+## What must change for iOS (known so far)
+
+| Area | macOS today | iOS |
+|---|---|---|
+| Platform gates | 1,143 `cfg(target_os = "macos")` | one predicate covering macOS and iOS; iOS-only differences behind `target_os = "ios"` |
+| Window, layer | AppKit `NSWindow`/`NSApplication` (apps/baremetal) | UIKit window + `CAMetalLayer` (or SDL3 uikit), app lifecycle, no fork/exec, sandbox paths (Documents, tmp, Caches) |
+| Audio | AudioQueue / Core Audio | AudioQueue exists on iOS (AudioToolbox); AVAudioSession category needed |
+| Input | GCController, keyboard, mouse | GCController exists; touch overlay later |
+| Lifted code | `lift-all.sh` on the Mac: baremetal-recomp emits C, clang builds `librt.dylib` + `lib<stem>.dylib`, loaded with dlopen | run the lift on Windows, cross-compile for arm64-apple-ios, dylibs inside the app bundle (signed with it), no libc headers from an SDK |
+| Shaders | libmetalirconverter called at run time (`IRCompiler*`) | not available to an iOS app: convert on the PC (Metal Shader Converter 4.0.3 for Windows is installed) and ship metallibs / a prebuilt cache |
+| Memory | mach_vm_* calls, 16 GB+ Macs; Series S profile below 24 GB | same calls where iOS allows them; budget under 6.6 GB: Series S, texture caps, eviction, no world at first |
+| Game data | original files on disk | the phone gets a repacked set (GPK2: `D:\port\gta6-port\tools`, reader in Larp's dstorage); a small boot pack first |
+
+## Ownership (one working copy, commit to branch `ios`, touch only your area; say so in IOS_PORT.md before crossing)
+
+| Area | Paths |
+|---|---|
+| App shell, build, link stubs, packaging, device tools | `apps/baremetal-ios/` (new), `tools/ios/` (new), `.cargo/`, workspace `Cargo.toml` members |
+| GPU and shaders | `crates/baremetal-metal`, `crates/baremetal-gpu`, `crates/baremetal-shader`, `crates/baremetal-pipeline`, `crates/baremetal-backend` |
+| System layer | `crates/baremetal-hle`, `crates/baremetal-platform`, `crates/baremetal-rt`, `crates/baremetal-loader`, `crates/baremetal-core`, `crates/baremetal-game` |
+| Lifter and lifted build | `crates/baremetal-recomp`, lift output outside the repo (`D:\port\bmvi-lift`) |
+| Game data reader | one module under `crates/baremetal-hle` for packed data (agreed with the system-layer owner) |
+
+Rules: nothing from the game goes into this repository (lifted code, shader caches and data stay outside it); small
+commits with clear messages; `cargo check --target aarch64-apple-ios` must keep passing for what you touched; the
+macOS build must not be broken on purpose (keep changes behind cfg), since upstream fixes may be merged later.
+
+## Log (append: date, who, what)
+
+- 2026-12-10: working copy created; port plan written.
