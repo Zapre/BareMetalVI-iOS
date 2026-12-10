@@ -340,6 +340,98 @@ pub fn pool_piece(len: usize, most: usize, off: usize, size: usize) -> Option<(u
     (off >= start).then_some((start, len - start))
 }
 
+/// The window of a pool of `len` bytes to wrap so that `[off, off + size)` of it is shown, as
+/// `(start, length)`, where pools are wrapped a window at a time (`window` bytes, a power of
+/// two; 0: whole pools). A GPU keeps a whole buffer in memory while a command uses any byte of
+/// it, so a buffer over a 4 GiB pool pins 4 GiB for one vertex buffer; a window pins itself.
+///
+/// Windows of one length start half a length apart, so they overlap, and a range of up to half a
+/// window lies whole in the one that starts at or before it. A longer range takes a window of
+/// twice the length, and so on up to the whole pool. A caller that does not know how far a
+/// shader reads from an address (a root view) passes 1 and is shown at least half a window from
+/// it. `None` for a range that starts past the pool's end; one that runs past it is taken as far
+/// as the pool goes. `(0, len)` is the whole pool.
+pub fn pool_window(len: usize, window: usize, off: usize, size: usize) -> Option<(usize, usize)> {
+    if off >= len {
+        return None;
+    }
+    if window == 0 || len <= window {
+        return Some((0, len));
+    }
+    let size = size.max(1).min(len - off);
+    let mut span = window.next_power_of_two().max(2 * PIECE_ALIGN);
+    while span / 2 < size {
+        span = span.checked_mul(2)?;
+    }
+    if span >= len {
+        return Some((0, len));
+    }
+    let start = off / (span / 2) * (span / 2);
+    Some((start, span.min(len - start)))
+}
+
+#[cfg(test)]
+mod pool_window_tests {
+    use super::pool_window;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn no_window_or_a_small_pool_is_the_whole_pool() {
+        assert_eq!(pool_window(4000 * MIB, 0, 123, 456), Some((0, 4000 * MIB)));
+        assert_eq!(pool_window(20 * MIB, 32 * MIB, 5 * MIB, MIB), Some((0, 20 * MIB)));
+        assert_eq!(pool_window(32 * MIB, 32 * MIB, 5 * MIB, MIB), Some((0, 32 * MIB)));
+    }
+
+    #[test]
+    fn a_range_lies_whole_in_its_window_and_the_window_in_the_pool() {
+        let (len, window) = (3977 * MIB, 32 * MIB);
+        let mut seen = std::collections::BTreeSet::new();
+        for off in (0..len).step_by(7 * MIB + 4096) {
+            for size in [1, 4096, 3 * MIB, 16 * MIB, 16 * MIB + 1, 100 * MIB, 1900 * MIB, 3000 * MIB] {
+                let (start, piece) = pool_window(len, window, off, size).unwrap();
+                let end = (off + size).min(len);
+                assert!(start <= off && end <= start + piece, "{off:#x}+{size:#x} in {start:#x}+{piece:#x}");
+                assert!(start + piece <= len && start % (1 << 14) == 0);
+                seen.insert((start, piece));
+            }
+        }
+        // Small ranges take a window, not the pool.
+        assert_eq!(pool_window(len, window, 100 * MIB + 5, 4096), Some((96 * MIB, 32 * MIB)));
+        assert_eq!(pool_window(len, window, 111 * MIB, 16 * MIB), Some((96 * MIB, 32 * MIB)));
+        // One byte more than half a window: the next length.
+        assert_eq!(pool_window(len, window, 111 * MIB, 16 * MIB + 1), Some((96 * MIB, 64 * MIB)));
+        // A range of half the pool or more: the pool.
+        assert_eq!(pool_window(len, window, 5 * MIB, 3000 * MIB), Some((0, len)));
+        assert!(seen.len() > 100);
+    }
+
+    #[test]
+    fn an_address_of_unknown_reach_is_shown_half_a_window_on() {
+        let (len, window) = (1024 * MIB, 32 * MIB);
+        for off in [0, 1, 16 * MIB - 1, 16 * MIB, 31 * MIB, 500 * MIB + 77] {
+            let (start, piece) = pool_window(len, window, off, 1).unwrap();
+            assert!(start + piece - off > 16 * MIB, "{off:#x}");
+        }
+        // But for the pool's end.
+        assert_eq!(pool_window(len, window, 1024 * MIB - 5, 1), Some((1008 * MIB, 16 * MIB)));
+    }
+
+    #[test]
+    fn the_last_window_ends_with_the_pool_and_a_range_past_the_end_is_none() {
+        let len = 100 * MIB + (1 << 16);
+        assert_eq!(pool_window(len, 32 * MIB, 99 * MIB, 4 * MIB), Some((96 * MIB, 4 * MIB + (1 << 16))));
+        assert_eq!(pool_window(len, 32 * MIB, len, 1), None);
+        assert_eq!(pool_window(len, 32 * MIB, len + 5, 1), None);
+    }
+
+    #[test]
+    fn a_window_that_is_no_power_of_two_is_taken_up_to_one() {
+        assert_eq!(pool_window(1024 * MIB, 24 * MIB, 40 * MIB, 4096), Some((32 * MIB, 32 * MIB)));
+        assert_eq!(pool_window(1024 * MIB, 1, 40 * MIB, 4096), Some((40 * MIB - (40 * MIB) % (1 << 14), 1 << 15)));
+    }
+}
+
 #[cfg(test)]
 mod pool_piece_tests {
     use super::pool_piece;

@@ -353,6 +353,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// in `buffers`, its last in `buffers_high` ([`Self::pool_buffer`]).
     longest: usize,
     buffers_high: RefCell<CacheMap<usize, Rc<B::Buffer>>>,
+    /// `BAREMETAL_POOL_WINDOW_MB`, in bytes: pools are wrapped a window at a time, not whole
+    /// ([`pool_window_bytes`]); 0: whole pools.
+    window: usize,
+    /// The windows wrapped, by pool, start in the pool and length ([`Self::pool_buffer`]). Heap
+    /// entries name them without keeping them, so each stays until its pool is released.
+    windows: RefCell<CacheMap<(usize, usize, usize), Rc<B::Buffer>>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -910,6 +916,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers: RefCell::default(),
             longest,
             buffers_high: RefCell::default(),
+            window: pool_window_bytes(),
+            windows: RefCell::default(),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -1377,6 +1385,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Some((m, buf, sig)) = &last.hits[i]
                         && fits(m)
                         && m.pool_len as usize <= self.longest
+                        && self.window == 0
                     {
                         let found = (buf.clone(), (m.base as u64 + m.offset + addr - m.at) as *const u8, signature(m, *sig));
                         if i != 0 { last.hits.swap(0, i); }
@@ -1797,9 +1806,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut buffers = self.buffers.borrow_mut();
             let mut c = self.contract.borrow_mut();
             let mut high = self.buffers_high.borrow_mut();
+            let mut windows = self.windows.borrow_mut();
             for &id in &gone {
                 kept.extend(buffers.remove(&id));
                 kept.extend(high.remove(&id));
+                let of_pool: Vec<(usize, usize, usize)> = windows.keys().filter(|k| k.0 == id).copied().collect();
+                kept.extend(of_pool.iter().filter_map(|k| windows.remove(k)));
                 freed_pairs.extend(c.pairs.release(id));
             }
             c.heap.clone()
@@ -2131,6 +2143,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn buffer_breakdown(&self) -> String {
         let mib = |b: u64| b >> 20;
         let pools = self.buffers.borrow().len();
+        let windows = self.windows.borrow();
+        let window_bytes: u64 = windows.keys().map(|k| k.2 as u64).sum();
         let tables = self.memory.mappings().1;
         let mut pool_lens: HashMap<usize, usize> = HashMap::new();
         for (_, _, p, _) in &tables {
@@ -2152,9 +2166,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let twins = self.twins.borrow();
         let twin_bytes: u64 = twins.values().flatten().map(|t| self.backend.texture_bytes(&t.depth)).sum();
         format!(
-            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools}; span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB)",
+            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools} whole and in {} windows ({} MiB, overlapping); span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB)",
             mib(self.backend.allocated_bytes()),
             pool_lens.len(), mib(pool_bytes),
+            windows.len(), mib(window_bytes),
             spans.len(), mib(span_bytes),
             aliases.len(), mib(alias_bytes),
             own.len(), mib(own_bytes),
@@ -2182,8 +2197,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// GPU needs it: the whole pool, or of a pool longer than the backend's longest buffer (an
     /// iPhone makes 6,144 MiB and the title asks for 6.1 GiB of physical pages at once) its
     /// first part or its last, which overlap (`baremetal_backend::backend::pool_piece`).
+    ///
+    /// With `BAREMETAL_POOL_WINDOW_MB`, a window of the pool around the range
+    /// (`baremetal_backend::backend::pool_window`): the GPU keeps a whole buffer in memory for
+    /// any byte of it a command uses, and a buffer over the whole of a 4 GiB pool pinned 4 GiB
+    /// on a phone at the first draw that read a vertex buffer from it.
     fn pool_buffer(&self, id: usize, base: usize, len: usize, at: usize, size: usize) -> Result<Rc<B::Buffer>, String> {
         let off = at.wrapping_sub(base);
+        if self.window != 0
+            && let Some((from, piece)) = baremetal_backend::backend::pool_window(len, self.window, off, size.max(1))
+            && piece < len
+            && piece <= self.longest
+        {
+            return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => e
+                    .insert(Rc::new(self.backend.wrap_title_memory((base + from) as *mut u8, piece)?))
+                    .clone(),
+            });
+        }
         let (from, len) = baremetal_backend::backend::pool_piece(len, self.longest, off, size.max(1)).ok_or_else(|| {
             format!(
                 "{size} bytes at {off:#x} of a pool of {} MiB lie in no one buffer of this device ({} MiB at the most)",
@@ -7574,3 +7606,35 @@ mod tests {
 #[cfg(all(test, target_vendor = "apple"))]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
+
+/// `BAREMETAL_POOL_WINDOW_MB=<n>`: the length in MiB of the windows title pools are wrapped by
+/// ([`NativeHost::pool_buffer`]), taken up to a power of two; 0: whole pools. Unset: 32 on a
+/// phone, where what the GPU pins is what the system runs out of, and whole pools elsewhere.
+fn pool_window_bytes() -> usize {
+    let asked = baremetal_core::switches::POOL_WINDOW_MB.var().ok();
+    window_bytes(asked.as_deref(), cfg!(target_os = "ios"))
+}
+
+/// [`pool_window_bytes`] for the switch's value `asked` on a phone or not.
+fn window_bytes(asked: Option<&str>, phone: bool) -> usize {
+    const PHONE: usize = 32;
+    let mib = match asked.map(str::trim) {
+        Some(v) if !v.is_empty() => v.parse::<usize>().unwrap_or(if phone { PHONE } else { 0 }),
+        _ if phone => PHONE,
+        _ => 0,
+    };
+    if mib == 0 { 0 } else { mib.min(1 << 20).next_power_of_two() << 20 }
+}
+
+#[cfg(test)]
+#[test]
+fn the_pool_window_is_32_mib_on_a_phone_and_none_elsewhere_unless_asked() {
+    assert_eq!(window_bytes(None, true), 32 << 20);
+    assert_eq!(window_bytes(None, false), 0);
+    assert_eq!(window_bytes(Some("0"), true), 0);
+    assert_eq!(window_bytes(Some(" 16 "), false), 16 << 20);
+    assert_eq!(window_bytes(Some("24"), true), 32 << 20);
+    assert_eq!(window_bytes(Some(""), true), 32 << 20);
+    assert_eq!(window_bytes(Some("many"), true), 32 << 20);
+    assert_eq!(window_bytes(Some("many"), false), 0);
+}

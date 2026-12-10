@@ -22,7 +22,7 @@ super::switches! {
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,
-        "Title page pools: anon = anonymous memory; file = an unlinked file in the temp folder (not counted in an iOS footprint)";
+        "Title page pools: anon = anonymous memory; file = unlinked temp files, not in an iOS footprint; file:<MiB> = large pools only";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
         "Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
@@ -344,6 +344,8 @@ super::switches! {
         "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
     POOL_MAP_SIGNATURE: Enum = "off", Gpu, Experimental, Value,
         "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
+    POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
+        "MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
         "Milliseconds to sleep at every present, to tell frame-driven from time-driven triggers; non-number means 0";
     PRESENT_PLANE: Int = "unset", Gpu, Diagnostic, Value,

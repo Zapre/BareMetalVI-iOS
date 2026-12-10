@@ -40,3 +40,8 @@ BAREMETAL_TRACE_MEMORY=10
 # world's frames show it is the value "heap": the descriptor heaps' sets only. On a phone "1"
 # means the same (the pool's own set needs more than 16 GiB), and neither changes what memory is
 # counted.
+
+# Title pools are shown to the GPU a window at a time (32 MiB unless set here; a power of
+# two). The GPU pins a whole buffer for any byte a command uses of it, and whole pools pinned
+# 4 GB at the first story frame. 0 wraps whole pools again, as a Mac does.
+# BAREMETAL_POOL_WINDOW_MB=32
