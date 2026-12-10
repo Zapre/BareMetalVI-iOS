@@ -113,7 +113,8 @@ Before any thread starts, `main` reads `Documents/baremetal.env` and then sets w
 the GPU side's phone defaults (`Documents/phone-defaults.txt` if the PC sent one, else the copy
 compiled in), `BAREMETAL_MSC_PREBUILT=Documents/library-cache`, `BAREMETAL_GPK_DIR` /
 `BAREMETAL_GPK_GAME` when a pack folder is there, Enter every 2 s from 4 s to 80 s
-(`BAREMETAL_KEYS`), and the live key file.
+(`BAREMETAL_KEYS`), and the live key file. A line `NAME=unset` in `baremetal.env` keeps a default
+from being set at all, for switches that are on whenever their name exists (the memory trace).
 
 ## Folders on the phone
 

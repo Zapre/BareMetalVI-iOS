@@ -111,6 +111,22 @@ pub fn apply_environment() -> Vec<String> {
         &docs.join("logs").join("keys.txt").to_string_lossy(),
         &mut set,
     );
+    // A default that must be off, where "off" is "not set at all" (a switch that is on whenever
+    // its name exists): `NAME=unset` in the settings file. The name is taken out again here, after
+    // the defaults, so nothing puts it back.
+    let unset: Vec<String> = std::env::vars_os()
+        .filter(|(k, v)| {
+            k.to_string_lossy().starts_with("BAREMETAL_") && v.eq_ignore_ascii_case("unset")
+        })
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    for name in unset {
+        // SAFETY: as for `default_env`.
+        unsafe { std::env::remove_var(&name) };
+        set.push(format!(
+            "settings: {name} left unset (the settings file says `unset`)"
+        ));
+    }
     set
 }
 
