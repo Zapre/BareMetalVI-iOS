@@ -82,13 +82,36 @@ fn pools<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
     )
 }
 
+/// Of the title memory the pools show, how much the title mapped for the console's GPU and how
+/// much it did not (`cpu_kind::gpu_split`), then by the protection it gave, most bytes first:
+/// what `BAREMETAL_POOL_PAIRS=graphics` would leave without a view, and the raw values to check
+/// that reading against.
+fn mapped_for_the_gpu<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
+    let tables = host.memory().mappings().1;
+    let items = || tables.iter().map(|(at, len, _, _)| (*at as u64, *len as u64));
+    let [gpu, not, unknown] = super::super::cpu_kind::gpu_split(items());
+    let by: Vec<_> = super::super::cpu_kind::split(items())
+        .into_iter()
+        .take(12)
+        .map(|(said, n, bytes)| (said.map_or("no range".to_owned(), |s| s.to_string()), n, bytes))
+        .collect();
+    format!(
+        "the title mapped {} MiB of its memory for the GPU, {} MiB not, {} MiB in no range it made (by what it said: {}); ",
+        mib(gpu),
+        mib(not),
+        mib(unknown),
+        super::super::cpu_kind::rows(&by),
+    )
+}
+
 /// The texture copies (each once) whose last upload was blank.
 /// With pool windows: how many chunks of the pools shaders that compute addresses are given
 /// views of, and how each got there (`native::live`). `late` is the figure to watch: chunks the
 /// scan found data in after a page table had been given out without them.
 fn views_of_title_memory<B: DescriptorBackend>(host: &NativeHost<B>) -> Option<String> {
     let (c, chunk, all) = host.live_census()?;
-    Some(if all {
+    let mapped = mapped_for_the_gpu(host);
+    Some(mapped + &if all {
         format!("every chunk has a view (BAREMETAL_POOL_PAIRS=all): {} chunks of {} MiB", c.chunks, mib(chunk))
     } else {
         format!(

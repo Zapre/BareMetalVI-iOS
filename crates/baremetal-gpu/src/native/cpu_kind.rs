@@ -77,10 +77,52 @@ static RANGES: Mutex<BTreeMap<u64, (u64, Kind, Said)>> = Mutex::new(BTreeMap::ne
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // The copy-back's modes (`textures::BackMode`), or the protection trace.
+    // The copy-back's modes (`textures::BackMode`), the protection trace, or a phone, where the
+    // views of title memory can follow the GPU's access ([`gpu_access`]) and the memory trace
+    // says how much of the pools has it.
     *ON.get_or_init(|| {
-        matches!(baremetal_core::switches::TEXTURE_BACK.value().as_str(), "1" | "water" | "all") || trace_on()
+        matches!(baremetal_core::switches::TEXTURE_BACK.value().as_str(), "1" | "water" | "all")
+            || trace_on()
+            || cfg!(target_os = "ios")
+            || baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "graphics")
     })
+}
+
+/// The bits of a protection that give the console's GPU access to the pages: read-only 0x1000,
+/// read-write 0x2000 and the three execute forms up to 0x10000 (`PAGE_GRAPHICS_*` as the
+/// Windows SDK's `winnt.h` has them; 0x800 is no access, 0x20000 and 0x40000 say how, not
+/// whether). A guess until a run's memory trace has shown the title's own values: nothing
+/// here was checked against the console.
+const GPU_ACCESS: u32 = 0x1_f000;
+
+/// Whether what the title said of a range lets the console's GPU reach it. Memory from
+/// `XMemAlloc`'s graphics allocator does.
+fn reaches_gpu(said: Said) -> bool {
+    match said {
+        Said::Protect(p) => p & GPU_ACCESS != 0,
+        Said::MemType(_) => true,
+    }
+}
+
+/// Whether the title mapped the range that holds `addr` for the GPU; `None` where no range the
+/// title made holds it (nothing is known: a caller keeps showing such memory).
+pub fn gpu_access(addr: u64) -> Option<bool> {
+    lookup(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), addr).map(|(_, s)| reaches_gpu(s))
+}
+
+/// For the memory trace: of `items` (address, bytes), the bytes the title mapped for the GPU,
+/// those it did not, and those in no range it made.
+pub fn gpu_split(items: impl IntoIterator<Item = (u64, u64)>) -> [u64; 3] {
+    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = [0u64; 3];
+    for (addr, bytes) in items {
+        out[match lookup(&ranges, addr).map(|(_, s)| reaches_gpu(s)) {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 2,
+        }] += bytes;
+    }
+    out
 }
 
 /// `BAREMETAL_TRACE_XMEM_PROTECT=1` (an empty value or `0` leaves it off).
@@ -160,6 +202,15 @@ mod tests {
         assert_eq!(Kind::from_attributes(1 << 29 | 128 << 16), Kind::WriteCombined);
         assert_eq!(Kind::from_attributes(3 << 29 | 128 << 16), Kind::Cached);
         assert_eq!(Kind::from_attributes(9 << 29), Kind::Uncached);
+    }
+
+    #[test]
+    fn the_gpu_reaches_what_the_title_mapped_for_it() {
+        assert!(reaches_gpu(Said::Protect(0x04 | 0x2000)) && reaches_gpu(Said::Protect(0x02 | 0x1000 | 0x20000)));
+        assert!(reaches_gpu(Said::MemType(1)));
+        // Plain memory, memory the GPU is refused, and a modifier with no access beside it.
+        assert!(!reaches_gpu(Said::Protect(0x04)) && !reaches_gpu(Said::Protect(0x04 | 0x800)));
+        assert!(!reaches_gpu(Said::Protect(0x404)) && !reaches_gpu(Said::Protect(0x04 | 0x20000)));
     }
 
     #[test]

@@ -870,6 +870,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 window_mib = window >> 20,
                 chunk_mib = pair_chunk() >> 20,
                 every_chunk = all,
+                only_mapped_for_the_gpu = graphics_pairs(),
                 "title pools are shown to the GPU by window, and to shaders that compute addresses by chunk (BAREMETAL_POOL_WINDOW_MB, BAREMETAL_POOL_CHUNK_MB, BAREMETAL_POOL_PAIRS)"
             );
             #[cfg(target_vendor = "apple")]
@@ -4922,7 +4923,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let is_live = |pool: usize, chunk: u64| {
                 bits.get(&pool).is_none_or(|b| b.get((chunk / 64) as usize).is_some_and(|w| w >> (chunk % 64) & 1 != 0))
             };
-            let words = addr::build_live(&maps, &mut c.pairs, heap.count as u32, &is_live);
+            // `BAREMETAL_POOL_PAIRS=graphics`: memory the title did not map for the GPU has no
+            // page in the table, as on the console no shader reaches it; a chunk of nothing but
+            // such memory gets no view, and its pages are the system's to move out.
+            let for_gpu: Vec<Mapping>;
+            let maps: &[Mapping] = if graphics_pairs() {
+                for_gpu = maps.iter().filter(|m| super::cpu_kind::gpu_access(m.at) != Some(false)).copied().collect();
+                &for_gpu
+            } else {
+                &maps
+            };
+            let words = addr::build_live(maps, &mut c.pairs, heap.count as u32, &is_live);
             let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
             table.write(&words);
             *heap.table.borrow_mut() = Some((stamp, table.clone()));
@@ -7769,6 +7780,13 @@ pub(super) mod mirror_tests;
 /// 3,977 MiB) take 156 for the table if every chunk is live, and one more for each chunk with a
 /// root view in its second half. Should they run out, `addr` says so once ("every title memory
 /// view pair is taken") and 128 is the value to set.
+/// `BAREMETAL_POOL_PAIRS=graphics`: of the chunks that hold data, shaders that compute addresses
+/// get views only of memory the title mapped for the GPU ([`super::cpu_kind::gpu_access`]).
+fn graphics_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "graphics"))
+}
+
 fn pair_chunk() -> u64 {
     chunk_bytes(baremetal_core::switches::POOL_CHUNK_MB.var().ok().as_deref())
 }

@@ -357,7 +357,7 @@ super::switches! {
     POOL_CHUNK_MB: Int = "64", Gpu, Experimental, Value,
         "With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out";
     POOL_PAIRS: Enum = "live", Gpu, Experimental, Value,
-        "With pool windows, which chunks of a pool get a view for shaders that compute addresses: live (holding data) or all";
+        "With pool windows, the chunks address-computing shaders get views of: live (hold data), graphics (GPU-mapped), all";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
         "MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,

@@ -215,7 +215,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_POOL_MAP_SIGNATURE` | enum | off | value | experimental | 1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16) |
 | `BAREMETAL_DISPLAY_MODE` | string | auto | value | experimental | &lt;w&gt;x&lt;h&gt;: the size of the display mode the host reports to the title; unset: 3840x2160, on iOS 1280x720 |
 | `BAREMETAL_POOL_CHUNK_MB` | int | 64 | value | experimental | With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out |
-| `BAREMETAL_POOL_PAIRS` | enum | live | value | experimental | With pool windows, which chunks of a pool get a view for shaders that compute addresses: live (holding data) or all |
+| `BAREMETAL_POOL_PAIRS` | enum | live | value | experimental | With pool windows, the chunks address-computing shaders get views of: live (hold data), graphics (GPU-mapped), all |
 | `BAREMETAL_POOL_WINDOW_MB` | int | auto | value | experimental | MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS |
 | `BAREMETAL_PRESENT_DELAY_MS` | int | unset | value | diagnostic | Milliseconds to sleep at every present, to tell frame-driven from time-driven triggers; non-number means 0 |
 | `BAREMETAL_PRESENT_PLANE` | int | unset | value | diagnostic | Index (from 0) of the only display plane to show, which disables plane compositing |
