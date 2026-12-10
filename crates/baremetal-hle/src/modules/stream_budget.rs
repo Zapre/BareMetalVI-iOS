@@ -24,6 +24,10 @@
 //! in the title's registers by then, but pages the title never hands out are never written, and a pool
 //! that is a file or lazy memory does not pay for them. Only lower: a budget at or above the title's
 //! leaves the title's. A budget is a multiple of 64 KiB, as the title counts its use.
+//!
+//! The pool itself becomes smaller only where the constants are changed before the title is lifted
+//! (`BAREMETAL_STREAM_POOL_MIB`, `baremetal_loader::resolution::STREAM_BUDGETS`): the title then sets the
+//! lower budget itself and this module lowers it further if asked to.
 // Ported from larpcity/larp (crates/larp-gpu/src/pager.rs `lower_budget` and the offsets of
 // crates/larp-game/src/hooks.rs), GPL-3.0-or-later; there the layer's own allocator serves the pager.
 
@@ -205,10 +209,10 @@ pub(crate) fn pool_asked(size: usize) {
     // budgets (a pool of the title's start finds them unset and changes nothing).
     match unsafe { lower_in(base, asked) } {
         Lowering::NotSet => return,
-        Lowering::Stays { own } => tracing::warn!(
+        Lowering::Stays { own } => tracing::info!(
             asked_mib = asked / MIB,
             title_mib = own / MIB,
-            "streamed memory: the budget asked for is not below the title's, which stays"
+            "streamed memory: the title's pool budget is at or below the one asked for and stays (its own, or a lift made with BAREMETAL_STREAM_POOL_MIB)"
         ),
         Lowering::Lowered { own, budget, from, to } => {
             let mib = |all: &[u64]| all.iter().map(|c| (c / MIB).to_string()).collect::<Vec<_>>().join(", ");

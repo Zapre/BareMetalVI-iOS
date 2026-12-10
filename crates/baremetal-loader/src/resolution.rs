@@ -190,6 +190,105 @@ pub const PICKER: Site = Site {
     ],
 };
 
+/// +0x2479690, whole: the function the graphics init calls to set the budget of the pool of streamed
+/// textures and geometry and its ten category budgets, by the console the title sees (the device type
+/// is 6, a Series S: +0x75140). Right after it the title makes its pager with a pool of exactly the
+/// budget's size (+0x5c4ceb0 to +0x1e6c110, every size in it derived from that one), so a lift made
+/// from an image with smaller constants here has a smaller pool, not only a lower budget.
+pub const STREAM_BUDGETS: Site = Site {
+    at: 0x2479690,
+    what: "streaming pool and budgets",
+    bytes: &[
+        0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0xba, 0xbf, 0xfd, 0x84, 0xc0, 0xb8, 0x00, 0x00, 0x50, 0x40, 0xb9, 0x00,
+        0x00, 0xf0, 0x73, 0xba, 0x00, 0x00, 0x60, 0x0f, 0x41, 0xb9, 0x00, 0x00, 0x00, 0x01, 0x41, 0xba, 0x00, 0x00,
+        0x00, 0x04, 0x41, 0xb8, 0x00, 0x00, 0x80, 0x0c, 0x49, 0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00,
+        0x48, 0x0f, 0x45, 0xc8, 0xb8, 0x00, 0x00, 0x00, 0x06, 0x4d, 0x0f, 0x45, 0xd1, 0x41, 0xb9, 0x00, 0x00, 0x90,
+        0xf8, 0x48, 0x0f, 0x45, 0xd0, 0xb8, 0x00, 0x00, 0x40, 0x06, 0x4d, 0x0f, 0x45, 0xd9, 0x4c, 0x0f, 0x45, 0xc0,
+        0x45, 0x31, 0xc9, 0x48, 0x89, 0x15, 0xf4, 0x8f, 0x45, 0x07, 0x4c, 0x89, 0x15, 0x0d, 0x90, 0x45, 0x07, 0x48,
+        0xc7, 0x05, 0x0a, 0x90, 0x45, 0x07, 0x00, 0x00, 0x80, 0x00, 0x48, 0x89, 0x0d, 0xd3, 0x8f, 0x45, 0x07, 0x48,
+        0xc7, 0x05, 0xe0, 0x8f, 0x45, 0x07, 0x00, 0x00, 0x00, 0x05, 0x48, 0x89, 0x05, 0xe1, 0x8f, 0x45, 0x07, 0x4c,
+        0x89, 0x15, 0xf2, 0x8f, 0x45, 0x07, 0x48, 0xc7, 0x05, 0xef, 0x8f, 0x45, 0x07, 0x00, 0x00, 0x10, 0x00, 0x4c,
+        0x89, 0x1d, 0x28, 0x49, 0x7c, 0x07, 0x4c, 0x89, 0x0d, 0xe9, 0x8f, 0x45, 0x07, 0x4c, 0x89, 0x0d, 0x52, 0x44,
+        0x16, 0x05, 0x4c, 0x89, 0x05, 0xa3, 0x8f, 0x45, 0x07, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+    ],
+};
+
+/// The title's own pool budgets in bytes: as a Series S, as a Series X.
+pub const STREAM_POOL_SERIES_S: u64 = 3977 << 20;
+pub const STREAM_POOL_SERIES_X: u64 = 6236 << 20;
+
+/// Whose constant a place in [`STREAM_BUDGETS`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    SeriesS,
+    SeriesX,
+    /// One constant for both consoles: lowered in the Series S ratio.
+    Both,
+}
+
+/// The constants of [`STREAM_BUDGETS`]: offset in the function, bytes (4 or 8), whose it is.
+const STREAM_CONSTANTS: [(usize, usize, Of); 13] = [
+    (0x0c, 4, Of::SeriesS), // category 0: 1,029 MiB
+    (0x11, 4, Of::SeriesX), // category 0: 1,855 MiB
+    (0x16, 4, Of::SeriesX), // category 1: 246 MiB
+    (0x1c, 4, Of::SeriesS), // categories 5 and 7: 16 MiB
+    (0x22, 4, Of::SeriesX), // categories 5 and 7: 64 MiB
+    (0x28, 4, Of::SeriesX), // category 2: 200 MiB
+    (0x2e, 8, Of::SeriesX), // the pool: 6,236 MiB
+    (0x3b, 4, Of::SeriesS), // category 1: 96 MiB
+    (0x45, 4, Of::SeriesS), // the pool: 3,977 MiB
+    (0x4e, 4, Of::Both),    // category 4, and category 2 as a Series S: 100 MiB
+    (0x72, 4, Of::Both),    // category 6: 8 MiB
+    (0x84, 4, Of::Both),    // category 3: 80 MiB
+    (0x9d, 4, Of::Both),    // category 8: 1 MiB
+];
+
+/// `value` with `asked` in place of `own`, a multiple of 64 KiB as the title counts its use.
+pub fn stream_scaled(value: u64, asked: u64, own: u64) -> u64 {
+    ((u128::from(value) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+}
+
+/// What goes at [`STREAM_BUDGETS`] for a pool of `asked` bytes (the same length): each console's pool
+/// that is larger becomes `asked`, its category budgets lowered in the same ratio. `None` when no
+/// console's pool is larger, or `asked` is under 64 KiB.
+pub fn stream_budgets_code(asked: u64) -> Option<Vec<u8>> {
+    let asked = asked & !0xFFFF;
+    if asked == 0 || asked >= STREAM_POOL_SERIES_X {
+        return None;
+    }
+    let mut code = STREAM_BUDGETS.bytes.to_vec();
+    for (at, width, of) in STREAM_CONSTANTS {
+        let own = match of {
+            Of::SeriesX => STREAM_POOL_SERIES_X,
+            Of::SeriesS | Of::Both => STREAM_POOL_SERIES_S,
+        };
+        if asked >= own {
+            continue;
+        }
+        let mut value = [0u8; 8];
+        value[..width].copy_from_slice(&code[at..at + width]);
+        let lowered = stream_scaled(u64::from_le_bytes(value), asked, own);
+        code[at..at + width].copy_from_slice(&lowered.to_le_bytes()[..width]);
+    }
+    Some(code)
+}
+
+/// A pool size from a switch's text: a number of MiB from 256 to 16384.
+pub fn parse_stream_mib(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|mib| (256..=16_384).contains(mib)).map(|mib| mib << 20)
+}
+
+/// `BAREMETAL_STREAM_POOL_MIB=<n>`, read where a lift's input is made: the pool and budgets baked into
+/// that lift. `None` if unset or not a size (said why).
+pub fn asked_stream_pool() -> Option<u64> {
+    let spec = baremetal_core::switches::STREAM_POOL_MIB.var().ok()?;
+    let pool = parse_stream_mib(&spec);
+    if pool.is_none() {
+        eprintln!("baremetal: BAREMETAL_STREAM_POOL_MIB={spec}: expected a number of MiB from 256 to 16384");
+    }
+    pool
+}
+
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
@@ -345,6 +444,20 @@ type Group = Vec<(&'static Site, Vec<u8>)>;
 pub unsafe fn apply_asked(base: usize, size: usize) {
     // SAFETY: the caller's promise.
     unsafe { apply_requested(base, size, Requested::from_switches()) };
+    // Only here, where a lift's input is made: in a running host the lifted code has its constants
+    // already, and `BAREMETAL_STREAM_BUDGET_MIB` lowers the budget the title set.
+    if let Some(pool) = asked_stream_pool()
+        && let Some(code) = stream_budgets_code(pool)
+    {
+        // SAFETY: the caller's promise.
+        let done = unsafe { write(base, size, &STREAM_BUDGETS, &code) };
+        println!(
+            "resolution: {} ({} MiB) at title+{:#x}: {done:?}",
+            STREAM_BUDGETS.what,
+            pool >> 20,
+            STREAM_BUDGETS.at
+        );
+    }
 }
 
 /// Applies the native launch's validated request and logs each patch result.
@@ -382,6 +495,58 @@ pub unsafe fn apply_requested(base: usize, size: usize, asked: Requested) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream_constant(code: &[u8], at: usize, width: usize) -> u64 {
+        let mut value = [0u8; 8];
+        value[..width].copy_from_slice(&code[at..at + width]);
+        u64::from_le_bytes(value)
+    }
+
+    #[test]
+    fn the_streaming_constants_are_where_the_table_says() {
+        const MIB: u64 = 1 << 20;
+        let own = [1029, 1855, 246, 16, 64, 200, 6236, 96, 3977, 100, 8, 80, 1];
+        for ((at, width, _), mib) in STREAM_CONSTANTS.iter().zip(own) {
+            assert_eq!(stream_constant(STREAM_BUDGETS.bytes, *at, *width), mib * MIB, "{at:#x}");
+        }
+        assert_eq!(STREAM_BUDGETS.bytes.len(), 0xc2);
+    }
+
+    #[test]
+    fn a_smaller_streaming_pool_changes_the_constants_alone() {
+        const MIB: u64 = 1 << 20;
+        let code = stream_budgets_code(2048 * MIB + 7).unwrap();
+        assert_eq!(code.len(), STREAM_BUDGETS.bytes.len());
+        let mut constant = vec![false; code.len()];
+        for (at, width, _) in STREAM_CONSTANTS {
+            constant[at..at + width].fill(true);
+        }
+        for (i, (now, was)) in code.iter().zip(STREAM_BUDGETS.bytes).enumerate() {
+            assert!(constant[i] || now == was, "byte {i:#x} is no constant and changed");
+        }
+        // Both pools are the size asked for; the categories follow, each console's in its own ratio.
+        assert_eq!(stream_constant(&code, 0x45, 4), 2048 * MIB);
+        assert_eq!(stream_constant(&code, 0x2e, 8), 2048 * MIB);
+        assert_eq!(stream_constant(&code, 0x0c, 4) / MIB, 529);
+        assert_eq!(stream_constant(&code, 0x11, 4) / MIB, 609);
+        assert_eq!(stream_constant(&code, 0x4e, 4), stream_scaled(100 * MIB, 2048 * MIB, STREAM_POOL_SERIES_S));
+        for (at, width, _) in STREAM_CONSTANTS {
+            let (now, was) = (stream_constant(&code, at, width), stream_constant(STREAM_BUDGETS.bytes, at, width));
+            assert!(now < was && now % 0x1_0000 == 0, "{at:#x}");
+            // The three stored from a sign-extended 32 bits stay the same number.
+            assert!(!matches!(at, 0x72 | 0x84 | 0x9d) || now < 1 << 31, "{at:#x}");
+        }
+        // Between the two consoles' own: a Series S keeps everything, a Series X is lowered.
+        let code = stream_budgets_code(5000 * MIB).unwrap();
+        assert_eq!(stream_constant(&code, 0x45, 4), 3977 * MIB);
+        assert_eq!(stream_constant(&code, 0x4e, 4), 100 * MIB);
+        assert_eq!(stream_constant(&code, 0x2e, 8), 5000 * MIB);
+        assert!(stream_budgets_code(6236 * MIB).is_none());
+        assert!(stream_budgets_code(0xFFFF).is_none());
+        assert_eq!(parse_stream_mib(" 2048 "), Some(2048 * MIB));
+        assert_eq!(parse_stream_mib("255"), None);
+        assert_eq!(parse_stream_mib("2g"), None);
+    }
 
     /// The MetalFX check (#745) runs the title's FidelityFX; other values are refused.
     #[test]
