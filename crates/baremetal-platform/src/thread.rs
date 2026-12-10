@@ -29,8 +29,12 @@ impl TitleQos {
 
     pub fn configured() -> Self {
         static MODE: std::sync::OnceLock<TitleQos> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| {
-            Self::from_env_value(baremetal_core::switches::TITLE_QOS.var().ok().as_deref())
+        *MODE.get_or_init(|| match baremetal_core::switches::TITLE_QOS.var() {
+            Ok(value) => Self::from_env_value(Some(&value)),
+            // A phone has two performance cores and four efficiency cores: unless told
+            // otherwise, the title's main and present threads ask for the fast ones.
+            Err(_) if cfg!(target_os = "ios") => Self::Frame,
+            Err(_) => Self::Off,
         })
     }
 }

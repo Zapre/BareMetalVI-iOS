@@ -12,6 +12,7 @@ pub mod config;
 pub mod fast_hash;
 pub mod logging;
 pub mod policy;
+pub mod sandbox;
 pub mod switch;
 pub mod switches;
 pub mod trace_counters;

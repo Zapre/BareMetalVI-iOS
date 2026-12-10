@@ -51,9 +51,13 @@ impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
         let explicit = explicit_config_path(|k| std::env::var_os(k));
-        let path = explicit
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("baremetal.toml"));
+        // A sandboxed app has no working directory of its own: its config file is in Documents.
+        let path = explicit.clone().unwrap_or_else(|| {
+            crate::sandbox::documents().map_or_else(
+                || PathBuf::from("baremetal.toml"),
+                |d| d.join(crate::sandbox::CONFIG_FILE),
+            )
+        });
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
@@ -96,7 +100,9 @@ impl Config {
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config {
-            game_dir: env_path(crate::switches::GAME_DIR.name).or(file.game_dir),
+            game_dir: env_path(crate::switches::GAME_DIR.name)
+                .or(file.game_dir)
+                .or_else(sandbox_game_dir),
             cache_dir,
             data_dir,
             test_titles,
@@ -139,8 +145,30 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/baremetal/<name>` (elsewhere the XDG or home cache).
+/// The game folder a sandboxed app finds without being told: `Documents/game`, where the user
+/// copies the data, if it is there.
+fn sandbox_game_dir() -> Option<PathBuf> {
+    crate::sandbox::documents()
+        .map(|d| d.join("game"))
+        .filter(|d| d.is_dir())
+}
+
+/// Where a sandboxed app keeps `name` (`cache` or `data`): derived data under `Library/Caches`,
+/// which the system may empty, and everything else (what titles save) under `Documents`.
+fn sandbox_dir(name: &str) -> Option<PathBuf> {
+    let root = match name {
+        "cache" => crate::sandbox::caches(),
+        _ => crate::sandbox::documents(),
+    }?;
+    Some(root.join("baremetal").join(name))
+}
+
+/// `%LOCALAPPDATA%/baremetal/<name>` (elsewhere the XDG or home cache; in an iOS app's container,
+/// [`sandbox_dir`]).
 fn default_dir(name: &str) -> Result<PathBuf> {
+    if let Some(dir) = sandbox_dir(name) {
+        return Ok(dir);
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
