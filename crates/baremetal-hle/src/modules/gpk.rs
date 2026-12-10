@@ -510,11 +510,13 @@ struct MoreState {
 /// The overlay of a sparse pack, `<pack>.gpk.more`: original bytes of ranges the pack does not hold, fetched
 /// from the [`MissSource`] when the title first read them.
 ///
-/// - **What it can answer:** only a plain read inside an ABSENT entry, which is how every read of such a range
-///   arrives (a DirectStorage zlib or BCPack request on it reads its source plain and decodes it). A fetch asks
+/// - **What it can answer:** a plain read inside an ABSENT entry, which is how every read of such a range
+///   arrives (a DirectStorage zlib or BCPack request on it reads its source plain and decodes it); and a plain
+///   read of a stream the pack holds decoded and exact (XZ, BLOCK) when no compressor is set to rebuild its
+///   original bytes with (`NeedsDeflater` otherwise): the same bytes either way, the original file's. A fetch asks
 ///   for the read rounded out to [`MISS_PAGE`] and cut to the absent entry, less what the overlay has: never for
-///   bytes the pack holds. Entries the pack stores transformed (entropy-reduced or dropped texture levels,
-///   re-encoded audio, replaced clips, zeroed blobs) are not ABSENT: they never reach the source and the
+///   bytes the pack can give. Entries the pack stores transformed (entropy-reduced or dropped texture levels,
+///   re-encoded audio, replaced clips, zeroed blobs) are neither: they never reach the source and the
 ///   overlay is never read for them, so original bytes cannot mix with a transformed entry. If a later pack
 ///   holds a range (in any form), the overlay's copy of it is simply not looked at any more.
 /// - **The file:** `GPKMORE1`, the original archive's size (an overlay of another archive is started over), then
@@ -1385,7 +1387,19 @@ impl<S: Source> Pack<S> {
             let dst = &mut out[(pos - offset) as usize..][..n];
             match e.codec {
                 RAW => self.src.read_at(e.at + a as u64, dst)?,
-                XZ | BLOCK => dst.copy_from_slice(&self.original_zlib(i, e)?[a..a + n]),
+                XZ | BLOCK => match (self.original_zlib(i, e), &self.more) {
+                    (Ok(z), _) => dst.copy_from_slice(&z[a..a + n]),
+                    // No compressor to rebuild the stream with: its original bytes are looked for where a range
+                    // the pack does not hold is looked for (the overlays, then the source), cut to this stream.
+                    // The title reads plain here what the recorded runs asked for as a zlib request, which no
+                    // pack build can know. Never for a LOSSY entry (that is NoOriginal above: there are no
+                    // original bytes to stand in for it).
+                    (Err(Error::NeedsDeflater { .. }), Some(more)) => more.read(self.original_size, e.orig, e_end, pos, dst).map_err(|error| match error {
+                        Error::Absent { .. } => Error::NeedsDeflater { offset: e.orig },
+                        other => other,
+                    })?,
+                    (Err(error), _) => return Err(error),
+                },
                 CHUNKED => {
                     exact &= e.flags & REPLACED == 0;
                     let have = (e.dsz as usize).saturating_sub(a).min(n);
@@ -1977,11 +1991,27 @@ mod tests {
         let now = miss_use();
         assert_eq!((now.fetches - before.fetches, now.fetched_bytes - before.fetched_bytes, now.failures), (6, 4_096 + 2_288 + 4_096 + 3_504 + 12_288 + 50_000, before.failures));
         assert!(now.from_overlay > before.from_overlay);
+        // without a source a plain read of a packed stream is refused as it always was
+        clear_miss_source();
+        assert!(matches!(pack.read_plain(166_000, &mut [0u8; 10]), Err(Error::NeedsDeflater { offset: 166_000 })));
+        set_miss_source(Box::new(FromOrigin));
         // entries the pack holds in another form never reach the source or the overlay
         assert!(matches!(pack.read_plain(165_000, &mut [0u8; 10]), Err(Error::NoOriginal { .. })));
-        assert!(matches!(pack.read_plain(166_000, &mut [0u8; 10]), Err(Error::NeedsDeflater { .. })));
         assert!(matches!(pack.read_plain(164_990, &mut [0u8; 20]), Err(Error::NoOriginal { .. })));
         assert_eq!(asked(name).len(), 6);
+        // a packed stream read plain, and no compressor: its original bytes are fetched, cut to the stream
+        reads_right(&pack, 166_100, 50);
+        assert_eq!(asked(name)[6..], [(166_000, 1_000)]);
+        reads_right(&pack, 166_000, 1_000);
+        assert_eq!(asked(name).len(), 7);
+        // ... but not when the stream is LOSSY: there are no original bytes for it, and the source is not asked
+        let mut lossy = sparse();
+        let table = u64_at(&lossy, 24) as usize;
+        lossy[table + 5 * 32 + 29] = LOSSY;
+        let lossy = Pack::open(lossy).unwrap().keep_misses("pack/fetch/lossy.rpf", dir.join("lossy.rpf.gpk.more"));
+        assert!(matches!(lossy.read_plain(166_100, &mut [0u8; 50]), Err(Error::NoOriginal { offset: 166_000 })));
+        assert!(asked("pack/fetch/lossy.rpf").is_empty());
+        drop(lossy);
         // a later run, and no source: what was fetched is served, what was not is refused
         drop(pack);
         clear_miss_source();
@@ -1989,8 +2019,9 @@ mod tests {
         reads_right(&pack, 20_000, 100);
         reads_right(&pack, 9_000, 23_000);
         reads_right(&pack, 114_000, 51_000);
+        reads_right(&pack, 166_500, 500);
         assert!(matches!(pack.read_plain(40_000, &mut [0u8; 8]), Err(Error::Absent { offset: 40_000 })));
-        assert_eq!(asked(name).len(), 6);
+        assert_eq!(asked(name).len(), 7);
         // the list: the reads of absent ranges as the title asked them, each once a run per outcome
         let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).collect();
         let short: Vec<String> = lines.iter().map(|l| format!("{} {} {} {} {} {}", l[0], l[1], l[2], l[3], l[5], l[6])).collect();
@@ -2008,11 +2039,17 @@ mod tests {
                 "M pack/fetch/a.rpf 109990 10 fetched 3504",
                 "M pack/fetch/a.rpf 15000 15000 fetched 12288",
                 "M pack/fetch/a.rpf 115000 50000 fetched 50000",
+                // (the packed stream read plain without a source: refused, and listed so that the next pack
+                // build keeps the stream as the title's file has it)
+                "M pack/fetch/a.rpf 166000 10 absent 0",
                 "M pack/fetch/a.rpf 164990 10 kept 0",
+                "M pack/fetch/a.rpf 166100 50 fetched 1000",
+                "M pack/fetch/a.rpf 166000 1000 kept 0",
                 // the later run lists what it read again (the list is the union the next pack is built from)
                 "M pack/fetch/a.rpf 20000 100 kept 0",
                 "M pack/fetch/a.rpf 10000 22000 kept 0",
                 "M pack/fetch/a.rpf 115000 50000 kept 0",
+                "M pack/fetch/a.rpf 166500 500 kept 0",
                 "M pack/fetch/a.rpf 40000 8 absent 0",
             ]
         );
