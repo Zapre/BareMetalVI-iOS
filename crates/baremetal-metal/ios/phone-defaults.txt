@@ -5,9 +5,10 @@
 # These are proposals from the switch list (docs/switches.md), not measurements: no run has been
 # traced on a phone yet. BAREMETAL_TRACE_MEMORY is on so that the first runs say where memory goes.
 
-# No shader converter on iOS: libraries come from the cache a PC made (examples/prebake.rs).
-# The app replaces <shaders> by the folder it put that cache in (writable: misses are noted there).
-BAREMETAL_MSC_PREBUILT=<shaders>/metal
+# No shader converter on iOS: libraries come from the cache a PC made (examples/prebake.rs), in
+# the app's Documents/library-cache (writable: misses are noted under its missing/ folder).
+# That is where the runtime looks on iOS when BAREMETAL_MSC_PREBUILT is unset, so no line here;
+# set the variable only to name another folder.
 
 # The title creates its pipelines from the containers of its files ("stream pipelines"), which
 # are the containers a PC can translate and convert ahead of time. With the console pipeline

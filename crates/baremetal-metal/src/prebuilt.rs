@@ -134,9 +134,22 @@ pub fn note_miss(dir: &Path, key: &str, dxil: &[u8], layout: Option<&RootLayout>
     if text.exists() || std::fs::create_dir_all(&folder).is_err() {
         return;
     }
-    if std::fs::write(folder.join(format!("{key}.dxil")), dxil).is_ok() {
-        let _ = std::fs::write(text, describe(layout, dual_source, mesh));
-    }
+    let written = std::fs::write(folder.join(format!("{key}.dxil")), dxil).is_ok()
+        && std::fs::write(&text, describe(layout, dual_source, mesh)).is_ok();
+    // One line a library, at its first miss: what to look for in the log of a boot that shows
+    // nothing. The refusal that follows names the shader it belongs to.
+    tracing::warn!(
+        "metal: prebuilt library missing: {} ({} bytes of DXIL{}{}); {}",
+        &key[..key.len().min(16)],
+        dxil.len(),
+        if mesh { ", mesh" } else { "" },
+        if dual_source { ", dual-source" } else { "" },
+        if written {
+            format!("noted in {} for the next prebake --misses", folder.display())
+        } else {
+            format!("and {} could not be written", folder.display())
+        }
+    );
 }
 
 /// The record [`note_miss`] wrote as `<stem>.dxil` and `<stem>.txt`.

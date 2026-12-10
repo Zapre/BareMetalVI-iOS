@@ -481,10 +481,17 @@ impl Msc {
         // `BAREMETAL_MSC_PREBUILT=<library cache folder>`: no converter is loaded, and every
         // library is read from that folder as a PC made it (`examples/prebake.rs`). The only
         // way on iOS, where an app cannot load the converter; on a Mac, a test of the same path.
-        if let Some(dir) = std::env::var_os("BAREMETAL_MSC_PREBUILT").filter(|v| !v.is_empty()) {
-            let dir = std::path::PathBuf::from(dir);
-            let manifest = crate::prebuilt::Manifest::read(&dir)
-                .ok_or_else(|| format!("BAREMETAL_MSC_PREBUILT: no readable {} in {}", crate::prebuilt::MANIFEST, dir.display()))?;
+        // On iOS the variable is not needed: unset, the cache is the app's `Documents/library-cache`.
+        let named = std::env::var_os("BAREMETAL_MSC_PREBUILT").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        let default = || cfg!(target_os = "ios").then(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join("Documents/library-cache"))).flatten();
+        if let Some(dir) = named.or_else(default) {
+            let manifest = crate::prebuilt::Manifest::read(&dir).ok_or_else(|| {
+                format!(
+                    "no shader libraries: no readable {} in {} (the prebuilt library cache; BAREMETAL_MSC_PREBUILT names another folder)",
+                    crate::prebuilt::MANIFEST,
+                    dir.display()
+                )
+            })?;
             // The libraries are looked up there, unless a cache folder was already chosen.
             if crate::disk::dir().is_none() {
                 crate::disk::use_dir(dir.clone());
@@ -502,7 +509,7 @@ impl Msc {
             return Ok(Msc::prebuilt(&manifest.id, manifest.family, manifest.ios));
         }
         if cfg!(target_os = "ios") {
-            return Err("an iOS app cannot load the shader converter: BAREMETAL_MSC_PREBUILT must name the shipped library cache".into());
+            return Err("an iOS app cannot load the shader converter, and HOME is not set to find Documents/library-cache".into());
         }
         let (path, from_var) = dylib_path(std::env::var("BAREMETAL_MSC_DYLIB").ok());
         let opened = Msc::open(&path);
