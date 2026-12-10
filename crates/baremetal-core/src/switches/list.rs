@@ -13,6 +13,8 @@ super::switches! {
         "Folder for what titles save and must keep (persistent storage); must be outside the repository";
     FIDELITYFX_DIR: String = "unset", Host, Deprecated, Value,
         "Folder of the user's FidelityFX for PC, used instead of the title's console upscaler (Windows host only)";
+    FOOTPRINT: Int = "5 on iOS, else off", Host, Diagnostic, Value,
+        "Logs the memory footprint and (iOS) what is left before the limit every N seconds and at boot milestones; 0 = off";
     GAME_DIR: String = "unset", Host, Stable, Value,
         "Folder of the user's dump of the title";
     LOG: String = "default level", Host, Stable, Value,

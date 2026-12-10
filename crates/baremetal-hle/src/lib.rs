@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 pub mod abi;
+pub mod footprint;
 mod host;
 mod minidump;
 #[cfg(target_vendor = "apple")]

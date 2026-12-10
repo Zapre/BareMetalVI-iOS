@@ -32,6 +32,7 @@ extern "system" fn create_device(
     // SAFETY: `out` is the title's out pointer when non-null.
     let made = if out.is_null() { std::ptr::null() } else { unsafe { *out } };
     tracing::info!(hr = format_args!("{:#010x}", hr as u32), ?made, "D3D12XboxCreateDevice");
+    crate::footprint::milestone("D3D12 device");
     hr
 }
 

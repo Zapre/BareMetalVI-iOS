@@ -951,6 +951,7 @@ extern "system" fn release(this: *mut Acp) {
 }
 
 pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
+    crate::footprint::milestone("audio hardware");
     if out.is_null() {
         return E_INVALIDARG;
     }

@@ -941,6 +941,7 @@ pub extern "system" fn CreateThread(
     flags: u32,
     thread_id: *mut u32,
 ) -> *mut c_void {
+    crate::footprint::milestone("first title thread");
     let suspended = flags & CREATE_SUSPENDED != 0;
     let object = Arc::new(ThreadObject {
         done: Arc::new(Event::new(true, false).expect("event")),

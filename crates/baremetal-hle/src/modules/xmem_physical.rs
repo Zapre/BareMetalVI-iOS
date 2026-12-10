@@ -603,6 +603,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> i32 {
+    crate::footprint::milestone("first physical pages");
     if count.is_null() || pages.is_null() {
         return 0;
     }

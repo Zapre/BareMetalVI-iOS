@@ -455,6 +455,34 @@ pub fn footprint_peak() -> usize {
     vm_info_word(21)
 }
 
+/// The process's pages in physical memory now, in bytes: shared and clean ones too, unlike
+/// [`footprint`].
+pub fn resident() -> usize {
+    // `task_vm_info`: `resident_size` is the u64 at byte 16.
+    vm_info_word(2)
+}
+
+/// The bytes of the process the compressor holds (counted in [`footprint`]).
+pub fn compressed() -> usize {
+    // `task_vm_info`: `compressed` is the u64 at byte 120.
+    vm_info_word(15)
+}
+
+/// What the process may still take before the system ends it for its memory, in bytes
+/// (`os_proc_available_memory`). `None` where the system gives no such number (macOS).
+pub fn available() -> Option<usize> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        // SAFETY: takes nothing; iOS 13 and later.
+        Some(unsafe { os_proc_available_memory() })
+    }
+    #[cfg(not(target_os = "ios"))]
+    None
+}
+
 /// The u64 at word `i` of this task's `task_vm_info`, 0 if the kernel's has no such word.
 fn vm_info_word(i: usize) -> usize {
     const TASK_VM_INFO: i32 = 22;

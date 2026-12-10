@@ -2894,6 +2894,7 @@ pub extern "system" fn CreateWindowExA(
     _instance: *mut c_void,
     _param: *mut c_void,
 ) -> *mut c_void {
+    crate::footprint::milestone("title window");
     ((WINDOWS.fetch_add(1, Ordering::Relaxed) as usize) << 4) as *mut c_void
 }
 
