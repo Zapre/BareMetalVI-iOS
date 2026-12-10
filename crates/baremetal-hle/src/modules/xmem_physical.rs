@@ -146,6 +146,12 @@ impl Pool {
         // it is committed whole there. On macOS pages are committed when
         // first touched whichever way.
         let pool = PagePool::new(size)?;
+        #[cfg(target_vendor = "apple")]
+        tracing::info!(
+            mib = size >> 20,
+            backing = mem::PoolBacking::configured().map_or("?", mem::PoolBacking::name),
+            "page pool made"
+        );
         static IDS: AtomicUsize = AtomicUsize::new(1);
         let info = PoolInfo {
             id: IDS.fetch_add(1, Ordering::Relaxed),

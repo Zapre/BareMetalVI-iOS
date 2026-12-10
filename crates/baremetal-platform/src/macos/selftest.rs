@@ -408,6 +408,47 @@ fn sparse_file(scratch: &Path) -> Check {
     result
 }
 
+/// A pool over an unlinked file (`BAREMETAL_POOL_BACKING=file`): two views show the same pages,
+/// and writing 64 MiB costs (almost) no footprint.
+fn file_pool(scratch: &Path) -> Check {
+    let len = 256 * MIB;
+    let pool = PagePool::new_file_backed(len, scratch).map_err(io_err("file-backed pool"))?;
+    let base = pool.base().ok_or("the pool has no mapping of its own")? as usize;
+    if !writable(base, len) {
+        return Err("the pool's mapping is not readable and writable".into());
+    }
+    // SAFETY: a view of the check's own pool, unmapped below.
+    let view = unsafe { pool.map(16 * MIB, MIB, None, Protect::READ_WRITE) }.map_err(io_err("view"))? as usize;
+    let result = (|| {
+        if !writable(view, MIB) {
+            return Err("the view is not readable and writable".to_owned());
+        }
+        // SAFETY: seen writable.
+        unsafe {
+            (view as *mut u8).write_volatile(0x77);
+            if peek(base + 16 * MIB) != 0x77 {
+                return Err("a write through a view is not seen through the pool's own mapping".into());
+            }
+        }
+        let before = footprint_mib();
+        let started = std::time::Instant::now();
+        // SAFETY: seen writable.
+        unsafe { touch(base + 64 * MIB, 64 * MIB, 5) };
+        let (grown, took) = (footprint_mib() - before, started.elapsed());
+        let line = format!(
+            "views alias; writing 64 MiB took {:.0} ms and cost {grown} MiB of footprint",
+            took.as_secs_f64() * 1000.0
+        );
+        if grown > 16 {
+            return Err(line);
+        }
+        Ok(line)
+    })();
+    // SAFETY: the view is not used afterwards.
+    let _ = unsafe { mem::unmap(view as *mut u8, MIB) };
+    result
+}
+
 /// Runs every check, cheapest first, and reports a line for each. `scratch` is a writable folder
 /// (a file of 1 GiB with holes is made there and removed). Returns (passed, failed).
 pub fn run(scratch: &Path, report: &mut dyn FnMut(&str)) -> (u32, u32) {
@@ -439,11 +480,20 @@ pub fn run(scratch: &Path, report: &mut dyn FnMut(&str)) -> (u32, u32) {
         one(name, check);
     }
     one("pool_returns", &pool_returns);
+    one("file_pool", &|| file_pool(scratch));
     report(&format!(
         "memory: footprint {} MiB, peak {} MiB, left before the limit {}",
         mem::footprint() / MIB,
         mem::footprint_peak() / MIB,
         mem::available().map_or("unknown".to_owned(), |a| format!("{} MiB", a / MIB)),
     ));
+    if let Some(io) = mem::disk_io() {
+        report(&format!(
+            "storage: {} MiB read, {} MiB written, {} pageins since the process started",
+            io.bytes_read >> 20,
+            io.bytes_written >> 20,
+            io.pageins
+        ));
+    }
     (passed, failed)
 }

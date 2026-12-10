@@ -11,6 +11,7 @@ const VM_FLAGS_ANYWHERE: i32 = 1;
 const VM_FLAGS_OVERWRITE: i32 = 0x4000;
 const VM_INHERIT_NONE: u32 = 2;
 const MAP_MEM_NAMED_CREATE: i32 = 0x2_0000;
+const MAP_MEM_VM_SHARE: i32 = 0x40_0000;
 const VM_REGION_BASIC_INFO_64: i32 = 9;
 const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
 
@@ -483,6 +484,39 @@ pub fn available() -> Option<usize> {
     None
 }
 
+/// What the process has read from and written to storage, and how many page faults were served
+/// from it, since it started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskIo {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    /// Faults that had to read a page back from a file (or from swap, where there is one).
+    pub pageins: u64,
+}
+
+/// The process's storage traffic so far (`proc_pid_rusage`), or `None` if the system refuses.
+/// With file-backed pools this is what the backing costs: dirty pages written out, and pages
+/// read back after the system dropped them.
+pub fn disk_io() -> Option<DiskIo> {
+    const RUSAGE_INFO_V2: i32 = 2;
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        fn getpid() -> i32;
+    }
+    // `rusage_info_v2`: a 16-byte UUID, then 64-bit fields; slots here are 8 bytes each from the
+    // start. 6 pageins, 18 diskio_bytesread, 19 diskio_byteswritten. Room for later versions.
+    let mut info = [0u64; 64];
+    // SAFETY: a local buffer larger than the structure of this flavor.
+    if unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V2, info.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    Some(DiskIo {
+        bytes_read: info[18],
+        bytes_written: info[19],
+        pageins: info[6],
+    })
+}
+
 /// The u64 at word `i` of this task's `task_vm_info`, 0 if the kernel's has no such word.
 fn vm_info_word(i: usize) -> usize {
     const TASK_VM_INFO: i32 = 22;
@@ -601,10 +635,162 @@ unsafe impl Sync for PagePool {}
 /// The kernel's page size (16 KiB): pools and their bases are a multiple of it.
 const KERNEL_PAGE: usize = 0x4000;
 
+/// What the pages of a pool are (`BAREMETAL_POOL_BACKING`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolBacking {
+    /// Anonymous memory: every page written counts in the process's footprint, and under
+    /// pressure goes to the compressor (there is no swap on a phone).
+    Anonymous,
+    /// An unlinked file in the temporary folder, with holes: its pages are the file's cache, not
+    /// counted in the footprint; under pressure the system writes dirty ones to the file and
+    /// drops them, and a later touch reads them back.
+    File,
+}
+
+impl PoolBacking {
+    /// From the switch's value: `file` is the file; unset, empty or `anon` is anonymous memory.
+    fn of(raw: Option<&str>) -> io::Result<PoolBacking> {
+        match raw.map(str::trim) {
+            None | Some("" | "anon") => Ok(PoolBacking::Anonymous),
+            Some("file") => Ok(PoolBacking::File),
+            Some(other) => Err(io::Error::other(format!(
+                "BAREMETAL_POOL_BACKING={other}: anon or file"
+            ))),
+        }
+    }
+
+    /// What new pools are made of. A value that is neither word is an error at the first pool,
+    /// not a quiet default.
+    pub fn configured() -> io::Result<PoolBacking> {
+        static CHOICE: std::sync::OnceLock<Result<PoolBacking, String>> = std::sync::OnceLock::new();
+        CHOICE
+            .get_or_init(|| {
+                let raw = baremetal_core::switches::POOL_BACKING.var().ok();
+                PoolBacking::of(raw.as_deref()).map_err(|e| e.to_string())
+            })
+            .clone()
+            .map_err(io::Error::other)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PoolBacking::Anonymous => "anon",
+            PoolBacking::File => "file",
+        }
+    }
+}
+
 impl PagePool {
     /// A pool of `len` bytes (rounded up to 16 KiB), zero filled, committed
-    /// as it is first touched.
+    /// as it is first touched. Its pages are what `BAREMETAL_POOL_BACKING` says.
     pub fn new(len: usize) -> io::Result<PagePool> {
+        match PoolBacking::configured()? {
+            PoolBacking::Anonymous => PagePool::new_anonymous(len),
+            PoolBacking::File => PagePool::new_file_backed(len, &std::env::temp_dir()),
+        }
+    }
+
+    /// A pool over an unlinked file of `len` bytes with holes, made in `dir`. Everything else is
+    /// as for an anonymous pool: one memory object, mapped whole once and in views on request.
+    /// The file takes room on the disk only for pages the system wrote out, and goes with the
+    /// pool (or the process).
+    pub fn new_file_backed(len: usize, dir: &std::path::Path) -> io::Result<PagePool> {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        }
+        const MAP_SHARED: i32 = 1;
+        const MAP_FIXED: i32 = 0x10;
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let size = len.next_multiple_of(KERNEL_PAGE);
+        let path = dir.join(format!(
+            "baremetal-pool-{}-{}.bin",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let named = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("file-backed pool, {what} {}: {e}", path.display()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| named("creating", e))?;
+        // Unlinked at once: the file lives as long as something maps it, and never outlives the
+        // process, whichever way that ends.
+        std::fs::remove_file(&path).map_err(|e| named("unlinking", e))?;
+        file.set_len(size as u64).map_err(|e| named("sizing", e))?;
+        // A place of our own first (above 4 GiB when there is one, as for an anonymous pool),
+        // then the file over it: a fixed mapping replaces only what we hold.
+        // SAFETY: fresh address space, or exactly a free range (which fails if taken).
+        let at = match free_gap(1 << 32, 1 << 46, size, KERNEL_PAGE).map(|gap| unsafe { reserve(Some(gap), size) }) {
+            Some(Ok(at)) => at,
+            // SAFETY: as above.
+            _ => unsafe { reserve(None, size) }?,
+        };
+        // SAFETY: over the reservation just made; the file is `size` bytes long.
+        let base = unsafe {
+            mmap(
+                at,
+                size,
+                VM_PROT_READ | VM_PROT_WRITE,
+                MAP_SHARED | MAP_FIXED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if base as isize == -1 || base != at {
+            let e = io::Error::last_os_error();
+            // SAFETY: the reservation (or the mapping in its place), not used afterwards.
+            unsafe { mach_vm_deallocate(task(), at as u64, size as u64) };
+            return Err(named("mapping", e));
+        }
+        // The memory object behind the mapping, so that views are made as for any pool. The plain
+        // request first; a kernel that answers it with less than the whole range is asked for a
+        // share of the range instead.
+        let entry_of = |extra: i32| -> io::Result<MachPort> {
+            let (mut got, mut entry) = (size as u64, 0);
+            // SAFETY: names a range we mapped; out-pointers are locals.
+            check("mach_make_memory_entry_64", unsafe {
+                mach_make_memory_entry_64(
+                    task(),
+                    &mut got,
+                    base as u64,
+                    extra | VM_PROT_READ | VM_PROT_WRITE,
+                    &mut entry,
+                    0,
+                )
+            })?;
+            if got < size as u64 {
+                // SAFETY: the right just acquired.
+                unsafe { mach_port_deallocate(task(), entry) };
+                return Err(io::Error::other(format!(
+                    "the memory entry covers {got} of {size} bytes"
+                )));
+            }
+            Ok(entry)
+        };
+        let entry = match entry_of(0).or_else(|_| entry_of(MAP_MEM_VM_SHARE)) {
+            Ok(entry) => entry,
+            Err(e) => {
+                // SAFETY: the mapping made above, not used afterwards.
+                unsafe { mach_vm_deallocate(task(), base as u64, size as u64) };
+                return Err(io::Error::new(e.kind(), format!("file-backed pool, memory entry: {e}")));
+            }
+        };
+        // The descriptor is not needed past here: the mapping and the entry keep the file.
+        drop(file);
+        Ok(PagePool {
+            mapping: PoolMapping {
+                entry,
+                len: size,
+                base: base as usize,
+                cleanup: MachCleanup,
+            },
+        })
+    }
+
+    /// A pool of anonymous memory, whatever the switch says.
+    pub fn new_anonymous(len: usize) -> io::Result<PagePool> {
         let mut size = len.next_multiple_of(KERNEL_PAGE) as u64;
         let mut entry = 0;
         // SAFETY: creates a new anonymous memory object; out-pointers are locals.
@@ -779,6 +965,29 @@ pub unsafe fn unmap(addr: *mut u8, len: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_backing_is_anonymous_unless_the_switch_says_file() {
+        assert_eq!(PoolBacking::of(None).unwrap(), PoolBacking::Anonymous);
+        assert_eq!(PoolBacking::of(Some("")).unwrap(), PoolBacking::Anonymous);
+        assert_eq!(PoolBacking::of(Some(" anon ")).unwrap(), PoolBacking::Anonymous);
+        assert_eq!(PoolBacking::of(Some("file")).unwrap(), PoolBacking::File);
+        assert!(PoolBacking::of(Some("disk")).is_err());
+    }
+
+    #[test]
+    fn a_file_backed_pool_is_a_pool() {
+        let pool = PagePool::new_file_backed(4 << 20, &std::env::temp_dir()).unwrap();
+        let base = pool.base().unwrap();
+        // SAFETY: the pool's own mapping and a view of it, unmapped before the pool goes.
+        unsafe {
+            let view = pool.map(1 << 20, 1 << 20, None, Protect::READ_WRITE).unwrap();
+            assert_eq!(view.read_volatile(), 0, "a hole reads zero");
+            view.write_volatile(0x42);
+            assert_eq!(base.add(1 << 20).read_volatile(), 0x42);
+            unmap(view, 1 << 20).unwrap();
+        }
+    }
 
     #[derive(Debug, PartialEq)]
     enum CleanupCall {

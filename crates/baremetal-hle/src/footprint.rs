@@ -5,10 +5,12 @@
 //! unset, it is 5 seconds on iOS and off elsewhere. Lines carry megabytes (MiB):
 //!
 //! ```text
-//! footprint: milestone name="D3D12 device" footprint=612 resident=655 compressed=0 available=5980 peak=612
-//! footprint: memory footprint=1904 resident=1710 compressed=260 available=4688 peak=1911
+//! footprint: milestone name="D3D12 device" footprint=612 resident=655 compressed=0 available=5980 peak=612 read=180 written=2 pageins=0
+//! footprint: memory footprint=1904 resident=1710 compressed=260 available=4688 peak=1911 read=420 written=3 pageins=12
 //! ```
 //!
+//! `read` and `written` are the process's storage traffic so far (MiB) and `pageins` the faults
+//! served from storage: what file-backed page pools cost (`BAREMETAL_POOL_BACKING=file`).
 //! `footprint` is what the limit counts (dirty and compressed pages, and the GPU memory the
 //! process holds); `available` is what is left before the limit (iOS only). A warning is logged
 //! each time `available` falls through 1024, 512 and 256.
@@ -63,6 +65,10 @@ fn log(milestone: Option<&str>) {
     let available = mem::available().map(mb);
     // -1: the system gives no such number here (macOS).
     let left = available.map_or(-1, |a| a as i64);
+    // Storage traffic so far: with file-backed pools (`BAREMETAL_POOL_BACKING=file`) `written`
+    // is dirty pages the system wrote out and `pageins` the faults that read pages back.
+    let io = mem::disk_io().unwrap_or_default();
+    let (read, written, pageins) = (io.bytes_read >> 20, io.bytes_written >> 20, io.pageins);
     match milestone {
         Some(name) => tracing::info!(
             name,
@@ -71,6 +77,9 @@ fn log(milestone: Option<&str>) {
             compressed,
             available = left,
             peak,
+            read,
+            written,
+            pageins,
             "footprint: milestone"
         ),
         None => tracing::info!(
@@ -79,6 +88,9 @@ fn log(milestone: Option<&str>) {
             compressed,
             available = left,
             peak,
+            read,
+            written,
+            pageins,
             "footprint: memory"
         ),
     }
