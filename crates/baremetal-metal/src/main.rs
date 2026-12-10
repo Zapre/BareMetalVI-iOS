@@ -6,19 +6,19 @@
 //! and x86_64; only the older GPTK copy and the fixture-generation DXC require Rosetta).
 //! Does nothing on non-macOS targets.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod convert;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod corpus;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod demo;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod dxc;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod probe;
 
 fn main() {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         let files: Vec<String> = std::env::args().skip(1).collect();
         if files.first().map(String::as_str) == Some("--corpus") {

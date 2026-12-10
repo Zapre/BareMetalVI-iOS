@@ -31,7 +31,7 @@ pub(super) fn entries<T>(entries: &Entries<T>, range: Range<usize>, mut f: impl 
         || reference.len() != candidate.len()
     {
         static MISMATCHES: AtomicU64 = AtomicU64::new(0);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         baremetal_metal::frame_time::count(
             baremetal_metal::frame_time::Metric::EntriesPageLiveMismatch,
             1,

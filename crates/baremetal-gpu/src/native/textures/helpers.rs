@@ -11,7 +11,7 @@
 //! One piece of work runs at a time. [`run`] answers false when the helpers are busy with
 //! another caller's work or could not be started; the caller then does the work its own way.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use super::{MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_one};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -23,7 +23,7 @@ pub(crate) const HELPERS: usize = super::SYNC_THREADS - 1;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| baremetal_core::switches::TEXTURE_HELPERS.on());
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let on = super::super::ab::Switch::TextureHelpers.enabled(on);
     on
 }
@@ -171,7 +171,7 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
 }
 
 /// Threads a [`run`] spreads its work over: the helpers and the caller.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 fn threads() -> usize {
     pool().map_or(1, |p| p.helpers.load(Ordering::Acquire) + 1)
 }
@@ -181,7 +181,7 @@ fn threads() -> usize {
 /// in a fraction of the submitting thread's time. `None` (nothing probed) when the helpers are
 /// busy. The probed jobs are a prefix of `entries`, as on one thread: the probes past the first
 /// one not probed in time are dropped, and the round resumes there next time.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn spread_round(
     memory: &PoolTable,
     round: usize,
@@ -285,7 +285,7 @@ mod tests {
 
     /// Texture reads give the same results on the kept helpers as on the threads made per batch
     /// and on the submitting thread alone.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     mod same_reads {
         use super::super::super::*;
         use baremetal_formats::texture::{Desc, Swizzle};
@@ -404,9 +404,9 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(key, m)| Job {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     snapshot: None,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     rows: false,
                     key,
                     serial: 1,

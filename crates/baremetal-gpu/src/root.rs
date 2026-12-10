@@ -197,7 +197,7 @@ pub(crate) extern "system" fn create(
 
 /// The blob root signature `p` was created from, if `p` is one of ours (its first word, read
 /// without faulting, is our method table).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn blob_of(p: This) -> Option<Vec<u8>> {
     let mut word = [0u8; 8];
     let ours = !p.is_null()
@@ -415,7 +415,7 @@ mod tests {
 
     /// A compute pipeline's root signature pointer gives back the blob it was made from; other
     /// pointers give nothing.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn root_signatures_keep_their_blob() {
         let root = created(&ROOT_SIGNATURE_IIDS[0]);

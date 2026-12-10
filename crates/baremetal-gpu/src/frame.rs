@@ -138,7 +138,7 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     baremetal_metal::frame_time::waited(baremetal_metal::frame_time::Wait::Origin, wait.min(limit));
     let hr = if wait > limit {
         std::thread::sleep(limit);
@@ -208,7 +208,7 @@ pub(crate) fn log() {
 /// current slot to complete, which no statistics never did. Taken to be now: the event happened
 /// no later than this call, and the frame is over (the title asks about frames it presented).
 /// shortcut: every kind answers at once, with the time of the call.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) extern "system" fn statistics(
     _: This,
     token: u64,
@@ -244,7 +244,7 @@ pub(crate) extern "system" fn statistics(
 }
 
 /// Device method: no statistics are kept, so none are returned.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) extern "system" fn statistics(
     _: This,
     _token: u64,

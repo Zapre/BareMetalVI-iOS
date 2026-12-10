@@ -38,7 +38,7 @@ pub(crate) fn builder_runs() -> bool {
 /// translate with their atomics and coherent loads between global memory fences
 /// (`Options::builder_fenced`; the fence half of #422's port of bulbulogludemir's VIctory-Metal
 /// fork). Without them the arm64 title faults at world entry (#920). Part of the shader cache key.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn builder_fenced() -> bool {
     baremetal_core::switches::BVH_BUILDER.on()
 }
@@ -46,9 +46,9 @@ fn builder_fenced() -> bool {
 /// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return fenced_builder(builder_fenced(), container, o);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = container;
         o
@@ -56,7 +56,7 @@ fn fenced_options(container: &[u8], o: Options) -> Options {
 }
 
 /// [`fenced_options`] with the switch `on`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn fenced_builder(on: bool, container: &[u8], o: Options) -> Options {
     Options { builder_fenced: on && crate::pipeline::is_builder_container(container), ..o }
 }
@@ -133,12 +133,12 @@ pub(super) fn locks_wanted(switch: Option<&str>, gpu_has_them: bool) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn gpu_image_atomics_64() -> bool {
     baremetal_metal::metal::image_atomics_64()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn gpu_image_atomics_64() -> bool {
     true
 }
@@ -161,12 +161,12 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return crate::shader_cache::native_present(
         container,
         &format!("{:?}", fenced_options(container, super::exposure::configure(container, options()))),
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = container;
         false
@@ -175,7 +175,7 @@ pub fn cached(container: &[u8]) -> bool {
 
 /// Keeps `container`, as the run is about to translate it, for later warm-ups
 /// (`crate::prewarm::keep`); nothing with the shader cache off.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn keep(container: &[u8]) {
     if let Some(dir) = crate::prewarm::kept_dir() {
         crate::prewarm::keep(&dir, &blake3::hash(container).to_hex()[..16], container);
@@ -183,13 +183,13 @@ pub fn keep(container: &[u8]) {
 }
 
 /// The files of the containers earlier runs kept ([`keep`]).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn kept() -> Vec<std::path::PathBuf> {
     crate::prewarm::kept_dir().map(|dir| crate::prewarm::kept(&dir)).unwrap_or_default()
 }
 
 /// Notes that a run linked `mesh` to `pixel` (`crate::prewarm::keep_pair`), for later warm-ups.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn keep_pair(mesh: &[u8], pixel: Option<&[u8]>) {
     if let Some(dir) = crate::prewarm::pairs_dir() {
         let short = |c: &[u8]| blake3::hash(c).to_hex()[..16].to_string();
@@ -199,7 +199,7 @@ pub(crate) fn keep_pair(mesh: &[u8], pixel: Option<&[u8]>) {
 
 /// The mesh+pixel pairs earlier runs linked ([`keep_pair`]): the files of their kept containers
 /// ([`kept`]), the pixel one `None` for a mesh program drawn without one.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn linked_pairs() -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     let (Some(pairs), Some(kept)) = (crate::prewarm::pairs_dir(), crate::prewarm::kept_dir()) else {
         return Vec::new();
@@ -213,13 +213,13 @@ pub fn linked_pairs() -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
 /// Links the containers `mesh` and `pixel` into the linked shader cache, as a run's draw would
 /// (`Shader::native_linked`). Returns whether the cache held them already, and whether the link
 /// was made (a refusal is cached too, and is `false`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn link(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
     crate::pipeline::link_into_cache(mesh, pixel)
 }
 
 /// The container in one of [`kept`]'s files; `None` if it is damaged.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
     crate::prewarm::read_kept(file)
 }
@@ -240,9 +240,9 @@ fn translate_cached_on_miss(
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     return translate(container);
 }
 
@@ -267,12 +267,12 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return crate::shader_cache::native_present(
         container,
         &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
         false
@@ -287,12 +287,12 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 /// Whether [`translate_targets`]'s translation is in the disk cache already.
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return crate::shader_cache::native_present(
         container,
         &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (container, o);
         false
@@ -507,7 +507,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
         }
@@ -527,7 +527,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let binding = Binding { name: name.into(), ..Binding::of(shader) };
         let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
             Ok(Some(pso)) => {
@@ -540,7 +540,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }))
             }
             Err(e) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
                 Pipe::Refused(why::CONVERSION)
@@ -634,7 +634,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_render(vs, more, ps, graphics, name);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
         }
@@ -767,7 +767,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             raster: g.raster(),
         };
         let wait = self.compile_wait;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let wait = {
             // Console states can leave topology unspecified until the draw. Keep a screen-like
             // vertex pass on the ordinary budget in either case.
@@ -779,7 +779,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             crate::prewarm::graphics_compile_wait(screen, wait)
         };
         match self.host.backend.create_render_pipeline_within(&desc, wait) {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
             Ok(None) => self.put_off(),
             Ok(Some(p)) => {
@@ -794,7 +794,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 })))
             }
             Err(e) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
                 failed(why::CONVERSION)
@@ -829,7 +829,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// refusing a shader the host cannot run, the frame spends the rest of its pipeline budget
     /// (`glue::compile_failed`), so the frame's other new pipelines are put off instead of each
     /// waiting about a second for a compiler that crashes (issue #181).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn compile_failed(&mut self, name: &str, error: &str) {
         super::glue::compile_failed(name, error);
     }

@@ -1,6 +1,6 @@
 //! Synthetic DXIL mesh/fragment pipelines; no title data. Same converter gate as render.rs.
 //! Use the universal MSC 4.0 beta 3 `BAREMETAL_MSC_DYLIB` from docs/native-host.md on both ABIs.
-#![cfg(target_os = "macos")]
+#![cfg(target_vendor = "apple")]
 mod common;
 use common::*;
 use baremetal_metal::backend::{ComputeBackend, Heaps, RootArgs};

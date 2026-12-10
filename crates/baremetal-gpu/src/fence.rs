@@ -39,7 +39,7 @@ struct Fence {
     /// and since when.
     waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
     /// The value it was made with: the native host's fence starts there.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     initial: u64,
 }
 
@@ -61,16 +61,16 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         initial,
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
 fn set_event(event: usize) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::signal_event(event);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = event;
 }
 
@@ -84,33 +84,33 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_with::<Fence>(this, |_| {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::fence_released(this);
     })
 }
 
 /// The value the fence was made with.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn initial(this: This) -> u64 {
     fence(this).initial
 }
 
 /// Synchronises the title's copy of the fence with the native host's current value (called under
 /// the title lock, so CPU `Signal`s and GPU completions apply in order, including rewinds).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn sync_host(this: This, value: u64) {
     set_if(this, |now| now != value, value);
 }
 
 extern "system" fn completed(this: This) -> u64 {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::fence_poll(this);
     // A title polling for a value: held work that may run now does first.
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
     fence(this).value.load(Ordering::Acquire)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::fence_poll(this);
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
     let fence = fence(this);
@@ -121,7 +121,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         return S_OK;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if event.is_null() {
         // Block until reached; held work keeps moving meanwhile. shortcut: gives up after a
         // minute (the title's own watchdog is 30 s).
@@ -143,13 +143,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 /// The title's Signal from the CPU: what queues hold behind a Wait for it
 /// may run now (`crate::hold`).
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let hr = if crate::native::glue::fence_signal(this, value) {
         S_OK
     } else {
         set(this, value)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let hr = set(this, value);
     crate::queue::pump_held(crate::queue::Why::Fence);
     hr
@@ -174,7 +174,7 @@ fn set_if(this: This, wanted: impl Fn(u64) -> bool, value: u64) -> HRESULT {
             set_event(event);
             WAITED.0.fetch_add(1, Ordering::Relaxed);
             WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             baremetal_metal::frame_time::waited(baremetal_metal::frame_time::Wait::Event, since.elapsed());
         }
         !reached

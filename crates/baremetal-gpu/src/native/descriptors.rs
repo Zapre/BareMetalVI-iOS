@@ -165,7 +165,7 @@ pub(super) fn registered_buffer<T, S: std::hash::BuildHasher>(resources: &HashMa
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn guest_words(
     view: &View,
     base: impl FnOnce(usize) -> Option<(u64, u64, bool)>,
@@ -803,7 +803,7 @@ fn typed_buffer_format(dxgi: u32, stride: u32, flags: u32, writable: bool) -> Op
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn record_writes_vsharp_matching_buffer_words() {
         use crate::descriptor::{View, record_with_guest};

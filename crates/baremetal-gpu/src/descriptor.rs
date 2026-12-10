@@ -99,13 +99,13 @@ const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
     /// The native clear command addresses mip 0 of a single-sampled 1D or 2D texture.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn native_dsv_base_view(&self) -> bool {
         self.described == 0 || (matches!(self.desc[1], 1 | 3) && self.desc[3] == 0)
     }
 
     /// The mip and array range named by a single-sampled depth attachment.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn native_dsv_subresource(
         &self,
         dimension: baremetal_formats::texture::Dimension,
@@ -131,20 +131,20 @@ impl RtvRecord {
             .then_some((mip as usize, first as usize, count as usize))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn writable_dsv_planes(&self) -> u32 {
         if self.described == 0 { 3 } else { !self.desc[2] & 3 }
     }
 
     /// The format the view names (0: the resource's own).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn format(&self) -> u32 {
         if self.described == 0 { 0 } else { self.desc[0] }
     }
 
     /// The mip and slice range a native color attachment can represent. A null description keeps
     /// the existing base attachment. Explicit views must select supported subresources.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn native_rtv_subresource(
         &self,
         dimension: baremetal_formats::texture::Dimension,
@@ -290,7 +290,7 @@ impl View {
 /// What [`record`] captured of a newly created view for the native host to realize before
 /// mirroring it, without re-reading the descriptor slot (which the title may reuse as a staging
 /// slot before a deferred queue is drained).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[derive(Clone, Copy)]
 pub(crate) enum CreatedRealize {
     Nothing,
@@ -298,7 +298,7 @@ pub(crate) enum CreatedRealize {
     Object(usize),
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn view_realize(view: &View) -> CreatedRealize {
     match view {
         View::Placed(_, res, d) if res[0] > 1 => {
@@ -309,13 +309,13 @@ pub(crate) fn view_realize(view: &View) -> CreatedRealize {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn guest_mode() -> crate::native::GuestMode {
     static MODE: std::sync::OnceLock<crate::native::GuestMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| crate::native::GuestMode::read(&baremetal_core::switches::GUEST_DESCRIPTORS))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn write_guest_words(handle: u64, view: &View, enabled: bool) {
     if !enabled {
         return;
@@ -338,15 +338,15 @@ fn write_guest_words(handle: u64, view: &View, enabled: bool) {
 }
 
 pub(crate) fn record(handle: u64, view: View) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let guest = guest_mode() != crate::native::GuestMode::Off;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let guest = false;
     record_with_guest(handle, view, guest);
 }
 
 pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = guest;
     if handle == 0 {
         return;
@@ -354,7 +354,7 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
     if crate::kit::on() {
         kit_view(&view);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let realize = {
         write_guest_words(handle, &view, guest);
         view_realize(&view)
@@ -394,7 +394,7 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         let mut record = [0u8; 12];
         record[..4].copy_from_slice(&words[0].to_ne_bytes());
@@ -409,7 +409,7 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
 /// descriptor count (`None` for other heap types).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn span(this: This) -> Option<(u64, bool, usize)> {
     let h = heap(this);
     matches!(h.desc.kind, VIEWS_KIND | SAMPLERS).then(|| (h.start, h.samplers(), h.desc.count as usize))
@@ -438,7 +438,7 @@ pub(crate) fn forget(resource: usize) {
 
 /// `f` over the view table's entries and its count of free ones, under its lock (the memory
 /// trace, `native::textures::memory_trace`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     f(&views.list, views.free.len())
@@ -456,7 +456,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 
 /// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
 /// it must not record, forget or look up views itself.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R {
     if handle == 0 {
         return f(None);
@@ -625,11 +625,11 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     if let Some(range) = copy_range(count, dst, src, kind) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if matches!(kind, VIEWS_KIND | SAMPLERS) {
             crate::native::glue::mirror_copied_ranges(&[range]);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = range;
     }
 }
@@ -696,7 +696,7 @@ pub(crate) extern "system" fn copy(
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if matches!(kind, VIEWS_KIND | SAMPLERS) {
         crate::native::glue::mirror_copied_ranges(&mirrored);
     }
@@ -763,11 +763,11 @@ pub(crate) extern "system" fn create_heap(
         start,
         memory,
     });
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if visible {
         crate::native::glue::heap_created(start, desc.kind == SAMPLERS, desc.count as usize, !placed);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = visible;
     let hr = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
     if hr == object::S_OK && desc.kind == VIEWS_KIND {
@@ -777,7 +777,7 @@ pub(crate) extern "system" fn create_heap(
 }
 
 /// A shader-visible view (or sampler) heap of `count` descriptors the heap allocates.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_heap(samplers: bool, count: u32) -> This {
     /// What newer titles pass: the description, then (no) memory of their own.
     #[repr(C)]
@@ -811,7 +811,7 @@ extern "system" fn release(this: This) -> u32 {
         if h.desc.kind == VIEWS_KIND {
             reclaim::heap_released(h.start, u64::from(increment(VIEWS_KIND).unwrap_or(0)) * u64::from(h.desc.count.max(1)));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if let Some((start, ..)) = span(this) {
             crate::native::glue::heap_released(start);
         }
@@ -943,7 +943,7 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn native_rtv_preserves_base_3d_views_and_checks_explicit_shapes() {
         use super::{RTV_TAG, RtvRecord};

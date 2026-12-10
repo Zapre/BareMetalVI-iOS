@@ -8,7 +8,7 @@
 //! whenever the translator, loop limit, translation switches, or this file's encoding
 //! changes.
 
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#![cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

@@ -1,19 +1,19 @@
 //! Submission preparation for guest resource descriptors (#46).
 
 use super::*;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use baremetal_backend::guest_descriptor::GuestDifferenceKind;
 pub(in crate::native) use baremetal_backend::guest_descriptor::Slot;
 use baremetal_backend::guest_descriptor::{
     GuestCompactEntry, GuestCompactJob, GuestEntry, VIEW_TAG, check_word, view_range,
 };
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(super) fn take_guest_slots() -> u64 {
     GUEST_SLOTS.with(Cell::take)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 thread_local! {
     static GUEST_SLOTS: Cell<u64> = const { Cell::new(0) };
 }
@@ -277,7 +277,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // SAFETY: the caller's readable range covers the heap, including this index.
             (unsafe { record_loaded(handle) }, true)
         } else {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
             record_read(handle)
         };
@@ -430,7 +430,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let readable = std::cell::OnceCell::new();
         let readable = || *readable.get_or_init(|| self.records_readable(heap));
         let feedback = self.backend.take_guest_feedback(&heap.heap);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.report_guest_differences(heap, &feedback);
         if !feedback.rejected.is_empty() {
             self.mirror_guest_fallback(heap, feedback.rejected, readable());
@@ -465,11 +465,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             guest.dirty_list = dirty_list;
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let slots = compact.len() as u64;
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             frame_time::count(Metric::GuestSlots, slots);
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(test, target_vendor = "apple"))]
             GUEST_SLOTS.with(|total| total.set(total.get() + slots));
             let table = if compact.is_empty() {
                 None
@@ -510,7 +510,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             if let Some(fallback) = compact_fallback {
                 if !fallback.is_empty() && table.is_none() {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     frame_time::count(Metric::GuestFallback, fallback.len() as u64);
                 }
                 let fallback_slots: Vec<(u32, Slot)> = fallback
@@ -562,7 +562,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     },
                 )
             } else {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 frame_time::count(Metric::GuestFallback, entries.len() as u64);
                 entries.iter().map(|entry| entry.index).collect()
             };
@@ -597,11 +597,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         guest.dirty_list = dirty_list;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let slots = entries.len() as u64;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         frame_time::count(Metric::GuestSlots, slots);
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(all(test, target_vendor = "apple"))]
         GUEST_SLOTS.with(|total| total.set(total.get() + slots));
         let table = if entries.is_empty() {
             None
@@ -637,7 +637,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 },
             )
         } else {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             frame_time::count(Metric::GuestFallback, entries.len() as u64);
             entries.iter().map(|entry| entry.index).collect()
         };
@@ -657,7 +657,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap.guest.borrow_mut().entries = entries;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn report_guest_differences(&self, heap: &NativeHeap<B>, feedback: &GuestFeedback) {
         if feedback.cpu_pending.is_empty() && feedback.differences.is_empty() {
             return;

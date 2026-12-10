@@ -30,7 +30,7 @@ pub(crate) fn on() -> bool {
 
 /// `BAREMETAL_TRACE_DESCRIPTORS=sites`: also the title's store sites, through the write watch of
 /// `baremetal_platform::watch` over the heaps' pages, closed again at each submission.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn sites() -> bool {
     static SITES: OnceLock<bool> = OnceLock::new();
     *SITES.get_or_init(|| std::env::var("BAREMETAL_TRACE_DESCRIPTORS").is_ok_and(|v| v == "sites"))
@@ -75,7 +75,7 @@ pub(crate) enum Why {
     Unknown,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 impl Why {
     const ALL: [Why; 9] = [
         Why::Bytes,
@@ -172,12 +172,12 @@ impl Causes {
     }
 
     /// How the attempts ended.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     fn outcomes(&self) -> String {
         format!("{} made, {} put off, {} failed", self.made, self.put_off, self.failed)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     fn split(&self) -> String {
         Why::ALL.iter().map(|w| format!("{} {}", w.name(), self.why[*w as usize])).collect::<Vec<_>>().join(", ")
     }
@@ -418,7 +418,7 @@ impl Counts {
     }
 
     /// One line over `frames` frames: totals, then the heaps by records changed, most first.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(crate) fn summary(&self, frames: u64) -> String {
         let changed: u64 = self.heaps.values().map(|h| h.changed).sum();
         let checked: u64 = self.heaps.values().map(|h| h.checked).sum();
@@ -470,7 +470,7 @@ impl Counts {
     /// The counts of a summary window, leaving the submission under way as it is: the tables it
     /// checked so far, its changes and what it needs, so that a summary taken during a preparation
     /// neither turns a repeat into a first check nor splits the submission's counts.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(crate) fn take_window(&mut self) -> Counts {
         let (seen, current, needs) = (std::mem::take(&mut self.seen), self.current, self.needs.take());
         let mut window = std::mem::take(self);
@@ -621,7 +621,7 @@ impl Drop for Submission {
 }
 
 /// Logs the counts since the last call (from the frame log, at `frame`) and starts again.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn log(frame: u64) {
     if !on() {
         return;
@@ -654,7 +654,7 @@ pub(crate) fn log(frame: u64) {
 }
 
 /// Store sites a summary names (all are counted in `distinct`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const SITES_LOGGED: usize = 64;
 
 #[cfg(test)]

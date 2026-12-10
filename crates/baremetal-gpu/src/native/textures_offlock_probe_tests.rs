@@ -16,7 +16,7 @@ fn tracked(memory: &[u8], key: usize) -> Tracked<Recording> {
     })
     .unwrap();
     Tracked {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         write_watch: Default::default(),
         texture: Rc::new(key),
         info: TextureInfo {
@@ -43,7 +43,7 @@ fn tracked(memory: &[u8], key: usize) -> Tracked<Recording> {
         skipped: 0,
         partial: false,
         blank: false,
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         target_views: Vec::new(),
         gpu_written: false,
         barrier_owned: false,

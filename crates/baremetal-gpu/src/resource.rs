@@ -343,7 +343,7 @@ impl PlacedFootprint {
     }
 
     /// The first row start and exclusive last row end, relative to the footprint offset.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(crate) fn span(&self, at: [u32; 3], size: [u32; 3]) -> Option<(u64, u64)> {
         let (element, block) = element(self.format)?;
         let ([x, y, z], [w, h, d]) = self.block_region(at, size, block)?;
@@ -612,7 +612,7 @@ pub(crate) struct RawMemory {
     /// Set when the memory came from the runtime's graphics memory
     /// ([`use_graphics_memory`]; it goes back there).
     graphics: bool,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -625,12 +625,12 @@ impl RawMemory {
         self.ptr.as_ptr()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn address(&self) -> u64 {
         self.ptr.as_ptr() as u64
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn len(&self) -> u64 {
         self.layout.size() as u64
     }
@@ -640,7 +640,7 @@ impl RawMemory {
         self.attributes
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn zeroed_with_drop(size: usize, align: usize, on_drop: impl FnOnce() + Send + 'static) -> Self {
         let layout = Layout::from_size_align(size, align).expect("valid test layout");
         // SAFETY: tests pass non-zero page-aligned sizes.
@@ -657,7 +657,7 @@ impl RawMemory {
 
 impl Drop for RawMemory {
     fn drop(&mut self) {
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(all(test, target_vendor = "apple"))]
         if let Some(hook) = self.on_drop.take() {
             hook();
         }
@@ -790,7 +790,7 @@ impl Memory {
             layout,
             attributes: Some(attributes),
             graphics: false,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(test, target_vendor = "apple"))]
             on_drop: None,
         })))
     }
@@ -829,7 +829,7 @@ impl Memory {
                 layout,
                 attributes: None,
                 graphics: true,
-                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(all(test, target_vendor = "apple"))]
                 on_drop: None,
             })));
         }
@@ -841,7 +841,7 @@ impl Memory {
             layout,
             attributes: None,
             graphics: false,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(test, target_vendor = "apple"))]
             on_drop: None,
         })))
     }
@@ -850,9 +850,9 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         let Some(raw) = self.0.take() else { return };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::release_memory(raw);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         drop(raw);
     }
 }
@@ -995,7 +995,7 @@ enum ResourceRegistryMode {
     Verify,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn resource_registry_mode() -> ResourceRegistryMode {
     static MODE: std::sync::OnceLock<ResourceRegistryMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match baremetal_core::switches::RESOURCE_REGISTRY.var().as_deref() {
@@ -1026,12 +1026,12 @@ fn unregister_live_resource(addr: usize) {
 }
 
 /// Monotonic epoch bumped whenever a [`Resource`] COM object is created or released.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn object_epoch() -> u64 {
     RESOURCE_OBJECT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[inline]
 fn is_resource_legacy(p: This) -> bool {
     let mut word = [0u8; 8];
@@ -1040,7 +1040,7 @@ fn is_resource_legacy(p: This) -> bool {
         && crate::object::is_table(usize::from_le_bytes(word), RESOURCE_FUNCTIONS.f.as_ptr())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 fn is_resource_in_mode(p: This, mode: ResourceRegistryMode) -> bool {
     if p.is_null() {
         return false;
@@ -1049,7 +1049,7 @@ fn is_resource_in_mode(p: This, mode: ResourceRegistryMode) -> bool {
     match mode {
         ResourceRegistryMode::Off => is_resource_legacy(p),
         ResourceRegistryMode::On => {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             baremetal_metal::frame_time::count(
                 baremetal_metal::frame_time::Metric::ResourceRegistryHits,
                 1,
@@ -1057,7 +1057,7 @@ fn is_resource_in_mode(p: This, mode: ResourceRegistryMode) -> bool {
             live_shard(addr).read().unwrap_or_else(|e| e.into_inner()).contains(&addr)
         }
         ResourceRegistryMode::Verify => {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             baremetal_metal::frame_time::count(
                 baremetal_metal::frame_time::Metric::ResourceRegistryHits,
                 1,
@@ -1065,7 +1065,7 @@ fn is_resource_in_mode(p: This, mode: ResourceRegistryMode) -> bool {
             let reg = live_shard(addr).read().unwrap_or_else(|e| e.into_inner()).contains(&addr);
             let legacy = is_resource_legacy(p);
             if reg != legacy {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 baremetal_metal::frame_time::count(
                     baremetal_metal::frame_time::Metric::ResourceRegistryMismatch,
                     1,
@@ -1084,7 +1084,7 @@ fn is_resource_in_mode(p: This, mode: ResourceRegistryMode) -> bool {
 
 /// Whether `p` points at one of our resource objects: checked via the live registry when
 /// `BAREMETAL_RESOURCE_REGISTRY=1`, else by reading its method table without faulting.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn is_resource(p: This) -> bool {
     is_resource_in_mode(p, resource_registry_mode())
 }
@@ -1119,7 +1119,7 @@ fn hand_out_resource(
     });
     // The native host names a buffer by its object, to decode views of it, and keeps a texture
     // of its own for each title texture.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let made = (desc.dimension == BUFFER).then(|| {
         let own = !matches!(resource.backing, Backing::Address(_));
         (resource.data() as u64, desc.width, own)
@@ -1130,7 +1130,7 @@ fn hand_out_resource(
     if hr != S_OK || out.is_null() {
         unregister_live_resource(res_addr);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if hr == S_OK && !out.is_null() {
         // SAFETY: handed out just now.
         let this = unsafe { *out };
@@ -1145,14 +1145,14 @@ fn hand_out_resource(
 }
 
 // Placed buffers can overlap, so index their shared backing allocation.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 static GUEST_OWN_BUFFERS: std::sync::RwLock<std::collections::BTreeMap<u64, (u64, usize)>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 static GUEST_OWN_BUFFERS_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Resource {
     fn track_guest_buffer(&self, added: bool) {
         if self.desc.dimension != BUFFER
@@ -1182,7 +1182,7 @@ impl Resource {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn owned_buffer_address(address: u64) -> bool {
     if GUEST_OWN_BUFFERS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return false;
@@ -1192,7 +1192,7 @@ pub(crate) fn owned_buffer_address(address: u64) -> bool {
 }
 
 /// Address, width and ownership of a live buffer, without the native host lock.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn buffer_base(this: This) -> Option<(u64, u64, bool)> {
     let shard = live_shard(this as usize).read().unwrap_or_else(|e| e.into_inner());
     if !shard.contains(&(this as usize)) {
@@ -1205,7 +1205,7 @@ pub(crate) fn buffer_base(this: This) -> Option<(u64, u64, bool)> {
 }
 
 /// A title texture's description and memory for the native host.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn native_info(desc: &ResourceDesc, memory: *const u8) -> Option<crate::native::textures::TextureInfo> {
     use baremetal_formats::texture::Dimension;
     const TEXTURE_1D: u32 = 2;
@@ -1232,7 +1232,7 @@ fn native_info(desc: &ResourceDesc, memory: *const u8) -> Option<crate::native::
 
 /// Native clear attachments represent single-layer, single-sampled 1D/2D resources.
 /// Check the original sample count: the native texture description drops it.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn native_dsv_clear_supported(this: This) -> bool {
     if this.is_null() {
         return false;
@@ -1242,7 +1242,7 @@ pub(crate) fn native_dsv_clear_supported(this: This) -> bool {
 }
 
 /// A title texture object's description and memory; `None` for buffers and layouts not known.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn texture_info(this: This) -> Option<crate::native::textures::TextureInfo> {
     if this.is_null() {
         return None;
@@ -1256,7 +1256,7 @@ pub(crate) fn texture_info(this: This) -> Option<crate::native::textures::Textur
 /// changes, so it is kept per description: the bindless draw-source scan asks it of every
 /// shader-resource view a heap-indexed draw's words name, a few hundred a world frame, and the
 /// layout took about 80 us each under Rosetta (#345).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn is_texture_described(this: This) -> bool {
     /// Descriptions answered; cleared when full (they are a few thousand in a world run).
     static DESCRIBED: std::sync::Mutex<std::collections::BTreeMap<ResourceDesc, bool>> =
@@ -1287,7 +1287,7 @@ thread_local! {
 
 /// The texture of resource description `words` placed at `address` (a view of memory the title
 /// laid out itself).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn placed_info(address: u64, words: &[u32; 14]) -> Option<crate::native::textures::TextureInfo> {
     // Words 1 and 13 are padding (stack bytes in the title's records).
     let mut words = *words;
@@ -1448,7 +1448,7 @@ pub(crate) extern "system" fn create_at_address(
         out,
     );
     // Made in layout `UNDEFINED`: its memory holds nothing yet, the GPU writes it first.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if hr == S_OK && layout == u32::MAX && desc.dimension != BUFFER && !out.is_null() && crate::native::textures::barrier_ownership() {
         // SAFETY: handed out just now.
         crate::native::glue::created_gpu_owned(unsafe { *out });
@@ -1514,21 +1514,21 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 }
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed_with::<Resource>(this, |_resource| {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         _resource.track_guest_buffer(false);
         unregister_live_resource(this as usize);
         RESOURCE_OBJECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::resource_released(this);
     })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = read;
     if !out.is_null() {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if !this.is_null() && crate::native::textures::barrier_ownership() {
             let r = resource(this);
             const READBACK_HEAP: u32 = 3;
@@ -1546,9 +1546,9 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
     S_OK
 }
 extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, written);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if !this.is_null() && crate::native::textures::barrier_ownership() {
         let r = resource(this);
         if r.desc.dimension != BUFFER {
@@ -1667,12 +1667,12 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 };
 
 /// A 2D texture in the title memory at `address`, in the console layout `swizzle`.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_texture_at(address: u64, size: (u64, u32), mips: u16, format: u32, swizzle: u32, flags: u32) -> This {
     test_texture_array_at(address, size, mips, 1, format, swizzle, flags)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_texture_array_at(address: u64, (width, height): (u64, u32), mips: u16, layers: u16, format: u32, swizzle: u32, flags: u32) -> This {
     let desc = ResourceDesc {
         dimension: 3,
@@ -1691,7 +1691,7 @@ pub(crate) fn test_texture_array_at(address: u64, (width, height): (u64, u32), m
 }
 
 /// A title 3D texture, using the same object creation path as the 2D fixtures.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_volume_at(address: u64, [width, height, depth]: [u32; 3], mips: u16, format: u32) -> This {
     test_texture_desc_at(address, &ResourceDesc {
         dimension: 4,
@@ -1708,13 +1708,13 @@ pub(crate) fn test_volume_at(address: u64, [width, height, depth]: [u32; 3], mip
     })
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 fn test_texture_desc_at(address: u64, desc: &ResourceDesc) -> This {
     test_texture_desc_at_layout(address, desc, 0)
 }
 
 /// A title 2D texture made by `create_at_address` in initial barrier layout `layout`.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_texture_at_layout(address: u64, (width, height): (u64, u32), format: u32, flags: u32, layout: u32) -> This {
     let desc = ResourceDesc {
         dimension: 3,
@@ -1732,7 +1732,7 @@ pub(crate) fn test_texture_at_layout(address: u64, (width, height): (u64, u32), 
     test_texture_desc_at_layout(address, &desc, layout)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 fn test_texture_desc_at_layout(address: u64, desc: &ResourceDesc, layout: u32) -> This {
     let mut out = std::ptr::null();
     let hr = create_at_address(
@@ -1749,7 +1749,7 @@ fn test_texture_desc_at_layout(address: u64, desc: &ResourceDesc, layout: u32) -
 }
 
 /// A buffer of `width` bytes in the title memory at `address`.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_buffer_at(address: u64, width: u64) -> This {
     let desc = ResourceDesc {
         dimension: BUFFER,
@@ -1822,7 +1822,7 @@ mod tests {
     /// `is_texture_described` answers as `texture_info(..).is_some()` does: a 2D texture with
     /// mips, an array, a volume, a buffer and a texture whose layout field the host does not know
     /// (#345).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn is_texture_described_agrees_with_texture_info() {
         let memory = vec![0u8; 1 << 20];
@@ -2315,7 +2315,7 @@ mod tests {
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn resource_registry_tracks_live_resources_across_create_and_release() {
         let null = std::ptr::null();

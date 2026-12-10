@@ -402,7 +402,7 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         f[55] = crate::variant::create_variant as *const (); // 0x1b8, see native::console_state
     }

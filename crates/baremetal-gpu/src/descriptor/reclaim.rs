@@ -135,7 +135,7 @@ fn read_records(heaps: &[HeapEntry]) -> Option<Vec<(u32, u32)>> {
 }
 
 fn read_chunk(addr: u64, placed: bool, buf: &mut [u8]) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     match copy(addr, buf) {
         Some(true) => true,
         // Placed heaps may be partially committed or unmapped; scan readable spans, zero holes.
@@ -147,14 +147,14 @@ fn read_chunk(addr: u64, placed: bool, buf: &mut [u8]) -> bool {
         }),
         _ => false,
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (addr, placed, buf);
         false
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 fn read_partial(
     base: usize,
     buf: &mut [u8],
@@ -192,7 +192,7 @@ fn records_in(slots: &[u8], out: &mut Vec<(u32, u32)>) {
 }
 
 /// `Some(true)` on full copy, `Some(false)` on unmapped/protected range, `None` on other errors.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn copy(addr: u64, out: &mut [u8]) -> Option<bool> {
     unsafe extern "C" {
         static mach_task_self_: u32;
@@ -251,7 +251,7 @@ fn get(bits: &[u64], i: usize) -> bool {
     bits.get(i / 64).is_some_and(|w| (w & (1 << (i % 64))) != 0)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn table() -> (usize, usize, u64) {
     let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let entry = size_of::<(View, u32)>();
@@ -259,7 +259,7 @@ pub(crate) fn table() -> (usize, usize, u64) {
     (views.list.len(), views.free.len(), bytes as u64)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn stats() -> (bool, [u64; 6]) {
     (on(), STATS.each_ref().map(|s| s.load(Relaxed)))
 }

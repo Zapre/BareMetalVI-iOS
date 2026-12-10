@@ -4,30 +4,30 @@
 //! Converter loaded at run time, `mem` page-aligned host reservations for tests and probes.
 
 pub use baremetal_backend::{backend, resources};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod archive;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use archive::{archive_counts, compile_cpu_time, is_compiler_crash, save_pipeline_archives};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 mod residency;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 mod dense;
 pub mod disk;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod frame_time;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod gfx;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod mem;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod metal;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod metalfx_temporal;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod memory_trace;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod msc;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod pass_timing;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod present;

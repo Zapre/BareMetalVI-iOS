@@ -2,7 +2,7 @@
 //! draw offscreen with an input layout read from zero-copy vertex memory, a descriptor-table texture
 //! and sampler in the pixel shader, a colour and a depth attachment; the pixels are read back.
 
-#![cfg(target_os = "macos")]
+#![cfg(target_vendor = "apple")]
 
 mod common;
 

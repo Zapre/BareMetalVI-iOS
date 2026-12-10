@@ -39,26 +39,26 @@ pub mod root;
 pub mod root_trace;
 mod rootser;
 mod sampler;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod shader_cache;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod prewarm;
 pub mod signature;
 mod switch;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod variant;
 pub mod native;
 
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use baremetal_metal::gfx::stop_gpu;
 /// Writes the pipelines still queued for the archives before the process exits
 /// (`baremetal_metal::save_pipeline_archives`, #217).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use baremetal_metal::save_pipeline_archives;
 
 /// Window presentation signals shared with the native AppKit host.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use baremetal_metal::present::{
     first_window_drawable_presented, set_window_hidden, watch_first_window_drawable,
 };

@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use baremetal_metal::frame_time::{Metric, Timer};
 
 /// A wait for a memory value (`Wait32BitValueX`, `Wait64BitValueX`): the value at `address`
@@ -72,7 +72,7 @@ pub struct TitleList<B: GraphicsBackend> {
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fast: super::list_local::FastState<B>,
 }
 
@@ -96,7 +96,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             fast: super::list_local::FastState::default(),
         }
     }
@@ -105,7 +105,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
 impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         super::metalfx::forget(std::ptr::from_ref(self) as usize);
         *self = TitleList::default();
     }
@@ -113,9 +113,9 @@ impl<B: GraphicsBackend> TitleList<B> {
     /// A wait recorded at the current position: at the start of the segment if it has no commands
     /// yet, else the segment ends here and the wait starts the next one (state carries over).
     pub fn wait(&mut self, w: Wait) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let has_fast = self.fast.segment_has_cmds(self.done.len());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let has_fast = false;
         if !self.list.is_empty() || has_fast {
             let segment = self.list.cut();
@@ -127,7 +127,7 @@ impl<B: GraphicsBackend> TitleList<B> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn waits_slice(&self) -> &[Wait] {
         &self.waits
     }
@@ -190,7 +190,7 @@ pub enum Pipe<B: GraphicsBackend> {
     /// vertex strides, at its draws.
     Guess(Rc<Guessed<B>>),
     /// A guessed graphics slot without a vertex producer.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Skipped,
     /// No pipeline, for the reason given (a [`why`] constant); work using it is dropped. The
     /// details (which shader, what the translator said) are logged once where it was refused.
@@ -226,7 +226,7 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
             Pipe::Render(p, b) => Pipe::Render(p.clone(), b.clone()),
             Pipe::MeshRefused(r) => Pipe::MeshRefused(*r),
             Pipe::Guess(g) => Pipe::Guess(g.clone()),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Pipe::Skipped => Pipe::Skipped,
             Pipe::Refused(w) => Pipe::Refused(w),
         }
@@ -243,7 +243,7 @@ pub struct Guessed<B: GraphicsBackend> {
     /// The pipeline's state with the targets of its draw ([`Graphics::for_draw`] completes it).
     pub state: super::state::Graphics,
     /// The vertex shader's container, translated again for rectangle lists at the first such draw.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(crate) vs_source: Arc<crate::pipeline::Shader>,
     /// By the strides and rectangle-strip flag they were made for.
     pub made: std::cell::RefCell<HashMap<GuessKey, Pipe<B>>>,
@@ -384,20 +384,20 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
     /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) ensure_memo: HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) ensure_dense: baremetal_core::fast_hash::HashMap<u64, Vec<super::textures::bake::EnsureFastSlot>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) ensure_slow_scratch: Vec<(usize, [u8; 12])>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) ensure_tex_scratch: Vec<(usize, [u8; 12], usize, Option<(u64, [u32; 14])>)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) bake_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
@@ -406,9 +406,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// The frame the probes last ran in and the time they took in it (`BAREMETAL_PROBE_PER_FRAME`).
     pub(super) probe_frame: (u64, std::time::Duration),
     /// The frame whose one round of probes was taken (`BAREMETAL_PROBE_ONCE_A_FRAME`).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(super) probe_round_frame: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) write_audit: super::textures::write_watch::Audit,
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
     pub(super) blank_keys: Vec<usize>,
@@ -488,16 +488,16 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// description.
     pub(super) shared: HashMap<usize, Vec<(u64, usize, super::textures::TextureInfo)>>,
     pub(super) shared_by_view: HashMap<usize, usize>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) upload_in_flight: bool,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     /// Host-only fence used by `signal_internal` / `poll_internal`: not a title COM fence, so
     /// never inserted into `fences` or returned by [`Self::completed`].
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     internal_fence: Option<Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     timer_pump_handoff: super::timer_wake::PumpHandoff,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
@@ -585,26 +585,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: Default::default(),
             barrier_mapped: Default::default(),
             sync_serial: 0,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ensure_memo: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ensure_dense: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ensure_slow_scratch: Vec::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ensure_tex_scratch: Vec::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             bake_scan_scratch: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             held_scan_scratch: None,
             held_reval_scratch: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             held_scanned: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
             probe_round_frame: u64::MAX,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             write_audit: Default::default(),
             blank_keys: Vec::new(),
             blank_cursor: 0,
@@ -617,7 +617,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             placed: Default::default(),
             shared: Default::default(),
             shared_by_view: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             upload_in_flight: false,
             placed_reach: 0,
             copies_of: Default::default(),
@@ -644,7 +644,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stale: Default::default(),
             queues: Default::default(),
             fences: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             internal_fence: None,
             requested: Default::default(),
             waiting: Default::default(),
@@ -652,7 +652,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             ghosts: Default::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             timer_pump_handoff: Default::default(),
             actions: Default::default(),
             next_action: 0,
@@ -772,10 +772,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::copy_back`], counted on the frame line: `copy_back` (time), `copy_back_bytes` (#2).
     fn copy_back_counted(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let (_timer, bytes) = (Timer::new(Metric::CopyBack), self.stats.copied_back_bytes);
         self.copy_back();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         baremetal_metal::frame_time::count(
             Metric::CopyBackBytes,
             self.stats.copied_back_bytes - bytes,
@@ -829,7 +829,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// and whatever may run goes to the GPU.
     pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         let named = self.keep_named(segments.iter().map(|(l, _)| l));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.keep_heap_draw_sources(segments.iter().map(|(l, _)| l));
         self.sync_dirty();
         self.submit_synced(queue, segments);
@@ -881,7 +881,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Queues a host-only fence signal behind the work on `queue`, without adding the fence to
     /// `self.fences` (so [`Self::completed`] never reports a non-COM pointer to `sync_host`).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn signal_internal(&mut self, queue: usize, value: u64) -> Result<(), String> {
         let q = self.queue(queue)?;
         let f = match &self.internal_fence {
@@ -901,7 +901,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Completed value of the host-only fence signalled by [`Self::signal_internal`].
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn poll_internal(&mut self) -> u64 {
         self.pump();
         self.internal_fence
@@ -996,20 +996,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// A conservative O(1) summary published before releasing TITLE. GPU completion can
     /// discharge these obligations but cannot create one; every producer holds TITLE.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn timer_needed(&self) -> bool {
         !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending() || self.host.holds_fills()
     }
 
     /// Work that can become ready without a Metal callback keeps the short retry.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn timer_poll_needed(&self) -> bool {
         self.held.has_polling_head() || !self.unmade.waits.is_empty() || self.host.holds_fills()
     }
 
     /// A timer pass may publish fences without running a queue pump. Failed
     /// submissions' held fills and explicit wait timeouts keep their cadence.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn timer_should_pump(&mut self, submit_imminent: bool) -> bool {
         self.host.holds_fills()
             || (!self.held.is_empty()
@@ -1018,13 +1018,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.upload_in_flight {
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.timer_pump_handoff.pumped();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
@@ -1096,9 +1096,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // Not made yet ([`Unmade`]): at its initial value or a CPU Signal's.
             None => unmade.waits.get(&f).map_or(0, |w| unmade.value(w)),
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let trace_heap = super::textures::bake::tracing_heap_draws();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
@@ -1170,7 +1170,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 .push_back((epoch, queue_fences.values().cloned().collect()));
                         }
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     if trace_heap {
                         executed.push(lists);
                     }
@@ -1214,7 +1214,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         for (_, kind, held_for) in &done.released {
             use baremetal_metal::frame_time::{Wait, waited};
             let kind = match kind {
@@ -1244,7 +1244,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             waiting.remove(&token);
             unmade.waits.remove(&token);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
         }
@@ -1331,7 +1331,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Lets the next pump ask the backend again for what it could not make, without waiting for
     /// [`UNMADE_RETRY`] (`refusal_tests`).
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn retry_unmade_now(&mut self) {
         self.unmade.retry_at = None;
     }
@@ -1354,7 +1354,7 @@ fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     crate::native::safe_read(at, &mut v[..n]).then(|| u64::from_le_bytes(v))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod scheduling_tests {
     use super::*;
     use baremetal_backend::backend::ComputeBackend;
@@ -1422,7 +1422,7 @@ mod scheduling_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod timer_cpu_tests {
     use super::*;
     use crate::native::host::mirror_tests::Recording;

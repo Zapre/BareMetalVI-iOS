@@ -2,7 +2,7 @@
 //! (only the pipeline-compile threads and the window loop do), so whatever Metal autoreleases
 //! there (command buffers, encoders) would live until the thread exits.
 
-#![cfg(target_os = "macos")]
+#![cfg(target_vendor = "apple")]
 
 mod common;
 

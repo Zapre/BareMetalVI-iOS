@@ -36,21 +36,21 @@ const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod attachments;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) mod bake;
 mod staging;
 mod subresource;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) mod write_watch;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod memory_trace;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) mod names;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
@@ -151,29 +151,29 @@ pub(super) mod switch {
     thread_local! { static FORCED_OFF: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
     /// Restores a thread's forced switches when it goes ([`force`], [`force_off`]).
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub struct Guard(&'static std::thread::LocalKey<std::cell::Cell<u32>>, u32);
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     impl Drop for Guard {
         fn drop(&mut self) {
             self.0.with(|f| f.set(self.1));
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     fn guard(cell: &'static std::thread::LocalKey<std::cell::Cell<u32>>, bits: u32) -> Guard {
         Guard(cell, cell.with(|f| f.replace(f.get() | bits)))
     }
 
     /// Turns `bits` on for this thread until the guard goes.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub fn force(bits: u32) -> Guard {
         guard(&FORCED, bits)
     }
 
     /// Turns `bits` off for this thread until the guard goes (for switches on by default).
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub fn force_off(bits: u32) -> Guard {
         guard(&FORCED_OFF, bits)
     }
@@ -212,7 +212,7 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// GPU copies skipped because a level they name was left off the host texture
 /// (`BAREMETAL_TEXTURE_DROP_TOP_MIP`), and textures given all their levels for a copy instead
 /// ([`Title::full_levels`]) with their bytes in title memory.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) static LEVEL_COPIES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// A title texture as the title made it: its description and where its memory is.
@@ -433,7 +433,7 @@ pub fn drop_top_mip_levels() -> usize {
 thread_local! { static DROP_TOP_MIP_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 /// [`drop_top_mip_levels`] at 1 for this thread until the guard goes.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(super) fn force_drop_top_mip() -> impl Drop {
     struct Guard;
     impl Drop for Guard {
@@ -520,7 +520,7 @@ pub fn host_mip_range(first: usize, count: usize, dropped: usize, host_mips: usi
 /// whole-range kernel read that would copy the readable prefix and then fail at the hole, and
 /// returns `true` again once every page is readable.
 fn read_texture_bytes_known(at: *const u8, out: &mut [u8], known_partial: bool) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     return read_texture_chunk(
         at,
         out,
@@ -528,7 +528,7 @@ fn read_texture_bytes_known(at: *const u8, out: &mut [u8], known_partial: bool) 
         super::safe_read,
         baremetal_platform::mem::next_region,
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = known_partial;
         let read = super::safe_read(at, out);
@@ -539,7 +539,7 @@ fn read_texture_bytes_known(at: *const u8, out: &mut [u8], known_partial: bool) 
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn read_texture_chunk(
     at: *const u8,
     out: &mut [u8],
@@ -765,7 +765,7 @@ fn detile(layout: &Layout, dimension: Dimension, format: u32, tiled: &[u8], skip
     (levels, result)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn upload_levels_target(target: &baremetal_metal::gfx::UploadTarget, levels: &[Level]) {
     for l in levels {
         if let Some(rows) = &l.rows {
@@ -957,7 +957,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         host.collect_written(mode != BackMode::Off);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
     /// The signal the next work of title queue `key` carries (`None` with copy-back off): in the
@@ -1018,19 +1018,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn barrier_ownership() -> bool {
     switch::on(switch::BARRIER_OWNERSHIP)
 }
 
 /// `BAREMETAL_LOAD_BEFORE_WRITE` ([`Title::load_before_gpu_writes`]).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn load_before_write() -> bool {
     switch::on(switch::LOAD_BEFORE_WRITE)
 }
 
 /// `BAREMETAL_WRITTEN_BEFORE_SYNC` ([`switch::WRITTEN_BEFORE_SYNC`]).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn written_before_sync() -> bool {
     switch::on(switch::WRITTEN_BEFORE_SYNC)
 }
@@ -1096,7 +1096,7 @@ fn log_watch_summary(stats: &mut WatchTraceStats) {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn maybe_log_watch_trace(force: bool) {
     if !trace_watch() {
         return;
@@ -1126,7 +1126,7 @@ struct Watch {
     /// read in userspace rather than trapping into Mach VM per page.
     pools: FastMap<usize, Arc<PoolTable>>,
     dirty: FastSet<usize>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     event_covered: FastSet<usize>,
     /// The hash of each texture's memory as last read whole, by the scanner or by a submission.
     /// What a submission read, the host texture holds: the scanner does not report it again (it
@@ -1148,7 +1148,7 @@ impl Watch {
         self.entries.remove(&key);
         self.pools.remove(&key);
         self.dirty.remove(&key);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.event_covered.remove(&key);
         self.seen.remove(&key);
         self.partial.remove(&key);
@@ -1222,7 +1222,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         epoch.retain(|k, _| entries.contains_key(k));
         entries.iter().map(|(&k, &v)| (k, v)).collect()
     });
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let audit_round = SCAN_ROUND[1].load(std::sync::atomic::Ordering::Relaxed) % 6;
     for &(key, entry) in &list {
         let (at, size, target, _) = entry;
@@ -1231,7 +1231,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         }
         // What it is compared with; `None` (skipped) if it was released since the list.
         let known = |w: &Watch| {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if w.event_covered.contains(&key)
                 && entry.3 % 6 != audit_round
             {
@@ -1364,7 +1364,7 @@ fn start_scanner() {
 
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     write_watch: write_watch::TextureState,
     pub texture: Rc<B::Texture>,
     info: TextureInfo,
@@ -1406,7 +1406,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// them; once left to the scanner, their first frames showed green for a second or two).
     blank: bool,
     /// Render-target views already made, kept so the same attachment keeps its identity.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     target_views: Vec<(ViewDesc, Rc<B::Texture>)>,
     /// The GPU wrote it (a copy, draw, clear or dispatch): its host texture holds what title
     /// memory does not, and is never filled from that memory again.
@@ -1488,7 +1488,7 @@ fn awaits_first_write(info: &TextureInfo) -> bool {
 }
 
 /// The other format of an sRGB pair.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn srgb_twin(f: Format) -> Option<Format> {
     Some(match f {
         Format::Rgba8Unorm => Format::Rgba8UnormSrgb,
@@ -2280,7 +2280,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.textures.insert(
             key,
             Tracked {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 write_watch: Default::default(),
                 texture: tex,
                 info,
@@ -2297,7 +2297,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 skipped: 0,
                 partial,
                 blank: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 target_views: Vec::new(),
                 gpu_written: owned,
                 barrier_owned: owned,
@@ -2368,7 +2368,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// The description the host keeps of title texture `key` (a placed one too, which no resource
     /// object describes).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn info_of(&self, key: usize) -> Option<&TextureInfo> {
         self.textures.get(&key).map(|t| &t.info)
     }
@@ -2376,7 +2376,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The title's description of realized texture `key`, also of a shared placed copy: all its
     /// levels, level 0 at the title's size. The host texture may lack top levels;
     /// `NativeHost::top_level` gives its level 0.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn title_desc(&self, key: usize) -> Option<TextureDesc> {
         let key = self.sharing_object(key).unwrap_or(key);
         self.copies_of.get(&key).map(|(_, i)| i).or_else(|| self.textures.get(&self.owner_of(key)).map(|t| &t.info)).and_then(TextureInfo::desc)
@@ -2662,7 +2662,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// showed the old one, their entries are written again, and it is filled from title memory
     /// at the next submission, before the copy runs. `false` (nothing done, the copy is skipped
     /// as before) for a texture the GPU has written already: its levels are not in title memory.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn full_levels(&mut self, key: usize) -> bool {
         let owner = self.owner_of(key);
         let owner = self.sharing_object(owner).unwrap_or(owner);
@@ -2694,11 +2694,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trimmed.remove(&owner);
         // Another texture under this key: what is being read for the old one is not uploaded.
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         { t.write_watch = Default::default(); }
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.partial, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, false, 0, 0);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         t.target_views.clear();
         let size = t.info.size as u64;
         self.hot_keys.retain(|&k| k != owner);
@@ -2727,7 +2727,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// the host texture was made without, which the copy then skips (counted, and logged for
     /// the first few). When possible, the host texture is remade with every level
     /// ([`Self::full_levels`]).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn copy_level(&mut self, key: usize, mip: usize) -> Option<usize> {
         self.realize(key);
         let dropped = self.host.dropped_count(key);
@@ -2873,7 +2873,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let mut t = t;
                 t.info = info;
                 t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 { t.write_watch = Default::default(); }
                 self.budget.live += t.host_bytes;
                 self.at_memory.entry(t.info.memory as usize).or_default().push(placed);
@@ -2912,7 +2912,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn texture_watched(&self, key: usize) -> bool {
         watch(|w| w.entries.contains_key(&key))
     }
@@ -3003,7 +3003,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// A placed descriptor created by the title (`placement`), or an existing record copied
     /// to another heap slot. Only creation changes which placement owns overlapping memory.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn placed_view(
         &mut self,
         address: u64,
@@ -3040,7 +3040,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// (`CopyDescriptors`). A copy another placement covers that is still resident stays: the
     /// title uses the view, so both are live and the pair is exempt from now on. `false` (nothing
     /// done) for any other key. (One already given up is made again by [`Self::placed_view`].)
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn copied_while_covered(&mut self, key: usize) -> bool {
         if !self.covered_clear {
             return false;
@@ -3093,7 +3093,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// lock), so one is given up up to a sweep late (about a second); upgrade to a mark on the
     /// copies whose entries or lists changed if memory is short.
     pub(super) fn give_up_covered(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.budget.frame_names.in_flight {
             return;
         }
@@ -3356,7 +3356,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.sync(jobs);
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn sync_dirty_without_probe_deadline(&mut self) {
         let jobs = self.sync_jobs_within(None);
         self.sync(jobs);
@@ -3400,7 +3400,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `BAREMETAL_PROBE_PER_FRAME`; a blank texture streamed in is found by fewer rounds a frame
     /// (one instead of one per submission), so it can show later; the background scanner still
     /// runs.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn take_probe_round(&mut self, frame: u64) -> bool {
         let once = super::ab::Switch::ProbeOnce.enabled(switch::on(switch::PROBE_ONCE_A_FRAME));
         if !once || frame == 0 {
@@ -3625,12 +3625,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 t.host_bytes = new_host_bytes;
                 self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
                 t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 { t.write_watch = Default::default(); }
                 (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
                 (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
                 t.partial = new_dropped > floor;
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 t.target_views.clear();
             }
             self.hot_keys.retain(|&k| k != key);
@@ -3652,12 +3652,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     fn begin_sync(&mut self) -> FastSet<usize> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _begin = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBegin);
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.trace_unmapped_levels();
         {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let _t = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncPoolAliases);
             self.refresh_pool_aliases();
         }
@@ -3668,18 +3668,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let timed = lock_traced();
         let t = std::time::Instant::now();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _budget = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBudget);
         self.keep_to_budget();
         let t = sync_phase(timed, 1, t);
         self.give_up_covered();
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(_budget);
         self.stale_audit();
         let dirty = watch(|w| std::mem::take(&mut w.dirty));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let dirty = {
             let mut dirty = dirty;
             self.collect_texture_writes(&mut dirty);
@@ -3690,7 +3690,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
     /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
@@ -3701,17 +3701,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `glue::submit`'s `ORDER` mutex (and `ProbeWorker`'s single-round `idle` gate under
     /// `BAREMETAL_PROBES_ASYNC=1`) ensures a round's `apply_probes` books its time before the
     /// next `probe_jobs` runs, so two off-lock rounds never overlap.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn probe_jobs(&mut self) -> (Vec<Job>, ProbeJobs) {
         self.probe_jobs_for_frame(crate::frame::current())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn probe_jobs_for_frame(&mut self, frame: u64) -> (Vec<Job>, ProbeJobs) {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _snapshot = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncSnapshot);
         let serial = self.sync_serial;
         self.hot_keys.retain(|key| {
@@ -3780,7 +3780,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Reject results if release/replacement, an upload/copy-back, or GPU ownership intervened.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {
         self.record_probe_time(results.frame, results.elapsed[0] + results.elapsed[1]);
         let mut dirty = FastSet::default();
@@ -3791,7 +3791,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             for (job, sample) in results.glyphs {
                 last_glyph = Some(job.key);
                 let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t) && job.blank == t.blank) else {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
                     continue;
                 };
@@ -3818,7 +3818,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if visited >= MIN_SYNC_HOT && whole >= WHOLE_BUDGET { break; }
                 last = Some(job.key);
                 let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t)) else {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
                     continue;
                 };
@@ -3854,9 +3854,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             Some(Job {
                 key,
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 snapshot: write_watch::Snapshot::new(t),
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 rows: B::UPLOAD_TEXTURE_ROWS && t.info.dimension == Dimension::Tex2d
                     && t.info.layout.desc.samples == 1 && t.info.width == t.info.layout.desc.width
                     && t.info.height == t.info.layout.desc.height,
@@ -3898,7 +3898,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             blank_keys,
             glyph_keys,
             stats,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             write_audit,
             ..
         } = self;
@@ -3918,7 +3918,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             };
             let key = r.key;
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if r.row_base.is_some() && t.last != r.row_base && t.last != Some(r.hash) {
                 watch(|w| { w.dirty.insert(key); });
                 continue;
@@ -3943,12 +3943,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if !t.kept_from_memory() {
                     read.push((key, entry, r.hash, r.unreadable));
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 t.write_watch.clear_applied_hints();
                 cost.unchanged += 1;
                 continue;
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let covered = r.comparison.filter(|_| detiled.is_ok()).is_some_and(|comparison| {
                 write_audit.compared(t.uploads > 0, comparison.covered);
                 let covered = write_watch::TextureState::apply(t, comparison, r.hash, r.blank);
@@ -3957,7 +3957,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 });
                 covered
             });
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             let covered = false;
             t.unchanged_whole = 0;
             if let Some(sampled) = sampled {
@@ -4056,10 +4056,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type ReadWatchEntry = (usize, (usize, usize, bool, u64), crate::native::content_hash::Hash, bool);
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct AppliedMetaArgs {
     key: usize,
     hash: crate::native::content_hash::Hash,
@@ -4071,7 +4071,7 @@ struct AppliedMetaArgs {
     comparison: Option<write_watch::Comparison>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct PendingUpload {
     target: baremetal_metal::gfx::UploadTarget,
     levels: Vec<Level>,
@@ -4086,7 +4086,7 @@ struct PendingUpload {
     comparison: Option<write_watch::Comparison>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) struct PendingSyncApply {
     uploads: Vec<PendingUpload>,
     read: Vec<ReadWatchEntry>,
@@ -4094,14 +4094,14 @@ pub(super) struct PendingSyncApply {
     started: std::time::Instant,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl PendingSyncApply {
     pub(super) fn has_uploads(&self) -> bool {
         !self.uploads.is_empty()
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn flush_read_watch(pools: &Arc<PoolTable>, read: Vec<ReadWatchEntry>) {
     if read.is_empty() {
         return;
@@ -4130,7 +4130,7 @@ fn flush_read_watch(pools: &Arc<PoolTable>, read: Vec<ReadWatchEntry>) {
     });
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[allow(clippy::too_many_arguments)]
 fn apply_uploaded_metadata(
     t: &mut Tracked<baremetal_metal::metal::Metal>,
@@ -4224,7 +4224,7 @@ fn apply_uploaded_metadata(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Title<baremetal_metal::metal::Metal> {
     pub(super) fn begin_sync_apply(&mut self, prepared: Prepared) -> PendingSyncApply {
         let Title {
@@ -4384,7 +4384,7 @@ impl Title<baremetal_metal::metal::Metal> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn execute_sync_uploads(pending: &PendingSyncApply) {
     let uploads = &pending.uploads;
     let bytes: usize = uploads.iter().flat_map(|u| &u.levels).map(|l| l.texels.len()).sum();
@@ -4412,9 +4412,9 @@ pub(super) fn execute_sync_uploads(pending: &PendingSyncApply) {
 
 // Bound the hot/blank working set copied under TITLE, preserving round-robin coverage and
 // the existing time budget. Unvisited textures remain watched and retain their place next time.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const PROBE_JOBS: usize = 1024;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct ProbeJob {
     key: usize,
     serial: u64,
@@ -4426,13 +4426,13 @@ struct ProbeJob {
     partial: bool,
     blank: bool,
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl ProbeJob {
     fn current<B: ResourceBackend>(&self, t: &Tracked<B>) -> bool {
         self.serial == t.serial && self.last == t.last && self.uploads == t.uploads && !t.kept_from_memory()
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) struct ProbeJobs {
     memory: Arc<PoolTable>,
     serial: u64,
@@ -4441,7 +4441,7 @@ pub(super) struct ProbeJobs {
     glyphs: Vec<ProbeJob>,
     rounds: [Vec<ProbeJob>; 2],
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) struct ProbeResults {
     serial: u64,
     frame: u64,
@@ -4450,7 +4450,7 @@ pub(super) struct ProbeResults {
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 impl ProbeJobs {
     pub(super) fn empty(memory: Arc<PoolTable>, serial: u64) -> ProbeJobs {
         ProbeJobs {
@@ -4464,25 +4464,25 @@ impl ProbeJobs {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 impl ProbeResults {
     pub(super) fn serial_for_tests(&self) -> u64 {
         self.serial
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
     read_probes_with(jobs, helpers::on())
 }
 
 /// Hot and blank rounds at least this long are spread over the kept helpers
 /// (`BAREMETAL_TEXTURE_HELPERS`); shorter ones are not worth waking them.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const SPREAD_PROBES: usize = 64;
 
 /// One probe of a hot (`round` 0) or blank (`round` 1) texture.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec<u8>) -> ProbeSample {
     if round == 0 {
         ProbeSample::Hot(probe_hash(Some(memory), job.at, job.size, Some(&job.layout), false, job.partial, scratch))
@@ -4492,7 +4492,7 @@ fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec
 }
 
 /// [`read_probes`], its rounds spread over the kept helpers or not.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut scratch = Vec::new();
     let mut glyphs = Vec::with_capacity(jobs.glyphs.len());
@@ -4512,7 +4512,7 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
         };
         glyphs.push((job, sample));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if !glyphs.is_empty() {
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, glyphs.len() as u64);
     }
@@ -4535,7 +4535,7 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
             rounds[round].push((job, sample));
         }
         elapsed[round] += started.elapsed();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
     }
     ProbeResults { serial: jobs.serial, frame: jobs.frame, elapsed, glyphs, rounds }
@@ -4544,9 +4544,9 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock
 /// so that [`prepare`] runs without it.
 pub(super) struct Job {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     snapshot: Option<write_watch::Snapshot>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     rows: bool,
     pub(super) key: usize,
     serial: u64,
@@ -4569,9 +4569,9 @@ pub(super) struct Job {
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
 struct Ready {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     comparison: Option<write_watch::Comparison>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     row_base: Option<crate::native::content_hash::Hash>,
     key: usize,
     serial: u64,
@@ -4598,7 +4598,7 @@ pub(super) struct Prepared {
     took: std::time::Duration,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 impl Prepared {
     pub(super) fn row_uploads_for_tests(&self, key: usize) -> Vec<std::ops::Range<usize>> {
         self.ready.iter().filter(|r| r.key == key).filter_map(|r| r.levels.as_ref())
@@ -4774,7 +4774,7 @@ impl CoveredHistory {
     }
 
     /// As [`Self::exempt`], for a copy already given up: every recent placement that cleared it.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn revived(&mut self, old: usize) {
         let pairs: Vec<(usize, usize)> = self.released.iter().filter(|p| p.1 == old).copied().collect();
         for (new, old) in pairs {
@@ -4855,7 +4855,7 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: FastMap<usize, u32>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     frame_names: names::FrameNames,
 }
 
@@ -4962,9 +4962,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.memory_logged = Some(std::time::Instant::now());
         tracing::info!("memory by kind: textures: {}", self.memory_breakdown());
         tracing::info!("memory by kind: buffers: {}", self.host.buffer_breakdown());
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         memory_trace::report(self);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         baremetal_metal::memory_trace::report();
     }
 
@@ -5221,7 +5221,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.pending_epochs.is_empty() {
             self.retire_gpu_epochs();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.budget.frame_names.in_flight {
             return;
         }
@@ -5482,7 +5482,7 @@ fn keys_to_sync(unloaded: &FastSet<usize>, dirty: &FastSet<usize>) -> Vec<usize>
 /// The textures of a title host, by title resource key.
 pub type Textures<B> = FastMap<usize, Tracked<B>>;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[path = "textures_tests.rs"]
 mod tests;
 
@@ -5490,10 +5490,10 @@ mod tests;
 #[path = "textures_drop_top_mip_tests.rs"]
 mod drop_top_mip_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[path = "textures_offlock_probe_tests.rs"]
 mod offlock_probe_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[path = "textures_barrier_ownership_tests.rs"]
 mod barrier_ownership_tests;

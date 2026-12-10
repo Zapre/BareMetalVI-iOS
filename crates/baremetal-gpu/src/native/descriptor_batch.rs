@@ -189,7 +189,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return check;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _remirror = Timer::new(Metric::Remirror);
         let dependencies = self.batch_dependencies();
         let checking = self.descriptor_batch == Mode::Check;
@@ -252,7 +252,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let first = ordered.len();
                 ordered.extend(heap.typed_pending.borrow().batch_ordered(span.clone()));
                 let typed = &ordered[first..];
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableScan, 1);
                     frame_time::count(Metric::RecordLoads, 1);
@@ -355,7 +355,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !mirrored {
             heap.pending_mirror.borrow_mut().insert(index, state);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors {
             frame_time::count(Metric::Mirrors, 1);
         }

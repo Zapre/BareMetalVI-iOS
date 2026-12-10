@@ -323,7 +323,7 @@ impl<S> Held<S> {
     }
 
     /// Memory-value waits and ordered actions can progress without a Metal completion.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn has_polling_head(&self) -> bool {
         self.queues.iter().any(|(_, items)| {
             items.front().is_some_and(|(item, _, _)| !matches!(item, Item::FenceWait(..)))
@@ -408,7 +408,7 @@ mod tests {
         held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn only_a_head_that_can_progress_without_a_fence_needs_short_polling() {
         let mut held = Held::new();

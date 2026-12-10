@@ -4037,9 +4037,9 @@ pub(crate) fn log_draw_counts(frame: u64) {
     })
     .unwrap_or_default();
     // Where the memory is when command buffers stall (#79): Metal's own count and the process footprint.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let footprint_mb = baremetal_platform::mem::footprint() >> 20;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let footprint_mb = 0usize;
     tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, capped_dispatch, capped_draw, capped_mesh, "native draws so far");
     let totals = DROP_TOTALS.lock().unwrap_or_else(|e| e.into_inner()).clone();

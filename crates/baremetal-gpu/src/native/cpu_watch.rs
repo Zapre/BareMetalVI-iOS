@@ -13,31 +13,31 @@
 //! Warning is on by default; `BAREMETAL_NO_CPU_WARN=1` silences it (an empty value or `0` leaves
 //! it on).
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 use std::ffi::OsStr;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const FIRST_WINDOW: Duration = Duration::from_secs(3);
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const SAMPLE_EVERY: Duration = Duration::from_secs(10);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 const WARN_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Minimum fraction of logical cores consumed by external work before warning, floored at 2 cores
 /// so normal desktop background noise (~0.2-1.0 core) stays quiet.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 const MIN_OTHER_CORE_FRACTION: f64 = 0.25;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 const MIN_OTHER_CORES: f64 = 2.0;
 
 /// Minimum fraction of total logical cores busy overall before warning: if more than half the Mac
 /// is idle, external work on a couple of cores leaves headroom.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 const MIN_HOST_BUSY_FRACTION: f64 = 0.50;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 #[derive(Clone, Copy, Debug)]
 struct WindowInput {
     wall: Duration,
@@ -48,7 +48,7 @@ struct WindowInput {
     logical_cores: usize,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BusyReport {
     other_cores: f64,
@@ -58,12 +58,12 @@ struct BusyReport {
     logical_cores: usize,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 fn disabled_by_env(val: Option<&OsStr>) -> bool {
     val.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 fn evaluate_window(w: WindowInput) -> Option<BusyReport> {
     if w.logical_cores == 0 || w.host_total_ticks == 0 || w.wall < Duration::from_secs(1) {
         return None;
@@ -88,13 +88,13 @@ fn evaluate_window(w: WindowInput) -> Option<BusyReport> {
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 #[derive(Default)]
 struct Cooldown {
     last_warned: Option<Instant>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 impl Cooldown {
     fn allow(&mut self, now: Instant) -> bool {
         if self
@@ -110,7 +110,7 @@ impl Cooldown {
 
 /// Starts the background host-CPU contention monitor once per process when executing the title.
 /// Does nothing when `BAREMETAL_NO_CPU_WARN=1` is set.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn start() {
     if disabled_by_env(std::env::var_os("BAREMETAL_NO_CPU_WARN").as_deref()) {
         return;
@@ -124,10 +124,10 @@ pub fn start() {
     });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn start() {}
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn watch_loop(logical_cores: usize) {
     use baremetal_platform::cpu::{host_ticks, load_average_1m, process_cpu_time};
 

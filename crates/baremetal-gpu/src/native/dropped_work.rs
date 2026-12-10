@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 
 /// `ClearDepthStencilView` calls with rectangles: the native host has no partial depth clear, so
 /// they are dropped (`glue::clear_dsv`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) static DEPTH_RECT_CLEARS: AtomicU64 = AtomicU64::new(0);
 
 /// Texture reads (`Job::read` in `textures/staging.rs`) that found a never-uploaded texture all
@@ -18,7 +18,7 @@ pub(crate) static ZERO_TEXTURE_READS: AtomicU64 = AtomicU64::new(0);
 
 /// The counters above, with all the title's shader refusals (past `ShaderStats`' detail cap too)
 /// and the calls to unimplemented imports that returned 0 (`--unimplemented zero`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn log(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if !baremetal_core::switch_on!(baremetal_core::switches::TRACE_FRAME_TIME) {

@@ -2116,7 +2116,7 @@ fn covered_clear_keeps_copies_named_by_submissions_in_flight() {
     assert_eq!(heap.heap.borrow()[&0], (0, 0));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
     use super::super::textures::names::Mode;
@@ -2142,7 +2142,7 @@ fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
     t.finish_submission_names(next);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn frame_names_rescan_after_a_give_up_even_if_the_texture_is_back() {
     use super::super::textures::names::Mode;
@@ -2162,7 +2162,7 @@ fn frame_names_rescan_after_a_give_up_even_if_the_texture_is_back() {
     t.finish_submission_names(second);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn cached_frame_names_defer_reclamation_of_newly_named_textures() {
     use super::super::textures::names::Mode;
@@ -2288,7 +2288,7 @@ fn covered_clear_reads_the_environment_switch() {
     assert_eq!(title.covered_clear, std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"), "on unless turned off");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn guest_test_heap(records: &mut [[u32; 8]]) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>) {
     let mut host = NativeHost::new(Recording::default());
     host.guest_mode = PrepMode::On;
@@ -2300,7 +2300,7 @@ fn guest_test_heap(records: &mut [[u32; 8]]) -> (NativeHost<Recording>, Rc<Nativ
     (host, heap)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn guest_test_view(addr: u64) -> crate::descriptor::View {
     let mut res = [0; 14];
     res[0] = 1;
@@ -2310,7 +2310,7 @@ fn guest_test_view(addr: u64) -> crate::descriptor::View {
     crate::descriptor::View::Placed(false, res, desc)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn guest_buffer_slot_is_not_mirrored() {
     use crate::descriptor::record_with_guest;
@@ -2366,7 +2366,7 @@ fn guest_buffer_slot_is_not_mirrored() {
     assert!(heap.mirrored.borrow().contains_key(&0));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn half_copied_slot_falls_back_to_mirror() {
     use crate::descriptor::record_with_guest;
@@ -2389,7 +2389,7 @@ fn half_copied_slot_falls_back_to_mirror() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn image_over_guest_slot_drops_old_stamp() {
     use crate::descriptor::{View, record_with_guest};
@@ -2416,7 +2416,7 @@ fn image_over_guest_slot_drops_old_stamp() {
     assert_eq!(&records[0][3..], &[0; 5]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn guest_to_cpu_view_skips_redundant_clear_while_zero_clears() {
     use crate::descriptor::{View, record_with_guest};
@@ -2451,7 +2451,7 @@ fn guest_to_cpu_view_skips_redundant_clear_while_zero_clears() {
     drop(records);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn guest_verification_keeps_cpu_entries_and_tracks_pool_changes() {
     use crate::descriptor::record_with_guest;
@@ -2484,7 +2484,7 @@ fn guest_verification_keeps_cpu_entries_and_tracks_pool_changes() {
     ]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn guest_feedback_reaches_a_heap_used_without_root_tables() {
     use crate::descriptor::record_with_guest;
@@ -2509,14 +2509,14 @@ fn guest_feedback_reaches_a_heap_used_without_root_tables() {
     assert_eq!(guest_indices(&host), [(vec![2], 4, false), (vec![], 4, false)]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn guest_indices(host: &NativeHost<Recording>) -> Vec<(Vec<u32>, u32, bool)> {
     host.backend.guest_calls.borrow().iter().map(|(entries, first, verify)| {
         (entries.iter().map(|e| e.index).collect(), *first, *verify)
     }).collect()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn unchanged_bound_table_sends_empty_guest_job() {
     let mut records = [[0; 8]; 16];
@@ -2530,7 +2530,7 @@ fn unchanged_bound_table_sends_empty_guest_job() {
     assert_eq!(guest_indices(&host), [(vec![1], 16, false), (vec![], 16, false)]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn heap_indexed_draw_does_not_translate_whole_heap() {
     let mut records = [[0; 8]; 1024];
@@ -2547,7 +2547,7 @@ fn heap_indexed_draw_does_not_translate_whole_heap() {
     assert_eq!(guest_indices(&host), [(vec![1023], 1024, false), (vec![], 1024, false)]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn mapping_change_retranslates_only_overlapping_slots() {
     let mut records = [[0; 8]; 16];
@@ -2567,7 +2567,7 @@ fn mapping_change_retranslates_only_overlapping_slots() {
     assert_eq!(guest_indices(&host), [(vec![0, 1, 2, 3], 16, false), (vec![2, 3], 16, false)]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn guest_job_bytes_scale_with_dirty_slots() {
     let mut records = vec![[0; 8]; 16_384];
@@ -2584,7 +2584,7 @@ fn guest_job_bytes_scale_with_dirty_slots() {
     assert_eq!(entries[1].slot, host.guest_slot(&heap, 16_383, true).unwrap());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn verify_counts_guest_slots() {
     use super::guest_descriptors::take_guest_slots;
@@ -3338,7 +3338,7 @@ fn unique_buffer_mirror_benchmark() {
     println!("unique buffers through mirror(handle): {:.1} ns; samples {samples:.1?}", samples[3]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn plain_root_updates_detect_the_only_shared_reference_case() {
     let h = NativeHost::new(Recording::default());
@@ -3781,7 +3781,7 @@ fn the_trace_off_keeps_nothing_of_what_a_submission_needs() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn importing_heap_views_realizes_only_small_uav_only_textures() {
     use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
     use crate::descriptor::{self, View};
@@ -4349,7 +4349,7 @@ fn a_rewritten_ticket_hits_the_entry_cache_until_the_pool_table_changes() {
 /// Astra A01: a dispatch's table scan reads at least `TABLE_CHECK` entries, so an unordered access
 /// view in an entry the shader never declares is noted written as well. Under
 /// `BAREMETAL_UAV_DECLARED_ONLY=1` only the entries the shader's metadata declares are.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_dispatch_notes_a_neighbour_view_its_shader_does_not_declare() {
     use super::super::textures::switch;

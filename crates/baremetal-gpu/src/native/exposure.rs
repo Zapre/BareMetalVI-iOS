@@ -8,7 +8,7 @@ const SHADER: &str = "00fae01469d3945d";
 static STEP: AtomicU32 = AtomicU32::new(STOCK_STEP.to_bits());
 
 pub(crate) fn configure(container: &[u8], mut options: Options) -> Options {
-    if cfg!(target_os = "macos")
+    if cfg!(target_vendor = "apple")
         && baremetal_core::switch_on!(baremetal_core::switches::EXPOSURE_REALTIME)
     {
         let hash = blake3::hash(container).to_hex();
@@ -21,7 +21,7 @@ fn step_offset(hash: &str) -> Option<u32> {
     (hash == SHADER).then_some(0x3a4)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn presented() {
     use std::sync::Mutex;
     use std::time::Instant;
@@ -39,7 +39,7 @@ pub(super) fn presented() {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 fn clamp(seconds: f32) -> f32 {
     seconds.clamp(1.0 / 60.0, 1.0)
 }

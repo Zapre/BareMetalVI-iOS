@@ -123,13 +123,13 @@ struct List {
     /// allocator's reset ([`give_to_allocator`]).
     allocator: std::sync::atomic::AtomicUsize,
     /// The native host's recording of this list (macOS); taken after the host's lock.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     native: std::sync::Mutex<crate::native::glue::MetalList>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 
 /// A title list's recording on the native host.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn native<'a>(this: This) -> &'a std::sync::Mutex<crate::native::glue::MetalList> {
     // SAFETY: the title passes one of our lists.
     unsafe { &(*this.cast::<List>()).native }
@@ -151,7 +151,7 @@ pub(crate) extern "system" fn wait64(this: This, address: u64, comparison: u32, 
 }
 
 fn wait(this: This, wait: crate::hold::ValueWait) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::wait_value(
         this,
         crate::native::title::Wait {
@@ -162,7 +162,7 @@ fn wait(this: This, wait: crate::hold::ValueWait) {
             mask: wait.mask,
         },
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, wait);
 }
 
@@ -256,7 +256,7 @@ fn new_list(
 }
 
 /// A list with the older titles' layout, or the newer ones'.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_list(newer: bool, pipeline: This) -> This {
     let mut allocator = std::ptr::null();
     assert_eq!(
@@ -299,13 +299,13 @@ fn new_list_as(
         newer: [0; 256],
         uploads: Default::default(),
         allocator: std::sync::atomic::AtomicUsize::new(allocator as usize),
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         native: Default::default(),
     });
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
         crate::pipeline::bound(pipeline);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             // SAFETY: handed out just now.
             let made = unsafe { *out };
@@ -330,14 +330,14 @@ extern "system" fn allocator_reset(this: This) -> HRESULT {
     S_OK
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn new_for_native_test() -> This {
     let mut out = std::ptr::null();
     assert_eq!(new_list_as(false, 0, 1usize as This, std::ptr::null(), &LIST_IIDS[0], &mut out), S_OK);
     out
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn free_for_native_test(this: This) {
     let _ = list_release(this);
 }
@@ -355,9 +355,9 @@ extern "system" fn list_release(this: This) -> u32 {
         }
         // Its recording holds `Rc`s of the native host: dropped under the host's lock.
         // Uploads were moved out above so `Upload::drop` never runs under `TITLE`.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::forget_list(this);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::locked(|| {
             let recording = std::mem::take(&mut *list.native.lock().unwrap_or_else(|e| e.into_inner()));
             drop(recording);
@@ -386,12 +386,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         give_to_allocator(recorded_with, uploads);
     }
     crate::pipeline::bound(pipeline);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         crate::native::glue::reset_list(this);
         crate::native::glue::set_pipeline(this, pipeline);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = this;
     S_OK
 }
@@ -419,7 +419,7 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn native_barrier_orders(b: &Barrier, elide_read_only: bool) -> bool {
     const BEGIN_ONLY: u32 = 1;
     // D3D12_RESOURCE_STATES: vertex/constant, index, depth, shader resource,
@@ -435,7 +435,7 @@ fn native_barrier_orders(b: &Barrier, elide_read_only: bool) -> bool {
     !elide_read_only || b.flags != 0 || !read_only((b.second >> 32) as u32) || !read_only(b.last as u32)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn native_barrier_counts(barriers: &[Barrier], elide: bool) -> [[u64; 2]; 4] {
     let mut counts = [[0; 2]; 4];
     for b in barriers {
@@ -446,7 +446,7 @@ fn native_barrier_counts(barriers: &[Barrier], elide: bool) -> [[u64; 2]; 4] {
     counts
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn trace_native_barriers(barriers: &[Barrier], elide: bool) -> bool {
     use baremetal_metal::frame_time::{self, Metric::*};
     let counts = native_barrier_counts(barriers, elide);
@@ -513,7 +513,7 @@ const CLEAR_REFUSED: &str = "a render target clear with an implausible count";
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         use baremetal_metal::frame_time::{self, Metric};
         let trace = frame_time::enabled();
@@ -546,7 +546,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 
 /// `ResourceBarrier` as the pass trace writes it: each barrier's kind (`t` transition with its
 /// states, `alias`, `uav`), flags and resource (0 for all), and whether the host orders on it.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn describe_barriers(barriers: &[Barrier], kept: bool) -> String {
     let each: Vec<String> = barriers
         .iter()
@@ -572,14 +572,14 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::copy_buffer(this, (dst, dst_offset), (src, src_offset), len);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -588,7 +588,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     } else if !crate::native::glue::copy_texture_resource(this, dst, src) {
         crate::native::glue::dropped_op("CopyResource", dst, src);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, dst, src);
 }
 
@@ -618,7 +618,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     // SAFETY: the title passes both locations and an optional box (null is tolerated).
     if let (Some(&d), Some(&s)) = unsafe { (dst.as_ref(), src.as_ref()) } {
         let b = unsafe { source_box.as_ref().copied() };
@@ -641,7 +641,7 @@ impl CopyLocation {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl CopyLocation {
     /// Subresource `index` of `resource` (the index shares the footprint's first dword).
     pub(crate) fn sub(resource: This, index: u32) -> Self {
@@ -681,7 +681,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if !crate::native::glue::resolve(this, dst, dst_sub, src, src_sub) {
         crate::native::glue::dropped_op("ResolveSubresource", dst, src);
     }
@@ -697,7 +697,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         // SAFETY: the title passes four floats (null is tolerated).
         if let Some(&color) = unsafe { color.as_ref() }
@@ -706,7 +706,7 @@ extern "system" fn clear_rtv(
             crate::native::glue::clear_rtv(this, handle, color, rects);
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, handle, color, count, rects);
 }
 
@@ -746,7 +746,7 @@ fn clear_dsv_impl(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         let _ = rects;
         // Dropped in `glue::clear_dsv`: the native host has no partial depth clear (#17).
@@ -756,7 +756,7 @@ fn clear_dsv_impl(
         }
         crate::native::glue::clear_dsv(this, handle, flags, depth, stencil, count);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
@@ -766,11 +766,11 @@ fn clear_dsv_impl(
 /// with `memmove`, which the kernel's copy does not promise to do, once
 /// both are known to be committed, as work that writes the destination.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if dst != 0 && src != 0 {
         crate::native::glue::copy_memory(this, dst, src, len);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, dst, src, len);
 }
 
@@ -825,7 +825,7 @@ fn trace_dispatch_x(flags: u32, counts: [u32; 3]) {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     trace_dispatch_x(flags, [x, y, z]);
     let threads = thread_counts(flags);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         count_dispatch();
         if threads {
@@ -834,7 +834,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
             crate::native::glue::dispatch(this, x, y, z);
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (this, x, y, z, threads);
         count_dispatch();
@@ -904,9 +904,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::set_pipeline(this, pipeline);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = this;
 }
 
@@ -917,7 +917,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// compute dispatches in a pass run concurrently up to a barrier) they record
 /// a barrier.
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         use baremetal_metal::frame_time::{self, Metric};
         if crate::native::pass_on() {
@@ -926,7 +926,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
         frame_time::count(Metric::BarrierSyncCalls, 1);
         crate::native::glue::barrier(this);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = this;
 }
 
@@ -1022,7 +1022,7 @@ unsafe impl Send for Upload {}
 extern "system" fn ignored_state(_: This) {}
 
 /// On the native host: the calls it runs are recorded, the rest is ignored.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod state {
     use super::{Rect, This};
     use crate::native::glue;
@@ -1206,7 +1206,7 @@ mod state {
 }
 
 /// Without a host GPU every draw state call is ignored.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 mod state {
     use super::This;
     pub(super) use super::dispatch;
@@ -1240,18 +1240,18 @@ fn count_draw() {
 }
 
 /// Draws counted on hosts without a graphics backend.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 extern "system" fn draw(_: This) {
     count_draw();
 }
 
 /// Indirect executions dropped so far.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn indirect_dropped() -> u64 {
     INDIRECT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 extern "system" fn native_mesh(this: This, x: u32, y: u32, z: u32) {
     count_draw();
     crate::native::glue::dispatch_mesh(this, [x, y, z], None);
@@ -1264,7 +1264,7 @@ extern "system" fn native_mesh(this: This, x: u32, y: u32, z: u32) {
 /// `DISPATCH_MESH_X` records (a later `ExecuteIndirect` runs them) and is 0 for a mesh launch;
 /// `payload` is where an amplification launch writes its payload, or where a mesh launch reads one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) enum MeshX {
     /// `x` groups of the mesh stage, nothing else.
     Mesh,
@@ -1276,7 +1276,7 @@ pub(crate) enum MeshX {
     Malformed,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn mesh_x(flags: u64, indirect: u64, payload: u64) -> MeshX {
     const AMPLIFICATION: u64 = 1;
     match (flags, indirect, payload) {
@@ -1287,7 +1287,7 @@ pub(crate) fn mesh_x(flags: u64, indirect: u64, payload: u64) -> MeshX {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 extern "system" fn native_mesh_x(this: This, x: u32, flags: u64, indirect: u64, payload: u64) {
     count_draw();
     // The console payload ABI is not a D3D amplification shader. Never discard a payload
@@ -1349,7 +1349,7 @@ extern "system" fn execute_indirect(
     let mut ran = false;
     // A count buffer (D3D12 runs min(count, max) records) is read on the GPU too: each record
     // past it is turned into one that does nothing first (`baremetal_metal` gates them).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if let (Some(command), Some(address), true) = (
         crate::signature::command(stride, args),
         address,
@@ -1361,9 +1361,9 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::trace_reason("an indirect execution of a signature the host does not run");
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if crate::native::glue::tracing_targets() {
         crate::native::glue::trace_drop_pipe(format!("indirect {args:?} under {:?}", bound_pipeline(this)), 1);
     }
@@ -1384,7 +1384,7 @@ extern "system" fn execute_indirect(
 }
 
 /// The shaders of the pipeline list `this` has bound (native host), for the drop warning.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn bound_pipeline(this: This) -> Option<Vec<String>> {
     let p = crate::native::glue::with_list(this, |_, l| l.pipeline)?;
     crate::pipeline::native_stages(p as This).map(|(s, g)| {
@@ -1394,7 +1394,7 @@ fn bound_pipeline(this: This) -> Option<Vec<String>> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn bound_pipeline(_: This) -> Option<Vec<String>> {
     None
 }
@@ -1403,7 +1403,7 @@ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
@@ -1417,7 +1417,7 @@ pub(crate) fn take_counts() -> (u64, u64) {
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct BarrierGroup {
@@ -1426,7 +1426,7 @@ struct BarrierGroup {
     barriers: *const u8,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct TextureBarrier {
@@ -1441,15 +1441,15 @@ struct TextureBarrier {
     flags: u32,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const _: () = assert!(size_of::<BarrierGroup>() == 16);
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const _: () = assert!(size_of::<TextureBarrier>() == 64);
 
 /// `Barrier` as the pass trace writes it: each group's kind (`global`, `texture`, `buffer`) and
 /// each barrier's sync and access before and after (texture: layouts too) and resource, and
 /// whether the host orders on it.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn describe_groups(groups: &[BarrierGroup], orders: bool) -> String {
     let mut out = format!("api=Barrier kept={orders} g=[");
     for g in groups {
@@ -1493,7 +1493,7 @@ fn describe_groups(groups: &[BarrierGroup], orders: bool) -> String {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if count > 0 && !_groups.is_null() {
         use baremetal_metal::frame_time::{self, Metric};
         frame_time::count(Metric::BarrierEnhancedCalls, 1);
@@ -1566,7 +1566,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     // shortcut: native timestamps are sampled while recording, use calibrated Metal counter samples for GPU completion timing.
     if crate::native::glue::write_value(this, address, what.value(), bytes) {
         return;
@@ -1665,7 +1665,7 @@ const fn newer_slot(slot: usize) -> usize {
 }
 
 extern "system" fn sample_mask_x(_this: This, _mask: u64) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::sample_mask(_this, _mask);
 }
 
@@ -1801,7 +1801,7 @@ mod tests {
         assert_eq!(len(title_items(items.as_ptr(), MAX_TITLE_ITEMS + 1, "test")), None);
         // A barrier group that claims u32::MAX barriers, and a call that claims u32::MAX groups:
         // without the bound, each walks off its array.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             let groups = [BarrierGroup { kind: 1, count: u32::MAX, barriers: items.as_ptr() }];
             barrier_groups(std::ptr::null(), 1, groups.as_ptr().cast());
@@ -1833,7 +1833,7 @@ mod tests {
     }
 
     /// Exercise the title-facing ABI and real descriptor lookup.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn native_dsv_clear_rejects_rectangles_and_unrepresented_views() {
         if baremetal_metal::msc::converter_for_test().is_none() {
@@ -1889,7 +1889,7 @@ mod tests {
     }
 
     /// A rectangle depth clear is still dropped, and counted for the gate (#17).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_dropped_rectangle_depth_clear_is_counted() {
         let clears = &crate::native::dropped_work::DEPTH_RECT_CLEARS;
@@ -2100,7 +2100,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn optional_legacy_barrier_elision_keeps_hazards_and_split_ends() {
         let read = Barrier { kind: 0, flags: 0, first: std::ptr::null(), second: 0x82u64 << 32, last: 0x200 };
@@ -2117,7 +2117,7 @@ mod tests {
         assert!(native_barrier_orders(&UAV_BARRIER, true));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn legacy_barrier_counts_include_all_entries_in_mixed_calls() {
         let read = Barrier {
@@ -2138,7 +2138,7 @@ mod tests {
         assert_eq!(native_barrier_counts(&barriers, false), [[3, 2], [1, 1], [1, 1], [1, 1]]);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not() {
         let null = std::ptr::null();
@@ -2203,7 +2203,7 @@ mod tests {
     /// A barrier call refused for its count still orders (#19): its array is not read, and the
     /// full barrier it records instead needs nothing from the title. A buffer or global group's
     /// entries are never read, so its count is not checked.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_refused_barrier_call_still_records_a_full_barrier() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2387,7 +2387,7 @@ mod tests {
 
     /// The pass trace's `kind=title-barrier` line says which title barrier was called, on what,
     /// and whether the host kept it (#329: is there a barrier between two dispatches?).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_pass_trace_describes_each_title_barrier_and_whether_it_is_kept() {
         let uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };

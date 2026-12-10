@@ -5,7 +5,7 @@ use super::*;
 impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
     /// Resolves a render-target view to its attachment and its effective format. The base
     /// attachment can use the texture itself. A narrowed view also supplies the mip's extent.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn target_of(
         &mut self,
         record: crate::descriptor::RtvRecord,

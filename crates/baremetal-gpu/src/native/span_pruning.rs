@@ -52,7 +52,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 }
 
 /// The cumulative count and range size handed to the span retirement queue.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(in crate::native) fn retired_totals() -> (u64, u64) {
     (RETIRED.load(Relaxed), RETIRED_BYTES.load(Relaxed))
 }

@@ -29,6 +29,6 @@ diagnostics = []
 workspace = true
 
 # The Metal implementation of the backend traits; the native host is generic over them.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
 baremetal-metal = { path = "../baremetal-metal" }
 baremetal-platform.workspace = true

@@ -34,7 +34,7 @@ pub enum EntryView {
     Image(usize),
 }
 use super::twin::{self, Twin};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use baremetal_metal::frame_time::{self, Metric, Timer};
 
 /// A twin copy to run before a command: the twin, whether into the depth texture, and the side
@@ -62,7 +62,7 @@ type TitleAliases<Buf> = RefCell<CacheMap<(u64, u64), (u64, u64, u64, Rc<Buf>)>>
 /// skip locking `TITLE` when no host-memory buffer has been wrapped for the GPU.
 static OWN_WRAPS_LIVE: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn has_live_own_wraps() -> bool {
     OWN_WRAPS_LIVE.load(Ordering::Acquire) != 0
 }
@@ -100,9 +100,9 @@ struct OwnBuffer<Buf> {
 /// A released host-memory buffer wrap whose backing pages must stay mapped until the backend sets
 /// `released` and all work submitted before `mark` has finished.
 struct PendingOwnWrap {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     start: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     stop: u64,
     released: Arc<AtomicBool>,
     mark: Option<u64>,
@@ -110,13 +110,13 @@ struct PendingOwnWrap {
 }
 
 /// A dropping host-memory allocation held until every overlapping no-copy wrap has finished.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 struct HeldMemory {
     memory: crate::resource::RawMemory,
     waits: Vec<(Arc<AtomicBool>, Option<u64>)>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl HeldMemory {
     fn is_ready<B: DescriptorBackend>(&self, backend: &B) -> bool {
         self.waits
@@ -127,11 +127,11 @@ impl HeldMemory {
 
 /// Deferred host-memory allocations held as the last field of [`NativeHost`] so every buffer,
 /// cache, heap, and `kept_until_done` queue drops before this [`Drop`] runs.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[derive(Default)]
 struct HeldMemories(Vec<HeldMemory>);
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Drop for HeldMemories {
     fn drop(&mut self) {
         for entry in self.0.drain(..) {
@@ -255,9 +255,9 @@ struct ResolvedView<B> {
     span: Option<SpanRef>,
     own: Option<usize>,
 }
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
@@ -282,7 +282,7 @@ use guest_descriptors::{GuestClaim, Slot as GuestSlot};
 use super::command_verify::PrepMode;
 
 pub struct NativeHost<B: DescriptorBackend> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
     pub backend: B,
     cache_mirrors: bool,
@@ -341,10 +341,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
     mirror_cache: RefCell<CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
     /// A buffer over each pool, made the first time the GPU needs it.
@@ -427,7 +427,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     gpu_written: RefCell<CacheSet<usize>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
     evicted: RefCell<CacheSet<usize>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     texture_give_ups: std::cell::Cell<u64>,
     /// Covered placed copies stay null until the title places them again. Unlike budget
     /// evictions, merely reading or copying an old descriptor cannot revive them.
@@ -454,7 +454,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
     /// were still live in Metal. Declared last so all host-held buffers, caches, and heaps drop
     /// before [`HeldMemories::drop`] frees any backing memory.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     held_memory: RefCell<HeldMemories>,
 }
 
@@ -691,9 +691,9 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
 }
 
 enum Group {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Ambient(usize),
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Upscale(usize),
     Compute(usize, usize),
     Blit(usize, usize),
@@ -733,7 +733,7 @@ pub(crate) unsafe fn record_loaded(handle: u64) -> [u8; 12] {
     unsafe { (handle as *const [u8; 12]).read_volatile() }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
     pub(super) fn mirror_heap_contents(&mut self, heap: &NativeHeap<B>, unordered_now_bytes: u64) {
         use crate::descriptor::View;
@@ -795,7 +795,7 @@ pub struct MirrorStamp {
     epoch: Cell<u64>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl MirrorStamp {
     #[inline]
     pub(crate) fn carries(&self, record: &[u8; 12], key: usize, version: u64) -> bool {
@@ -822,7 +822,7 @@ impl Nothing {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn metric(self) -> Metric {
         match self {
             Nothing::Empty => Metric::MissEmpty,
@@ -835,7 +835,7 @@ impl Nothing {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn enable_descriptor_batch_for_test(&mut self) {
         self.descriptor_batch = descriptor_batch::Mode::On;
     }
@@ -854,7 +854,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirror_cache: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             cache_working: RefCell::default(),
             dense_entries: std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"),
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
@@ -877,9 +877,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
             descriptor_batch: descriptor_batch::Mode::from_switch(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             guest_mode: crate::descriptor::guest_mode(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             guest_mode: PrepMode::Off,
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
@@ -899,7 +899,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             release_generation: Cell::new(u64::MAX),
             args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             trace_mirrors: frame_time::enabled(),
             memory,
             buffers: RefCell::default(),
@@ -939,7 +939,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             written: Default::default(),
             gpu_written: Default::default(),
             evicted: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
@@ -949,9 +949,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             held_memory: RefCell::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             texture_gpu_writes: RefCell::default(),
         }
     }
@@ -979,7 +979,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Plane `plane` of the twin of depth texture `key`, if it has one (tests read it back).
     #[cfg(test)]
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn twin_plane_of(&self, key: usize, plane: usize) -> Option<Rc<B::Texture>> {
         Some(self.twins.borrow().get(&key)?.as_ref()?.planes.get(plane)?.texture.clone())
     }
@@ -988,7 +988,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// (the plane of its twin, for a depth texture), as an attachment, with its host format when
     /// known and a description for traces; or a buffer view's range. A texture the host has not
     /// realized gives `None`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn unordered_clear_target(&self, view: &crate::descriptor::View) -> Option<(ClearTarget<B>, String, (u32, u32))> {
         let resources = self.resources.borrow();
         match decode(view, &resources)? {
@@ -1036,7 +1036,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// `resource` in: the plane's own (`twin::plane_formats`), whatever the view's, as the plane
     /// is a texture of that format; but R16_UNORM for a 16-bit unorm view of a float plane (the
     /// console's 16-bit depth held as host float depth), so a uint clear's 16 bits are its value.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn twin_clear_format(&self, resource: usize, plane: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<Format> {
         use crate::descriptor::View;
         let desc = self.depths.borrow().get(&resource)?.1;
@@ -1055,7 +1055,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The title texture the table bound at root `slot` shows at `entry` (debugging).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn table_texture(&self, root: &[Option<Root<B>>], slot: usize, entry: usize) -> Option<usize> {
         let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
         if h.kind != HeapKind::Resource || at + entry >= h.count {
@@ -1068,7 +1068,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Resolves the exact bound image at submission, including trimmed mips and typed views.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn ambient_image(
         &self, root: &[Option<Root<B>>], (slot, entry): (usize, usize), write: bool,
     ) -> Option<Rc<B::Texture>> {
@@ -1116,7 +1116,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Every twin plane there is: its depth texture's key, the plane's index, its texture, and
     /// the texture's width, height and bytes a texel (for traces).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn twin_planes(&self) -> Vec<TwinPlane<B::Texture>> {
         let depths = self.depths.borrow();
         let mut out = Vec::new();
@@ -1132,7 +1132,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Every twin's depth texture with its key, the twin's depth plane, and the width, height
     /// and bytes a texel of that plane (for traces).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn twin_depths(&self) -> Vec<TwinDepth<B::Texture>> {
         let depths = self.depths.borrow();
         let mut out = Vec::new();
@@ -1371,7 +1371,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         let found = (buf.clone(), (m.base as u64 + m.offset + addr - m.at) as *const u8, signature(m, *sig));
                         if i != 0 { last.hits.swap(0, i); }
-                        #[cfg(target_os = "macos")]
+                        #[cfg(target_vendor = "apple")]
                         if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
                         return Ok(Some(found));
                     }
@@ -1393,7 +1393,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         last.hits[..ways].rotate_right(1);
         last.hits[0] = Some((m, buf.clone(), of_mapping));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }
         Ok(Some((buf, ptr, signature(&m, of_mapping))))
     }
@@ -1410,7 +1410,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// - a span no entry was written for again is dropped, and replaced buffers past
     ///   [`SPAN_GRACE`] are let go.
     fn refresh_spans(&self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _refresh = Timer::new(Metric::RefreshSpans);
         let now = self.submissions.get();
         {
@@ -1664,7 +1664,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok((_, ptr)) => {
                     // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
                     unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     super::note_texture_write(*dst as usize, *len);
                     paid += 1;
                 }
@@ -1932,9 +1932,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         // What a large wrap costs (#267 review): the process footprint and Metal's own count.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let footprint = baremetal_platform::mem::footprint;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let footprint = || 0usize;
         let measure = || (footprint(), self.backend.allocated_bytes());
         let before = (len >= LARGE_BYTES).then(measure);
@@ -2107,7 +2107,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(test)]
         FOLLOW_VISITS.with(|n| n.set(n.get() + visited));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::FollowVisited, visited); }
         let _ = visited;
     }
@@ -2201,13 +2201,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.backend.create_texture(desc).map(Rc::new)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn twin_of(&self, depth: &Rc<B::Texture>) -> Option<Rc<B::Texture>> {
         self.twins.borrow().values().flatten().find(|t| Rc::ptr_eq(&t.depth, depth))
             .and_then(|t| t.planes.first()).map(|p| p.texture.clone())
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     fn twin_test_use(&self, compute: bool, depth: &Rc<B::Texture>) -> Option<(Rc<Twin<B>>, bool)> {
         let twin = self.twins.borrow().values().flatten().find(|t| Rc::ptr_eq(&t.depth, depth)).cloned()?;
         let side = if compute { twin::TWIN } else { twin::DEPTH };
@@ -2216,12 +2216,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         copy.map(|to_depth| (twin, to_depth))
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> Vec<bool> {
         self.twin_test_use(compute, depth).into_iter().map(|(_, to_depth)| to_depth).collect()
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn run_twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> usize {
         let Some((twin, to_depth)) = self.twin_test_use(compute, depth) else { return 0 };
         let q = self.backend.create_queue().unwrap();
@@ -2249,13 +2249,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             OwnBuffer { stop: addr.saturating_add(len), wrap: None },
         );
         if let Some(OwnBuffer { stop, wrap: Some(OwnWrap { buf, released, guard }) }) = old {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             let _ = stop;
             drop(buf);
             self.pending_own.borrow_mut().push(PendingOwnWrap {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 start: addr,
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 stop,
                 released,
                 mark: self.backend.work_mark(),
@@ -2301,7 +2301,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// `None` for a level the host texture lacks. Read by the title's index, a texture made without
     /// its top level gave the next smaller level, and past its last level Metal asserted
     /// ("Specified mipmap level OOB").
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn host_level(&self, key: usize, mip: usize) -> Option<usize> {
         mip.checked_sub(self.dropped_count(key))
     }
@@ -2334,7 +2334,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The texture the title's record in entry `index` of `heap` names for sampling: its key,
     /// and for a texture the title placed itself the address and description. `None` for any
     /// other record (a buffer, an unordered access view, nothing).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn entry_texture(&self, heap: &NativeHeap<B>, index: usize) -> Option<(usize, Option<(u64, [u32; 14])>)> {
         let record = self.entry_record(heap, index);
         if &record[..4] != b"vVIE" {
@@ -2347,7 +2347,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Writes entry `index` of `heap` again from the title's record there, whatever was mirrored
     /// before (`bake.rs`: a texture made again for it). Whether it now shows something.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         heap.mirrored.borrow_mut().remove(&index);
         heap.pending_mirror.borrow_mut().remove(&index);
@@ -2356,7 +2356,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or Past
     /// the heap), and for `BAREMETAL_TRACE_HEAP_DRAWS` how its mirror stands against `key`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn entry_mirror_status(
         &self,
         heap: &NativeHeap<B>,
@@ -2384,14 +2384,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn mirror_carries(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12], key: usize, version: u64) -> bool {
         heap.mirrored.borrow().get(&index).is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
     }
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
     /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     /// Folds the records of entries `at..end` with `f`, each read as [`Self::entry_record`] reads
     /// it, but with the choice between plain loads and kernel reads made once for the range.
     pub(crate) fn fold_entry_records<T>(&self, heap: &NativeHeap<B>, at: usize, end: usize, init: T, mut f: impl FnMut(T, &[u8; 12]) -> T) -> T {
@@ -2411,7 +2411,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         acc
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
         if index >= heap.count {
             return [0; 12];
@@ -2434,7 +2434,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Title address and byte length of a buffer view in entry `index` of `heap`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
         let rec = self.entry_record(heap, index);
         if &rec[..4] != b"vVIE" {
@@ -2445,17 +2445,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
     /// view already decoded from the entry's record).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn view_buffer(&self, view: &crate::descriptor::View) -> Option<(u64, u32)> {
         Self::view_buffer_with_resources(view, &self.resources.borrow())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(in crate::native) fn resources_borrow(&self) -> std::cell::Ref<'_, CacheMap<usize, Res<Rc<B::Texture>>>> {
         self.resources.borrow()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(in crate::native) fn view_buffer_with_resources(
         view: &crate::descriptor::View,
         resources: &CacheMap<usize, Res<Rc<B::Texture>>>,
@@ -2581,7 +2581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Each heap's descriptor records, `[start, end)` in the title's memory (its own view, which
     /// the device's view calls and the title's stores write).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn heap_ranges(&self) -> Vec<(usize, usize)> {
         self.heaps
             .borrow()
@@ -2601,7 +2601,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[allow(clippy::type_complexity)]
     pub(super) fn heap_at_readable(&self, handle: u64) -> Option<(Rc<NativeHeap<B>>, usize, bool, u64, u64)> {
         self.heaps.borrow().iter().find_map(|h| {
@@ -2616,7 +2616,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The record the entry at `handle` was last mirrored from, if it was.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
         let (heap, index) = self.heap_at(handle)?;
         heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
@@ -2658,32 +2658,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resource_versions.borrow().get(&key).copied().unwrap_or(0)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn resource_versions_borrow(&self) -> std::cell::Ref<'_, CacheMap<usize, u64>> {
         self.resource_versions.borrow()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn resources_epoch(&self) -> u64 {
         self.resources_epoch.get()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn guest_descriptors_on(&self) -> bool {
         self.guest_mode != PrepMode::Off
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn set_guest_mode_on_for_tests(&mut self) {
         self.guest_mode = PrepMode::On;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn records_readable_heap(&self, heap: &NativeHeap<B>) -> bool {
         self.records_readable(heap)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn step_bytes(kind: HeapKind) -> u64 {
         Self::step(kind)
     }
@@ -2737,7 +2737,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && self.resource_version(key) == version
         {
             stamp.epoch.set(epoch);
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
             return true;
         }
@@ -2798,14 +2798,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.backend.flush_heap(&heap.heap);
             }
             if let Some((start, stop, wrap)) = retired_own {
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(target_vendor = "apple"))]
                 let _ = (start, stop);
                 let OwnWrap { buf, released, guard } = wrap;
                 drop(buf);
                 self.pending_own.borrow_mut().push(PendingOwnWrap {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     start,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     stop,
                     released,
                     mark: self.backend.work_mark(),
@@ -2834,9 +2834,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Reclaims backend objects whose GPU work has completed and prunes released `own_buffer`
     /// wraps once both their work mark has landed and the backend has dropped the buffer.
     fn refresh_pending_own(&self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let any_held = !self.held_memory.borrow().0.is_empty();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let any_held = false;
         if self.pending_own.borrow().is_empty() && !any_held {
             return;
@@ -2861,7 +2861,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Keeps `raw` alive until every overlapping `own_buffer` wrap has been released by the
     /// backend and its submitted GPU work has finished; returns `Some(raw)` immediately if no
     /// wrap overlaps it (the caller drops `raw` outside any host lock).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn defer_or_return_memory(
         &self,
         raw: crate::resource::RawMemory,
@@ -2897,7 +2897,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Returns deferred host-memory allocations whose overlapping no-copy wraps have all been
     /// released by the backend and whose GPU work has finished. Callers drop the returned
     /// allocations on a title thread outside `TITLE`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn take_ready_memory(&self) -> Vec<crate::resource::RawMemory> {
         self.refresh_pending_own();
         let mut held = self.held_memory.borrow_mut();
@@ -2917,7 +2917,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         ready
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn has_ready_memory_for_test(&self) -> bool {
         self.refresh_pending_own();
         self.held_memory.borrow().0.iter().any(|e| e.is_ready(&self.backend))
@@ -2938,7 +2938,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn evict_texture(&self, key: usize) {
         self.release_resource_inner(key, true);
         self.evicted.borrow_mut().insert(key);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
     }
 
@@ -2947,11 +2947,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn cover_texture(&self, key: usize) {
         self.release_resource_inner(key, true);
         self.covered.borrow_mut().insert(key);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn texture_give_ups(&self) -> u64 {
         self.texture_give_ups.get()
     }
@@ -3061,7 +3061,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resources.borrow().contains_key(&key)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn texture_at(&self, key: usize) -> Option<Rc<B::Texture>> {
         match self.resources.borrow().get(&key) {
             Some(Res::Texture(t)) => Some(t.clone()),
@@ -3089,7 +3089,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
     /// record no longer matches it (a deferred write superseded before drain).
     pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
@@ -3099,7 +3099,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // SAFETY: the heap's whole range is readable, and `index` is inside it.
             unsafe { record_loaded(handle) }
         } else {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let _read = self.trace_mirrors.then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
             record_at(handle)
         };
@@ -3134,7 +3134,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         if self.mirror_current(&heap, index, record, memory, epoch) {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
             return Ok(true);
         }
@@ -3152,7 +3152,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror_record(&heap, index, record, memory, epoch)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[allow(clippy::type_complexity)]
     pub(super) fn mirror_expected_batch(
         &self,
@@ -3320,7 +3320,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         failed
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn slot_matches(&self, handle: u64, want: [u8; 12]) -> bool {
         let record = if let Some((heap, _)) = self.heap_at(handle)
             && self.records_readable(&heap)
@@ -3333,7 +3333,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         same_record(&record, &want)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn begin_mirror_scope(&self) {
         self.prep_scope.set(self.prep_scope.get() + 1);
     }
@@ -3386,7 +3386,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Records::Title(_) => {
                 let readable = super::readable(heap.start, heap.count as u64 * Self::step(heap.kind));
                 heap.records.set(Records::Title(Some((scope, readable))));
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 if self.trace_mirrors { frame_time::count(Metric::RegionQueries, 1); }
                 readable
             }
@@ -3624,7 +3624,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         if let Some((buf, ptr, sig, words)) = kept {
             self.entry_hits.set(self.entry_hits.get() + 1);
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.trace_mirrors { frame_time::count(Metric::EntryCacheHits, 1); }
             if mode == EntryMode::On { return Some((buf, ptr, sig, Some(words))); }
             let fresh = self.resolve_pool_followed(addr, len).ok().flatten();
@@ -3634,7 +3634,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if !same {
                 let n = self.entry_missed.get() + 1;
                 self.entry_missed.set(n);
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 frame_time::count(Metric::EntryCacheMissed, 1);
                 if n <= 64 || n.is_power_of_two() {
                     tracing::warn!(missed = n, addr = format!("{addr:#x}"), size, "BAREMETAL_ENTRY_CACHE: a kept buffer view differs from a new resolution");
@@ -3656,7 +3656,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn count_quick(&self, record: [u8; 12], nothing: Option<Nothing>, constant: bool) {
         #[cfg(test)]
         self.quick_mirrored.set(self.quick_mirrored.get() + 1);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors {
             use mirror_cache::Miss;
             let reason = if !self.cache_mirrors { Miss::Disabled } else if matches!(nothing, Some(Nothing::Foreign | Nothing::Empty)) {
@@ -3675,7 +3675,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }, 1);
             frame_time::count(Metric::MirrorQuick, 1);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = (record, nothing, constant);
     }
 
@@ -3974,14 +3974,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The textures dispatches prepared since the last call bound for unordered access, copy-back
     /// or not ([`Self::note_written`]).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn take_gpu_written(&self) -> Vec<usize> {
         self.note_written_epoch.set(self.note_written_epoch.get().wrapping_add(1).max(1));
         self.gpu_written.borrow_mut().drain().collect()
     }
 
     /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn note_written_key_for_test(&self, key: usize) {
         self.gpu_written.borrow_mut().insert(key);
     }
@@ -4075,15 +4075,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         mut tables: Vec<(u64, usize, usize, bool)>,
     ) -> CacheSet<usize> {
         use crate::descriptor::View;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let fast_mode = super::textures::bake::scan_fast_mode();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let fast_mode_on = false;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let fast_mode_on = fast_mode == super::textures::bake::FastMode::On;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let guest_on = self.guest_descriptors_on();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let guest_on = false;
 
         tables.sort_unstable();
@@ -4190,7 +4190,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         batch: Option<&descriptor_batch::Check>,
     ) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         let pool_gen = self.memory.generation();
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
@@ -4244,7 +4244,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
@@ -4252,13 +4252,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptor_trace::clean(h.start, slot, (*at, end));
                 continue;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
             let mut complete = true;
             let mut whole_all = true;
             let mut reads_failed = 0;
             let guest_heap = self.guest_heap(h);
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.trace_mirrors {
                 let scanned: usize = gaps.iter().map(|g| g.1 - g.0).sum();
                 frame_time::count(Metric::TableEntriesScanned, scanned as u64);
@@ -4273,11 +4273,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut span = Vec::new();
             let whole = loads || {
                 span.resize(end.saturating_sub(*at) * step, 0u8);
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
                 super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
             let record_of = |index| self.scan_record(h, index, loads, (whole && !loads).then(|| {
                 let offset = (index - *at) * step;
@@ -4297,14 +4297,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     super::silent::used("table-view", program, slot as u32);
                 }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
                 let result = if let Some(done) = quick_done {
                     done
                 } else if self.cache_mirrors {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
                     self.mirror_record_typed(h, index, record, pool_gen, res_gen, promote_typed)
                 } else {
@@ -4779,7 +4779,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return Ok(t.clone());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
         let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
@@ -5175,9 +5175,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         match view {
                             Some(crate::descriptor::View::Constant(a, n)) => tracing::info!(entry = k, addr = format!("{a:#x}"), size = n, mem = read(a, 64), "table constant buffer"),
                             Some(crate::descriptor::View::Shader(r, d)) => {
-                                #[cfg(target_os = "macos")]
+                                #[cfg(target_vendor = "apple")]
                                 let info = crate::resource::texture_info(r as crate::object::This);
-                                #[cfg(not(target_os = "macos"))]
+                                #[cfg(not(target_vendor = "apple"))]
                                 let info: Option<super::textures::TextureInfo> = None;
                                 let (nz, total) = info.as_ref().map_or((0, 0), |i| {
                                     let m = super::textures::read_memory(i.memory, i.size.min(1 << 22));
@@ -5213,7 +5213,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The textures the first 32 entries from each of `root`'s tables name as unordered-access
     /// views (for traces of work whose program is not known: a table may be shorter).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn table_uav_textures(&self, root: &[Option<Root<B>>]) -> Vec<usize> {
         let tables = root.iter().flatten().filter_map(|r| match r {
             Root::Table(h, at) if h.kind == HeapKind::Resource => Some((h, *at)),
@@ -5236,7 +5236,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// translation; 8 where that is not known): `<kind><slot>.<entry>` with kind `u` (unordered
     /// access), `s` (shader resource) or `c` (constants), then a buffer's title address and size
     /// or a texture's object, format and size.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn root_views(&self, root: &[Option<Root<B>>], entries: Option<&[(u8, usize)]>) -> Vec<String> {
         let resources = self.resources.borrow();
         let mut out = Vec::new();
@@ -5291,7 +5291,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Pass trace: the textures `root`'s tables name: shader-resource ones, unordered-access ones, and
     /// how many of the entries hold no view at all. `limits`: entries per table slot (else 24).
     /// `binding`: the shader's, for which entries a submission mirrors ([`Self::table_span`]).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     /// The views of each resource table at `root`: as many entries as `limits` gives its slot (24 when
     /// `limits` is empty). Past entry `reads_past`, only views the shader can write are listed.
     pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>, reads_past: usize) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
@@ -5404,7 +5404,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Pass trace: the table entries of a noted draw or dispatch as they are when it is submitted,
     /// against its `PASS` line (made when it was recorded). A `PASSSUB` line lists the entries that
     /// read differently now: the title rewrote them between recording and submitting.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn pass_at_submit(&self, exec: u64, notes: &[(usize, String)], li: usize, ci: usize, c: &Cmd<B>) {
         // Only work that ran: a dropped draw's note reads its tables to other limits.
         let Some((_, note)) = notes.iter().find(|(at, n)| *at == ci && n.contains("out=\"ran")) else { return };
@@ -5436,7 +5436,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// `BAREMETAL_TRACE_IC` ([`super::ic_trace`]): what entry `entry` of the resource table at root
     /// parameter `slot` names: a buffer view's title range, element size and typed format, or a
     /// texture view's resource.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn entry_view(&self, root: &[Option<Root<B>>], slot: usize, entry: u64) -> Option<EntryView> {
         let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
         if h.kind != HeapKind::Resource || *at as u64 + entry >= h.count as u64 {
@@ -5463,7 +5463,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// viewed as shader resources, and the textures viewed for unordered access. A table may be
     /// shorter, so a neighbour's views can be counted in; views of memory without a resource
     /// object are left out.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[allow(clippy::type_complexity)]
     pub(super) fn table_views(&self, root: &[Option<Root<B>>]) -> (Vec<(u64, u64)>, Vec<usize>, Vec<usize>) {
         use crate::descriptor::View;
@@ -5655,7 +5655,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// through a shader resource view in a table it binds; the twin side through an unordered
     /// access view in one. The side the commands leave newer is kept for the next submission.
     fn twin_copies_before(&self, cmds: &[&Cmd<B>], cut: &mut [bool]) -> Vec<Vec<TwinCopy<B>>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _twin = Timer::new(Metric::Twin);
         match self.twin_fast {
             super::command_verify::PrepMode::Off => self.twin_copies_before_legacy(cmds, cut, true),
@@ -5759,7 +5759,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (None, None, None)
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
@@ -5875,7 +5875,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (None, None, None)
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
@@ -6000,7 +6000,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_ranges: (range_start, range_start),
             heap_ranges_complete: true,
         };
-        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
+        { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
         match cmd {
             Cmd::Dispatch {
                 root,
@@ -6013,10 +6013,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ..
             } => {
                 if let Some(a) = indirect {
-                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve); p.indirect = Some(self.resolve_or_alias(*a, 12)?); }
+                    { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepResolve); p.indirect = Some(self.resolve_or_alias(*a, 12)?); }
                 }
                 if let Some((a, index)) = count {
-                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
+                    #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepResolve);
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
@@ -6027,36 +6027,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         tracing::info!(?groups, threads = ?pso.threads, "dispatch");
                     }
                 }
-                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, pso.binding.as_ref(), true); }
-                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, pso.binding.as_ref(), groups); }
-                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
+                { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, pso.binding.as_ref(), true); }
+                { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, pso.binding.as_ref(), groups); }
+                { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 let args_timer = Timer::new(Metric::Args);
                 match &pso.binding {
                 Some(b) => {
                     {
-                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
+                        #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepTranslated);
                         self.translated_args(root, b, heaps.0.as_ref(), *threads, None, &mut p)?;
                     }
                     if b.memory {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
+                        { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                     } else if let Some(h) = p.heap.clone() {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
+                        { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
                     }
                     if b.view_addresses {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
+                        { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                     }
                     if b.atomic_locks {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
+                        { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                     }
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
-                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
+                    #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
                         &b.heap_access,
                         false,
@@ -6069,12 +6069,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.heap_ranges = (range_start, ranges.len());
                 }
                 None => {
-                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
+                    { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
                     p.heap_all_stages = STAGE_FIRST;
                     p.heap_all_writes = true;
                 }
             }
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 drop(args_timer);
             },
             Cmd::Draw {
@@ -6094,82 +6094,82 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
                 }
                 if let Some((a, index)) = count {
-                    #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
+                    #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepResolve);
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
                 if !vertex.is_empty() {
-                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, binding.as_deref(), false); }
+                    { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, binding.as_deref(), false); }
                 }
-                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
+                { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 }
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 let args_timer = Timer::new(Metric::Args);
                 match binding {
                     Some(b) => {
                         {
-                            #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
+                            #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepTranslated);
                             self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
                         }
                         if b.memory {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
+                            { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                         }
                         if b.view_addresses {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
+                            { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                         }
                         if b.atomic_locks {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
+                            { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
                             {
-                                #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
+                                #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepTranslated);
                                 self.translated_args(
                                     root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, &mut p,
                                 )?;
                             }
                             if ps.memory {
-                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
+                                { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
                             }
                             if ps.view_addresses {
-                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
+                                { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
                             }
                             if ps.atomic_locks {
-                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
+                                { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
                         if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
                             && let Some(h) = p.heap.clone()
                         {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
+                            { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
                         }
                     }
-                    None => { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
+                    None => { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
                     for &(slot, address, size) in vertex {
-                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
+                        #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepResolve);
                         let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
                         p.vertex.push((slot, buffer, ptr));
                     }
                     if matches!(call, DrawCall::Indexed { .. })
                         && let Some((a, size, _)) = index
                     {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span(*a, u64::from(*size))?); }
+                        { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span(*a, u64::from(*size))?); }
                     }
                 }
                 match binding {
                     Some(b) => {
                         let bh = p.heap.clone().or_else(|| heaps.0.clone());
-                        #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
+                        #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRanges);
                         push_stage_heap_ranges(
                             &b.heap_access,
                             false,
@@ -6184,7 +6184,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .as_ref()
                             .or_else(|| b.ps.as_ref().map(|ps| &ps.heap_access))
                         {
-                            #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
+                            #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRanges);
                             push_stage_heap_ranges(
                                 ps_access,
                                 true,
@@ -6202,7 +6202,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         p.heap_all_writes = true;
                     }
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 drop(args_timer);
             }
             Cmd::Copy { dst, src, len } => {
@@ -6222,14 +6222,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn drain_texture_gpu_writes(&self) {
         self.texture_gpu_writes.borrow_mut().drain(|mark| self.backend.work_done(mark));
     }
@@ -6243,34 +6243,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
         waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         self.pay_held_fills();
         self.refresh_spans();
         self.flush_twin_remirror();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let released = Timer::new(Metric::Released);
         // Pools released since the last look are held from here (`forget_released`).
         self.forget_released();
         self.refresh_pending_own();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(released);
         // `BAREMETAL_SUBMIT_TIMING=1`: this submission's CPU time, entry to commit, split into
         // prep (everything before encoding: page following and per-command preparation) and
         // encode+commit (#461).
         let timing = env_set!("BAREMETAL_SUBMIT_TIMING");
         let t0 = timing.then(std::time::Instant::now);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let follow = Timer::new(Metric::Follow);
         self.follow_title_pages();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(follow);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let released = Timer::new(Metric::Released);
         self.let_go_of_pools();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
@@ -6314,7 +6314,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cmd_barriers = Vec::new();
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let prep = Timer::new(Metric::Prep);
         let mut batch_check = self.batch_tables(lists);
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
@@ -6343,7 +6343,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 pending_barrier = pending_barrier.max(BarrierBefore::Title);
                 continue;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             frame_time::count(Metric::Cmds, 1);
             // A draw or clear left with no target (the title's targets have formats the host does
             // not represent, so none was realized) cannot open a render pass: Metal gives no
@@ -6372,7 +6372,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
             let prepared = {
-                #[cfg(target_os = "macos")] let _kind = Timer::counted(
+                #[cfg(target_vendor = "apple")] let _kind = Timer::counted(
                     match c {
                         Cmd::Dispatch { .. } => Metric::PrepDispatch,
                         Cmd::Draw { .. } => Metric::PrepDraw,
@@ -6386,7 +6386,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
                 self.prep(c, &mut heap_ranges, &mut batch_check)
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
             }
@@ -6397,7 +6397,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok(p) => {
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
-                        #[cfg(target_os = "macos")]
+                        #[cfg(target_vendor = "apple")]
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
@@ -6410,7 +6410,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     preps.push(p);
                     // The other records of an `ExecuteIndirect`: share the preparation by index,
                     // resolving only each record's own indirect address and count index (#11).
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     let more_timer = Timer::new(Metric::MoreRecords);
                     self.more_records(c, has_count, |entry| match entry {
                         Ok(record) => {
@@ -6424,7 +6424,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             tracing::debug!(error = %e, "native host drops a record at unmapped title memory");
                         }
                     });
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     drop(more_timer);
                 }
                 Err(e)
@@ -6464,9 +6464,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::CopyBufferToTexture { .. } => "buffer to texture",
                             Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
                             Cmd::Clear { .. } => "clear",
-                            #[cfg(target_os = "macos")]
+                            #[cfg(target_vendor = "apple")]
                             Cmd::Ambient { .. } => "ambient",
-                            #[cfg(target_os = "macos")]
+                            #[cfg(target_vendor = "apple")]
                             Cmd::Upscale { .. } => "upscale",
                             Cmd::Barrier => "barrier",
                         };
@@ -6498,7 +6498,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(prep);
         batch_check.report(self.submissions.get());
         self.translate_guests();
@@ -6508,7 +6508,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pre = self.twin_copies_before(&cmds, &mut cut);
 
         // From here to the backend: the kept commands grouped into passes (`build`).
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let build = Timer::new(Metric::Build);
         let mut groups = vec![];
         let mut i = 0;
@@ -6529,9 +6529,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     j = i + 1;
                     Group::Clear(i)
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } => Group::Ambient(i),
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Cmd::Upscale { .. } => Group::Upscale(i),
                 Cmd::Barrier => unreachable!(),
             });
@@ -6549,17 +6549,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
         buffers.extend(slots.iter().filter_map(PrepSlot::extra_buffer));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let resident = Timer::new(Metric::Resident);
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
             tracing::warn!(error = %e, "pool buffers were not made resident");
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(resident);
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let track_hazards = baremetal_metal::gfx::track_compute_hazards();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let track_hazards = false;
         let compute: Vec<Vec<Dispatch<'_, B>>> = groups
             .iter()
@@ -6610,7 +6610,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             })
             .collect();
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let ambient: Vec<_> = groups.iter().map(|group| {
             let Group::Ambient(k) = group else { return None };
             let Cmd::Ambient { request, root, sky } = cmds[*k] else { unreachable!() };
@@ -6627,7 +6627,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
             Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
         }).collect();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let upscale: Vec<_> = groups.iter().filter(|_| super::metalfx::on()).map(|group| {
             let Group::Upscale(k) = group else { return None };
             let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
@@ -6638,7 +6638,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut copy_passes = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Group::Ambient(a) | Group::Upscale(a) => *a,
                 Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
             };
@@ -6652,12 +6652,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ));
             }
             passes.push(match g {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Group::Ambient(_) => {
                     let Some(pass) = ambient[n].as_ref() else { continue };
                     Pass::Ambient(pass)
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Group::Upscale(_) => {
                     let Some(Some(pass)) = upscale.get(n) else { continue };
                     Pass::Upscale(pass)
@@ -6860,13 +6860,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         drop(build);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
         let submitted = self.backend.submit_passes(
             queue,
@@ -6876,7 +6876,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
             self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
         }
@@ -6970,7 +6970,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Ok((_buffer, ptr)) => {
                         // SAFETY: the range lies inside title memory mapped now: it resolved.
                         unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) };
-                        #[cfg(target_os = "macos")]
+                        #[cfg(target_vendor = "apple")]
                         super::note_texture_write(dst as usize, len);
                     }
                     Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
@@ -6991,7 +6991,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 }
 
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) enum ClearTarget<B: GraphicsBackend> {
     /// The attachment and the host format a clear writes it in (`None`: not known, a texture
     /// the title did not describe).
@@ -7008,13 +7008,13 @@ fn info_format(r: usize) -> Option<Format> {
 }
 
 /// The title texture a view names (macOS only; the target trace's).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn texture_info_of(r: usize) -> Option<super::textures::TextureInfo> {
     // A key that is no live resource object (a placed texture's, a released one) is not read.
     crate::resource::is_resource(r as crate::object::This).then(|| crate::resource::texture_info(r as crate::object::This)).flatten()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
     None
 }
@@ -7022,7 +7022,7 @@ fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
 /// The entries (`<slot>.<index>=<view>`) of `now` (at submission) that read otherwise than in
 /// `note` (at recording), and those whose mirror is still not current (`:mir=`, see [`mirror_note`]). Only the mirror note
 /// changing does not count: entries are mirrored when the work is submitted.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn changed_entries<'a>(note: &str, now: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
     now.filter(|e| {
         e.contains(":mir=")
@@ -7078,7 +7078,7 @@ fn an_entry_rewritten_after_recording_is_listed_at_submit() {
 /// The pass trace's note on a table entry's mirror: `:mir=none` when the host never mirrored it,
 /// `:mir=stale` when it mirrored another record than title memory holds now, nothing when they
 /// agree or title memory cannot be read.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'static str> {
     match (mirrored, now?) {
         (None, _) => Some(":mir=none"),
@@ -7089,29 +7089,29 @@ fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'st
 
 
 /// Entries of a dispatch's tables the pass trace lists at most (`compute_pass_limits`).
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(super) const PASS_TABLE_CAP: usize = 4096;
 /// Entries of a dispatch's tables past which the pass trace lists only views the shader can write.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(super) const PASS_READS_LISTED: usize = 24;
 
 /// What the pass trace lists of a dispatch's tables: every entry its shader declares
 /// (`Binding::table_entries`), up to `PASS_TABLE_CAP` a table. Empty without a binding, which
 /// lists 24 of each table as before (`listed_entries`).
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(super) fn compute_pass_limits(binding: Option<&Binding>) -> Vec<(u8, usize)> {
     binding.map(|b| b.table_entries.iter().map(|&(s, n)| (s, n.min(PASS_TABLE_CAP))).collect()).unwrap_or_default()
 }
 
 /// How many entries of the table at root `slot` the pass trace lists: the most `limits` gives that
 /// slot, none for a slot it does not name, 24 when it names none.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn listed_entries(limits: &[(u8, usize)], slot: usize) -> usize {
     limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 })
 }
 
 /// Whether the pass trace lists entry `k` when the shader only reads it: below `reads_past`.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn listed_read(k: u64, reads_past: usize) -> bool {
     k < reads_past as u64
 }
@@ -7134,7 +7134,7 @@ fn a_dispatch_lists_every_table_entry_its_shader_declares_and_only_writes_past_2
 
 /// Whether the pass trace notes the mirror of entry `k` of the table at root `slot`: only entries
 /// a submission mirrors (`NativeHost::table_span`, at least `floor`) are.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn mirror_noted(k: u64, slot: usize, binding: Option<&Binding>, floor: usize) -> bool {
     k < table_check_count(slot, binding, floor) as u64
 }
@@ -7163,7 +7163,7 @@ fn a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record() 
 /// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host
 /// knows (`<key>:buf`), a null resource with its view description's format and dimension
 /// (`null:f<format>:dim<dimension>`, read as zeros), or anything else (`<key>:untracked`).
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
     match (r, desc) {
         (0, Some(d)) => format!("null:f{}:dim{}", d[0], d[1]),
@@ -7173,7 +7173,7 @@ fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
     let mut host = NativeHost::new(baremetal_metal::metal::Metal::new().unwrap());
@@ -7224,12 +7224,12 @@ fn the_pass_trace_names_views_without_a_texture_by_kind() {
     assert_eq!(untextured_srv(0x1000, false, None), "0x1000:untracked");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn placed_info_of(address: u64, res: &[u32; 14]) -> Option<super::textures::TextureInfo> {
     crate::resource::placed_info(address, res)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn placed_info_of(_: u64, _: &[u32; 14]) -> Option<super::textures::TextureInfo> {
     None
 }
@@ -7300,7 +7300,7 @@ mod tests {
     }
 
     /// The mappings are read from the pool table once per generation, not at every root view.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_mapping_list_is_read_again_only_when_the_pool_table_changes() {
         use super::super::memory::{PoolInfo, PoolObserver};
@@ -7387,7 +7387,7 @@ mod tests {
 
     /// `BAREMETAL_ARGS_MEMO`: a second command binding the same root view reuses what the first
     /// resolved; another address, or a change of the pool table, resolves again.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn args_memo_reuses_a_root_view_until_its_inputs_change() {
         use super::super::memory::{PoolInfo, PoolObserver};
@@ -7457,7 +7457,7 @@ mod tests {
         assert!(h.maps.borrow().is_none());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn twin_copies_before_fast_matches_legacy() {
         let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
@@ -7548,6 +7548,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;

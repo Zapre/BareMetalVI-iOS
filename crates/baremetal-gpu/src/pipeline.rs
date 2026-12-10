@@ -60,66 +60,66 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     digest: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Classified before prewarming can release the container.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     builder: bool,
     /// A builder program of the copy shape (`native::bvh_copy_trace`).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     builder_copy: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     ambient: Option<crate::native::ambient::Role>,
     /// Shared source container. Native graphics retains it for rectangle-list translation
     /// and mesh/pixel linking; other stages release it after translation.
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_vendor = "apple"))]
     container: Mutex<Vec<u8>>,
     /// Its standalone translation for the native host.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     native: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
     /// Its translation for rectangle lists (guessed vertex shaders; made at the first such draw).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     rect: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
     /// Its translation for dispatches of thread counts (compute shaders; made at the first one).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     threads: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
     /// Where the title last held the container when it made a pipeline of it (0: nowhere, the
     /// host put it together), to read it again for [`native_threads`].
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     at: std::sync::atomic::AtomicUsize,
     /// The prewarm pool put its translation in the disk cache without keeping it ([`prewarm`]):
     /// `native()` reads it there, without translating.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     ahead: std::sync::atomic::AtomicBool,
     /// The prewarm pool keeps its translation: an earlier run bound it early, or a pipeline put
     /// off waits for it.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     wanted: std::sync::atomic::AtomicBool,
 }
 
 /// Containers in memory now, by `[graphics count, graphics bytes, compute count, compute bytes]`
 /// (`BAREMETAL_TRACE_MEMORY`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 static HELD: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 
 /// Containers read again when not in memory: `[disk, title memory, failed]`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 static READ_BACK: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn read_backs() -> [usize; 3] {
     std::array::from_fn(|i| READ_BACK[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// How many containers the shaders hold in memory, and their bytes, as `[graphics count, graphics bytes, compute count, compute bytes]`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn held_by_kind() -> [usize; 4] {
     std::array::from_fn(|i| HELD[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn held_add(stage: &str, bytes: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let at = if stage == "compute" { 2 } else { 0 };
@@ -127,7 +127,7 @@ fn held_add(stage: &str, bytes: usize) {
     HELD[at + 1].fetch_add(bytes, Relaxed);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn held_sub(stage: &str, bytes: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let at = if stage == "compute" { 2 } else { 0 };
@@ -135,7 +135,7 @@ fn held_sub(stage: &str, bytes: usize) {
     HELD[at + 1].fetch_sub(bytes, Relaxed);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Drop for Shader {
     fn drop(&mut self) {
         let held = self.container.get_mut().map_or_else(|e| e.into_inner().len(), |c| c.len());
@@ -166,7 +166,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             let s = Arc::new(Shader::new(stage, bytes));
             // Tests that read containers back would race the translation, which lets them go.
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if !cfg!(test) || stage == "prewarm-test" {
                 prewarm(&s);
             }
@@ -182,17 +182,17 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// ([`keeps_translation`]), where the first bind reads them. Shaders earlier runs bound go first
 /// ([`crate::prewarm`]); the workers are all cores but two, below the title's threads.
 /// `BAREMETAL_NO_SHADER_PREWARM=1` turns this off.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 static QUEUE: crate::prewarm::Queue<Arc<Shader>> = crate::prewarm::Queue::new();
 
 /// Puts `shader` at the front of the prewarm pool's work (a pipeline that was put off waits for it).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn prewarm_next(shader: &Arc<Shader>) {
     shader.wanted.store(true, std::sync::atomic::Ordering::Relaxed);
     QUEUE.push(shader.clone(), true);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn prewarm(shader: &Arc<Shader>) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static POOL: OnceLock<bool> = OnceLock::new();
@@ -241,21 +241,21 @@ fn prewarm(shader: &Arc<Shader>) {
 /// read it back from, and when every container is being dumped (`BAREMETAL_DUMP_ALL_SHADERS`,
 /// which `native()` does). The game registers some 16,000 shaders and binds a fraction of them;
 /// their DXIL, about 1 GiB, otherwise stays for the whole run.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn keeps_translation(wanted: bool, disk_cache: bool, dumping: bool) -> bool {
     wanted || !disk_cache || dumping
 }
 
 /// Inspect both archive DXIL/XDAT and the native host's ACCC/FSPX pieces, through
 /// the same parser as translation. Malformed/unknown containers still get the usual refusal.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn is_builder_container(bytes: &[u8]) -> bool {
     builder_container(bytes).0
 }
 
 /// Whether the container holds a BVH builder program, and one of the copy shape (#496). The
 /// translator lists no root views for the builder, so the shape comes from the used descriptors.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn builder_container(bytes: &[u8]) -> (bool, bool) {
     use crate::native::list::View;
     use baremetal_shader::{Container, FourCC, NativeProgram, ResourceType, RootType};
@@ -276,7 +276,7 @@ fn builder_container(bytes: &[u8]) -> (bool, bool) {
 }
 
 /// The list of first binds ([`crate::prewarm::FirstBinds`]), read from the cache folder on first use.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> R {
     static LIST: Mutex<Option<crate::prewarm::FirstBinds>> = Mutex::new(None);
     let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,48 +290,48 @@ impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
         let digest = blake3::hash(bytes);
         let hash = digest.to_hex()[..16].to_owned();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let ambient = crate::native::ambient::role(stage, bytes, &hash);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         held_add(stage, bytes.len());
         Shader {
             stage,
             hash,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             digest: *digest.as_bytes(),
             size: bytes.len(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             builder: stage == "compute" && builder.0,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             builder_copy: stage == "compute" && builder.1,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ambient,
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(any(test, target_vendor = "apple"))]
             container: Mutex::new(bytes.to_vec()),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             native: std::sync::OnceLock::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             rect: std::sync::OnceLock::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             threads: std::sync::OnceLock::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             at: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ahead: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             wanted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn for_test(stage: &'static str, bytes: &[u8]) -> Shader {
         Self::new(stage, bytes)
     }
 
     /// The translation for the native host, made on first use; the reason if there is none.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn native(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
         self.native
             .get_or_init(|| self.translate_native(crate::prewarm::kept_dir().as_deref()))
@@ -341,7 +341,7 @@ impl Shader {
 }
 
 /// A mesh program linked to its pixel program for the native host ([`Shader::native_linked`]).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[derive(Clone)]
 pub(crate) struct Linked {
     /// The mesh program: one translation, or the passes it is drawn in to fit Metal's limit.
@@ -351,21 +351,21 @@ pub(crate) struct Linked {
 }
 
 /// What a linked translation is kept by: the content of the mesh and of the pixel container.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type LinkKey = ([u8; 32], Option<[u8; 32]>);
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
     (*blake3::hash(mesh).as_bytes(), pixel.map(|p| *blake3::hash(p).as_bytes()))
 }
 
 /// The mesh and pixel containers linked, the mesh program made to fit Metal's limit if `fit`.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linked, String> {
     link_fitted(mesh, pixel, fit, linked_options(pixel)).map(Linked::from_fitted)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn link_fitted(
     mesh: &[u8],
     pixel: Option<&[u8]>,
@@ -385,7 +385,7 @@ fn link_fitted(
     made.map_err(|e| e.to_string())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Linked {
     fn from_fitted(m: baremetal_shader::emit::FittedMesh) -> Self {
         Self {
@@ -396,20 +396,20 @@ impl Linked {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn linked_options(pixel: Option<&[u8]>) -> baremetal_shader::emit::Options {
     let options = crate::native::shaders::options();
     pixel.map_or(options, |pixel| crate::native::exposure::configure(pixel, options))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> String {
     format!("{options:?};fit={fit}")
 }
 
 /// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and
 /// whether it links (`false` for a refusal, which is cached as well).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
     let options = linked_options(pixel);
     let fit = crate::native::shaders::mesh_fit();
@@ -419,16 +419,16 @@ pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool)
     (cached, made.is_ok())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type LinkedMap =Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn linked_slots() -> &'static LinkedMap {
     static SLOTS: OnceLock<LinkedMap> = OnceLock::new();
     SLOTS.get_or_init(Default::default)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Shader {
     fn linked_key(&self, pixel: Option<&Shader>) -> LinkKey {
         (self.digest, pixel.map(|shader| shader.digest))
@@ -568,7 +568,7 @@ impl Shader {
 
     /// The translation itself. The container may be gone already (the prewarm lets go of what it
     /// has put in the disk cache), so it comes from [`Self::container_from`].
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn translate_native(&self, kept: Option<&std::path::Path>) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
         let container = self.container_from(kept)?;
         // For `baremetal translate --cache`, once the translator has changed.
@@ -595,7 +595,7 @@ impl Shader {
 
     /// Lets the container go if the kept-containers folder `kept` holds it, so that
     /// [`Self::container_from`] can read it from there.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn release_if_kept(&self, kept: Option<&std::path::Path>) {
         if kept.is_some_and(|d| d.join(&self.hash).is_file()) {
             let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
@@ -682,31 +682,31 @@ struct Pipeline {
     packet: [u32; 8],
     /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     builder: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     builder_copy: bool,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// Its graphics state, for the native host (streams only).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     graphics: Option<Box<crate::native::state::Graphics>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 /// Whether this pipeline is one of the title's ray-tracing structure builder stages.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
 /// Whether this pipeline is a builder program of the copy shape (`native::bvh_copy_trace`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn is_builder_copy(this: This) -> bool {
     !this.is_null() && pipeline(this).builder_copy
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn ambient_role(this: This) -> Option<crate::native::ambient::Role> {
     if this.is_null() {
         return None;
@@ -715,7 +715,7 @@ pub(crate) fn ambient_role(this: This) -> Option<crate::native::ambient::Role> {
 }
 
 /// A title pipeline's stages (name, shader) and graphics state, for the native host.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn native_stages(
     this: This,
 ) -> Option<(Vec<(&'static str, Arc<Shader>)>, Option<crate::native::state::Graphics>)> {
@@ -728,7 +728,7 @@ pub(crate) fn native_stages(
 }
 
 /// The owned stages of a described mesh pipeline whose linked result still needs preparation.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn cold_mesh_stages(this: This) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
     if this.is_null() {
         return None;
@@ -743,7 +743,7 @@ pub(crate) fn cold_mesh_stages(this: This) -> Option<(Arc<Shader>, Option<Arc<Sh
     (!mesh.linked_in_memory(pixel.map(Arc::as_ref))).then(|| (mesh.clone(), pixel.cloned()))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[test]
 fn failed_mesh_link_is_ready_only_for_the_same_stage_pair() {
     let mesh = Shader::for_test("mesh", b"off-lock mesh cache test, non-container");
@@ -771,7 +771,7 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if baremetal_core::switch_on!(baremetal_core::switches::TRACE_BIND) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static BINDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -784,7 +784,7 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let frame = crate::frame::current();
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if baremetal_core::switch_on!(baremetal_core::switches::TRACE_BIND) {
         tracing::info!(pipeline = ?this, frame, with_state = p.graphics.is_some(), shaders = p.shaders.len(), "bound for the first time");
     }
@@ -792,7 +792,7 @@ pub(crate) fn bound(this: This) {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.size, hash = %shader.hash, "first bind");
     }
     // For the next run's prewarm: these first.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if let Some(path) = crate::shader_cache::first_binds_file() {
         let due = with_first_binds(|l| {
             for shader in &p.shaders {
@@ -809,7 +809,7 @@ pub(crate) fn bound(this: This) {
 /// Shader hashes as printed in the pipeline diagnostics.
 /// The `BAREMETAL_SKIP_PIPELINES` list: lower-case 16-digit shader hashes, others warned about and
 /// left out (the D3D12 path and the native host read it alike).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -833,13 +833,13 @@ pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     // SAFETY: the title passes `size` bytes of shader code.
     let shader = code_of(code).map(|bytes| shader(stage, unsafe { &*bytes }))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     shader.at.store(code.code as usize, std::sync::atomic::Ordering::Relaxed);
     Some(shader)
 }
 
 /// The compute stage's shared [`Shader`] on title compute pipeline `this`, if any.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn compute_shader(this: This) -> Option<Arc<Shader>> {
     if this.is_null() {
         return None;
@@ -856,7 +856,7 @@ pub(crate) fn compute_shader(this: This) -> Option<Arc<Shader>> {
 /// to the shader; if it is gone or changed, there is no translation.
 // shortcut: a container the host put together (a compute pipeline of pieces, 0x218) has none;
 // keep the pieces' addresses if one is ever dispatched with thread counts.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn native_threads(this: This) -> (String, Result<Arc<baremetal_shader::emit::HostShader>, String>) {
     if this.is_null() {
         return (String::new(), Err("no pipeline".into()));
@@ -876,7 +876,7 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    #[cfg(target_os = "macos")] graphics: Option<Box<crate::native::state::Graphics>>,
+    #[cfg(target_vendor = "apple")] graphics: Option<Box<crate::native::state::Graphics>>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -884,11 +884,11 @@ fn hand_out(
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         graphics,
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         builder: matches!(shaders.as_slice(), [shader] if shader.builder),
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         builder_copy: matches!(shaders.as_slice(), [shader] if shader.builder_copy),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -898,7 +898,7 @@ fn hand_out(
 
 /// A new pipeline with `base`'s shaders and `graphics` (device method 0x1b8, see
 /// `native::console_state`).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn derive(
     base: This,
     graphics: impl FnOnce(Option<&crate::native::state::Graphics>) -> crate::native::state::Graphics,
@@ -929,7 +929,7 @@ pub(crate) extern "system" fn create_graphics(
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
         shaders,
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         None,
         iid,
         out,
@@ -949,7 +949,7 @@ pub(crate) extern "system" fn create_compute(
     };
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         None,
         iid,
         out,
@@ -1006,7 +1006,7 @@ pub(crate) extern "system" fn create_unread_1c8(
     }
     // `BAREMETAL_GUESS_GRAPHICS=1`: a pipeline from the pieces of the first slot, with the
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if !desc.is_null() && std::env::var_os("BAREMETAL_GUESS_GRAPHICS").is_some() {
         // The root signature at +0: its flags place the heaps the programs index (#11).
         // SAFETY: the title passes a description of this layout.
@@ -1068,7 +1068,7 @@ pub(crate) fn unread_stages(pairs: &[(usize, usize); 16]) -> Vec<&'static str> {
 ///
 /// # Safety
 /// `slot` points at a slot of eight (pointer, size) pairs.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 unsafe fn graphics_containers(root: Option<&[u8]>, slot: *const u8) -> Result<Vec<Arc<Shader>>, &'static str> {
     use baremetal_shader::HwStage;
     let entry = |pair: usize| {
@@ -1139,7 +1139,7 @@ pub(crate) extern "system" fn create_compute_pieces(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         // SAFETY: the title passes a description of this layout.
         let root = crate::root::blob_of(unsafe { desc.cast::<This>().read_unaligned() });
@@ -1161,7 +1161,7 @@ pub(crate) extern "system" fn create_compute_pieces(
 ///
 /// # Safety
 /// `record` points at four (pointer, size) pairs.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 unsafe fn compute_container(root: Option<&[u8]>, record: *const u8) -> Option<Vec<u8>> {
     const KINDS: [u32; 4] = [0, 1, 6, 7];
     let mut pieces: Vec<(u32, &[u8])> = Vec::with_capacity(KINDS.len() + 1);
@@ -1267,7 +1267,7 @@ fn create_unread_at(
     }
     hand_out(
         Vec::new(),
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         None,
         iid,
         out,
@@ -1349,7 +1349,7 @@ pub(crate) extern "system" fn create_stream(
     let (shaders, graphics) = read_stream(stream, copy);
     hand_out(
         shaders,
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         Some(Box::new(graphics)),
         iid,
         out,
@@ -1378,9 +1378,9 @@ fn trace_stream(stream: &[u8]) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 type Graphics = crate::native::state::Graphics;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 type Graphics = ();
 
 /// A stream's shaders (each made by `shader` from its stage and bytecode)
@@ -1416,7 +1416,7 @@ fn read_stream(
             let code = unsafe { &*stream.as_ptr().add(at + 8).cast::<Bytecode>() };
             shaders.extend(shader(stage, code));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
             graphics.read(kind, stream.as_ptr().add(at))
@@ -1428,7 +1428,7 @@ fn read_stream(
 
 /// A described stream for native draw-path tests, with the same creation and shader ownership
 /// as a title stream. `stream` includes its subobject headers and live bytecode pointers.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_stream(stream: &[u8]) -> This {
     let desc = StreamDesc { size: stream.len(), stream: stream.as_ptr() };
     let mut out = std::ptr::null();
@@ -1437,7 +1437,7 @@ pub(crate) fn test_stream(stream: &[u8]) -> This {
 }
 
 /// A compute pipeline whose shader is `code` (a container, or any bytes).
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_compute(code: &[u8]) -> This {
     let head = ComputeHead {
         root: std::ptr::null(),
@@ -1460,7 +1460,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_with::<Pipeline>(this, |_| {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::pipeline_released(this);
     })
 }
@@ -1478,7 +1478,7 @@ static FUNCTIONS: Table<24> = {
 // into its own names, and it is only read.
 
 /// A descriptor changed after loading, on the native host's own path.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod changed_descriptor_tests {
     use super::*;
 
@@ -1541,7 +1541,7 @@ mod changed_descriptor_tests {
 #[cfg(test)]
 mod tests {
     /// The slow-translation line names a container by the hash the pipeline lines print.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn slow_translations_are_named_by_the_shader_hash() {
         let container = b"a console container";
@@ -1550,7 +1550,7 @@ mod tests {
         assert_eq!(stage, "refused");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -1587,7 +1587,7 @@ mod tests {
     }
 
     /// A registered shader is translated without anyone calling `native()`.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn registered_shaders_translate_ahead() {
         let s = shader("prewarm-test", b"not a container, prewarm test");
@@ -1607,7 +1607,7 @@ mod tests {
     }
 
     /// A translation in the disk cache counts as made: a pipeline is not put off for it.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_shader_translated_ahead_into_the_disk_cache_is_ready() {
         let s = Shader::for_test("compute", b"not a container, translated ahead");
@@ -1617,7 +1617,7 @@ mod tests {
         assert!(s.native.get().is_none(), "nothing held in memory");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn guessed_graphics_skips_vertexless_slots_and_lowers_depth_only() {
         let code = |words: &[u32]| -> Vec<u8> {
@@ -1659,7 +1659,7 @@ mod tests {
     /// where its flags place the heaps (`native::graphics_heaps`, #11): the part ends with the
     /// blob, its size and the tag `RTS0`. The root parameters are guessed as without it (b500 at
     /// user data 0 stretched up to the table at 3), and a part made without one has no tag.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_graphics_descriptions_root_signature_reaches_its_programs_parts() {
         let code: Vec<u8> = [
@@ -1818,13 +1818,13 @@ mod tests {
 
 /// The container the host makes from a compute description's pieces: wave32 code of 32 threads
 /// with `user_sgprs` user SGPRs and `records` (32-byte `0x41` records), as the title passes them.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_compute_container(code: &[u32], records: &[[u8; 32]], user_sgprs: u32) -> Vec<u8> {
     test_compute_container_of(code, records, user_sgprs, 32, false)
 }
 
 /// [`test_compute_container`] of `threads` x 1 x 1 in a group, in 64-lane waves if `wave64`.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_compute_container_of(code: &[u32], records: &[[u8; 32]], user_sgprs: u32, threads: u32, wave64: bool) -> Vec<u8> {
     let words = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     // Thread-group size `threads`, 1, 1; the wave size; 16 VGPRs (granules of 8, or 4 in wave64).
@@ -1847,7 +1847,7 @@ pub(crate) fn test_compute_container_of(code: &[u32], records: &[[u8; 32]], user
     unsafe { compute_container(None, record.as_ptr()) }.expect("a container")
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod pieces_tests {
     use super::*;
 

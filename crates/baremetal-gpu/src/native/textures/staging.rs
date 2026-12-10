@@ -1,9 +1,9 @@
 //! Reads title texture memory and stages data for the host upload.
 use super::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 type Bands = (Vec<Level>, u32);
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 type Detiled = (Vec<Level>, u32, Result<(), String>);
 
 impl Job {
@@ -40,24 +40,24 @@ impl Job {
         let hashed = started.elapsed();
         let addressable = self.layout.addressable();
         let blank = changed && addressable && is_all_zero(tiled);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let mut comparison = self
             .snapshot
             .as_ref()
             .filter(|_| changed)
             .map(|snapshot| snapshot.compare(self, tiled, unreadable, blank));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let bands = comparison.as_mut().and_then(|c| c.bands.take());
         // The parts are narrowed against `self.last`: `sync_apply` drops them if that moved.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let narrowed = parts.as_ref().filter(|_| bands.is_none() && !(blank && self.uploaded_mips == 0)).and_then(
             |(parts, before, now)| {
                 subresource::detile_parts(&self.layout, self.format, tiled, parts, before.as_deref()?, now, self.skip)
             },
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let row_base = (bands.is_some() || narrowed.is_some()).then_some(self.last).flatten();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let (bands, narrowed): (Option<Bands>, Option<Detiled>) = (None, None);
         let levels = changed.then(|| {
             if let Some((bands, mips)) = bands {
@@ -83,9 +83,9 @@ impl Job {
             }
         });
         Ready {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             comparison,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             row_base,
             key: self.key,
             serial: self.serial,

@@ -15,7 +15,7 @@ baremetal-shader.workspace = true
 blake3.workspace = true
 
 # Everything is macOS-only; on other targets the crate builds as an empty binary.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"

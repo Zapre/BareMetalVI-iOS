@@ -44,7 +44,7 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
     fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
@@ -77,10 +77,10 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
 pub(super) const CACHE_LIMIT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(super) enum Miss { Cold, Evicted, Stale, Uncacheable, Disabled }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Miss {
     pub(super) fn metric(self) -> Metric {
         match self {
@@ -95,12 +95,12 @@ impl Miss {
 /// bypass after resolution reveals that it needed neither a span nor an alias validation.
 pub(super) struct MissCounter {
     pub reason: Cell<Miss>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     kind: Option<Metric>,
 }
 impl Drop for MissCounter {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if let Some(kind) = self.kind {
             frame_time::count(self.reason.get().metric(), 1);
             frame_time::count(kind, 1);
@@ -146,7 +146,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.quick_buffer_cleanup == PrepMode::On {
             return true;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             frame_time::count(Metric::QuickBufferCleanupCompared, 1);
             if !Self::quick_buffer_metadata_empty(heap, index) {
@@ -156,8 +156,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         false
     }
 
-    #[cfg(any(target_os = "macos", test))]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(any(target_vendor = "apple", test))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(super) fn quick_buffer_metadata_empty(heap: &NativeHeap<B>, index: usize) -> bool {
         !heap.spanned.borrow().contains_key(&index)
             && !heap.unmapped.borrow().contains_key(&index)
@@ -179,7 +179,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let old = self.memory.signature(mapping.at, mapping.len);
         if self.pool_map_signature == PrepMode::Verify && generation == self.memory.generation() {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             {
                 frame_time::count(Metric::PoolMapSignatureCompared, 1);
                 if old != Some(PoolTable::single_mapping_signature(mapping)) {
@@ -267,7 +267,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         heap.mark_mirrored(index, (*c.stamp).clone());
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         Ok(())
     }
@@ -296,7 +296,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A fixed bound on retained allocations as well as CPU metadata. Resetting on overflow
         // avoids a second hash lookup / LRU mutation on every hit.
         if cache.len() >= self.mirror_cache_limit {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.trace_mirrors {
                 frame_time::count(Metric::CacheEvictions, cache.len() as u64);
                 self.mirror_misses.borrow_mut().extend(cache.keys().map(|r| (*r, Miss::Evicted)));
@@ -305,31 +305,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         self.mirror_misses.borrow_mut().remove(&stamp.record);
         cache.insert(stamp.record, c);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
     }
 
     fn observe_cache_record(&self, record: [u8; 12]) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors {
             let frame = crate::frame::current();
             let mut working = self.cache_working.borrow_mut();
             if working.0 != frame { working.0 = frame; working.1.clear(); }
             if working.1.insert(record) { frame_time::count(Metric::CacheWorking, 1); }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = record;
     }
 
     pub(super) fn note_cache_removal(&self, record: [u8; 12], keep: bool) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if !keep && self.trace_mirrors { self.mirror_misses.borrow_mut().insert(record, Miss::Stale); }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = (record, keep);
     }
 
     pub(super) fn miss_counter(&self, reason: Miss, decoded: Option<&Decoded>, view: Option<&crate::descriptor::View>, nothing: Nothing) -> MissCounter {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let kind = self.trace_mirrors.then(|| match decoded {
             Some(Decoded::Buffer { addr: 0, .. }) => Metric::MissNull,
             Some(Decoded::Buffer { .. }) if matches!(view, Some(crate::descriptor::View::Constant(..))) => Metric::MissConstant,
@@ -339,11 +339,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Some(Decoded::Sampler { .. }) => Metric::MissSampler,
             None => nothing.metric(),
         });
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = (view, nothing);
         MissCounter {
             reason: Cell::new(if reason == Miss::Cold && decoded.is_none() { Miss::Uncacheable } else { reason }),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             kind,
         }
     }
@@ -356,7 +356,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some((entry, typed)) = &c.typed else { return false };
         self.backend.write_descriptor(&heap.heap, index, entry);
         self.typed_views.set(self.typed_views.get() + u64::from(*typed));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         true
     }

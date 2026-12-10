@@ -1,14 +1,14 @@
 //! Counters and `verify` reports of the host's fast paths (`BAREMETAL_MEMORY_TABLE_FAST`,
 //! `BAREMETAL_TWIN_FAST`, `BAREMETAL_DRAIN_DEFERRED_FAST`), kept out of `host.rs` and `glue.rs`.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use baremetal_metal::frame_time::{self, Metric};
 
 /// A memory page table built by `BAREMETAL_MEMORY_TABLE_FAST`; `reused`: its words or a retired
 /// table's buffer were taken again.
 pub(crate) fn memory_table_built(reused: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     frame_time::count(if reused { Metric::MemoryTableFastReused } else { Metric::MemoryTableFastBuilds }, 1);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = reused;
 }
 
@@ -16,7 +16,7 @@ pub(crate) fn memory_table_built(reused: bool) {
 pub(crate) fn memory_table_verified(legacy: &[u32], fast: &[u32]) {
     memory_table_built(false);
     if legacy != fast {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         frame_time::count(Metric::MemoryTableFastMismatch, 1);
         tracing::warn!(
             legacy_len = legacy.len(),
@@ -28,15 +28,15 @@ pub(crate) fn memory_table_verified(legacy: &[u32], fast: &[u32]) {
 
 /// `BAREMETAL_TWIN_FAST`: a fast twin pass over `cmds` commands.
 pub(crate) fn twin_fast_pass(cmds: usize) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     frame_time::count(Metric::TwinFastHits, cmds as u64);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = cmds;
 }
 
 /// `BAREMETAL_TWIN_FAST=verify`: the fast twin pass disagreed with the legacy one.
 pub(crate) fn twin_fast_mismatch(cmds: usize, same_pre: bool, cut_eq: bool, copies_eq: bool, newer_eq: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     frame_time::count(Metric::TwinFastMismatch, 1);
     tracing::warn!(
         cmds,
@@ -50,7 +50,7 @@ pub(crate) fn twin_fast_mismatch(cmds: usize, same_pre: bool, cut_eq: bool, copi
 
 /// `BAREMETAL_DRAIN_DEFERRED_FAST`: `ops` deferred descriptor ops drained, `skipped` of them
 /// superseded by a later op on the same slot.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn drain_deferred(ops: usize, skipped: u64) {
     frame_time::count(Metric::DrainDeferredFastOps, ops as u64);
     if skipped != 0 {

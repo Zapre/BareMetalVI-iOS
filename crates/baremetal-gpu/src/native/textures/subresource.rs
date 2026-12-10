@@ -54,13 +54,13 @@ pub(super) fn base<B: ResourceBackend>(t: &Tracked<B>, skip: usize) -> Option<Op
 
 /// The parts of a layout.
 pub(super) struct Parts {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     groups: usize,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     slices: usize,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     first_tail: usize,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     mips: usize,
     spans: Vec<Vec<Range<usize>>>,
     covered: usize,
@@ -111,13 +111,13 @@ impl Parts {
         }
         let covered = slice_size.checked_mul(layout.slices as usize)?.min(len);
         Some(Self {
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_vendor = "apple", test))]
             groups,
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_vendor = "apple", test))]
             slices,
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_vendor = "apple", test))]
             first_tail,
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_vendor = "apple", test))]
             mips,
             spans,
             covered,
@@ -128,7 +128,7 @@ impl Parts {
         self.spans.len()
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     fn index(&self, mip: usize, slice: usize) -> usize {
         slice * self.groups + mip.min(self.first_tail)
     }
@@ -163,7 +163,7 @@ impl Parts {
 }
 
 /// Detiles only parts whose hash in `now` differs from `before` (mips `>= skip`).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 pub(super) fn detile_parts(
     layout: &Layout,
     format: u32,

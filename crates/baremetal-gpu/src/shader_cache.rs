@@ -77,7 +77,7 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
     }
     let parent = dir;
     let (dir, translated, metal) = native_cache_paths(&parent, build());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = &metal;
     match Cache::open(translated) {
         Ok(cache) => {
@@ -85,7 +85,7 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             let _ = NATIVE.set(cache);
             let _ = FIRST_BINDS.set(parent.join(FIRST_BINDS_FILE));
             let _ = std::fs::write(dir.join(LAST_USED), TREE);
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             baremetal_metal::disk::use_dir(metal.clone());
             // Deleting a build's ~20,000 entries takes a while: not on the start-up path.
             let (keep, current) = (parent.clone(), dir.clone());
@@ -93,7 +93,7 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
                 .name("shader-cache-prune".into())
                 .spawn(move || {
                     prune(&keep, &current, KEEP_BUILDS);
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     baremetal_metal::disk::prune(&metal);
                 });
             Some(dir)
@@ -819,7 +819,7 @@ mod tests {
 
     /// Two runs of one build: each makes the key afresh and opens the folder anew, and the second
     /// finds what the first translated. Settings that change the output change the key.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_second_run_reads_the_first_runs_translations() {
         let dir = tempfile::tempdir().unwrap();

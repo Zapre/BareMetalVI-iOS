@@ -74,7 +74,7 @@ impl FrameBudget {
 }
 
 /// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duration {
     use std::sync::{Mutex, OnceLock};
     static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
@@ -93,7 +93,7 @@ pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duratio
     ordinary
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn graphics_budget_applies(screen: bool, frame: u64) -> bool {
     !screen && frame >= 300
 }
@@ -265,7 +265,7 @@ pub(crate) fn pairs(dir: &Path) -> Vec<(String, Option<String>)> {
     pairs
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) use baremetal_platform::thread::lower_priority;
 
 #[cfg(test)]
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!([q.pop(), q.pop(), q.pop(), q.pop()], ["b", "d", "a", "c"]);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn graphics_budget_leaves_screen_passes_and_startup_alone() {
         assert!(!graphics_budget_applies(false, 299));

@@ -142,7 +142,7 @@ impl<B: GraphicsBackend> Twin<B> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn writable_twin_blits_every_packed_depth_and_stencil_mip() {
         use baremetal_backend::backend::ComputeBackend;

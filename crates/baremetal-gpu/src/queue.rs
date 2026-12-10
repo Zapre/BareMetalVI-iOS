@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -74,7 +74,7 @@ fn new_queue(newer: bool, desc: QueueDesc, iid: *const Iid, out: *mut This) -> H
 }
 
 /// A compute queue with the older titles' layout, or the newer ones'.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 pub(crate) fn test_queue(newer: bool) -> This {
     let desc = QueueDesc {
         kind: 2,
@@ -130,7 +130,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_with::<Queue>(this, |_| {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::queue_released(this);
     })
 }
@@ -141,13 +141,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         crate::native::glue::submit(this, lists);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         static ONCE: AtomicBool = AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {
@@ -211,10 +211,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     // The GPU signals it after the queue's work; the title's copy of the value follows.
     crate::native::glue::queue_signal(this, fence, value);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = this;
         crate::fence::set(fence, value);
@@ -229,9 +229,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::native::glue::queue_wait(this, fence, value);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (this, value);
     S_OK
 }
@@ -297,7 +297,7 @@ impl Written {
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of this process's memory, false if they cannot be read.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn read_bytes(at: usize, out: &mut [u8]) -> bool {
     crate::native::safe_read(at as *const u8, out)
 }
@@ -306,7 +306,7 @@ pub(crate) fn read_bytes(at: usize, out: &mut [u8]) -> bool {
 /// all of them in the title's order. Guess (docs/macos.md, "Present planes"): the title lists its
 /// planes bottom first (on Series S the 1080p picture, then the 4K interface over it); their
 /// placement and alpha modes are not decoded, so each fills the window, blended by straight alpha.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn planes_shown(want: Option<usize>, planes: usize) -> Vec<usize> {
     match want {
         Some(w) if w < planes => vec![w],
@@ -319,7 +319,7 @@ fn planes_shown(want: Option<usize>, planes: usize) -> Vec<usize> {
 /// found by their stride: the first offset past the first plane where the
 /// same frame token is followed by a count of 1 to 16 and a list whose
 /// first entry is one of our resources. All reads there are checked.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     let read_u64 = |at: usize| {
         let mut b = [0u8; 8];
@@ -386,7 +386,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = this;
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
@@ -396,7 +396,7 @@ extern "system" fn present(
     if frame <= 4 {
         tracing::info!(frame, "PresentX");
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if frame % 64 == 0 {
         crate::native::glue::log_draw_counts(frame);
         crate::native::dropped_work::log(frame);
@@ -416,7 +416,7 @@ extern "system" fn present(
         );
     }
     // The native display path scales the picture and UI planes into the app's layer.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         baremetal_platform::thread::promote_frame_thread();
         let found = plane_resources(planes, plane_parameters);
@@ -426,7 +426,7 @@ extern "system" fn present(
             planes_shown(want, found.len()).into_iter().filter_map(|i| found[i].first().copied()).collect();
         crate::native::glue::present(this, &shown);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let _ = (planes, plane_parameters);
     S_OK
 }

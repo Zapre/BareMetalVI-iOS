@@ -150,7 +150,7 @@ impl Inner {
 pub struct PoolTable {
     inner: Mutex<Inner>,
     published_generation: std::sync::atomic::AtomicU64,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
 
@@ -159,7 +159,7 @@ impl PoolTable {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn may_intersect_mapping(&self, at: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         at < self.mapping_hull[1].load(Relaxed)
@@ -641,7 +641,7 @@ impl PoolObserver for PoolTable {
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if super::textures::write_watch::mode() != super::textures::write_watch::Mode::Off {
             use std::sync::atomic::Ordering::Relaxed;
             // Store the complemented lower bound so Default is an empty hull.
@@ -1203,7 +1203,7 @@ mod plain_read_tests {
 /// plain_read_cost -- --ignored --nocapture`): 256-byte reads spread over 64 MiB of a pool, through
 /// [`PoolTable::read_plain`] (table walk + copy) and through the kernel read `safe_read` makes
 /// without `BAREMETAL_PLAIN_READS`.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod plain_read_cost {
     use super::*;
 

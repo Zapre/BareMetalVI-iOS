@@ -136,7 +136,7 @@ fn work_held_for_a_released_queue_still_runs() {
 /// A twin written by unordered access, then a depth clear whose submission `refuse` makes lose
 /// the copy of the twin into the depth texture before it. Resubmitted, the clear must plan that
 /// copy again (#20).
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn twin_copy_is_planned_again_after(refuse: impl Fn(&super::host::mirror_tests::Recording, bool)) {
     use super::host::NativeHost;
     use crate::descriptor::View;
@@ -180,7 +180,7 @@ fn twin_copy_is_planned_again_after(refuse: impl Fn(&super::host::mirror_tests::
 }
 
 /// A command buffer that never committed ran none of its twin copies.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_lost_submission_leaves_the_newer_side_of_a_depth_twin_as_it_was() {
     twin_copy_is_planned_again_after(|b, on| b.refuse_submits.set(on));
@@ -188,7 +188,7 @@ fn a_lost_submission_leaves_the_newer_side_of_a_depth_twin_as_it_was() {
 
 /// A committed command buffer without the blit pass of a twin copy (a pass the backend could
 /// not encode, or one of a piece that never started) did not run that copy.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_refused_twin_copy_pass_leaves_the_newer_side_of_its_twin_as_it_was() {
     twin_copy_is_planned_again_after(|b, on| b.refuse_blits.set(on));

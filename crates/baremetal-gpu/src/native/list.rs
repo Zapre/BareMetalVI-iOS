@@ -475,8 +475,8 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(any(target_vendor = "apple", test))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(super) fn shows_own_at(&self, index: usize) -> bool {
         self.own_buffers.borrow().of.contains_key(&index)
     }
@@ -1908,7 +1908,7 @@ pub enum Cmd<B: GraphicsBackend> {
     },
     /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
     Barrier,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Ambient {
         request: super::ambient::Request,
         root: Vec<Option<Root<B>>>,
@@ -1916,7 +1916,7 @@ pub enum Cmd<B: GraphicsBackend> {
     },
     /// MetalFX beside the title's FidelityFX (#745): the root its main pass read its inputs
     /// through, and the root of its output pass.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Upscale {
         constants: super::metalfx::Constants,
         inputs: Vec<Option<Root<B>>>,
@@ -1928,7 +1928,7 @@ impl<B: GraphicsBackend> Cmd<B> {
     /// Counts marker visits in queue order, including repeated submissions of the recording.
     pub(super) fn submit_barrier(&self) -> bool {
         let barrier = matches!(self, Self::Barrier);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if barrier {
             baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersSubmitted, 1);
         }
@@ -2066,13 +2066,13 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 records: *records,
             },
             Cmd::Barrier => Cmd::Barrier,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
                 root: root.clone(),
                 sky: sky.clone(),
             },
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Cmd::Upscale { constants, inputs, root } => Cmd::Upscale {
                 constants: *constants,
                 inputs: inputs.clone(),
@@ -2089,14 +2089,14 @@ struct State<B: GraphicsBackend> {
     graphics_binding: Option<Rc<Binding>>,
     compute_root: Vec<Option<Root<B>>>,
     graphics_root: Vec<Option<Root<B>>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     compute_root_gen: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     graphics_root_gen: u64,
     heaps: Heaps<B>,
     targets: Targets<B>,
     vertex: BTreeMap<usize, (u64, u32)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     vertex_gen: u64,
     index: Option<(u64, u32, bool)>,
     draw: DrawState,
@@ -2193,7 +2193,7 @@ pub(super) fn skip_direct_draw(call: &DrawCall) -> bool {
 }
 
 /// Direct dispatches, draws and mesh dispatches the caps dropped so far.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn capped() -> [u64; 3] {
     CAPPED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -2203,7 +2203,7 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
 }
@@ -2220,7 +2220,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             notes: Vec::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             heap_work: std::cell::Cell::new(None),
             state: State {
                 compute: None,
@@ -2228,9 +2228,9 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
                 graphics_binding: None,
                 compute_root: Vec::new(),
                 graphics_root: Vec::new(),
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 compute_root_gen: 1,
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 graphics_root_gen: 1,
                 heaps: (None, None),
                 targets: Targets {
@@ -2238,7 +2238,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
                     depth: None,
                 },
                 vertex: BTreeMap::new(),
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 vertex_gen: 1,
                 index: None,
                 draw: DrawState::default(),
@@ -2249,7 +2249,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
 
 impl<B: GraphicsBackend> NativeList<B> {
     /// Append an ambient pass only when the corresponding draw or dispatch was recorded.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn ambient_after(
         &mut self, request: super::ambient::Request, previous_len: usize, empty_dispatch: bool,
     ) {
@@ -2270,39 +2270,39 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// The graphics root parameters and binding the next draw takes (for traces).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn graphics_args(&self) -> (&[Option<Root<B>>], Option<&Binding>) {
         (&self.state.graphics_root, self.state.graphics_binding.as_deref())
     }
 
     /// The resource heap `SetDescriptorHeaps` bound last: the one a shader that takes views
     /// from the heap at indices it computes reads.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn resource_heap(&self) -> Option<&Rc<NativeHeap<B>>> {
         self.state.heaps.0.as_ref()
     }
 
     /// The compute root parameters the next dispatch takes (for traces).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn compute_args(&self) -> &[Option<Root<B>>] {
         &self.state.compute_root
     }
 
     /// The bound compute pipeline's shader binding (for traces).
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn compute_binding(&self) -> Option<&Binding> {
         self.state.compute.as_ref().and_then(|p| p.binding.as_ref())
     }
 
     /// Replacing scalar root state is local to this list, except when it would drop a table's
     /// shared Rc. Inspecting the discriminant does not touch that Rc's reference count.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn plain_root(&self, compute: bool, slot: usize) -> bool {
         let roots = if compute { &self.state.compute_root } else { &self.state.graphics_root };
         !matches!(roots.get(slot), Some(Some(Root::Table(..))))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn take_root_table(&mut self, compute: bool, slot: usize) -> Option<Root<B>> {
         let (roots, epoch) = if compute {
             (&mut self.state.compute_root, &mut self.state.compute_root_gen)
@@ -2318,7 +2318,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn take_all_root_tables(&mut self, compute: bool) -> Vec<(usize, Rc<NativeHeap<B>>, usize)> {
         let (roots, epoch) = if compute {
             (&mut self.state.compute_root, &mut self.state.compute_root_gen)
@@ -2339,42 +2339,42 @@ impl<B: GraphicsBackend> NativeList<B> {
         out
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn take_heaps(&mut self) -> Heaps<B> {
         std::mem::take(&mut self.state.heaps)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn current_targets(&self) -> &Targets<B> {
         &self.state.targets
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn clone_targets(&self) -> Targets<B> {
         self.state.targets.clone()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn compute_roots(&self) -> (&[Option<Root<B>>], u64) {
         (&self.state.compute_root, self.state.compute_root_gen)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn graphics_roots(&self) -> (&[Option<Root<B>>], u64) {
         (&self.state.graphics_root, self.state.graphics_root_gen)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn vertex_state(&self) -> (&BTreeMap<usize, (u64, u32)>, u64) {
         (&self.state.vertex, self.state.vertex_gen)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn draw_state(&self, mesh: bool) -> (Option<(u64, u32, bool)>, DrawState) {
         (if mesh { None } else { self.state.index }, self.state.draw)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn with_cmds_and_notes(&self, cmds: Vec<Cmd<B>>) -> NativeList<B> {
         NativeList {
             cmds,
@@ -2383,12 +2383,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn cmds_len(&self) -> usize {
         self.cmds.len()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
         if insertions.is_empty() {
             return;
@@ -2413,7 +2413,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.heap_work.set(None);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn has_heap_work(&self) -> bool {
         if let Some(has) = self.heap_work.get() {
             return has;
@@ -2440,16 +2440,16 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     pub fn barrier(&mut self) {
         self.cmds.push(Cmd::Barrier);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn ends_with_barrier(&self) -> bool {
         matches!(self.cmds.last(), Some(Cmd::Barrier))
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(crate) fn cmd_count(&self) -> usize {
         self.cmds.len()
     }
@@ -2506,7 +2506,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `SetComputeRoot32BitConstants` (the whole parameter).
     pub fn set_compute_root_constants(&mut self, slot: usize, words: &[u32]) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             self.state.compute_root_gen += 1;
         }
@@ -2520,7 +2520,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `SetComputeRoot32BitConstant(s)` / `SetGraphicsRoot32BitConstant(s)` at `offset` words into
     /// the parameter: the words before it keep what was set (zero if nothing was).
     pub fn set_root_constants_at(&mut self, compute: bool, slot: usize, offset: usize, words: &[u32]) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             if compute {
                 self.state.compute_root_gen += 1;
@@ -2547,7 +2547,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `SetComputeRootShaderResourceView` / `UnorderedAccessView` / `ConstantBufferView`.
     pub fn set_compute_root_view(&mut self, slot: usize, address: u64) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             self.state.compute_root_gen += 1;
         }
@@ -2556,7 +2556,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// `SetComputeRootDescriptorTable`.
     pub fn set_compute_root_table(&mut self, slot: usize, heap: &Rc<NativeHeap<B>>, index: usize) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             self.state.compute_root_gen += 1;
         }
@@ -2568,7 +2568,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn set_graphics_root_constants(&mut self, slot: usize, words: &[u32]) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             self.state.graphics_root_gen += 1;
         }
@@ -2590,7 +2590,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn set_graphics_root_view(&mut self, slot: usize, address: u64) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             self.state.graphics_root_gen += 1;
         }
@@ -2598,7 +2598,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn set_graphics_root_table(&mut self, slot: usize, heap: &Rc<NativeHeap<B>>, index: usize) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             self.state.graphics_root_gen += 1;
         }
@@ -2780,12 +2780,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         };
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn color_targets(&self) -> &[Rc<B::Texture>] {
         &self.state.targets.color
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn depth_target(&self) -> Option<&Rc<B::Texture>> {
         self.state.targets.depth.as_ref()
     }
@@ -2863,7 +2863,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// `OMSetSampleMaskX`: the single-sample Metal target uses sample 0 of each pixel.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn set_sample_mask(&mut self, mask: u64) {
         let pixels = (0..4).fold(0, |bits, pixel| bits | (((mask >> (16 * pixel)) & 1) as u8) << pixel);
         self.state.draw.quad_sample_mask = (pixels != 0xf).then_some(pixels);
@@ -2886,11 +2886,11 @@ impl<B: GraphicsBackend> NativeList<B> {
         } else {
             self.state.vertex.insert(slot, (address, size)) != Some((address, size))
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if changed {
             self.state.vertex_gen += 1;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = changed;
     }
 
@@ -3099,7 +3099,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 }
 
 /// The caps on direct work (#20), on a list of the CPU-only `Recording` backend: no GPU runs.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod cap_tests {
     use super::*;
     use crate::native::host::mirror_tests::Recording;

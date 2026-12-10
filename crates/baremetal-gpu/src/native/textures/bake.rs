@@ -607,7 +607,7 @@ fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
     {
         return true;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let _read = baremetal_metal::frame_time::Timer::counted(
         baremetal_metal::frame_time::Metric::SafeRead,
         baremetal_metal::frame_time::Metric::SafeReads,
@@ -938,7 +938,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
     deps.words.iter().fold(fp, |h, &(addr, word)| fold(fold(h, addr), word.map_or(u64::MAX, |w| u64::from(u32::from_le_bytes(w)))))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
@@ -2340,7 +2340,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.restore_bake_scan_scratch(scan);
             return;
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _ensure = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncNamedEnsure);
         // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
         for (part, work) in [(std::mem::take(&mut scan.draws.by_heap), Work::Draws), (std::mem::take(&mut scan.dispatches.by_heap), Work::Dispatches)] {
@@ -2445,7 +2445,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// [`Self::scan_held`] in the given modes. `BAREMETAL_BAKE_HELD_ONCE` keeps a segment's
     /// result for up to [`HELD_ONCE_KEEP`] submissions while its dependencies match.
     pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
         let mut rs = std::mem::take(&mut self.held_reval_scratch);
         rs.held.clear();
@@ -2563,7 +2563,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // The lists themselves are not kept alive past the scan.
         rs.held.clear();
         self.held_reval_scratch = rs;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             ft::count(Metric::BakeHeldScanned, scanned);
             ft::count(Metric::BakeHeldSkipped, skipped);
@@ -3075,7 +3075,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 memo_missed += u64::from(would_change);
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             use baremetal_metal::frame_time::{self as ft, Metric};
             ft::count(Metric::BakeMemoHits, found.memo_hits as u64);
@@ -3265,7 +3265,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 refreshed += 1;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             ft::count(Metric::EnsureFastRefreshed, refreshed);
         }
 
@@ -3401,7 +3401,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         self.ensure_slow_scratch = slow;
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         ft::count(Metric::BakeMemoHits, found.memo_hits as u64);
         bake[1].fetch_add(found.textures as u64, Relaxed);
         bake[4].fetch_add(found.made as u64, Relaxed);

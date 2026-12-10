@@ -69,7 +69,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 *written_epoch = 0;
             }
             if fast_mode != PrepMode::Off && matched && *written_epoch == epoch {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 frame_time::count(Metric::NoteWrittenFastHits, 1);
                 if fast_mode == PrepMode::On {
                     return;
@@ -80,7 +80,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     !gpu_written.contains(k) || back_written.as_ref().is_some_and(|w| !w.contains(k))
                 });
                 if missing {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     frame_time::count(Metric::NoteWrittenFastMismatch, 1);
                 }
             }
@@ -114,10 +114,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let records = unsafe { Self::load_written_records(heap, span) };
             append_keys(records, keys);
         } else {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
             let records = Self::table_records(heap, span);
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             drop(read);
             append_keys(records.into_iter(), keys);
         }
@@ -158,7 +158,7 @@ fn append_keys(records: impl Iterator<Item = [u8; 12]>, keys: &mut Vec<usize>) {
 #[cold]
 fn report_mismatch(heap: u64, span: Range<usize>, reference: &[usize], candidate: &[usize]) {
     static MISMATCHES: AtomicU64 = AtomicU64::new(0);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     frame_time::count(Metric::NoteWrittenMemoMismatch, 1);
     let mismatch = MISMATCHES.fetch_add(1, Relaxed) + 1;
     if mismatch <= 64 {

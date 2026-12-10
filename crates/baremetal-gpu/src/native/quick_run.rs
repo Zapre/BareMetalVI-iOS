@@ -29,7 +29,7 @@ impl Switch {
     }
 
     #[cfg(test)]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(super) fn differences(&self) -> u64 {
         self.differences.get()
     }
@@ -206,7 +206,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 _ => break,
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             if self.trace_mirrors {
                 frame_time::count(Metric::Mirrors, 1);
             }
@@ -241,9 +241,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
 
         // When counting cache hits and pool searches, keep their original lookup order.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let mapping_first = cache.is_none() || !self.trace_mirrors;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let mapping_first = true;
         if mapping_first && pool.generation == generation {
             let end = addr.checked_add(u64::from(size.max(1)))?;
@@ -295,7 +295,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if ticket_hit {
             self.entry_hits.set(self.entry_hits.get() + 1);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if self.trace_mirrors {
             frame_time::count(
                 if ticket_hit {

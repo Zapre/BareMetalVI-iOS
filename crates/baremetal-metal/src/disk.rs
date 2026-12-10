@@ -272,7 +272,7 @@ fn prune_stale_seed_dirs(parent: &Path, now: SystemTime) {
 }
 
 fn seed_owner_exited(seed_stem: &str) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         let Some((pid_str, _)) = seed_stem.split_once('-') else {
             return false;
@@ -290,7 +290,7 @@ fn seed_owner_exited(seed_stem: &str) -> bool {
         let rc = unsafe { libc::kill(pid, 0) };
         rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = seed_stem;
         false
@@ -327,13 +327,13 @@ fn crash_name(k: &[u8]) -> String {
 }
 
 /// The OS build (`kern.osversion`), empty if it cannot be read.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn os_build() -> String {
     String::new()
 }
 
 /// The OS build (`kern.osversion`), empty if it cannot be read.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn os_build() -> String {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
@@ -354,7 +354,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         // The folder is set once per process; this test is the only one that sets it.
         use_dir(d.path().to_path_buf());
-        assert!(cfg!(not(target_os = "macos")) || !os_build().is_empty());
+        assert!(cfg!(not(target_vendor = "apple")) || !os_build().is_empty());
         assert!(!crashed(b"pipeline a"));
         remember_crash(b"pipeline a");
         assert!(crashed(b"pipeline a"));
@@ -541,7 +541,7 @@ mod tests {
         prune_at(&shared, KEEP_LIBRARIES, now + IN_USE + Duration::from_secs(60));
         assert!(!live_tmp.exists(), "aged staging folder must be swept");
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             let dead_tmp = parent.path().join("metal.seed-2147483646-0.tmp");
             std::fs::create_dir_all(&dead_tmp).unwrap();

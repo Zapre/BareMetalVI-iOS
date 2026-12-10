@@ -8,10 +8,10 @@
 //! `<prefix>.mesh.metallib` and `<prefix>.pixel.metallib` are written, the files of
 //! `BAREMETAL_DUMP_MESH_PAIRS`, for a tool that hands them to Metal directly.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn main() {}
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn main() {
     use baremetal_metal::resources::{Cull, Format, GraphicsBackend, MeshPipelineDesc, RenderPipelineDesc};
     use baremetal_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs_text, metal_mesh_bytes};
