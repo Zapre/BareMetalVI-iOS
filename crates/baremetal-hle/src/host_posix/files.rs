@@ -14,6 +14,11 @@
 //! `GetOverlappedResult`. Overlapped reads and writes complete before the call
 //! returns, which is a legal outcome.
 //!
+//! A title file that has a pack (`modules::gpk`, the repacked game data) is opened from the pack
+//! alone: the original is not on the device. Its size is the original's and reads return the
+//! original's bytes; `GetFileAttributes(W|A|ExW)` answer for it too. Directory listings
+//! (`FindFirstFile`) still show only what is in the host folder.
+//!
 //! Not done: the C runtime's file functions (`fopen`, `_wopen`, `_stat64`,
 //! ...), `GetDiskFreeSpace`, `CreateFile2`, file mappings,
 //! share modes and locking, and `dstorage.rs` (see `docs/native-host.md`).
@@ -38,7 +43,9 @@ const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_READ_FAULT: u32 = 30;
 const ERROR_HANDLE_EOF: u32 = 38;
+const ERROR_FILE_CORRUPT: u32 = 1392;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const STATUS_END_OF_FILE: usize = 0xC000_0011;
@@ -186,16 +193,46 @@ pub(crate) fn win32_error(e: &io::Error, path: &Path) -> u32 {
 
 /// An open file and its file pointer.
 pub(crate) struct FileObject {
+    /// The host file; for a packed title file, a handle on the pack (never read through here).
     file: File,
+    /// The pack that stands in for the title file, if it has one.
+    pack: Option<Arc<Pack>>,
     position: Mutex<u64>,
     writable: bool,
     /// Opened for `FILE_APPEND_DATA` without `FILE_WRITE_DATA`: every write goes to the end.
     append: bool,
 }
 
-/// The host's metadata of the open file `handle`.
+/// A pack of repacked game data standing in for one title file.
+type Pack = crate::modules::gpk::Pack<File>;
+
+impl FileObject {
+    /// The file's length as the title sees it: a packed file has its original's.
+    fn len(&self) -> io::Result<u64> {
+        match &self.pack {
+            Some(pack) => Ok(pack.original_size()),
+            None => Ok(self.file.metadata()?.len()),
+        }
+    }
+}
+
+/// The host's metadata of the open file `handle` (for a packed file, the pack's: its times and
+/// identity; the length is [`packed_len_of`]).
 pub(crate) fn metadata_of(handle: *mut c_void) -> Option<std::fs::Metadata> {
     file_of(handle)?.file.metadata().ok()
+}
+
+/// The original length of the packed title file open as `handle`; `None` for any other file.
+pub(crate) fn packed_len_of(handle: *mut c_void) -> Option<u64> {
+    Some(file_of(handle)?.pack.as_ref()?.original_size())
+}
+
+/// The pack of the title file at host path `path`, when it has one. A pack that cannot be used
+/// is logged and reported as `Err`: the caller fails, it does not fall back to an original.
+fn pack_for(path: &Path) -> Option<Result<Arc<Pack>, ()>> {
+    Some(crate::modules::gpk::for_host_path(path)?.map_err(|e| {
+        tracing::error!(path = %path.display(), "the pack of this file cannot be used: {e}");
+    }))
 }
 
 fn file_of(handle: *mut c_void) -> Option<Arc<FileObject>> {
@@ -222,6 +259,31 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
     let write = all || access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
     let append =
         !all && access & (GENERIC_WRITE | FILE_WRITE_DATA) == 0 && access & FILE_APPEND_DATA != 0;
+    // A read-only open of a title file that has a pack is served from the pack.
+    if !write
+        && matches!(disposition, OPEN_EXISTING | OPEN_ALWAYS)
+        && let Some(pack) = pack_for(&path)
+    {
+        let opened = pack.and_then(|pack| match pack.file() {
+            Ok(file) => Ok((pack, file)),
+            Err(e) => {
+                tracing::error!(path = %path.display(), "no handle on the pack of this file: {e}");
+                Err(())
+            }
+        });
+        let Ok((pack, file)) = opened else {
+            set_error(ERROR_FILE_CORRUPT);
+            return invalid_handle();
+        };
+        set_error(if disposition == OPEN_ALWAYS { ERROR_ALREADY_EXISTS } else { 0 });
+        return new_handle(Object::File(Arc::new(FileObject {
+            file,
+            pack: Some(pack),
+            position: Mutex::new(0),
+            writable: false,
+            append: false,
+        })));
+    }
     let existed = path.exists();
     let mut options = OpenOptions::new();
     options.read(read || !write).write(write);
@@ -258,6 +320,7 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
             let _ = flags;
             new_handle(Object::File(Arc::new(FileObject {
                 file,
+                pack: None,
                 position: Mutex::new(0),
                 writable: write,
                 append,
@@ -374,7 +437,19 @@ pub extern "system" fn ReadFile(
     let position = IoPosition::new(&f, overlapped);
     let at = position.offset();
     let mut done = 0;
-    while done < out.len() {
+    if let Some(pack) = &f.pack {
+        // The original's bytes come out of the pack; past its end there is nothing, as in a file.
+        let n = pack.original_size().saturating_sub(at).min(out.len() as u64) as usize;
+        if n > 0 {
+            if let Err(e) = pack.read_plain(at, &mut out[..n]) {
+                tracing::error!(offset = at, len = n, "ReadFile on a packed file failed: {e}");
+                set_error(ERROR_READ_FAULT);
+                return 0;
+            }
+            done = n;
+        }
+    }
+    while f.pack.is_none() && done < out.len() {
         match f.file.read_at(&mut out[done..], at + done as u64) {
             Ok(0) => break,
             Ok(n) => done += n,
@@ -482,7 +557,7 @@ fn seek(f: &FileObject, distance: i64, method: u32) -> Option<u64> {
     let base = match method {
         0 => 0,
         1 => *position as i64,
-        2 => f.file.metadata().ok()?.len() as i64,
+        2 => f.len().ok()? as i64,
         _ => return None,
     };
     let to = u64::try_from(base.checked_add(distance)?).ok()?;
@@ -544,12 +619,12 @@ pub extern "system" fn GetFileSizeEx(handle: *mut c_void, size: *mut i64) -> i32
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    let Ok(m) = f.file.metadata() else {
+    let Ok(len) = f.len() else {
         set_error(ERROR_ACCESS_DENIED);
         return 0;
     };
     // SAFETY: the title's out-pointer.
-    unsafe { size.write(m.len() as i64) };
+    unsafe { size.write(len as i64) };
     1
 }
 
@@ -617,6 +692,8 @@ fn attributes(path: Option<PathBuf>) -> u32 {
     };
     match std::fs::metadata(&path) {
         Ok(m) => attributes_of(&m),
+        // The original is not there but its pack is: a read-only file.
+        Err(_) if matches!(pack_for(&path), Some(Ok(_))) => FILE_ATTRIBUTE_READONLY,
         Err(e) => {
             set_error(win32_error(&e, &path));
             INVALID_FILE_ATTRIBUTES
@@ -638,6 +715,24 @@ pub extern "system" fn GetFileAttributesExW(path: *const u16, _level: u32, data:
         set_error(ERROR_PATH_NOT_FOUND);
         return 0;
     };
+    // A title file that has a pack answers as its original would: read-only, the original's
+    // length, the pack's times.
+    let packed = match pack_for(&path) {
+        Some(Ok(pack)) => pack.file().and_then(|f| f.metadata()).ok().map(|m| (pack.original_size(), m)),
+        _ => None,
+    };
+    if let Some((len, m)) = packed {
+        // SAFETY: the title's 36-byte structure.
+        unsafe {
+            data.cast::<u32>().write_unaligned(FILE_ATTRIBUTE_READONLY);
+            data.add(4).cast::<u64>().write_unaligned(filetime(m.created()));
+            data.add(12).cast::<u64>().write_unaligned(filetime(m.accessed()));
+            data.add(20).cast::<u64>().write_unaligned(filetime(m.modified()));
+            data.add(28).cast::<u32>().write_unaligned((len >> 32) as u32);
+            data.add(32).cast::<u32>().write_unaligned(len as u32);
+        }
+        return 1;
+    }
     match std::fs::metadata(&path) {
         Ok(m) => {
             // SAFETY: the title's 36-byte structure.

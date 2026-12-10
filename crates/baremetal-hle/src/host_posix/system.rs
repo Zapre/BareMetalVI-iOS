@@ -2314,8 +2314,10 @@ pub extern "system" fn GetFileInformationByHandle(handle: *mut c_void, out: *mut
         put64(12, files::filetime(m.accessed()));
         put64(20, files::filetime(m.modified()));
         put(28, 1);
-        put(32, (m.len() >> 32) as u32);
-        put(36, m.len() as u32);
+        // A packed title file reports its original's length, not the pack's.
+        let len = files::packed_len_of(handle).unwrap_or(m.len());
+        put(32, (len >> 32) as u32);
+        put(36, len as u32);
         put(40, m.nlink() as u32);
         put(44, (m.ino() >> 32) as u32);
         put(48, m.ino() as u32);
