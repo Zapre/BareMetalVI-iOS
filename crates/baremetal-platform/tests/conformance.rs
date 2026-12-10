@@ -435,5 +435,5 @@ fn the_device_memory_checks_pass() {
     let mut lines = Vec::new();
     let (passed, failed) = baremetal_platform::selftest::run(&std::env::temp_dir(), &mut |line| lines.push(line.to_owned()));
     assert_eq!(failed, 0, "{lines:#?}");
-    assert_eq!(passed, 13, "{lines:#?}");
+    assert_eq!(passed, 14, "{lines:#?}");
 }

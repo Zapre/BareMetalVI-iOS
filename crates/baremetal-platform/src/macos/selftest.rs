@@ -337,6 +337,42 @@ fn decommit_returns() -> Check {
     Ok(line)
 }
 
+/// Pool pages the title decommits read as zeros afterwards and leave the footprint
+/// (`mem::zero_range`, as `BAREMETAL_DECOMMIT_ZERO` has it).
+fn pool_zero_returns() -> Check {
+    let len = 64 * MIB;
+    let pool = PagePool::new(2 * len).map_err(io_err("pool"))?;
+    let base = pool.base().ok_or("the pool has no mapping of its own")? as usize;
+    if !writable(base, 2 * len) {
+        return Err("the pool's mapping is not readable and writable".into());
+    }
+    let before = footprint_mib();
+    // SAFETY: seen writable. The first half is written, the second never.
+    unsafe { touch(base, len, 5) };
+    let used = footprint_mib();
+    // SAFETY: the pool's own mapping.
+    let z = unsafe { mem::zero_range(base as *mut u8, 2 * len) };
+    let after = footprint_mib();
+    let method = mem::ZeroMethod::configured().name();
+    let line = format!(
+        "method {method}: footprint {before} MiB, {used} after writing 64 of 128 MiB, {after} after zeroing all 128 (dropped {} MiB, untouched {}, written {})",
+        z.dropped / MIB,
+        z.untouched / MIB,
+        z.written / MIB
+    );
+    // Checked after the footprint is read: reading the pages puts zero pages back.
+    // SAFETY: the pool's own mapping.
+    let zero = unsafe { std::slice::from_raw_parts(base as *const u8, 2 * len) }.iter().all(|&b| b == 0);
+    if !zero || mem::zero_drop_failed() {
+        return Err(format!("the range does not read as zeros: {line}"));
+    }
+    // The half never written must not have entered the footprint, whatever the method.
+    if after - before > 80 {
+        return Err(format!("zeroing put the unwritten half in the footprint: {line}"));
+    }
+    Ok(line)
+}
+
 /// A released pool leaves the footprint.
 fn pool_returns() -> Check {
     let len = 64 * MIB;
@@ -479,6 +515,7 @@ pub fn run(scratch: &Path, report: &mut dyn FnMut(&str)) -> (u32, u32) {
     for (name, check) in checks {
         one(name, check);
     }
+    one("pool_zero_returns", &pool_zero_returns);
     one("pool_returns", &pool_returns);
     one("file_pool", &|| file_pool(scratch));
     report(&format!(

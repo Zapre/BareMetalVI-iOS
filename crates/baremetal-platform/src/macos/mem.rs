@@ -517,6 +517,295 @@ pub fn disk_io() -> Option<DiskIo> {
     })
 }
 
+/// More of this task's `task_vm_info`, in bytes, from one query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmCounts {
+    /// Anonymous pages in physical memory (`internal`): the title's and the host's written
+    /// memory that the compressor does not hold.
+    pub internal: usize,
+    /// Memory tagged as graphics that counts in the footprint (`ledger_tag_graphics_footprint`).
+    pub graphics: usize,
+    /// Purgeable memory kept (`ledger_purgeable_nonvolatile`).
+    pub purgeable: usize,
+}
+
+/// [`VmCounts`] now; all zeros if the kernel refuses or has no such words.
+pub fn vm_counts() -> VmCounts {
+    // `task_vm_info` in 8-byte words: 6 internal, 22 ledger_purgeable_nonvolatile,
+    // 34 ledger_tag_graphics_footprint (revision 4 on).
+    VmCounts {
+        internal: vm_info_word(6),
+        graphics: vm_info_word(34),
+        purgeable: vm_info_word(22),
+    }
+}
+
+/// The host heap (every malloc zone): bytes in blocks in use, and bytes the allocator holds
+/// from the system for them. `None` where the system gives no such numbers.
+pub fn heap() -> Option<(usize, usize)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Statistics {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut Statistics);
+    }
+    let mut stats = Statistics::default();
+    // SAFETY: a null zone asks for the sum over all zones; the structure is ours.
+    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+    (stats.size_allocated != 0).then_some((stats.size_in_use, stats.size_allocated))
+}
+
+const MINCORE_INCORE: u8 = 0x1;
+const MINCORE_PAGED_OUT: u8 = 0x20;
+/// `madvise`: zero the pages, giving up what backs them where the system can (XNU 10002 on).
+const MADV_ZERO: i32 = 11;
+
+unsafe extern "C" {
+    fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+    fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+}
+
+/// Pages asked about in one `mincore` call (256 MiB of 16 KiB pages).
+const MINCORE_PAGES: usize = 16 << 10;
+
+/// Calls `each(index of the page in the range, its mincore byte)` for every page of the
+/// page-aligned range; `false` if the system refused part of it.
+fn for_each_page(start: usize, len: usize, mut each: impl FnMut(usize, u8)) -> bool {
+    let page = page_size();
+    let pages = len / page;
+    let mut vec = vec![0u8; pages.min(MINCORE_PAGES)];
+    let mut done = 0;
+    while done < pages {
+        let n = (pages - done).min(MINCORE_PAGES);
+        // SAFETY: `vec` has a byte for each of the `n` pages asked about.
+        if unsafe { mincore((start + done * page) as *const _, n * page, vec.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        for (i, &b) in vec[..n].iter().enumerate() {
+            each(done + i, b);
+        }
+        done += n;
+    }
+    true
+}
+
+/// How much of a mapped range has been written to and not given back, in bytes: pages in
+/// physical memory, and pages the compressor (or, for a file mapping, the file) holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Touched {
+    pub resident: usize,
+    pub paged_out: usize,
+}
+
+/// [`Touched`] of `[addr, addr + len)`, which must be mapped; `None` if the system refuses.
+/// Costs a table lookup per page: for diagnostics every few seconds, not for a hot path.
+pub fn touched(addr: usize, len: usize) -> Option<Touched> {
+    let page = page_size();
+    let (start, end) = (addr / page * page, (addr + len).next_multiple_of(page));
+    let mut t = Touched::default();
+    for_each_page(start, end - start, |_, b| {
+        if b & MINCORE_INCORE != 0 {
+            t.resident += page;
+        } else if b & MINCORE_PAGED_OUT != 0 {
+            t.paged_out += page;
+        }
+    })
+    .then_some(t)
+}
+
+/// How [`zero_range`] makes pool pages read as zeros (`BAREMETAL_DECOMMIT_ZERO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroMethod {
+    /// `madvise(MADV_ZERO)`: the system drops what backs the pages; nothing is written.
+    Drop,
+    /// Pages never written are left alone (they are zero); the others are written.
+    SkipUntouched,
+    /// Every byte is written: every page of the range ends up in the footprint.
+    Write,
+}
+
+impl ZeroMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            ZeroMethod::Drop => "drop",
+            ZeroMethod::SkipUntouched => "skip",
+            ZeroMethod::Write => "write",
+        }
+    }
+
+    /// The method for the switch's value `raw`, given what the host can do (`probed`): unset or
+    /// `auto` is the best the host can do, a named method is that one if the host can do it
+    /// and the next best otherwise.
+    pub fn of(raw: Option<&str>, probed: ZeroMethod) -> ZeroMethod {
+        let rank = |m: ZeroMethod| match m {
+            ZeroMethod::Drop => 0,
+            ZeroMethod::SkipUntouched => 1,
+            ZeroMethod::Write => 2,
+        };
+        let asked = match raw.map(str::trim) {
+            Some("write") => ZeroMethod::Write,
+            Some("skip") => ZeroMethod::SkipUntouched,
+            _ => ZeroMethod::Drop,
+        };
+        if rank(asked) >= rank(probed) { asked } else { probed }
+    }
+
+    /// The method in use: the switch, limited to what a probe on a small pool showed to work
+    /// here. `MADV_ZERO` is used only if it returned success, the page then read as zeros and
+    /// its neighbour kept its bytes; skipping untouched pages only if `mincore` told a written
+    /// page from one never written.
+    pub fn configured() -> ZeroMethod {
+        static METHOD: std::sync::OnceLock<ZeroMethod> = std::sync::OnceLock::new();
+        *METHOD.get_or_init(|| {
+            let raw = baremetal_core::switches::DECOMMIT_ZERO.var().ok();
+            ZeroMethod::of(raw.as_deref(), probe_zero())
+        })
+    }
+}
+
+/// What this host can do to zero pool pages, tried on a pool of four pages.
+fn probe_zero() -> ZeroMethod {
+    let page = page_size();
+    let Ok(pool) = PagePool::new(4 * page) else {
+        return ZeroMethod::Write;
+    };
+    let Some(base) = pool.base() else {
+        return ZeroMethod::Write;
+    };
+    // SAFETY: the pool's own mapping of four pages, read-write, ours alone.
+    unsafe {
+        std::ptr::write_bytes(base, 0x5a, page);
+        std::ptr::write_bytes(base.add(page), 0xa5, page);
+        let mut vec = [0u8; 4];
+        let present = |b: u8| b & (MINCORE_INCORE | MINCORE_PAGED_OUT) != 0;
+        let told = mincore(base.cast(), 4 * page, vec.as_mut_ptr()) == 0
+            && present(vec[0])
+            && present(vec[1])
+            && !present(vec[2])
+            && !present(vec[3]);
+        let all = |at: *const u8, byte: u8| std::slice::from_raw_parts(at, page).iter().all(|&b| b == byte);
+        let dropped = madvise(base.add(page).cast(), page, MADV_ZERO) == 0
+            && all(base.add(page), 0)
+            && all(base, 0x5a);
+        if dropped {
+            ZeroMethod::Drop
+        } else if told {
+            ZeroMethod::SkipUntouched
+        } else {
+            ZeroMethod::Write
+        }
+    }
+}
+
+/// What [`zero_range`] did, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Zeroed {
+    /// Given to the system to zero and take back.
+    pub dropped: usize,
+    /// Never written, so left alone.
+    pub untouched: usize,
+    /// Zeroed by writing.
+    pub written: usize,
+}
+
+/// Makes `[addr, addr + len)` of a pool's mapping read as zeros, giving the memory back to the
+/// system where [`ZeroMethod::configured`] can. Writing zeros (what this replaces) puts every
+/// page of the range in the process's footprint, also pages never used, and keeps it there.
+///
+/// # Safety
+/// The range must be mapped read-write and the caller's to overwrite.
+pub unsafe fn zero_range(addr: *mut u8, len: usize) -> Zeroed {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    /// The first drops are read back: a system that says it zeroed and did not is not believed again.
+    static CHECKED: AtomicU32 = AtomicU32::new(0);
+    static DISTRUSTED: AtomicBool = AtomicBool::new(false);
+    let method = match ZeroMethod::configured() {
+        ZeroMethod::Drop if DISTRUSTED.load(Ordering::Relaxed) => ZeroMethod::SkipUntouched,
+        method => method,
+    };
+    // SAFETY: forwarded.
+    let z = unsafe { zero_range_with(addr, len, method) };
+    if z.dropped != 0 && CHECKED.fetch_add(1, Ordering::Relaxed) < 32 {
+        // SAFETY: the caller's range, readable.
+        let zero = unsafe { std::slice::from_raw_parts(addr, len) }.iter().all(|&b| b == 0);
+        if !zero {
+            DISTRUSTED.store(true, Ordering::Relaxed);
+            ZERO_DROP_FAILED.store(true, Ordering::Relaxed);
+            // SAFETY: the caller's range, writable.
+            unsafe { std::ptr::write_bytes(addr, 0, len) };
+            return Zeroed { written: len, ..Zeroed::default() };
+        }
+    }
+    z
+}
+
+static ZERO_DROP_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a range the system said it had zeroed ([`ZeroMethod::Drop`]) was found not to be: from then on
+/// pages are written. A host that reports this needs `BAREMETAL_DECOMMIT_ZERO=skip`.
+pub fn zero_drop_failed() -> bool {
+    ZERO_DROP_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+unsafe fn zero_range_with(addr: *mut u8, len: usize, method: ZeroMethod) -> Zeroed {
+    let page = page_size();
+    let (start, end) = (addr as usize, addr as usize + len);
+    let mut z = Zeroed::default();
+    let write = |from: usize, to: usize, z: &mut Zeroed| {
+        // SAFETY: inside the caller's range.
+        unsafe { std::ptr::write_bytes(from as *mut u8, 0, to - from) };
+        z.written += to - from;
+    };
+    if method == ZeroMethod::Write {
+        write(start, end, &mut z);
+        return z;
+    }
+    // Whole pages inside the range can be dropped; the parts of pages at its ends cannot.
+    let (inner, inner_end) = (start.next_multiple_of(page).min(end), (end / page * page).max(start));
+    let mut drop_from = None;
+    if method == ZeroMethod::Drop && inner < inner_end {
+        // SAFETY: whole pages of the caller's range.
+        if unsafe { madvise(inner as *mut _, inner_end - inner, MADV_ZERO) } == 0 {
+            z.dropped += inner_end - inner;
+            drop_from = Some((inner, inner_end));
+        }
+    }
+    // The rest: written, unless the page was never written to.
+    let (cover, cover_end) = (start / page * page, end.next_multiple_of(page));
+    let mut pieces = Vec::new();
+    let told = for_each_page(cover, cover_end - cover, |i, b| {
+        let (from, to) = ((cover + i * page).max(start), (cover + (i + 1) * page).min(end));
+        if drop_from.is_some_and(|(a, b)| from >= a && to <= b) {
+            return;
+        }
+        pieces.push((from, to, b & (MINCORE_INCORE | MINCORE_PAGED_OUT) != 0));
+    });
+    if !told {
+        // No answer about the pages: write whatever was not dropped.
+        match drop_from {
+            Some((a, b)) => {
+                write(start, a, &mut z);
+                write(b, end, &mut z);
+            }
+            None => write(start, end, &mut z),
+        }
+        return z;
+    }
+    for (from, to, present) in pieces {
+        if present {
+            write(from, to, &mut z);
+        } else {
+            z.untouched += to - from;
+        }
+    }
+    z
+}
+
 /// The u64 at word `i` of this task's `task_vm_info`, 0 if the kernel's has no such word.
 fn vm_info_word(i: usize) -> usize {
     const TASK_VM_INFO: i32 = 22;
@@ -965,6 +1254,39 @@ pub unsafe fn unmap(addr: *mut u8, len: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_zeroing_method_is_the_switch_within_what_the_host_can_do() {
+        use ZeroMethod::{Drop, SkipUntouched, Write};
+        assert_eq!(ZeroMethod::of(None, Drop), Drop);
+        assert_eq!(ZeroMethod::of(Some("auto"), SkipUntouched), SkipUntouched);
+        assert_eq!(ZeroMethod::of(Some("write"), Drop), Write);
+        assert_eq!(ZeroMethod::of(Some("skip"), Drop), SkipUntouched);
+        assert_eq!(ZeroMethod::of(Some("skip"), Write), Write);
+        assert_eq!(ZeroMethod::of(Some("drop"), Write), Write);
+    }
+
+    #[test]
+    fn zeroing_a_pool_range_leaves_zeros_and_the_bytes_around_it() {
+        let page = page_size();
+        for method in [ZeroMethod::Write, ZeroMethod::SkipUntouched, probe_zero()] {
+            let pool = PagePool::new(8 * page).unwrap();
+            let base = pool.base().unwrap();
+            // SAFETY: the pool's own eight pages.
+            unsafe {
+                // Pages 0..4 written, 4..8 never.
+                std::ptr::write_bytes(base, 0x77, 4 * page);
+                // From the middle of page 1 to the middle of page 6.
+                let (at, len) = (base.add(page + 100), 5 * page);
+                let z = zero_range_with(at, len, method);
+                assert_eq!(z.dropped + z.untouched + z.written, len, "{method:?}");
+                let all = std::slice::from_raw_parts(base, 8 * page);
+                assert!(all[..page + 100].iter().all(|&b| b == 0x77), "{method:?}: before");
+                assert!(all[page + 100..page + 100 + len].iter().all(|&b| b == 0), "{method:?}: the range");
+                assert!(all[page + 100 + len..].iter().all(|&b| b == 0), "{method:?}: after, never written");
+            }
+        }
+    }
 
     #[test]
     fn pool_backing_is_anonymous_unless_the_switch_says_file() {
