@@ -14,7 +14,8 @@ python tools\lift-win\lift_win.py "<game folder>" D:\port\bmvi-lift\lift --jobs 
 | `lift` | `lift-split` per image into `<lift>\<stem>\` | `baremetal-recomp` |
 | `runtime` | `<lift>\rt\librt.dylib` (`rt_host.c`, `-DRT_MULTI`) | clang, ld64.lld |
 | `compile` | every `tu_*.c`, `table.c`, `rt_unit.c` to an arm64 Mach-O object | clang `--target=arm64-apple-ios17.0`, upstream's flags |
-| `link` | `<lift>\<stem>\lib<stem>.dylib`, against `librt.dylib` and a generated `libSystem.tbd` | ld64.lld |
+| `link` | `<lift>\<stem>\lib<stem>.dylib`, against `librt.dylib` and stubs from `tools/ios/link_stubs.py` | ld64.lld |
+| `--dist DIR` | copies `librt.dylib` and every `lib<stem>.dylib` into one flat folder: the app's `Frameworks/` (`tools/ios/build_ipa.py --lift DIR`) | |
 
 `--steps a,b` runs some of them, `--only stem,stem` some images, `--sample K` compiles every K-th unit
 (to measure). Incremental like the Mac script: `lift-split` rewrites only changed units and only objects
@@ -23,10 +24,13 @@ code size per unit, and the size of each dylib.
 
 Differences from the Mac build, all in `lift_win.py`:
 
-- **No SDK.** The C library declarations come from `crates/baremetal-recomp/ios-sdkless/include`
-  (hand-written for the arm64 Darwin ABI, with layout asserts). System symbols bind through a
-  `libSystem.tbd` that lists exactly what the objects import (the lifted units need `memcpy`,
-  `_setjmp`, the 128-bit division helpers `__udivti3`/`__divti3`/..., which libSystem exports).
+- **No SDK.** The C library declarations come from `tools/ios/sysroot` (`-isysroot`), the one set shared
+  with the app build; the headers the lifted code and its runtime need (`setjmp.h`, `pthread.h`,
+  `signal.h`, `sys/ucontext.h`, `sys/mman.h`, `time.h`, `dlfcn.h`) carry layout asserts. System symbols
+  bind through the `.tbd` stubs `tools/ios/link_stubs.py` writes from each dylib's own import list
+  (the lifted units need `memcpy`, `_setjmp`, the 128-bit division helpers `__udivti3`/`__divti3`/...,
+  which libSystem exports). `crates/baremetal-recomp/ios-sdkless/include` is the old copy of those
+  headers; it goes away when the build that started with it has finished.
 - **Explicit linking.** Each image links against `librt.dylib` (install name `@rpath/librt.dylib`)
   instead of `-undefined dynamic_lookup`; install names are `@rpath/lib<stem>.dylib`. The app bundle
   needs those on its rpath (or loads `librt.dylib` first by path, as the Mac host does).
@@ -34,6 +38,20 @@ Differences from the Mac build, all in `lift_win.py`:
   `apps/baremetal` uses `baremetal_loader::resolution::{write, apply_asked}`, which are compiled for
   Apple targets only although they are plain byte edits. If their `cfg` is widened, this package can
   include the example instead. Until then the two must be kept in step.
+
+## The checks-stage proof
+
+`tools/lift-win/check/lift_check.rs` is a function for the app's "Run checks" stage: it opens `librt.dylib`
+and one 118 KB lifted image from `Frameworks/` and calls one lifted function through the runtime
+(expected result 1). Make the two dylibs with
+
+```
+python tools\lift-win\lift_win.py "<game folder>" D:\portmvi-lift\check-lift --only msvcp140_codecvt_ids --jobs 1 --dist D:\portmvi-lift\dist-check
+```
+
+and bundle them with `build_ipa.py --lift D:\portmvi-lift\dist-check`. It proves dlopen of lifted
+code under the app's signature, `@rpath/librt.dylib`, thread-locals across the two dylibs and execution
+of lifted arm64 code, before the large image exists.
 
 ## Display values baked into the lift
 

@@ -12,11 +12,13 @@ The Windows counterpart of tools/macos/lift-all.sh (docs/recompiler.md, "Running
 
 --steps   any of: tools,input,lift,runtime,compile,link (default: all, in that order)
 --sample  compile only every K-th unit of each image (to measure; no link)
+--dist    after the link, copy librt.dylib and every lib<stem>.dylib into this one flat folder: what
+          tools/ios/build_ipa.py --lift takes (Frameworks/ of the app bundle)
 --jobs    parallel clang processes (default 4: this PC is shared)
 
 Compiler and linker: clang and ld64.lld from D:\port\ios\toolchain (LLVM 19.1.7, override with LIFT_LLVM).
-C library declarations: crates/baremetal-recomp/ios-sdkless/include. System symbols are bound through a
-generated libSystem.tbd that lists exactly what the objects import.
+C library declarations: tools/ios/sysroot (shared with the app build). System symbols are bound through
+.tbd stubs that tools/ios/link_stubs.py writes from each dylib's own import list.
 
 The lift folder holds code made from the game: keep it outside the repository and the game folder
 (D:\port\bmvi-lift\lift); the script refuses anything else. The display switches baked into the main
@@ -31,7 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 LLVM = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin'))
 CLANG, LLD, NM = LLVM / 'clang.exe', LLVM / 'ld64.lld.exe', LLVM / 'llvm-nm.exe'
 RUNTIME_SRC = ROOT / 'crates' / 'baremetal-recomp' / 'src'
-SDKLESS = ROOT / 'crates' / 'baremetal-recomp' / 'ios-sdkless' / 'include'
+SYSROOT = ROOT / 'tools' / 'ios' / 'sysroot'     # hand-written C declarations, shared with the app build
 TARGET_DIR = Path(os.environ.get('CARGO_TARGET_DIR', r'D:\port\bmvi-lift\cargo-target'))
 
 
@@ -73,26 +75,20 @@ def undefined(paths):
     return {l.strip() for l in out.splitlines() if l.strip() and not l.rstrip().endswith(':')}
 
 
-def defined(path):
-    out = subprocess.run([str(NM), '-g', '--defined-only', '--just-symbol-name', str(path)], capture_output=True, text=True).stdout
+def defined(*paths):
+    out = subprocess.run([str(NM), '-g', '--defined-only', '--just-symbol-name'] + [str(p) for p in paths], capture_output=True, text=True).stdout
     return {l.strip() for l in out.splitlines() if l.strip() and not l.rstrip().endswith(':')}
 
 
-def write_tbd(path, symbols):
-    """A link stub for libSystem: names only, exactly the ones our objects import."""
-    path.write_text('\n'.join([
-        '--- !tapi-tbd',
-        '# Link stub for /usr/lib/libSystem.B.dylib: names only, written by tools/lift-win/lift_win.py from the',
-        '# symbols the lifted objects and the runtime import. Bound at load time to the system library.',
-        'tbd-version:     4',
-        'targets:         [ arm64-ios ]',
-        "install-name:    '/usr/lib/libSystem.B.dylib'",
-        'current-version: 1',
-        'compatibility-version: 1',
-        'exports:',
-        '  - targets:     [ arm64-ios ]',
-        f"    symbols:     [ {', '.join(sorted(symbols | {'dyld_stub_binder'}))} ]",
-        '...', '']), newline='\n')
+def stubs(stub_dir, symbols):
+    """Link stubs for the system libraries, one .tbd per library, from tools/ios/link_stubs.py (the app
+    build's rules for which library exports a symbol). Returns the paths to give the linker."""
+    sys.path.insert(0, str(ROOT / 'tools' / 'ios'))
+    import link_stubs
+    return link_stubs.write_tbds(Path(stub_dir), link_stubs.classify(symbols))
+
+
+LINK = ['-dylib', '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0']
 
 
 def main():
@@ -105,6 +101,7 @@ def main():
     ap.add_argument('--mcpu', default='apple-m1')
     ap.add_argument('--target', default='arm64-apple-ios17.0')
     ap.add_argument('--per-unit', type=int, default=2000)
+    ap.add_argument('--dist', default='', help='copy librt.dylib and every lib<stem>.dylib here, flat (for build_ipa.py --lift)')
     a = ap.parse_args()
     game, lift = Path(a.game).resolve(), Path(a.lift).resolve()
     for root in (game, ROOT):
@@ -123,7 +120,7 @@ def main():
     if not images:
         sys.exit(f'No input images in {game}')
     cflags = [f'--target={a.target}', '-O2', '-ffp-contract=off', f'-mcpu={a.mcpu}', '-mllvm', '-disable-machine-sink',
-              '-mllvm', '-enable-misched=false', '-DRT_TSO', '-w', '-isystem', str(SDKLESS)]
+              '-mllvm', '-enable-misched=false', '-DRT_TSO', '-w', '-isysroot', str(SYSROOT)]
     if os.environ.get('BAREMETAL_LIFT_NEON_HELPERS', '1') != '0':
         cflags.append('-DRT_NEON_HELPERS')
     report_path = lift / 'build.json'
@@ -182,9 +179,8 @@ def main():
         (rt / 'rt_host.c').write_bytes((RUNTIME_SRC / 'rt_host.c').read_bytes())
         (rt / 'rt.h').write_bytes((lift / stems[0] / 'rt.h').read_bytes())
         must([CLANG] + cflags + ['-DRT_MULTI', '-I', rt, '-c', rt / 'rt_host.c', '-o', rt / 'rt_host.o'])
-        write_tbd(rt / 'libSystem.tbd', undefined([rt / 'rt_host.o']))
-        must([LLD, '-dylib', '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0', '-install_name', '@rpath/librt.dylib',
-              '-o', rt / 'librt.dylib', rt / 'rt_host.o', rt / 'libSystem.tbd'])
+        must([LLD] + LINK + ['-install_name', '@rpath/librt.dylib', '-o', rt / 'librt.dylib', rt / 'rt_host.o']
+             + stubs(rt / 'stubs', undefined([rt / 'rt_host.o'])))
         report['runtime'] = dict(bytes=(rt / 'librt.dylib').stat().st_size, code=text_size(rt / 'librt.dylib'))
         save()
 
@@ -232,13 +228,12 @@ def main():
             if missing:
                 sys.exit(f'{stem}: {len(missing)} objects are missing (compile first)')
             und = undefined(objs)
-            system = und - defined(rt / 'librt.dylib') - {s for s in und if s.startswith(('_f_', '_fb_'))}
-            write_tbd(d / 'libSystem.tbd', system)
+            # what neither the image's own objects nor the runtime define comes from the system
+            system = und - defined(rt / 'librt.dylib') - defined(*objs)
             lst = d / 'objects.txt'
             lst.write_text('\n'.join(str(o) for o in objs) + '\n')
-            rc, wall, cpu, out = run([LLD, '-dylib', '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0',
-                                      '-install_name', f'@rpath/lib{stem}.dylib', '-o', d / f'lib{stem}.dylib',
-                                      '-filelist', lst, rt / 'librt.dylib', d / 'libSystem.tbd'])
+            rc, wall, cpu, out = run([LLD] + LINK + ['-install_name', f'@rpath/lib{stem}.dylib', '-o', d / f'lib{stem}.dylib',
+                                                     '-filelist', lst, rt / 'librt.dylib'] + stubs(d / 'stubs', system))
             if rc != 0:
                 sys.exit(f'link FAILED {stem}\n{out}')
             lib = d / f'lib{stem}.dylib'
@@ -246,6 +241,21 @@ def main():
                                                          link_cpu=round(cpu, 1), objects=sum(o.stat().st_size for o in objs))
             log(f'link {stem}: {lib.stat().st_size / (1 << 20):.1f} MB ({text_size(lib) / (1 << 20):.1f} MB code), {wall:.0f} s')
             save()
+    if a.dist:
+        # The form the app bundle takes (IOS_PORT.md, shell conventions 3): one flat folder, librt.dylib and
+        # lib<stem>.dylib, install names @rpath/<file>; `tools/ios/build_ipa.py --lift <this folder>`.
+        dist = Path(a.dist).resolve()
+        for root in (game, ROOT):
+            if dist == root or root in dist.parents:
+                sys.exit('The dist directory must be outside the game folder and the repository.')
+        dist.mkdir(parents=True, exist_ok=True)
+        total = 0
+        for src in [rt / 'librt.dylib'] + [lift / stem / f'lib{stem}.dylib' for stem in stems]:
+            if not src.exists():
+                sys.exit(f'{src} is missing (link first)')
+            (dist / src.name).write_bytes(src.read_bytes())
+            total += src.stat().st_size
+        log(f'dist: {len(stems) + 1} dylibs, {total / (1 << 20):.1f} MB in {dist}')
     log('done')
 
 
