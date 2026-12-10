@@ -55,6 +55,9 @@ pub const CATEGORY_COUNT: usize = 10;
 const MIB: u64 = 1 << 20;
 /// What a phone gets when nobody chose: about half the title's own as a Series S.
 const IOS_DEFAULT: u64 = 2048 * MIB;
+/// The lowest budget at which a new story loaded on a PC (Larp, this build of the title as a Series S,
+/// 2026-12-11): 1,792 MiB loaded like the title's own 3,977 does, 1,536 MiB and 1,024 MiB never did.
+const LEAST_PROVEN: u64 = 1792 * MIB;
 
 /// The budget `BAREMETAL_STREAM_BUDGET_MIB` asks for, in bytes: a number of MiB from 256 up; `title`, `off`
 /// or 0 for the title's own; unset is 2,048 MiB on iOS and the title's own elsewhere.
@@ -77,10 +80,18 @@ fn asked() -> Option<u64> {
     static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let raw = baremetal_core::switches::STREAM_BUDGET_MIB.var().ok();
-        parse(raw.as_deref(), cfg!(target_os = "ios")).unwrap_or_else(|why| {
+        let asked = parse(raw.as_deref(), cfg!(target_os = "ios")).unwrap_or_else(|why| {
             tracing::warn!("{why}");
             None
-        })
+        });
+        if let Some(low) = asked.filter(|&a| a < LEAST_PROVEN) {
+            tracing::warn!(
+                "BAREMETAL_STREAM_BUDGET_MIB={}: under {} MiB a new story's load did not end on a PC (the title is refused its own requests without end); used as asked",
+                low / MIB,
+                LEAST_PROVEN / MIB
+            );
+        }
+        asked
     })
 }
 
