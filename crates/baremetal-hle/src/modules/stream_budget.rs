@@ -89,6 +89,21 @@ pub fn lowered(own: u64, asked: u64, categories: [u64; CATEGORY_COUNT]) -> Optio
     Some((asked, scaled))
 }
 
+/// The least image these offsets fit in.
+const IMAGE_LEAST: usize = BUDGET + 8;
+
+/// Whether the image of `len` bytes at `base` is the build these offsets are of.
+///
+/// # Safety
+/// `len` bytes at `base` are readable.
+unsafe fn known_build(base: usize, len: usize) -> bool {
+    len >= IMAGE_LEAST && {
+        // SAFETY: inside the image (checked above), whose code bytes are only ever read.
+        let there = unsafe { std::slice::from_raw_parts((base + SETTER) as *const u8, SETTER_BYTES.len()) };
+        there == SETTER_BYTES
+    }
+}
+
 /// The main image's base if it is the build these offsets are of. `None` until the image is mapped;
 /// `Some(None)` for another build.
 fn title() -> Option<Option<usize>> {
@@ -97,22 +112,16 @@ fn title() -> Option<Option<usize>> {
         return Some(*known);
     }
     let base = crate::runtime::main_image()?;
-    let inside = |at: usize, len: usize| {
-        let image = baremetal_loader::native::seh::unwind::image_base_of;
-        image(base + at) == Some(base) && image(base + at + len - 1) == Some(base)
-    };
-    let known = inside(SETTER, SETTER_BYTES.len()) && inside(BUDGET, 8) && inside(PEAK, 8) && inside(USED, 8 + 8 * CATEGORY_COUNT) && {
-        // SAFETY: inside the mapped image (checked above), whose code bytes are only ever read.
-        let there = unsafe { std::slice::from_raw_parts((base + SETTER) as *const u8, SETTER_BYTES.len()) };
-        there == SETTER_BYTES
-    };
+    let image = baremetal_loader::native::seh::unwind::image_base_of;
+    // SAFETY: the mapped image holds both ends of what is read (asked of the loader's tables).
+    let known = image(base + SETTER) == Some(base) && image(base + IMAGE_LEAST - 1) == Some(base) && unsafe { known_build(base, IMAGE_LEAST) };
     Some(*TITLE.get_or_init(|| known.then_some(base)))
 }
 
 /// The title's eight bytes at image offset `at`.
 ///
 /// # Safety
-/// `base` is the mapped image [`title`] checked.
+/// `base` is a mapped image of the known build.
 unsafe fn word(base: usize, at: usize) -> *mut u64 {
     (base + at) as *mut u64
 }
@@ -123,6 +132,45 @@ pub fn figures() -> Option<[u64; 3]> {
     let base = title()??;
     // SAFETY: the title's own words in its mapped image, read as it reads them.
     Some([USED, BUDGET, PEAK].map(|at| unsafe { word(base, at).read_volatile() }))
+}
+
+/// What [`lower_in`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum Lowering {
+    /// The title has not set its budgets yet.
+    NotSet,
+    /// The budget asked for is not below the title's.
+    Stays { own: u64 },
+    Lowered { own: u64, budget: u64, from: [u64; CATEGORY_COUNT], to: [u64; CATEGORY_COUNT] },
+}
+
+/// Puts `asked` in place of the title's pool budget in the image at `base`, the category budgets in
+/// its ratio.
+///
+/// # Safety
+/// `base` is a mapped image of the known build, writable at the budgets, and nothing reads them
+/// meanwhile: the title's init thread set them just before it asked for its pager's pool, and nothing
+/// reads them before the pager's first hand-out.
+unsafe fn lower_in(base: usize, asked: u64) -> Lowering {
+    // SAFETY: the caller's promise.
+    unsafe {
+        let own = word(base, BUDGET).read_volatile();
+        if own == 0 {
+            return Lowering::NotSet;
+        }
+        let mut from = [0u64; CATEGORY_COUNT];
+        for (i, c) in from.iter_mut().enumerate() {
+            *c = word(base, CATEGORIES + i * 8).read_volatile();
+        }
+        let Some((budget, to)) = lowered(own, asked, from) else {
+            return Lowering::Stays { own };
+        };
+        for (i, c) in to.iter().enumerate() {
+            word(base, CATEGORIES + i * 8).write_volatile(*c);
+        }
+        word(base, BUDGET).write_volatile(budget);
+        Lowering::Lowered { own, budget, from, to }
+    }
 }
 
 /// The title asked the host for a page pool of `size` bytes: lowers its budgets if they are set and not
@@ -153,41 +201,28 @@ pub(crate) fn pool_asked(size: usize) {
         }
         Some(Some(base)) => base,
     };
-    // SAFETY: the title's own words in its mapped image. Its init thread set them just before it asked
-    // for this pool and nothing reads them before the pager's first hand-out.
-    unsafe {
-        let own = word(base, BUDGET).read_volatile();
-        if own == 0 {
-            // Not set yet: a pool of the title's start.
-            return;
-        }
-        SETTLED.store(true, Ordering::Relaxed);
-        let mut categories = [0u64; CATEGORY_COUNT];
-        for (i, c) in categories.iter_mut().enumerate() {
-            *c = word(base, CATEGORIES + i * 8).read_volatile();
-        }
-        let Some((budget, scaled)) = lowered(own, asked, categories) else {
-            tracing::warn!(
-                asked_mib = asked / MIB,
-                title_mib = own / MIB,
-                "streamed memory: the budget asked for is not below the title's, which stays"
+    // SAFETY: the known build's mapped image; this is the first pool asked for since the title set its
+    // budgets (a pool of the title's start finds them unset and changes nothing).
+    match unsafe { lower_in(base, asked) } {
+        Lowering::NotSet => return,
+        Lowering::Stays { own } => tracing::warn!(
+            asked_mib = asked / MIB,
+            title_mib = own / MIB,
+            "streamed memory: the budget asked for is not below the title's, which stays"
+        ),
+        Lowering::Lowered { own, budget, from, to } => {
+            let mib = |all: &[u64]| all.iter().map(|c| (c / MIB).to_string()).collect::<Vec<_>>().join(", ");
+            tracing::info!(
+                "streamed memory: the title's pool budget lowered from {} MiB to {} MiB (BAREMETAL_STREAM_BUDGET_MIB; title = the title's own), its category budgets from {} MiB to {} MiB; the pool asked for now is {} MiB",
+                own / MIB,
+                budget / MIB,
+                mib(&from),
+                mib(&to),
+                size as u64 / MIB,
             );
-            return;
-        };
-        for (i, c) in scaled.iter().enumerate() {
-            word(base, CATEGORIES + i * 8).write_volatile(*c);
         }
-        word(base, BUDGET).write_volatile(budget);
-        let mib = |all: &[u64]| all.iter().map(|c| (c / MIB).to_string()).collect::<Vec<_>>().join(", ");
-        tracing::info!(
-            "streamed memory: the title's pool budget lowered from {} MiB to {} MiB (BAREMETAL_STREAM_BUDGET_MIB; title = the title's own), its category budgets from {} MiB to {} MiB; the pool asked for now is {} MiB",
-            own / MIB,
-            budget / MIB,
-            mib(&categories),
-            mib(&scaled),
-            size as u64 / MIB,
-        );
     }
+    SETTLED.store(true, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -214,6 +249,55 @@ mod tests {
         }
         assert_eq!(categories[0] / MIB, 529);
         assert_eq!(categories[9], 0);
+    }
+
+    /// An image as large as the title's, zero but for what is put in it.
+    fn image() -> Vec<u8> {
+        let mut image = vec![0u8; IMAGE_LEAST];
+        image[SETTER..SETTER + SETTER_BYTES.len()].copy_from_slice(&SETTER_BYTES);
+        image
+    }
+
+    fn put(image: &mut [u8], at: usize, value: u64) {
+        image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn get(image: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(image[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn the_budgets_are_lowered_in_the_known_build_once_the_title_has_set_them() {
+        let mut image = image();
+        let base = image.as_mut_ptr() as usize;
+        // SAFETY: a buffer of the image's size that nothing else reads.
+        unsafe {
+            assert!(known_build(base, image.len()));
+            assert!(!known_build(base, image.len() - 1));
+            assert_eq!(lower_in(base, 2048 * MIB), Lowering::NotSet);
+        }
+        put(&mut image, BUDGET, 3977 * MIB);
+        for (i, c) in SERIES_S.iter().enumerate() {
+            put(&mut image, CATEGORIES + 8 * i, *c);
+        }
+        put(&mut image, USED, 7 * MIB);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(lower_in(base, 4096 * MIB), Lowering::Stays { own: 3977 * MIB });
+            assert_eq!(get(&image, BUDGET), 3977 * MIB);
+            let Lowering::Lowered { own, budget, from, to } = lower_in(base, 2048 * MIB) else { panic!("not lowered") };
+            assert_eq!((own, budget, from), (3977 * MIB, 2048 * MIB, SERIES_S));
+            assert_eq!(get(&image, BUDGET), 2048 * MIB);
+            for (i, c) in to.iter().enumerate() {
+                assert_eq!(get(&image, CATEGORIES + 8 * i), *c);
+            }
+            assert_eq!(get(&image, CATEGORIES) / MIB, 529);
+        }
+        // The use beside the categories is the title's to count.
+        assert_eq!(get(&image, USED), 7 * MIB);
+        image[SETTER] ^= 1;
+        // SAFETY: as above.
+        assert!(!unsafe { known_build(base, image.len()) });
     }
 
     #[test]
