@@ -7,12 +7,16 @@
 //! cargo run --release -p baremetal-metal --example prebake -- <containers> --converter <library> --out <cache folder>
 //!     [--family 1010] [--ios 26] [--id TEXT] [-j N] [--limit N] [--dual]
 //! cargo run --release -p baremetal-metal --example prebake -- --misses <cache folder> --converter <library>
+//! cargo run --release -p baremetal-metal --example prebake -- --dxil <folder> --converter <library> --out <cache folder>
 //! ```
 //!
 //! `<containers>`: a folder of `.bin` files, one console container each (a shader corpus dump),
 //! or one file of containers, each behind its 32-bit length, after an 8-byte tag. `--misses`:
 //! the conversions a phone asked for and did not find (`<cache folder>/missing`, written by
 //! `prebuilt::note_miss`); each is converted into the same folder as the phone described it.
+//! `--dxil`: a folder of DXIL containers that need no translation (the GPU tests' fixtures,
+//! `tests/fixtures`): each is converted with no root layout, and those named `*_ms*` and `*_as`
+//! also as the mesh and amplification programs the mesh tests ask for.
 //! `--converter`: Apple's library (`metalirconverter.dll` of Metal Shader Converter for Windows,
 //! `libmetalirconverter.dylib` on a Mac). `--dual`: pixel shaders are also converted for
 //! dual-source blending. Prints counts and refusal messages only.
@@ -151,7 +155,7 @@ mod run {
             std::process::exit(2)
         };
         let mut args = std::env::args().skip(1);
-        let (mut input, mut converter, mut out, mut misses) = (None, None, None, None);
+        let (mut input, mut converter, mut out, mut misses, mut dxil) = (None, None, None, None, None);
         let (mut family, mut ios, mut jobs, mut limit, mut dual) = (1010u32, 26u32, 4usize, usize::MAX, false);
         let mut id = "Metal Shader Converter 4.0.3 for Windows, prebaked".to_owned();
         while let Some(a) = args.next() {
@@ -160,6 +164,7 @@ mod run {
                 "--converter" => converter = Some(value()),
                 "--out" => out = Some(PathBuf::from(value())),
                 "--misses" => misses = Some(PathBuf::from(value())),
+                "--dxil" => dxil = Some(PathBuf::from(value())),
                 "--family" => family = value().parse().unwrap_or_else(|_| usage()),
                 "--ios" => ios = value().parse().unwrap_or_else(|_| usage()),
                 "--id" => id = value(),
@@ -206,6 +211,42 @@ mod run {
             for (why, n) in failed.into_inner().unwrap() {
                 println!("  failed {n}: {why}");
             }
+            return;
+        }
+
+        // DXIL that needs no translation: plain, and the mesh tests' programs with their reflection.
+        if let Some(folder) = dxil {
+            let out = out.unwrap_or_else(|| usage());
+            std::fs::create_dir_all(&out).expect("the cache folder");
+            let msc = Msc::open_for_ios(&converter, &id, family, ios).unwrap_or_else(|e| panic!("{e}"));
+            baremetal_metal::disk::use_dir(out.clone());
+            Manifest { id: id.clone(), family, ios, options: String::new() }.write(&out).expect("the manifest");
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&folder)
+                .expect("the folder of DXIL")
+                .filter_map(|e| Some(e.ok()?.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "dxil"))
+                .collect();
+            files.sort();
+            let (mut made, mut failed) = (0, 0);
+            for file in &files {
+                let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let bytes = std::fs::read(file).expect("a DXIL file");
+                let mut results = vec![("plain", msc.convert_with(&bytes, None, None, false).map(drop).map_err(|e| e.to_string()))];
+                let amplification = stem.ends_with("_as");
+                if amplification || stem.ends_with("_ms") || stem.contains("_ms_") {
+                    results.push(("mesh", msc.convert_mesh_with(&bytes, None, amplification).map(drop).map_err(|e| e.to_string())));
+                }
+                for (form, result) in results {
+                    match result {
+                        Ok(()) => made += 1,
+                        Err(e) => {
+                            failed += 1;
+                            println!("  {stem} ({form}): {}", reason(&e));
+                        }
+                    }
+                }
+            }
+            println!("{} DXIL files: {made} conversions made, {failed} failed", files.len());
             return;
         }
 
