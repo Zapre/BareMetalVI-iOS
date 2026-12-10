@@ -360,7 +360,7 @@ pub mod arm64 {
             if !raw {
                 tracing::warn!(
                     address = format_args!("{address:#x}"),
-                    function = abi::symbol_at(address).as_deref().unwrap_or("?"),
+                    function = abi::symbol_at(address).as_deref().unwrap_or(if address == 0 { "none: a null function pointer was handed to the title" } else { "?" }),
                     "host function with no signature: lifted code calls it with integer arguments only"
                 );
             }
@@ -523,7 +523,17 @@ pub mod arm64 {
     pub fn host_callbacks(targets: &[(usize, bool)]) -> std::io::Result<Vec<usize>> {
         targets
             .iter()
-            .map(|&(target, _)| {
+            .enumerate()
+            .map(|(i, &(target, _))| {
+                if target == 0 {
+                    let named = targets.iter().find(|(t, _)| *t != 0).and_then(|&(t, _)| abi::symbol_at(t));
+                    tracing::warn!(
+                        index = i,
+                        of = targets.len(),
+                        beside = named.as_deref().unwrap_or("?"),
+                        "a host callback list has an empty entry: the title would call address 0 through it"
+                    );
+                }
                 stub_for(target)
                     .ok_or_else(|| std::io::Error::other("no import thunk for a method"))
             })
@@ -570,6 +580,21 @@ pub mod arm64 {
         for i in 0..len {
             // SAFETY: slot `i` of a table of `len`.
             let method = unsafe { raw.add(i).read() } as usize;
+            if method == 0 {
+                // A slot nobody filled: a thunk to address 0 would jump there. The title gets E_NOTIMPL and a log
+                // line if it ever calls it, and this says which table has the hole.
+                // SAFETY: slot 0 of the same table.
+                let first = unsafe { raw.read() } as usize;
+                tracing::warn!(
+                    table = format_args!("{:#x}", raw as usize),
+                    slot = i,
+                    slots = len,
+                    first_method = abi::symbol_at(first).as_deref().unwrap_or("?"),
+                    "a method table has an empty slot: calls to it answer E_NOTIMPL"
+                );
+                copy.push(spare);
+                continue;
+            }
             copy.push(stub_for(method)?);
         }
         copy.resize(len + SPARE_SLOTS, spare);

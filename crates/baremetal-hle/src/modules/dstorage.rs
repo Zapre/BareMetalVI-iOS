@@ -400,15 +400,33 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let pending = status_result(this, index) == E_PENDING;
+    // Debugging: a request polled this long may be stuck; say where its queue's requests are. The title polls
+    // without sleeping (millions of calls a second on a phone), so the warning comes at 5,000 polls and then each
+    // time the count has doubled, and the end of a wait that was warned about is logged: a status that never flips
+    // shows as warnings with no such line after them.
+    static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WARN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(FIRST_PENDING_WARNING);
     if pending {
-        // Debugging: a request polled this long is stuck; say where its queue's requests are.
-        static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(5000) {
+        if n >= WARN_AT.load(Ordering::Relaxed) && WARN_AT.fetch_max(pending_warning_after(n), Ordering::Relaxed) <= n {
             log_pending(this, index, n);
+        }
+    } else {
+        let polls = POLLS.swap(0, Ordering::Relaxed);
+        if polls >= FIRST_PENDING_WARNING {
+            WARN_AT.store(FIRST_PENDING_WARNING, Ordering::Relaxed);
+            tracing::info!(array = ?this, index, polls, "dstorage: the status entry that was pending is complete");
         }
     }
     !pending
+}
+
+/// Pending polls before the first warning.
+const FIRST_PENDING_WARNING: u64 = 5000;
+
+/// The poll count at which the warning after the one at `polls` is due: twice as many.
+fn pending_warning_after(polls: u64) -> u64 {
+    polls.saturating_mul(2)
 }
 
 /// Logs the state of every lane (the scheduler's queue) for a status entry still pending.
@@ -758,6 +776,7 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        baremetal_core::progress::tick();
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
