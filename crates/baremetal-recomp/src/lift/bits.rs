@@ -88,7 +88,9 @@ impl L<'_> {
                 let setax = match bits {
                     8 => "r0 = (r0 & ~0xffull) | old;".to_string(),
                     16 => "r0 = (r0 & ~0xffffull) | old;".to_string(),
-                    _ => "r0 = old;".to_string(),
+                    // Only a failed compare loads the accumulator: a 32-bit cmpxchg that succeeds leaves the upper
+                    // half of rax alone (real CPUs; Rosetta 2 zero-extends it, which hid this from the Mac tests).
+                    _ => "if (!ok) r0 = old;".to_string(),
                 };
                 self.emit(&format!(
                     "{{ {p} {t} exp = {ax}; {t} want = ({t})({src}); int ok = __atomic_compare_exchange_n(p, &exp, want, 0, {SC}, {SC}); u64 old = exp; u64 a = {ax}; u64 r = (a - old) & {mk}; {setax} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = old; F.r = r; F.c = 0; }}"
@@ -247,11 +249,13 @@ impl L<'_> {
             M::Cmpxchg if i.op0_kind() == OpKind::Register => {
                 let (_, bits) = Self::ity(i)?;
                 let (d, s) = (self.rd(i, 0, bits)?, self.rd(i, 1, bits)?);
+                // Equal: the destination takes the source and the accumulator is not written. Different: the
+                // accumulator takes the destination, which is not written. With 32-bit operands the register
+                // that is not written keeps its upper half (measured on a real CPU; Rosetta 2 zero-extends both).
                 let (wd, wa) = (self.wr(i, 0, &s)?, self.wr_ax(bits)?);
-                let wd2 = self.wr(i, 0, "d")?;
                 let mk = mask(bits);
                 self.emit(&format!(
-                    "{{ u64 a = r0 & {mk}; u64 d = {d}; u64 r = (a - d) & {mk}; u64 old = d; {wa} if (a == d) {{ {wd} }} else {{ {wd2} }} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = d; F.r = r; F.c = 0; }}"
+                    "{{ u64 a = r0 & {mk}; u64 d = {d}; u64 r = (a - d) & {mk}; u64 old = d; if (a == d) {{ {wd} }} else {{ {wa} }} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = d; F.r = r; F.c = 0; }}"
                 ));
             }
             M::Xadd => {
