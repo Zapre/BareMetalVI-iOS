@@ -469,6 +469,13 @@ fn checks(layer: *mut AnyObject) -> bool {
         logln!("RESULT GPU tests: {passed} passed, {tests_failed} failed");
         failed += tests_failed;
         failed += crate::memcheck::run();
+        // Whether Metal works in file-backed memory without copying, and what that costs.
+        logln!("--- GPU buffers over a file (baremetal_metal::device_report::file_backed) ---");
+        for line in
+            baremetal_metal::device_report::file_backed(&crate::data::documents(), 64).lines()
+        {
+            logln!("{line}");
+        }
     }
     let (_, lift_failed) = crate::lift::run();
     failed += lift_failed;
@@ -482,6 +489,9 @@ fn checks(layer: *mut AnyObject) -> bool {
         && !crate::lift::call_lifted_function()
     {
         failed += 1;
+    }
+    if !booted {
+        failed += crate::lift::bench();
     }
     let autoboot = crate::data::documents().join("autoboot").exists();
     let outcome = if failed == 0 {

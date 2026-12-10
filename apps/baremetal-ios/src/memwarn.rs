@@ -7,8 +7,7 @@
 //! wired memory are logged before and after.
 //!
 //! An entry is `fn() -> String`. It may be called from any thread while the title runs, any
-//! number of times, and should not wait long for a lock the title holds (try the lock, or give
-//! up after a moment, and say so in its line). The GPU and system owners' entries go in `ENTRIES`.
+//! number of times, and should not wait long for a lock the title holds.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -18,8 +17,21 @@ use crate::logln;
 
 type Entry = (&'static str, fn() -> String);
 
-/// Who gives memory back, in this order.
-const ENTRIES: &[Entry] = &[("malloc zones", malloc_relief)];
+/// Who gives memory back, in this order. Both return at once and do their work elsewhere: the GPU
+/// host at its next submission (one `memory pressure (...): gave up ...` line), the system layer
+/// on a thread of its own (one `memory warning:` line; it also asks the allocator for its free
+/// memory, so the app does not).
+const ENTRIES: &[Entry] = &[("GPU host", gpu_host), ("system layer", system_layer)];
+
+fn gpu_host() -> String {
+    baremetal_metal::pressure::system_warning();
+    "told; it gives up what it can make again at its next submission".to_owned()
+}
+
+fn system_layer() -> String {
+    baremetal_hle::launch::memory_warning();
+    "told; it empties its caches and moves pool pages out on a thread of its own".to_owned()
+}
 
 /// Warnings not yet acted on.
 static PENDING: (Mutex<u32>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -29,22 +41,11 @@ static SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static REPORTED: AtomicUsize = AtomicUsize::new(0);
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// Warnings closer together than this are answered once.
-const APART: Duration = Duration::from_secs(2);
+/// How long after passing a warning on the figures are read again; warnings in between are
+/// answered together.
+const SETTLE: Duration = Duration::from_secs(3);
 /// An entry that has not come back after this long is named in the log.
 const SLOW_MS: u64 = 5000;
-
-unsafe extern "C" {
-    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-}
-
-/// Asks every malloc zone to hand its unused pages back to the system.
-fn malloc_relief() -> String {
-    // SAFETY: a null zone means all zones, a goal of 0 means as much as possible; the call takes
-    // each zone's own lock for a moment and may be made from any thread.
-    let bytes = unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
-    format!("{} MB of unused heap pages handed back", bytes >> 20)
-}
 
 fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -95,9 +96,11 @@ pub fn start() {
                         started.elapsed().as_millis()
                     );
                 }
+                // The entries only pass the word on: give the work a moment before measuring.
+                std::thread::sleep(SETTLE);
                 let after = figures();
                 logln!(
-                    "memory warning: answer {round} to {warnings} warning(s): footprint {} -> {} MB, left {} -> {} MB, phone wired {} -> {} MB",
+                    "memory warning: answer {round} to {warnings} warning(s), 3 s on: footprint {} -> {} MB, left {} -> {} MB, phone wired {} -> {} MB",
                     before.0,
                     after.0,
                     before.1,
@@ -105,7 +108,6 @@ pub fn start() {
                     before.2,
                     after.2
                 );
-                std::thread::sleep(APART);
             }
         });
     if spawned.is_err() {

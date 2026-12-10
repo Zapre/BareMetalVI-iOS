@@ -2,7 +2,7 @@
 r"""Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMetal.ipa.
 
     python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [-j N]
-                                  [--lift DIR] [--data NAME=DIR ...] [--blob-mb N]
+                                  [--lift DIR ...] [--data NAME=DIR ...] [--blob-mb N]
                                   [--link-key FILE] [--server HOST[:PORT]] [--server-fallback ADDRESS]
 
 1. cargo builds `baremetal-ios` for aarch64-apple-ios as a static library (tools/ios/ios_env.py sets
@@ -202,7 +202,8 @@ def main():
     ap.add_argument("--out", type=Path, default=REPO / "target" / "ios", help="work and output folder")
     ap.add_argument("--target-dir", type=Path, default=None, help="cargo target dir (default: cargo's own)")
     ap.add_argument("--features", default="", help="cargo features of baremetal-ios")
-    ap.add_argument("--lift", type=Path, default=None, help="folder of lifted dylibs to put in Frameworks/ (never in the repo)")
+    ap.add_argument("--lift", type=Path, action="append", default=[],
+                    help="folder of lifted dylibs to put in Frameworks/ (never in the repo); may be given more than once")
     ap.add_argument("--data", action="append", default=[], metavar="NAME=DIR",
                     help="ship DIR as data/NAME in the bundle; the app copies it to Documents/NAME (repeatable, merges)")
     ap.add_argument("--blob-mb", type=int, default=0, help="add Frameworks/libblob.dylib: this many MiB of generated code")
@@ -279,7 +280,9 @@ def main():
     (app / "AppIcon60x60@3x.png").write_bytes(png(180))
     if a.lift:
         unsigned = []
-        for dylib in lifted_dylibs(a.lift):
+        for dylib in [d for folder in a.lift for d in lifted_dylibs(folder)]:
+            if (app / "Frameworks" / dylib.name).exists():
+                sys.exit(f"--lift: {dylib.name} is in two of the folders")
             shutil.copy2(dylib, app / "Frameworks" / dylib.name)
             print(f"  + Frameworks/{dylib.name} ({dylib.stat().st_size / 1e6:.1f} MB)")
             if not has_signature_slot(env, dylib):

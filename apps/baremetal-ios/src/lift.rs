@@ -46,6 +46,32 @@ fn open(path: &Path, mode: i32) -> Result<*mut c_void, String> {
 #[path = "../../../tools/lift-win/check/lift_check.rs"]
 mod check;
 
+/// The lifter's bench (`tools/lift-win/bench/lift_bench.rs`): 829 functions of the title in each
+/// `libbench_*.dylib` of the bundle, compared with x86-64 results and timed.
+#[rustfmt::skip] // the lifter owner's file: formatted there, not from here
+#[path = "../../../tools/lift-win/bench/lift_bench.rs"]
+mod lift_bench;
+
+/// Runs the lift bench if its libraries are in the bundle. Returns the number of variants with a
+/// mismatch or a load error. A fault inside lifted code ends the app: this is the last check.
+pub fn bench() -> u32 {
+    let dir = crate::data::frameworks();
+    let present = std::fs::read_dir(&dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("libbench_"))
+    });
+    if !present {
+        return 0;
+    }
+    logln!(
+        "--- lift bench (the lifter's variants against x86-64 results; a fault here ends the app) ---"
+    );
+    let bad = lift_bench::run_all(&dir, &mut |line| logln!("{line}"));
+    logln!("RESULT lift bench: {bad} variants with a mismatch or a load error");
+    bad as u32
+}
+
 /// Calls one lifted function through the runtime. It registers a stand-in image with the runtime,
 /// and the first image registered is the main one, so a title cannot be started in the same
 /// process afterwards: the app runs this only when a boot is not possible anyway.
@@ -75,6 +101,11 @@ pub fn run() -> (u32, u32) {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|e| e == "dylib"))
+                // The bench's libraries carry their own runtime and are run by `bench`.
+                .filter(|p| {
+                    !p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("libbench_"))
+                })
                 .collect()
         })
         .unwrap_or_default();
