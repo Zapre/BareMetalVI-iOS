@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMetal.ipa.
 
-    python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [--lift DIR] [-j N]
+    python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [-j N]
+                                  [--lift DIR] [--data NAME=DIR ...] [--blob-mb N]
 
 1. cargo builds `baremetal-ios` for aarch64-apple-ios as a static library (tools/ios/ios_env.py sets
    the compiler, archiver and header root).
@@ -9,8 +10,13 @@
    app imports from the system. tools/ios/link_stubs.py turns that list into .tbd stubs.
 3. ld64.lld links again, strictly, against the stubs: the app executable, with the linker's ad-hoc
    signature (a re-signer replaces it).
-4. Payload/BareMetal.app is assembled (Info.plist, icons, Frameworks/*.dylib from --lift) and zipped
-   with Unix permissions.
+4. Payload/BareMetal.app is assembled and zipped with Unix permissions: Info.plist, icons,
+   Frameworks/*.dylib from --lift (lifted title code: a flat folder, or one folder per image as the
+   lift leaves them), data/NAME/ from each --data NAME=DIR (the app copies it to Documents/NAME at
+   first launch; the same NAME may be given twice to merge folders), and with --blob-mb a generated
+   code library of that size (NOPs) for the "does the phone take an image this large" check.
+Lifted code, packs and shader libraries are game-derived: an .ipa that holds them is for the
+owner's phone only and never goes anywhere else.
 The result is unsigned: sign it with the owner's signing service, or locally with zsign (README).
 """
 import argparse
@@ -112,6 +118,43 @@ def info_plist(build_id: str) -> dict:
     }
 
 
+MIB_INSNS = 1024 * 1024 // 4
+
+
+def write_blob(env, work: Path, out: Path, mib: int, stubs: Path):
+    """A dylib of `mib` MiB of NOPs with a function at every MiB that returns its index."""
+    exe = ".exe" if sys.platform == "win32" else ""
+    src = work / "blob.s"
+    lines = ["\t.section __TEXT,__text,regular,pure_instructions", "\t.globl _blob_start", "\t.globl _blob_end",
+             "\t.p2align 14", "_blob_start:"]
+    for i in range(mib):
+        lines += [f"\tmov w0, #{i}", "\tret", f"\t.fill {MIB_INSNS - 2}, 4, 0xd503201f"]
+    lines += ["_blob_end:", "\tret", ""]
+    src.write_text("\n".join(lines), newline="\n")
+    run([ios_env.llvm_bin() / f"clang{exe}", f"--target=arm64-apple-ios{MIN_OS}", "-c", src, "-o", work / "blob.o"], env=env)
+    lld(env, ["-adhoc_codesign", "-headerpad", "0x4000", "-dylib", "-install_name", "@rpath/libblob.dylib",
+              "-o", out.name, work / "blob.o", stubs / "libSystem.tbd"], cwd=out.parent)
+    (work / "blob.o").unlink()
+    src.unlink()
+
+
+def lifted_dylibs(lift: Path):
+    """The dylibs of a lift folder: flat (`--dist`), or `rt/librt.dylib` and `<stem>/lib<stem>.dylib`."""
+    found = sorted(lift.glob("*.dylib")) + sorted(lift.glob("*/lib*.dylib"))
+    names = [p.name for p in found]
+    dup = {n for n in names if names.count(n) > 1}
+    if dup:
+        sys.exit(f"--lift: the same dylib twice in {lift}: {sorted(dup)}")
+    return found
+
+
+def has_signature_slot(env, dylib: Path) -> bool:
+    exe = ".exe" if sys.platform == "win32" else ""
+    out = subprocess.run([str(ios_env.rust_llvm_tools() / f"llvm-objdump{exe}"), "--macho", "--private-headers", str(dylib)],
+                         check=True, capture_output=True, text=True, env=env).stdout
+    return "LC_CODE_SIGNATURE" in out
+
+
 def write_ipa(payload: Path, ipa: Path):
     """Zip Payload/ with Unix modes (NTFS has none): 0755 for directories and Mach-O files."""
     def is_macho(p: Path):
@@ -146,7 +189,10 @@ def main():
     ap.add_argument("--out", type=Path, default=REPO / "target" / "ios", help="work and output folder")
     ap.add_argument("--target-dir", type=Path, default=None, help="cargo target dir (default: cargo's own)")
     ap.add_argument("--features", default="", help="cargo features of baremetal-ios")
-    ap.add_argument("--lift", type=Path, default=None, help="folder of lifted *.dylib to put in Frameworks/ (never in the repo)")
+    ap.add_argument("--lift", type=Path, default=None, help="folder of lifted dylibs to put in Frameworks/ (never in the repo)")
+    ap.add_argument("--data", action="append", default=[], metavar="NAME=DIR",
+                    help="ship DIR as data/NAME in the bundle; the app copies it to Documents/NAME (repeatable, merges)")
+    ap.add_argument("--blob-mb", type=int, default=0, help="add Frameworks/libblob.dylib: this many MiB of generated code")
     ap.add_argument("-j", type=int, default=4)
     a = ap.parse_args()
     env = ios_env.env()
@@ -195,17 +241,42 @@ def main():
     (app / "AppIcon60x60@2x.png").write_bytes(png(120))
     (app / "AppIcon60x60@3x.png").write_bytes(png(180))
     if a.lift:
-        for dylib in sorted(a.lift.glob("*.dylib")):
+        unsigned = []
+        for dylib in lifted_dylibs(a.lift):
             shutil.copy2(dylib, app / "Frameworks" / dylib.name)
             print(f"  + Frameworks/{dylib.name} ({dylib.stat().st_size / 1e6:.1f} MB)")
+            if not has_signature_slot(env, dylib):
+                unsigned.append(dylib.name)
+        if unsigned:
+            print(f"  note: {len(unsigned)} lifted dylibs have no code signature slot (link them with -adhoc_codesign);"
+                  " re-signers add one, but a slot is what the tested bundles had")
+    if a.blob_mb:
+        write_blob(env, work, app / "Frameworks" / "libblob.dylib", a.blob_mb, work / "stubs")
+        print(f"  + Frameworks/libblob.dylib ({a.blob_mb} MiB of generated code)")
     if not any((app / "Frameworks").iterdir()):
         (app / "Frameworks").rmdir()
+    for item in a.data:
+        name, _, src = item.partition("=")
+        src = Path(src)
+        if not name or not src.is_dir():
+            sys.exit(f"--data {item}: expected NAME=DIR with DIR an existing folder")
+        count = size = 0
+        for f in sorted(src.rglob("*")):
+            if f.is_file():
+                target = app / "data" / name / f.relative_to(src)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, target)
+                count, size = count + 1, size + f.stat().st_size
+        print(f"  + data/{name}: {count} files, {size / 1e6:.1f} MB from {src}")
 
     ipa = work / f"{APP_NAME}.ipa"
     write_ipa(app.parent, ipa)
     with zipfile.ZipFile(ipa) as z:
-        for i in z.infolist():
-            print(f"  {i.external_attr >> 16:o} {i.file_size:>11,} {i.filename}")
+        infos = z.infolist()
+        for i in infos:
+            if len(infos) <= 60 or i.filename.count("/") <= 3 and not i.filename.startswith(f"Payload/{APP_NAME}.app/data/"):
+                print(f"  {i.external_attr >> 16:o} {i.file_size:>13,} {i.filename}")
+        print(f"  {len(infos)} entries, {sum(i.file_size for i in infos) / 1e6:.1f} MB unpacked")
     print(f"done: {ipa} ({ipa.stat().st_size / 1e6:.2f} MB, build {build_id})")
 
 

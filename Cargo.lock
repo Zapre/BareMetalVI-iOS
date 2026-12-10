@@ -177,7 +177,10 @@ name = "baremetal-ios"
 version = "0.1.0"
 dependencies = [
  "baremetal-core",
+ "baremetal-hle",
  "baremetal-metal",
+ "baremetal-platform",
+ "libc",
  "objc2",
  "objc2-foundation",
  "tracing",

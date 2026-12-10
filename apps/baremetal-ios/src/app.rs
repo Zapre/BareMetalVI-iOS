@@ -30,6 +30,9 @@ static TEXT_VIEW: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 static ROOT_CONTROLLER: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 static METAL_VIEW: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 static STARTED: AtomicBool = AtomicBool::new(false);
+static LAST_RUN_UNFINISHED: AtomicBool = AtomicBool::new(false);
+/// A title was started in this process (it can be started once).
+static BOOTED: AtomicBool = AtomicBool::new(false);
 
 /// The app's entry point (the static library is linked as the executable by tools/ios).
 ///
@@ -37,6 +40,9 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// Called once by dyld on the main thread with the process arguments.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
+    // Settings before anything else: the runtime reads its switches from the environment, and the
+    // environment may only be changed while this is the only thread.
+    let settings = crate::data::apply_environment();
     crate::log::open();
     logln!(" ");
     logln!(
@@ -47,6 +53,21 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
     );
+    for line in &settings {
+        logln!("{line}");
+    }
+    match crate::log::take_unfinished_stage() {
+        Some(stage) => {
+            logln!(
+                "LAST RUN: the app went away during '{stage}' without finishing it (killed by iOS, crashed, or closed)."
+            );
+            logln!(
+                "LAST RUN: the lines above this start are its last words. Nothing starts by itself now."
+            );
+            LAST_RUN_UNFINISHED.store(true, Ordering::SeqCst);
+        }
+        None => logln!("last run: ended in order (or this is the first)"),
+    }
     register_classes();
     autoreleasepool(|_| {
         let delegate = NSString::from_str("BMAppDelegate");
@@ -140,8 +161,21 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         let _: () = msg_send![root, setBackgroundColor: background];
         let guide: *mut AnyObject = msg_send![root, safeAreaLayoutGuide];
 
-        let share = button("Share log", target, sel!(shareLog:));
-        let rerun = button("Run checks", target, sel!(runChecks:));
+        let stages = stack(&[
+            button("Checks", target, sel!(runChecks:)),
+            button("Boot", target, sel!(boot:)),
+            button("Share log", target, sel!(shareLog:)),
+            button("Share zip", target, sel!(shareZip:)),
+        ]);
+        // Live keys for the title until controllers are wired (the pad's A is Enter, B is Esc).
+        let keys = stack(&[
+            button("Up", target, sel!(keyPress:)),
+            button("Down", target, sel!(keyPress:)),
+            button("Left", target, sel!(keyPress:)),
+            button("Right", target, sel!(keyPress:)),
+            button("Enter", target, sel!(keyPress:)),
+            button("Esc", target, sel!(keyPress:)),
+        ]);
         let metal: *mut AnyObject = msg_send![metal_view_class(), new];
         let _: () = msg_send![metal, setTranslatesAutoresizingMaskIntoConstraints: Bool::NO];
         let text: *mut AnyObject = msg_send![class!(UITextView), new];
@@ -153,35 +187,23 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         if !font.is_null() {
             let _: () = msg_send![text, setFont: font];
         }
-        for v in [rerun, share, metal, text] {
+        for v in [stages, metal, keys, text] {
             let _: () = msg_send![root, addSubview: v];
         }
-        // Buttons on one row at the top, the Metal view under them (a strip), the log below.
-        pin(rerun, sel!(topAnchor), guide, sel!(topAnchor), 4.0);
-        pin(rerun, sel!(leadingAnchor), guide, sel!(leadingAnchor), 12.0);
-        pin(share, sel!(topAnchor), guide, sel!(topAnchor), 4.0);
-        pin(
-            share,
-            sel!(trailingAnchor),
-            guide,
-            sel!(trailingAnchor),
-            -12.0,
-        );
-        pin(metal, sel!(topAnchor), rerun, sel!(bottomAnchor), 4.0);
-        pin(metal, sel!(leadingAnchor), guide, sel!(leadingAnchor), 0.0);
-        pin(
-            metal,
-            sel!(trailingAnchor),
-            guide,
-            sel!(trailingAnchor),
-            0.0,
-        );
+        // From the top: the stage buttons, the picture (16:9), the keys, the log.
+        for row in [stages, metal, keys, text] {
+            pin(row, sel!(leadingAnchor), guide, sel!(leadingAnchor), 0.0);
+            pin(row, sel!(trailingAnchor), guide, sel!(trailingAnchor), 0.0);
+        }
+        pin(stages, sel!(topAnchor), guide, sel!(topAnchor), 2.0);
+        pin(metal, sel!(topAnchor), stages, sel!(bottomAnchor), 2.0);
         let height: *mut AnyObject = msg_send![metal, heightAnchor];
-        let fixed: *mut AnyObject = msg_send![height, constraintEqualToConstant: 120.0f64];
-        let _: () = msg_send![fixed, setActive: Bool::YES];
-        pin(text, sel!(topAnchor), metal, sel!(bottomAnchor), 4.0);
-        pin(text, sel!(leadingAnchor), guide, sel!(leadingAnchor), 0.0);
-        pin(text, sel!(trailingAnchor), guide, sel!(trailingAnchor), 0.0);
+        let width: *mut AnyObject = msg_send![metal, widthAnchor];
+        let ratio: *mut AnyObject =
+            msg_send![height, constraintEqualToAnchor: width, multiplier: 0.5625f64];
+        let _: () = msg_send![ratio, setActive: Bool::YES];
+        pin(keys, sel!(topAnchor), metal, sel!(bottomAnchor), 2.0);
+        pin(text, sel!(topAnchor), keys, sel!(bottomAnchor), 2.0);
         pin(text, sel!(bottomAnchor), guide, sel!(bottomAnchor), 0.0);
 
         let _: () = msg_send![window, setRootViewController: controller];
@@ -200,25 +222,171 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         }
     }
     show_log(&crate::log::screen_text());
-    start_checks();
+    if LAST_RUN_UNFINISHED.load(Ordering::SeqCst) {
+        logln!(
+            "Tap 'Checks' or 'Boot' to run again, 'Share log' or 'Share zip' to send what the last run left."
+        );
+    } else {
+        start_stage(Stage::Checks);
+    }
 }
 
-/// The start-up checks, once per tap, off the main thread.
-fn start_checks() {
+/// A horizontal row of equally wide views.
+unsafe fn stack(views: &[*mut AnyObject]) -> *mut AnyObject {
+    // SAFETY: UIKit on the main thread; axis 0 is horizontal, distribution 1 fills equally.
+    unsafe {
+        let array: *mut AnyObject = msg_send![class!(NSMutableArray), new];
+        for &v in views {
+            let _: () = msg_send![array, addObject: v];
+        }
+        let row: *mut AnyObject = msg_send![class!(UIStackView), alloc];
+        let row: *mut AnyObject = msg_send![row, initWithArrangedSubviews: array];
+        let _: () = msg_send![row, setAxis: 0isize];
+        let _: () = msg_send![row, setDistribution: 1isize];
+        let _: () = msg_send![row, setTranslatesAutoresizingMaskIntoConstraints: Bool::NO];
+        row
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Checks,
+    Boot,
+}
+
+/// Runs a stage on a thread of its own; one at a time.
+fn start_stage(stage: Stage) {
     if STARTED.swap(true, Ordering::SeqCst) {
-        logln!("(checks are already running)");
+        logln!("(a stage is already running)");
         return;
     }
     let layer = metal_layer() as usize;
     let spawned = std::thread::Builder::new()
-        .name("checks".into())
+        .name("stage".into())
         .spawn(move || {
-            crate::metal::run_checks(layer as *mut AnyObject);
+            let layer = layer as *mut AnyObject;
+            let boot_next = match stage {
+                Stage::Checks => checks(layer),
+                Stage::Boot => true,
+            };
+            if boot_next {
+                boot(layer);
+            }
             STARTED.store(false, Ordering::SeqCst);
         });
     if let Err(e) = spawned {
-        logln!("cannot start the checks thread: {e}");
+        logln!("cannot start the stage thread: {e}");
         STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The checks stage. Returns whether to go on to boot (everything passed and `Documents/autoboot`
+/// exists).
+fn checks(layer: *mut AnyObject) -> bool {
+    crate::log::stage_begin("checks");
+    crate::data::install_bundle_data();
+    crate::data::inventory();
+    let booted = BOOTED.load(Ordering::SeqCst);
+    let mut failed = 0u32;
+    if booted {
+        logln!("(a title runs in this process: only the checks that do not disturb it)");
+    } else {
+        crate::metal::run_checks(layer);
+        // The GPU host's own tests, over the libraries converted for them on the PC.
+        let cache = crate::data::library_cache();
+        logln!("--- GPU tests (baremetal_metal::selftest) ---");
+        let (passed, tests_failed) =
+            baremetal_metal::selftest::run(&cache, &mut |line| logln!("{line}"));
+        logln!("RESULT GPU tests: {passed} passed, {tests_failed} failed");
+        failed += tests_failed;
+        failed += crate::memcheck::run();
+    }
+    let (_, lift_failed) = crate::lift::run();
+    failed += lift_failed;
+    let missing = crate::boot::missing_pieces();
+    if missing.is_empty() {
+        logln!(
+            "lift: the call into lifted code is left to the boot (it can be made once per process)"
+        );
+    } else if !booted
+        && crate::data::frameworks().join("librt.dylib").is_file()
+        && !crate::lift::call_lifted_function()
+    {
+        failed += 1;
+    }
+    let autoboot = crate::data::documents().join("autoboot").exists();
+    let outcome = if failed == 0 {
+        "all passed".to_owned()
+    } else {
+        format!("{failed} FAILED")
+    };
+    crate::log::stage_end("checks", &outcome);
+    if missing.is_empty() {
+        logln!(
+            "boot: everything it needs is on the phone. Tap 'Boot'{}.",
+            if autoboot {
+                " (or wait: Documents/autoboot exists)"
+            } else {
+                ""
+            }
+        );
+    } else {
+        logln!("boot: not possible with what is on the phone:");
+        for line in &missing {
+            logln!("  - {line}");
+        }
+    }
+    logln!("'Share log' sends the log; 'Share zip' sends logs and shader misses in one file.");
+    failed == 0 && missing.is_empty() && autoboot && !booted
+}
+
+/// The boot stage: starts the title and waits for it.
+fn boot(layer: *mut AnyObject) {
+    let missing = crate::boot::missing_pieces();
+    if !missing.is_empty() {
+        logln!("boot: not possible with what is on the phone:");
+        for line in &missing {
+            logln!("  - {line}");
+        }
+        return;
+    }
+    if BOOTED.swap(true, Ordering::SeqCst) {
+        logln!(
+            "boot: a title was already started in this process; close the app and open it again to boot again"
+        );
+        return;
+    }
+    crate::log::stage_begin("boot");
+    audio_session();
+    crate::metal::prepare_layer_for_title(layer);
+    match crate::boot::run(layer.cast()) {
+        Ok(code) => crate::log::stage_end("boot", &format!("the title exited with code {code}")),
+        Err(e) => crate::log::stage_end("boot", &format!("stopped: {e}")),
+    }
+}
+
+/// Sound that plays with the ring switch off and is not mixed away: the playback category.
+fn audio_session() {
+    // SAFETY: AVFAudio's session object, used as documented; the framework is loaded by path.
+    unsafe {
+        libc::dlopen(
+            c"/System/Library/Frameworks/AVFAudio.framework/AVFAudio".as_ptr(),
+            libc::RTLD_NOW,
+        );
+        let Some(cls) = AnyClass::get(c"AVAudioSession") else {
+            logln!("audio: AVAudioSession is not available");
+            return;
+        };
+        let session: *mut AnyObject = msg_send![cls, sharedInstance];
+        let category = ns("AVAudioSessionCategoryPlayback");
+        let none = std::ptr::null_mut::<*mut AnyObject>();
+        let set: bool = msg_send![session, setCategory: &*category, error: none];
+        let active: bool = msg_send![session, setActive: true, error: none];
+        logln!(
+            "audio: playback category {}, session {}",
+            if set { "set" } else { "REFUSED" },
+            if active { "active" } else { "NOT active" }
+        );
     }
 }
 
@@ -256,6 +424,9 @@ extern "C-unwind" fn scene_set_window(_this: &AnyObject, _cmd: Sel, _window: *mu
 
 extern "C-unwind" fn scene_did_become_active(_this: &AnyObject, _cmd: Sel, _scene: *mut AnyObject) {
     logln!("scene active");
+    if BOOTED.load(Ordering::SeqCst) {
+        baremetal_hle::launch::set_foreground(true);
+    }
 }
 
 extern "C-unwind" fn scene_will_resign_active(
@@ -264,19 +435,54 @@ extern "C-unwind" fn scene_will_resign_active(
     _scene: *mut AnyObject,
 ) {
     logln!("scene inactive");
+    if BOOTED.load(Ordering::SeqCst) {
+        baremetal_hle::launch::set_foreground(false);
+    }
 }
 
 extern "C-unwind" fn run_checks_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
-    start_checks();
+    start_stage(Stage::Checks);
+}
+
+extern "C-unwind" fn boot_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    start_stage(Stage::Boot);
+}
+
+/// A key button: its title is the key's name.
+extern "C-unwind" fn key_press_action(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    // SAFETY: the sender is the UIButton that was tapped.
+    let title: *mut NSString = unsafe { msg_send![sender, currentTitle] };
+    if !title.is_null() {
+        // SAFETY: a live NSString.
+        crate::data::press_key(&unsafe { (*title).to_string() });
+    }
+}
+
+extern "C-unwind" fn share_zip_action(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    match crate::data::report_zip() {
+        Ok((path, files, bytes)) => {
+            logln!(
+                "report zip: {files} files, {} KB (logs, shader misses, settings)",
+                bytes >> 10
+            );
+            share_file(&path.to_string_lossy(), sender);
+        }
+        Err(e) => logln!("report zip: could not be written: {e}"),
+    }
 }
 
 extern "C-unwind" fn share_log_action(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    share_file(&crate::log::path().to_string_lossy(), sender);
+}
+
+/// The share sheet for one file.
+fn share_file(file: &str, sender: *mut AnyObject) {
     let controller = ROOT_CONTROLLER.load(Ordering::Acquire);
     if controller.is_null() {
         return;
     }
     autoreleasepool(|_| {
-        let path = ns(&crate::log::path().to_string_lossy());
+        let path = ns(file);
         // SAFETY: Foundation and UIKit on the main thread.
         unsafe {
             let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: &*path];
@@ -316,6 +522,33 @@ fn metal_view_class() -> &'static AnyClass {
     AnyClass::get(c"BMMetalView").expect("registered at start")
 }
 
+/// The buttons' actions, on whichever delegate is their target.
+///
+/// # Safety
+/// Each function has the signature its selector's callers use.
+unsafe fn add_actions(class: &mut ClassBuilder) {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        class.add_method(
+            sel!(runChecks:),
+            run_checks_action as extern "C-unwind" fn(_, _, _),
+        );
+        class.add_method(sel!(boot:), boot_action as extern "C-unwind" fn(_, _, _));
+        class.add_method(
+            sel!(shareLog:),
+            share_log_action as extern "C-unwind" fn(_, _, _),
+        );
+        class.add_method(
+            sel!(shareZip:),
+            share_zip_action as extern "C-unwind" fn(_, _, _),
+        );
+        class.add_method(
+            sel!(keyPress:),
+            key_press_action as extern "C-unwind" fn(_, _, _),
+        );
+    }
+}
+
 fn register_classes() {
     let responder = class!(UIResponder);
     // SAFETY (all `add_method` calls): each function has the signature its selector's callers use.
@@ -329,14 +562,7 @@ fn register_classes() {
             sel!(applicationDidReceiveMemoryWarning:),
             memory_warning as extern "C-unwind" fn(_, _, _),
         );
-        app.add_method(
-            sel!(runChecks:),
-            run_checks_action as extern "C-unwind" fn(_, _, _),
-        );
-        app.add_method(
-            sel!(shareLog:),
-            share_log_action as extern "C-unwind" fn(_, _, _),
-        );
+        add_actions(&mut app);
         app.register();
 
         let mut scene =
@@ -361,14 +587,7 @@ fn register_classes() {
             sel!(sceneWillResignActive:),
             scene_will_resign_active as extern "C-unwind" fn(_, _, _),
         );
-        scene.add_method(
-            sel!(runChecks:),
-            run_checks_action as extern "C-unwind" fn(_, _, _),
-        );
-        scene.add_method(
-            sel!(shareLog:),
-            share_log_action as extern "C-unwind" fn(_, _, _),
-        );
+        add_actions(&mut scene);
         if let Some(protocol) = objc2::runtime::AnyProtocol::get(c"UIWindowSceneDelegate") {
             scene.add_protocol(protocol);
         }

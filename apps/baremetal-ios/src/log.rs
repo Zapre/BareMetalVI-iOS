@@ -1,5 +1,7 @@
-//! The app's log: appended to `Documents/baremetal.log` (visible in the Files app, sent with the
-//! Share button) and mirrored to the on-screen text view.
+//! The app's log: appended to `Documents/logs/baremetal.log` (visible in the Files app, sent with
+//! the Share buttons) and mirrored to the on-screen text view. Every line is written to the file at
+//! once, so a kill by the system loses nothing that was logged. `state.txt` beside it names the
+//! stage in progress; a stage still named there at the next launch did not end cleanly.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -9,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bytes of log kept for the screen.
 const SCREEN_BYTES: usize = 64 * 1024;
+/// A log larger than this at launch is set aside as `baremetal-previous.log`.
+const ROTATE_BYTES: u64 = 4 << 20;
 
 struct State {
     file: Option<File>,
@@ -28,19 +32,19 @@ unsafe extern "C" {
     );
 }
 
-/// The app's data root: `Documents` in the sandbox container.
-pub fn documents() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join("Documents")
+/// `Documents/logs`.
+pub fn dir() -> PathBuf {
+    crate::data::documents().join("logs")
 }
 
 /// Opens the log (appending) and shows its tail on screen. Call once, first thing in `main`.
 pub fn open() {
-    let dir = documents();
+    let dir = dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("baremetal.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("baremetal-previous.log"));
+    }
     let mut screen = String::new();
     if let Ok(old) = std::fs::read(&path) {
         let tail = &old[old.len().saturating_sub(SCREEN_BYTES / 2)..];
@@ -140,6 +144,41 @@ pub fn screen_text() -> String {
         .as_ref()
         .map(|s| s.screen.clone())
         .unwrap_or_default()
+}
+
+// ---- how the last run ended ----
+
+fn state_path() -> PathBuf {
+    dir().join("state.txt")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Records that `stage` is in progress (`checks`, `boot`).
+pub fn stage_begin(stage: &str) {
+    let _ = std::fs::write(state_path(), format!("{stage} {}\n", now()));
+    line(&format!(
+        "--- stage {stage} started, unix time {} ---",
+        now()
+    ));
+}
+
+/// Records that the stage in progress ended in an orderly way.
+pub fn stage_end(stage: &str, outcome: &str) {
+    let _ = std::fs::write(state_path(), "idle\n");
+    line(&format!("--- stage {stage} ended: {outcome} ---"));
+}
+
+/// The stage the previous launch was in when the process went away, if any. Clears the record.
+pub fn take_unfinished_stage() -> Option<String> {
+    let text = std::fs::read_to_string(state_path()).ok()?;
+    let _ = std::fs::write(state_path(), "idle\n");
+    let stage = text.split_whitespace().next()?;
+    (stage != "idle").then(|| stage.to_owned())
 }
 
 /// `logln!("format {}", x)`: a line in the log.

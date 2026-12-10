@@ -1,0 +1,318 @@
+//! Where things are on the phone, what the app sets before the runtime reads its switches, data
+//! shipped inside the bundle, and the report zip.
+//!
+//! | Folder | What |
+//! |---|---|
+//! | `Documents/logs` | the log, the previous log, live keys, runtime seeds |
+//! | `Documents/game` | the title's loose files (executable, DLLs, manifest) |
+//! | `Documents/bootpack` | packed title data (GPK2) |
+//! | `Documents/library-cache` | Metal libraries converted on a PC; `missing/` inside it is written here |
+//! | `Documents/baremetal.env`, `baremetal.toml` | switches and config the owner may edit |
+//! | `<bundle>/Frameworks` | lifted code (signed with the app) |
+//! | `<bundle>/data/<name>` | data shipped in the app; copied to `Documents/<name>` at first launch |
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::logln;
+
+/// `Documents` in the sandbox container: the data root.
+pub fn documents() -> PathBuf {
+    baremetal_core::sandbox::documents().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// The app bundle (read-only).
+pub fn bundle() -> PathBuf {
+    baremetal_core::sandbox::executable_dir().unwrap_or_default()
+}
+
+/// Lifted dylibs: `librt.dylib` and `lib<stem>.dylib`, flat.
+pub fn frameworks() -> PathBuf {
+    bundle().join("Frameworks")
+}
+
+pub fn library_cache() -> PathBuf {
+    documents().join("library-cache")
+}
+
+pub fn game_dir() -> PathBuf {
+    documents().join("game")
+}
+
+pub fn bootpack_dir() -> PathBuf {
+    documents().join("bootpack")
+}
+
+/// Sets `name` unless the owner's switch file or the environment already did.
+fn default_env(name: &str, value: &str, set: &mut Vec<String>) {
+    if std::env::var_os(name).is_none() {
+        // SAFETY: called from `main` before any other thread exists.
+        unsafe { std::env::set_var(name, value) };
+        set.push(format!("{name}={value}"));
+    }
+}
+
+/// The settings file (`Documents/baremetal.env`), then the phone defaults for what it leaves unset.
+/// Call first in `main`, before any thread starts: the runtime reads its switches from the
+/// environment. Returns lines for the log.
+pub fn apply_environment() -> Vec<String> {
+    let docs = documents();
+    // SAFETY: called from `main` before any other thread exists.
+    let mut set = unsafe { baremetal_hle::launch::read_settings(&docs) };
+    // The GPU side's defaults (crates/baremetal-metal/ios/phone-defaults.txt), with the cache folder
+    // agreed in IOS_PORT.md.
+    let (pairs, _) = baremetal_core::sandbox::parse_env_file(include_str!(
+        "../../../crates/baremetal-metal/ios/phone-defaults.txt"
+    ));
+    for (name, value) in pairs {
+        if name == "BAREMETAL_MSC_PREBUILT" {
+            default_env(&name, &library_cache().to_string_lossy(), &mut set);
+        } else {
+            default_env(&name, &value, &mut set);
+        }
+    }
+    // Packed title data, when a pack folder is on the phone or about to be copied there.
+    if bootpack_dir().is_dir() || bundle().join("data").join("bootpack").is_dir() {
+        default_env(
+            "BAREMETAL_GPK_DIR",
+            &bootpack_dir().to_string_lossy(),
+            &mut set,
+        );
+        default_env(
+            "BAREMETAL_GPK_GAME",
+            &game_dir().to_string_lossy(),
+            &mut set,
+        );
+    }
+    // Input until controllers are wired: Enter (the pad's A) every 2 s from 4 s to 80 s, as
+    // upstream's launcher does, and the on-screen keys through the live key file.
+    let keys: Vec<String> = (4..=80).step_by(2).map(|s| format!("{s}:Enter")).collect();
+    default_env("BAREMETAL_KEYS", &keys.join(","), &mut set);
+    default_env(
+        "BAREMETAL_KEYS_FILE",
+        &docs.join("logs").join("keys.txt").to_string_lossy(),
+        &mut set,
+    );
+    set
+}
+
+/// One live key press for the running title (`BAREMETAL_KEYS_FILE`).
+pub fn press_key(name: &str) {
+    let path = documents().join("logs").join("keys.txt");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{name}");
+    }
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// Files and bytes under `dir`.
+pub fn folder_size(dir: &Path) -> (usize, u64) {
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    let bytes = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum();
+    (files.len(), bytes)
+}
+
+/// Copies `<bundle>/data/<name>` to `Documents/<name>` for every file that is missing there or has
+/// another size. Never deletes: what the app wrote beside the copies (`missing/`) stays. On the
+/// phone's file system a copy is a clone, so it takes no time and no extra space.
+pub fn install_bundle_data() {
+    let source = bundle().join("data");
+    if !source.is_dir() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut files = Vec::new();
+    walk(&source, &mut files);
+    let (mut copied, mut bytes, mut failed) = (0usize, 0u64, 0usize);
+    for file in &files {
+        let Ok(relative) = file.strip_prefix(&source) else {
+            continue;
+        };
+        let target = documents().join(relative);
+        let size = std::fs::metadata(file).map_or(0, |m| m.len());
+        if std::fs::metadata(&target).is_ok_and(|m| m.len() == size) {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::copy(file, &target) {
+            Ok(_) => {
+                copied += 1;
+                bytes += size;
+            }
+            Err(e) => {
+                failed += 1;
+                if failed <= 3 {
+                    logln!("data: cannot copy {}: {e}", relative.display());
+                }
+            }
+        }
+    }
+    logln!(
+        "data: {} files in the bundle, {copied} copied to Documents ({} MB) in {:.1} s, {failed} failed",
+        files.len(),
+        bytes >> 20,
+        started.elapsed().as_secs_f64()
+    );
+}
+
+/// What is on the phone, for the log.
+pub fn inventory() {
+    for (label, dir) in [
+        ("Documents/game", game_dir()),
+        ("Documents/bootpack", bootpack_dir()),
+        ("Documents/library-cache", library_cache()),
+        (
+            "Documents/library-cache/missing",
+            library_cache().join("missing"),
+        ),
+        ("bundle Frameworks", frameworks()),
+    ] {
+        if dir.is_dir() {
+            let (files, bytes) = folder_size(&dir);
+            logln!("data: {label}: {files} files, {} MB", bytes >> 20);
+        } else {
+            logln!("data: {label}: absent");
+        }
+    }
+    // SAFETY: `statfs` fills the buffer it is given; 4 KiB is larger than the structure.
+    unsafe {
+        let mut buf = [0u8; 4096];
+        if let Ok(path) = std::ffi::CString::new(documents().to_string_lossy().as_bytes()) {
+            if libc::statfs(path.as_ptr(), buf.as_mut_ptr().cast()) == 0 {
+                let block = u32::from_ne_bytes(buf[0..4].try_into().unwrap_or_default()) as u64;
+                let free = u64::from_ne_bytes(buf[24..32].try_into().unwrap_or_default());
+                logln!("data: {} GB free on the phone", (block * free) >> 30);
+            }
+        }
+    }
+}
+
+// ---- the report zip: logs and shader misses, for when no cable is at hand ----
+
+fn crc32(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        t
+    });
+    !bytes.iter().fold(!0u32, |c, &b| {
+        table[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8)
+    })
+}
+
+/// Writes `Documents/logs`, `library-cache/missing` and the two settings files into one stored zip
+/// in the temporary folder and returns its path with the number of files and bytes in it.
+pub fn report_zip() -> io::Result<(PathBuf, usize, u64)> {
+    const MAX_FILE: u64 = 256 << 20;
+    const MAX_TOTAL: u64 = 2 << 30;
+    let docs = documents();
+    let mut files = Vec::new();
+    walk(&docs.join("logs"), &mut files);
+    walk(&library_cache().join("missing"), &mut files);
+    for name in [
+        baremetal_core::sandbox::ENV_FILE,
+        baremetal_core::sandbox::CONFIG_FILE,
+    ] {
+        let p = docs.join(name);
+        if p.is_file() {
+            files.push(p);
+        }
+    }
+    files.sort();
+    let tmp = std::env::temp_dir();
+    let _ = std::fs::create_dir_all(&tmp);
+    let out_path = tmp.join("baremetal-report.zip");
+    let mut out = io::BufWriter::new(std::fs::File::create(&out_path)?);
+    let mut central = Vec::new();
+    let (mut offset, mut count, mut total) = (0u64, 0usize, 0u64);
+    for file in files {
+        let Ok(relative) = file.strip_prefix(&docs) else {
+            continue;
+        };
+        let name = relative.to_string_lossy().replace('\\', "/");
+        let size = std::fs::metadata(&file).map_or(u64::MAX, |m| m.len());
+        if size > MAX_FILE || total + size > MAX_TOTAL || count >= 60_000 || name.len() > 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        let (crc, len) = (crc32(&bytes), bytes.len() as u32);
+        let mut header = Vec::with_capacity(30 + name.len());
+        header.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        // version 20, no flags, stored, time 0, date 2026-01-01
+        for field in [20u16, 0, 0, 0, (46 << 9) | (1 << 5) | 1] {
+            header.extend_from_slice(&field.to_le_bytes());
+        }
+        for field in [crc, len, len] {
+            header.extend_from_slice(&field.to_le_bytes());
+        }
+        header.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(name.as_bytes());
+        out.write_all(&header)?;
+        out.write_all(&bytes)?;
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        for field in [(3u16 << 8) | 20, 20, 0, 0, 0, (46 << 9) | (1 << 5) | 1] {
+            central.extend_from_slice(&field.to_le_bytes());
+        }
+        for field in [crc, len, len] {
+            central.extend_from_slice(&field.to_le_bytes());
+        }
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        for field in [0u16, 0, 0, 0] {
+            central.extend_from_slice(&field.to_le_bytes());
+        }
+        central.extend_from_slice(&(0o100_644u32 << 16).to_le_bytes());
+        central.extend_from_slice(&(offset as u32).to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+        offset += header.len() as u64 + u64::from(len);
+        count += 1;
+        total += u64::from(len);
+    }
+    out.write_all(&central)?;
+    out.write_all(&0x0605_4b50u32.to_le_bytes())?;
+    for field in [0u16, 0, count as u16, count as u16] {
+        out.write_all(&field.to_le_bytes())?;
+    }
+    out.write_all(&(central.len() as u32).to_le_bytes())?;
+    out.write_all(&(offset as u32).to_le_bytes())?;
+    out.write_all(&0u16.to_le_bytes())?;
+    out.flush()?;
+    Ok((out_path, count, total))
+}

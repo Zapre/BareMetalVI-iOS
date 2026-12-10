@@ -233,8 +233,8 @@ pub fn run_checks(layer: *mut AnyObject) {
 /// phone, how much of it the device loads), then the backend's constructor.
 fn backend_checks() {
     logln!("--- baremetal-metal ---");
-    // A library cache converted on the PC, if one was copied over: Documents/library-cache.
-    let cache = crate::log::documents().join("library-cache");
+    // The library cache converted on the PC (Documents/library-cache), if it is on the phone.
+    let cache = crate::data::library_cache();
     let cache = cache.is_dir().then_some(cache);
     if cache.is_none() {
         logln!("(no Documents/library-cache folder: device report only)");
@@ -251,7 +251,24 @@ fn backend_checks() {
         "memory available to the app: {} MB",
         unsafe { os_proc_available_memory() } >> 20
     );
-    logln!("checks done. 'Share log' sends this log.");
+}
+
+/// Leaves the app's layer as the GPU host expects one it is handed (`create_surface`): the system
+/// device, BGRA, and not frame-buffer only, since the host also reads frames back.
+pub fn prepare_layer_for_title(layer: *mut AnyObject) {
+    if layer.is_null() {
+        return;
+    }
+    // SAFETY: a CAMetalLayer; plain property sets. Pixel format 80 is BGRA8Unorm.
+    unsafe {
+        let device: *mut AnyObject = msg_send![layer, device];
+        if device.is_null() {
+            let _: () = msg_send![layer, setDevice: MTLCreateSystemDefaultDevice()];
+        }
+        let _: () = msg_send![layer, setPixelFormat: 80usize];
+        let _: () = msg_send![layer, setFramebufferOnly: Bool::NO];
+        let _: () = msg_send![objc2::class!(CATransaction), flush];
+    }
 }
 
 /// Clears the layer to a changing colour for a few seconds and reports the frame pacing.

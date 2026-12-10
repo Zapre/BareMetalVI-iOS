@@ -1,6 +1,6 @@
 [package]
 name = "baremetal-ios"
-description = "The iPhone app: UIKit shell, Metal layer, log in Documents. Built on any host, linked without the Apple SDK (tools/ios)."
+description = "The iPhone app: UIKit shell, Metal layer, checks, boot, log in Documents. Built on any host, linked without the Apple SDK (tools/ios)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,10 +15,22 @@ crate-type = ["staticlib", "rlib"]
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
-baremetal-core.workspace = true
-baremetal-metal = { path = "../../crates/baremetal-metal" }
+libc = "0.2"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+baremetal-core.workspace = true
+baremetal-platform.workspace = true
+baremetal-hle.workspace = true
+baremetal-metal = { path = "../../crates/baremetal-metal", features = ["selftest"] }
+
+[features]
+# Device builds keep the debugging switches (scripted and live keys, debug-level logs): the phone is
+# where problems have to be read from a log.
+default = ["diagnostics"]
+diagnostics = [
+    "baremetal-core/diagnostics",
+    "baremetal-hle/diagnostics",
+]
 
 [lints]
 workspace = true
