@@ -305,11 +305,11 @@ super::switches! {
     EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,
         "Steps the auto-exposure shader by the recent present interval (#627)";
     MESH_GROUPS_MAX: Int = "unset", Metal, Experimental, Value,
-        "The most threadgroups a mesh draw's indirect record may ask for in all, or it draws nothing; unset or 0: 2^22, as dispatches";
+        "Most threadgroups a mesh draw's indirect record may ask for, or it draws nothing; unset or 0: 2^22, as dispatches";
     GPU_FAULT_STOPS: Enum = "on on iOS, else off", Metal, Experimental, Value,
-        "A command buffer that hangs or faults the GPU stops it: nothing it owed is paid on the CPU and nothing more is committed, so the title stops at its next wait; 0 = pay and go on, as before";
+        "A command buffer that hangs or faults the GPU stops it: nothing owed is paid, nothing more committed; 0 = pay and go on";
     GPU_REVOKED_PAYS: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: after iOS revokes the process's use of the GPU, failed command buffers' fences and value writes are still paid on the CPU, as before";
+        "1: after iOS revokes the GPU, failed command buffers' fences and value writes are still paid on the CPU, as before";
     GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
         "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
@@ -389,7 +389,7 @@ super::switches! {
     POOL_PAGES_KEEP: Bool = "off", Gpu, Experimental, Number,
         "With BAREMETAL_POOL_PAIRS=pages, 1: a run of pages keeps its view and buffer for good, also when its pages go";
     POOL_PAGES_SHOW: Enum = "mapped on iOS, else written", Gpu, Experimental, Value,
-        "With BAREMETAL_POOL_PAIRS=pages, which mapped pages get a view: mapped (all the GPU can reach, at once) or written (when a scan finds data in their chunk)";
+        "With POOL_PAIRS=pages, which mapped pages get a view: mapped (all the GPU can reach) or written (a scan found data)";
     POOL_PAIRS: Enum = "live", Gpu, Experimental, Value,
         "With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks";
     POOL_PAIRS_IDLE: Int = "0", Gpu, Experimental, Value,
@@ -419,7 +419,7 @@ super::switches! {
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     COMPUTE_WAIT_S: Int = "120 on iOS, else off", Gpu, Experimental, Value,
-        "Seconds a compute pipeline may hold its frame to be translated, fetched and compiled, so that its dispatch is not dropped; 0 = the frame's budget, as for draws";
+        "Seconds a compute pipeline may hold its frame to be made, so its dispatch is not dropped; 0 = the frame's budget";
     COMPUTE_COMPILE_OFFLOCK: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs with the title and list locks released (#1)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -433,7 +433,7 @@ super::switches! {
     SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
         "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
     SHADER_MESH_INDEX_BOUNDS: Bool = "off", Gpu, Experimental, Number,
-        "1: a translated mesh shader culls a primitive with a corner past its vertices; every mesh shader's library is then another (convert them first)";
+        "1: a mesh shader culls a primitive with a corner past its vertices; every mesh library changes (convert them first)";
     SHADER_PARTICLE_LOCAL_WAVES: Bool = "off", Gpu, Experimental, Number,
         "Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15)";
     SHADER_SHADOW_OCCLUSION: Bool = "off", Gpu, Experimental, Number,
@@ -501,7 +501,7 @@ super::switches! {
     TRACE_DISPATCH_FLAGS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs the first dispatch with each flags value and its unknown bits, and the first type-105 indirect one";
     TRACE_DISPATCH_INPUT: String = "unset", Gpu, Diagnostic, Value,
-        "<hash>:<table slot>.<entry>:<constants slot>.<dword>:<bytes>: logs whether that compute shader's input block changed before its command buffer ended", requires TRACE_GPU_FAILS;
+        "<hash>:<table>.<entry>:<constants>.<dword>:<bytes>: logs whether that dispatch's input changed before its buffer ended", requires TRACE_GPU_FAILS;
     TRACE_FLOW: List = "unset", Gpu, Diagnostic, Value,
         "<seconds>[,<frames>]: after that many seconds, captures the draw flow for that many presents (2)";
     TRACE_FLOW_DRAWS: Bool = "off", Gpu, Diagnostic, Set,
@@ -575,7 +575,7 @@ super::switches! {
     TRACE_STALE: Int = "unset", Gpu, Diagnostic, Value,
         "Every <seconds> (5 if not a positive number) checks that heap entries match title memory";
     TRACE_SPLIT_DRAWS: List = "unset", Gpu, Diagnostic, Value,
-        "16-digit shader hashes, or mesh: each draw of those pipelines runs in a render pass of its own, numbered, so a GPU fault names the draw", requires TRACE_GPU_FAILS;
+        "16-digit shader hashes, or mesh: each such draw runs in a numbered render pass of its own, so a GPU fault names it", requires TRACE_GPU_FAILS;
     TRACE_STREAM: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each distinct pipeline state stream subobject sequence, with the first full stream";
     TRACE_TARGETS: Bool = "off", Gpu, Diagnostic, Set,
@@ -714,6 +714,8 @@ super::switches! {
         "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
+    SHADER_GEOMETRY_LOOP_LIMIT: Int = "unset", Shader, Experimental, Value,
+        "Turns before a vertex or mesh program's loop stops, if below SHADER_LOOP_LIMIT: caps draws whose loop counts are wrong";
     SHADER_OPT: Int = "1024", Shader, Experimental, Value,
         "64 raw loads, 128 quad swaps, 512 LDS wave lockstep first, 1024 declared early depth (#23, #627, #745, review 12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
