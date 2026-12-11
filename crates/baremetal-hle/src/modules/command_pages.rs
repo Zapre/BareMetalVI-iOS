@@ -23,6 +23,7 @@
 //! one: so a bad link counts only if the page's head and count are the same after the walk as before it.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The function that sets the pool up, and its first bytes (compared before anything is read).
@@ -166,6 +167,74 @@ fn readable(at: u64, len: u64) -> bool {
     true
 }
 
+/// The pool once [`watch`] has found it, for [`host_write`]: its address (0 until then), its descriptors, the
+/// page count and a page's size.
+static KNOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A write into title memory that goes through the host: `[at, at + len)`, by `what` (a storage read's
+/// destination, `ReadFile`'s buffer, the title's own `memcpy`). If it lands in the command pages it is
+/// logged with the state of the page it starts in and the calls it came from: a write into a page that
+/// was given back is what covers the nodes of its list. `title` says the bytes are the title's own (its
+/// `memcpy`): those are logged only for a page that is not in use, where the title should not be writing.
+/// One atomic load while the watch is off or the pool not yet known.
+pub(crate) fn host_write(what: &'static str, at: usize, len: usize, title: bool) {
+    let base = KNOWN[0].load(Ordering::Relaxed);
+    if base == 0 || len == 0 {
+        return;
+    }
+    let (descriptors, count, page) = (KNOWN[1].load(Ordering::Relaxed), KNOWN[2].load(Ordering::Relaxed), KNOWN[3].load(Ordering::Relaxed));
+    let (at, len) = (at as u64, len as u64);
+    if at >= base + count * page || at + len <= base {
+        return;
+    }
+    let first = at.saturating_sub(base) / page;
+    let descriptor = descriptors + first * DESCRIPTOR;
+    // SAFETY: the descriptors were seen readable when the pool was found, and the title never frees them.
+    let (state, uses) = unsafe { (((descriptor + STATE) as *const u64).read_unaligned(), ((descriptor + USES) as *const u32).read_unaligned()) };
+    if title && state == IN_USE {
+        return;
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 64 && !n.is_power_of_two() {
+        return;
+    }
+    let held = match state {
+        IN_USE => "in use",
+        FREE => "free",
+        _ => "given back and waiting for a fence",
+    };
+    let end = (at + len - 1).saturating_sub(base) / page;
+    tracing::warn!(
+        "command pages: {what} writes {len} bytes at {at:#x} into them: page {first} ({:#x} into it) to page {end}; page {first} is {held} (state {state:#x}, taken {uses} times); thread {:?}; called from {} (write {n})",
+        at.saturating_sub(base) % page,
+        std::thread::current().name().unwrap_or("?"),
+        callers(),
+    );
+}
+
+/// The calls the current thread is in, innermost first, named as the stall report names them.
+fn callers() -> String {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let fp: u64;
+        // SAFETY: reads the frame pointer register.
+        unsafe { std::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+        let mut frames = [0u64; crate::guest_stack::MAX_FRAMES];
+        let n = crate::guest_stack::walk_some(fp, &mut frames, 14);
+        let mut text = String::new();
+        for (i, &frame) in frames[..n].iter().enumerate() {
+            if i > 0 {
+                text.push_str(" < ");
+            }
+            crate::stall::host_frame(&mut text, frame);
+        }
+        text
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    String::new()
+}
+
 /// Starts the watch if the switch asks for it, and has the GPU side log the value writes into the command
 /// pages if its switch does (`BAREMETAL_TRACE_VALUE_WRITES`: only this module knows where the pages are).
 /// Once; it costs a thread that reads.
@@ -232,6 +301,14 @@ fn watch(every: Option<Duration>, values: bool) {
     let Some(every) = every else {
         return;
     };
+    // From here on the host's own writes into the pages are logged too (`host_write`).
+    if readable(pool.descriptors, lists) {
+        KNOWN[1].store(pool.descriptors, Ordering::Relaxed);
+        KNOWN[2].store(u64::from(pool.count), Ordering::Relaxed);
+        KNOWN[3].store(u64::from(pool.page), Ordering::Relaxed);
+        // The address last: it is what `host_write` asks first.
+        KNOWN[0].store(pool.base, Ordering::Release);
+    }
     tracing::info!(
         every_ms = every.as_millis() as u64,
         "command pages: their lists are watched (BAREMETAL_TRACE_COMMAND_PAGES)"

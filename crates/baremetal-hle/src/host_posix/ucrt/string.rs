@@ -21,6 +21,9 @@ pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
     }
     // SAFETY: the title's buffers; they do not overlap by contract.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
+    // `BAREMETAL_TRACE_COMMAND_PAGES`: a copy into a command page the title has given back is said.
+    #[cfg(target_vendor = "apple")]
+    crate::modules::command_pages::host_write("the title's memcpy", dst as usize, n, true);
     #[cfg(target_vendor = "apple")]
     baremetal_gpu::native::note_texture_copy(dst as usize, n);
     // `BAREMETAL_UI_SIZE`: the title's graphics init copies its device configuration with this call.
@@ -38,6 +41,8 @@ pub extern "system" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u
     // SAFETY: the title's buffers.
     unsafe { std::ptr::copy(src, dst, n) };
     #[cfg(target_vendor = "apple")]
+    crate::modules::command_pages::host_write("the title's memmove", dst as usize, n, true);
+    #[cfg(target_vendor = "apple")]
     baremetal_gpu::native::note_texture_copy(dst as usize, n);
     dst
 }
@@ -48,6 +53,8 @@ pub extern "system" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     }
     // SAFETY: the title's buffer.
     unsafe { dst.write_bytes(c as u8, n) };
+    #[cfg(target_vendor = "apple")]
+    crate::modules::command_pages::host_write("the title's memset", dst as usize, n, true);
     #[cfg(target_vendor = "apple")]
     baremetal_gpu::native::note_texture_copy(dst as usize, n);
     dst

@@ -1455,6 +1455,9 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // `BAREMETAL_TRACE_COMMAND_PAGES`: a read into the title's GPU command pages is said.
+        #[cfg(target_vendor = "apple")]
+        super::command_pages::host_write("a storage read", request.destination as usize, len, false);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };

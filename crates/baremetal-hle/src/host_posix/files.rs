@@ -521,6 +521,9 @@ pub extern "system" fn ReadFile(
     if baremetal_core::switches::TRACE_FILES.on() {
         trace_read(&f.file, len);
     }
+    // `BAREMETAL_TRACE_COMMAND_PAGES`: a read into the title's GPU command pages is said.
+    #[cfg(target_vendor = "apple")]
+    crate::modules::command_pages::host_write("ReadFile", buffer as usize, len as usize, false);
     let out = if len == 0 {
         &mut []
     } else {
