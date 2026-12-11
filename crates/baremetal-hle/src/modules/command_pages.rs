@@ -220,7 +220,7 @@ pub(crate) fn host_write(what: &'static str, at: usize, len: usize, title: bool)
 }
 
 /// The calls the current thread is in, innermost first, named as the stall report names them.
-fn callers() -> String {
+pub(crate) fn callers() -> String {
     #[cfg(target_arch = "aarch64")]
     {
         let fp: u64;

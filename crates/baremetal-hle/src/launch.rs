@@ -242,7 +242,7 @@ fn place(images: &[(u64, u64, String)], address: u64) -> (String, Option<(String
 /// run: log it with the lifted function that dispatched, note `<stem> <rva> caller <place>` in
 /// the seeds file (the next lift on the PC takes it as an extra seed), report the title as
 /// failed, and keep this thread here for good. Other threads that arrive get their own line.
-unsafe extern "C" fn unresolved(_cpu: *mut baremetal_rt::Cpu, target: u64) {
+unsafe extern "C" fn unresolved(cpu: *mut baremetal_rt::Cpu, target: u64) {
     use std::io::Write;
     static WRITING: Mutex<()> = Mutex::new(());
     let message = {
@@ -253,6 +253,13 @@ unsafe extern "C" fn unresolved(_cpu: *mut baremetal_rt::Cpu, target: u64) {
         let (at, seed) = place(&images, target);
         let message = format!("no lifted function at {at} (dispatched from lifted function {from})");
         tracing::error!("boot: {message}");
+        tracing::error!("boot: the calls the thread is in, innermost first: {}", crate::modules::command_pages::callers());
+        // What held the address, and the memory around it: what was written over the pointer.
+        if !cpu.is_null() {
+            // SAFETY: the runtime passes the dispatching thread's own Cpu, in use only by this thread.
+            let regs = unsafe { (*cpu).r };
+            crate::bad_target::report(&regs, target, &from);
+        }
         if let (Some((stem, rva)), Some(lift)) = (seed, LIFT.get()) {
             let line = format!("{stem} {rva:#x} caller {from}\n");
             let written = std::fs::OpenOptions::new()
