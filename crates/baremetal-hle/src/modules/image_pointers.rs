@@ -13,9 +13,11 @@
 //! How. A full scan of the resident pages of the image's writable sections notes every word that points
 //! into the image (its place and its target). Every `CHECK` the noted words are read again: one that reads
 //! 0x100000000 is logged with what it pointed to and the words around it; one that points elsewhere in the
-//! image is noted anew; one that holds something else is dropped. Every `every` a full scan starts again,
-//! and also logs words that read 0x100000000 and did not at the first scan. Reading only; pages that are
-//! not resident are skipped (`mincore`), so the scan makes no memory resident.
+//! image is noted anew; one that holds something else is dropped. Every `every` a full scan notes the
+//! pointers anew. Only a word this watch saw hold a pointer is ever logged: a phone run showed 256 words of
+//! the title's own data that read 0x100000000 legitimately (pairs of 32-bit numbers, pages made resident
+//! after the first scan) and used up the lines. Reading only; pages that are not resident are skipped
+//! (`mincore`), so the scan makes no memory resident.
 //!
 //! Cost: one scan of the image's writable sections (about 70 MB, the resident part of it) every `every`,
 //! and a read of each noted word every `CHECK`. Off by default.
@@ -218,13 +220,12 @@ mod sys {
             return tracing::warn!("image pointers: the image's headers are not as expected; not watched");
         };
         let began = Instant::now();
-        let (mut noted, first_zeroed) = full(base, size, &sections);
-        let known: HashSet<u32> = first_zeroed.iter().copied().collect();
+        let (mut noted, zeroed) = full(base, size, &sections);
         tracing::info!(
             sections = sections.len(),
             bytes = sections.iter().map(|s| u64::from(s.len)).sum::<u64>(),
             pointers = noted.len(),
-            already_zeroed = known.len(),
+            already_zeroed = zeroed.len(),
             every_s = every.as_secs(),
             "image pointers: the pointers into the image that its writable sections hold are watched (BAREMETAL_WATCH_IMAGE_POINTERS)"
         );
@@ -264,11 +265,8 @@ mod sys {
             });
             last_look = look;
             if last_full.elapsed() >= every {
-                let (fresh, zeroed) = full(base, size, &sections);
-                for at in zeroed.into_iter().filter(|at| !known.contains(at)) {
-                    say(at, "it held no pointer this watch had noted (not resident, or written since the last scan)".into(), last_full);
-                }
-                noted = fresh;
+                // Pointers written since the last scan, and pages made resident since, are noted now.
+                noted = full(base, size, &sections).0;
                 last_full = Instant::now();
             }
         }
