@@ -2021,6 +2021,7 @@ impl ResourceBackend for Metal {
         title: *const u8,
         size: u32,
     ) {
+        crate::value_trace::touches("a buffer view", title as usize, size as usize, &"raw, or typed without a texture");
         let words = self.buffer_words(buffer, title, size).expect("Metal buffers have entry words");
         self.write_buffer_words(heap, index, buffer, words, size);
     }
@@ -2117,9 +2118,8 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        if writable {
-            crate::value_trace::writable_view(title as usize, size as usize, &format);
-        }
+        let what = if writable { "a typed buffer view that can be written" } else { "a typed buffer view" };
+        crate::value_trace::touches(what, title as usize, size as usize, &format);
         let pf = pixel_format(format);
         let align = self
             .dev
@@ -4549,6 +4549,7 @@ impl Metal {
         for op in ops.iter().filter(|op| nonzero(op)) {
             match op {
                 BlitOp::Copy { src, dst, len } => {
+                    crate::value_trace::touches("a copy from a buffer", dst.1 as usize, *len, &format_args!("from {:#x}", src.1 as usize));
                     // SAFETY: both ranges lie inside live buffers (the caller resolved them).
                     unsafe {
                         e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
@@ -4771,6 +4772,7 @@ impl Metal {
                     ) else {
                         continue;
                     };
+                    crate::value_trace::touches("a copy from a texture", dst.1 as usize, *len, &src.format);
                     // SAFETY: buffer bounds, pitches, alignments, and texture region are validated above.
                     unsafe {
                         e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(

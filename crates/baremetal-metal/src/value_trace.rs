@@ -79,26 +79,32 @@ pub(crate) fn write(how: &str, seconds: f64, at: usize, len: usize, value: u8) {
     tracing::info!("value write {how}: t={seconds:.3} at={at:#x} len={len} value={value:#x}");
 }
 
-/// A typed buffer view shaders can store through, `size` bytes at `at` (this process's
-/// address), was written into a descriptor heap. With the switch on, each one that touches
-/// the watched range is a line, once: a store past such a view's last element went on into
-/// the bytes after it before the translated shader checked the index, and the line says
-/// where a view ends.
-pub(crate) fn writable_view(at: usize, size: usize, format: &dyn std::fmt::Debug) {
-    let asked = asked();
-    if asked == Asked::Off {
+/// Something of the GPU's that lies over title memory was set up: a buffer view written into
+/// a descriptor heap, or a copy whose destination is a buffer. With the switch on, each one
+/// that touches the watched range is a line, once for each place and length: nothing else in
+/// a run's log says what a shader or a copy could reach there, and a store past a typed
+/// view's last element went on into the bytes after it before the translated shader checked
+/// the index. `at` is this process's address, as the pool's own mapping has it; a view of a
+/// second mapping of the same memory is not seen.
+pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug) {
+    if asked() == Asked::Off {
         return;
     }
     let watched = *WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    // Only the watched range's, also with `all`: there are thousands of views.
-    if !wanted(Asked::Watched, watched, at, size) {
+    // Only the watched range's, also with `all`: a frame has thousands of views.
+    if !wanted(Asked::Watched, watched, at, len) {
         return;
     }
-    static SEEN: Mutex<Option<std::collections::HashSet<(usize, usize)>>> = Mutex::new(None);
+    static SEEN: Mutex<Option<std::collections::HashSet<(usize, usize, usize)>>> = Mutex::new(None);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(Default::default);
-    if seen.len() < 4096 && seen.insert((at, size)) {
-        tracing::info!("a typed buffer view that can be written lies in the watched range: at={at:#x} size={size} end={:#x} format={format:?}", at + size);
+    if seen.len() < 4096 && seen.insert((what.as_ptr() as usize, at, len)) {
+        let (from, n) = watched.unwrap_or_default();
+        tracing::info!(
+            "in the watched range: {what} at={at:#x} len={len} end={:#x} ({detail:?}); the range is {from:#x}..{:#x}",
+            at + len,
+            from + n
+        );
     }
 }
 

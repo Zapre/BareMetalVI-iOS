@@ -89,6 +89,9 @@ impl Metal {
         assert_eq!(heap.kind, HeapKind::Resource);
         assert!(entries.windows(2).all(|w| w[0].index < w[1].index));
         assert!(entries.last().is_some_and(|e| e.index < heap.count));
+        for e in entries {
+            crate::value_trace::touches("a buffer view", e.address as usize, e.size as usize, &"raw, or typed without a texture");
+        }
         let dense = heap.dense.as_ref().expect("dense heap");
         let guest_active = heap.guest.has_active();
         let writes: Vec<_> = entries
