@@ -56,6 +56,7 @@ pub(crate) mod bvh_copy_trace;
 #[cfg(target_vendor = "apple")]
 mod dispatch_how;
 pub(crate) mod compute_hold;
+pub(crate) mod split_draws;
 pub(crate) mod dispatch_input;
 #[cfg(target_vendor = "apple")]
 mod dispatch_note;

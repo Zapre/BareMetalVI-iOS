@@ -562,6 +562,8 @@ super::switches! {
         "Counts the places the host gives the GPU zeros instead of what the title asked, logged every 2 s";
     TRACE_STALE: Int = "unset", Gpu, Diagnostic, Value,
         "Every <seconds> (5 if not a positive number) checks that heap entries match title memory";
+    TRACE_SPLIT_DRAWS: List = "unset", Gpu, Diagnostic, Value,
+        "16-digit shader hashes, or mesh: each draw of those pipelines runs in a render pass of its own, numbered, so a GPU fault names the draw", requires TRACE_GPU_FAILS;
     TRACE_STREAM: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each distinct pipeline state stream subobject sequence, with the first full stream";
     TRACE_TARGETS: Bool = "off", Gpu, Diagnostic, Set,

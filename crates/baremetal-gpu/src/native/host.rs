@@ -7090,6 +7090,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         batch_check.report(self.submissions.get());
         self.translate_guests();
 
+        // `BAREMETAL_TRACE_SPLIT_DRAWS`: a draw of a named pipeline runs in a pass of its own.
+        #[cfg(target_vendor = "apple")]
+        if let Some(split) = super::split_draws::asked() {
+            super::split_draws::Split::cut(&mut cut, |k| {
+                matches!(cmds[k], Cmd::Draw { binding: Some(b), .. } if split.names(&b.name))
+            });
+        }
+
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
         let pre = self.twin_copies_before(&cmds, &mut cut);

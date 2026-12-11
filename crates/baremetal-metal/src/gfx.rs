@@ -6116,6 +6116,15 @@ impl Metal {
                     None => l.push_str(&format!("; {k:#x} x{n}")),
                 }
             }
+            // `BAREMETAL_TRACE_SPLIT_DRAWS`: a pass of one draw says which draw it is.
+            if let [d] = rp.draws.as_slice()
+                && crate::split_trace::on()
+            {
+                let k = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
+                let name = names.get(&k).map_or("?", String::as_str);
+                let n = crate::split_trace::single(name, &d.call, d.indirect.map(|i| i.1 as usize), &d.root.0);
+                l.push_str(&format!("; split draw #{n}"));
+            }
             drop(names);
             e.setLabel(Some(&self.cap_label(l)));
         }

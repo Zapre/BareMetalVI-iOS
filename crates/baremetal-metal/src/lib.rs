@@ -41,6 +41,7 @@ pub mod prebuilt;
 pub mod live_source;
 pub mod value_trace;
 pub mod flight_watch;
+mod split_trace;
 // The test files name this crate as cargo's test executables do.
 #[cfg(all(target_vendor = "apple", feature = "selftest"))]
 extern crate self as baremetal_metal;
