@@ -3036,6 +3036,7 @@ impl GraphicsBackend for Metal {
         self.trace_commit(serial, queue_id, &label);
         if let Some((s, l, enc)) = &tinfo {
             IN_FLIGHT.lock().unwrap().insert(*s, (std::time::Instant::now(), format!("{l} | {enc}")));
+            crate::flight_watch::committed(*s, enc);
             GATED.lock().unwrap().insert(*s, std::mem::take(&mut *self.trace_args.borrow_mut()));
         }
         // The handler is installed before commit, but latency must start at commit, not before
@@ -3071,6 +3072,7 @@ impl GraphicsBackend for Metal {
             landed(serial, queue_id, done.error().is_some());
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
+                crate::flight_watch::ended(*s);
                 gated_args(*s, true);
                 if done.error().is_none()
                     && let Some(t) = started
@@ -3337,6 +3339,7 @@ impl Metal {
         let trace = self.trace_fails;
         let tinfo = tinfo.map(|(d, args)| {
             IN_FLIGHT.lock().unwrap().insert(serial, (std::time::Instant::now(), d.clone()));
+            crate::flight_watch::committed(serial, &d);
             GATED.lock().unwrap().insert(serial, args);
             d
         });
@@ -3366,6 +3369,7 @@ impl Metal {
             // (a time-out carries no encoder states, so the label alone does not name the pass).
             if let Some(d) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(&serial).map(|(t, _)| t);
+                crate::flight_watch::ended(serial);
                 let secs = started.map_or(0.0, |t| t.elapsed().as_secs_f64());
                 let args = gated_args(serial, true);
                 if (error.is_some() || secs > 1.0)

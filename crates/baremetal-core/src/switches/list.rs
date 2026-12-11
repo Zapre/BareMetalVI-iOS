@@ -484,6 +484,8 @@ super::switches! {
         "Logs the descriptor table entries the host mirrors again; sites also logs the title's store sites";
     TRACE_DISPATCH_FLAGS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs the first dispatch with each flags value and its unknown bits, and the first type-105 indirect one";
+    TRACE_DISPATCH_INPUT: String = "unset", Gpu, Diagnostic, Value,
+        "<hash>:<table slot>.<entry>:<constants slot>.<dword>:<bytes>: logs whether that compute shader's input block changed before its command buffer ended", requires TRACE_GPU_FAILS;
     TRACE_FLOW: List = "unset", Gpu, Diagnostic, Value,
         "<seconds>[,<frames>]: after that many seconds, captures the draw flow for that many presents (2)";
     TRACE_FLOW_DRAWS: Bool = "off", Gpu, Diagnostic, Set,

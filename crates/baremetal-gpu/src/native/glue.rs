@@ -807,7 +807,7 @@ const FAST_ALL: u8 = 63;
 /// so it is that row. `BAREMETAL_UPSCALER=9`'s hooks only see FidelityFX's programs, which
 /// `list_local::try_dispatch` sends to the locked path alone (`metalfx::takes_lock`).
 pub(super) type FastOff = (&'static str, u8, fn() -> bool);
-pub(super) const FAST_RECORDING_OFF: [FastOff; 15] = [
+pub(super) const FAST_RECORDING_OFF: [FastOff; 16] = [
     ("BAREMETAL_LIST_LOCAL=0 or BAREMETAL_LIST_BINDS_LOCAL=0", FAST_ALL, || !super::list_local::enabled()),
     // `pass_note` reads the title's textures for each command.
     ("BAREMETAL_TRACE_PASSES (its window)", FAST_ALL, pass_on),
@@ -829,6 +829,8 @@ pub(super) const FAST_RECORDING_OFF: [FastOff; 15] = [
     ("BAREMETAL_AMBIENT (without BAREMETAL_AMBIENT_FAST=1)", FAST_ALL, || super::ambient::on() && !super::ambient::fast()),
     // Changes the picture: fills a texture from the CPU before the dispatch, under TITLE.
     ("BAREMETAL_DEBUG_FILL_INPUT", FAST_ALL, || env_set!("BAREMETAL_DEBUG_FILL_INPUT")),
+    // `dispatch_note::note` reads a direct dispatch's table entry and constants under TITLE.
+    ("BAREMETAL_TRACE_DISPATCH_INPUT", FAST_DISPATCH, super::dispatch_note::on),
     // `trace_record_dispatch` (direct and indirect dispatches) reads the tables under TITLE.
     ("BAREMETAL_TRACE_RECORD_WRITERS", FAST_DISPATCH | FAST_INDIRECT_DISPATCH, tracing_record_writers),
     // The first records of each pipeline's indirect dispatches, logged by the locked path.
@@ -4622,6 +4624,9 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 let previous_len = l.list.cmds_len();
                 trace_record_dispatch(t, l, "ran");
                 trace_compute_root(t, l, [x, y, z]);
+                if super::dispatch_note::on() {
+                    super::dispatch_note::note(&t.host, l.pipeline, l.list.compute_args());
+                }
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
                 }
