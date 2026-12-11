@@ -376,6 +376,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     runs_fresh: Cell<u64>,
     /// `BAREMETAL_POOL_PAGES_KEEP=1`: runs are never dropped.
     keep_runs: bool,
+    /// `BAREMETAL_POOL_PAGES_SHOW=mapped`: a page the GPU can reach has a view whether or not
+    /// the scan has found data in its chunk ([`Self::follow_runs`]).
+    runs_by_mapping: bool,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -985,6 +988,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             page_view: RefCell::default(),
             runs_fresh: Cell::new(u64::MAX),
             keep_runs: baremetal_core::switches::POOL_PAGES_KEEP.on(),
+            runs_by_mapping: super::regions::by_mapping(
+                baremetal_core::switches::POOL_PAGES_SHOW.var().ok().as_deref(),
+                cfg!(target_os = "ios"),
+            ),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -5260,7 +5267,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut runs = regions.borrow_mut();
             for &(pool, _, len) in &pools {
                 let reach = view.reach.get(&pool).map_or(&[][..], Vec::as_slice);
-                let alive = bits.get(&pool);
+                // By mapping: what the title mapped for the GPU has its view at once. By data: only
+                // in a chunk the scan found written, which it looks for every 200 ms; a shader
+                // that reads such a page meanwhile reads zeros.
+                let alive = if self.runs_by_mapping { None } else { bits.get(&pool) };
                 let shown = |page: u64| {
                     let c = page * addr::PAGE / chunk;
                     super::regions::bit(reach, page) && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))

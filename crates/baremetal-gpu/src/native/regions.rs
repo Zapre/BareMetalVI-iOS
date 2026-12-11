@@ -58,6 +58,23 @@ pub fn bit(bits: &[u64], page: u64) -> bool {
     bits.get((page / 64) as usize).is_some_and(|w| w >> (page % 64) & 1 != 0)
 }
 
+/// `BAREMETAL_POOL_PAGES_SHOW`: whether a page the GPU can reach gets its view as soon as it is
+/// mapped (`mapped`), or only once a scan has found data in its chunk (`written`). Unset or
+/// anything else: `default`.
+///
+/// The scan looks every 200 ms, and a table given out before it found a chunk shows no page of
+/// that chunk: a shader that reads there reads zeros. A phone's census counted 26 of 75 chunks
+/// found that way as late. A shader that reads zero where the title put an offset then works
+/// at the start of whatever it was to work in; the title's one view over its command pages and
+/// the two regions after them starts with the command pages.
+pub fn by_mapping(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        Some("mapped") => true,
+        Some("written") => false,
+        _ => default,
+    }
+}
+
 /// Which title pages of each pool the GPU can reach, a bit a page: those some mapping shows
 /// that is not for the CPU only, but for a page a much shorter mapping gives to the CPU alone
 /// (the title maps its streaming pool whole for the GPU, and pages of it again, one by one,
@@ -385,6 +402,15 @@ impl Regions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_switch_says_whether_a_view_waits_for_data() {
+        // Unset: the platform's way. Named: that way. Anything else: the platform's.
+        assert!(by_mapping(None, true) && !by_mapping(None, false));
+        assert!(by_mapping(Some(" mapped "), false));
+        assert!(!by_mapping(Some("written"), true));
+        assert!(by_mapping(Some("1"), true) && !by_mapping(Some("1"), false));
+    }
 
     const MIB: u64 = 1 << 20;
 

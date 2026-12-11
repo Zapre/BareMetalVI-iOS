@@ -382,6 +382,8 @@ super::switches! {
         "With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none";
     POOL_PAGES_KEEP: Bool = "off", Gpu, Experimental, Number,
         "With BAREMETAL_POOL_PAIRS=pages, 1: a run of pages keeps its view and buffer for good, also when its pages go";
+    POOL_PAGES_SHOW: Enum = "mapped on iOS, else written", Gpu, Experimental, Value,
+        "With BAREMETAL_POOL_PAIRS=pages, which mapped pages get a view: mapped (all the GPU can reach, at once) or written (when a scan finds data in their chunk)";
     POOL_PAIRS: Enum = "live", Gpu, Experimental, Value,
         "With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks";
     POOL_PAIRS_IDLE: Int = "0", Gpu, Experimental, Value,
