@@ -637,6 +637,29 @@ impl Slice {
     }
 }
 
+/// Where a pool's own mapping has title memory `[at, at + len)`: the address there of its first byte, if
+/// physical-page views show all of it and one pool's pages in order. `None` for memory that is no pool's,
+/// or that is pieces of several. For what is told to a GPU side in the pools' own addresses.
+pub fn in_pool(at: usize, len: usize) -> Option<usize> {
+    let physical = physical();
+    let (&base, (size, first)) = physical.views.range(..=at).next_back()?;
+    if at >= base + size {
+        return None;
+    }
+    let pool = &first.pool;
+    let start = first.index * PAGE + (at - base);
+    // The views after the first go on where it ends, in the title's addresses and in the pool.
+    let (mut shown, mut next) = (base + size, first.index * PAGE + size);
+    while shown < at + len {
+        let (size, slice) = physical.views.get(&shown)?;
+        if !Arc::ptr_eq(&slice.pool, pool) || slice.index * PAGE != next {
+            return None;
+        }
+        (shown, next) = (shown + size, next + size);
+    }
+    Some(pool.info.base + start)
+}
+
 /// The view of the title's pager over its whole pool, once the title has mapped it
 /// ([`Observer::pager_view`]): the pool, the view's address and its length.
 pub fn pager_view() -> Option<(PoolInfo, usize, usize)> {
@@ -2716,6 +2739,29 @@ mod tests {
         }
         assert_eq!(trips("a view over another"), [(second, first)]);
         assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn title_memory_is_found_in_its_pools_own_mapping() {
+        let (a, b) = (allocate(3), allocate(1));
+        let r = reserve(5);
+        // Pages 1 and 2 of the first allocation, then its page 0, then the second allocation's page.
+        assert_eq!(XMemMapPhysicalPages(r, 2, a[1..].as_ptr()), r);
+        assert_eq!(XMemMapPhysicalPages(at(r, 2), 1, a.as_ptr()), at(r, 2));
+        assert_eq!(XMemMapPhysicalPages(at(r, 3), 1, b.as_ptr()), at(r, 3));
+        let base = |page: usize| physical().pages.get(&page).expect("known page").pool.info.base;
+        let r = r as usize;
+        assert_eq!(in_pool(r + 5, 2 * PAGE - 5), Some(base(a[0]) + PAGE + 5));
+        assert_eq!(in_pool(r + 2 * PAGE, PAGE), Some(base(a[0])));
+        assert_eq!(in_pool(r + 3 * PAGE + 8, 16), Some(base(b[0]) + 8));
+        // Not in the pool's order, of two pools, past what is mapped, and no pool's at all.
+        assert_eq!(in_pool(r + PAGE, 2 * PAGE), None);
+        assert_eq!(in_pool(r + 2 * PAGE, 2 * PAGE), None);
+        assert_eq!(in_pool(r + 3 * PAGE, 2 * PAGE), None);
+        assert_eq!(in_pool(r + 4 * PAGE, 8), None);
+        assert_eq!(XMemMapPhysicalPages(r as *mut c_void, 5, std::ptr::null()), r as *mut c_void);
+        assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
 

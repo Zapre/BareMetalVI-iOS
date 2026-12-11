@@ -166,27 +166,29 @@ fn readable(at: u64, len: u64) -> bool {
     true
 }
 
-/// Starts the watch if the switch asks for it. Once; it costs a thread that reads.
+/// Starts the watch if the switch asks for it, and has the GPU side log the value writes into the command
+/// pages if its switch does (`BAREMETAL_TRACE_VALUE_WRITES`: only this module knows where the pages are).
+/// Once; it costs a thread that reads.
 pub fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let raw = baremetal_core::switches::TRACE_COMMAND_PAGES.var().ok();
-        let every = match parse(raw.as_deref()) {
-            Ok(Some(every)) => every,
-            Ok(None) => return,
-            Err(why) => {
-                tracing::warn!("command pages: {why}; not watched");
-                return;
-            }
-        };
-        let spawned = std::thread::Builder::new().name("command pages".into()).spawn(move || watch(every));
+        let every = parse(raw.as_deref()).unwrap_or_else(|why| {
+            tracing::warn!("command pages: {why}; not watched");
+            None
+        });
+        let values = baremetal_core::switches::TRACE_VALUE_WRITES.var().is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        if every.is_none() && !values {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("command pages".into()).spawn(move || watch(every, values));
         if let Err(error) = spawned {
             tracing::warn!(%error, "command pages: no thread for the watch");
         }
     });
 }
 
-fn watch(every: Duration) {
+fn watch(every: Option<Duration>, values: bool) {
     // The title's image, then its pool: both come during the boot.
     let pool = loop {
         std::thread::sleep(Duration::from_millis(200));
@@ -202,14 +204,38 @@ fn watch(every: Duration) {
             break pool;
         }
     };
+    let (all, lists) = (u64::from(pool.count) * u64::from(pool.page), u64::from(pool.count) * DESCRIPTOR);
     tracing::info!(
         pages = pool.count,
         page_kib = pool.page >> 10,
         base = format_args!("{:#x}", pool.base),
-        every_ms = every.as_millis() as u64,
-        "command pages: the lists of the title's command pages are watched (BAREMETAL_TRACE_COMMAND_PAGES)"
+        mib = all >> 20,
+        "command pages: the title's GPU command pages"
     );
-    let (all, lists) = (u64::from(pool.count) * u64::from(pool.page), u64::from(pool.count) * DESCRIPTOR);
+    if values {
+        // The GPU side speaks of title memory by the pools' own mappings.
+        match super::xmem_physical::in_pool(pool.base as usize, all as usize) {
+            Some(at) => {
+                baremetal_gpu::native::watch_value_writes(at, all as usize);
+                tracing::info!(
+                    title = format_args!("{:#x}", pool.base),
+                    pool = format_args!("{at:#x}"),
+                    "command pages: the GPU side logs the value writes into them (BAREMETAL_TRACE_VALUE_WRITES); its addresses are the pool's, {:#x} from the title's",
+                    (at as u64).wrapping_sub(pool.base)
+                );
+            }
+            None => tracing::warn!(
+                "command pages: their buffer is not one run of a pool's pages; the GPU side is not told where they are (BAREMETAL_TRACE_VALUE_WRITES)"
+            ),
+        }
+    }
+    let Some(every) = every else {
+        return;
+    };
+    tracing::info!(
+        every_ms = every.as_millis() as u64,
+        "command pages: their lists are watched (BAREMETAL_TRACE_COMMAND_PAGES)"
+    );
     // A descriptor's count of uses is not at a multiple of eight: unaligned reads.
     // SAFETY: both ranges are seen readable before each look, and a node is read only where `check` found
     // it inside a page.
