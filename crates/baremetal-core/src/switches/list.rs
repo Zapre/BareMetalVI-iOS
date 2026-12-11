@@ -300,6 +300,8 @@ super::switches! {
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
     EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,
         "Steps the auto-exposure shader by the recent present interval (#627)";
+    GPU_REVOKED_PAYS: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: after iOS revokes the process's use of the GPU, failed command buffers' fences and value writes are still paid on the CPU, as before";
     GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
         "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,

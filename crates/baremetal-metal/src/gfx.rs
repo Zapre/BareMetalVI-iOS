@@ -3110,6 +3110,7 @@ impl GraphicsBackend for Metal {
                 if e.code() == OUT_OF_MEMORY {
                     crate::pressure::gpu_out_of_memory();
                 }
+                crate::revoked::failed(e.code());
                 owed.recover();
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
@@ -3394,6 +3395,9 @@ impl Metal {
             }
             if error.as_ref().is_some_and(|e| e.code() == OUT_OF_MEMORY) {
                 crate::pressure::gpu_out_of_memory();
+            }
+            if let Some(e) = &error {
+                crate::revoked::failed(e.code());
             }
             if dropped || error.is_some() {
                 owed.recover();
@@ -3835,6 +3839,10 @@ impl Owed {
     /// under the lock, so the handler and a racing attach never both pay them (a second payment
     /// could overwrite a newer value the title wrote in between).
     fn pay_refund(&self) {
+        // Once the system ignores the process's GPU work, nothing more is paid (`revoked`).
+        if crate::revoked::holds() {
+            return;
+        }
         let refund = std::mem::take(&mut *self.refund.lock().unwrap_or_else(|e| e.into_inner()));
         if refund.fills.is_empty() && refund.events.is_empty() {
             return;
@@ -3870,6 +3878,11 @@ impl Owed {
     /// buffer as done, so a later attach pays at once: a command buffer the GPU never reports on
     /// ([`recover_lost`]) or left at a stop has no completion handler to pay it (#10).
     pub(crate) fn recover(&self) {
+        // Once the system ignores the process's GPU work, nothing more is paid (`revoked`): the
+        // title stops at its next wait instead of running on over work that never ran.
+        if crate::revoked::holds() {
+            return;
+        }
         self.recovery.call_once(|| {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let now = crate::metal::since_start();
