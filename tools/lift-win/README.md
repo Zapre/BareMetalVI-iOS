@@ -165,6 +165,31 @@ changed. Measured on a copy of the phone's lift (4 jobs, beside other builds):
 | n units changed | about 60 s + 60 CPU s a unit (the slowest unit 178 s) |
 | `rt.h` changed, or a lift option | every unit: 5.6 CPU-hours, an hour at 6 jobs |
 
+## A variant of a built lift: other baked values, the lift left as it is
+
+`variant.py` makes a second dist folder from a lift that is already built, for a change in what
+`lift_input` bakes (`BAREMETAL_STREAM_POOL_MIB`, an output size), without writing to the lift folder or
+its dist folder:
+
+    python tools/lift-win/variant.py <game folder> D:\port\bmvi-lift\lift D:\port\bmvi-lift\dist ^
+        D:\port\bmvi-lift\p2048\a D:\port\bmvi-lift\dist-p2048 --set BAREMETAL_STREAM_POOL_MIB=2048
+
+It lifts the changed input into the work folder, takes the units whose text differs from the lift's,
+compiles those with the lift's own `rt.h` and flags (`build.json`), links the image from the lift's other
+objects, and copies every other dylib. It stops unless each of these holds: `lift_input` with the lift's
+settings still writes the lift's input byte for byte; the lift's source of each such unit, compiled here,
+gives the lift's object byte for byte; the lift's objects, linked here, give the dist folder's image byte
+for byte. So the new image differs from the old by the changed units and nothing else. `<work>\report.txt`
+has the SHA-256 of every file in both folders and the lines that differ. A lift option
+(`BAREMETAL_LIFT_*`) is refused: it changes every unit and is a lift of its own.
+
+A changed unit that comes out a few bytes shorter or longer moves all the code after it, so the two
+images cannot be compared byte by byte: the linker also places some of its branch thunks elsewhere. Compare
+the unit's two objects function by function instead (`llvm-objdump -d -r`, addresses left out).
+
+Measured 2026-12-11 for a streaming pool of 2,048 MiB, 4 jobs: one unit of 282 (`tu_00096.c`, 13 lines), 5
+minutes for the default lift (the unit compiles twice, 90 s each) and 3 for the lift with both options.
+
 ## Display values baked into the lift
 
 `lift_input` bakes `BAREMETAL_OUTPUT`, `BAREMETAL_UPSCALER`, `BAREMETAL_RENDER_SCALE` and the watchdog
