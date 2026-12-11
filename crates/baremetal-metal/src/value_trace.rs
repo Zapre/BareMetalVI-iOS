@@ -102,13 +102,42 @@ pub(crate) struct Touched(std::collections::HashMap<(usize, usize, usize), Touch
 const KEPT: usize = 262_144;
 const SAID: usize = 4096;
 
+/// The title's rule for what it cuts from its command pages, as the system layer read it from
+/// the title's code: blocks are cut downward from a page's top, a request that does not fit
+/// takes a new page, and the page's last bytes hold its list node. So nothing the title hands
+/// out of those pages crosses a page's end or reaches its last [`NODE`] bytes. The watched range
+/// is those pages, [`PAGE`] bytes each from the range's start.
+const PAGE: usize = 128 << 10;
+const NODE: usize = 24;
+
+/// How `[at, at + len)` breaks that rule in pages that start at `from`: `None` if it does not.
+pub(crate) fn outside_the_rule(from: usize, at: usize, len: usize) -> Option<&'static str> {
+    if len == 0 {
+        return None;
+    }
+    let Some(offset) = at.checked_sub(from) else { return Some("starts before the pages and runs into them") };
+    let end = offset % PAGE + len;
+    if end > PAGE {
+        Some("crosses a page's end")
+    } else if end > PAGE - NODE {
+        Some("reaches a page's last 24 bytes, where its list node is")
+    } else {
+        None
+    }
+}
+
 impl Touched {
     /// Notes one; whether it is new and among the first [`SAID`] (those get a line each).
     fn note(&mut self, what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug, now: f64) -> bool {
+        self.note_new(what, at, len, detail, now).1
+    }
+
+    /// Notes one; whether it is new, and whether it is among the first [`SAID`] new ones.
+    fn note_new(&mut self, what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug, now: f64) -> (bool, bool) {
         let key = (what.as_ptr() as usize, at, len);
         if let Some(t) = self.0.get_mut(&key) {
             (t.last, t.times) = (now, t.times + 1);
-            return false;
+            return (false, false);
         }
         if self.0.len() >= KEPT {
             // Rare: the half set up longest ago goes, in one pass.
@@ -119,7 +148,7 @@ impl Touched {
         }
         self.0.insert(key, Touch { what, at, len, detail: format!("{detail:?}"), first: now, last: now, times: 1 });
         self.1 += 1;
-        self.1 <= SAID
+        (true, self.1 <= SAID)
     }
 
     /// What was seen over `[address, address + len)`, lowest address first: one clause each.
@@ -174,14 +203,33 @@ pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn st
     if !wanted(Asked::Watched, watched, at, len) {
         return;
     }
+    let (from, n) = watched.unwrap_or_default();
     let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
-    if touched.get_or_insert_with(Default::default).note(what, at, len, detail, now()) {
-        let (from, n) = watched.unwrap_or_default();
+    let (new, say) = touched.get_or_insert_with(Default::default).note_new(what, at, len, detail, now());
+    drop(touched);
+    if say {
         tracing::info!(
             "in the watched range: {what} at={at:#x} len={len} end={:#x} ({detail:?}); the range is {from:#x}..{:#x}",
             at + len,
             from + n
         );
+    }
+    // What the title does not cut from its command pages: said for each new place, whatever
+    // the number of lines before.
+    if new
+        && let Some(how) = outside_the_rule(from, at, len)
+    {
+        static SAID_OUTSIDE: AtomicU32 = AtomicU32::new(0);
+        if SAID_OUTSIDE.fetch_add(1, Ordering::Relaxed) < 2000 {
+            let offset = at.saturating_sub(from);
+            tracing::warn!(
+                "in the watched range, not as the title cuts its command pages: {what} at={at:#x} len={len} end={:#x} ({detail:?}) {how}: page {} at +{:#x}, t={:.3}",
+                at + len,
+                offset / PAGE,
+                offset % PAGE,
+                now()
+            );
+        }
     }
 }
 
@@ -238,6 +286,23 @@ mod tests {
         assert!(wanted(Asked::Watched, range, 0xff8, 16) && wanted(Asked::Watched, range, 0x10ff, 8));
         assert!(!wanted(Asked::Watched, range, 0xff0, 16) && !wanted(Asked::Watched, range, 0x1100, 1));
         assert!(!wanted(Asked::Watched, None, 0x1080, 1));
+    }
+
+    #[test]
+    fn a_range_the_title_would_not_cut_from_a_command_page_is_told() {
+        let from = 0x7a6c_4f00_00usize;
+        // Inside a page, up to the node: the title's.
+        assert_eq!(outside_the_rule(from, from + 0x1f3e0, 0xa90), None);
+        assert_eq!(outside_the_rule(from, from + 5 * PAGE + 0x1ff80, 0x60 + 8), None);
+        assert_eq!(outside_the_rule(from, from, PAGE - NODE), None);
+        // Into the node, to the page's end, over it.
+        assert_eq!(outside_the_rule(from, from + 0x1ff80, 0x60 + 9), Some("reaches a page's last 24 bytes, where its list node is"));
+        assert_eq!(outside_the_rule(from, from + 3 * PAGE + 0x1ffe8, 24), Some("reaches a page's last 24 bytes, where its list node is"));
+        assert_eq!(outside_the_rule(from, from + 0x1ff68, 0x200), Some("crosses a page's end"));
+        assert_eq!(outside_the_rule(from, from + 2 * PAGE, 3 * PAGE), Some("crosses a page's end"));
+        // From before the pages into them; nothing at all.
+        assert_eq!(outside_the_rule(from, from - 16, 64), Some("starts before the pages and runs into them"));
+        assert_eq!(outside_the_rule(from, from + 8, 0), None);
     }
 
     #[test]
