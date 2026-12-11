@@ -283,14 +283,13 @@ fn wait_text(wait: &Wait) -> String {
 }
 
 /// Writes one report through `line`.
-fn report(stalled: Duration, number: u32, line: &mut dyn FnMut(&str)) {
+fn report(what: &str, number: u32, line: &mut dyn FnMut(&str)) {
     let seen = threads();
     let waits = progress::waits();
     // Out before anything is named: naming asks the dynamic loader, which a stuck thread could hold. A report
     // that stops after this line says so.
     line(&format!(
-        "stall: no progress for {} s; {} threads, {} noted waits (report {number})",
-        stalled.as_secs(),
+        "stall: {what}; {} threads, {} noted waits (report {number})",
         seen.len(),
         waits.len()
     ));
@@ -367,6 +366,29 @@ fn limit_of(raw: Option<&str>, phone: bool) -> Option<u64> {
     }
 }
 
+/// The title's own count of frames (its executable, version 1.0.2.1: the eight bytes at image offset
+/// +0x6cee308, which +0x24844d0 reads at each frame's end); `None` before the image is mapped, for another
+/// build of the title, and off Apple hosts.
+fn title_frame() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        const FRAME_INDEX: usize = 0x6CE_E308;
+        let image = crate::modules::stream_budget::image()??;
+        // SAFETY: the known build's mapped image; the word lies in its data.
+        Some(unsafe { ((image + FRAME_INDEX) as *const u64).read_volatile() })
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    None
+}
+
+/// The seconds the title's frame count may stand before that is reported by itself, given the limit for no
+/// progress at all: three times as long and half a minute at the least. A title that stands on one frame
+/// often still has waits that complete (its audio thread's, a thread that polls with an event): the
+/// progress count then never stands, and two phone runs stood for minutes with no report.
+fn frame_limit(limit: u64) -> u64 {
+    (3 * limit).max(30)
+}
+
 /// What the watching thread does at one look: `Some(n)` to write report `n` now.
 #[derive(Default)]
 struct Watch {
@@ -429,6 +451,8 @@ pub fn start() {
                     ticks: progress::ticks(),
                     ..Watch::default()
                 };
+                // The same watch over the title's frame count, from its first frame on.
+                let mut frames = Watch::default();
                 let mut last = Instant::now();
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
@@ -436,15 +460,33 @@ pub fn start() {
                     // has not stalled for the whole of it, but it has not made progress either.
                     let step = last.elapsed().as_secs().max(1);
                     last = Instant::now();
+                    let frame = title_frame().filter(|&frame| frame != 0);
+                    let standing = frame.map_or(Look::Nothing, |frame| frames.look(frame, step, frame_limit(limit)));
                     match watch.look(progress::ticks(), step, limit) {
-                        Look::Nothing => {}
-                        Look::Report(n) => report(Duration::from_secs(watch.quiet), n, &mut |l| {
-                            tracing::warn!("{l}")
-                        }),
+                        Look::Report(n) => {
+                            report(&format!("no progress for {} s", watch.quiet), n, &mut |l| tracing::warn!("{l}"));
+                            continue;
+                        }
                         Look::Over { quiet, reports } => {
                             tracing::warn!(
                                 "stall: over: progress again after {quiet} s ({reports} reports)"
                             );
+                        }
+                        Look::Nothing => {}
+                    }
+                    match standing {
+                        Look::Nothing => {}
+                        Look::Report(n) => report(
+                            &format!(
+                                "the title's frame count stands at {} for {} s while waits still complete",
+                                frame.unwrap_or(0),
+                                frames.quiet
+                            ),
+                            n,
+                            &mut |l| tracing::warn!("{l}"),
+                        ),
+                        Look::Over { quiet, reports } => {
+                            tracing::warn!("stall: over: a new frame after {quiet} s ({reports} reports)");
                         }
                     }
                 }
@@ -498,6 +540,25 @@ mod tests {
             assert_eq!(w.look(8, 1, 10), Look::Nothing);
         }
         assert_eq!(w.look(8, 1, 10), Look::Report(1));
+    }
+
+    #[test]
+    fn a_frame_count_that_stands_is_a_stall_of_its_own() {
+        // Half a minute at the least, and three times the limit for no progress at all.
+        assert_eq!((frame_limit(5), frame_limit(10), frame_limit(20)), (30, 30, 60));
+        // The same watch, fed the title's frame count: frames a few seconds apart are none.
+        let mut w = Watch::default();
+        for frame in 1..20 {
+            for _ in 0..9 {
+                assert_eq!(w.look(frame, 1, frame_limit(10)), Look::Nothing);
+            }
+        }
+        // The look that sees frame 20 come, then 29 s of it standing.
+        for _ in 0..30 {
+            assert_eq!(w.look(20, 1, frame_limit(10)), Look::Nothing);
+        }
+        assert_eq!(w.look(20, 1, frame_limit(10)), Look::Report(1));
+        assert_eq!(w.look(21, 1, frame_limit(10)), Look::Over { quiet: 30, reports: 1 });
     }
 
     #[test]
