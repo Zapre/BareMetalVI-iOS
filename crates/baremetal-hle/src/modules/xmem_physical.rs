@@ -403,7 +403,7 @@ fn give_back_due(grace_ms: u64) -> Pass {
     };
     let runs = pager.let_go.due(until, GIVE_BACK_RUNS, GIVE_BACK_RUN_PAGES);
     let mut pass = Pass::Idle;
-    for (i, &(first, n)) in runs.iter().enumerate() {
+    'runs: for (i, &(first, n)) in runs.iter().enumerate() {
         if began.elapsed() > GIVE_BACK_HOLD {
             pass = Pass::More;
             break;
@@ -420,54 +420,53 @@ fn give_back_due(grace_ms: u64) -> Pass {
             continue;
         }
         // A page a GPU buffer still covers stays as it is and waits again: a hole under a buffer in
-        // flight is a hole under pages the GPU holds. Only the first pages that nothing covers go now.
+        // flight is a hole under pages the GPU holds. The pages around it go now.
         let base = pager.pool.info.base;
         let held = |index: usize, pages: usize| {
             GIVE_BACK_VETO.get().is_some_and(|veto| veto(base + index * PAGE, pages * PAGE))
         };
-        let n = if held(first, n) {
-            let clear = (0..n).take_while(|&k| !held(first + k, 1)).count();
+        let clear = if held(first, n) {
+            let (clear, covered) = give_back::around(first, n, &held);
             let now = give_back::now_ms();
-            for index in first + clear..first + n {
+            for &index in &covered {
                 pager.let_go.let_go(index, now);
             }
-            give_back::held(n - clear);
-            if clear == 0 {
-                continue;
-            }
+            give_back::held(covered.len());
             clear
         } else {
-            n
+            vec![(first, n)]
         };
-        let call = std::time::Instant::now();
-        let result = pager.pool.pool.give_back(first * PAGE, n * PAGE);
-        let took = call.elapsed();
-        let sampled = CALLS_SAMPLED.fetch_add(1, Ordering::Relaxed) < give_back::SAMPLED;
-        let kept = (sampled && result.is_ok())
-            .then(|| mem::touched(pager.pool.info.base + first * PAGE, n * PAGE).map(|t| t.resident))
-            .flatten();
-        give_back::gave(n, took.as_micros() as u64, result.is_ok(), kept);
-        match result {
-            Ok(()) => FAILED_RUNNING.store(0, Ordering::Relaxed),
-            Err(error) => {
-                if FAILED_RUNNING.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_MOST {
-                    tracing::warn!(
-                        %error,
-                        "streamed memory: giving pages back failed {FAILED_MOST} times in a row; they stay in memory from here on"
-                    );
-                    pass = Pass::Off;
-                    break;
+        for (first, n) in clear {
+            let call = std::time::Instant::now();
+            let result = pager.pool.pool.give_back(first * PAGE, n * PAGE);
+            let took = call.elapsed();
+            let sampled = CALLS_SAMPLED.fetch_add(1, Ordering::Relaxed) < give_back::SAMPLED;
+            let kept = (sampled && result.is_ok())
+                .then(|| mem::touched(base + first * PAGE, n * PAGE).map(|t| t.resident))
+                .flatten();
+            give_back::gave(n, took.as_micros() as u64, result.is_ok(), kept);
+            match result {
+                Ok(()) => FAILED_RUNNING.store(0, Ordering::Relaxed),
+                Err(error) => {
+                    if FAILED_RUNNING.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_MOST {
+                        tracing::warn!(
+                            %error,
+                            "streamed memory: giving pages back failed {FAILED_MOST} times in a row; they stay in memory from here on"
+                        );
+                        pass = Pass::Off;
+                        break 'runs;
+                    }
                 }
             }
-        }
-        if took > SLOW && SLOW_CALLS.fetch_add(1, Ordering::Relaxed) + 1 >= SLOW_MOST {
-            tracing::warn!(
-                ms = took.as_millis() as u64,
-                mib = (n * PAGE) >> 20,
-                "streamed memory: giving pages back held the title's page table this long for the third time; they stay in memory from here on (BAREMETAL_STREAM_GIVE_BACK)"
-            );
-            pass = Pass::Off;
-            break;
+            if took > SLOW && SLOW_CALLS.fetch_add(1, Ordering::Relaxed) + 1 >= SLOW_MOST {
+                tracing::warn!(
+                    ms = took.as_millis() as u64,
+                    mib = (n * PAGE) >> 20,
+                    "streamed memory: giving pages back held the title's page table this long for the third time; they stay in memory from here on (BAREMETAL_STREAM_GIVE_BACK)"
+                );
+                pass = Pass::Off;
+                break 'runs;
+            }
         }
     }
     give_back::waiting(pager.let_go.len());

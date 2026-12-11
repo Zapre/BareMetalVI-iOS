@@ -141,6 +141,38 @@ impl LetGo {
     }
 }
 
+/// Pages asked about at once where part of a run is covered ([`around`]): 1 MiB, the longest run the GPU
+/// side makes in a pager's pool, so that one answer is one of its buffers'.
+pub(crate) const PIECE: usize = (1 << 20) / PAGE;
+
+/// Of the pages `[first, first + n)`, the runs that `held` does not cover and the pages it does. `held`
+/// (first page, pages) says whether something covers any of those pages; it is asked for whole pieces of
+/// [`PIECE`] pages, as they lie in the pool, and page by page inside a piece that is covered.
+pub(crate) fn around(first: usize, n: usize, held: &dyn Fn(usize, usize) -> bool) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let (mut clear, mut covered): (Vec<(usize, usize)>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut free = |from: usize, pages: usize| match clear.last_mut() {
+        Some((start, len)) if *start + *len == from => *len += pages,
+        _ => clear.push((from, pages)),
+    };
+    let (mut at, end) = (first, first + n);
+    while at < end {
+        let piece = ((at / PIECE + 1) * PIECE).min(end) - at;
+        if !held(at, piece) {
+            free(at, piece);
+        } else {
+            for index in at..at + piece {
+                if held(index, 1) {
+                    covered.push(index);
+                } else {
+                    free(index, 1);
+                }
+            }
+        }
+        at += piece;
+    }
+    (clear, covered)
+}
+
 /// Bytes given back so far, the calls that took, their microseconds, the calls that failed; pages waiting
 /// now; of the first calls' bytes, those still in memory right after.
 static GIVEN: AtomicU64 = AtomicU64::new(0);
@@ -233,6 +265,28 @@ mod tests {
         for bad in ["-1", "601", "soon", "force:0", "1.5"] {
             assert!(parse(Some(bad), true).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_run_is_given_back_around_the_pages_something_covers() {
+        // Covered: page 20, and pages 40 to 44.
+        let held = |first: usize, n: usize| (first..first + n).any(|p| p == 20 || (40..45).contains(&p));
+        let asked = std::cell::Cell::new(0);
+        let counted = |first: usize, n: usize| {
+            asked.set(asked.get() + 1);
+            held(first, n)
+        };
+        // Nothing covered: one run, asked in pieces of 16 pages as they lie in the pool.
+        assert_eq!(around(3, 10, &counted), (vec![(3, 10)], vec![]));
+        assert_eq!(around(46, 40, &counted), (vec![(46, 40)], vec![]));
+        // Pages 46 and 47 end a piece, then two whole pieces, then the first six pages of one.
+        assert_eq!(asked.get(), 1 + 4);
+        // The pages around a covered one go, in runs that join across pieces.
+        assert_eq!(around(10, 40, &held), (vec![(10, 10), (21, 19), (45, 5)], vec![20, 40, 41, 42, 43, 44]));
+        // A run that is covered whole, and one that ends in a covered page.
+        assert_eq!(around(40, 5, &held), (vec![], vec![40, 41, 42, 43, 44]));
+        assert_eq!(around(18, 3, &held), (vec![(18, 2)], vec![20]));
+        assert_eq!(around(7, 0, &held), (vec![], vec![]));
     }
 
     #[test]
