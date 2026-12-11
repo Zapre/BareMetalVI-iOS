@@ -604,6 +604,14 @@ pub struct Options {
     /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
     /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
     pub native_f16: bool,
+    /// A mesh primitive with a corner past the program's vertices is culled. A corner is nine
+    /// bits of what the program exports, so up to 511, and the program's vertices are 256 at
+    /// most: on the console a meshlet's own data keeps its corners inside, but where the lists
+    /// a mesh draw reads were never written (a dispatch the host dropped) the corners are
+    /// whatever was there, and an index past a mesh shader's vertices is undefined on the host
+    /// (a phone's GPU faulted in such draws). Off by default; the native host sets it from
+    /// `BAREMETAL_SHADER_MESH_INDEX_BOUNDS=1`. Part of the cache key.
+    pub mesh_index_bounds: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console

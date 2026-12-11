@@ -380,6 +380,7 @@ fn lower_program_with(
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
         lower.shadow_occlusion = options.shadow_occlusion;
+        lower.mesh_index_bounds = options.mesh_index_bounds;
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
@@ -798,6 +799,8 @@ struct Lower<'a> {
     barrier_fence: BarrierFence,
     /// Whether the disabled BVH returns synthetic hits for the shadow pass.
     shadow_occlusion: bool,
+    /// [`Options::mesh_index_bounds`](super::Options).
+    mesh_index_bounds: bool,
     lds_bounds: bool,
     lds_first_init: bool,
     frame_seconds_at: Option<u32>,
@@ -1751,6 +1754,7 @@ impl<'a> Lower<'a> {
             lds_bounds: false,
             lds_first_init: false,
             shadow_occlusion: false,
+            mesh_index_bounds: false,
             frame_seconds_at: None,
             native_f16: false,
             half_outputs: half_outputs(&x.native.io),
@@ -18752,7 +18756,22 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        // A corner past the program's vertices culls the primitive too
+        // (`Options::mesh_index_bounds`): the program's own count, before a split takes
+        // vertices out of a pass.
+        if self.mesh_index_bounds
+            && let StageIo::Ms(ms) = &self.x.native.io
+        {
+            let most = self.s.m.i32(ms.max_vertices);
+            for k in 0..3 {
+                let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
+                let i = self.s.m.bin(c, Bin::LShr, x, shift);
+                let i = self.s.m.bin(c, Bin::And, i, mask);
+                let past = self.s.m.cmp(c, pred::IUGE, i, most);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+        }
         let mut args = vec![self.mesh_thread()];
         if let Some(split) = self.mesh_split() {
             args.extend(self.split_corners(split, x, culled));

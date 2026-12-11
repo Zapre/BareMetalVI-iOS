@@ -43,6 +43,18 @@ fn lowered_waves(
     prims: Vec<SigElement>,
     wave64: bool,
 ) -> Result<Lowered, ShaderError> {
+    lowered_options(stage, stage_io, words, outputs, prims, wave64, super::Options::default())
+}
+
+fn lowered_options(
+    stage: HwStage,
+    stage_io: StageIo,
+    words: &[u32],
+    outputs: Vec<SigElement>,
+    prims: Vec<SigElement>,
+    wave64: bool,
+    options: super::Options,
+) -> Result<Lowered, ShaderError> {
     let native = NativeProgram {
         stage,
         wave64,
@@ -56,7 +68,7 @@ fn lowered_waves(
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, &native)?;
-    lower::lower(&Parts {
+    lower::lower_graphics_pruned(&Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -78,7 +90,36 @@ fn lowered_waves(
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
-    })
+    }, false, None, options)
+}
+
+/// `Options::mesh_index_bounds`: a mesh program's primitive is also culled where a corner is
+/// past the program's vertices (three compares more), and nothing changes without the option.
+/// A corner is nine bits of the export, up to 511, and a program has 256 vertices at most: where
+/// the lists a mesh draw reads were never written, the corners are whatever was there.
+#[test]
+fn a_mesh_primitive_with_a_corner_past_the_vertices_is_culled_when_asked() {
+    let words = [
+        0x7E0E_02F2u32, // v_mov_b32 v7, 1.0
+        0x7E12_02FF,
+        0x0020_0400, // v_mov_b32 v9, 0x200400 (corners 0, 1, 2)
+        0xF800_0941,
+        0x0000_0009, // exp prim v9, off, off, off done
+        0xF800_08CF,
+        0x0707_0707, // exp pos0 v7, v7, v7, v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let io = || {
+        StageIo::Ms(MeshIo { outputs: vec![], clip_cntl: 0, threads: 32, max_vertices: 32, max_primitives: 32, topology: 2, lds_bytes: 0 })
+    };
+    let outputs = || vec![element("SV_Position", 0, 3, 0, 4, false)];
+    let lower = |options| lowered_options(HwStage::Ms, io(), &words, outputs(), vec![], false, options).unwrap();
+    let plain = lower(super::Options::default());
+    let again = lower(super::Options::default());
+    let bounded = lower(super::Options { mesh_index_bounds: true, ..Default::default() });
+    assert_eq!(plain.dxil, again.dxil);
+    assert_ne!(plain.dxil, bounded.dxil, "the option adds the compares");
+    assert!(bounded.dxil.len() > plain.dxil.len());
 }
 
 /// The stores named `dx.op.<name>.*`, checked: per block and output element, no stored value is

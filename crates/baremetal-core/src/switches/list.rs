@@ -420,6 +420,8 @@ super::switches! {
         "1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge)";
     SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
         "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
+    SHADER_MESH_INDEX_BOUNDS: Bool = "off", Gpu, Experimental, Number,
+        "1: a translated mesh shader culls a primitive with a corner past its vertices; every mesh shader's library is then another (convert them first)";
     SHADER_PARTICLE_LOCAL_WAVES: Bool = "off", Gpu, Experimental, Number,
         "Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15)";
     SHADER_SHADOW_OCCLUSION: Bool = "off", Gpu, Experimental, Number,

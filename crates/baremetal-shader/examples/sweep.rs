@@ -38,6 +38,7 @@ fn main() {
         .unwrap_or_else(|e| panic!("BAREMETAL_BARRIER_FENCE: {e}"));
     options.bvh_no_hit = !baremetal_core::switches::BVH_BUILDER.on();
     options.particle_local_waves = baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on();
+    options.mesh_index_bounds = baremetal_core::switches::SHADER_MESH_INDEX_BOUNDS.on();
     options.shadow_occlusion = baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on();
     options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();
     options.native_f16 = baremetal_core::switches::NATIVE_F16.on();

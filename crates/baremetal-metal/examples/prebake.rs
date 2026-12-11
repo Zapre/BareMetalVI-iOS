@@ -82,6 +82,7 @@ mod run {
             bvh_no_hit: !s::BVH_BUILDER.on(),
             shadow_occlusion: s::SHADER_SHADOW_OCCLUSION.on(),
             particle_local_waves: s::SHADER_PARTICLE_LOCAL_WAVES.on(),
+            mesh_index_bounds: s::SHADER_MESH_INDEX_BOUNDS.on(),
             no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
             no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
             no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
