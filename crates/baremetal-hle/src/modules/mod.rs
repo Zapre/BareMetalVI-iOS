@@ -27,6 +27,7 @@ pub mod storage;
 #[cfg(target_vendor = "apple")]
 #[cfg(target_vendor = "apple")]
 pub mod command_page_trap;
+pub mod image_pointers;
 pub mod command_pages;
 pub mod stream_budget;
 #[cfg(target_vendor = "apple")]

@@ -710,6 +710,8 @@ fn prepare(start: Start) -> Result<Running> {
             crate::stall::start();
             // `BAREMETAL_TRACE_COMMAND_PAGES`: a watch on the title's GPU command pages.
             crate::modules::command_pages::start();
+            // `BAREMETAL_WATCH_IMAGE_POINTERS`: pointers into the image whose low half is zeroed.
+            crate::modules::image_pointers::start();
             if let Some(before) = before_title {
                 before();
                 stage("before-title work done");
