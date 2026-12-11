@@ -207,6 +207,27 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sldx64 ldx64
 #endif
 
+/* RT_LOCK_FENCE begin */
+/* On x86 a locked instruction, and xchg with memory, is a full barrier: no later load of the thread passes its
+ * store, also when a compare-exchange fails. The lifter writes them as sequentially consistent builtins, and
+ * with LSE each is one arm64 instruction with acquire and release semantics (casal, swpal, ldaddal, ...). The
+ * architecture orders that instruction's write before every later access of the thread; a compare-exchange
+ * that fails writes nothing and is an acquire load only.
+ *   -DRT_LOCK_FENCE: a full barrier (dmb ish) after every one of them, failed compare-exchanges included.
+ * A build flag, not a lift option: the macros wrap the builtins the lifter emits, so no unit is lifted again.
+ * tools/lift-win/recompile.py builds a lift this way and passes this block to lifts made before it existed. */
+#if defined(RT_LOCK_FENCE) && !defined(RT_LOCKED)
+#define RT_LOCKED(e) __extension__({ __typeof__(e) rt_locked_ = (e); __atomic_thread_fence(__ATOMIC_SEQ_CST); rt_locked_; })
+#define __atomic_fetch_add(...) RT_LOCKED(__atomic_fetch_add(__VA_ARGS__))
+#define __atomic_fetch_sub(...) RT_LOCKED(__atomic_fetch_sub(__VA_ARGS__))
+#define __atomic_fetch_and(...) RT_LOCKED(__atomic_fetch_and(__VA_ARGS__))
+#define __atomic_fetch_or(...) RT_LOCKED(__atomic_fetch_or(__VA_ARGS__))
+#define __atomic_fetch_xor(...) RT_LOCKED(__atomic_fetch_xor(__VA_ARGS__))
+#define __atomic_exchange_n(...) RT_LOCKED(__atomic_exchange_n(__VA_ARGS__))
+#define __atomic_compare_exchange_n(...) RT_LOCKED(__atomic_compare_exchange_n(__VA_ARGS__))
+#endif
+/* RT_LOCK_FENCE end */
+
 #define MASK(n) ((n) == 64 ? ~0ull : ((1ull << (n)) - 1))
 static inline u64 sx(u64 v, int bits) { return (u64)((s64)(v << (64 - bits)) >> (64 - bits)); }
 

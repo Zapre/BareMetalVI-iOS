@@ -111,6 +111,7 @@ Decision (updated with measurements, see "Litmus results" below): a build withou
 - default: shared accesses are plain. Fastest. Observably wrong for TSO code (below).
 - `-DRT_TSO`: shared loads are acquire (`ldar`/`ldapr`), shared stores are release (`stlr`), misaligned ones take a plain access plus a barrier (LDAR/STLR fault on misaligned addresses, x86 does not), 128-bit accesses get a barrier on one side. This is option 2 restricted to addresses not provably thread-local.
 - `-DRT_TSO_ALL`: every access, stack included. Only for measuring what the thread-local test buys.
+- `-DRT_LOCK_FENCE` (with any of the above): a full barrier (`dmb ish`) after every `lock` instruction and `xchg mem`, a failed `cmpxchg` included. With LSE each of them is already one instruction with acquire and release semantics, whose write the architecture orders before every later access of the thread; only a `cmpxchg` that fails writes nothing. A test for hardware and for that one case, not a default. It is a build flag (`rt.h` wraps the builtins), so no unit is lifted again: `tools/lift-win/recompile.py`.
 `mfence`/`sfence`/`lfence` are full barriers and `lock`/`xchg` stay seq_cst in every build. Not ordered even under `RT_TSO`: the `rep` string instructions and the masked-move helpers (`h_maskld_*`, `h_maskst_*`), which use plain accesses internally. Rosetta-style hardware TSO is still the better answer if a way to enable it for a native process turns up (not found, not tried privately).
 
 #### Litmus results

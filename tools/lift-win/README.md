@@ -190,6 +190,34 @@ the unit's two objects function by function instead (`llvm-objdump -d -r`, addre
 Measured 2026-12-11 for a streaming pool of 2,048 MiB, 4 jobs: one unit of 282 (`tu_00096.c`, 13 lines), 5
 minutes for the default lift (the unit compiles twice, 90 s each) and 3 for the lift with both options.
 
+## A built lift compiled with another build flag: `-DRT_LOCK_FENCE`
+
+`recompile.py` makes a dist folder from a lift that is already built, compiled again with a build flag of
+`rt.h`, without lifting anything and without writing to the lift folder or its dist folder:
+
+    python tools/lift-win/recompile.py D:\port\bmvi-lift\lift D:\port\bmvi-lift\dist-p2048 ^
+        D:\port\bmvi-lift\p2048-fence\a D:\port\bmvi-lift\dist-p2048-fence ^
+        --define RT_LOCK_FENCE --overlay D:\port\bmvi-lift\p2048\a\build --jobs 6
+
+`RT_LOCK_FENCE` puts a full barrier (`dmb ish`) after every locked instruction and every `xchg` with memory, a
+failed compare-exchange included (`rt.h`, the block between `RT_LOCK_FENCE begin` and `end`: macros around the
+seven builtins the lifter writes them as). The block is passed with `-include`, so a lift made before the block
+existed is compiled with its own `rt.h`. `--overlay` is the `build` folder of a `variant.py` run: its units
+replace the lift's, and the base dist folder is that variant's. A unit that names none of the builtins keeps the
+base's object. The tool stops unless two such units, compiled with the flag, give the base's objects byte for
+byte, and unless the base's objects, linked here, give the base dist folder's images byte for byte.
+`<work>\report.txt` has the sites and units per image, CPU seconds and code size beside the base's, and the
+SHA-256 of every file of both dist folders.
+
+`check/fence_cmp.py <base.o> <new.o> ...` says what the flag changed in an object. The compiler takes a barrier
+for a statement that may touch any memory, so a function with a locked instruction comes out with other
+registers and frame sizes, not with the barrier alone; the two objects cannot be compared as a whole. The tool
+compares them function by function (disassembled with relocations, addresses dropped): every function
+without an atomic must be the base's instruction for instruction, and from every atomic of the new object
+every path must reach `dmb ish` before a load, a store, a call, a return or an indirect branch (the
+compiler's own reloads from the native stack frame and GOT loads may come first). It also counts the atomics
+by mnemonic and the exclusive loads and stores (none: no load-linked loop).
+
 ## Display values baked into the lift
 
 `lift_input` bakes `BAREMETAL_OUTPUT`, `BAREMETAL_UPSCALER`, `BAREMETAL_RENDER_SCALE` and the watchdog
