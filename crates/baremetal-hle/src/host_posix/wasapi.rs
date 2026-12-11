@@ -1049,7 +1049,8 @@ extern "efiapi" fn client_service(
     put(out, sub.cast())
 }
 
-extern "efiapi" fn client_offload(_this: *mut Client, out: *mut i32) -> HRESULT {
+/// `IAudioClient2::IsOffloadCapable(AUDIO_STREAM_CATEGORY, BOOL *)`: the category comes first.
+extern "efiapi" fn client_offload(_this: *mut Client, _category: u32, out: *mut i32) -> HRESULT {
     put(out, 0)
 }
 
