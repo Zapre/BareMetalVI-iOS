@@ -511,6 +511,112 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// The blocks `block`'s terminator goes to.
+    pub fn successors(&self, block: usize) -> Vec<usize> {
+        match self.blocks[block].term {
+            Some(Term::Br(t)) => vec![t],
+            Some(Term::CondBr(_, t, f)) => vec![t, f],
+            Some(Term::Ret) | None => Vec::new(),
+        }
+    }
+
+    /// The blocks whose terminator goes to `to`.
+    pub fn branching_to(&self, to: usize) -> Vec<usize> {
+        (0..self.blocks.len()).filter(|&b| self.successors(b).contains(&to)).collect()
+    }
+
+    /// `block`'s terminator goes to `to` where it went to `from`.
+    pub fn retarget(&mut self, block: usize, from: usize, to: usize) {
+        let swap = |t: usize| if t == from { to } else { t };
+        self.blocks[block].term = match self.blocks[block].term {
+            Some(Term::Br(t)) => Some(Term::Br(swap(t))),
+            Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, swap(t), swap(f))),
+            other => other,
+        };
+    }
+
+    /// Calls in `block`'s body to the function named `name`.
+    pub fn calls_in(&self, block: usize, name: &str) -> u32 {
+        let Some(&f) = self.func_ids.get(name) else { return 0 };
+        self.blocks[block]
+            .body
+            .iter()
+            .filter(|&&i| matches!(self.insts[i as usize].op, Op::Call(g, _) if g == f))
+            .count() as u32
+    }
+
+    /// The calls to `name` every path from `from` to a return makes, where that is one number:
+    /// back edges are not followed, nor edges into `skip`. `None` where paths make different
+    /// numbers, where a block that makes one is on a cycle (a loop runs it any number of
+    /// times), or where no path from `from` returns.
+    pub fn calls_to_end(&self, from: usize, skip: usize, name: &str) -> Option<u32> {
+        let n = self.blocks.len();
+        // Iterative depth-first search: post-order, and the edges to a block on the stack.
+        let (mut state, mut post) = (vec![0u8; n], Vec::new());
+        let mut back = std::collections::HashSet::new();
+        let mut stack = vec![(from, 0usize)];
+        state[from] = 1;
+        while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+            let succ = self.successors(b);
+            if let Some(&s) = succ.get(*k) {
+                *k += 1;
+                if s == skip {
+                    continue;
+                }
+                match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    1 => {
+                        back.insert((b, s));
+                    }
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                post.push(b);
+                stack.pop();
+            }
+        }
+        let own: Vec<u32> = (0..n).map(|b| if state[b] == 2 { self.calls_in(b, name) } else { 0 }).collect();
+        // A block that makes a call and reaches itself again.
+        for &b in &post {
+            if own[b] == 0 {
+                continue;
+            }
+            let mut seen = vec![false; n];
+            let mut work = self.successors(b);
+            while let Some(s) = work.pop() {
+                if s == b {
+                    return None;
+                }
+                if s != skip && !std::mem::replace(&mut seen[s], true) {
+                    work.extend(self.successors(s));
+                }
+            }
+        }
+        let mut span: Vec<Option<(u32, u32)>> = vec![None; n];
+        for &b in &post {
+            let succ: Vec<usize> = self
+                .successors(b)
+                .into_iter()
+                .filter(|&s| s != skip && !back.contains(&(b, s)))
+                .collect();
+            span[b] = if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                Some((own[b], own[b]))
+            } else {
+                succ.iter().filter_map(|&s| span[s]).fold(None, |acc: Option<(u32, u32)>, (lo, hi)| {
+                    Some(acc.map_or((lo, hi), |(a, z)| (a.min(lo), z.max(hi))))
+                }).map(|(lo, hi)| (lo + own[b], hi + own[b]))
+            };
+        }
+        match span[from] {
+            Some((lo, hi)) if lo == hi => Some(lo),
+            _ => None,
+        }
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -1482,6 +1588,52 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
         assert_eq!(signed(-3), 7);
         assert_eq!(signed(2), 4);
+    }
+
+    /// A program of blocks `n`: `barriers[b]` barrier calls in block `b`, then `term[b]`.
+    fn with_barriers(barriers: &[u32], term: &[Term]) -> Module {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let fty = m.func_ty(void, vec![i32t, i32t]);
+        let f = m.function("dx.op.barrier", fty, Some(Attr::NoDuplicate), false);
+        for (b, &n) in barriers.iter().enumerate() {
+            assert_eq!(m.new_block(), b);
+            for _ in 0..n {
+                let (op, mode) = (m.i32(80), m.i32(9));
+                m.call(b, f, vec![op, mode]);
+            }
+            m.terminate(b, term[b]);
+        }
+        m
+    }
+
+    #[test]
+    fn barriers_from_a_loop_to_the_end_are_counted_when_every_path_has_as_many() {
+        // The condition is not looked at.
+        let t = Module::default().bool(true);
+        // 0: header -> 1 (body) -> latch 2 -> 0 or 3 (the stop); 0 -> 4 (exit) -> 5 or 6 (an if
+        // whose arms both pass one barrier) -> 7: two barriers, return.
+        let term = [Term::CondBr(t, 1, 4), Term::Br(2), Term::CondBr(t, 0, 3), Term::Ret, Term::CondBr(t, 5, 6), Term::Br(7), Term::Br(7), Term::Ret];
+        let m = with_barriers(&[0, 0, 0, 0, 0, 1, 1, 2], &term);
+        assert_eq!(m.calls_to_end(0, 3, "dx.op.barrier"), Some(3));
+        assert_eq!(m.branching_to(3), vec![2]);
+        // One arm without its barrier: the paths differ.
+        let m = with_barriers(&[0, 0, 0, 0, 0, 1, 0, 2], &term);
+        assert_eq!(m.calls_to_end(0, 3, "dx.op.barrier"), None);
+        // A barrier inside the loop: it runs any number of times.
+        let m = with_barriers(&[0, 1, 0, 0, 0, 1, 1, 2], &term);
+        assert_eq!(m.calls_to_end(0, 3, "dx.op.barrier"), None);
+        // Nothing after the loop: 0.
+        let m = with_barriers(&[0; 8], &term);
+        assert_eq!(m.calls_to_end(0, 3, "dx.op.barrier"), Some(0));
+    }
+
+    #[test]
+    fn a_retarget_changes_only_the_named_target() {
+        let t = Module::default().bool(true);
+        let mut m = with_barriers(&[0, 0, 0, 0], &[Term::CondBr(t, 1, 2), Term::Ret, Term::Ret, Term::Ret]);
+        m.retarget(0, 2, 3);
+        assert_eq!(m.successors(0), vec![1, 3]);
     }
 
     /// A structured shader's shape: `stages` if/else diamonds in a row, each

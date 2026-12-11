@@ -95,7 +95,7 @@ impl Lower<'_> {
     }
 
     /// A group barrier with a shared-memory fence in DXIL block `at`.
-    fn xchg_barrier(&mut self, at: usize) {
+    pub(super) fn xchg_barrier(&mut self, at: usize) {
         let mode = self.s.m.i32(1 | 8);
         let void = self.s.t.void;
         self.s
@@ -113,7 +113,7 @@ impl Lower<'_> {
     }
 
     /// The group-shared slot `index`.
-    fn xchg_slot(&mut self, at: usize, index: V) -> V {
+    pub(super) fn xchg_slot(&mut self, at: usize, index: V) -> V {
         let g = self.s.xchg();
         self.s.m.element(at, g, index)
     }

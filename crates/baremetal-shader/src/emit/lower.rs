@@ -178,6 +178,10 @@ pub(crate) struct Lowered {
     /// The size queries (`getDimensions`), with their constant arguments.
     #[cfg(test)]
     pub dimension_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// How many barriers each mesh lane stopped by the loop limit passes before it returns
+    /// (`Lower::stopped_lanes_pass_barriers`).
+    #[cfg(test)]
+    pub stopped_passes: Vec<u32>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -849,6 +853,9 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// The blocks a mesh program's lane stopped by [`LOOP_LIMIT`] passes the group's further
+    /// barriers through, and how many ([`Self::stopped_lanes_pass_barriers`]).
+    stopped_passes: Vec<(usize, u32)>,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
@@ -1791,6 +1798,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            stopped_passes: Vec::new(),
             round16: round16(p),
             mode16: Some(0),
             split_inputs: Map::default(),
@@ -2744,6 +2752,7 @@ impl<'a> Lower<'a> {
         } else {
             self.lower_blocks(&order, self.s.entry)?;
             self.each_lane(|l| l.fill_phis())?;
+            self.stopped_lanes_pass_barriers();
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;
@@ -2873,6 +2882,8 @@ impl<'a> Lower<'a> {
             quad_calls: self.s.m.written_call_args("dx.op.quad"),
             #[cfg(test)]
             dimension_calls: self.s.m.written_call_args("dx.op.getDimensions"),
+            #[cfg(test)]
+            stopped_passes: self.stopped_passes.iter().map(|p| p.1).collect(),
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -19047,6 +19058,45 @@ impl<'a> Lower<'a> {
         }
         self.abort = Some(a);
         a
+    }
+
+    /// In a mesh program, a lane a loop stopped at [`LOOP_LIMIT`] passes, before it returns, as
+    /// many group barriers as the rest of its group still passes from that loop on.
+    ///
+    /// A lane that returned at the limit left its group waiting at the next barrier for it: the
+    /// barriers of the first-lane exchanges at the end of a wave64 mesh program (the counts the
+    /// group's outputs are set with). With a whole host wave gone, the GPU hung there until the
+    /// system stopped it: a phone's "Caused GPU Hang Error" in single draws of 7 groups of
+    /// 903776ba469c8bac, whose two long loops left the lane at the limit. Metal's barriers are
+    /// not told apart, so passing the same number of them is enough. Before each, the stopped
+    /// lane writes 0 to its exchange slot (`halves::mesh_first_lane`'s), as a host wave with no
+    /// lane on: a reader then takes the other half's first lane.
+    ///
+    /// Only where every path from the loop to the end passes the same number of barriers and no
+    /// loop on the way holds one ([`super::bitcode::Module::calls_to_end`]); elsewhere the lane
+    /// returns, as before.
+    fn stopped_lanes_pass_barriers(&mut self) {
+        let Some(abort) = self.abort else { return };
+        if self.s.mesh.is_none() || self.s.pixel || self.rect_pass.is_some() {
+            return;
+        }
+        const BARRIER: &str = "dx.op.barrier";
+        for latch in self.s.m.branching_to(abort) {
+            let Some(&header) = self.s.m.successors(latch).iter().find(|&&s| s != abort) else { continue };
+            let Some(n) = self.s.m.calls_to_end(header, abort, BARRIER).filter(|&n| n > 0) else { continue };
+            let pass = self.s.m.new_block();
+            // The slot `mesh_first_lane` stores the thread's value or flag in.
+            let f = self.mesh_thread();
+            let slot = self.xchg_slot(pass, f);
+            let z = self.s.m.i32(0);
+            for _ in 0..n {
+                self.s.m.store(pass, slot, z);
+                self.xchg_barrier(pass);
+            }
+            self.s.m.terminate(pass, Term::Ret);
+            self.s.m.retarget(latch, abort, pass);
+            self.stopped_passes.push((pass, n));
+        }
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.
