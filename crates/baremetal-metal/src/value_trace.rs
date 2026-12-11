@@ -105,8 +105,12 @@ const SAID: usize = 4096;
 /// The title's rule for what it cuts from its command pages, as the system layer read it from
 /// the title's code: blocks are cut downward from a page's top, a request that does not fit
 /// takes a new page, and the page's last bytes hold its list node. So nothing the title hands
-/// out of those pages crosses a page's end or reaches its last [`NODE`] bytes. The watched range
-/// is those pages, [`PAGE`] bytes each from the range's start.
+/// out of those pages crosses a page's end, and nothing reaches a page's last [`NODE`] bytes
+/// where the page has an end node (a page taken by a context without a command-allocator
+/// record has none, and the title may cut a block up to its end: such a line is read against
+/// the system layer's line for the same page). The watched range is those pages, [`PAGE`]
+/// bytes each from the range's start; the page size is the title's own word, 128 KiB in this
+/// build.
 const PAGE: usize = 128 << 10;
 const NODE: usize = 24;
 
@@ -120,7 +124,7 @@ pub(crate) fn outside_the_rule(from: usize, at: usize, len: usize) -> Option<&'s
     if end > PAGE {
         Some("crosses a page's end")
     } else if end > PAGE - NODE {
-        Some("reaches a page's last 24 bytes, where its list node is")
+        Some("reaches a page's last 24 bytes (the title's own only in a page that has no end node)")
     } else {
         None
     }
@@ -300,8 +304,8 @@ mod tests {
         assert_eq!(outside_the_rule(from, from + 5 * PAGE + 0x1ff80, 0x60 + 8), None);
         assert_eq!(outside_the_rule(from, from, PAGE - NODE), None);
         // Into the node, to the page's end, over it.
-        assert_eq!(outside_the_rule(from, from + 0x1ff80, 0x60 + 9), Some("reaches a page's last 24 bytes, where its list node is"));
-        assert_eq!(outside_the_rule(from, from + 3 * PAGE + 0x1ffe8, 24), Some("reaches a page's last 24 bytes, where its list node is"));
+        assert_eq!(outside_the_rule(from, from + 0x1ff80, 0x60 + 9), Some("reaches a page's last 24 bytes (the title's own only in a page that has no end node)"));
+        assert_eq!(outside_the_rule(from, from + 3 * PAGE + 0x1ffe8, 24), Some("reaches a page's last 24 bytes (the title's own only in a page that has no end node)"));
         assert_eq!(outside_the_rule(from, from + 0x1ff68, 0x200), Some("crosses a page's end"));
         assert_eq!(outside_the_rule(from, from + 2 * PAGE, 3 * PAGE), Some("crosses a page's end"));
         // From before the pages into them; nothing at all.
