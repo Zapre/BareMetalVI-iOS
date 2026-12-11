@@ -37,8 +37,9 @@
 //! for the budget since its last frame. `stream_given_back` is the MiB of that pool given back to
 //! the system after the title's pager let them go (`BAREMETAL_STREAM_GIVE_BACK`), `stream_let_go`
 //! those waiting their turn, `give_back_calls`, `give_back_failed` and `give_back_ms` the calls
-//! and their time, `give_back_kept` the MiB of the first 64 calls still in memory right after
-//! (all -1 while nothing is given back). A line that counted the pools' pages is
+//! and their time, `give_back_kept` the MiB of the first 64 calls still in memory right after,
+//! `give_back_held` the MiB left alone because a GPU buffer covered them, counted each time they
+//! came due (all -1 while nothing is given back). A line that counted the pools' pages is
 //! preceded by `footprint: pools of 64 MiB and more`: each pool's MiB in memory of its size. Every sixth line is followed by `footprint: heap`
 //! lines: those blocks by size, and the places that hold the most (`heap_watch`).
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
@@ -244,6 +245,7 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         give_back_failed = back(|b| b.failed),
         give_back_ms = back(|b| b.ms),
         give_back_kept = back(|b| b.kept_mib),
+        give_back_held = back(|b| b.held_mib),
         dstorage_running = running,
         dstorage_staged_kib = staged >> 10,
         decommit_dropped = dropped >> 20,

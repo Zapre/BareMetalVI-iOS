@@ -419,6 +419,26 @@ fn give_back_due(grace_ms: u64) -> Pass {
         if !free {
             continue;
         }
+        // A page a GPU buffer still covers stays as it is and waits again: a hole under a buffer in
+        // flight is a hole under pages the GPU holds. Only the first pages that nothing covers go now.
+        let base = pager.pool.info.base;
+        let held = |index: usize, pages: usize| {
+            GIVE_BACK_VETO.get().is_some_and(|veto| veto(base + index * PAGE, pages * PAGE))
+        };
+        let n = if held(first, n) {
+            let clear = (0..n).take_while(|&k| !held(first + k, 1)).count();
+            let now = give_back::now_ms();
+            for index in first + clear..first + n {
+                pager.let_go.let_go(index, now);
+            }
+            give_back::held(n - clear);
+            if clear == 0 {
+                continue;
+            }
+            clear
+        } else {
+            n
+        };
         let call = std::time::Instant::now();
         let result = pager.pool.pool.give_back(first * PAGE, n * PAGE);
         let took = call.elapsed();
@@ -570,6 +590,17 @@ pub fn pager_view() -> Option<(PoolInfo, usize, usize)> {
 }
 
 static PAGER_VIEW: Mutex<Option<(PoolInfo, usize, usize)>> = Mutex::new(None);
+
+/// Asked before pages of a pool are given back to the system (`stream_give_back`): whether something
+/// still keeps a byte of `[address, address + len)` of the pool's own mapping in memory, as a GPU does
+/// with every buffer a command buffer in flight names. While it says yes the pages stay as they are and
+/// are asked about again later. It is called with the page table locked and must not call back into
+/// `xmem`.
+pub fn set_give_back_veto(veto: fn(usize, usize) -> bool) {
+    let _ = GIVE_BACK_VETO.set(veto);
+}
+
+static GIVE_BACK_VETO: std::sync::OnceLock<fn(usize, usize) -> bool> = std::sync::OnceLock::new();
 
 /// A view of at least this many bytes is asked about ([`note_pager_view`]): the pager's pool is
 /// gigabytes, and the title maps single pages all the time.
@@ -2622,6 +2653,15 @@ mod tests {
         // The last is given back, but not before it has waited.
         assert!(give_back_due(u64::MAX) == Pass::Idle);
         assert_eq!(waiting(), Some(vec![(2, 1)]));
+        // Nor while a GPU buffer covers it: it keeps its bytes and is asked about again.
+        static COVERED: AtomicUsize = AtomicUsize::new(0);
+        set_give_back_veto(|address, len| (address..address + len).contains(&COVERED.load(Ordering::Relaxed)));
+        COVERED.store(pool.info.base + 2 * PAGE + 5, Ordering::Relaxed);
+        assert!(give_back_due(0) == Pass::Idle);
+        assert_eq!(waiting(), Some(vec![(2, 1)]));
+        // SAFETY: the view shows all eight pages read-write.
+        assert_eq!(unsafe { at(view, 2).cast::<u8>().read() }, 0x44);
+        COVERED.store(0, Ordering::Relaxed);
         assert!(give_back_due(0) == Pass::Idle);
         assert_eq!(waiting(), Some(vec![]));
         // It reads as zeros where the file system makes holes; the others kept their bytes.

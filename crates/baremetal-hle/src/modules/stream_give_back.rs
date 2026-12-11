@@ -19,6 +19,12 @@
 //! wait is for work of ours that may still read a page the title has given up (a draw recorded before the
 //! unmap, run after it).
 //!
+//! The GPU side has two parts in this (`baremetal_gpu::native::give_back`). It is told which view is the
+//! pager's own (`Observer::pager_view`), so that it makes no buffer over a page only that view shows: a
+//! GPU keeps every buffer a command buffer names in memory, and a buffer over a free page brought the
+//! page back as zeros on a phone. And it is asked before each hole (`xmem_physical::set_give_back_veto`)
+//! whether a buffer of its own still covers the pages: those wait and are asked about again.
+//!
 //! That nothing needs a released page's bytes is what Larp shows on a PC: its allocator in place of the
 //! title's pager decommits a block's pages when the title releases it, and the title plays for hours.
 //! That the system drops the pages of a hole is tried on the spot (`mem::give_back_works`); where it does
@@ -143,6 +149,8 @@ static MICROS: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static WAITING: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
+/// Pages left alone because something still kept them in memory, counted each time they were asked about.
+static HELD: AtomicU64 = AtomicU64::new(0);
 /// Whether pages are being given back in this run (the footprint line's fields are -1 until then).
 static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -151,6 +159,11 @@ pub(crate) const SAMPLED: u64 = 64;
 
 pub(crate) fn started() {
     ON.store(true, Ordering::Relaxed);
+}
+
+/// `pages` were due and stay as they are: a GPU buffer still covers them (`set_give_back_veto`).
+pub(crate) fn held(pages: usize) {
+    HELD.fetch_add(pages as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn waiting(pages: usize) {
@@ -182,6 +195,8 @@ pub struct Figures {
     pub ms: u64,
     /// MiB of the first [`SAMPLED`] calls' pages that were still in memory right after the call.
     pub kept_mib: u64,
+    /// MiB left alone because a GPU buffer still covered them, counted each time they came due.
+    pub held_mib: u64,
 }
 
 /// `None` while no page has been let go in this run (the switch is off, the pool is not a file, the
@@ -195,6 +210,7 @@ pub fn figures() -> Option<Figures> {
         failed: get(&FAILED),
         ms: get(&MICROS) / 1000,
         kept_mib: get(&KEPT) >> 20,
+        held_mib: (get(&HELD) * PAGE as u64) >> 20,
     })
 }
 
