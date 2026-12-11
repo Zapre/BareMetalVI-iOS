@@ -199,6 +199,19 @@ pub extern "system" fn TryEnterCriticalSection(cs: *mut u8) -> i32 {
 }
 
 pub extern "system" fn LeaveCriticalSection(cs: *mut u8) {
+    // SAFETY: the count of the title's critical section, as `Cs::recursion` reads it.
+    let held = unsafe { cs.add(CS_RECURSION).cast::<i32>().read() };
+    if held <= 0 {
+        // Not held at all: the memory may no longer be a critical section. Nothing is written.
+        not_a_lock("LeaveCriticalSection of a critical section nobody holds", cs, held as u32 as u64);
+        return;
+    }
+    let me = u64::from(thread::current_id());
+    let owner = Cs(cs).owner().load(Ordering::Relaxed);
+    if owner != me {
+        // Windows lets another thread leave it; said, and done as before.
+        not_a_lock("LeaveCriticalSection by a thread that does not own it (left all the same)", cs, owner);
+    }
     let cs = Cs(cs);
     // SAFETY: the owner's count.
     let left = unsafe {
@@ -282,10 +295,16 @@ fn srw_wait(word: &AtomicU32, seen: u32, shared: bool) {
 }
 
 pub extern "system" fn AcquireSRWLockExclusive(lock: *mut c_void) {
+    if srw_high(lock) != 0 {
+        not_a_lock("AcquireSRWLockExclusive of memory whose upper half is not 0", lock.cast(), u64::from(srw_high(lock)) << 32);
+    }
     srw_acquire(srw(lock), false);
 }
 
 pub extern "system" fn AcquireSRWLockShared(lock: *mut c_void) {
+    if srw_high(lock) != 0 {
+        not_a_lock("AcquireSRWLockShared of memory whose upper half is not 0", lock.cast(), u64::from(srw_high(lock)) << 32);
+    }
     srw_acquire(srw(lock), true);
 }
 
@@ -297,8 +316,38 @@ pub extern "system" fn TryAcquireSRWLockShared(lock: *mut c_void) -> u8 {
     u8::from(srw_try(srw(lock), true).is_ok())
 }
 
+/// The upper half of an SRWLOCK, which our locks never use: 0 in any lock the title made.
+fn srw_high(lock: *mut c_void) -> u32 {
+    // SAFETY: the title's 8-byte SRWLOCK.
+    unsafe { (*lock.cast::<u8>().add(4).cast::<AtomicU32>()).load(Ordering::Relaxed) }
+}
+
+/// A lock call on memory that holds no lock of ours: logged with the calls it came from and the words
+/// around it. The releases are then not done: the release of such a "lock" would zero the low half of
+/// whatever is there, and a pointer into the image then reads 0x100000000. Windows raises an exception for
+/// a release of an SRW lock that is not held, so the title does not count on one.
+fn not_a_lock(what: &str, at: *mut u8, seen: u64) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() {
+        return;
+    }
+    let read = |a: usize| baremetal_loader::native::read_word(a).map_or_else(|| "-".to_string(), |v| format!("{v:x}"));
+    let around: Vec<String> = (0..12).map(|k| read((at as usize & !7) - 32 + 8 * k)).collect();
+    tracing::error!(
+        "lock check: {what}: at {at:p} ({seen:#x}); the 4 words before it and 8 from it {around:?}; thread {:?}; called from {} (said {n})",
+        std::thread::current().name().unwrap_or("?"),
+        crate::modules::command_pages::callers(),
+    );
+}
+
 pub extern "system" fn ReleaseSRWLockExclusive(lock: *mut c_void) {
     let word = srw(lock);
+    let (low, high) = (word.load(Ordering::Relaxed), srw_high(lock));
+    if high != 0 || low & EXCLUSIVE == 0 {
+        not_a_lock("ReleaseSRWLockExclusive of a lock not held exclusively", lock.cast(), u64::from(high) << 32 | u64::from(low));
+        return;
+    }
     if word.swap(0, Ordering::Release) & WAITERS != 0 {
         wake_all(word);
     }
@@ -306,6 +355,11 @@ pub extern "system" fn ReleaseSRWLockExclusive(lock: *mut c_void) {
 
 pub extern "system" fn ReleaseSRWLockShared(lock: *mut c_void) {
     let word = srw(lock);
+    let (low, high) = (word.load(Ordering::Relaxed), srw_high(lock));
+    if high != 0 || low & READERS == 0 {
+        not_a_lock("ReleaseSRWLockShared of a lock no reader holds", lock.cast(), u64::from(high) << 32 | u64::from(low));
+        return;
+    }
     let before = word.fetch_sub(1, Ordering::Release);
     if before & READERS == 1 && before & WAITERS != 0 {
         wake_all(word);
@@ -711,6 +765,25 @@ mod tests {
         assert_eq!(slept, 0, "a word-less wake is not a signal");
         // Loose for slow hosts: the wait ran past the wakes to its deadline.
         assert!(waited >= Duration::from_millis(500), "{waited:?}");
+    }
+
+    #[test]
+    fn a_release_of_memory_that_holds_no_lock_writes_nothing() {
+        // A pointer into the image where the title releases a "lock": its low half must stay.
+        let mut word = 0x1_4005_3cd0u64;
+        ReleaseSRWLockExclusive((&raw mut word).cast());
+        ReleaseSRWLockShared((&raw mut word).cast());
+        assert_eq!(word, 0x1_4005_3cd0);
+        // A lock that is held is still released.
+        let mut lock = 0u64;
+        AcquireSRWLockExclusive((&raw mut lock).cast());
+        ReleaseSRWLockExclusive((&raw mut lock).cast());
+        assert_eq!(lock, 0);
+        // A critical section nobody holds is not left.
+        let mut cs = [0u8; 40];
+        InitializeCriticalSection(cs.as_mut_ptr());
+        LeaveCriticalSection(cs.as_mut_ptr());
+        assert_eq!(cs, [0u8; 40]);
     }
 
     #[test]
