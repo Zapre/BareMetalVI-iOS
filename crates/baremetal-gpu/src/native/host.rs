@@ -3790,6 +3790,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if constant { "a constant buffer view" } else { "a buffer view (plain, for reading or writing)" },
                     ptr as usize,
                     size as usize,
+                    addr,
                 );
                 match entry {
                     Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
@@ -4050,7 +4051,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 #[cfg(target_vendor = "apple")]
                 if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
-                    baremetal_metal::value_trace::view("a buffer view shaders can store through (unordered access)", ptr as usize, size as usize);
+                    baremetal_metal::value_trace::view("a buffer view shaders can store through (unordered access)", ptr as usize, size as usize, addr);
                 }
                 self.backend
                     .write_buffer(&heap.heap, index, &buf, ptr, size);

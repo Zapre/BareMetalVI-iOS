@@ -235,9 +235,13 @@ pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn st
 
 /// A buffer view the host wrote into a descriptor heap by a path that does not pass the
 /// backend's own note (an entry written from words kept from before), or whose kind the host
-/// knows and the backend does not: `kind` says which. As [`touches`].
-pub fn view(kind: &'static str, at: usize, len: usize) {
-    touches(kind, at, len, &"plain");
+/// knows and the backend does not: `kind` says which. As [`touches`]. `title` is the view's
+/// address as the title gave it: a pool's regions can lie in another order in the pool's own
+/// mapping than in the title's addresses (one reservation mapped in five slices, say), so a
+/// view found in the watched pages whose title address is not theirs was carried there by the
+/// wrong distance.
+pub fn view(kind: &'static str, at: usize, len: usize, title: u64) {
+    touches(kind, at, len, &format_args!("title address {title:#x}"));
 }
 
 /// What of the GPU's has been set up over `[address, address + len)` (the pool's own mapping)
