@@ -3080,7 +3080,12 @@ impl GraphicsBackend for Metal {
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
                 crate::flight_watch::ended(*s);
-                gated_args(*s, true);
+                let args = gated_args(*s, true);
+                // What the indirect records of a failed command buffer asked for, as the GPU read
+                // them: the failure line names the faulted pass, this what its draws were run with.
+                if done.error().is_some() && !args.is_empty() {
+                    tracing::warn!("metal: the indirect records of failed command buffer #{s} as the GPU read them:{args}");
+                }
                 if done.error().is_none()
                     && let Some(t) = started
                     && t.elapsed().as_secs_f64() > 1.0
@@ -4960,7 +4965,7 @@ const GATE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 static void gate_one(device const uint *count, device const uint *record, device uint *out,
-                     uint4 at, uint4 trace, device atomic_uint *stats) {
+                     uint4 at, uint4 trace, device atomic_uint *stats, uint most) {
     bool run = at.z == 0u || at.x < count[0];
     // Kind 4, the console's `DispatchMeshX` record: the group count X, then words that are not
     // counts (reserved, parent group and payload), so Y and Z are 1.
@@ -4971,7 +4976,8 @@ static void gate_one(device const uint *count, device const uint *record, device
     if (at.w == 2u || at.w == 4u) {
         // Two steps: the product of three words does not fit 64 bits.
         ulong plane = ulong(r[0]) * r[1];
-        run = run && plane <= 4194304ul && plane * r[2] <= 4194304ul;
+        ulong limit = most == 0u ? 4194304ul : ulong(most);
+        run = run && plane <= limit && plane * r[2] <= limit;
         // `BAREMETAL_TRACE_GATE`: the largest record run (words 0-4: groups, pipeline, record) and
         // stopped (5-9), by groups capped at 2^32 - 1; racing writers may mix two records' words.
         if (trace.x != 0u && (at.z == 0u || at.x < count[0])) {
@@ -5023,12 +5029,12 @@ kernel void gate(device const uint *count [[buffer(20)]],
                  constant uint4 &at [[buffer(23)]],
                  constant uint4 &trace [[buffer(24)]],
                  device atomic_uint *stats [[buffer(25)]]) {
-    gate_one(count, record, out, at, trace, stats);
+    gate_one(count, record, out, at, trace, stats, 0u);
 }
 // A pass's or barrier-free compute span's records at once, a thread each (`Metal::encode_gates_into`):
 // the count word and the record by their GPU addresses, `at` and the trace's pipeline, 40 bytes;
 // ten words out a record starting at `trace.w`; `trace.z` bounds the grid.
-struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, pad; };
+struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, most; };
 kernel void gates(constant GateEntry *table [[buffer(20)]],
                   device uint *out [[buffer(22)]],
                   constant uint4 &trace [[buffer(24)]],
@@ -5037,7 +5043,7 @@ kernel void gates(constant GateEntry *table [[buffer(20)]],
     if (at.x >= trace.z) { return; }
     GateEntry e = table[at.x];
     gate_one(e.count, e.record, out + (trace.w + at.x) * 10u, uint4(e.index, e.words, e.counted, e.kind),
-             uint4(trace.x, e.pipe, 0u, 0u), stats);
+             uint4(trace.x, e.pipe, 0u, 0u), stats, e.most);
 }
 "#;
 
@@ -5049,6 +5055,19 @@ struct GateRecord<'a> {
     words: u32,
     kind: u32,
     pipe: u32,
+    /// The most groups a dispatch's record may ask for in all; 0: the gate's own (2^22).
+    most: u32,
+}
+
+/// `BAREMETAL_MESH_GROUPS_MAX`: the most threadgroups a mesh draw's indirect record may ask for
+/// in all, or it draws nothing; unset or 0: the gate's 2^22. A phone's GPU faulted in single
+/// mesh draws of indirect records the same shader drew eight times before without fault, with
+/// the same root arguments: the record is what changes from one to the next.
+fn mesh_groups_max() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        baremetal_core::switches::MESH_GROUPS_MAX.var().ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0)
+    })
 }
 
 /// Bytes between two records' words in what [`Metal::encode_gates`] writes: the five words a
@@ -5204,7 +5223,7 @@ impl Metal {
             }
             table.extend(self.gpu_address(count, at).to_le_bytes());
             table.extend(self.gpu_address(r.record.0, r.record.1).to_le_bytes());
-            for word in [index, r.words, counted, r.kind, r.pipe, 0] {
+            for word in [index, r.words, counted, r.kind, r.pipe, r.most] {
                 table.extend(word.to_le_bytes());
             }
         }
@@ -5369,7 +5388,7 @@ impl Metal {
                         for &(bd, _) in &active[idx..end] {
                             if let Some(record) = bd.indirect {
                                 let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
-                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe, most: 0 });
                             }
                         }
                         if !batch_records.is_empty() {
@@ -5665,7 +5684,8 @@ impl Metal {
             };
             gates.push(d.indirect.map(|record| {
                 let pipe = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize as u32;
-                records.push(GateRecord { count: d.count, record, words, kind, pipe });
+                let most = if matches!(d.call, DrawCall::Mesh { .. }) { mesh_groups_max() } else { 0 };
+                records.push(GateRecord { count: d.count, record, words, kind, pipe, most });
                 (records.len() - 1) * GATE_STRIDE
             }));
         }
@@ -5681,7 +5701,11 @@ impl Metal {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
-                    let name = format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" });
+                    let name = format!(
+                        "{} {draw} (record at {:#x})",
+                        if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" },
+                        r.record.1 as usize
+                    );
                     args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
                 }
             }
