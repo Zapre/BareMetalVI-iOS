@@ -47,14 +47,29 @@ pub fn in_a_view(views: &[(u64, u64)], at: u64) -> bool {
     views.iter().any(|&(from, len)| at >= from && at - from < len)
 }
 
+/// What a page count is kept for: a kernel page of a phone, which every pool, run and hole is
+/// made of whole ones of.
+const UNIT: usize = 1 << 14;
+/// Calls of [`Watched::in_use`] between two looks for buffers that are gone: the system layer
+/// asks page by page, with the title's page table locked, and a look reads every buffer's flag.
+const SWEEP_EVERY: u32 = 32;
+
 /// The buffers over pool pages that the GPU may still keep in memory.
 #[derive(Default)]
 pub struct Watched {
     /// The ranges of pool memory a buffer lies over (address, bytes), and whether the buffer
     /// is gone for good.
     buffers: Vec<(Vec<(usize, usize)>, Arc<AtomicBool>)>,
+    /// How many of `buffers` lie over each unit of memory (address / [`UNIT`]); none: no entry.
+    over: std::collections::HashMap<usize, u32>,
     /// How many there were when those that are gone were last dropped from the list.
     swept_at: usize,
+    /// Calls of [`Self::in_use`] since.
+    asked: u32,
+}
+
+fn units(ranges: &[(usize, usize)]) -> impl Iterator<Item = usize> + '_ {
+    ranges.iter().filter(|r| r.1 != 0).flat_map(|&(at, n)| at / UNIT..=(at.saturating_add(n) - 1) / UNIT)
 }
 
 impl Watched {
@@ -66,21 +81,61 @@ impl Watched {
         if self.buffers.len() >= 2 * self.swept_at.max(512) {
             self.sweep();
         }
+        for unit in units(&ranges) {
+            *self.over.entry(unit).or_insert(0) += 1;
+        }
         let gone = Arc::new(AtomicBool::new(false));
         self.buffers.push((ranges, gone.clone()));
         gone
     }
 
-    fn sweep(&mut self) {
-        self.buffers.retain(|(_, gone)| !gone.load(Ordering::Acquire));
+    /// Drops the buffers that are gone for good from the list.
+    pub fn sweep(&mut self) {
+        let over = &mut self.over;
+        self.buffers.retain(|(ranges, gone)| {
+            let stays = !gone.load(Ordering::Acquire);
+            if !stays {
+                for unit in units(ranges) {
+                    if let std::collections::hash_map::Entry::Occupied(mut e) = over.entry(unit) {
+                        *e.get_mut() -= 1;
+                        if *e.get() == 0 {
+                            e.remove();
+                        }
+                    }
+                }
+            }
+            stays
+        });
         self.swept_at = self.buffers.len();
+        self.asked = 0;
     }
 
-    /// Whether a buffer that is not gone lies over a byte of `[address, address + len)`.
+    fn covered(&self, address: usize, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let units = address / UNIT..=(address.saturating_add(len) - 1) / UNIT;
+        // By whichever is fewer: the units asked about, or those a buffer lies over.
+        if units.end() - units.start() < self.over.len() {
+            units.into_iter().any(|unit| self.over.contains_key(&unit))
+        } else {
+            self.over.keys().any(|unit| units.contains(unit))
+        }
+    }
+
+    /// Whether a buffer lies over a byte of `[address, address + len)` (to the kernel page).
+    /// A buffer that has just gone may still count for a few calls ([`SWEEP_EVERY`]): a yes
+    /// too many leaves a page for the next time it is asked about, a no too many never happens.
     pub fn in_use(&mut self, address: usize, len: usize) -> bool {
+        self.asked += 1;
+        if !self.covered(address, len) {
+            return false;
+        }
+        if self.asked < SWEEP_EVERY {
+            return true;
+        }
         self.sweep();
-        let end = address.saturating_add(len);
-        self.buffers.iter().any(|(ranges, _)| ranges.iter().any(|&(at, n)| at < end && address < at.saturating_add(n)))
+        self.covered(address, len)
     }
 
     /// The buffers that are not gone, and the bytes of their ranges (a page under two buffers
@@ -91,7 +146,7 @@ impl Watched {
     }
 }
 
-static WATCHED: Mutex<Watched> = Mutex::new(Watched { buffers: Vec::new(), swept_at: 0 });
+static WATCHED: std::sync::LazyLock<Mutex<Watched>> = std::sync::LazyLock::new(Mutex::default);
 
 /// [`Watched::watch`] for the buffers of this process.
 pub fn watch(ranges: Vec<(usize, usize)>) -> Arc<AtomicBool> {
@@ -129,11 +184,26 @@ mod tests {
         assert!(w.in_use(0x14_0000, 0x1_0000) && w.in_use(0x90_8000, 1));
         assert_eq!(w.census(), (2, 0x7_0000));
         a.store(true, Ordering::Release);
+        w.sweep();
         assert!(!w.in_use(0x10_0000, 0x3_0000));
         assert!(w.in_use(0x13_0000, 0x1_0000), "the second buffer's piece");
         b.store(true, Ordering::Release);
-        assert!(!w.in_use(0, usize::MAX));
+        w.sweep();
+        assert!(!w.in_use(0, 1 << 40));
         assert_eq!(w.census(), (0, 0));
+    }
+
+    /// Asked page by page, as the system layer asks: a buffer that has gone is noticed within
+    /// a few calls, without a look at every buffer for each.
+    #[test]
+    fn a_buffer_that_has_gone_is_noticed_after_a_few_calls() {
+        let mut w = Watched::default();
+        let gone = w.watch(vec![(0x40_0000, 0x40_0000)]);
+        w.sweep();
+        gone.store(true, Ordering::Release);
+        let yes = (0..64usize).take_while(|&page| w.in_use(0x40_0000 + (page << 16), 1 << 16)).count();
+        assert!(yes < SWEEP_EVERY as usize, "{yes}");
+        assert!(!w.in_use(0x40_0000, 0x40_0000));
     }
 
     /// The list does not grow for ever when nobody asks.

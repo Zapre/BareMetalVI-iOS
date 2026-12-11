@@ -136,6 +136,7 @@ fn a_pagers_free_pages_have_no_view_and_are_given_back_once_no_buffer_holds_them
     assert!(watched.in_use(at(32), LONGEST_PAGED as usize), "work in flight may still name the buffer");
     let gone = &buffers.iter().find(|(run, _)| *run == (32 * PAGE, LONGEST_PAGED)).unwrap().1;
     gone.store(true, Ordering::Release);
+    watched.sweep();
     assert!(!watched.in_use(at(32), LONGEST_PAGED as usize));
     assert!(watched.in_use(at(48), PAGE as usize), "the next run's pages are in use");
 }
