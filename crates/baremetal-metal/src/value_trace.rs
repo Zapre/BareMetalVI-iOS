@@ -93,13 +93,17 @@ struct Touch {
 
 /// The views and copies seen over the watched range, by kind, place and length.
 #[derive(Default)]
-pub(crate) struct Touched(std::collections::HashMap<(usize, usize, usize), Touch>);
+pub(crate) struct Touched(std::collections::HashMap<(usize, usize, usize), Touch>, usize);
 
-/// Places and lengths kept: a title's views over a few pages are a handful.
-const KEPT: usize = 4096;
+/// Places and lengths kept, and lines printed for new ones. A phone's run set up more than
+/// 4,096 distinct views over the title's command pages before the world's first frame: with
+/// that many kept, later ones were dropped unseen, and "nothing covers it" said nothing of
+/// them. Past the limit the half seen longest ago makes room, so what is set up now is kept.
+const KEPT: usize = 262_144;
+const SAID: usize = 4096;
 
 impl Touched {
-    /// Notes one; whether it is new (and kept).
+    /// Notes one; whether it is new and among the first [`SAID`] (those get a line each).
     fn note(&mut self, what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug, now: f64) -> bool {
         let key = (what.as_ptr() as usize, at, len);
         if let Some(t) = self.0.get_mut(&key) {
@@ -107,10 +111,15 @@ impl Touched {
             return false;
         }
         if self.0.len() >= KEPT {
-            return false;
+            // Rare: the half set up longest ago goes, in one pass.
+            let mut times: Vec<f64> = self.0.values().map(|t| t.last).collect();
+            let middle = times.len() / 2;
+            let (_, &mut median, _) = times.select_nth_unstable_by(middle, f64::total_cmp);
+            self.0.retain(|_, t| t.last >= median);
         }
         self.0.insert(key, Touch { what, at, len, detail: format!("{detail:?}"), first: now, last: now, times: 1 });
-        true
+        self.1 += 1;
+        self.1 <= SAID
     }
 
     /// What was seen over `[address, address + len)`, lowest address first: one clause each.
@@ -176,6 +185,13 @@ pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn st
     }
 }
 
+/// A buffer view the host wrote into a descriptor heap by a path that does not pass the
+/// backend's own note (an entry written from words kept from before), or whose kind the host
+/// knows and the backend does not: `kind` says which. As [`touches`].
+pub fn view(kind: &'static str, at: usize, len: usize) {
+    touches(kind, at, len, &"plain");
+}
+
 /// What of the GPU's has been set up over `[address, address + len)` (the pool's own mapping)
 /// since the watch began: every buffer view written into a descriptor heap and every copy into
 /// a buffer that overlaps it, with its range, how often and when (seconds since the start).
@@ -191,7 +207,7 @@ pub fn what_covers(address: usize, len: usize) -> String {
     let found = touched.as_ref().map(|t| (t.covering(address, len), t.0.len())).unwrap_or_default();
     match found {
         (clauses, _) if !clauses.is_empty() => clauses.join("; "),
-        (_, kept) => format!("no view and no copy of the GPU's over it ({kept} seen in the watched range)"),
+        (_, kept) => format!("no view and no copy of the GPU's over it ({kept} kept of those seen in the watched range)"),
     }
 }
 
@@ -241,10 +257,21 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().any(|c| c.starts_with("a typed buffer view that can be written 0x10000..0x1ffe8 (\"R32Uint\") set up 2 times, t=1.000 to t=2.500")), "{found:?}");
         assert!(t.covering(0x4_00ff, 1).len() == 1 && t.covering(0x4_0100, 1).is_empty());
-        // No more than `KEPT` places are kept.
-        for k in 0..KEPT {
-            t.note(copy, 0x10_0000 + k, 1, &"", 5.0);
+        // New places past the first `SAID` are kept, without a line each.
+        let before = t.0.len();
+        let mut lines = 0;
+        for k in 0..SAID + 100 {
+            lines += usize::from(t.note(copy, 0x10_0000 + k, 1, &"", 5.0 + k as f64));
         }
-        assert_eq!(t.0.len(), KEPT);
+        assert_eq!(t.0.len(), before + SAID + 100);
+        assert_eq!(lines, SAID - before);
+        assert_eq!(t.covering(0x10_0000 + SAID + 50, 1).len(), 1, "one set up after the lines ran out is still found");
+        // No more than `KEPT` are kept: the half set up longest ago makes room.
+        for k in 0..KEPT {
+            t.note(copy, 0x1000_0000 + k, 1, &"", 100_000.0 + k as f64);
+        }
+        assert!(t.0.len() <= KEPT && t.0.len() > KEPT / 2, "{}", t.0.len());
+        assert!(t.covering(0x1_ffc0, 64).is_empty(), "the oldest are gone");
+        assert_eq!(t.covering(0x1000_0000 + KEPT - 1, 1).len(), 1);
     }
 }

@@ -3783,6 +3783,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
+                // `BAREMETAL_TRACE_VALUE_WRITES`: this path writes entries the backend's own
+                // note does not see.
+                #[cfg(target_vendor = "apple")]
+                baremetal_metal::value_trace::view(
+                    if constant { "a constant buffer view" } else { "a buffer view (plain, for reading or writing)" },
+                    ptr as usize,
+                    size as usize,
+                );
                 match entry {
                     Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
                     None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
@@ -4040,6 +4048,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         return Err(e.into());
                     }
                 };
+                #[cfg(target_vendor = "apple")]
+                if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
+                    baremetal_metal::value_trace::view("a buffer view shaders can store through (unordered access)", ptr as usize, size as usize);
+                }
                 self.backend
                     .write_buffer(&heap.heap, index, &buf, ptr, size);
                 let (is_typed, is_explicit) = match typed_buffer(&view, &resources) {
