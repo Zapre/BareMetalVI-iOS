@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use baremetal_shader::emit::{HostShader, Options, translate_with};
+use baremetal_shader::emit::{HostShader, Options, translate_fitted, translate_with};
 use baremetal_shader::{Container, FourCC};
 
 /// The indices of the parameters named `want` in a translated shader's `ISG1` or `OSG1`, as a
@@ -65,6 +65,53 @@ pub fn pairs(log: &str) -> BTreeSet<(String, String)> {
         }
     }
     out
+}
+
+/// The `(mesh, pixel)` container hashes of the mesh pipelines a run log names: the `first bind`
+/// lines of one pipeline, its mesh program then its pixel program.
+pub fn mesh_pairs(log: &str) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    let mut bound: HashMap<String, String> = HashMap::new();
+    for line in log.lines().filter(|l| l.contains("first bind")) {
+        let words: Vec<&str> =
+            line.split(|c: char| c.is_whitespace() || c == '"' || c == '=').filter(|w| !w.is_empty()).collect();
+        let after = |key: &str| words.iter().position(|w| *w == key).and_then(|i| words.get(i + 1)).copied();
+        let (Some(pipeline), Some(stage), Some(hash)) = (after("pipeline"), after("stage"), after("hash")) else { continue };
+        if !is_hash(hash) {
+            continue;
+        }
+        match stage {
+            "mesh" => drop(bound.insert(pipeline.to_owned(), hash.to_owned())),
+            "pixel" => {
+                if let Some(mesh) = bound.remove(pipeline) {
+                    out.insert((mesh, hash.to_owned()));
+                }
+            }
+            // An address a pipeline of another kind takes over.
+            _ => drop(bound.remove(pipeline)),
+        }
+    }
+    out
+}
+
+/// What a mesh pipeline of `mesh` and `pixel` asks for: the two linked and fitted as the native
+/// host makes them (`baremetal_gpu`'s `pipeline::link_fitted`, with `BAREMETAL_MESH_FIT` on, its
+/// default): the mesh program, or each pass it is drawn in, and the pixel program.
+pub fn mesh_translations(mesh: &[u8], pixel: &[u8], o: &Options) -> Vec<(String, Result<HostShader, String>)> {
+    match translate_fitted(mesh, Some(pixel), o.clone()) {
+        Err(e) => vec![("linked mesh".to_owned(), Err(e.to_string()))],
+        Ok(f) => {
+            let many = f.passes.len() > 1;
+            let mut out: Vec<_> = f
+                .passes
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (if many { format!("linked mesh pass {i}") } else { "linked mesh".to_owned() }, Ok(p)))
+                .collect();
+            out.extend(f.pixel.map(|p| ("linked pixel".to_owned(), Ok(p))));
+            out
+        }
+    }
 }
 
 /// Every translation a pipeline of `vertex` and `pixel` can ask for, each with what it is: the

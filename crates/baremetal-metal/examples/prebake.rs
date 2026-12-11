@@ -6,7 +6,7 @@
 //! ```text
 //! cargo run --release -p baremetal-metal --example prebake -- <containers> --converter <library> --out <cache folder>
 //!     [--family 1010] [--ios 26] [--id TEXT] [-j N] [--limit N] [--dual] [--rect]
-//! cargo run --release -p baremetal-metal --example prebake -- <containers> --pairs <log> --converter <library> --out <cache folder>
+//! cargo run --release -p baremetal-metal --example prebake -- <containers> --pairs <log> [--mesh] --converter <library> --out <cache folder>
 //! cargo run --release -p baremetal-metal --example prebake -- --misses <cache folder> --converter <library> [--only <key>]
 //! cargo run --release -p baremetal-metal --example prebake -- --dxil <folder> --converter <library> --out <cache folder>
 //! ```
@@ -29,6 +29,9 @@
 //! lists. `--pairs`: a run log (or a list of `vertex <hash> pixel <hash>` lines); for each pipeline
 //! it names whose two containers are among `<containers>`, converts what the pipeline can ask for
 //! (`support/pairs.rs`), and with `--match <file>` says which of them has that file's DXIL.
+//! With `--mesh` it takes the log's mesh pipelines instead: each mesh program linked to its pixel
+//! program and fitted, as the native host translates them (a phone never asks for a mesh program
+//! translated alone).
 //! Prints counts and refusal messages only.
 //!
 //! The containers, the translations and the cache are game data: keep them outside the repo.
@@ -186,6 +189,7 @@ mod run {
         let (mut pairs, mut wanted): (Option<PathBuf>, Option<PathBuf>) = (None, None);
         let mut only: Option<String> = None;
         let mut rect = false;
+        let mut mesh_pipelines = false;
         let (mut family, mut ios, mut jobs, mut limit, mut dual) = (1010u32, 26u32, 4usize, usize::MAX, false);
         let mut id = "Metal Shader Converter 4.0.3 for Windows, prebaked".to_owned();
         while let Some(a) = args.next() {
@@ -205,6 +209,7 @@ mod run {
                 "--limit" => limit = value().parse().unwrap_or_else(|_| usage()),
                 "--dual" => dual = true,
                 "--rect" => rect = true,
+                "--mesh" => mesh_pipelines = true,
                 _ if !a.starts_with('-') && input.is_none() => input = Some(PathBuf::from(a)),
                 _ => usage(),
             }
@@ -351,7 +356,7 @@ mod run {
             let by_hash: std::collections::HashMap<String, &Vec<u8>> =
                 all.iter().map(|c| (blake3::hash(c).to_hex()[..16].to_owned(), c)).collect();
             let before = std::fs::read_dir(&out).map_or(0, Iterator::count);
-            let named = crate::pairs::pairs(&text);
+            let named = if mesh_pipelines { crate::pairs::mesh_pairs(&text) } else { crate::pairs::pairs(&text) };
             let (mut absent, mut made, mut refused, mut failed) = (0, 0, BTreeMap::<String, usize>::new(), BTreeMap::<String, usize>::new());
             for (vertex, pixel) in &named {
                 let (Some(vs), Some(ps)) = (by_hash.get(vertex), by_hash.get(pixel)) else {
@@ -359,7 +364,12 @@ mod run {
                     println!("  vertex {vertex} pixel {pixel}: not among the containers");
                     continue;
                 };
-                for (what, shader) in crate::pairs::translations(vs, ps, &options) {
+                let asked = if mesh_pipelines {
+                    crate::pairs::mesh_translations(vs, ps, &options)
+                } else {
+                    crate::pairs::translations(vs, ps, &options)
+                };
+                for (what, shader) in asked {
                     let shader = match shader {
                         Ok(shader) => shader,
                         Err(e) => {
@@ -373,7 +383,7 @@ mod run {
                         println!("  {name} is the {what} of vertex {vertex} pixel {pixel}");
                     }
                     let layout = prebuilt::layout_of(&shader);
-                    match convert(&msc, &shader.dxil, layout.as_ref(), false, false) {
+                    match convert(&msc, &shader.dxil, layout.as_ref(), shader.stage == HwStage::Ms, false) {
                         Ok(_) => made += 1,
                         Err(e) => *failed.entry(format!("{what}: {}", reason(&e))).or_default() += 1,
                     }
