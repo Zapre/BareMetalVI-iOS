@@ -5379,12 +5379,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         (Some(runs), Some((from, size))) => !runs.borrow().has(key.pool, from, size),
                         _ => false,
                     };
-                    let buffer = if gone {
+                    // In an entry this heap never wrote no draw of its own reads the run: the
+                    // null view, and no buffer over pages that may be free by now.
+                    let buffer = if gone && n >= have {
+                        null.buf.clone()
+                    } else if gone {
                         Rc::new(self.wrap_pool((key.base + from as usize) as *mut u8, size as usize)?)
                     } else {
                         self.pair_buffer(key.pool, key.base, key.len as usize, from as usize, size as usize)?
                     };
-                    (buffer, (key.base + from as usize) as *const u8, size)
+                    if gone && n >= have {
+                        (buffer, null.ptr().cast_const(), 0)
+                    } else {
+                        (buffer, (key.base + from as usize) as *const u8, size)
+                    }
                 }
             };
             // Both of the pair name the same bytes (the converter's descriptors are the same).

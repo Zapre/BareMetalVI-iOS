@@ -17,6 +17,14 @@
 //!   it lies ([`watch`]), and the backend says when the buffer is gone for good, the work in
 //!   flight that named it included. The system layer asks before each hole
 //!   ([`in_use_by_gpu`]) and leaves a page alone while the answer is yes.
+//!
+//! A hole is made without the title's page table locked, so a page under it can be given an
+//! owner while it is made, and the host can hear of the mapping and wrap a buffer over the
+//! page before the hole is done. [`start_hole`] and [`hole_done`] close that: the system layer
+//! says which pages a hole is being made under, a buffer over them waits for it ([`watch`]),
+//! and a hole is not started under a buffer that is there already. Each side says what it is
+//! about to do before it looks at what the other has said, so one of the two always sees the
+//! other.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -148,9 +156,53 @@ impl Watched {
 
 static WATCHED: std::sync::LazyLock<Mutex<Watched>> = std::sync::LazyLock::new(Mutex::default);
 
-/// [`Watched::watch`] for the buffers of this process.
+/// The pool memory a hole is being made under now (address, bytes), and its end's signal.
+static HOLE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+static HOLE_DONE: std::sync::Condvar = std::sync::Condvar::new();
+/// How long a buffer waits for a hole under its pages: as long as the system layer lets a
+/// mapping wait for one.
+const HOLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn overlaps(hole: Option<(usize, usize)>, ranges: &[(usize, usize)]) -> bool {
+    hole.is_some_and(|(at, len)| ranges.iter().any(|&(from, n)| from < at.saturating_add(len) && at < from.saturating_add(n)))
+}
+
+/// [`Watched::watch`] for the buffers of this process: to be called before the buffer is
+/// made. Where a hole is being made under one of the ranges ([`start_hole`]) it returns when
+/// the hole is done, or after two seconds.
 pub fn watch(ranges: Vec<(usize, usize)>) -> Arc<AtomicBool> {
-    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).watch(ranges)
+    // Watched first, then the look for a hole: `start_hole` does the two the other way round.
+    let gone = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).watch(ranges.clone());
+    let hole = HOLE.lock().unwrap_or_else(|e| e.into_inner());
+    if overlaps(*hole, &ranges) {
+        let (_hole, waited) = HOLE_DONE
+            .wait_timeout_while(hole, HOLE_WAIT, |hole| overlaps(*hole, &ranges))
+            .unwrap_or_else(|e| e.into_inner());
+        if waited.timed_out() {
+            tracing::warn!("a buffer over pool pages waited two seconds for a hole being made under them and goes on");
+        }
+    }
+    gone
+}
+
+/// The system layer is about to make a hole under `[address, address + len)` of a pool's own
+/// mapping. `false`: a buffer the GPU may still hold lies over it, and the hole is not to be
+/// made. `true`: no buffer does, and one made from now on waits until [`hole_done`], which
+/// the caller owes after the hole, made or failed. One hole at a time.
+pub fn start_hole(address: usize, len: usize) -> bool {
+    // Said first, then the look for buffers: `watch` does the two the other way round.
+    *HOLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((address, len));
+    let in_use = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).in_use(address, len);
+    if in_use {
+        hole_done();
+    }
+    !in_use
+}
+
+/// The hole [`start_hole`] allowed is made (or was given up): buffers over its pages go on.
+pub fn hole_done() {
+    *HOLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HOLE_DONE.notify_all();
 }
 
 /// Whether a buffer the GPU may still keep in memory lies over a byte of
@@ -214,6 +266,31 @@ mod tests {
             w.watch(vec![(i << 16, 1 << 16)]).store(true, Ordering::Release);
         }
         assert!(w.buffers.len() <= 1024, "{}", w.buffers.len());
+    }
+
+    /// A hole and a buffer over the same pages never both go ahead unseen: a hole is refused
+    /// under a buffer, and a buffer waits for a hole that was started first. (The process's
+    /// own lists: pages no other test names.)
+    #[test]
+    fn a_hole_and_a_buffer_over_the_same_pages_wait_for_each_other() {
+        let at = 0x7f00_0000_0000usize;
+        let buffer = watch(vec![(at, 0x4_0000)]);
+        assert!(!start_hole(at + 0x1_0000, 0x1_0000), "under a buffer");
+        assert!(start_hole(at + 0x4_0000, 0x1_0000), "beside it");
+        // A buffer over the hole's pages waits until the hole is done.
+        let began = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || {
+            let gone = watch(vec![(at + 0x4_0000, 0x4000)]);
+            gone.store(true, Ordering::Release);
+            began.elapsed()
+        });
+        // One beside it does not wait.
+        watch(vec![(at + 0x8_0000, 0x4000)]).store(true, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        hole_done();
+        let waited = waiter.join().unwrap();
+        assert!(waited >= std::time::Duration::from_millis(50) && waited < HOLE_WAIT, "{waited:?}");
+        buffer.store(true, Ordering::Release);
     }
 
     #[test]
