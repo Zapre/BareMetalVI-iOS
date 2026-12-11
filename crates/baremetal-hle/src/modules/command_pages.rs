@@ -22,6 +22,7 @@
 //! The title changes the lists while they are read. A page taken again meanwhile gives a link that is not
 //! one: so a bad link counts only if the page's head and count are the same after the walk as before it.
 
+use super::command_page_trap::{Asked, Trap};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -37,18 +38,18 @@ const DESCRIPTORS: usize = 0x75D_F1C0;
 const COUNT: usize = 0x75D_F1C8;
 const PAGE_SIZE: usize = 0x75D_F1CC;
 /// A descriptor, and in it the page's count of uses (four bytes) and its list's head.
-const DESCRIPTOR: u64 = 0x58;
-const USES: u64 = 0x24;
+pub(super) const DESCRIPTOR: u64 = 0x58;
+pub(super) const USES: u64 = 0x24;
 const HEAD: u64 = 0x48;
 /// What the page waits for (+0x4a5a, +0x5c280, +0x4dad000): [`IN_USE`] while a thread records into it,
 /// [`FREE`] when it can be taken, else the fence value of a queue (its number in the top byte) that
 /// `GetCompletedValue` must reach before it is taken again. And who holds it: its references (four bytes;
 /// the page is given back when they reach 0, +0x4da9f80) and the allocator that took it.
-const STATE: u64 = 0x18;
-const REFERENCES: u64 = 0x20;
+pub(super) const STATE: u64 = 0x18;
+pub(super) const REFERENCES: u64 = 0x20;
 const OWNER: u64 = 0x40;
-const IN_USE: u64 = u64::MAX - 1;
-const FREE: u64 = u64::MAX;
+pub(super) const IN_USE: u64 = u64::MAX - 1;
+pub(super) const FREE: u64 = u64::MAX;
 /// The longest list walked: a page has a node a command list that used it, a handful.
 const LONGEST: u32 = 4096;
 
@@ -187,6 +188,10 @@ pub(crate) fn host_write(what: &'static str, at: usize, len: usize, title: bool)
     if at >= base + count * page || at + len <= base {
         return;
     }
+    if !title {
+        // The kernel does this write: into a page the trap has made read-only it would fail.
+        super::command_page_trap::host_opens(at, len);
+    }
     let first = at.saturating_sub(base) / page;
     let descriptor = descriptors + first * DESCRIPTOR;
     // SAFETY: the descriptors were seen readable when the pool was found, and the title never frees them.
@@ -247,17 +252,24 @@ pub fn start() {
             None
         });
         let values = baremetal_core::switches::TRACE_VALUE_WRITES.var().is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        let raw = baremetal_core::switches::TRAP_COMMAND_PAGES.var().ok();
+        let trap = super::command_page_trap::parse(raw.as_deref()).unwrap_or_else(|why| {
+            tracing::warn!("command pages: {why}; no trap");
+            Asked::Off
+        });
+        // The trap is the watch's work too: it looks every 5 ms if the watch was not asked for itself.
+        let every = every.or((trap != Asked::Off).then_some(Duration::from_millis(5)));
         if every.is_none() && !values {
             return;
         }
-        let spawned = std::thread::Builder::new().name("command pages".into()).spawn(move || watch(every, values));
+        let spawned = std::thread::Builder::new().name("command pages".into()).spawn(move || watch(every, values, trap));
         if let Err(error) = spawned {
             tracing::warn!(%error, "command pages: no thread for the watch");
         }
     });
 }
 
-fn watch(every: Option<Duration>, values: bool) {
+fn watch(every: Option<Duration>, values: bool, asked: Asked) {
     // The title's image, then its pool: both come during the boot.
     let pool = loop {
         std::thread::sleep(Duration::from_millis(200));
@@ -284,6 +296,10 @@ fn watch(every: Option<Duration>, values: bool) {
     // How far the pool's own mapping of the pages is from the title's addresses, once the GPU side keeps
     // what it sets up over them (it speaks of title memory by the pools' own mappings).
     let mut in_pool = None;
+    let mut own_mapping = None;
+    if values || asked == Asked::Both {
+        own_mapping = super::xmem_physical::in_pool(pool.base as usize, all as usize).map(|at| (at as u64).wrapping_sub(pool.base));
+    }
     if values {
         match super::xmem_physical::in_pool(pool.base as usize, all as usize) {
             Some(at) => {
@@ -305,12 +321,17 @@ fn watch(every: Option<Duration>, values: bool) {
         return;
     };
     // From here on the host's own writes into the pages are logged too (`host_write`).
+    let mut trap = None::<Trap>;
     if readable(pool.descriptors, lists) {
         KNOWN[1].store(pool.descriptors, Ordering::Relaxed);
         KNOWN[2].store(u64::from(pool.count), Ordering::Relaxed);
         KNOWN[3].store(u64::from(pool.page), Ordering::Relaxed);
         // The address last: it is what `host_write` asks first.
         KNOWN[0].store(pool.base, Ordering::Release);
+        // `BAREMETAL_TRAP_COMMAND_PAGES`: a given-back page is read-only until it is taken again.
+        if readable(pool.base, all) {
+            trap = Trap::start(asked, pool.base, pool.descriptors, pool.count, pool.page, own_mapping);
+        }
     }
     tracing::info!(
         every_ms = every.as_millis() as u64,
@@ -326,9 +347,15 @@ fn watch(every: Option<Duration>, values: bool) {
         std::thread::sleep(every);
         if !readable(pool.base, all) || !readable(pool.descriptors, lists) {
             tracing::warn!("command pages: the pool or its descriptors are no longer readable; the watch ends");
+            if let Some(trap) = trap.as_mut() {
+                trap.end();
+            }
             return;
         }
         looks += 1;
+        if let Some(trap) = trap.as_mut() {
+            trap.look(&read);
+        }
         for bad in check(&pool, &read) {
             if said.len() >= 64 || !said.insert(bad) {
                 continue;

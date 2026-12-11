@@ -141,6 +141,8 @@ super::switches! {
         "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
+    TRAP_COMMAND_PAGES: Int = "off", Hle, Diagnostic, Value,
+        "1 makes a GPU command page the title gave back read-only and logs what stores into it; 2 also the pool's mapping";
     TRACE_COMMAND_PAGES: Int = "off", Hle, Diagnostic, Value,
         "Milliseconds between looks at the lists in the title's GPU command pages; a link written over is logged";
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
