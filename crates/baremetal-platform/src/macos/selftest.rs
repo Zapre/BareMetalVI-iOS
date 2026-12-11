@@ -485,6 +485,28 @@ fn file_pool(scratch: &Path) -> Check {
     result
 }
 
+/// Pages of a file-backed pool given back (`BAREMETAL_STREAM_GIVE_BACK`): they must leave memory and
+/// read as zeros, and how long a hole of 64 MiB takes.
+fn pool_give_back(scratch: &Path) -> Check {
+    let seen = mem::try_give_back(scratch)?;
+    let len = 128 * MIB;
+    let pool = PagePool::new_file_backed(len, scratch).map_err(io_err("file-backed pool"))?;
+    let base = pool.base().ok_or("the pool has no mapping of its own")? as usize;
+    if !writable(base, len) {
+        return Err("the pool's mapping is not readable and writable".into());
+    }
+    // SAFETY: seen writable.
+    unsafe { touch(base, 64 * MIB, 6) };
+    let started = std::time::Instant::now();
+    pool.give_back(0, 64 * MIB).map_err(io_err("the hole"))?;
+    let took = started.elapsed();
+    let held = mem::touched(base, 64 * MIB).map_or("an unknown part".to_owned(), |t| format!("{} MiB", (t.resident + t.paged_out) / MIB));
+    Ok(format!(
+        "{seen}; 64 MiB written and given back in {:.1} ms, {held} of it still held",
+        took.as_secs_f64() * 1000.0
+    ))
+}
+
 /// Runs every check, cheapest first, and reports a line for each. `scratch` is a writable folder
 /// (a file of 1 GiB with holes is made there and removed). Returns (passed, failed).
 pub fn run(scratch: &Path, report: &mut dyn FnMut(&str)) -> (u32, u32) {
@@ -518,6 +540,7 @@ pub fn run(scratch: &Path, report: &mut dyn FnMut(&str)) -> (u32, u32) {
     one("pool_zero_returns", &pool_zero_returns);
     one("pool_returns", &pool_returns);
     one("file_pool", &|| file_pool(scratch));
+    one("pool_give_back", &|| pool_give_back(scratch));
     report(&format!(
         "memory: footprint {} MiB, peak {} MiB, left before the limit {}",
         mem::footprint() / MIB,

@@ -587,9 +587,24 @@ const MINCORE_PAGED_OUT: u8 = 0x20;
 /// `madvise`: zero the pages, giving up what backs them where the system can (XNU 10002 on).
 const MADV_ZERO: i32 = 11;
 
+/// `fcntl`: gives a range of a file back to the file system; it then reads as zeros (APFS).
+const F_PUNCHHOLE: i32 = 99;
+const MS_SYNC: i32 = 0x10;
+
+/// `fpunchhole_t`.
+#[repr(C)]
+struct PunchHole {
+    flags: u32,
+    reserved: u32,
+    offset: i64,
+    length: i64,
+}
+
 unsafe extern "C" {
     fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
     fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
 /// Pages asked about in one `mincore` call (256 MiB of 16 KiB pages).
@@ -828,6 +843,56 @@ unsafe fn zero_range_with(addr: *mut u8, len: usize, method: ZeroMethod) -> Zero
     z
 }
 
+/// Tries [`PagePool::give_back`] on a small file-backed pool made in `dir`: pages written, and pages
+/// the file already holds that were written again, must be gone from memory afterwards, read as
+/// zeros, and leave their neighbours alone. `Ok` says what was seen, `Err` what was seen instead.
+pub fn try_give_back(dir: &std::path::Path) -> Result<String, String> {
+    let page = KERNEL_PAGE;
+    let pool = PagePool::new_file_backed(8 * page, dir).map_err(|e| e.to_string())?;
+    let base = pool.mapping.base;
+    let all = |i: usize, byte: u8| {
+        // SAFETY: a page of the pool's own mapping, read-write, ours alone.
+        unsafe { std::slice::from_raw_parts((base + i * page) as *const u8, page) }.iter().all(|&b| b == byte)
+    };
+    // SAFETY: the pool's own mapping of eight pages, read-write, ours alone.
+    unsafe {
+        std::ptr::write_bytes(base as *mut u8, 0x5a, 8 * page);
+        // The last four reach the file, then change in memory.
+        if msync((base + 4 * page) as *mut _, 4 * page, MS_SYNC) != 0 {
+            return Err(format!("msync: {}", io::Error::last_os_error()));
+        }
+        std::ptr::write_bytes((base + 4 * page) as *mut u8, 0xa5, 4 * page);
+    }
+    for first in [1, 5] {
+        pool.give_back(first * page, 2 * page).map_err(|e| format!("the hole: {e}"))?;
+    }
+    let mut vec = [0u8; 8];
+    // SAFETY: a byte for each of the eight pages.
+    let told = unsafe { mincore(base as *const _, 8 * page, vec.as_mut_ptr()) } == 0;
+    let given = [1, 2, 5, 6];
+    let in_memory = given.iter().filter(|&&i| vec[i] & MINCORE_INCORE != 0).count();
+    if !given.iter().all(|&i| all(i, 0)) {
+        return Err("pages given back do not read as zeros".into());
+    }
+    if !(all(0, 0x5a) && all(3, 0x5a) && all(4, 0xa5) && all(7, 0xa5)) {
+        return Err("pages beside the ones given back lost their bytes".into());
+    }
+    if !told {
+        return Err("the system does not say which pages are in memory".into());
+    }
+    if in_memory != 0 {
+        return Err(format!("{in_memory} of 4 pages given back read as zeros but stayed in memory"));
+    }
+    Ok("pages given back leave memory and read as zeros, their neighbours keep their bytes".into())
+}
+
+/// Whether [`PagePool::give_back`] does what it is for on this system ([`try_give_back`] in the
+/// temporary folder, once).
+pub fn give_back_works() -> Result<String, String> {
+    static WORKS: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    WORKS.get_or_init(|| try_give_back(&std::env::temp_dir())).clone()
+}
+
 /// The u64 at word `i` of this task's `task_vm_info`, 0 if the kernel's has no such word.
 fn vm_info_word(i: usize) -> usize {
     const TASK_VM_INFO: i32 = 22;
@@ -886,6 +951,8 @@ pub struct PagePool {
     mapping: PoolMapping<MachCleanup>,
     /// What its pages are: not always what was asked for ([`PagePool::new`]).
     backing: PoolBacking,
+    /// A file-backed pool's file, kept for [`PagePool::give_back`].
+    file: Option<std::fs::File>,
 }
 
 /// The first reason a file-backed pool could not be made, and how many pools fell back to
@@ -1133,8 +1200,8 @@ impl PagePool {
                 return Err(io::Error::new(e.kind(), format!("file-backed pool, memory entry: {e}")));
             }
         };
-        // The descriptor is not needed past here: the mapping and the entry keep the file.
-        drop(file);
+        // The mapping and the entry keep the file; the descriptor is kept for the holes
+        // (`give_back`).
         Ok(PagePool {
             mapping: PoolMapping {
                 entry,
@@ -1143,6 +1210,7 @@ impl PagePool {
                 cleanup: MachCleanup,
             },
             backing: PoolBacking::File,
+            file: Some(file),
         })
     }
 
@@ -1168,6 +1236,7 @@ impl PagePool {
         Ok(PagePool {
             mapping,
             backing: PoolBacking::Anonymous,
+            file: None,
         })
     }
 
@@ -1175,6 +1244,35 @@ impl PagePool {
     /// whichever way; Windows must be told.
     pub fn new_lazy(len: usize) -> io::Result<PagePool> {
         PagePool::new(len)
+    }
+
+    /// Gives `[offset, offset + len)` (whole 16 KiB pages) of a file-backed pool back to the
+    /// system: a hole in its file. The pages then read as zeros through every mapping; what the
+    /// system does with the ones in memory is its own, so ask [`give_back_works`] first. The
+    /// caller's promise is that nobody needs their bytes.
+    pub fn give_back(&self, offset: usize, len: usize) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let Some(file) = &self.file else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "not a file-backed pool"));
+        };
+        let whole = offset.is_multiple_of(KERNEL_PAGE) && len.is_multiple_of(KERNEL_PAGE);
+        if !whole || offset.checked_add(len).is_none_or(|end| end > self.mapping.len) {
+            return Err(io::Error::other("not whole pages inside the page pool"));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let hole = PunchHole {
+            flags: 0,
+            reserved: 0,
+            offset: offset as i64,
+            length: len as i64,
+        };
+        // SAFETY: the pool's own descriptor and a hole description that outlives the call.
+        if unsafe { fcntl(file.as_raw_fd(), F_PUNCHHOLE, &hole as *const PunchHole) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -1403,6 +1501,22 @@ mod tests {
         fn release_entry(&self, entry: MachPort) {
             self.0.borrow_mut().push(CleanupCall::Release(entry));
         }
+    }
+
+    #[test]
+    fn a_file_backed_pool_gives_pages_back() {
+        let dir = std::env::temp_dir();
+        // What the system does with the pages in memory is reported, not asserted: the bytes are.
+        match try_give_back(&dir) {
+            Ok(seen) => println!("{seen}"),
+            Err(seen) => assert!(seen.contains("stayed in memory"), "{seen}"),
+        }
+        let pool = PagePool::new_file_backed(4 * KERNEL_PAGE, &dir).unwrap();
+        assert!(pool.give_back(1, KERNEL_PAGE).is_err());
+        assert!(pool.give_back(2 * KERNEL_PAGE, 3 * KERNEL_PAGE).is_err());
+        assert!(pool.give_back(0, 0).is_ok());
+        let anon = PagePool::new_anonymous(4 * KERNEL_PAGE).unwrap();
+        assert_eq!(anon.give_back(0, KERNEL_PAGE).unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
