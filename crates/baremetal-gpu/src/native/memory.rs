@@ -59,6 +59,16 @@ pub fn watch_value_writes(address: usize, len: usize) {
     baremetal_metal::value_trace::watch(address, len);
 }
 
+/// `BAREMETAL_TRACE_VALUE_WRITES=1`: what of the GPU's has been set up over
+/// `[address, address + len)` of a pool's own mapping since [`watch_value_writes`]: each buffer
+/// view written into a descriptor heap (typed, and whether it can be written, or raw) and each
+/// copy into a buffer that overlaps it, with its range, how often and when. One line of text
+/// for the system layer's watch to print when it finds bytes written over; it takes one lock
+/// of its own and calls nothing.
+pub fn what_covers(address: usize, len: usize) -> String {
+    baremetal_metal::value_trace::what_covers(address, len)
+}
+
 #[cfg(test)]
 thread_local! {
     /// The pools let go on this thread, for tests.

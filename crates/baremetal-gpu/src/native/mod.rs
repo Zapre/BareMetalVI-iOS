@@ -75,7 +75,7 @@ pub mod list;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod list_local;
 pub mod memory;
-pub use memory::{set_pool_release_hook, watch_value_writes};
+pub use memory::{set_pool_release_hook, watch_value_writes, what_covers};
 #[cfg(target_vendor = "apple")]
 pub mod offline;
 #[cfg(target_vendor = "apple")]

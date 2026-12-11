@@ -79,13 +79,83 @@ pub(crate) fn write(how: &str, seconds: f64, at: usize, len: usize, value: u8) {
     tracing::info!("value write {how}: t={seconds:.3} at={at:#x} len={len} value={value:#x}");
 }
 
+/// One thing of the GPU's seen over the watched range: what it is, where, and when.
+struct Touch {
+    what: &'static str,
+    at: usize,
+    len: usize,
+    detail: String,
+    /// Seconds since the start when it was first and last set up, and how often.
+    first: f64,
+    last: f64,
+    times: u64,
+}
+
+/// The views and copies seen over the watched range, by kind, place and length.
+#[derive(Default)]
+pub(crate) struct Touched(std::collections::HashMap<(usize, usize, usize), Touch>);
+
+/// Places and lengths kept: a title's views over a few pages are a handful.
+const KEPT: usize = 4096;
+
+impl Touched {
+    /// Notes one; whether it is new (and kept).
+    fn note(&mut self, what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug, now: f64) -> bool {
+        let key = (what.as_ptr() as usize, at, len);
+        if let Some(t) = self.0.get_mut(&key) {
+            (t.last, t.times) = (now, t.times + 1);
+            return false;
+        }
+        if self.0.len() >= KEPT {
+            return false;
+        }
+        self.0.insert(key, Touch { what, at, len, detail: format!("{detail:?}"), first: now, last: now, times: 1 });
+        true
+    }
+
+    /// What was seen over `[address, address + len)`, lowest address first: one clause each.
+    fn covering(&self, address: usize, len: usize) -> Vec<String> {
+        let mut found: Vec<&Touch> = self
+            .0
+            .values()
+            .filter(|t| t.at < address.saturating_add(len.max(1)) && address < t.at.saturating_add(t.len.max(1)))
+            .collect();
+        found.sort_by(|a, b| (a.at, a.len, a.what).cmp(&(b.at, b.len, b.what)));
+        found
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} {:#x}..{:#x} ({}) set up {} times, t={:.3} to t={:.3}",
+                    t.what,
+                    t.at,
+                    t.at + t.len,
+                    t.detail,
+                    t.times,
+                    t.first,
+                    t.last
+                )
+            })
+            .collect()
+    }
+}
+
+static TOUCHED: Mutex<Option<Touched>> = Mutex::new(None);
+
+/// Seconds since the start, as the other lines have them.
+fn now() -> f64 {
+    #[cfg(target_vendor = "apple")]
+    return crate::metal::since_start();
+    #[cfg(not(target_vendor = "apple"))]
+    0.0
+}
+
 /// Something of the GPU's that lies over title memory was set up: a buffer view written into
 /// a descriptor heap, or a copy whose destination is a buffer. With the switch on, each one
-/// that touches the watched range is a line, once for each place and length: nothing else in
-/// a run's log says what a shader or a copy could reach there, and a store past a typed
-/// view's last element went on into the bytes after it before the translated shader checked
-/// the index. `at` is this process's address, as the pool's own mapping has it; a view of a
-/// second mapping of the same memory is not seen.
+/// that touches the watched range is a line, once for each place and length, and is kept for
+/// [`what_covers`]: nothing else in a run's log says what a shader or a copy could reach
+/// there, and a store past a typed view's last element went on into the bytes after it before
+/// the translated shader checked the index. `at` is this process's address, as the pool's own
+/// mapping has it; a view of a second mapping of the same memory is not seen.
 pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug) {
     if asked() == Asked::Off {
         return;
@@ -95,16 +165,33 @@ pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn st
     if !wanted(Asked::Watched, watched, at, len) {
         return;
     }
-    static SEEN: Mutex<Option<std::collections::HashSet<(usize, usize, usize)>>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.get_or_insert_with(Default::default);
-    if seen.len() < 4096 && seen.insert((what.as_ptr() as usize, at, len)) {
+    let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if touched.get_or_insert_with(Default::default).note(what, at, len, detail, now()) {
         let (from, n) = watched.unwrap_or_default();
         tracing::info!(
             "in the watched range: {what} at={at:#x} len={len} end={:#x} ({detail:?}); the range is {from:#x}..{:#x}",
             at + len,
             from + n
         );
+    }
+}
+
+/// What of the GPU's has been set up over `[address, address + len)` (the pool's own mapping)
+/// since the watch began: every buffer view written into a descriptor heap and every copy into
+/// a buffer that overlaps it, with its range, how often and when (seconds since the start).
+/// For the system layer's watch, to put in its line when it finds bytes written over. It
+/// takes this module's lock only and calls nothing. Not seen: a view of a second mapping of
+/// the same memory, a root view (none of the title's shaders stores through one), and what a
+/// shader stores past a view's end.
+pub fn what_covers(address: usize, len: usize) -> String {
+    if asked() == Asked::Off {
+        return "not recorded (BAREMETAL_TRACE_VALUE_WRITES is off)".to_owned();
+    }
+    let touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let found = touched.as_ref().map(|t| (t.covering(address, len), t.0.len())).unwrap_or_default();
+    match found {
+        (clauses, _) if !clauses.is_empty() => clauses.join("; "),
+        (_, kept) => format!("no view and no copy of the GPU's over it ({kept} seen in the watched range)"),
     }
 }
 
@@ -135,5 +222,29 @@ mod tests {
         assert!(wanted(Asked::Watched, range, 0xff8, 16) && wanted(Asked::Watched, range, 0x10ff, 8));
         assert!(!wanted(Asked::Watched, range, 0xff0, 16) && !wanted(Asked::Watched, range, 0x1100, 1));
         assert!(!wanted(Asked::Watched, None, 0x1080, 1));
+    }
+
+    #[test]
+    fn what_was_set_up_over_a_range_is_named_with_its_end() {
+        let mut t = Touched::default();
+        let (view, copy) = ("a typed buffer view that can be written", "a copy from a buffer");
+        // A view that ends 24 bytes before a page's end, set up twice; a copy further on.
+        assert!(t.note(view, 0x1_0000, 0xffe8, &"R32Uint", 1.0));
+        assert!(!t.note(view, 0x1_0000, 0xffe8, &"R32Uint", 2.5));
+        assert!(t.note(copy, 0x4_0000, 0x100, &"from 0x9000", 3.0));
+        // The same place and length as another kind is its own entry.
+        assert!(t.note("a buffer view", 0x1_0000, 0xffe8, &"raw", 4.0));
+        // The node in the page's last 24 bytes: nothing covers it.
+        assert!(t.covering(0x1_ffe8, 24).is_empty());
+        // The bytes before it: both views, the typed one with its count and times.
+        let found = t.covering(0x1_ffc0, 64);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|c| c.starts_with("a typed buffer view that can be written 0x10000..0x1ffe8 (\"R32Uint\") set up 2 times, t=1.000 to t=2.500")), "{found:?}");
+        assert!(t.covering(0x4_00ff, 1).len() == 1 && t.covering(0x4_0100, 1).is_empty());
+        // No more than `KEPT` places are kept.
+        for k in 0..KEPT {
+            t.note(copy, 0x10_0000 + k, 1, &"", 5.0);
+        }
+        assert_eq!(t.0.len(), KEPT);
     }
 }
