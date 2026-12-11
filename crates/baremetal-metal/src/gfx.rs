@@ -2117,6 +2117,9 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
+        if writable {
+            crate::value_trace::writable_view(title as usize, size as usize, &format);
+        }
         let pf = pixel_format(format);
         let align = self
             .dev

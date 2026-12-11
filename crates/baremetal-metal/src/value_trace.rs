@@ -79,6 +79,29 @@ pub(crate) fn write(how: &str, seconds: f64, at: usize, len: usize, value: u8) {
     tracing::info!("value write {how}: t={seconds:.3} at={at:#x} len={len} value={value:#x}");
 }
 
+/// A typed buffer view shaders can store through, `size` bytes at `at` (this process's
+/// address), was written into a descriptor heap. With the switch on, each one that touches
+/// the watched range is a line, once: a store past such a view's last element went on into
+/// the bytes after it before the translated shader checked the index, and the line says
+/// where a view ends.
+pub(crate) fn writable_view(at: usize, size: usize, format: &dyn std::fmt::Debug) {
+    let asked = asked();
+    if asked == Asked::Off {
+        return;
+    }
+    let watched = *WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the watched range's, also with `all`: there are thousands of views.
+    if !wanted(Asked::Watched, watched, at, size) {
+        return;
+    }
+    static SEEN: Mutex<Option<std::collections::HashSet<(usize, usize)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() < 4096 && seen.insert((at, size)) {
+        tracing::info!("a typed buffer view that can be written lies in the watched range: at={at:#x} size={size} end={:#x} format={format:?}", at + size);
+    }
+}
+
 /// A fence signal paid on the CPU: the event's completed value goes from `from` to `to`
 /// without the GPU having reached it. `why` as for [`write`].
 pub(crate) fn signal(why: &str, seconds: f64, event: usize, from: u64, to: u64) {

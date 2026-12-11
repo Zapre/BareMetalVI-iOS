@@ -2892,6 +2892,24 @@ fn typed_buffer_stores_of_some_channels_lower() {
     }
 }
 
+/// A typed store asks for its view's length and is dropped past it: the converter guards a raw
+/// store by the view's size but writes a typed one to the texture at whatever index it is
+/// given, and on a phone a store past the texture's width went on into the title's bytes after
+/// the view. A raw store needs no such query.
+#[test]
+fn typed_buffer_stores_ask_for_the_views_length() {
+    for (w0, asm) in [
+        (0xE010_2000, "buffer_store_format_x v1, v0, s[8:11], 0 idxen"),
+        (0xE01C_2000, "buffer_store_format_xyzw v[1:4], v0, s[8:11], 0 idxen"),
+        (0xE21C_2000, "buffer_store_format_d16_xyzw v[1:2], v0, s[8:11], 0 idxen"),
+    ] {
+        let l = typed_store_cs([w0, 0x8002_0100]).unwrap_or_else(|e| panic!("{asm}: {e}"));
+        assert_eq!(l.dimension_calls.len(), 1, "{asm}: {:?}", l.dimension_calls);
+    }
+    let raw = store_cs(4, &[], [0xE070_0000, 0x8002_0100]).expect("buffer_store_dword");
+    assert_eq!(raw.dimension_calls.len(), 0, "{:?}", raw.dimension_calls);
+}
+
 /// A typed view has no bytes inside an element to address: a typed store at
 /// an offset stays refused.
 #[test]

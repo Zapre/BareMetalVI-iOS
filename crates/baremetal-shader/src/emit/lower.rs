@@ -175,6 +175,9 @@ pub(crate) struct Lowered {
     /// The quad reads and quad operations, with their constant arguments.
     #[cfg(test)]
     pub quad_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// The size queries (`getDimensions`), with their constant arguments.
+    #[cfg(test)]
+    pub dimension_calls: Vec<(String, Vec<Option<i64>>)>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -2864,6 +2867,8 @@ impl<'a> Lower<'a> {
             raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
             #[cfg(test)]
             quad_calls: self.s.m.written_call_args("dx.op.quad"),
+            #[cfg(test)]
+            dimension_calls: self.s.m.written_call_args("dx.op.getDimensions"),
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -17903,6 +17908,31 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
+            // A typed store past the view's last element is dropped, as the console's hardware
+            // drops it (it checks the index against the descriptor's record count). The
+            // converter guards a raw store with the view's size but not a typed one, and a
+            // typed view is a texture over part of a buffer of the title's memory: on a phone
+            // a store past its width went on into the bytes after the view, which were the
+            // title's own (a list node at the end of a page of its command data, written over
+            // by a run of elements that went up to the page's end). The length is the host
+            // texture's: where a host adds a view's element offset (a view that starts inside a
+            // 16-byte unit, `typed_records`), it is longer than the view by that offset, fewer
+            // than 16 elements, and a store that far past the end still lands.
+            let guard = if typed {
+                let c = self.cur;
+                let i32t = self.s.t.i32;
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let level = self.s.m.undef(i32t);
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[args[0], level]);
+                let width = self.s.m.extract(c, d, 0);
+                let inside = self.s.m.cmp(c, pred::IULT, args[1], width);
+                Some(match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+                    None => inside,
+                })
+            } else {
+                guard
+            };
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             match tail {
