@@ -182,6 +182,9 @@ pub(crate) struct Lowered {
     /// (`Lower::stopped_lanes_pass_barriers`).
     #[cfg(test)]
     pub stopped_passes: Vec<u32>,
+    /// Mesh loops whose stopped lanes leave through the loop's own exit instead.
+    #[cfg(test)]
+    pub stopped_exits: u32,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -856,6 +859,8 @@ struct Lower<'a> {
     /// The blocks a mesh program's lane stopped by [`LOOP_LIMIT`] passes the group's further
     /// barriers through, and how many ([`Self::stopped_lanes_pass_barriers`]).
     stopped_passes: Vec<(usize, u32)>,
+    /// Loops a lane stopped by [`LOOP_LIMIT`] leaves through their own exit ([`Self::stopped_lanes_pass_barriers`]).
+    stopped_exits: u32,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
@@ -1799,6 +1804,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             stopped_passes: Vec::new(),
+            stopped_exits: 0,
             round16: round16(p),
             mode16: Some(0),
             split_inputs: Map::default(),
@@ -2884,6 +2890,8 @@ impl<'a> Lower<'a> {
             dimension_calls: self.s.m.written_call_args("dx.op.getDimensions"),
             #[cfg(test)]
             stopped_passes: self.stopped_passes.iter().map(|p| p.1).collect(),
+            #[cfg(test)]
+            stopped_exits: self.stopped_exits,
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -19029,7 +19037,9 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        let limit = self.s.m.i32(super::loop_limit());
+        let geometry = self.s.mesh.is_some() || self.x.native.stage == HwStage::Vs;
+        let limit = if geometry { super::geometry_loop_limit() } else { super::loop_limit() };
+        let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
             .expect("header")
@@ -19060,21 +19070,29 @@ impl<'a> Lower<'a> {
         a
     }
 
-    /// In a mesh program, a lane a loop stopped at [`LOOP_LIMIT`] passes, before it returns, as
-    /// many group barriers as the rest of its group still passes from that loop on.
+    /// In a mesh program, a lane a loop stopped at [`LOOP_LIMIT`] leaves the loop through the
+    /// loop's own exit and goes on with the rest of the program, as if the loop had ended
+    /// there; where the loop has no such exit, it passes as many group barriers as the rest of
+    /// its group still passes from that loop on, then returns.
     ///
-    /// A lane that returned at the limit left its group waiting at the next barrier for it: the
-    /// barriers of the first-lane exchanges at the end of a wave64 mesh program (the counts the
-    /// group's outputs are set with). With a whole host wave gone, the GPU hung there until the
-    /// system stopped it: a phone's "Caused GPU Hang Error" in single draws of 7 groups of
-    /// 903776ba469c8bac, whose two long loops left the lane at the limit. Metal's barriers are
-    /// not told apart, so passing the same number of them is enough. Before each, the stopped
-    /// lane writes 0 to its exchange slot (`halves::mesh_first_lane`'s), as a host wave with no
-    /// lane on: a reader then takes the other half's first lane.
+    /// A path to the return that skips the group's barriers breaks the group in two ways, even
+    /// if no lane ever takes it. A lane that returned at the limit left its group waiting at
+    /// the next barrier for it: the barriers of the first-lane exchanges at the end of a wave64
+    /// mesh program (the counts the group's outputs are set with). And with such a path, the
+    /// end barriers no longer close the program's branches: lanes of one host wave that went
+    /// different ways need not come together before them, and Metal's barriers must be reached
+    /// by the whole wave at once (so must the barriers of a block only stopped lanes run, which
+    /// `44bf23f9` put there). A phone's "Caused GPU Hang Error" in draws of 7 groups of
+    /// 903776ba469c8bac and fe660f2d6d57de76 came with both shapes, though 903776ba469c8bac's
+    /// limit branches cannot even be taken (a lane enters only with a count byte of 1 to 255
+    /// and leaves when the turn reaches it).
     ///
-    /// Only where every path from the loop to the end passes the same number of barriers and no
-    /// loop on the way holds one ([`super::bitcode::Module::calls_to_end`]); elsewhere the lane
-    /// returns, as before.
+    /// The loop's own exit: the latch's one predecessor ends the loop on its other edge (the
+    /// test the console's exit is), and that edge leaves the loop; the exit's phis take from the
+    /// latch what they take from that predecessor, which dominates the latch. Where that does
+    /// not hold, the barrier pass of before: only where every path from the loop to the end
+    /// passes the same number of barriers and no loop on the way holds one
+    /// ([`super::bitcode::Module::calls_to_end`]); elsewhere the lane returns.
     fn stopped_lanes_pass_barriers(&mut self) {
         let Some(abort) = self.abort else { return };
         if self.s.mesh.is_none() || self.s.pixel || self.rect_pass.is_some() {
@@ -19083,6 +19101,24 @@ impl<'a> Lower<'a> {
         const BARRIER: &str = "dx.op.barrier";
         for latch in self.s.m.branching_to(abort) {
             let Some(&header) = self.s.m.successors(latch).iter().find(|&&s| s != abort) else { continue };
+            if let [test] = self.s.m.branching_to(latch)[..]
+                && test != latch
+            {
+                let inside = self.s.m.loop_blocks(header, latch, abort);
+                let exits: Vec<usize> = self
+                    .s
+                    .m
+                    .successors(test)
+                    .into_iter()
+                    .filter(|&x| x != latch && x != abort && !inside.contains(&x))
+                    .collect();
+                if let [exit] = exits[..] {
+                    self.s.m.retarget(latch, abort, exit);
+                    self.s.m.copy_incoming(exit, test, latch);
+                    self.stopped_exits += 1;
+                    continue;
+                }
+            }
             let Some(n) = self.s.m.calls_to_end(header, abort, BARRIER).filter(|&n| n > 0) else { continue };
             let pass = self.s.m.new_block();
             // The slot `mesh_first_lane` stores the thread's value or flag in.

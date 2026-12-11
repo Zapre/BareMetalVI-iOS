@@ -349,6 +349,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
     "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
+    "BAREMETAL_SHADER_GEOMETRY_LOOP_LIMIT",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -367,6 +368,28 @@ fn switches_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
         .iter()
         .filter_map(|name| get(name).map(|v| format!("{name}={}\n", v.to_string_lossy())))
         .collect()
+}
+
+/// The iteration count after which a loop of a vertex or mesh program is left,
+/// where `BAREMETAL_SHADER_GEOMETRY_LOOP_LIMIT` (decimal or `0x` hex, at least 1)
+/// is set lower than [`loop_limit`]; that otherwise. In every build: a safety net
+/// for draws whose loop counts come from memory the host got wrong, where 2^14
+/// turns of four such loops in each lane of 58 draws can outlast the GPU's
+/// watchdog. A mesh lane stopped there leaves the loop by its own exit
+/// (`Lower::stopped_lanes_pass_barriers`) and a vertex lane holds no barrier, so
+/// a lower limit strands no lane. Part of [`TRANSLATION_SWITCHES`], so of every
+/// cache key.
+pub fn geometry_loop_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| mesh_limit_from(std::env::var("BAREMETAL_SHADER_GEOMETRY_LOOP_LIMIT").ok().as_deref(), loop_limit()))
+}
+
+/// [`geometry_loop_limit`] from the switch's value and the general limit. Pure, for testing.
+fn mesh_limit_from(value: Option<&str>, general: u32) -> u32 {
+    match value.map(|v| parse_loop_limit(Some(v))) {
+        Some(n) if value.is_some_and(|v| !v.trim().is_empty()) && n < general => n,
+        _ => general,
+    }
 }
 
 /// `BAREMETAL_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1413,6 +1436,19 @@ mod tests {
         assert_eq!(parse_loop_limit(Some("1")), 1);
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_geometry_loop_limit_is_lower_than_the_general_one_or_the_general_one() {
+        use super::mesh_limit_from;
+        assert_eq!(mesh_limit_from(None, LOOP_LIMIT), LOOP_LIMIT);
+        assert_eq!(mesh_limit_from(Some("1024"), LOOP_LIMIT), 1024);
+        assert_eq!(mesh_limit_from(Some("0x400"), LOOP_LIMIT), 1024);
+        // Never above the general limit, nor a bad value.
+        assert_eq!(mesh_limit_from(Some("1024"), 512), 512);
+        for bad in ["", "0", "lots"] {
+            assert_eq!(mesh_limit_from(Some(bad), 4096), 4096, "{bad:?}");
         }
     }
 

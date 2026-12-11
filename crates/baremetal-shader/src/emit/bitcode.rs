@@ -535,6 +535,46 @@ impl Module {
         };
     }
 
+    /// Gives every phi of `block` an incoming value from `new`: the one it has from `from`.
+    pub fn copy_incoming(&mut self, block: usize, from: usize, new: usize) {
+        for i in self.blocks[block].phis.clone() {
+            if let Op::Phi(incoming) = &mut self.insts[i as usize].op
+                && let Some(&(v, _)) = incoming.iter().find(|(_, b)| *b == from)
+            {
+                incoming.push((v, new));
+            }
+        }
+    }
+
+    /// The blocks of the loop that `latch` closes back to `header`: those reachable from
+    /// `header` without entering `skip` that reach `latch` again.
+    pub fn loop_blocks(&self, header: usize, latch: usize, skip: usize) -> std::collections::HashSet<usize> {
+        let n = self.blocks.len();
+        let mut preds = vec![Vec::new(); n];
+        for b in 0..n {
+            for s in self.successors(b) {
+                preds[s].push(b);
+            }
+        }
+        let (mut ahead, mut stack) = (vec![false; n], vec![header]);
+        while let Some(b) = stack.pop() {
+            if b == skip || std::mem::replace(&mut ahead[b], true) {
+                continue;
+            }
+            stack.extend(self.successors(b));
+        }
+        let (mut back, mut stack) = (vec![false; n], vec![latch]);
+        while let Some(b) = stack.pop() {
+            if !ahead[b] || std::mem::replace(&mut back[b], true) {
+                continue;
+            }
+            if b != header {
+                stack.extend(preds[b].iter().copied());
+            }
+        }
+        (0..n).filter(|&b| back[b]).collect()
+    }
+
     /// Calls in `block`'s body to the function named `name`.
     pub fn calls_in(&self, block: usize, name: &str) -> u32 {
         let Some(&f) = self.func_ids.get(name) else { return 0 };
@@ -1626,6 +1666,24 @@ mod tests {
         // Nothing after the loop: 0.
         let m = with_barriers(&[0; 8], &term);
         assert_eq!(m.calls_to_end(0, 3, "dx.op.barrier"), Some(0));
+    }
+
+    #[test]
+    fn a_loop_is_the_blocks_between_its_header_and_its_latch_and_a_new_edge_copies_incoming() {
+        let t = Module::default().bool(true);
+        // 0 -> header 1 -> 2 (the exit test) -> 3 (exit) or latch 4 -> 1 or 5 (the stop).
+        let term = [Term::Br(1), Term::Br(2), Term::CondBr(t, 3, 4), Term::Ret, Term::CondBr(t, 1, 5), Term::Ret];
+        let mut m = with_barriers(&[0; 6], &term);
+        let mut l: Vec<usize> = m.loop_blocks(1, 4, 5).into_iter().collect();
+        l.sort();
+        assert_eq!(l, [1, 2, 4]);
+        let i32t = m.int(32);
+        let phi = m.phi(3, i32t);
+        let one = m.i32(1);
+        m.set_phi(phi, vec![(one, 2)]);
+        m.copy_incoming(3, 2, 4);
+        let V::Inst(i) = phi else { panic!() };
+        assert!(matches!(&m.insts[i as usize].op, Op::Phi(inc) if *inc == vec![(one, 2), (one, 4)]));
     }
 
     #[test]
