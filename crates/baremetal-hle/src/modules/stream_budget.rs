@@ -135,6 +135,12 @@ fn title() -> Option<Option<usize>> {
     Some(*TITLE.get_or_init(|| known.then_some(base)))
 }
 
+/// The title's image if it is the build these modules know: `None` until it is mapped, `Some(None)` for
+/// another build (`command_pages`).
+pub(crate) fn image() -> Option<Option<usize>> {
+    title()
+}
+
 /// The pager's init and its first bytes (compared before its two words are read), the address of the view
 /// it maps all of its pool's pages in, and the pool's size.
 const PAGER_INIT: usize = 0x1E6_C110;

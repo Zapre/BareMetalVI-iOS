@@ -701,6 +701,8 @@ fn prepare(start: Start) -> Result<Running> {
             baremetal_gpu::native::cpu_watch::start();
             // From here on a title that stops getting anywhere is reported, thread by thread.
             crate::stall::start();
+            // `BAREMETAL_TRACE_COMMAND_PAGES`: a watch on the title's GPU command pages.
+            crate::modules::command_pages::start();
             if let Some(before) = before_title {
                 before();
                 stage("before-title work done");
