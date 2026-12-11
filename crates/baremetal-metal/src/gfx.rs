@@ -3887,12 +3887,15 @@ impl Owed {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let now = crate::metal::since_start();
             const LOST: &str = "paid on the CPU for a command buffer that failed, was lost or was left at a stop";
+            let mut paid = Vec::with_capacity(self.fills.len());
             for (buf, off, len, value) in &self.fills {
                 let at = buf.contents().as_ptr().cast::<u8>().wrapping_add(*off);
                 crate::value_trace::write(LOST, now, at as usize, *len, *value);
+                paid.push((at as usize, *len, *value));
                 // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
                 unsafe { std::ptr::write_bytes(at, *value, *len) };
             }
+            crate::value_trace::paid(LOST, now, &paid);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             for (e, v) in &self.events {
                 if e.signaledValue() < *v {

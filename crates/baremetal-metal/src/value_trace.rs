@@ -237,6 +237,50 @@ pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn st
     }
 }
 
+/// The value writes one command buffer owed and the host paid from the CPU, as one line: how
+/// many, where they lie, and the first of them. Byte fills that follow one another (the bytes
+/// of one 32 or 64-bit value) are joined into one write. `at` is this process's address of the
+/// pool's memory.
+pub(crate) fn paid_line(why: &str, seconds: f64, fills: &[(usize, usize, u8)]) -> String {
+    // (address, bytes, the value's bytes in order, lowest first)
+    let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
+    for &(at, len, value) in fills {
+        match writes.last_mut() {
+            Some((start, bytes)) if *start + bytes.len() == at && bytes.len() + len <= 8 => bytes.extend(std::iter::repeat_n(value, len)),
+            _ => writes.push((at, std::iter::repeat_n(value, len.min(64)).collect())),
+        }
+    }
+    let (low, high) = (writes.iter().map(|w| w.0).min().unwrap_or(0), writes.iter().map(|w| w.0 + w.1.len()).max().unwrap_or(0));
+    let shown: Vec<String> = writes
+        .iter()
+        .take(48)
+        .map(|(at, bytes)| {
+            let value = bytes.iter().rev().fold(String::new(), |mut text, b| {
+                text.push_str(&format!("{b:02x}"));
+                text
+            });
+            format!("{at:#x}={value}")
+        })
+        .collect();
+    format!(
+        "value writes {why}: t={seconds:.3}, {} byte fills, {} values between {low:#x} and {high:#x}: {}{}",
+        fills.len(),
+        writes.len(),
+        shown.join(" "),
+        if writes.len() > shown.len() { " ..." } else { "" }
+    )
+}
+
+/// [`paid_line`] logged, for the first command buffers that are paid this way (always: a
+/// failed command buffer is rare, and where its value writes went is what a title fault right
+/// after it asks).
+pub(crate) fn paid(why: &str, seconds: f64, fills: &[(usize, usize, u8)]) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if !fills.is_empty() && SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+        tracing::warn!("{}", paid_line(why, seconds, fills));
+    }
+}
+
 /// Whether the switch is on: for a caller that has work to do before it can note anything.
 pub fn on() -> bool {
     asked() != Asked::Off
@@ -299,6 +343,20 @@ mod tests {
         assert!(wanted(Asked::Watched, range, 0xff8, 16) && wanted(Asked::Watched, range, 0x10ff, 8));
         assert!(!wanted(Asked::Watched, range, 0xff0, 16) && !wanted(Asked::Watched, range, 0x1100, 1));
         assert!(!wanted(Asked::Watched, None, 0x1080, 1));
+    }
+
+    #[test]
+    fn the_value_writes_a_failed_command_buffer_was_paid_are_one_line() {
+        // A 32-bit 1 at 0x1000 (a byte of 1, three of 0), a 64-bit 0x0102 at 0x2000, a lone byte.
+        let fills = [(0x1000, 1, 1u8), (0x1001, 3, 0), (0x2000, 1, 2), (0x2001, 1, 1), (0x2002, 6, 0), (0x3000, 1, 0xff)];
+        let line = paid_line("paid on the CPU for a command buffer that failed", 249.548, &fills);
+        assert_eq!(
+            line,
+            "value writes paid on the CPU for a command buffer that failed: t=249.548, 6 byte fills, 3 values between 0x1000 and 0x3001: 0x1000=00000001 0x2000=0000000000000102 0x3000=ff"
+        );
+        // Two values next to each other stay two once the first has eight bytes.
+        let two = paid_line("x", 0.0, &[(0x10, 8, 0), (0x18, 4, 7)]);
+        assert!(two.ends_with("0x10=0000000000000000 0x18=07070707"), "{two}");
     }
 
     #[test]
