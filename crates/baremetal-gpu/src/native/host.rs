@@ -1731,6 +1731,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
 
 
+    /// `BAREMETAL_TRACE_VALUE_WRITES`: a buffer view of `size` bytes at title address `addr` was
+    /// written into a heap. It is noted by the pool's own addresses, which the watched range is
+    /// in, a mapping at a time: a view shown through a buffer of its own (a span over several
+    /// pool runs, an alias) is at that buffer's address, where no watch looks, and a title's
+    /// one view over its command pages and the regions after them was such a span.
+    #[cfg(target_vendor = "apple")]
+    fn note_view(&self, kind: &'static str, addr: u64, size: u32) {
+        if !baremetal_metal::value_trace::on() || size == 0 {
+            return;
+        }
+        let (start, end) = (addr as usize, (addr as usize).saturating_add(size as usize));
+        for (title, len, _, pool_at) in self.memory.covering(start, end) {
+            baremetal_metal::value_trace::view(kind, pool_at, len, title as u64);
+        }
+    }
+
     /// As [`Self::resolve`], falling back to [`Self::title_alias`] when `[addr, addr + len)` is
     /// mapped without gaps across non-adjacent pool pages or multiple pools.
     pub fn resolve_or_alias(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
@@ -3786,12 +3802,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // `BAREMETAL_TRACE_VALUE_WRITES`: this path writes entries the backend's own
                 // note does not see.
                 #[cfg(target_vendor = "apple")]
-                baremetal_metal::value_trace::view(
-                    if constant { "a constant buffer view" } else { "a buffer view (plain, for reading or writing)" },
-                    ptr as usize,
-                    size as usize,
-                    addr,
-                );
+                self.note_view(if constant { "a constant buffer view" } else { "a buffer view (plain, for reading or writing)" }, addr, size);
                 match entry {
                     Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
                     None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
@@ -4050,9 +4061,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 };
                 #[cfg(target_vendor = "apple")]
-                if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
-                    baremetal_metal::value_trace::view("a buffer view shaders can store through (unordered access)", ptr as usize, size as usize, addr);
-                }
+                self.note_view(
+                    if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
+                        "a buffer view shaders can store through (unordered access)"
+                    } else {
+                        "a buffer view for reading (shader resource)"
+                    },
+                    addr,
+                    size,
+                );
                 self.backend
                     .write_buffer(&heap.heap, index, &buf, ptr, size);
                 let (is_typed, is_explicit) = match typed_buffer(&view, &resources) {

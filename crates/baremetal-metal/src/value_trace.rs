@@ -237,6 +237,11 @@ pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn st
     }
 }
 
+/// Whether the switch is on: for a caller that has work to do before it can note anything.
+pub fn on() -> bool {
+    asked() != Asked::Off
+}
+
 /// A buffer view the host wrote into a descriptor heap by a path that does not pass the
 /// backend's own note (an entry written from words kept from before), or whose kind the host
 /// knows and the backend does not: `kind` says which. As [`touches`]. `title` is the view's
