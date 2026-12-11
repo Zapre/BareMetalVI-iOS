@@ -372,9 +372,52 @@ pub fn crashed(key: &[u8]) -> bool {
     dir().is_some_and(|d| crashed_in(d, key))
 }
 
-/// Whether compiling the pipeline `key` names is recorded as crashed in `dir`.
+/// Runs in which Metal's compiler service must have gone away under a pipeline before later
+/// runs refuse it. One on a Mac, where the service going away is the pipeline's doing and
+/// costs about 30 s of retries each time. Two on a phone: there the system also ends the
+/// service when memory is short or the app is closed, under whatever was compiling, and a
+/// run that ended so left six compute shaders refused that had compiled before; each refused
+/// shader is work dropped in every later run.
+const STRIKES: usize = if cfg!(target_os = "ios") { 2 } else { 1 };
+
+/// The pipelines (by the name of their record) whose compile crashed in this process: refused
+/// for the rest of the run whatever [`STRIKES`] says.
+static CRASHED_NOW: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What tells this run from others in a record: the time the first crash of the run was seen
+/// and the process.
+fn run_stamp() -> [u8; 8] {
+    static STAMP: OnceLock<[u8; 8]> = OnceLock::new();
+    *STAMP.get_or_init(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        (now ^ u64::from(std::process::id()).rotate_left(40)).to_le_bytes()
+    })
+}
+
+/// The runs a record in `dir` names: none for a record of the kind made before runs were
+/// counted, which is empty.
+fn strikes(dir: &Path, name: &str) -> usize {
+    read(dir, name).map_or(0, |runs| runs.len() / 8)
+}
+
+/// Adds the run `stamp` to the record `name` in `dir`, once. Returns how many runs it names.
+fn strike(dir: &Path, name: &str, stamp: [u8; 8]) -> usize {
+    let mut runs = read(dir, name).unwrap_or_default();
+    if !runs.chunks_exact(8).any(|run| run == stamp) {
+        runs.extend(stamp);
+    }
+    write(dir, name, &runs);
+    runs.len() / 8
+}
+
+/// Whether compiling the pipeline `key` names is recorded as crashed in `dir`: in this run, or
+/// in as many earlier runs as [`STRIKES`] asks for.
 pub fn crashed_in(dir: &Path, key: &[u8]) -> bool {
-    dir.join(crash_name(key)).exists()
+    let name = crash_name(key);
+    if CRASHED_NOW.lock().unwrap_or_else(|e| e.into_inner()).contains(&name) {
+        return true;
+    }
+    if STRIKES <= 1 { dir.join(&name).exists() } else { strikes(dir, &name) >= STRIKES }
 }
 
 /// Remembers that compiling the pipeline `key` names crashed Metal's compiler service
@@ -388,7 +431,18 @@ pub fn remember_crash(key: &[u8]) {
 
 /// Records in `dir` that compiling the pipeline `key` names crashed Metal's compiler service.
 pub fn remember_crash_in(dir: &Path, key: &[u8]) {
-    write(dir, &crash_name(key), b"");
+    let name = crash_name(key);
+    let runs = strike(dir, &name, run_stamp());
+    let mut now = CRASHED_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    if !now.contains(&name) {
+        tracing::warn!(
+            record = %name,
+            runs,
+            needed = STRIKES,
+            "Metal's compiler went away under a pipeline's compile: refused for the rest of this run, and in later runs once as many runs as needed have seen it (delete the record in the library cache folder to forget it)"
+        );
+        now.push(name);
+    }
 }
 
 fn crash_name(k: &[u8]) -> String {
@@ -417,6 +471,23 @@ fn os_build() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record names the runs that saw the compiler go away, each once; a record of the old
+    /// kind names none, so what a phone was told to refuse before runs were counted is tried
+    /// again.
+    #[test]
+    fn a_crash_record_counts_the_runs_that_saw_it() {
+        let d = tempfile::tempdir().unwrap();
+        let name = crash_name(b"a pipeline");
+        assert_eq!(strikes(d.path(), &name), 0);
+        write(d.path(), &name, b"");
+        assert_eq!(strikes(d.path(), &name), 0, "a record from before runs were counted");
+        assert_eq!(strike(d.path(), &name, [1; 8]), 1);
+        assert_eq!(strike(d.path(), &name, [1; 8]), 1, "the same run again");
+        assert_eq!(strike(d.path(), &name, [2; 8]), 2);
+        assert_eq!(strikes(d.path(), &name), 2);
+        assert_eq!(strikes(d.path(), &crash_name(b"another")), 0);
+    }
 
     #[test]
     fn a_compiler_crash_is_remembered_for_its_pipeline_only() {
