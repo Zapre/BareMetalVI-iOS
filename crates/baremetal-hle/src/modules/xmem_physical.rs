@@ -249,6 +249,13 @@ struct Physical {
     /// The title's pager's pool, once known (`BAREMETAL_STREAM_GIVE_BACK`).
     #[cfg(target_vendor = "apple")]
     pager: Option<Pager>,
+    /// Whoever holds the page table now gave an owner to a page a hole is being made under, and
+    /// waits for the hole when it lets go ([`Table`]).
+    #[cfg(target_vendor = "apple")]
+    met_hole: bool,
+    /// Holes made so far.
+    #[cfg(target_vendor = "apple")]
+    holes: u64,
 }
 
 /// The pool of the title's pager and the pages of it the pager has let go (`stream_give_back`).
@@ -259,12 +266,23 @@ struct Pager {
     /// page whether or not the pager has handed the page out.
     view: (usize, usize),
     let_go: super::stream_give_back::LetGo,
+    /// The pages a hole is being made under right now, without the page table (first index, pages).
+    giving: Option<(usize, usize)>,
 }
 
 #[cfg(target_vendor = "apple")]
 impl Pager {
     fn in_view(&self, at: usize) -> bool {
         (self.view.0..self.view.0 + self.view.1).contains(&at)
+    }
+
+    /// Pages `[index, index + n)` have an owner again. Returns whether a hole is being made under one
+    /// of them: the owner then waits for it ([`Table`]).
+    fn taken(&mut self, index: usize, n: usize) -> bool {
+        for k in 0..n {
+            self.let_go.taken(index + k);
+        }
+        self.giving.is_some_and(|(first, pages)| index < first + pages && first < index + n)
     }
 }
 
@@ -326,6 +344,7 @@ fn pager_found(physical: &mut Physical) -> bool {
         pool: slice.pool.clone(),
         view: (base, len),
         let_go: give_back::LetGo::default(),
+        giving: None,
     });
     let spawned = std::thread::Builder::new()
         .name("pool give-back".into())
@@ -379,113 +398,136 @@ enum Pass {
 }
 
 /// Gives back pages of the pager's pool that were let go at least `grace_ms` ago and that still nothing
-/// but the pool's own view shows, for at most [`GIVE_BACK_HOLD`] with the page table locked: a page the
-/// title maps, or a storage read writes, waits for the hole to be done and gets a zeroed page.
+/// but the pool's own view shows, one run at a time. A run is chosen and marked with the page table
+/// locked ([`Pager::giving`]) and its hole is made without it: a hole under pages something holds can
+/// take long (290 ms on a phone under pages a GPU buffer had wired), and the title's mapping calls must
+/// not wait for it. Whoever gives a page of the marked run an owner meanwhile (a mapping under a window,
+/// a storage read) waits for that hole when it lets go of the page table ([`Table`]), so the owner's
+/// bytes land after the hole and not under it.
 #[cfg(target_vendor = "apple")]
 fn give_back_due(grace_ms: u64) -> Pass {
     use super::stream_give_back as give_back;
-    /// Calls this slow are counted; after [`SLOW_MOST`] of them giving back stops for the run.
+    /// Holes this slow are counted; after [`SLOW_MOST`] of them giving back stops for the run.
     const SLOW: std::time::Duration = std::time::Duration::from_millis(250);
     const SLOW_MOST: u64 = 3;
     const FAILED_MOST: u64 = 8;
     static SLOW_CALLS: AtomicU64 = AtomicU64::new(0);
     static FAILED_RUNNING: AtomicU64 = AtomicU64::new(0);
-    let began = std::time::Instant::now();
-    let mut guard = physical();
-    let Physical { shown, pager, .. } = &mut *guard;
-    let Some(pager) = pager.as_mut() else {
-        return Pass::Off;
-    };
-    let pool = Arc::as_ptr(&pager.pool) as usize;
     // Nothing has waited long enough while the run is younger than the wait.
     let Some(until) = give_back::now_ms().checked_sub(grace_ms) else {
         return Pass::Idle;
     };
-    let runs = pager.let_go.due(until, GIVE_BACK_RUNS, GIVE_BACK_RUN_PAGES);
-    let mut pass = Pass::Idle;
-    'runs: for (i, &(first, n)) in runs.iter().enumerate() {
-        if began.elapsed() > GIVE_BACK_HOLD {
-            pass = Pass::More;
-            break;
-        }
-        pass = if i + 1 == GIVE_BACK_RUNS { Pass::More } else { Pass::Idle };
-        // Kept true by `record` and `runs`; a page that something shows after all keeps its bytes.
-        let free = (first..first + n).all(|index| {
-            shown
-                .get(&(pool, index))
-                .is_some_and(|a| matches!(a.as_slice(), [only] if pager.in_view(*only)))
-        });
-        pager.let_go.done(first, n);
-        if !free {
-            continue;
-        }
-        // A page a GPU buffer still covers stays as it is and waits again: a hole under a buffer in
-        // flight is a hole under pages the GPU holds. The pages around it go now.
-        let base = pager.pool.info.base;
-        let held = |index: usize, pages: usize| {
-            GIVE_BACK_VETO.get().is_some_and(|veto| veto(base + index * PAGE, pages * PAGE))
-        };
-        let clear = if held(first, n) {
-            let (clear, covered) = give_back::around(first, n, &held);
-            let now = give_back::now_ms();
-            for &index in &covered {
-                pager.let_go.let_go(index, now);
+    for _ in 0..GIVE_BACK_RUNS {
+        // The next run that nothing covers, marked as the one a hole is being made under.
+        let (pool, first, n) = {
+            let mut guard = physical();
+            let Physical { shown, pager, .. } = &mut *guard;
+            let Some(pager) = pager.as_mut() else {
+                return Pass::Off;
+            };
+            let Some(&(first, n)) = pager.let_go.due(until, 1, GIVE_BACK_RUN_PAGES).first() else {
+                give_back::waiting(pager.let_go.len());
+                return Pass::Idle;
+            };
+            let key = Arc::as_ptr(&pager.pool) as usize;
+            // Kept true by `record` and `runs`; a page that something shows after all keeps its bytes.
+            let free = (first..first + n).all(|index| {
+                shown
+                    .get(&(key, index))
+                    .is_some_and(|a| matches!(a.as_slice(), [only] if pager.in_view(*only)))
+            });
+            if !free {
+                pager.let_go.done(first, n);
+                continue;
             }
-            give_back::held(covered.len());
-            clear
-        } else {
-            vec![(first, n)]
+            // A page a GPU buffer still covers stays as it is and waits again: a hole under a buffer in
+            // flight is a hole under pages the GPU holds. The first run around such pages goes now, the
+            // others at the next turns.
+            let base = pager.pool.info.base;
+            let held = |index: usize, pages: usize| {
+                GIVE_BACK_VETO.get().is_some_and(|veto| veto(base + index * PAGE, pages * PAGE))
+            };
+            let (first, n) = if held(first, n) {
+                let (clear, covered) = give_back::around(first, n, &held);
+                // Not due again in this pass.
+                let again = give_back::now_ms().max(until + 1);
+                for &index in &covered {
+                    pager.let_go.let_go(index, again);
+                }
+                give_back::held(covered.len());
+                match clear.first() {
+                    Some(&run) => run,
+                    None => continue,
+                }
+            } else {
+                (first, n)
+            };
+            pager.let_go.done(first, n);
+            pager.giving = Some((first, n));
+            (pager.pool.clone(), first, n)
         };
-        for (first, n) in clear {
-            let call = std::time::Instant::now();
-            let result = pager.pool.pool.give_back(first * PAGE, n * PAGE);
-            let took = call.elapsed();
-            let sampled = CALLS_SAMPLED.fetch_add(1, Ordering::Relaxed) < give_back::SAMPLED;
-            let kept = (sampled && result.is_ok())
-                .then(|| mem::touched(base + first * PAGE, n * PAGE).map(|t| t.resident))
-                .flatten();
-            give_back::gave(n, took.as_micros() as u64, result.is_ok(), kept);
-            match result {
-                Ok(()) => FAILED_RUNNING.store(0, Ordering::Relaxed),
-                Err(error) => {
-                    if FAILED_RUNNING.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_MOST {
-                        tracing::warn!(
-                            %error,
-                            "streamed memory: giving pages back failed {FAILED_MOST} times in a row; they stay in memory from here on"
-                        );
-                        pass = Pass::Off;
-                        break 'runs;
-                    }
+        let call = std::time::Instant::now();
+        let result = pool.pool.give_back(first * PAGE, n * PAGE);
+        let took = call.elapsed();
+        let sampled = CALLS_SAMPLED.fetch_add(1, Ordering::Relaxed) < give_back::SAMPLED;
+        let kept = (sampled && result.is_ok())
+            .then(|| mem::touched(pool.info.base + first * PAGE, n * PAGE).map(|t| t.resident))
+            .flatten();
+        give_back::gave(n, took.as_micros() as u64, result.is_ok(), kept);
+        let mut off = false;
+        match result {
+            Ok(()) => FAILED_RUNNING.store(0, Ordering::Relaxed),
+            Err(error) => {
+                if FAILED_RUNNING.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_MOST {
+                    tracing::warn!(
+                        %error,
+                        "streamed memory: giving pages back failed {FAILED_MOST} times in a row; they stay in memory from here on"
+                    );
+                    off = true;
                 }
             }
-            if took > SLOW && SLOW_CALLS.fetch_add(1, Ordering::Relaxed) + 1 >= SLOW_MOST {
-                tracing::warn!(
-                    ms = took.as_millis() as u64,
-                    mib = (n * PAGE) >> 20,
-                    "streamed memory: giving pages back held the title's page table this long for the third time; they stay in memory from here on (BAREMETAL_STREAM_GIVE_BACK)"
-                );
-                pass = Pass::Off;
-                break 'runs;
+        }
+        if took > SLOW && SLOW_CALLS.fetch_add(1, Ordering::Relaxed) + 1 >= SLOW_MOST {
+            tracing::warn!(
+                ms = took.as_millis() as u64,
+                kib = (n * PAGE) >> 10,
+                "streamed memory: a hole took this long for the third time (pages something still holds?); pages the pager lets go stay in memory from here on (BAREMETAL_STREAM_GIVE_BACK)"
+            );
+            off = true;
+        }
+        // The hole is made: whoever waited for it goes on.
+        let mut guard = physical();
+        guard.holes += 1;
+        match guard.pager.as_mut() {
+            Some(pager) => {
+                pager.giving = None;
+                give_back::waiting(pager.let_go.len());
             }
+            None => off = true,
+        }
+        if off {
+            GIVE_BACK.store(GIVE_BACK_OFF, Ordering::Relaxed);
+            guard.pager = None;
+        }
+        HOLE_DONE.notify_all();
+        if off {
+            return Pass::Off;
         }
     }
-    give_back::waiting(pager.let_go.len());
-    if pass == Pass::Off {
-        GIVE_BACK.store(GIVE_BACK_OFF, Ordering::Relaxed);
-        guard.pager = None;
-    }
-    pass
+    Pass::More
 }
 
-/// How long one pass keeps the page table, how many holes it makes at most and how long one is (64 MiB).
-#[cfg(target_vendor = "apple")]
-const GIVE_BACK_HOLD: std::time::Duration = std::time::Duration::from_millis(8);
+/// How many holes one pass makes at most and how long one is (64 MiB).
 #[cfg(target_vendor = "apple")]
 const GIVE_BACK_RUNS: usize = 256;
 #[cfg(target_vendor = "apple")]
 const GIVE_BACK_RUN_PAGES: usize = 1024;
 #[cfg(target_vendor = "apple")]
 static CALLS_SAMPLED: AtomicU64 = AtomicU64::new(0);
+
+/// Signalled, with the page table, when a hole has been made ([`Table`]).
+#[cfg(target_vendor = "apple")]
+static HOLE_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 /// The thread that gives pages back: four passes a second, more while pages are due.
 #[cfg(target_vendor = "apple")]
@@ -495,8 +537,7 @@ fn give_back_loop(grace_ms: u64) {
         loop {
             match give_back_due(grace_ms) {
                 Pass::Idle => break,
-                // As long out of the title's way as in it.
-                Pass::More => std::thread::sleep(GIVE_BACK_HOLD),
+                Pass::More => std::thread::sleep(std::time::Duration::from_millis(2)),
                 Pass::Off => return,
             }
         }
@@ -700,10 +741,55 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     })
 });
 
-fn physical() -> MutexGuard<'static, Physical> {
+/// The page table, locked. Letting go of it waits for the hole that is being made under a page this
+/// holder gave an owner (`give_back_due`), so that the owner's bytes are written after the hole.
+struct Table(Option<MutexGuard<'static, Physical>>);
+
+impl std::ops::Deref for Table {
+    type Target = Physical;
+    fn deref(&self) -> &Physical {
+        self.0.as_deref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for Table {
+    fn deref_mut(&mut self) -> &mut Physical {
+        self.0.as_deref_mut().expect("held until dropped")
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+impl Drop for Table {
+    fn drop(&mut self) {
+        /// The longest a mapping call waits for a hole: one that has not returned by then is not
+        /// coming back soon, and a title that stands still is the worse of the two outcomes.
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(2);
+        let Some(mut table) = self.0.take() else {
+            return;
+        };
+        if !std::mem::take(&mut table.met_hole) {
+            return;
+        }
+        let (hole, began) = (table.holes, std::time::Instant::now());
+        while table.holes == hole && table.pager.as_ref().is_some_and(|p| p.giving.is_some()) {
+            let Some(left) = LONGEST.checked_sub(began.elapsed()) else {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        "streamed memory: a page was given an owner while a hole under it had not returned after 2 s; the owner goes on, and what it writes there may be lost to the hole (said once)"
+                    )
+                });
+                break;
+            };
+            table = HOLE_DONE.wait_timeout(table, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+fn physical() -> Table {
     // shortcut: fixed-address VM changes and observer updates share this lock, use range locks if
     // unrelated concurrent mappings contend. Readers must not see stale mappings after a change.
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    Table(Some(PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 // `BAREMETAL_TRACE_OWNERS=1` (docs/native-host.md, "Bring-up diagnostics"): who made the views,
@@ -1217,13 +1303,13 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
     // pages are mapped: they are not to be given back (`stream_give_back`).
     #[cfg(target_vendor = "apple")]
     if let Some(pager) = physical.pager.as_mut() {
+        let mut met = false;
         for (slice, n) in &runs {
             if Arc::ptr_eq(&pager.pool, &slice.pool) {
-                for k in 0..*n {
-                    pager.let_go.taken(slice.index + k);
-                }
+                met |= pager.taken(slice.index, *n);
             }
         }
+        physical.met_hole |= met;
     }
     Some(runs)
 }
@@ -1584,8 +1670,8 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
         && !pager.in_view(base)
     {
         // The pager handed these out again.
-        for k in 0..len / PAGE {
-            pager.let_go.taken(slice.index + k);
+        if pager.taken(slice.index, len / PAGE) {
+            physical.met_hole = true;
         }
     }
     for k in 0..len / PAGE {
@@ -2630,6 +2716,7 @@ mod tests {
             pool: pool.clone(),
             view: (view as usize, 8 * PAGE),
             let_go: Default::default(),
+            giving: None,
         });
         GIVE_BACK.store(GIVE_BACK_ON, Ordering::Relaxed);
         let waiting = || physical().pager.as_ref().map(|p| p.let_go.due(u64::MAX, 64, 64));
@@ -2675,6 +2762,24 @@ mod tests {
             assert_eq!(at(view, 5).cast::<u8>().read(), 0x44);
             assert_eq!(at(view, 6).cast::<u8>().read(), 9);
         }
+        // A page mapped while a hole is being made under it: the mapping call returns once the hole
+        // is made, so that what the new owner writes is not lost to it.
+        physical().pager.as_mut().expect("set above").giving = Some((2, 1));
+        let hole = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let mut table = physical();
+            table.pager.as_mut().expect("set above").giving = None;
+            table.holes += 1;
+            HOLE_DONE.notify_all();
+        });
+        let began = std::time::Instant::now();
+        assert_eq!(XMemMapPhysicalPages(at(window, 2), 1, pages[2..].as_ptr()), at(window, 2));
+        assert!(began.elapsed() >= std::time::Duration::from_millis(50), "{:?}", began.elapsed());
+        hole.join().expect("the hole's thread");
+        // One that meets no hole does not wait.
+        let began = std::time::Instant::now();
+        assert_eq!(XMemMapPhysicalPages(at(window, 3), 1, pages[4..].as_ptr()), at(window, 3));
+        assert!(began.elapsed() < std::time::Duration::from_millis(50), "{:?}", began.elapsed());
         GIVE_BACK.store(GIVE_BACK_OFF, Ordering::Relaxed);
         physical().pager = None;
         assert_eq!(XMemMapPhysicalPages(window, 8, std::ptr::null()), window);
