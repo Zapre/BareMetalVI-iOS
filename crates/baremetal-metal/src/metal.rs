@@ -97,6 +97,29 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// Whether the shaders this host runs add a typed view's element offset to their typed
+    /// indices ([`Msc::converts_unaligned_typed`]): `write_typed_buffer` gives a view that
+    /// starts inside a 16-byte unit a texture from the unit's start only then. Without it the
+    /// shader reads and writes the elements before the view's own. That is so on a phone,
+    /// whose libraries are converted on a PC by a converter that has no such switch.
+    pub(crate) unaligned_typed: bool,
+}
+
+/// Whether a typed view that starts `skip_bytes` inside its texture buffer's alignment is
+/// shown through a texture that starts at the alignment, with the view's element offset in
+/// the entry: for a whole number of elements that the entry's eight bits hold, and not for a
+/// view shaders can write where they do not add that offset (`adds_offset`). Such a shader
+/// indexes from the texture's start, so it would store the view's first elements over the
+/// bytes before the view, which are someone else's. (A phone's run ended on a list link in
+/// title memory whose low bytes held a 1, in the frame a 16-bit view two bytes into its unit
+/// first came into use; that this was such a store is not shown.) Else the entry is a raw
+/// one, whose typed loads read 0 and whose typed stores are lost.
+///
+/// shortcut: a view shaders only read is still shown where they do not add the offset, and
+/// they then read the elements before the view's own (wrong, as every phone run so far, and
+/// harmless to memory). Right is a shader that adds the offset itself.
+pub(crate) fn typed_view_fits(adds_offset: bool, writable: bool, skip_bytes: usize, elem_bytes: usize) -> bool {
+    (adds_offset || !writable) && skip_bytes.is_multiple_of(elem_bytes) && skip_bytes / elem_bytes <= 255
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -582,10 +605,8 @@ impl Metal {
         let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
             .ok_or("Metal made no default depth-stencil state")?;
         let msc = Msc::try_open_default().map(std::sync::Arc::new);
-        let texbuf_window = texbuf_window_on(
-            baremetal_core::switches::TEXBUF_WINDOW.on(),
-            msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
-        );
+        let unaligned_typed = msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed());
+        let texbuf_window = texbuf_window_on(baremetal_core::switches::TEXBUF_WINDOW.on(), unaligned_typed);
         Ok(Metal {
             dev,
             msc,
@@ -629,6 +650,7 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
+            unaligned_typed,
         })
     }
 
@@ -1422,6 +1444,18 @@ impl ComputeBackend for Metal {
 #[cfg(test)]
 mod tests {
     /// The window switch needs the converter's unaligned typed buffers; without them it is off.
+    #[test]
+    fn a_typed_view_inside_a_unit_needs_shaders_that_add_its_offset() {
+        // The title's own cases: 16-bit elements 2 bytes in, floats 4 and 8 bytes in.
+        for (skip_bytes, elem) in [(2, 2), (4, 4), (8, 4)] {
+            assert!(typed_view_fits(true, true, skip_bytes, elem) && typed_view_fits(true, false, skip_bytes, elem));
+            assert!(!typed_view_fits(false, true, skip_bytes, elem), "a phone's shaders would store before the view");
+            assert!(typed_view_fits(false, false, skip_bytes, elem), "read only: wrong elements, no harm to memory");
+        }
+        assert!(!typed_view_fits(true, false, 2, 4), "inside an element");
+        assert!(typed_view_fits(true, true, 255 * 4, 4) && !typed_view_fits(true, true, 256 * 4, 4));
+    }
+
     #[test]
     fn texbuf_window_needs_unaligned_typed_buffers() {
         assert!(super::texbuf_window_on(true, true));

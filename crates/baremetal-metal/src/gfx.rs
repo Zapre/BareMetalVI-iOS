@@ -2136,7 +2136,15 @@ impl ResourceBackend for Metal {
             return false;
         }
         if skip_bytes != 0 {
-            let fits = skip_bytes.is_multiple_of(elem_bytes) && skip <= 255;
+            let fits = crate::metal::typed_view_fits(self.unaligned_typed, writable, skip_bytes, elem_bytes);
+            if !self.unaligned_typed {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        "the shaders of this host do not add a typed buffer view's element offset (their converter has no IRCompilerSupportUnAlignedTypedBuffers): a typed view that starts inside a 16-byte unit and can be written reads 0 and drops its stores, so that nothing is stored over the bytes before it; one that is only read reads the elements before its own"
+                    );
+                });
+            }
             note_unaligned_typed_view(format, offset, align, size, fits);
             if !fits {
                 self.write_buffer(heap, index, buffer, title, size);
