@@ -445,6 +445,11 @@ fn connect_gpu() {
     baremetal_gpu::native::set_event_hook(crate::posix::set_event);
     // No hole under pages a buffer of the GPU's still covers (`BAREMETAL_STREAM_GIVE_BACK`).
     crate::modules::xmem_physical::set_give_back_veto(baremetal_gpu::native::give_back::in_use_by_gpu);
+    // And a buffer made over a page while its hole is being made waits for the hole.
+    crate::modules::xmem_physical::set_give_back_hole(
+        baremetal_gpu::native::give_back::start_hole,
+        baremetal_gpu::native::give_back::hole_done,
+    );
     // A released pool's mapping stays until the GPU work submitted before has finished.
     baremetal_gpu::native::set_pool_release_hook(crate::modules::xmem_physical::let_go_of_pool);
 }

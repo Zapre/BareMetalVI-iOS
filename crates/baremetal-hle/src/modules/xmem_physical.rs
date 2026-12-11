@@ -462,6 +462,17 @@ fn give_back_due(grace_ms: u64) -> Pass {
             } else {
                 (first, n)
             };
+            // The last word before the hole: from a yes on, a buffer over these pages waits for it.
+            if let Some((start, _)) = GIVE_BACK_HOLE.get()
+                && !start(base + first * PAGE, n * PAGE)
+            {
+                let again = give_back::now_ms().max(until + 1);
+                for index in first..first + n {
+                    pager.let_go.let_go(index, again);
+                }
+                give_back::held(n);
+                continue;
+            }
             pager.let_go.done(first, n);
             pager.giving = Some((first, n));
             (pager.pool.clone(), first, n)
@@ -469,6 +480,9 @@ fn give_back_due(grace_ms: u64) -> Pass {
         let call = std::time::Instant::now();
         let result = pool.pool.give_back(first * PAGE, n * PAGE);
         let took = call.elapsed();
+        if let Some((_, done)) = GIVE_BACK_HOLE.get() {
+            done();
+        }
         let sampled = CALLS_SAMPLED.fetch_add(1, Ordering::Relaxed) < give_back::SAMPLED;
         let kept = (sampled && result.is_ok())
             .then(|| mem::touched(pool.info.base + first * PAGE, n * PAGE).map(|t| t.resident))
@@ -641,6 +655,21 @@ pub fn set_give_back_veto(veto: fn(usize, usize) -> bool) {
 }
 
 static GIVE_BACK_VETO: std::sync::OnceLock<fn(usize, usize) -> bool> = std::sync::OnceLock::new();
+
+/// Told of each hole (`stream_give_back`). `start` is called with the page table locked, as the last
+/// thing before a hole is made under `[address, address + len)` of the pool's own mapping: `false` says
+/// something came to cover the pages since [`set_give_back_veto`]'s answer and the hole is not made;
+/// `true` that whoever would cover them from now on waits until `done`, which is called once the hole
+/// is made or has failed, without the page table. One hole at a time. A GPU side needs it because a
+/// buffer can be made over a page between the question and the hole: the mapping that gives the page an
+/// owner is told to the observer at once, and only the mapping's caller waits for the hole.
+pub fn set_give_back_hole(start: fn(usize, usize) -> bool, done: fn()) {
+    let _ = GIVE_BACK_HOLE.set((start, done));
+}
+
+/// [`set_give_back_hole`]'s `start` and `done`.
+type HoleCalls = (fn(usize, usize) -> bool, fn());
+static GIVE_BACK_HOLE: std::sync::OnceLock<HoleCalls> = std::sync::OnceLock::new();
 
 /// A view of at least this many bytes is asked about ([`note_pager_view`]): the pager's pool is
 /// gigabytes, and the title maps single pages all the time.
@@ -2748,8 +2777,27 @@ mod tests {
         // SAFETY: the view shows all eight pages read-write.
         assert_eq!(unsafe { at(view, 2).cast::<u8>().read() }, 0x44);
         COVERED.store(0, Ordering::Relaxed);
+        // (A page that waits again is not due in the pass that asked, nor in the same millisecond.)
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+        tick();
+        // Nor when something comes to cover it between the question and the hole.
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        static DONE: AtomicUsize = AtomicUsize::new(0);
+        set_give_back_hole(
+            |_, _| STARTS.fetch_add(1, Ordering::Relaxed) != 0,
+            || {
+                DONE.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert!(give_back_due(0) == Pass::Idle);
+        assert_eq!(waiting(), Some(vec![(2, 1)]));
+        assert_eq!((STARTS.load(Ordering::Relaxed), DONE.load(Ordering::Relaxed)), (1, 0));
+        // SAFETY: the view shows all eight pages read-write.
+        assert_eq!(unsafe { at(view, 2).cast::<u8>().read() }, 0x44);
+        tick();
         assert!(give_back_due(0) == Pass::Idle);
         assert_eq!(waiting(), Some(vec![]));
+        assert_eq!((STARTS.load(Ordering::Relaxed), DONE.load(Ordering::Relaxed)), (2, 1));
         // It reads as zeros where the file system makes holes; the others kept their bytes.
         let holes = !matches!(mem::try_give_back(&tmp), Err(seen) if seen.starts_with("the hole"));
         // SAFETY: the view shows all eight pages read-write; window page 7 was mapped above.
