@@ -73,6 +73,13 @@ pub trait Observer: Send + Sync {
     fn mapped(&self, _at: usize, _len: usize, _pool: &PoolInfo, _offset: usize) {}
     /// `[at, at + len)` of title memory shows no pool any more.
     fn unmapped(&self, _at: usize, _len: usize) {}
+    /// `[at, at + len)` is the view in which the title's pager mapped every page of `pool`, to
+    /// name the pages as the source of its page mappings (`stream_give_back`). It shows a page
+    /// whether or not the pager has handed the page out: a page of this pool holds something
+    /// only while a mapping outside this view shows it, and one that none shows is given back
+    /// to the system a few seconds later and reads as zeros. Told once, right after the view's
+    /// own [`Self::mapped`]; [`pager_view`] says it later.
+    fn pager_view(&self, _pool: &PoolInfo, _at: usize, _len: usize) {}
     /// Whether a released pool's own mapping stays until [`let_go_of_pool`] is called with its
     /// id, rather than going when [`Self::pool_released`] returns: for a GPU backend whose queued
     /// work may still reach the pool through a buffer over that mapping.
@@ -553,6 +560,46 @@ impl Slice {
     /// The key of page `k` of the slices from this one on in `shown`.
     fn key(&self, k: usize) -> (usize, usize) {
         (Arc::as_ptr(&self.pool) as usize, self.index + k)
+    }
+}
+
+/// The view of the title's pager over its whole pool, once the title has mapped it
+/// ([`Observer::pager_view`]): the pool, the view's address and its length.
+pub fn pager_view() -> Option<(PoolInfo, usize, usize)> {
+    *PAGER_VIEW.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static PAGER_VIEW: Mutex<Option<(PoolInfo, usize, usize)>> = Mutex::new(None);
+
+/// A view of at least this many bytes is asked about ([`note_pager_view`]): the pager's pool is
+/// gigabytes, and the title maps single pages all the time.
+#[cfg(target_vendor = "apple")]
+const PAGER_VIEW_LEAST: usize = 64 << 20;
+
+/// The title mapped physical pages at `[base, base + len)`: if that is the view its pager keeps of its
+/// whole pool (the title's own words say where that is, `stream_budget::pager_view`), the observer is
+/// told and [`pager_view`] answers from here on.
+#[cfg(target_vendor = "apple")]
+fn note_pager_view(physical: &Physical, base: usize, len: usize) {
+    if len < PAGER_VIEW_LEAST || super::stream_budget::pager_view() != Some(Some((base, len))) {
+        return;
+    }
+    let Some((size, slice)) = physical.views.get(&base) else {
+        return;
+    };
+    if *size != len || slice.index != 0 || slice.pool.backs {
+        return;
+    }
+    let info = slice.pool.info;
+    *PAGER_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((info, base, len));
+    tracing::info!(
+        pool = info.id,
+        view = format_args!("{base:#x}"),
+        mib = len >> 20,
+        "title pager: this view shows every page of its pool, in use or not; a page is in use while another mapping shows it"
+    );
+    if let Some(observer) = observer() {
+        observer.pager_view(&info, base, len);
     }
 }
 
@@ -1284,6 +1331,8 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
         i += run;
     }
+    #[cfg(target_vendor = "apple")]
+    note_pager_view(&physical, base, n * PAGE);
     address
 }
 
