@@ -4804,6 +4804,20 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     let mut prepared = None;
     while let Some(Some((identity, preparation))) = with_list(this, |t, l| {
         use super::title::MeshRefusal;
+        // The skip switches name mesh pipelines too (`graphics_inner` is not this path's): a
+        // mesh draw of a listed shader was recorded and ran while the log said the list was in
+        // effect. Either switch takes recording off the list-local path, so this is every mesh
+        // draw of one.
+        if skipped_pipeline(l.pipeline) {
+            dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
+            trace_drop(l);
+            return None;
+        }
+        if skipped_draw(l.pipeline) {
+            dropped("a draw BAREMETAL_SKIP_DRAWS names");
+            trace_drop(l);
+            return None;
+        }
         let start = std::time::Instant::now();
         let identity = (l.pipeline, l.targets.clone());
         let resuming = prepared.as_ref() == Some(&identity);
