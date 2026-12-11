@@ -281,10 +281,13 @@ fn watch(every: Option<Duration>, values: bool) {
         mib = all >> 20,
         "command pages: the title's GPU command pages"
     );
+    // How far the pool's own mapping of the pages is from the title's addresses, once the GPU side keeps
+    // what it sets up over them (it speaks of title memory by the pools' own mappings).
+    let mut in_pool = None;
     if values {
-        // The GPU side speaks of title memory by the pools' own mappings.
         match super::xmem_physical::in_pool(pool.base as usize, all as usize) {
             Some(at) => {
+                in_pool = Some((at as u64).wrapping_sub(pool.base));
                 baremetal_gpu::native::watch_value_writes(at, all as usize);
                 tracing::info!(
                     title = format_args!("{:#x}", pool.base),
@@ -336,7 +339,8 @@ fn watch(every: Option<Duration>, values: bool) {
             let around = |from: i64, n: i64| -> Vec<String> {
                 (0..n)
                     .map(|k| bad.node.wrapping_add_signed(from + 8 * k))
-                    .map(|at| if inside && at >= page && at + 8 <= page + u64::from(pool.page) { format!("{:x}", read(at)) } else { "-".into() })
+                    // Past the page's end too: what was written may run on into the next page.
+                    .map(|at| if inside && at >= pool.base && at + 8 <= pool.base + all { format!("{:x}", read(at)) } else { "-".into() })
                     .collect()
             };
             tracing::error!(
@@ -358,6 +362,26 @@ fn watch(every: Option<Duration>, values: bool) {
                 began.elapsed().as_millis(),
                 every.as_millis(),
             );
+            // What the GPU side has set up over the page before, this page and the page after: a view
+            // that ends just before the bytes written over is the one to look for.
+            if let Some(shift) = in_pool {
+                let size = u64::from(pool.page);
+                let (from, to) = (page.saturating_sub(size).max(pool.base), (page + 2 * size).min(pool.base + all));
+                tracing::error!(
+                    "command pages: over pages {} to {} (title {:#x} to {:#x}, pool {:#x} to {:#x}) the GPU side has: {}",
+                    (from - pool.base) / size,
+                    (to - pool.base) / size - 1,
+                    from,
+                    to,
+                    from.wrapping_add(shift),
+                    to.wrapping_add(shift),
+                    baremetal_gpu::native::what_covers(from.wrapping_add(shift) as usize, (to - from) as usize),
+                );
+            } else {
+                tracing::error!(
+                    "command pages: what the GPU side has over the page is not asked (BAREMETAL_TRACE_VALUE_WRITES is off, or the pages are not one run of a pool)"
+                );
+            }
         }
     }
 }
