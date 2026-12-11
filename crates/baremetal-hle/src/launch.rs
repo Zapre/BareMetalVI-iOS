@@ -425,6 +425,10 @@ impl Observer for PoolFeed {
     fn unmapped(&self, at: usize, len: usize) {
         self.0.unmapped(at, len);
     }
+    fn pager_view(&self, _pool: &PoolInfo, at: usize, len: usize) {
+        // The GPU side makes no buffer over a page only this view shows.
+        baremetal_gpu::native::give_back::pager_view(at as u64, len as u64);
+    }
     fn holds_released_pools(&self) -> bool {
         true
     }
@@ -439,6 +443,8 @@ fn connect_gpu() {
         baremetal_gpu::native::pool_observer(),
     ))));
     baremetal_gpu::native::set_event_hook(crate::posix::set_event);
+    // No hole under pages a buffer of the GPU's still covers (`BAREMETAL_STREAM_GIVE_BACK`).
+    crate::modules::xmem_physical::set_give_back_veto(baremetal_gpu::native::give_back::in_use_by_gpu);
     // A released pool's mapping stays until the GPU work submitted before has finished.
     baremetal_gpu::native::set_pool_release_hook(crate::modules::xmem_physical::let_go_of_pool);
 }
