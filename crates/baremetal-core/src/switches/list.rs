@@ -406,6 +406,8 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    COMPUTE_WAIT_S: Int = "120 on iOS, else off", Gpu, Experimental, Value,
+        "Seconds a compute pipeline may hold its frame to be translated, fetched and compiled, so that its dispatch is not dropped; 0 = the frame's budget, as for draws";
     COMPUTE_COMPILE_OFFLOCK: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs with the title and list locks released (#1)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

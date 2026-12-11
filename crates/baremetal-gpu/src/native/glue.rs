@@ -3240,6 +3240,17 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         t.pipelines.insert(key, made.clone());
         return made;
     }
+    // A compute pipeline's dispatch is not dropped for its translation, its library or its
+    // compile where `BAREMETAL_COMPUTE_WAIT_S` says so ([`super::compute_hold`]).
+    if !rect && let Some(wait) = compute_hold(key) {
+        let (made, put_off) = held_compute(t, wait, |t| make_pipe(t, key, targets, false, false).0);
+        if put_off || baremetal_metal::metal::render_compile_wait_pending() {
+            return made;
+        }
+        super::list_local::publish_direct_pipe(t, key, &made);
+        t.pipelines.insert(key, made.clone());
+        return made;
+    }
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
     // not translated yet is put off: its work is dropped this time (not cached, so a later draw
@@ -4125,7 +4136,9 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         return p.clone();
     }
     let builder = crate::pipeline::is_builder(key as This);
+    let hold = if builder { None } else { compute_hold(key) };
     if !builder
+        && hold.is_none()
         && frame_left().is_zero()
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
@@ -4135,15 +4148,24 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     }
     let (hash, shader) = crate::pipeline::native_threads(key as This);
     let name = format!("compute {hash} by thread counts");
-    t.compile_wait = if builder { BUILDER_WAIT } else { compile_wait(t) };
-    let put_off = t.shaders.put_off;
-    let made = match shader {
-        Ok(cs) => t.compute_pipe(&cs, &name),
+    let mut make = |t: &mut MetalTitle| match &shader {
+        Ok(cs) => t.compute_pipe(cs, &name),
         Err(e) => {
-            t.refused_translation(&name, e);
+            t.refused_translation(&name, e.clone());
             Pipe::Refused(why::TRANSLATION)
         }
     };
+    if let Some(wait) = hold {
+        let (made, put_off) = held_compute(t, wait, &mut make);
+        if !put_off && !baremetal_metal::metal::render_compile_wait_pending() {
+            super::list_local::publish_thread_pipe(t, key, &made);
+            t.thread_pipes.insert(key, made.clone());
+        }
+        return made;
+    }
+    t.compile_wait = if builder { BUILDER_WAIT } else { compile_wait(t) };
+    let put_off = t.shaders.put_off;
+    let made = make(t);
     if baremetal_metal::metal::render_compile_wait_pending() {
         return made;
     }
@@ -4357,6 +4379,38 @@ pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
     false
 }
 
+/// How long compute pipeline `key` may hold its frame to be translated, fetched and compiled
+/// (`BAREMETAL_COMPUTE_WAIT_S`, [`super::compute_hold::seconds`]); `None`: the frame's budget,
+/// as for a draw, and its dispatch is dropped past it.
+fn compute_hold(key: usize) -> Option<std::time::Duration> {
+    let wait = super::compute_hold::wait()?;
+    crate::pipeline::compute_shader(key as This).is_some_and(|s| s.stage == "compute").then_some(wait)
+}
+
+/// `make`, the making of a compute pipeline, with up to `wait` for it: for Metal's compile, and
+/// for a library the PC is still converting (the pipeline is made again when one arrives).
+/// Returns the pipeline and whether it is still put off (the caller then keeps nothing).
+fn held_compute(
+    t: &mut MetalTitle, wait: std::time::Duration, mut make: impl FnMut(&mut MetalTitle) -> Pipe<Metal>,
+) -> (Pipe<Metal>, bool) {
+    let started = std::time::Instant::now();
+    let frame_wait = std::mem::replace(&mut t.compile_wait, wait);
+    let result = loop {
+        let put_off = t.shaders.put_off;
+        let made = make(t);
+        let fetching = matches!(made, Pipe::Refused(w) if w == why::PUT_OFF_FETCH);
+        let seen = baremetal_metal::live_source::arrivals();
+        let arrived = |_: ()| baremetal_metal::live_source::arrivals() != seen;
+        if !fetching || !super::compute_hold::wait_for(wait.saturating_sub(started.elapsed()), arrived) {
+            break (made, t.shaders.put_off != put_off);
+        }
+        t.compile_wait = wait.saturating_sub(started.elapsed());
+    };
+    t.compile_wait = frame_wait;
+    super::compute_hold::held(started.elapsed(), result.1, crate::frame::current());
+    result
+}
+
 /// How long one of the builder's pipelines may take to translate and compile: it is not put off.
 const BUILDER_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -4519,8 +4573,9 @@ fn with_compute_dispatch(
         } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
             .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
         {
-            // The BVH builder must run each stage, including when the frame is out of budget.
-            if crate::pipeline::is_builder(l.pipeline as This) || !frame_left().is_zero() {
+            // The BVH builder must run each stage, including when the frame is out of budget;
+            // so must every compute pipeline where its work is not put off (`compute_hold`).
+            if crate::pipeline::is_builder(l.pipeline as This) || compute_hold(l.pipeline).is_some() || !frame_left().is_zero() {
                 return Some(ComputeCold::Translate(shader));
             }
             match kind {
