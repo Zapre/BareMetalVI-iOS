@@ -151,10 +151,20 @@ D:\port\ios\transfer\serve.cmd                            (the server, as it is 
 - **Down:** the server offers one tree in the layout of the app's Documents (`--map NAME=DIR`,
   `--file NAME=PATH`). The app takes the list (path, size, SHA-256) and fetches what it lacks over
   several connections at once (16; `BAREMETAL_SYNC_CONNECTIONS` in `baremetal.env` changes it),
-  each kept open: small files many to a request, large files in 4 MiB pieces that any connection
-  takes in any order. A large file is assembled in `<name>.part` with the arrived pieces noted in
-  `<name>.part.chunks`, so an interrupted sync fetches only the rest; every file's hash is checked
-  before it gets its name. Files already there with the right content are not fetched, wherever
+  each kept open: small files many to a request, large files in pieces that any connection takes
+  in any order. A request asks for about what its connection carried in the last 4 s (128 KiB
+  first, 32 KiB to 4 MiB after), because an answer cut short is lost whole: on a slow link the
+  requests are small, so leaving the app loses a few seconds of the link, and files land steadily.
+  A large file is assembled in `<name>.part` with the arrived pieces noted in `<name>.part.chunks`
+  (a line `p <offset> <length>` each; a number alone is a 4 MiB piece noted by builds up to
+  202612110654), so an interrupted sync fetches only the rest; every file's hash is checked before
+  it gets its name.
+  The progress line (every 2 s) counts bytes as they are read from the connections, not finished
+  requests: `sync: 12.0 of 543 MB, 238 of 10129 files, 0.50 MB/s now (...)`. When nothing has
+  arrived for 5 s the line says so and whether the PC answered a question asked at that moment
+  on a connection of its own: `nothing has arrived for 10 s, but the PC is still connected (it
+  answered in 81 ms)` or `... and the PC is NOT connected (...)`. A connection that reads nothing
+  for 20 s starts again on a new one. Files already there with the right content are not fetched, wherever
   they came from (the bundle, a zip the owner unpacked into the app's folder): the comparison is
   by hash, and `.sync-index` only remembers what was already hashed.
   Why several connections: the first run on the phone (2026-12-10) carried a steady 0.1 MB/s on one
@@ -168,6 +178,10 @@ D:\port\ios\transfer\serve.cmd                            (the server, as it is 
   [push <build> <run>]` is the app's client on the PC. Run on 2026-12-10 against the server on the
   tailnet address: pull by name and by address, a second pull that fetches nothing, a resume from a
   partial file, a wrong key (refused), loopback (not served), a push.
+  `tools/ios/slow_link.py` puts a slow link between the two on the PC (a rate for all connections
+  together, a delay per request, a time in which the open connections or the whole link carry
+  nothing); its header has the three commands. It needs a server of its own on 127.0.0.1 with a
+  test key and test files, never the real one.
 
 **What can change without a new `.ipa`:** everything that is data. The packs, the shader library
 cache (so a round of the miss loop is: misses arrive here by themselves, `prebake --misses`, the

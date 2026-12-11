@@ -28,6 +28,28 @@ const IO: Duration = Duration::from_secs(60);
 /// small files, and a request costs a round trip on a slow link).
 const SMALL: u64 = 1 << 20;
 const PACK_FILES: usize = 128;
+/// How long one request of a pull should take on its connection: what it asks for is sized to
+/// what that connection carried last. A request cut short is lost whole (its answer is sealed as
+/// one), so on a slow link a request must be small: sixteen answers of megabytes each, all under
+/// way at once, showed nothing arriving for minutes and were all lost when the app was left.
+const AIM: Duration = Duration::from_secs(4);
+/// What a connection asks for first, before it has a speed of its own, and the least and most
+/// it asks for later (one file larger than that still travels alone).
+const BUDGET_FIRST: u64 = 128 << 10;
+const BUDGET_MIN: u64 = 32 << 10;
+const BUDGET_MAX: u64 = CHUNK as u64;
+/// A piece of a large file is a multiple of this.
+const GRAIN: u64 = 64 << 10;
+/// How long a connection of a pull waits for the next bytes of an answer before it starts again
+/// on a new connection (it loses one small request by that).
+const PULL_IO: Duration = Duration::from_secs(20);
+/// How often a pull reports, and how long nothing may arrive before it says so and asks the PC
+/// whether it is still there (with this much patience).
+const PROGRESS: Duration = Duration::from_secs(2);
+const QUIET: Duration = Duration::from_secs(5);
+const PROBE_IO: Duration = Duration::from_secs(4);
+/// Checking this many bytes of files that are here from another source is announced.
+const CHECK_SAID: u64 = 64 << 20;
 /// Files of the data root that hold the link's own state.
 /// One request's worth of an upload: small, so that it gets through a slow path within the
 /// timeout (64 KiB takes under 2 s at 0.04 MB/s).
@@ -189,6 +211,20 @@ pub struct Link {
     stream: Option<TcpStream>,
     /// How long a read or a write may stall before the request counts as failed.
     io_timeout: Duration,
+    /// Counts the bytes of answers as they are read (a pull's connections have one each).
+    meter: Option<std::sync::Arc<Meter>>,
+    /// How often a pull reports, and how long nothing may arrive before it says so.
+    pace: (Duration, Duration),
+}
+
+/// What one connection of a pull has read: the progress line is made from these while requests
+/// are under way, so that a slow link is seen as slow and not as stuck.
+#[derive(Default)]
+struct Meter {
+    /// Bytes read of the answer under way, not yet stored (0 between requests).
+    flight: std::sync::atomic::AtomicU64,
+    /// Every byte of every answer this connection has read.
+    wire: std::sync::atomic::AtomicU64,
 }
 
 impl Link {
@@ -214,6 +250,8 @@ impl Link {
             reached: None,
             stream: None,
             io_timeout: IO,
+            meter: None,
+            pace: (PROGRESS, QUIET),
         }
     }
 
@@ -227,7 +265,15 @@ impl Link {
             reached: self.reached.clone(),
             stream: None,
             io_timeout: self.io_timeout,
+            meter: None,
+            pace: self.pace,
         }
+    }
+
+    /// Another pace for a pull's reports (tests: a quiet link is noticed sooner).
+    #[cfg(test)]
+    fn set_pace(&mut self, progress: Duration, quiet: Duration) {
+        self.pace = (progress, quiet);
     }
 
     /// A shorter patience for small requests (the uploader's), so that one stalled request does
@@ -363,7 +409,9 @@ impl Link {
             self.token,
             body.len()
         );
+        let meter = self.meter.clone();
         let result = (|| {
+            use std::sync::atomic::Ordering::SeqCst;
             let stream = self.stream.as_mut().ok_or("no connection")?;
             let io = |e: std::io::Error| format!("the link broke: {e}");
             stream.write_all(head.as_bytes()).map_err(io)?;
@@ -410,7 +458,24 @@ impl Link {
                 return Err("the answer is longer than it says".to_owned());
             }
             body.resize(length, 0);
-            stream.read_exact(&mut body[have..]).map_err(io)?;
+            // Counted as it arrives, not when it is whole.
+            let arrived = |now: usize, more: usize| {
+                if let Some(m) = &meter {
+                    m.flight.store(now as u64, SeqCst);
+                    m.wire.fetch_add(more as u64, SeqCst);
+                }
+            };
+            let mut have = have;
+            arrived(have, have);
+            while have < length {
+                let end = length.min(have + (64 << 10));
+                let n = stream.read(&mut body[have..end]).map_err(io)?;
+                if n == 0 {
+                    return Err("the link broke: the PC closed the connection".to_owned());
+                }
+                have += n;
+                arrived(have, n);
+            }
             Ok((status, body))
         })();
         if result.is_err() {
@@ -566,28 +631,60 @@ impl Link {
         let mut index = read_index(&root.join(INDEX));
         let total: u64 = entries.iter().map(|e| e.size).sum();
         let mut needed = Vec::new();
+        // There with the right size, from another source (the bundle, a zip the owner unpacked,
+        // an earlier build): kept if it is the same file, which its hash tells, once.
+        let mut unknown = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
             let target = root.join(&entry.path);
             let on_disk = std::fs::metadata(&target)
                 .ok()
                 .filter(|m| m.is_file())
                 .map(|m| m.len());
-            if on_disk == Some(entry.size) {
-                let known = index
-                    .get(&entry.path)
-                    .is_some_and(|(size, hash)| *size == entry.size && *hash == entry.hash);
-                // There from another source (the bundle, a zip the owner unpacked, an earlier build):
-                // keep it if it is the same file.
-                if known || hash_file(&target).is_ok_and(|h| h == entry.hash) {
-                    index.insert(entry.path.clone(), (entry.size, entry.hash.clone()));
-                    // What an interrupted download of it left behind.
-                    let _ = std::fs::remove_file(part_path(&target));
-                    let _ = std::fs::remove_file(chunks_path(&target));
-                    continue;
-                }
+            if on_disk != Some(entry.size) {
+                needed.push(i);
+            } else if index
+                .get(&entry.path)
+                .is_some_and(|(size, hash)| *size == entry.size && *hash == entry.hash)
+            {
+                // What an interrupted download of it left behind.
+                let _ = std::fs::remove_file(part_path(&target));
+                let _ = std::fs::remove_file(chunks_path(&target));
+            } else {
+                unknown.push(i);
             }
-            needed.push(i);
         }
+        // Hashing gigabytes takes a while: say so, so that it is not taken for a hang.
+        let unknown_bytes: u64 = unknown.iter().map(|&i| entries[i].size).sum();
+        if unknown_bytes >= CHECK_SAID {
+            report(&format!(
+                "sync: checking {} files ({} MB) that are here but were not fetched by this app (once; nothing is fetched meanwhile)",
+                unknown.len(),
+                unknown_bytes >> 20
+            ));
+        }
+        let mut said = (Instant::now(), 0u64);
+        for i in unknown {
+            let entry = &entries[i];
+            let target = root.join(&entry.path);
+            if hash_file(&target).is_ok_and(|h| h == entry.hash) {
+                index.insert(entry.path.clone(), (entry.size, entry.hash.clone()));
+                let _ = std::fs::remove_file(part_path(&target));
+                let _ = std::fs::remove_file(chunks_path(&target));
+            } else {
+                needed.push(i);
+            }
+            said.1 += entry.size;
+            if unknown_bytes >= CHECK_SAID && said.0.elapsed() >= self.pace.0 * 2 {
+                report(&format!(
+                    "sync: checked {} of {} MB",
+                    said.1 >> 20,
+                    unknown_bytes >> 20
+                ));
+                said.0 = Instant::now();
+                write_index(&root.join(INDEX), &index);
+            }
+        }
+        needed.sort_unstable();
         write_index(&root.join(INDEX), &index);
         let need_bytes: u64 = needed.iter().map(|&i| entries[i].size).sum();
         report(&format!(
@@ -599,33 +696,21 @@ impl Link {
         ));
 
         // The work: small files many to a request, large files in pieces that any connection
-        // may take in any order. A large file is written in place into `<name>.part`, with the
-        // pieces that arrived noted in `<name>.part.chunks`, so that a later pull fetches only
-        // the rest; its hash is checked when it is whole.
-        let mut jobs = std::collections::VecDeque::new();
-        let small: Vec<usize> = needed
+        // may take in any order. How much one request asks for is decided when a connection
+        // takes it, from the speed of that connection (`AIM`). A large file is written in place
+        // into `<name>.part`, with the pieces that arrived noted in `<name>.part.chunks`, so
+        // that a later pull fetches only the rest; its hash is checked when it is whole.
+        let small: std::collections::VecDeque<usize> = needed
             .iter()
             .copied()
             .filter(|&i| entries[i].size <= SMALL)
             .collect();
-        let mut at = 0;
-        while at < small.len() {
-            let (mut batch, mut bytes) = (Vec::new(), 0u64);
-            while at < small.len()
-                && batch.len() < PACK_FILES
-                && bytes + entries[small[at]].size <= CHUNK as u64
-            {
-                bytes += entries[small[at]].size;
-                batch.push(small[at]);
-                at += 1;
-            }
-            jobs.push_back(Job::Pack(batch));
-        }
         let large: Vec<usize> = needed
             .iter()
             .copied()
             .filter(|&i| entries[i].size > SMALL)
             .collect();
+        let mut ranges = std::collections::VecDeque::new();
         let mut already = 0u64;
         for &i in &large {
             let entry = &entries[i];
@@ -635,35 +720,23 @@ impl Link {
             }
             let part = part_path(&target);
             // Pieces noted as arrived count only if the part file has its full size.
-            let have: std::collections::HashSet<u64> =
-                if std::fs::metadata(&part).is_ok_and(|m| m.len() == entry.size) {
-                    std::fs::read_to_string(chunks_path(&target))
-                        .unwrap_or_default()
-                        .lines()
-                        .filter_map(|l| l.trim().parse().ok())
-                        .collect()
-                } else {
-                    let _ = std::fs::remove_file(chunks_path(&target));
-                    let file =
-                        std::fs::File::create(&part).map_err(|e| format!("{}: {e}", entry.path))?;
-                    file.set_len(entry.size)
-                        .map_err(|e| format!("{}: {e}", entry.path))?;
-                    Default::default()
-                };
-            let mut offset = 0;
-            while offset < entry.size {
-                let len = (entry.size - offset).min(CHUNK as u64);
-                if have.contains(&offset) {
-                    already += len;
-                } else {
-                    jobs.push_back(Job::Piece {
-                        file: i,
-                        offset,
-                        len,
-                    });
-                }
-                offset += len;
-            }
+            let notes = if std::fs::metadata(&part).is_ok_and(|m| m.len() == entry.size) {
+                std::fs::read_to_string(chunks_path(&target)).unwrap_or_default()
+            } else {
+                let _ = std::fs::remove_file(chunks_path(&target));
+                let file =
+                    std::fs::File::create(&part).map_err(|e| format!("{}: {e}", entry.path))?;
+                file.set_len(entry.size)
+                    .map_err(|e| format!("{}: {e}", entry.path))?;
+                String::new()
+            };
+            let gaps = missing(entry.size, &notes);
+            already += entry.size - gaps.iter().map(|g| g.1).sum::<u64>();
+            ranges.extend(gaps.into_iter().map(|(offset, len)| Range {
+                file: i,
+                offset,
+                len,
+            }));
         }
         if already > 0 {
             report(&format!(
@@ -672,8 +745,11 @@ impl Link {
             ));
         }
 
+        use std::sync::atomic::Ordering::SeqCst;
+        let meters: Vec<std::sync::Arc<Meter>> =
+            (0..connections).map(|_| Default::default()).collect();
         let shared = Shared {
-            jobs: std::sync::Mutex::new(jobs),
+            work: std::sync::Mutex::new(Work { small, ranges }),
             index: std::sync::Mutex::new(index),
             changed: std::sync::Mutex::new(Vec::new()),
             error: std::sync::Mutex::new(None),
@@ -686,39 +762,71 @@ impl Link {
         };
         let started = Instant::now();
         let to_fetch = need_bytes - already;
+        let (progress, quiet) = self.pace;
+        // Asks the PC whether it is still there when nothing arrives.
+        let mut probe = self.fork();
+        probe.set_io_timeout(PROBE_IO);
         std::thread::scope(|scope| {
-            for n in 0..connections {
+            for (n, meter) in meters.iter().enumerate() {
                 let mut link = self.fork();
+                link.set_io_timeout(PULL_IO);
+                link.meter = Some(std::sync::Arc::clone(meter));
                 let shared = &shared;
                 scope.spawn(move || {
                     link.work(root, manifest, entries, n, shared);
-                    shared
-                        .active
-                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    shared.active.fetch_sub(1, SeqCst);
                 });
             }
-            // Progress while they work.
+            // Progress while they work, from what the connections have read: the bytes stored
+            // and the bytes of the answers under way.
+            let wire = || meters.iter().map(|m| m.wire.load(SeqCst)).sum::<u64>();
             let mut last = (Instant::now(), 0u64);
-            while shared.active.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            let mut heard = (Instant::now(), 0u64);
+            let mut said_quiet: Option<Instant> = None;
+            while shared.active.load(SeqCst) > 0 {
                 std::thread::sleep(Duration::from_millis(250));
-                if last.0.elapsed() >= Duration::from_secs(2) {
-                    let done = shared.total();
+                let now = wire();
+                if now != heard.1 {
+                    heard = (Instant::now(), now);
+                    said_quiet = None;
+                }
+                let shown = (shared.total()
+                    + meters.iter().map(|m| m.flight.load(SeqCst)).sum::<u64>())
+                .min(to_fetch);
+                if heard.0.elapsed() >= quiet {
+                    // Nothing arrives: say so, and whether the PC still answers.
+                    if said_quiet.is_none_or(|at| at.elapsed() >= quiet) {
+                        let asked = Instant::now();
+                        let answer = probe.keep_warm().map(|()| asked.elapsed());
+                        report(&quiet_line(shown, to_fetch, heard.0.elapsed(), answer));
+                        said_quiet = Some(Instant::now());
+                        write_index(
+                            &root.join(INDEX),
+                            &shared.index.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                    }
+                    last = (Instant::now(), wire());
+                    continue;
+                }
+                if last.0.elapsed() >= progress {
                     let now_rate =
-                        (done - last.1) as f64 / 1048576.0 / last.0.elapsed().as_secs_f64();
-                    let left = to_fetch.saturating_sub(done) as f64 / 1048576.0;
+                        (now - last.1) as f64 / 1048576.0 / last.0.elapsed().as_secs_f64();
+                    let left = (to_fetch - shown) as f64 / 1048576.0;
                     report(&format!(
-                        "sync: {} of {} MB, {now_rate:.2} MB/s now ({:.2} average, {} connections working){}",
-                        done >> 20,
+                        "sync: {:.1} of {} MB, {} of {} files, {now_rate:.2} MB/s now ({:.2} average, {} connections working){}",
+                        shown as f64 / 1048576.0,
                         to_fetch >> 20,
-                        done as f64 / 1048576.0 / started.elapsed().as_secs_f64().max(0.001),
-                        shared.active.load(std::sync::atomic::Ordering::SeqCst),
+                        shared.files.load(SeqCst),
+                        needed.len(),
+                        now as f64 / 1048576.0 / started.elapsed().as_secs_f64().max(0.001),
+                        shared.active.load(SeqCst),
                         if now_rate > 0.01 {
                             format!(", about {:.0} min left", left / now_rate / 60.0)
                         } else {
                             String::new()
                         }
                     ));
-                    last = (Instant::now(), done);
+                    last = (Instant::now(), now);
                     write_index(
                         &root.join(INDEX),
                         &shared.index.lock().unwrap_or_else(|e| e.into_inner()),
@@ -727,40 +835,30 @@ impl Link {
             }
         });
         let mut index = shared.index.into_inner().unwrap_or_else(|e| e.into_inner());
-        pulled.fetched += shared.files.load(std::sync::atomic::Ordering::SeqCst) as usize;
-        pulled.fetched_bytes += shared
-            .bytes
-            .iter()
-            .map(|b| b.load(std::sync::atomic::Ordering::SeqCst))
-            .sum::<u64>();
+        pulled.fetched += shared.files.load(SeqCst) as usize;
+        pulled.fetched_bytes += shared.bytes.iter().map(|b| b.load(SeqCst)).sum::<u64>();
         pulled.changed.extend(
             shared
                 .changed
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        pulled.per_connection = shared
-            .bytes
-            .iter()
-            .map(|b| b.load(std::sync::atomic::Ordering::SeqCst))
-            .collect();
+        pulled.per_connection = shared.bytes.iter().map(|b| b.load(SeqCst)).collect();
         write_index(&root.join(INDEX), &index);
-        if shared.stale.load(std::sync::atomic::Ordering::SeqCst) {
+        if shared.stale.load(SeqCst) {
             return Err("stale".into());
         }
-        let left = shared
-            .jobs
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-        if left > 0 {
+        let work = shared.work.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !work.small.is_empty() || !work.ranges.is_empty() {
             let why = shared
                 .error
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner())
                 .unwrap_or_else(|| "the link broke".into());
             return Err(format!(
-                "{why} ({left} pieces still to fetch; the sync resumes where it stopped)"
+                "{why} ({} small files and {} MB of large files still to fetch; the sync resumes where it stopped)",
+                work.small.len(),
+                work.ranges.iter().map(|r| r.len).sum::<u64>() >> 20
             ));
         }
         // Every piece of every large file is here: check each whole file, then give it its name.
@@ -787,35 +885,45 @@ impl Link {
         Ok(())
     }
 
-    /// One connection's share of a pull: takes jobs until none are left, the manifest turns
-    /// out stale, or this connection has failed too often in a row (its job goes back for the
-    /// others).
+    /// One connection's share of a pull: takes work until none is left, the manifest turns out
+    /// stale, or this connection has failed too often in a row (its work goes back for the
+    /// others). Each request asks for about what this connection carries in `AIM`.
     fn work(&mut self, root: &Path, manifest: &str, entries: &[Entry], n: usize, shared: &Shared) {
         use std::sync::atomic::Ordering::SeqCst;
         let mut failures = 0u64;
+        let mut budget = BUDGET_FIRST;
         loop {
             if shared.stale.load(SeqCst) {
                 return;
             }
             let Some(job) = shared
-                .jobs
+                .work
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .pop_front()
+                .take(entries, budget)
             else {
                 return;
             };
-            match self.run(root, manifest, entries, &job, shared) {
+            let asked = Instant::now();
+            let outcome = self.run(root, manifest, entries, &job, shared);
+            if let Ok(bytes) = outcome {
+                shared.bytes[n].fetch_add(bytes, SeqCst);
+            }
+            // The answer is stored, or lost: either way no longer under way.
+            if let Some(meter) = &self.meter {
+                meter.flight.store(0, SeqCst);
+            }
+            match outcome {
                 Ok(bytes) => {
                     failures = 0;
-                    shared.bytes[n].fetch_add(bytes, SeqCst);
+                    budget = next_budget(budget, bytes, asked.elapsed());
                 }
                 Err(e) => {
                     shared
-                        .jobs
+                        .work
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push_back(job);
+                        .give_back(job);
                     if e == "stale" {
                         shared.stale.store(true, SeqCst);
                         return;
@@ -825,6 +933,7 @@ impl Link {
                     if failures >= 6 {
                         return;
                     }
+                    budget = (budget / 2).max(BUDGET_MIN);
                     std::thread::sleep(Duration::from_secs((2 * failures).min(10)));
                 }
             }
@@ -892,7 +1001,7 @@ impl Link {
                 }
                 Ok(bytes)
             }
-            Job::Piece { file, offset, len } => {
+            Job::Piece(Range { file, offset, len }) => {
                 use std::io::Seek;
                 let entry = &entries[*file];
                 let piece = self.request(
@@ -922,7 +1031,7 @@ impl Link {
                     .append(true)
                     .open(chunks_path(&target))
                     .map_err(io)?;
-                note.write_all(format!("{offset}\n").as_bytes())
+                note.write_all(format!("p {offset} {len}\n").as_bytes())
                     .map_err(io)?;
                 Ok(*len)
             }
@@ -1230,23 +1339,151 @@ fn line_start(file: &Path, at: u64) -> u64 {
         .map_or(at, |i| at + i as u64)
 }
 
-/// One unit of a pull's work.
+/// One request's worth of a pull's work.
 enum Job {
     /// Small files, many to a request (manifest lines).
     Pack(Vec<usize>),
     /// One piece of a large file.
-    Piece { file: usize, offset: u64, len: u64 },
+    Piece(Range),
+}
+
+/// Bytes of a large file (`file` is its manifest line).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Range {
+    file: usize,
+    offset: u64,
+    len: u64,
+}
+
+/// What a pull still has to fetch. A connection takes as much of it as its `budget` of bytes
+/// allows: the small files first, then the large files' ranges from their start.
+struct Work {
+    /// Small files (manifest lines).
+    small: std::collections::VecDeque<usize>,
+    /// What the large files lack.
+    ranges: std::collections::VecDeque<Range>,
+}
+
+impl Work {
+    fn take(&mut self, entries: &[Entry], budget: u64) -> Option<Job> {
+        if !self.small.is_empty() {
+            // At least one file, however large; then as many as fit.
+            let (mut batch, mut bytes) = (Vec::new(), 0u64);
+            while let Some(&i) = self.small.front() {
+                let size = entries[i].size;
+                if !batch.is_empty() && (batch.len() >= PACK_FILES || bytes + size > budget) {
+                    break;
+                }
+                bytes += size;
+                batch.push(i);
+                self.small.pop_front();
+            }
+            return Some(Job::Pack(batch));
+        }
+        let mut range = self.ranges.pop_front()?;
+        let len = range.len.min((budget / GRAIN).max(1) * GRAIN);
+        if len < range.len {
+            self.ranges.push_front(Range {
+                file: range.file,
+                offset: range.offset + len,
+                len: range.len - len,
+            });
+            range.len = len;
+        }
+        Some(Job::Piece(range))
+    }
+
+    /// A job that failed goes to the end: the others' work first.
+    fn give_back(&mut self, job: Job) {
+        match job {
+            Job::Pack(batch) => self.small.extend(batch),
+            Job::Piece(range) => self.ranges.push_back(range),
+        }
+    }
+}
+
+/// What a connection asks for next, having fetched `bytes` in `took` with a budget of `budget`:
+/// what it carries in `AIM` at that speed, at most twice the last budget, within the limits.
+fn next_budget(budget: u64, bytes: u64, took: Duration) -> u64 {
+    let rate = bytes as f64 / took.as_secs_f64().max(0.001);
+    ((rate * AIM.as_secs_f64()) as u64)
+        .min(budget.saturating_mul(2))
+        .clamp(BUDGET_MIN, BUDGET_MAX)
+}
+
+/// What a large file of `size` bytes lacks, as `(offset, length)` in order, given the notes of
+/// its pieces that arrived: a line `p <offset> <length>` each. A line that is a number alone is
+/// from a build whose pieces were all `CHUNK` long. Anything else (a line cut short when the app
+/// was closed) notes nothing, and that piece is fetched again.
+fn missing(size: u64, notes: &str) -> Vec<(u64, u64)> {
+    let mut have: Vec<(u64, u64)> = notes
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split(' ');
+            let (offset, len): (u64, u64) = match (parts.next()?, parts.next(), parts.next()) {
+                ("p", Some(offset), Some(len)) => (offset.parse().ok()?, len.parse().ok()?),
+                (offset, None, None) => {
+                    let offset: u64 = offset.parse().ok()?;
+                    if !offset.is_multiple_of(CHUNK as u64) || offset >= size {
+                        return None;
+                    }
+                    (offset, (size - offset).min(CHUNK as u64))
+                }
+                _ => return None,
+            };
+            let end = offset.checked_add(len)?;
+            (parts.next().is_none() && len > 0 && end <= size).then_some((offset, end))
+        })
+        .collect();
+    have.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut at = 0;
+    for (start, end) in have {
+        if start > at {
+            gaps.push((at, start - at));
+        }
+        at = at.max(end);
+    }
+    if at < size {
+        gaps.push((at, size - at));
+    }
+    gaps
+}
+
+/// The line a pull reports when nothing has arrived for a while: how far it is, for how long
+/// the link has been silent, and whether the PC answered when asked just now.
+fn quiet_line(
+    shown: u64,
+    total: u64,
+    silent: Duration,
+    answer: Result<Duration, String>,
+) -> String {
+    let head = format!(
+        "sync: {:.1} of {} MB; nothing has arrived for {} s",
+        shown as f64 / 1048576.0,
+        total >> 20,
+        silent.as_secs()
+    );
+    match answer {
+        Ok(took) => format!(
+            "{head}, but the PC is still connected (it answered in {} ms): waiting for the data",
+            took.as_millis()
+        ),
+        Err(e) => format!(
+            "{head} and the PC is NOT connected ({e}): waiting for it; keep the app open and Tailscale on"
+        ),
+    }
 }
 
 /// What the connections of one pull share.
 struct Shared {
-    jobs: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    work: std::sync::Mutex<Work>,
     index: std::sync::Mutex<HashMap<String, (u64, String)>>,
     changed: std::sync::Mutex<Vec<String>>,
     /// The last error any connection saw, for the message if the pull does not finish.
     error: std::sync::Mutex<Option<String>>,
     stale: std::sync::atomic::AtomicBool,
-    /// Bytes fetched, per connection.
+    /// Bytes fetched and stored, per connection.
     bytes: Vec<std::sync::atomic::AtomicU64>,
     /// Small files completed.
     files: std::sync::atomic::AtomicU64,
@@ -1377,5 +1614,398 @@ third
     #[test]
     fn upload_names_are_percent_encoded() {
         assert_eq!(percent("logs/a b+c.txt"), "logs/a%20b%2Bc.txt");
+    }
+
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    const KEY: [u8; 32] = [9; 32];
+
+    /// File contents for the stand-in PC: no two files alike, no short period.
+    fn data(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// A stand-in for the PC's server: the manifest, packs and pieces of `files`, sealed as the
+    /// server seals them.
+    struct Pc {
+        addr: String,
+        files: Vec<(String, Vec<u8>)>,
+        /// Bytes a second its packs and pieces leave at, all connections together (0: no limit).
+        rate: u64,
+        /// Packs and pieces are not sent while this is set.
+        held: AtomicBool,
+        /// A hello is not answered while this is set: its connection is closed instead.
+        deaf: AtomicBool,
+        started: Instant,
+        sent: AtomicU64,
+        /// Bytes of large files asked for.
+        pieces: AtomicU64,
+    }
+
+    fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pc = Arc::new(Pc {
+            addr: listener.local_addr().unwrap().to_string(),
+            files,
+            rate,
+            held: AtomicBool::new(false),
+            deaf: AtomicBool::new(false),
+            started: Instant::now(),
+            sent: AtomicU64::new(0),
+            pieces: AtomicU64::new(0),
+        });
+        let served = Arc::clone(&pc);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let pc = Arc::clone(&served);
+                std::thread::spawn(move || pc.serve(stream));
+            }
+        });
+        pc
+    }
+
+    impl Pc {
+        fn link(&self) -> Link {
+            Link::new(&KEY, &self.addr, &[])
+        }
+
+        fn manifest(&self) -> String {
+            let mut text = "# manifest v1 test\n".to_owned();
+            for (path, data) in &self.files {
+                text += &format!("{} {} {path}\n", hex(&sha256(&[data])), data.len());
+            }
+            text
+        }
+
+        fn serve(&self, mut stream: TcpStream) {
+            let token = hex(&sha256(&[b"baremetal-transfer-auth-v1", &KEY]))[..32].to_owned();
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&sha256(&[
+                b"baremetal-transfer-enc-v1",
+                &KEY,
+            ])));
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let end = loop {
+                    if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&seen[..end]).into_owned();
+                seen.drain(..end);
+                if !head.contains(&format!("X-BM-Auth: {token}")) {
+                    return;
+                }
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let field = |name: &str| {
+                    query
+                        .split('&')
+                        .find_map(|f| f.strip_prefix(name))
+                        .unwrap_or("")
+                };
+                let data = path.starts_with("/v1/pack") || path.starts_with("/v1/file");
+                let plain: Vec<u8> = if path.starts_with("/v1/hello") {
+                    if self.deaf.load(SeqCst) {
+                        return;
+                    }
+                    b"ok 0 test".to_vec()
+                } else if path == "/v1/manifest" {
+                    self.manifest().into_bytes()
+                } else if path.starts_with("/v1/pack") {
+                    let mut out = Vec::new();
+                    for i in field("i=").split(',') {
+                        let file = &self.files[i.parse::<usize>().unwrap()].1;
+                        out.extend_from_slice(&(file.len() as u32).to_le_bytes());
+                        out.extend_from_slice(file);
+                    }
+                    out
+                } else if path.starts_with("/v1/file") {
+                    let number = |name: &str| field(name).parse::<usize>().unwrap();
+                    let (i, o, n) = (number("i="), number("o="), number("n="));
+                    self.pieces.fetch_add(n as u64, SeqCst);
+                    self.files[i].1[o..o + n].to_vec()
+                } else {
+                    return;
+                };
+                let aad = format!("resp:{path}");
+                let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+                let mut body = nonce.to_vec();
+                body.extend(
+                    cipher
+                        .encrypt(
+                            &nonce,
+                            Payload {
+                                msg: &plain,
+                                aad: aad.as_bytes(),
+                            },
+                        )
+                        .unwrap(),
+                );
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                for slice in body.chunks(2048) {
+                    if data {
+                        while self.held.load(SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        if self.rate > 0 {
+                            while self.sent.load(SeqCst) + slice.len() as u64
+                                > (self.started.elapsed().as_secs_f64() * self.rate as f64) as u64
+                            {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            self.sent.fetch_add(slice.len() as u64, SeqCst);
+                        }
+                    }
+                    if stream.write_all(slice).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// An empty folder for one test.
+    fn folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("bm-sync-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn same(root: &Path, pc: &Pc) {
+        for (path, data) in &pc.files {
+            assert!(
+                std::fs::read(root.join(path)).is_ok_and(|have| have == *data),
+                "{path} differs"
+            );
+            assert!(!part_path(&root.join(path)).exists(), "{path}.part is left");
+        }
+    }
+
+    #[test]
+    fn a_pull_brings_small_files_and_a_large_one() {
+        let mut files: Vec<(String, Vec<u8>)> = (0..40u64)
+            .map(|i| (format!("cache/{i}.lib"), data(i, (i * 2311) as usize)))
+            .collect();
+        files.push(("packs/large.gpk".into(), data(99, (3 << 19) + 123)));
+        let pc = pc(files, 0);
+        let root = folder("whole");
+        // Two files are there from another source: one the PC's, one only of its size.
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        std::fs::write(root.join("cache/3.lib"), &pc.files[3].1).unwrap();
+        std::fs::write(root.join("cache/4.lib"), vec![1; pc.files[4].1.len()]).unwrap();
+        let mut pulled = Pulled::default();
+        let mut lines = Vec::new();
+        pc.link()
+            .pull(&root, 4, &mut pulled, &mut |l| lines.push(l.to_owned()))
+            .unwrap();
+        same(&root, &pc);
+        assert_eq!(pulled.fetched, 40);
+        assert_eq!(
+            pulled.fetched_bytes,
+            pc.files.iter().map(|f| f.1.len() as u64).sum::<u64>() - pc.files[3].1.len() as u64
+        );
+        // A second pull finds everything there.
+        let mut again = Pulled::default();
+        pc.link().pull(&root, 4, &mut again, &mut |_| {}).unwrap();
+        assert_eq!((again.fetched, again.fetched_bytes), (0, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_counts_the_bytes_as_they_arrive() {
+        // One file in one request that takes two seconds: the lines before it is whole must
+        // already show part of it.
+        let pc = pc(vec![("cache/one.lib".into(), data(1, 300_000))], 150_000);
+        let root = folder("progress");
+        let mut link = pc.link();
+        link.set_pace(Duration::from_millis(300), Duration::from_secs(60));
+        let mut lines = Vec::new();
+        link.pull(&root, 1, &mut Pulled::default(), &mut |l| {
+            lines.push(l.to_owned())
+        })
+        .unwrap();
+        same(&root, &pc);
+        let under_way: Vec<f64> = lines
+            .iter()
+            .filter(|l| l.contains(", 0 of 1 files, "))
+            .filter_map(|l| l.strip_prefix("sync: ")?.split(' ').next()?.parse().ok())
+            .collect();
+        assert!(
+            under_way.iter().any(|&mb| mb > 0.0),
+            "no line shows bytes of the request under way: {lines:#?}"
+        );
+        assert!(under_way.windows(2).all(|w| w[0] <= w[1]), "{lines:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_quiet_link_is_reported_with_whether_the_pc_answers() {
+        let files = (0..3u64)
+            .map(|i| (format!("cache/{i}.lib"), data(i, 5000)))
+            .collect();
+        let pc = pc(files, 0);
+        pc.held.store(true, SeqCst);
+        pc.deaf.store(true, SeqCst);
+        let later = Arc::clone(&pc);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            later.deaf.store(false, SeqCst);
+            std::thread::sleep(Duration::from_millis(1200));
+            later.held.store(false, SeqCst);
+        });
+        let root = folder("quiet");
+        // The first hello is the app's own, before the pull: the PC answers that one.
+        let mut link = pc.link();
+        link.set_pace(Duration::from_millis(100), Duration::from_millis(400));
+        let mut lines = Vec::new();
+        link.pull(&root, 2, &mut Pulled::default(), &mut |l| {
+            lines.push(l.to_owned())
+        })
+        .unwrap();
+        same(&root, &pc);
+        let away = lines
+            .iter()
+            .position(|l| l.contains("nothing has arrived for") && l.contains("NOT connected"));
+        let there = lines
+            .iter()
+            .rposition(|l| l.contains("nothing has arrived for") && l.contains("still connected"));
+        assert!(
+            away.is_some() && there.is_some() && away < there,
+            "{lines:#?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_large_file_resumes_from_its_notes_of_either_kind() {
+        let size = (5usize << 20) + 1000;
+        let pc = pc(vec![("packs/large.gpk".into(), data(5, size))], 0);
+        let root = folder("resume");
+        // What an earlier pull left: the first 4 MiB (noted as the old builds did) and 64 KiB
+        // after it, and a note cut short.
+        let have = CHUNK + (64 << 10);
+        let mut part = pc.files[0].1.clone();
+        part[have..].fill(0);
+        let target = root.join("packs/large.gpk");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(part_path(&target), &part).unwrap();
+        std::fs::write(
+            chunks_path(&target),
+            format!("0\np {CHUNK} 65536\np 4300000"),
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        pc.link()
+            .pull(&root, 3, &mut Pulled::default(), &mut |l| {
+                lines.push(l.to_owned())
+            })
+            .unwrap();
+        same(&root, &pc);
+        assert_eq!(pc.pieces.load(SeqCst), (size - have) as u64, "{lines:#?}");
+        assert!(!chunks_path(&target).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn notes_tell_what_a_large_file_lacks() {
+        let chunk = CHUNK as u64;
+        assert_eq!(missing(100, ""), [(0, 100)]);
+        assert!(missing(100, "p 0 100\n").is_empty());
+        assert_eq!(
+            missing(1000, "p 100 50\np 400 100\np 120 80\n"),
+            [(0, 100), (200, 200), (500, 500)]
+        );
+        // An old build's notes: whole pieces of CHUNK, the last one shorter.
+        assert_eq!(
+            missing(2 * chunk + 5, &format!("{chunk}\n{}\n", 2 * chunk)),
+            [(0, chunk)]
+        );
+        // Not notes: past the end, no length, a line cut short and the next one run into it,
+        // an old-style offset that no old build wrote.
+        assert_eq!(
+            missing(
+                1000,
+                "p 900 200\np 5\np 10p 20 30\n65536\np 0 0\nx\np 1 2 3\n"
+            ),
+            [(0, 1000)]
+        );
+    }
+
+    #[test]
+    fn a_request_is_sized_to_its_connections_budget() {
+        let entry = |size| Entry {
+            hash: String::new(),
+            size,
+            path: String::new(),
+        };
+        let entries: Vec<Entry> = [40_000, 40_000, 40_000, 900_000, 10, 5 << 20]
+            .into_iter()
+            .map(entry)
+            .collect();
+        let mut work = Work {
+            small: (0..5).collect(),
+            ranges: [Range {
+                file: 5,
+                offset: 0,
+                len: 5 << 20,
+            }]
+            .into(),
+        };
+        let pack = |job: Option<Job>| match job {
+            Some(Job::Pack(batch)) => batch,
+            _ => panic!("not a pack"),
+        };
+        let piece = |job: Option<Job>| match job {
+            Some(Job::Piece(range)) => (range.offset, range.len),
+            _ => panic!("not a piece"),
+        };
+        // As many files as fit; a file larger than the budget alone; small files first.
+        assert_eq!(pack(work.take(&entries, 100_000)), [0, 1]);
+        assert_eq!(pack(work.take(&entries, 100_000)), [2]);
+        assert_eq!(pack(work.take(&entries, 100_000)), [3]);
+        // One that failed is asked for again after the others.
+        work.give_back(Job::Pack(vec![2]));
+        assert_eq!(pack(work.take(&entries, 100_000)), [4, 2]);
+        // Then the large file from its start, in whole grains, at least one.
+        assert_eq!(piece(work.take(&entries, 200_000)), (0, 3 * GRAIN));
+        assert_eq!(piece(work.take(&entries, 10)), (3 * GRAIN, GRAIN));
+        assert_eq!(
+            piece(work.take(&entries, u64::MAX)),
+            (4 * GRAIN, (5 << 20) - 4 * GRAIN)
+        );
+        assert!(work.take(&entries, 100_000).is_none());
+
+        // A connection that carries 31 KB/s asks for about 4 s of it; one that slowed asks for
+        // less at once; a fast one doubles up to the most one request may carry.
+        let secs = Duration::from_secs_f64;
+        assert_eq!(next_budget(BUDGET_FIRST, 124_000, secs(4.0)), 124_000);
+        assert_eq!(next_budget(4 << 20, 100_000, secs(10.0)), 40_000);
+        assert_eq!(next_budget(BUDGET_FIRST, 1000, secs(60.0)), BUDGET_MIN);
+        assert_eq!(
+            next_budget(BUDGET_FIRST, 128 << 10, secs(0.01)),
+            2 * BUDGET_FIRST
+        );
+        assert_eq!(next_budget(3 << 20, 3 << 20, secs(0.1)), BUDGET_MAX);
     }
 }

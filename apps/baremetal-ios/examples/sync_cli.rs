@@ -41,8 +41,9 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
+    // Each line with the seconds since the pull began.
     match link.pull(root, connections, &mut pulled, &mut |line| {
-        println!("{line}")
+        println!("[{:6.1} s] {line}", started.elapsed().as_secs_f64())
     }) {
         Ok(()) => println!(
             "pulled: {} files listed, {} fetched ({} bytes) in {:.1} s",
