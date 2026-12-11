@@ -381,6 +381,35 @@ fn title_frame() -> Option<u64> {
     None
 }
 
+/// What the title's main thread waits for at the end of an update phase, for the report (its executable,
+/// version 1.0.2.1). One of its systems, the object at image offset +0x99aad40, starts work on other threads
+/// during the frame; the phase's end (+0x67b730) waits until the count of that work at the object's +0x48
+/// is 0 (+0x5098940: the waiter adds 0x80000000 to it and sleeps on the event at +0x50; whoever finishes the
+/// last piece sets the event). A phone stood on a frame with the main thread in that wait and every worker
+/// idle; the count says how many pieces were still owed.
+#[cfg(target_vendor = "apple")]
+fn title_wait(line: &mut dyn FnMut(&str)) {
+    const SYSTEM: usize = 0x99A_AD40;
+    let Some(Some(image)) = crate::modules::stream_budget::image() else {
+        return;
+    };
+    let read = |at: usize| baremetal_loader::native::read_word(at);
+    let Some(object) = read(image + SYSTEM).filter(|&o| o != 0) else {
+        return line("the system the main thread's phase end waits for is not made yet");
+    };
+    let word = |at: usize| read(object + at).map_or_else(|| "?".to_string(), |v| format!("{v:#x}"));
+    let streamed = crate::modules::stream_budget::figures().map_or_else(String::new, |([used, budget, _], starved)| {
+        format!("; streamed memory {} of {} MiB, refusing {starved}", used >> 20, budget >> 20)
+    });
+    line(&format!(
+        "the system whose work the main thread's phase end waits for (title+0x99aad40): object {object:#x}, methods {}, work still owed (count at +0x48, 0x80000000 = a waiter) {}, its event's handle {}, flags at +0x6f8 {}{streamed}",
+        word(0),
+        read(object + 0x48).map_or_else(|| "?".to_string(), |v| format!("{:#x}", v as u32)),
+        word(0x50),
+        read(object + 0x6f8).map_or_else(|| "?".to_string(), |v| format!("{:#x}", v & 0xff_ffff)),
+    ));
+}
+
 /// The seconds the title's frame count may stand before that is reported by itself, given the limit for no
 /// progress at all: three times as long and half a minute at the least. A title that stands on one frame
 /// often still has waits that complete (its audio thread's, a thread that polls with an event): the
@@ -447,6 +476,8 @@ pub fn start() {
         let spawned = std::thread::Builder::new()
             .name("stall-report".into())
             .spawn(move || {
+                #[cfg(target_vendor = "apple")]
+                progress::add_reporter("title", title_wait);
                 let mut watch = Watch {
                     ticks: progress::ticks(),
                     ..Watch::default()

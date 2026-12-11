@@ -60,6 +60,12 @@ pub mod dump {
     }
 }
 
+/// The eight bytes at `at` if they can be read, asked of the kernel: for reports that read title memory which
+/// may be gone.
+pub fn read_word(at: usize) -> Option<usize> {
+    read_checked(at)
+}
+
 /// A qword at `at`, if the kernel says it can be read.
 pub(crate) fn read_checked(at: usize) -> Option<usize> {
     unsafe extern "C" {
