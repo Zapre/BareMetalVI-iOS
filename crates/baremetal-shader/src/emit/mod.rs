@@ -310,8 +310,9 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `BAREMETAL_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
+/// With the `diagnostics` feature, and on iOS, `BAREMETAL_SHADER_LOOP_LIMIT` (decimal or
+/// `0x` hex, at least 1) sets it instead. The phone app does not turn this crate's
+/// `diagnostics` on, and its runs are where a slow loop has to be found. A loop that hits the limit in
 /// every lane of a full-screen pass is still slow (2^14 times a 4K screen
 /// is about 10^11 iterations); a lower limit shows whether such loops are
 /// what makes a frame slow, a higher one whether the limit cuts a genuine
@@ -320,7 +321,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
+        if cfg!(any(feature = "diagnostics", target_os = "ios")) {
             parse_loop_limit(std::env::var("BAREMETAL_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
