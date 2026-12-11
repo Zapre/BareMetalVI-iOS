@@ -85,7 +85,7 @@ fn fault_line(c: &Context, r: &ExceptionRecord) -> String {
         String::new()
     };
     format!(
-        "code={:#010x} at={} info={:x?} rax={:#x} rcx={:#x} rdx={:#x} rsp={:#x} r8={:#x} r10={:#x} bytes={}{words}",
+        "code={:#010x} at={} info={:x?} rax={:#x} rcx={:#x} rdx={:#x} rsp={:#x} r8={:#x} r10={:#x} bytes={}{words}{}",
         r.code,
         location(c.rip as usize),
         &r.information[..2],
@@ -96,7 +96,41 @@ fn fault_line(c: &Context, r: &ExceptionRecord) -> String {
         g[8],
         g[10],
         code_bytes(c.rip as usize),
+        rest_of_registers(g, &|at| super::super::dump::read_checked(at).map(|word| word as u64)),
     )
+}
+
+/// The registers [`fault_line`] does not lead with, and what the ones that hold an address point at:
+/// two words before it and six from it on (`-` where no memory is). In lifted code a register is as
+/// its function last stored it, which is at its last call: a pointer the function was walking is
+/// then the one it had before the bad one, and what lies around it says what was written over.
+/// A phone's first world frame faulted on a list link of 1 in a page of the title's own; the line
+/// had neither the node's address nor the page's.
+fn rest_of_registers(g: &[u64; 16], read: &dyn Fn(usize) -> Option<u64>) -> String {
+    const NAMES: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    ];
+    /// Not on the line's first part.
+    const REST: [usize; 10] = [3, 5, 6, 7, 9, 11, 12, 13, 14, 15];
+    /// Shown with their memory: the callee-saved ones, which keep what a function works on.
+    const POINTED: [usize; 7] = [3, 6, 7, 12, 13, 14, 15];
+    let mut out = String::new();
+    for i in REST {
+        out.push_str(&format!(" {}={:#x}", NAMES[i], g[i]));
+    }
+    let mut shown: Vec<u64> = Vec::new();
+    for i in POINTED {
+        let at = g[i] & !7;
+        if !(0x10000..0x7fff_ffff_0000).contains(&at) || shown.contains(&at) {
+            continue;
+        }
+        shown.push(at);
+        let words: Vec<String> = (0..8)
+            .map(|k| read(at as usize - 16 + 8 * k).map_or_else(|| "-".to_string(), |v| format!("{v:x}")))
+            .collect();
+        out.push_str(&format!(" [{}-16]={words:?}", NAMES[i]));
+    }
+    out
 }
 
 fn remember(line: String) {
