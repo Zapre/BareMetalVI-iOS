@@ -453,7 +453,7 @@ fn give_back_due(grace_ms: u64) -> Pass {
 
 /// How long one pass keeps the page table, how many holes it makes at most and how long one is (64 MiB).
 #[cfg(target_vendor = "apple")]
-const GIVE_BACK_HOLD: std::time::Duration = std::time::Duration::from_millis(20);
+const GIVE_BACK_HOLD: std::time::Duration = std::time::Duration::from_millis(8);
 #[cfg(target_vendor = "apple")]
 const GIVE_BACK_RUNS: usize = 256;
 #[cfg(target_vendor = "apple")]
@@ -469,7 +469,8 @@ fn give_back_loop(grace_ms: u64) {
         loop {
             match give_back_due(grace_ms) {
                 Pass::Idle => break,
-                Pass::More => std::thread::sleep(std::time::Duration::from_millis(2)),
+                // As long out of the title's way as in it.
+                Pass::More => std::thread::sleep(GIVE_BACK_HOLD),
                 Pass::Off => return,
             }
         }
