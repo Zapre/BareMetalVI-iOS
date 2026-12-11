@@ -84,39 +84,54 @@ fn on() -> bool {
         matches!(baremetal_core::switches::TEXTURE_BACK.value().as_str(), "1" | "water" | "all")
             || trace_on()
             || cfg!(target_os = "ios")
-            || baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.split(',').any(|w| w.trim() == "graphics"))
+            || baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.split(',').any(|w| matches!(w.trim(), "graphics" | "pages")))
     })
 }
 
 /// The bits of a protection that give the console's GPU access to the pages: read-only 0x1000,
 /// read-write 0x2000 and the three execute forms up to 0x10000 (`PAGE_GRAPHICS_*` as the
 /// Windows SDK's `winnt.h` has them; 0x800 is no access, 0x20000 and 0x40000 say how, not
-/// whether). A guess until a run's memory trace has shown the title's own values: nothing
-/// here was checked against the console.
+/// whether). A guess: nothing here was checked against the console.
 const GPU_ACCESS: u32 = 0x1_f000;
+/// The host's `PAGE_NOACCESS`.
+const NO_ACCESS: u32 = 0x01;
 
-/// Whether what the title said of a range lets the console's GPU reach it. Memory from
-/// `XMemAlloc`'s graphics allocator does.
-fn reaches_gpu(said: Said) -> bool {
+/// Whether what the title said of a range lets the console's GPU reach it; `None` where it
+/// says nothing of that. Memory from `XMemAlloc`'s graphics allocator does. A range the title
+/// made with no access for the CPU either says nothing: it is an address space the title
+/// reserved, and what it maps into it later is in use. A phone's run showed that: the title
+/// reserved 16 GiB as 0x801 (no access, the GPU none either) and its buffer views lie there,
+/// as its descriptor heap and constant buffers lie in a range it made as 0x1.
+fn reaches_gpu(said: Said) -> Option<bool> {
     match said {
-        Said::Protect(p) => p & GPU_ACCESS != 0,
-        Said::MemType(_) => true,
+        Said::Protect(p) if p & GPU_ACCESS != 0 => Some(true),
+        Said::Protect(p) if p & 0xff == NO_ACCESS => None,
+        Said::Protect(_) => Some(false),
+        Said::MemType(_) => Some(true),
     }
 }
 
 /// Whether the title mapped the range that holds `addr` for the GPU; `None` where no range the
 /// title made holds it (nothing is known: a caller keeps showing such memory).
 pub fn gpu_access(addr: u64) -> Option<bool> {
-    lookup(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), addr).map(|(_, s)| reaches_gpu(s))
+    lookup(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), addr).and_then(|(_, s)| reaches_gpu(s))
+}
+
+/// For each address of `addrs`, whether the title mapped the range that holds it for the CPU
+/// only ([`gpu_access`] says `Some(false)`): one look at the ranges for a whole mapping list.
+pub fn cpu_only(addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
+    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    addrs.into_iter().map(|addr| lookup(&ranges, addr).and_then(|(_, s)| reaches_gpu(s)) == Some(false)).collect()
 }
 
 /// For the memory trace: of `items` (address, bytes), the bytes the title mapped for the GPU,
-/// those it did not, and those in no range it made.
+/// those it mapped for the CPU only, and those it said nothing of (in no range it made, or in
+/// one it made with no access at all).
 pub fn gpu_split(items: impl IntoIterator<Item = (u64, u64)>) -> [u64; 3] {
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = [0u64; 3];
     for (addr, bytes) in items {
-        out[match lookup(&ranges, addr).map(|(_, s)| reaches_gpu(s)) {
+        out[match lookup(&ranges, addr).and_then(|(_, s)| reaches_gpu(s)) {
             Some(true) => 0,
             Some(false) => 1,
             None => 2,
@@ -206,11 +221,15 @@ mod tests {
 
     #[test]
     fn the_gpu_reaches_what_the_title_mapped_for_it() {
-        assert!(reaches_gpu(Said::Protect(0x04 | 0x2000)) && reaches_gpu(Said::Protect(0x02 | 0x1000 | 0x20000)));
-        assert!(reaches_gpu(Said::MemType(1)));
+        let reaches = |p| reaches_gpu(Said::Protect(p));
+        assert!(reaches(0x04 | 0x2000) == Some(true) && reaches(0x02 | 0x1000 | 0x20000) == Some(true));
+        assert_eq!(reaches_gpu(Said::MemType(1)), Some(true));
         // Plain memory, memory the GPU is refused, and a modifier with no access beside it.
-        assert!(!reaches_gpu(Said::Protect(0x04)) && !reaches_gpu(Said::Protect(0x04 | 0x800)));
-        assert!(!reaches_gpu(Said::Protect(0x404)) && !reaches_gpu(Said::Protect(0x04 | 0x20000)));
+        assert!(reaches(0x04) == Some(false) && reaches(0x04 | 0x800) == Some(false));
+        assert!(reaches(0x404) == Some(false) && reaches(0x04 | 0x20000) == Some(false));
+        // No access for the CPU either: an address space the title reserved, which says nothing
+        // of the pages it maps there later (the title's 0x801 and 0x1).
+        assert!(reaches(0x801).is_none() && reaches(0x01).is_none());
     }
 
     #[test]

@@ -364,7 +364,7 @@ impl<K> Default for Idle<K> {
     }
 }
 
-impl<K: Copy + PartialEq> Idle<K> {
+impl<K: Copy + Eq + std::hash::Hash> Idle<K> {
     /// Frames a pair waits before the mark is taken.
     pub const FRAMES: u64 = 2;
     /// Frames more it waits where the backend cannot say when work has finished.
@@ -374,9 +374,12 @@ impl<K: Copy + PartialEq> Idle<K> {
     /// of the work submitted so far, `done` whether the work before a mark has finished.
     /// Returns the pairs to free now. A pair whose chunk has a view again is forgotten.
     pub fn step(&mut self, gone: &[K], frame: u64, mark: impl Fn() -> Option<u64>, done: impl Fn(u64) -> bool) -> Vec<K> {
-        self.waiting.retain(|w| gone.contains(&w.0));
+        // By set: where a pair shows a run of pages, hundreds go at once.
+        let now: std::collections::HashSet<K> = gone.iter().copied().collect();
+        self.waiting.retain(|w| now.contains(&w.0));
+        let mut known: std::collections::HashSet<K> = self.waiting.iter().map(|w| w.0).collect();
         for k in gone {
-            if !self.waiting.iter().any(|w| w.0 == *k) {
+            if known.insert(*k) {
                 self.waiting.push((*k, frame, None));
             }
         }

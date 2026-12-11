@@ -367,6 +367,13 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// With views by use: the pairs of chunks that lost their views, until the work that may
     /// still name them has finished ([`super::live::Idle`]).
     idling: RefCell<super::live::Idle<addr::PairKey>>,
+    /// `BAREMETAL_POOL_PAIRS=pages`: the runs of the pools' pages that have a view, in place
+    /// of whole chunks ([`super::regions`]).
+    regions: Option<RefCell<super::regions::Regions>>,
+    /// What the mapping list of one generation says of the pools' pages ([`Self::page_view`]).
+    page_view: RefCell<Option<(u64, Rc<PageView>)>>,
+    /// The frame the runs last followed the mapping list for a command ([`Self::run_for`]).
+    runs_fresh: Cell<u64>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -566,6 +573,17 @@ pub(super) type SpanRef = ((usize, usize), u64);
 /// The longest title range one span buffer covers.
 const SPAN_LIMIT: usize = 1 << 30;
 const IDLE_SPANS: usize = 64;
+
+/// With views by page: what one generation of the mapping list says of the pools' pages.
+pub(crate) struct PageView {
+    /// The title pages of each pool the GPU can reach ([`super::regions::reachable`]).
+    pub(crate) reach: std::collections::HashMap<usize, Vec<u64>>,
+    /// The mappings a page table is made of: all but those the title made for the CPU only.
+    for_gpu: Vec<Mapping>,
+}
+
+/// Frames a run made for a command's range stays after the last command that asked for it.
+const RUN_IDLE: u64 = 600;
 
 struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
@@ -868,7 +886,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let window = pool_window_bytes();
         let live = (window != 0).then(|| {
             let all = baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "all");
-            let by_use = pairs_asked("commands");
+            let by_use = pairs_asked("commands") && !pairs_asked("pages");
             let idle = baremetal_core::switches::POOL_PAIRS_IDLE.var().ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
             let live = super::live::Live::new(pair_chunk(), all);
             let live = Arc::new(if by_use { live.by_use(idle) } else { live });
@@ -878,6 +896,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 every_chunk = all,
                 only_mapped_for_the_gpu = graphics_pairs(),
                 only_given_to_commands = live.uses(),
+                by_page = pairs_asked("pages"),
                 idle_frames = idle,
                 "title pools are shown to the GPU by window, and to shaders that compute addresses by chunk (BAREMETAL_POOL_WINDOW_MB, BAREMETAL_POOL_CHUNK_MB, BAREMETAL_POOL_PAIRS)"
             );
@@ -886,6 +905,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             live
         });
         let pairs = if live.is_some() { Pairs::chunked(pair_chunk()) } else { Pairs::default() };
+        // Views over runs of pages: thousands of pairs, for which heaps made from now on have room.
+        let regions = (live.is_some() && pairs_asked("pages")).then(|| {
+            addr::reserve(addr::PAIRS_BY_PAGE);
+            let gap = baremetal_core::switches::POOL_PAGES_GAP_KB.var().ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+            RefCell::new(super::regions::Regions::new(gap << 10, RUN_IDLE))
+        });
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -950,6 +975,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             live,
             marked: RefCell::default(),
             idling: RefCell::default(),
+            regions,
+            page_view: RefCell::default(),
+            runs_fresh: Cell::new(u64::MAX),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -1849,6 +1877,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     live.forget(id);
                     self.marked.borrow_mut().retain(|k| k.0 != id);
                 }
+                if let Some(regions) = &self.regions {
+                    regions.borrow_mut().forget(id);
+                }
                 freed_pairs.extend(c.pairs.release(id));
             }
             c.heap.clone()
@@ -2265,8 +2296,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// command is given one of those (`baremetal_backend::backend::pool_chunk_window`) and a
     /// window only for a range none of them holds: the phone refuses command buffers by the
     /// lengths of the buffers they name, and a page under a window and a view counted twice.
+    ///
+    /// Where a view is over a run of pages (`BAREMETAL_POOL_PAIRS=pages`), a command is given
+    /// the buffer of the run that holds its range ([`Self::run_for`]): the one the page table's
+    /// pair has, and no chunk around it.
     fn pool_buffer(&self, id: usize, base: usize, len: usize, at: usize, size: usize) -> Result<Rc<B::Buffer>, String> {
         let off = at.wrapping_sub(base);
+        if let Some(regions) = &self.regions
+            && off < len
+        {
+            let (from, piece) = self.run_for(regions, id, base, len as u64, off as u64, size.max(1) as u64, false);
+            let (from, piece) = (from as usize, piece as usize);
+            if piece <= self.longest {
+                return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(e) => e
+                        .insert(Rc::new(self.backend.wrap_title_memory((base + from) as *mut u8, piece)?))
+                        .clone(),
+                });
+            }
+        }
         let chunk = self.live.as_ref().map_or(0, |l| l.chunk() as usize);
         let shared = (chunk != 0)
             .then(|| baremetal_backend::backend::pool_chunk_window(len, chunk, addr::PAGE as usize, off, size.max(1)))
@@ -2685,7 +2734,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// and its null view index are constants, not the heap's length: sizing heap and table to
     /// `count` needs the shader to read a per-heap bound (a root constant, say) instead.
     fn resource_entries(count: usize) -> usize {
-        let entries = count + addr::RESERVED;
+        addr::reserve_beside(count);
+        let entries = count + addr::reserved();
         if addr::fits(count) {
             entries.max(baremetal_shader::emit::HEAP_VIEWS as usize)
         } else {
@@ -4917,33 +4967,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// for a released pool, `released_pools`): not at once but when the draws recorded while
     /// the chunk still had its view have run ([`super::live::Idle`]), since they read the
     /// entries when they run and a slot freed under them would show them another chunk.
+    ///
+    /// Where a view is over a run of pages, the same for the pairs of runs that are gone.
     fn free_idle_pairs(&self) {
-        let Some(live) = self.live.as_ref().filter(|l| l.uses()) else { return };
+        let by_use = self.live.as_ref().filter(|l| l.uses());
+        if by_use.is_none() && self.regions.is_none() {
+            return;
+        }
         self.tick_live();
-        let views = live.views();
+        let views = by_use.map(|live| live.views());
         let shown = |pool: usize, c: u64| {
-            views.get(&pool).is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
+            views.as_ref().is_none_or(|v| v.get(&pool).is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0)))
         };
         let (freed, contract_heap) = {
             let mut c = self.contract.borrow_mut();
+            let runs = self.regions.as_ref().map(|r| r.borrow());
             let gone: Vec<addr::PairKey> = c
                 .pairs
                 .keys
                 .iter()
                 .flatten()
-                .filter(|k| {
-                    let (first, last) = c.pairs.chunks_of(k);
-                    !(first..=last).any(|chunk| shown(k.pool, chunk))
+                .filter(|k| match (&runs, Pairs::region(k)) {
+                    (Some(runs), Some((from, size))) => !runs.has(k.pool, from, size),
+                    (Some(_), None) => false,
+                    (None, _) => {
+                        let (first, last) = c.pairs.chunks_of(k);
+                        !(first..=last).any(|chunk| shown(k.pool, chunk))
+                    }
                 })
                 .copied()
                 .collect();
+            drop(runs);
             let free = self.idling.borrow_mut().step(
                 &gone,
                 crate::frame::current(),
                 || self.backend.work_mark(),
                 |mark| self.backend.work_done(mark),
             );
-            let freed = if free.is_empty() { Vec::new() } else { c.pairs.release_where(|k, _, _| !free.contains(k)) };
+            let freed = if free.is_empty() {
+                Vec::new()
+            } else {
+                let free: std::collections::HashSet<addr::PairKey> = free.into_iter().collect();
+                c.pairs.release_where(|k, _, _| !free.contains(k))
+            };
             (freed, c.heap.clone())
         };
         if freed.is_empty() {
@@ -4982,6 +5048,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_vendor = "apple")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
+        if let Some((view, before)) = self.follow_runs() {
+            return self.memory_table_by_page(heap, &view, before);
+        }
         let (generation, maps) = self.mapping_list();
         self.free_idle_pairs();
         let mut c = self.contract.borrow_mut();
@@ -5087,6 +5156,140 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(table)
     }
 
+    /// What the mapping list of generation `generation` says of the pools' pages, made once a
+    /// generation: which pages the GPU can reach, and the mappings a page table is made of.
+    pub(crate) fn page_view(&self, generation: u64, maps: &[Mapping]) -> Rc<PageView> {
+        if let Some((g, view)) = &*self.page_view.borrow()
+            && *g == generation
+        {
+            return view.clone();
+        }
+        let cpu_only = super::cpu_kind::cpu_only(maps.iter().map(|m| m.at));
+        let pieces: Vec<super::regions::Piece> = maps
+            .iter()
+            .zip(&cpu_only)
+            .map(|(m, &cpu_only)| super::regions::Piece { pool: m.pool, offset: m.offset, len: m.len, cpu_only })
+            .collect();
+        let for_gpu = maps.iter().zip(&cpu_only).filter(|(_, cpu_only)| !**cpu_only).map(|(m, _)| *m).collect();
+        let view = Rc::new(PageView { reach: super::regions::reachable(&pieces), for_gpu });
+        *self.page_view.borrow_mut() = Some((generation, view.clone()));
+        view
+    }
+
+    /// With views over runs of pages: the runs follow the mapping list and the chunks that hold
+    /// data. Runs none of whose pages the GPU can reach any more go (their buffers with them:
+    /// what still names one keeps it), and the pages no run holds get runs. Returns what the
+    /// page table is made of and the part of its stamp that was read before what is live.
+    fn follow_runs(&self) -> Option<(Rc<PageView>, u64)> {
+        let (live, regions) = (self.live.as_ref()?, self.regions.as_ref()?);
+        let (generation, maps) = self.mapping_list();
+        let mut pools: Vec<(usize, usize, u64)> = maps.iter().map(|m| (m.pool, m.base, m.pool_len)).collect();
+        pools.sort_unstable();
+        pools.dedup();
+        let anew = live.sync(pools.iter().copied());
+        if !anew.is_empty() {
+            self.marked.borrow_mut().retain(|k| !anew.contains(&k.0));
+        }
+        // As for chunks: the stamp before what is live is read, so that a chunk that becomes
+        // live meanwhile makes the table stale. The runs' part is added when they are made.
+        let before = self.table_stamp(generation) ^ self.runs_stamp();
+        let bits = live.views();
+        let view = self.page_view(generation, &maps);
+        let (chunk, frame) = (live.chunk(), crate::frame::current());
+        let mut gone = Vec::new();
+        {
+            let mut runs = regions.borrow_mut();
+            for &(pool, _, len) in &pools {
+                let reach = view.reach.get(&pool).map_or(&[][..], Vec::as_slice);
+                let alive = bits.get(&pool);
+                let shown = |page: u64| {
+                    let c = page * addr::PAGE / chunk;
+                    super::regions::bit(reach, page) && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
+                };
+                gone.extend(runs.collect(pool, &shown, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
+                runs.cover(pool, len, &shown);
+            }
+        }
+        if !gone.is_empty() {
+            let mut windows = self.windows.borrow_mut();
+            for key in &gone {
+                windows.remove(key);
+            }
+        }
+        self.runs_fresh.set(frame);
+        Some((view, before))
+    }
+
+    /// The part of a page table's stamp that says which runs of pages there are.
+    fn runs_stamp(&self) -> u64 {
+        self.regions.as_ref().map_or(0, |r| r.borrow().generation().wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+    }
+
+    /// With views over runs of pages: the run that holds `[at, at + size)` of pool `id` for a
+    /// command, or for a root view (`root`), which reads on from `at` no one knows how far
+    /// ([`super::regions::Regions::reach`]). Where none of the pool's runs does, the range's
+    /// chunks are live, as what a command is given is with chunks, and the runs first follow
+    /// what is mapped and live: when a chunk just became live, else once a frame (the title
+    /// maps pages all through a frame, and a view of what it just mapped is the common case).
+    /// So the range gets the run its pages are in, and not one cut to the range, which would
+    /// leave the pages around it to runs of their own.
+    #[allow(clippy::too_many_arguments)]
+    fn run_for(&self, regions: &RefCell<super::regions::Regions>, id: usize, base: usize, len: u64, at: u64, size: u64, root: bool) -> (u64, u64) {
+        if let Some(run) = regions.borrow().held(id, at, size) {
+            return run;
+        }
+        let frame = crate::frame::current();
+        let newly = self.live.as_ref().is_some_and(|live| live.mark(id, base, len, at, size));
+        if newly || self.runs_fresh.get() != frame {
+            self.follow_runs();
+        }
+        let mut runs = regions.borrow_mut();
+        if root { runs.reach(id, len, at, size, frame) } else { runs.hold(id, len, at, size, frame) }
+    }
+
+    /// [`Self::memory_table`] where a view is over a run of pages: the table of the runs
+    /// [`Self::follow_runs`] just brought up to date.
+    fn memory_table_by_page(&self, heap: &NativeHeap<B>, view: &PageView, before: u64) -> Result<Rc<Pages<B>>, String> {
+        if let Some(live) = &self.live {
+            live.note_table();
+        }
+        self.free_idle_pairs();
+        let words = {
+            let mut c = self.contract.borrow_mut();
+            let runs = self.regions.as_ref().expect("views by page").borrow();
+            addr::build_regions(&view.for_gpu, &mut c.pairs, heap.count as u32, &|pool, at| runs.find(pool, at))
+        };
+        let stamp = before ^ self.runs_stamp();
+        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
+        table.write(&words);
+        *heap.table.borrow_mut() = Some((stamp, table.clone()));
+        Ok(table)
+    }
+
+    /// For the memory trace: the pages of the pools the GPU can reach as the mapping list is
+    /// now, and the runs that have a view (`None` without views by page).
+    pub(crate) fn pages_census(&self) -> Option<(Rc<PageView>, Option<(super::regions::Census, u64)>)> {
+        let live = self.live.as_ref()?;
+        let (generation, maps) = self.mapping_list();
+        let view = self.page_view(generation, &maps);
+        let runs = self.regions.as_ref().map(|regions| {
+            let (bits, chunk, runs) = (live.views(), live.chunk(), regions.borrow());
+            let beyond = view
+                .reach
+                .iter()
+                .map(|(&pool, reach)| {
+                    let alive = bits.get(&pool);
+                    runs.beyond(pool, &|page| {
+                        let c = page * addr::PAGE / chunk;
+                        super::regions::bit(reach, page) && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
+                    })
+                })
+                .sum();
+            (runs.census(), beyond)
+        });
+        Some((view, runs))
+    }
+
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
     /// contract only for the call.
     pub(super) fn null_view(&self) -> Result<Rc<Pages<B>>, String> {
@@ -5124,16 +5327,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let null = self.null_view()?;
         let c = self.contract.borrow();
         let (epoch, have) = heap.pairs.get();
-        let have = if epoch == c.pairs.epoch { have } else { 0 };
         let want = c.pairs.keys.len() + 1;
-        for n in have..want {
+        // The pairs it lacks, and of those it has the ones whose slots changed hands since it
+        // wrote them: all of them where that is not known any more.
+        let again: Vec<usize> = match c.pairs.changed_since(epoch) {
+            _ if epoch == c.pairs.epoch => Vec::new(),
+            Some(slots) if have != 0 => {
+                let mut slots: Vec<usize> = slots.map(|slot| slot + 1).filter(|&n| n < have).collect();
+                slots.sort_unstable();
+                slots.dedup();
+                slots
+            }
+            _ => (0..have).collect(),
+        };
+        for n in again.into_iter().chain(have..want) {
             let index = addr::pair_index(heap.count as u32, n as u32) as usize;
             // Pair 0, and a pair whose pool was released: the null view.
             let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
                 None => (null.buf.clone(), null.ptr().cast_const(), 0),
                 Some(key) => {
                     let (from, size) = c.pairs.span(&key);
-                    let buffer = self.pair_buffer(key.pool, key.base, key.len as usize, from as usize, size as usize)?;
+                    // A run that is gone, whose pair waits for the work that may still name it
+                    // ([`Self::free_idle_pairs`]): a buffer for this entry alone, as the run's
+                    // own went with it.
+                    let gone = match (&self.regions, Pairs::region(&key)) {
+                        (Some(runs), Some((from, size))) => !runs.borrow().has(key.pool, from, size),
+                        _ => false,
+                    };
+                    let buffer = if gone {
+                        Rc::new(self.backend.wrap_title_memory((key.base + from as usize) as *mut u8, size as usize)?)
+                    } else {
+                        self.pair_buffer(key.pool, key.base, key.len as usize, from as usize, size as usize)?
+                    };
                     (buffer, (key.base + from as usize) as *const u8, size)
                 }
             };
@@ -5152,6 +5377,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         ROOT_VIEWS.with(|n| n.set(n.get() + 1));
         let mapping = self.memory.mapping_at(a);
         let mut c = self.contract.borrow_mut();
+        // A view over a run of pages: the run that holds the address and what follows it in
+        // its mapping, as far as a root view reaches with chunks.
+        if let Some(regions) = &self.regions {
+            let Some(m) = &mapping else { return (addr::pair_index(heap.count as u32, 0), 0) };
+            let pool_at = m.offset + (a - m.at);
+            let need = (m.offset + m.len - pool_at).clamp(1, super::regions::REACH);
+            let run = self.run_for(regions, m.pool, m.base, m.pool_len, pool_at, need, true);
+            return addr::region_root_view(m, &mut c.pairs, heap.count as u32, pool_at, run);
+        }
         let view = addr::mapped_root_view(mapping.as_ref(), &mut c.pairs, heap.count as u32, a);
         // What the view's pair shows is given to a command: live, so that the table shows it too
         // and the scan does not take the pages the GPU brings in for the title's.
@@ -5195,7 +5429,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// of exactly that range (a pair's own, beside the windows; it marks nothing live, as a pair
     /// is made for a chunk that is); without, the pool's buffer.
     fn pair_buffer(&self, id: usize, base: usize, len: usize, from: usize, size: usize) -> Result<Rc<B::Buffer>, String> {
-        if self.live.is_none() || (from == 0 && size >= len) {
+        // A run's pair has the run's own buffer, whatever its length: asking as a command does
+        // would make a run for it.
+        if self.regions.is_none() && (self.live.is_none() || (from == 0 && size >= len)) {
             return self.pool_buffer(id, base, len, base + from, size);
         }
         Ok(match self.windows.borrow_mut().entry((id, from, size)) {
@@ -5209,10 +5445,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What a page table is stamped with: the pool table's generation, and with chunks the
     /// generation of what is live, so that a chunk that became live makes the table stale.
     fn table_stamp(&self, generation: u64) -> u64 {
-        match &self.live {
-            Some(live) => generation ^ live.generation().wrapping_mul(0x9E37_79B9_7F4A_7C15),
-            None => generation,
-        }
+        self.runs_stamp()
+            ^ match &self.live {
+                Some(live) => generation ^ live.generation().wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                None => generation,
+            }
     }
 
     /// The chunks of the pools that hold data, for the memory trace ([`super::live::Census`]).
@@ -7861,6 +8098,9 @@ pub(super) mod mirror_tests;
 /// view pair is taken") and 128 is the value to set.
 /// `BAREMETAL_POOL_PAIRS=graphics`: of the chunks that hold data, shaders that compute addresses
 /// get views only of memory the title mapped for the GPU ([`super::cpu_kind::gpu_access`]).
+/// `BAREMETAL_POOL_PAIRS=pages`: a view is over a run of pages the GPU can reach, in a chunk
+/// that holds data, and not over the chunk ([`super::regions`]); commands are given the runs'
+/// buffers, and a heap has room for 65,535 pairs ([`addr::PAIRS_BY_PAGE`]).
 fn graphics_pairs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| pairs_asked("graphics"))

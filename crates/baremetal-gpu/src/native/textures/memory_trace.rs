@@ -96,7 +96,7 @@ fn mapped_for_the_gpu<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
         .map(|(said, n, bytes)| (said.map_or("no range".to_owned(), |s| s.to_string()), n, bytes))
         .collect();
     format!(
-        "the title mapped {} MiB of its memory for the GPU, {} MiB not, {} MiB in no range it made (by what it said: {}); ",
+        "the title mapped {} MiB of its memory for the GPU, {} MiB for the CPU only, {} MiB with nothing said of that (by what it said: {}); ",
         mib(gpu),
         mib(not),
         mib(unknown),
@@ -138,7 +138,36 @@ fn views_of_title_memory<B: DescriptorBackend>(host: &NativeHost<B>) -> Option<S
             c.scan_ms,
         )
     };
-    Some(mapped + &views + &by_use)
+    Some(mapped + &views + &by_use + &by_page(host))
+}
+
+/// The pages of the pools the GPU can reach as the title has them mapped now
+/// (`native::regions`), with what views of a fixed length would have to show of them: how
+/// finely the title mixes the GPU's pages with the CPU's. With `BAREMETAL_POOL_PAIRS=pages`,
+/// the runs of pages that have a view: `beyond` is what they show that the GPU cannot reach
+/// now (the pages a run went over, and those the title has since given to the CPU).
+fn by_page<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
+    let Some((view, runs)) = host.pages_census() else { return String::new() };
+    let blocks = |pages: u64| view.reach.values().map(|bits| super::super::regions::in_blocks(bits, pages)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let reach = blocks(1).0;
+    let by_length: Vec<String> = [16, 64, 256, 1024].iter().map(|&pages| format!("{} MiB: {}", pages >> 4, mib(blocks(pages).1))).collect();
+    let pages = format!(
+        "; pages the GPU can reach: {} MiB (MiB that views of a fixed length would show of them, {})",
+        mib(reach),
+        by_length.join(", "),
+    );
+    let Some((c, beyond)) = runs else { return pages };
+    format!(
+        "{pages}; views are over runs of those pages in chunks that hold data (BAREMETAL_POOL_PAIRS=pages): {} runs ({} MiB), {} of them made for a range a command named, and {} more over those for ranges across them ({} MiB); {} MiB beyond what the GPU can reach now; {} runs made so far, {} dropped",
+        c.runs,
+        mib(c.bytes),
+        c.named_runs,
+        c.extra_runs,
+        mib(c.extra_bytes),
+        mib(beyond),
+        c.made,
+        c.dropped,
+    )
 }
 
 /// The texture copies by size, format and what they are, those of one kind together, the 24

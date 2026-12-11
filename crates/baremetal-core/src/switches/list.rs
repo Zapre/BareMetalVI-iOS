@@ -368,8 +368,10 @@ super::switches! {
         "<w>x<h>: the size of the display mode the host reports to the title; unset: 3840x2160, on iOS 1280x720";
     POOL_CHUNK_MB: Int = "64", Gpu, Experimental, Value,
         "With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out";
+    POOL_PAGES_GAP_KB: Int = "0", Gpu, Experimental, Value,
+        "With BAREMETAL_POOL_PAIRS=pages, KiB of CPU-only pages a view goes over to hold the next GPU pages: fewer, longer views";
     POOL_PAIRS: Enum = "live", Gpu, Experimental, Value,
-        "With pool windows, chunks address-computing shaders get views of: live, graphics, commands (comma-joined) or all";
+        "With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks";
     POOL_PAIRS_IDLE: Int = "0", Gpu, Experimental, Value,
         "With BAREMETAL_POOL_PAIRS=commands, frames a chunk keeps its view after the last command that used it; 0: for good";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,

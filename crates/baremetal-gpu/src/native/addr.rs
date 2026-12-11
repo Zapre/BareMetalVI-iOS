@@ -45,11 +45,40 @@ pub const CHUNK: u64 = 1 << 31;
 pub const PAIRS: usize = 256;
 /// Entries the host adds to every resource heap, for the view pairs.
 pub const RESERVED: usize = 2 * PAIRS;
+/// [`PAIRS`] where a pair shows a run of pages, not a chunk ([`super::regions`]): the title maps
+/// its streaming pool a page at a time, and the runs of 4 GiB of it are thousands.
+pub const PAIRS_BY_PAGE: usize = 1 << 16;
+
+/// The entries the host adds to every resource heap made from now on: [`RESERVED`] unless
+/// [`reserve`] asked for more.
+static RESERVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(RESERVED);
+
+/// The entries the host adds to a resource heap, for the view pairs.
+pub fn reserved() -> usize {
+    RESERVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Room for `pairs` pairs in every resource heap made from now on.
+pub fn reserve(pairs: usize) {
+    RESERVE.store(2 * pairs.max(PAIRS), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A resource heap of `count` title entries is about to be made: where the pairs asked for
+/// ([`reserve`]) would not fit below the translator's clamp with it, as many as do fit (and
+/// [`PAIRS`] at the least) are what heaps get from now on. Pairs are numbered the same in every
+/// heap, so the heap with the least room says how many there can be.
+pub fn reserve_beside(count: usize) {
+    let room = (baremetal_shader::emit::NULL_BUFFER_VIEW as usize).saturating_sub(count + 1) & !1;
+    let now = reserved();
+    if room < now {
+        RESERVE.store(room.max(RESERVED), std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Whether a resource heap of `count` entries has its pairs below the translator's clamp of heap
 /// indices (and its own null view).
 pub fn fits(count: usize) -> bool {
-    count + RESERVED < baremetal_shader::emit::NULL_BUFFER_VIEW as usize
+    count + reserved() < baremetal_shader::emit::NULL_BUFFER_VIEW as usize
 }
 
 /// Level 1 of the table: 4096 dwords (address bits 28-39), a level-2 block number.
@@ -88,7 +117,25 @@ pub struct Pairs {
     pub epoch: u64,
     /// The length of a short chunk ([`Pairs::chunked`]); 0: [`CHUNK`], one pair after another.
     short: u64,
+    /// Where in `keys` each key is: with a pair for every run of pages there are thousands,
+    /// and a page table asks for each of them.
+    index: std::collections::HashMap<PairKey, usize>,
+    /// Slots of `keys` that are free again.
+    free: Vec<usize>,
+    /// The slot each change of `epoch` was to, the oldest kept first, and the epoch before it:
+    /// with thousands of pairs a heap writes again the ones that changed, not all of them.
+    changes: std::collections::VecDeque<usize>,
+    changes_from: u64,
 }
+
+/// Changes of the pair list that are kept ([`Pairs::changed_since`]).
+const CHANGES: usize = 1 << 16;
+
+/// Set in [`PairKey::chunk`] of a pair that shows a run of pages ([`Pairs::region_key`]).
+const REGION: u64 = 1 << 63;
+/// The bits of [`PairKey::chunk`] that hold a run's length in title pages; its first page is
+/// above them.
+const REGION_PAGES: u32 = 24;
 
 #[cfg(test)]
 thread_local! {
@@ -128,44 +175,97 @@ impl Pairs {
 
     /// Where in its pool the pair of `key` starts.
     pub fn start(&self, key: &PairKey) -> u64 {
-        key.chunk * self.step()
+        match Self::region(key) {
+            Some((from, _)) => from,
+            None => key.chunk * self.step(),
+        }
     }
 
-    fn pair(&mut self, key: PairKey) -> Option<u32> {
+    /// The key of a pair that shows the run `[from, from + size)` of a pool ([`super::regions`]):
+    /// `from` on a title page, `size` any length up to 1 TiB.
+    pub fn region_key(pool: usize, base: usize, len: u64, from: u64, size: u64) -> PairKey {
+        debug_assert!(from % PAGE == 0 && size.div_ceil(PAGE) < 1 << REGION_PAGES);
+        // The length in pages, and whether the last page is whole: a pool need not end on one.
+        let pages = size.div_ceil(PAGE);
+        PairKey { pool, base, len, chunk: REGION | (from / PAGE) << REGION_PAGES | pages }
+    }
+
+    /// The run a pair of [`Self::region_key`] shows, `(from, size)`; `None` for a chunk's pair.
+    pub fn region(key: &PairKey) -> Option<(u64, u64)> {
+        (key.chunk & REGION != 0).then(|| {
+            let from = (key.chunk & !REGION) >> REGION_PAGES << 16;
+            let size = (key.chunk & ((1 << REGION_PAGES) - 1)) << 16;
+            (from, size.min(key.len - from))
+        })
+    }
+
+    /// The pair of `key`, made if it has none: 1-based, `None` when every pair is taken.
+    pub fn pair(&mut self, key: PairKey) -> Option<u32> {
         #[cfg(test)]
         SEARCHES.with(|n| n.set(n.get() + 1));
-        let n = match self.keys.iter().rposition(|k| *k == Some(key)) {
-            Some(n) => n,
-            None => match self.keys.iter().position(Option::is_none) {
-                Some(n) => {
-                    self.keys[n] = Some(key);
-                    self.epoch += 1;
-                    n
-                }
-                None if self.keys.len() + 1 < PAIRS => {
-                    self.keys.push(Some(key));
-                    self.keys.len() - 1
-                }
-                None => {
-                    static FULL: std::sync::Once = std::sync::Once::new();
-                    FULL.call_once(|| {
-                        tracing::warn!(pairs = PAIRS - 1, "every title memory view pair is taken: pages of further pools read as zero and drop their writes (first time)");
-                    });
-                    return None;
-                }
-            },
+        let n = match self.index.get(&key) {
+            Some(&n) => n,
+            None => {
+                // The lowest free slot, as before there was a list of them.
+                let lowest = self.free.iter().enumerate().min_by_key(|&(_, &slot)| slot).map(|(at, _)| at);
+                let n = match lowest {
+                    Some(at) => {
+                        let n = self.free.swap_remove(at);
+                        self.keys[n] = Some(key);
+                        self.changed(n);
+                        n
+                    }
+                    None if self.keys.len() + 1 < reserved() / 2 => {
+                        self.keys.push(Some(key));
+                        self.keys.len() - 1
+                    }
+                    None => {
+                        static FULL: std::sync::Once = std::sync::Once::new();
+                        FULL.call_once(|| {
+                            tracing::warn!(pairs = reserved() / 2 - 1, "every title memory view pair is taken: pages of further pools read as zero and drop their writes (first time)");
+                        });
+                        return None;
+                    }
+                };
+                self.index.insert(key, n);
+                n
+            }
         };
         Some(n as u32 + 1)
+    }
+
+    /// Slot `n` holds another key, or none, than it did: a heap that wrote it has it wrong.
+    fn changed(&mut self, n: usize) {
+        self.epoch += 1;
+        self.changes.push_back(n);
+        if self.changes.len() > CHANGES {
+            self.changes.pop_front();
+            self.changes_from += 1;
+        }
+    }
+
+    /// The slots of `keys` that changed since the list's epoch was `epoch` (one may be there
+    /// more than once); `None` where that is too long ago to say.
+    pub fn changed_since(&self, epoch: u64) -> Option<impl Iterator<Item = usize> + '_> {
+        let skip = epoch.checked_sub(self.changes_from)?;
+        (skip <= self.changes.len() as u64).then(|| self.changes.iter().skip(skip as usize).copied())
+    }
+
+    /// Slot `n`, which held `key`, is free.
+    fn freed(&mut self, n: usize, key: PairKey) {
+        self.index.remove(&key);
+        self.free.push(n);
     }
 
     /// Pool `pool` was released: its pairs are free for other pools.
     /// Returns the 1-based pair indices that were cleared.
     pub fn release(&mut self, pool: usize) -> Vec<u32> {
         let mut freed = Vec::new();
-        for (idx, k) in self.keys.iter_mut().enumerate() {
-            if k.is_some_and(|k| k.pool == pool) {
-                *k = None;
-                self.epoch += 1;
+        for idx in 0..self.keys.len() {
+            if let Some(k) = self.keys[idx].filter(|k| k.pool == pool) {
+                self.keys[idx] = None;
+                self.freed(idx, k);
+                self.changed(idx);
                 freed.push(idx as u32 + 1);
             }
         }
@@ -178,10 +278,11 @@ impl Pairs {
     pub fn release_where(&mut self, keep: impl Fn(&PairKey, u64, u64) -> bool) -> Vec<u32> {
         let mut freed = Vec::new();
         let over: Vec<Option<(u64, u64)>> = self.keys.iter().map(|k| k.as_ref().map(|k| self.chunks_of(k))).collect();
-        for (idx, k) in self.keys.iter_mut().enumerate() {
-            if k.is_some_and(|k| over[idx].is_some_and(|(first, last)| !keep(&k, first, last))) {
-                *k = None;
-                self.epoch += 1;
+        for idx in 0..self.keys.len() {
+            if let Some(k) = self.keys[idx].filter(|k| over[idx].is_some_and(|(first, last)| !keep(k, first, last))) {
+                self.keys[idx] = None;
+                self.freed(idx, k);
+                self.changed(idx);
                 freed.push(idx as u32 + 1);
             }
         }
@@ -192,12 +293,19 @@ impl Pairs {
     /// pair that starts at a half chunk.
     pub fn chunks_of(&self, key: &PairKey) -> (u64, u64) {
         let from = self.start(key);
-        (from / self.chunk(), (from + self.chunk() - 1).min(key.len.saturating_sub(1)) / self.chunk())
+        let last = match Self::region(key) {
+            Some((from, size)) => from + size.max(1) - 1,
+            None => (from + self.chunk() - 1).min(key.len.saturating_sub(1)),
+        };
+        (from / self.chunk(), last / self.chunk())
     }
 
     /// The bytes of the pool a pair shows: from its start, a chunk and a page long, as far as
     /// the pool goes.
     pub fn span(&self, key: &PairKey) -> (u64, u32) {
+        if let Some((from, size)) = Self::region(key) {
+            return (from, size as u32);
+        }
         let from = self.start(key);
         (from, (key.len - from).min(self.chunk() + PAGE) as u32)
     }
@@ -281,6 +389,61 @@ pub fn build_live(maps: &[Mapping], pairs: &mut Pairs, first: u32, live: &dyn Fn
         }
     }
     words
+}
+
+/// [`build`] where a view is over a run of a pool's pages ([`super::regions`]): `run(pool, at)`
+/// is the run `(from, size)` that holds the title page at byte `at` of pool `pool`, if one
+/// does. A page in no run is a null page.
+pub fn build_regions(maps: &[Mapping], pairs: &mut Pairs, first: u32, run: &dyn Fn(usize, u64) -> Option<(u64, u64)>) -> Vec<u32> {
+    let null = pair_index(first, 0);
+    let mut words = vec![0u32; LEVEL_1];
+    for _ in 0..BLOCK / 2 {
+        words.extend([null, 0]);
+    }
+    // The run the last page was in and its pair: the next page of a mapping is mostly in it.
+    let mut last: Option<(usize, u64, u64, Option<u32>)> = None;
+    for m in maps {
+        let from = m.at.next_multiple_of(PAGE);
+        let end = (m.at + m.len) & !(PAGE - 1);
+        for page in (from..end).step_by(PAGE as usize) {
+            if page >> 40 != 0 {
+                break;
+            }
+            let pool_at = m.offset + (page - m.at);
+            if pool_at + PAGE > m.pool_len {
+                continue;
+            }
+            let (start, pair) = match last {
+                Some((pool, start, size, pair)) if pool == m.pool && pool_at >= start && pool_at + PAGE <= start + size => (start, pair),
+                _ => {
+                    // The whole page must be in the run: a view is as long as its run.
+                    let Some((start, size)) = run(m.pool, pool_at).filter(|&(start, size)| pool_at + PAGE <= start + size) else { continue };
+                    let pair = pairs.pair(Pairs::region_key(m.pool, m.base, m.pool_len, start, size));
+                    last = Some((m.pool, start, size, pair));
+                    (start, pair)
+                }
+            };
+            let Some(pair) = pair else { continue };
+            let l1 = (page >> 28) as usize;
+            if words[l1] == 0 {
+                words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
+                words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
+            }
+            let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
+            words[at] = pair_index(first, pair);
+            words[at + 1] = (page as u32).wrapping_sub((pool_at - start) as u32);
+        }
+    }
+    words
+}
+
+/// A root view's pair and offset where a view is over a run of pages: the address is at byte
+/// `pool_at` of the mapping's pool, in the run `(from, size)`.
+pub fn region_root_view(m: &Mapping, pairs: &mut Pairs, first: u32, pool_at: u64, run: (u64, u64)) -> (u32, u32) {
+    match pairs.pair(Pairs::region_key(m.pool, m.base, m.pool_len, run.0, run.1)) {
+        Some(pair) => (pair_index(first, pair), (pool_at - run.0) as u32),
+        None => (pair_index(first, 0), 0),
+    }
 }
 
 /// Faster [`build`] that fills contiguous `(mapping, 2 GiB chunk, L1 block)` runs in a
@@ -885,5 +1048,48 @@ mod tests {
         assert_eq!(pairs.root_key(&m, off).chunk, 3);
         // The last pair ends with the pool, and so does the command's buffer.
         assert_eq!(window(3 * SHORT + PAGE, PAGE), Some((3 * SHORT, 5 * PAGE as u32)));
+    }
+
+    /// With views over runs of pages: a page in a run reads through the run's pair at its place
+    /// in the run, by whichever address the title mapped it at; a page in no run is a null
+    /// page; a pair shows its run and nothing more.
+    #[test]
+    fn the_table_of_runs_shows_the_pages_in_them() {
+        let mut pairs = Pairs::chunked(SHORT);
+        let len = 40 * PAGE + 0x4000;
+        // The pool at one address, and three of its pages again at another.
+        let maps = [map(0x10_0000_0000, 40 * PAGE, 1, len, 0), map(0x20_0000_0000, 3 * PAGE, 1, len, 8 * PAGE)];
+        let runs = [(2 * PAGE, 3 * PAGE), (8 * PAGE, 2 * PAGE), (39 * PAGE, PAGE + 0x4000)];
+        let run = |pool: usize, at: u64| {
+            (pool == 1).then(|| runs.iter().copied().find(|&(from, size)| at >= from && at < from + size)).flatten()
+        };
+        let words = build_regions(&maps, &mut pairs, FIRST, &run);
+        assert_eq!(pairs.keys.len(), 3);
+        assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 3 * PAGE + 5), Some((1, 3 * PAGE + 5)));
+        assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 9 * PAGE), Some((1, 9 * PAGE)));
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + PAGE + 1), Some((1, 9 * PAGE + 1)));
+        assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 39 * PAGE + 7), Some((1, 39 * PAGE + 7)));
+        assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + PAGE), None);
+        assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 5 * PAGE), None);
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + 2 * PAGE), None, "pool page 10 is in no run");
+        let spans: Vec<(u64, u32)> = pairs.keys.iter().map(|k| pairs.span(&k.unwrap())).collect();
+        assert_eq!(spans, [(2 * PAGE, 3 * PAGE as u32), (8 * PAGE, 2 * PAGE as u32), (39 * PAGE, (PAGE + 0x4000) as u32)]);
+        // A root view in a run: the run's pair, and how far in.
+        assert_eq!(region_root_view(&maps[0], &mut pairs, FIRST, 9 * PAGE + 3, runs[1]), (pair_index(FIRST, 2), PAGE as u32 + 3));
+        // The same table again takes no new pair; a run that went leaves its slot to the next.
+        let epoch = pairs.epoch;
+        assert_eq!(build_regions(&maps, &mut pairs, FIRST, &run), words);
+        assert_eq!((pairs.keys.len(), pairs.epoch), (3, epoch));
+        assert_eq!(pairs.release_where(|k, _, _| Pairs::region(k) != Some(runs[1])), [2]);
+        let other = Pairs::region_key(1, 0, len, 20 * PAGE, PAGE);
+        assert_eq!(Pairs::region(&other), Some((20 * PAGE, PAGE)));
+        assert_eq!(pairs.pair(other), Some(2));
+        assert!(pairs.epoch > epoch, "a slot that changed hands");
+        // A heap that wrote the pairs at `epoch` writes slot 1 (pair 2) again, twice over.
+        assert_eq!(pairs.changed_since(epoch).unwrap().collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(pairs.changed_since(pairs.epoch).unwrap().count(), 0);
+        assert!(pairs.changed_since(pairs.epoch + 1).is_none());
+        // A chunk's key is not a run's.
+        assert_eq!(Pairs::region(&pairs.table_key(&maps[0], 0)), None);
     }
 }
