@@ -1073,6 +1073,68 @@ impl ComputeBackend for Metal {
         })
     }
 
+    /// The deallocator sets `gone`: Metal runs it when the buffer is deallocated, which is after
+    /// the last command buffer that named it has let go of it.
+    fn wrap_watched(
+        &self,
+        wrap: baremetal_backend::backend::Wrap<'_>,
+        gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(Buffer, *mut u8), String> {
+        use baremetal_backend::backend::Wrap;
+        // Wait-free signal only, as for `wrap_title_memory_tracked`: a Metal thread may run it.
+        let signal = gone.clone();
+        let (ptr, len, pool, stitched) = match wrap {
+            Wrap::Memory(ptr, len) => (ptr, len, true, false),
+            Wrap::Alias(ptr, len) => (ptr, len, false, false),
+            Wrap::Span(len, pieces) => {
+                let (ptr, len) = crate::mem::Stitch::new(len, pieces)?.into_raw();
+                (ptr, len, false, true)
+            }
+        };
+        let range = (ptr as usize, len);
+        let free = move || {
+            if stitched {
+                // SAFETY: the stitch made above, which only this buffer used.
+                unsafe { crate::mem::Stitch::free(range.0 as *mut u8, range.1) };
+            }
+        };
+        let dealloc = block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+            free();
+            signal.store(true, Ordering::Release);
+        });
+        let made = NonNull::new(ptr.cast()).and_then(|p| {
+            // SAFETY: the caller keeps a title range mapped while the buffer and its work live;
+            // a stitched range is mapped until the deallocator runs.
+            unsafe {
+                self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    Some(&dealloc),
+                )
+            }
+        });
+        let Some(buf) = made else {
+            // No buffer was made: nothing will run the deallocator.
+            free();
+            gone.store(true, Ordering::Release);
+            return Err(refused_wrap(&self.dev, ptr, len));
+        };
+        // As the unwatched wraps: only a pool's own memory joins the queue's pool set.
+        let compute_pool_range = if pool { self.compute_pool_ranges.track(&buf, ptr, len) } else { None };
+        Ok((
+            Buffer {
+                buf,
+                base: ptr,
+                pool,
+                _compute_pool_range: compute_pool_range,
+                gpu: Default::default(),
+                resident: Default::default(),
+                views: Default::default(),
+            },
+            ptr,
+        ))
+    }
     fn wrap_title_memory_tracked(
         &self,
         ptr: *mut u8,

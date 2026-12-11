@@ -371,7 +371,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// of whole chunks ([`super::regions`]).
     regions: Option<RefCell<super::regions::Regions>>,
     /// What the mapping list of one generation says of the pools' pages ([`Self::page_view`]).
-    page_view: RefCell<Option<(u64, Rc<PageView>)>>,
+    page_view: RefCell<Option<((u64, u64), Rc<PageView>)>>,
     /// The frame the runs last followed the mapping list for a command ([`Self::run_for`]).
     runs_fresh: Cell<u64>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
@@ -578,8 +578,12 @@ const IDLE_SPANS: usize = 64;
 pub(crate) struct PageView {
     /// The title pages of each pool the GPU can reach ([`super::regions::reachable`]).
     pub(crate) reach: std::collections::HashMap<usize, Vec<u64>>,
-    /// The mappings a page table is made of: all but those the title made for the CPU only.
+    /// The mappings a page table is made of: all but those the title made for the CPU only
+    /// and a pager's own view of its pool ([`super::give_back::pager_view`]).
     for_gpu: Vec<Mapping>,
+    /// The pools a pager of the title hands the pages of out and takes them back: a page of
+    /// one that only the pager's view shows is free, and its runs are short.
+    paged: std::collections::HashSet<usize>,
 }
 
 /// Frames a run made for a command's range stays after the last command that asked for it.
@@ -1691,7 +1695,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             layout.iter().map(|&(at, n, _, from)| (at - start, from as *mut u8, n)).collect();
         // A backend without such buffers leaves the range as unreachable as it was (the command
         // is dropped and counted with the unmapped ones).
-        let (buf, base) = self.backend.wrap_title_span(size, &pieces).map_err(|e| {
+        // Watched, as every buffer over pool pages ([`Self::wrap_pool`]): its pieces are the pools'.
+        let gone = super::give_back::watch(pieces.iter().map(|&(_, from, n)| (from as usize, n)).collect());
+        let (buf, base) = self.backend.wrap_watched(baremetal_backend::backend::Wrap::Span(size, &pieces), gone).map_err(|e| {
             tracing::debug!(error = %e, "no buffer over a title range of several pool runs");
             unmapped()
         })?;
@@ -2029,7 +2035,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let footprint = || 0usize;
         let measure = || (footprint(), self.backend.allocated_bytes());
         let before = (len >= LARGE_BYTES).then(measure);
-        let buf = Rc::new(self.backend.wrap_title_alias(base as *mut u8, (end - base) as usize).ok()?);
+        // Watched ([`Self::wrap_pool`]): where in their pools the title's pages are now.
+        let ranges = self.memory.pool_ranges(base, end - base);
+        let (_, maps) = self.mapping_list();
+        let in_pools = ranges
+            .iter()
+            .filter_map(|&(pool, offset, n)| maps.iter().find(|m| m.pool == pool).map(|m| (m.base + offset as usize, n as usize)))
+            .collect();
+        let wrap = baremetal_backend::backend::Wrap::Alias(base as *mut u8, (end - base) as usize);
+        let buf = Rc::new(self.backend.wrap_watched(wrap, super::give_back::watch(in_pools)).ok()?.0);
         self.mark_title_live(base, end - base);
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2311,7 +2325,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                     std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                     std::collections::hash_map::Entry::Vacant(e) => e
-                        .insert(Rc::new(self.backend.wrap_title_memory((base + from) as *mut u8, piece)?))
+                        .insert(Rc::new(self.wrap_pool((base + from) as *mut u8, piece)?))
                         .clone(),
                 });
             }
@@ -2337,7 +2351,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                 std::collections::hash_map::Entry::Vacant(e) => e
-                    .insert(Rc::new(self.backend.wrap_title_memory((base + from) as *mut u8, piece)?))
+                    .insert(Rc::new(self.wrap_pool((base + from) as *mut u8, piece)?))
                     .clone(),
             });
         }
@@ -2355,7 +2369,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?))
+                .insert(Rc::new(self.wrap_pool(base as *mut u8, len)?))
                 .clone(),
         })
     }
@@ -5159,20 +5173,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What the mapping list of generation `generation` says of the pools' pages, made once a
     /// generation: which pages the GPU can reach, and the mappings a page table is made of.
     pub(crate) fn page_view(&self, generation: u64, maps: &[Mapping]) -> Rc<PageView> {
-        if let Some((g, view)) = &*self.page_view.borrow()
-            && *g == generation
+        let (views_changed, views) = super::give_back::pager_views();
+        let made_for = (generation, views_changed);
+        if let Some((key, view)) = &*self.page_view.borrow()
+            && *key == made_for
         {
             return view.clone();
         }
         let cpu_only = super::cpu_kind::cpu_only(maps.iter().map(|m| m.at));
-        let pieces: Vec<super::regions::Piece> = maps
-            .iter()
-            .zip(&cpu_only)
-            .map(|(m, &cpu_only)| super::regions::Piece { pool: m.pool, offset: m.offset, len: m.len, cpu_only })
-            .collect();
-        let for_gpu = maps.iter().zip(&cpu_only).filter(|(_, cpu_only)| !**cpu_only).map(|(m, _)| *m).collect();
-        let view = Rc::new(PageView { reach: super::regions::reachable(&pieces), for_gpu });
-        *self.page_view.borrow_mut() = Some((generation, view.clone()));
+        let (mut pieces, mut for_gpu, mut paged) = (Vec::with_capacity(maps.len()), Vec::with_capacity(maps.len()), std::collections::HashSet::new());
+        for (m, &cpu_only) in maps.iter().zip(&cpu_only) {
+            // A pager's own view shows every page of its pool, handed out or not: it is no
+            // one's way to a page, so it makes none reachable and has no page-table pages.
+            if super::give_back::in_a_view(&views, m.at) {
+                paged.insert(m.pool);
+                continue;
+            }
+            pieces.push(super::regions::Piece { pool: m.pool, offset: m.offset, len: m.len, cpu_only });
+            if !cpu_only {
+                for_gpu.push(*m);
+            }
+        }
+        let view = Rc::new(PageView { reach: super::regions::reachable(&pieces), for_gpu, paged });
+        *self.page_view.borrow_mut() = Some((made_for, view.clone()));
         view
     }
 
@@ -5207,7 +5230,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     super::regions::bit(reach, page) && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
                 };
                 gone.extend(runs.collect(pool, &shown, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
-                runs.cover(pool, len, &shown);
+                let longest = if view.paged.contains(&pool) { super::regions::LONGEST_PAGED } else { super::regions::LONGEST };
+                runs.cover(pool, len, longest, &shown);
             }
         }
         if !gone.is_empty() {
@@ -5222,7 +5246,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The part of a page table's stamp that says which runs of pages there are.
     fn runs_stamp(&self) -> u64 {
-        self.regions.as_ref().map_or(0, |r| r.borrow().generation().wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        // Also which views are a pager's own: a table made before one was known shows it.
+        self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (super::give_back::pager_views().0 << 40)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
     }
 
     /// With views over runs of pages: the run that holds `[at, at + size)` of pool `id` for a
@@ -5355,7 +5380,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         _ => false,
                     };
                     let buffer = if gone {
-                        Rc::new(self.backend.wrap_title_memory((key.base + from as usize) as *mut u8, size as usize)?)
+                        Rc::new(self.wrap_pool((key.base + from as usize) as *mut u8, size as usize)?)
                     } else {
                         self.pair_buffer(key.pool, key.base, key.len as usize, from as usize, size as usize)?
                     };
@@ -5425,6 +5450,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// A buffer over `len` bytes of a pool's memory at `ptr`, watched: the system layer gives
+    /// pool pages back to the system (a hole in the pool's file), and not under a buffer the
+    /// GPU may still keep in memory ([`super::give_back`]).
+    fn wrap_pool(&self, ptr: *mut u8, len: usize) -> Result<B::Buffer, String> {
+        let gone = super::give_back::watch(vec![(ptr as usize, len)]);
+        self.backend.wrap_watched(baremetal_backend::backend::Wrap::Memory(ptr, len), gone).map(|(buffer, _)| buffer)
+    }
+
     /// The buffer of a view pair over `[from, from + size)` of pool `id`: with chunks, a buffer
     /// of exactly that range (a pair's own, beside the windows; it marks nothing live, as a pair
     /// is made for a chunk that is); without, the pool's buffer.
@@ -5437,7 +5470,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(match self.windows.borrow_mut().entry((id, from, size)) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.backend.wrap_title_memory((base + from) as *mut u8, size)?))
+                .insert(Rc::new(self.wrap_pool((base + from) as *mut u8, size)?))
                 .clone(),
         })
     }

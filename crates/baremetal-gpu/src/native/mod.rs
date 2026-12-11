@@ -36,6 +36,7 @@ mod ab;
 pub mod addr;
 pub(crate) mod live;
 pub(crate) mod regions;
+pub mod give_back;
 pub mod console_state;
 mod command_verify;
 pub(crate) mod content_hash;

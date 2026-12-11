@@ -28,7 +28,11 @@ use std::collections::HashMap;
 /// A title page: what the page table has an entry for.
 pub const PAGE: u64 = 1 << 16;
 /// The longest run one view shows (a view's size is 32 bits, and a buffer has a longest too).
-const LONGEST: u64 = 1 << 30;
+pub const LONGEST: u64 = 1 << 30;
+/// The longest run in a pool whose pages a pager of the title hands out and takes back
+/// ([`super::give_back`]): a run lives until the last of its pages is let go, and its buffer
+/// keeps them all in memory until then, so a short run goes soon after its resource does.
+pub const LONGEST_PAGED: u64 = 1 << 20;
 /// How far a root view is taken to reach ([`Regions::reach`]): its length is not known. With
 /// chunks it reaches half a chunk at the least (32 MiB), which no buffer bound that way comes
 /// near; this is also the grid the runs made for root views lie on.
@@ -105,6 +109,8 @@ pub fn in_blocks(bits: &[u64], block: u64) -> (u64, u64) {
 #[derive(Default)]
 struct Pool {
     len: u64,
+    /// The longest run [`Regions::cover`] makes in this pool (0: [`LONGEST`]).
+    longest: u64,
     /// `(from, length)` in bytes of the pool, in order, none over another.
     main: Vec<(u64, u64)>,
     /// The runs of `main` made for a range a command named, by where they start: the frame
@@ -151,11 +157,13 @@ impl Regions {
     }
 
     /// Makes runs for the pages of pool `pool` (`len` bytes) that `shown` says the GPU can
-    /// reach and no run holds. Returns how many it made.
-    pub fn cover(&mut self, pool: usize, len: u64, shown: &dyn Fn(u64) -> bool) -> usize {
+    /// reach and no run holds, none longer than `longest` bytes. Returns how many it made.
+    pub fn cover(&mut self, pool: usize, len: u64, longest: u64, shown: &dyn Fn(u64) -> bool) -> usize {
         let gap = self.gap;
+        let longest = longest.clamp(PAGE, LONGEST);
         let p = self.pools.entry(pool).or_default();
         p.len = len;
+        p.longest = longest;
         let pages = len.div_ceil(PAGE);
         let mut added: Vec<(u64, u64)> = Vec::new();
         // The run being gathered: its first page and the page after its last.
@@ -182,7 +190,7 @@ impl Regions {
             }
             if shown(page) {
                 match run {
-                    Some((first, end)) if page - end <= gap && (page + 1 - first) * PAGE <= LONGEST => run = Some((first, page + 1)),
+                    Some((first, end)) if page - end <= gap && (page + 1 - first) * PAGE <= longest => run = Some((first, page + 1)),
                     _ => {
                         close(&mut run);
                         run = Some((page, page + 1));
@@ -286,6 +294,8 @@ impl Regions {
     /// none) where it also holds the `need` bytes from `at`, or where no run follows it; else
     /// a run over the pool's that goes on as far as they do without a break, up to twice
     /// [`REACH`] from a multiple of it, so that the root views of one neighbourhood share it.
+    /// In a pool of short runs ([`LONGEST_PAGED`]) it goes no further than `need`: a run over
+    /// others keeps their pages in memory after they are let go.
     pub fn reach(&mut self, pool: usize, len: u64, at: u64, need: u64, frame: u64) -> (u64, u64) {
         let wanted = at.saturating_add(need.clamp(1, REACH)).min(len.max(at + 1));
         let p = self.pools.entry(pool).or_default();
@@ -311,8 +321,9 @@ impl Regions {
             return (from, n);
         }
         // How far the pool's runs go on from there without a break.
-        let start = (at / REACH * REACH).max(from);
-        let limit = start + 2 * REACH;
+        let short = p.longest != 0 && p.longest < REACH;
+        let start = if short { from } else { (at / REACH * REACH).max(from) };
+        let limit = if short { wanted.next_multiple_of(PAGE) } else { start + 2 * REACH };
         let mut end = from + n;
         let mut next = p.main.partition_point(|r| r.0 < end);
         while end < limit
@@ -418,7 +429,7 @@ mod tests {
         let mut r = Regions::new(2 * PAGE, 600);
         let len = 64 * PAGE;
         let first = |p: u64| matches!(p, 1 | 2 | 4 | 9 | 10 | 63);
-        assert_eq!(r.cover(7, len, &first), 3);
+        assert_eq!(r.cover(7, len, LONGEST, &first), 3);
         // 1-2 and 4 are a page apart (one run over the gap), 9 is four pages on.
         assert_eq!(r.find(7, PAGE), Some((PAGE, 4 * PAGE)));
         assert_eq!(r.find(7, 3 * PAGE + 5), Some((PAGE, 4 * PAGE)), "the gap is in the run");
@@ -428,11 +439,11 @@ mod tests {
         assert_eq!(r.find(7, 5 * PAGE), None);
         assert_eq!(r.find(8, PAGE), None);
         let before = r.generation();
-        assert_eq!(r.cover(7, len, &first), 0, "nothing new");
+        assert_eq!(r.cover(7, len, LONGEST, &first), 0, "nothing new");
         assert_eq!(r.generation(), before);
         // Pages 5-8 come: a run between the two, which stay.
         let second = |p: u64| first(p) || (5..=8).contains(&p);
-        assert_eq!(r.cover(7, len, &second), 1);
+        assert_eq!(r.cover(7, len, LONGEST, &second), 1);
         assert_eq!(r.find(7, 5 * PAGE), Some((5 * PAGE, 4 * PAGE)));
         assert_eq!(r.find(7, PAGE), Some((PAGE, 4 * PAGE)));
         assert_eq!(r.find(7, 9 * PAGE), Some((9 * PAGE, 2 * PAGE)));
@@ -447,14 +458,14 @@ mod tests {
     fn a_run_goes_with_the_last_of_its_pages() {
         let mut r = Regions::new(0, 600);
         let len = 16 * PAGE;
-        r.cover(1, len, &|p| (2..6).contains(&p) || p == 9);
+        r.cover(1, len, LONGEST, &|p| (2..6).contains(&p) || p == 9);
         assert!(r.has(1, 2 * PAGE, 4 * PAGE) && r.has(1, 9 * PAGE, PAGE));
         assert!(r.collect(1, &|p| p == 3, 0) == [(9 * PAGE, PAGE)]);
         assert!(r.has(1, 2 * PAGE, 4 * PAGE) && !r.has(1, 9 * PAGE, PAGE));
         assert_eq!(r.find(1, 5 * PAGE), Some((2 * PAGE, 4 * PAGE)), "whole while a page of it is reachable");
         assert_eq!(r.collect(1, &|_| false, 0), [(2 * PAGE, 4 * PAGE)]);
         assert_eq!(r.census().runs, 0);
-        r.cover(1, len, &|p| p == 9);
+        r.cover(1, len, LONGEST, &|p| p == 9);
         r.forget(1);
         assert_eq!(r.find(1, 9 * PAGE), None);
     }
@@ -467,7 +478,7 @@ mod tests {
         let mut r = Regions::new(0, 10);
         let len = 32 * PAGE;
         let shown = |p: u64| (4..8).contains(&p);
-        r.cover(1, len, &shown);
+        r.cover(1, len, LONGEST, &shown);
         assert_eq!(r.held(1, 4 * PAGE + 16, 100), Some((4 * PAGE, 4 * PAGE)));
         assert_eq!(r.hold(1, len, 4 * PAGE + 16, 100, 0), (4 * PAGE, 4 * PAGE));
         let before = r.generation();
@@ -483,7 +494,7 @@ mod tests {
         assert_eq!(r.find(1, 21 * PAGE), Some((20 * PAGE, 2 * PAGE)));
         assert_eq!(r.held(1, 20 * PAGE, 2 * PAGE), Some((20 * PAGE, 2 * PAGE)));
         assert_eq!(r.hold(1, len, 24 * PAGE, 1, 5), (24 * PAGE, PAGE));
-        assert_eq!(r.cover(1, len, &shown), 0);
+        assert_eq!(r.cover(1, len, LONGEST, &shown), 0);
         assert_eq!(r.census().named_runs, 2);
         // They go when no command asked for them for a while: not the one asked for again,
         // and not one the GPU can reach a page of.
@@ -508,9 +519,9 @@ mod tests {
         let len = 64 * REACH;
         let page = |at: u64| at / PAGE;
         // Two runs with nothing between them (made one after the other), then a gap, then one.
-        r.cover(1, len, &|p| p < page(REACH));
-        r.cover(1, len, &|p| p < page(3 * REACH));
-        r.cover(1, len, &|p| p < page(3 * REACH) || (page(5 * REACH)..page(5 * REACH) + 2).contains(&p));
+        r.cover(1, len, LONGEST, &|p| p < page(REACH));
+        r.cover(1, len, LONGEST, &|p| p < page(3 * REACH));
+        r.cover(1, len, LONGEST, &|p| p < page(3 * REACH) || (page(5 * REACH)..page(5 * REACH) + 2).contains(&p));
         assert_eq!(r.census().runs, 3);
         // Well inside a run: the run.
         assert_eq!(r.reach(1, len, PAGE + 9, REACH / 2, 0), (0, REACH));
@@ -538,12 +549,33 @@ mod tests {
         assert_eq!(r.reach(1, len, len - 8, REACH, 2), (len - PAGE, PAGE));
     }
 
+    /// In a pool whose pages a pager hands out and takes back, runs are short, so that each
+    /// goes soon after its pages are let go; a root view across two of them gets a run over
+    /// just what it needs.
+    #[test]
+    fn a_paged_pools_runs_are_short() {
+        let mut r = Regions::new(0, 10);
+        let len = 64 * LONGEST_PAGED;
+        let pages = LONGEST_PAGED / PAGE;
+        assert_eq!(r.cover(1, len, LONGEST_PAGED, &|p| p < 3 * pages + 2), 4);
+        assert_eq!(r.find(1, LONGEST_PAGED + 5), Some((LONGEST_PAGED, LONGEST_PAGED)));
+        assert_eq!(r.find(1, 3 * LONGEST_PAGED), Some((3 * LONGEST_PAGED, 2 * PAGE)));
+        // The second megabyte is let go: its run goes, the others stay.
+        let later = |p: u64| p < pages || (2 * pages..3 * pages + 2).contains(&p);
+        assert_eq!(r.collect(1, &later, 0), [(LONGEST_PAGED, LONGEST_PAGED)]);
+        assert_eq!(r.census().runs, 3);
+        // A root view near the end of the third run, reading into the fourth.
+        let at = 3 * LONGEST_PAGED - PAGE + 8;
+        assert_eq!(r.reach(1, len, at, 2 * PAGE, 0), (2 * LONGEST_PAGED, LONGEST_PAGED + 2 * PAGE));
+        assert_eq!(r.census().extra_bytes, LONGEST_PAGED + 2 * PAGE);
+    }
+
     /// No run is longer than a view can show.
     #[test]
     fn a_long_run_is_cut() {
         let mut r = Regions::new(0, 0);
         let len = 3 * LONGEST / 2;
-        assert_eq!(r.cover(1, len, &|_| true), 2);
+        assert_eq!(r.cover(1, len, LONGEST, &|_| true), 2);
         assert_eq!(r.find(1, 0), Some((0, LONGEST)));
         assert_eq!(r.find(1, LONGEST), Some((LONGEST, LONGEST / 2)));
     }

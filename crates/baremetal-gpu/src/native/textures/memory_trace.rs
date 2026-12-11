@@ -151,10 +151,15 @@ fn by_page<B: DescriptorBackend>(host: &NativeHost<B>) -> String {
     let blocks = |pages: u64| view.reach.values().map(|bits| super::super::regions::in_blocks(bits, pages)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let reach = blocks(1).0;
     let by_length: Vec<String> = [16, 64, 256, 1024].iter().map(|&pages| format!("{} MiB: {}", pages >> 4, mib(blocks(pages).1))).collect();
+    // What the system layer may not give back yet, and whether it said which view is a pager's.
+    let (watched, watched_bytes) = super::super::give_back::census();
+    let pagers = super::super::give_back::pager_views().1.len();
     let pages = format!(
-        "; pages the GPU can reach: {} MiB (MiB that views of a fixed length would show of them, {})",
+        "; pages the GPU can reach: {} MiB (MiB that views of a fixed length would show of them, {}); {} of a pager's own (pages only such a view shows count as free); {watched} buffers over pool pages may be in the GPU's hands ({} MiB, not to be given back under)",
         mib(reach),
         by_length.join(", "),
+        if pagers == 0 { "no view is known to be".to_owned() } else { format!("{pagers} view is known to be") },
+        mib(watched_bytes),
     );
     let Some((c, beyond)) = runs else { return pages };
     format!(

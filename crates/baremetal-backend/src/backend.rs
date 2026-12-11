@@ -67,6 +67,15 @@ pub struct RootLayout {
     pub static_samplers: Vec<[u32; 10]>,
 }
 
+/// What [`ComputeBackend::wrap_watched`] wraps: the arguments of `wrap_title_memory`,
+/// `wrap_title_span` or `wrap_title_alias`.
+#[derive(Clone, Copy)]
+pub enum Wrap<'a> {
+    Memory(*mut u8, usize),
+    Span(usize, &'a [(usize, *mut u8, usize)]),
+    Alias(*mut u8, usize),
+}
+
 /// Stage bit in [`HeapAccess::all_stages`] for compute, vertex, or mesh shaders.
 pub const STAGE_FIRST: u8 = 1;
 /// Stage bit in [`HeapAccess::all_stages`] for fragment shaders.
@@ -234,6 +243,20 @@ pub trait ComputeBackend {
     /// instead of joining a queue residency set so each command buffer retains them directly.
     fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String> {
         self.wrap_title_memory(ptr, len)
+    }
+    /// [`Self::wrap_title_memory`], [`Self::wrap_title_span`] or [`Self::wrap_title_alias`]
+    /// ([`Wrap`]) of memory that may be given back to the system under the buffer once nothing
+    /// uses it: `gone` is set when the buffer is gone for good, which is after the backend and
+    /// every command buffer, view and heap that named it have let go of it. A GPU keeps a
+    /// buffer's pages in memory while work that names it is in flight, so until then the pages
+    /// are not the caller's to give back. A backend with no GPU behind it sets `gone` at once.
+    fn wrap_watched(&self, wrap: Wrap<'_>, gone: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(Self::Buffer, *mut u8), String> {
+        gone.store(true, std::sync::atomic::Ordering::Release);
+        match wrap {
+            Wrap::Memory(ptr, len) => self.wrap_title_memory(ptr, len).map(|b| (b, ptr)),
+            Wrap::Span(len, pieces) => self.wrap_title_span(len, pieces),
+            Wrap::Alias(ptr, len) => self.wrap_title_alias(ptr, len).map(|b| (b, ptr)),
+        }
     }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
