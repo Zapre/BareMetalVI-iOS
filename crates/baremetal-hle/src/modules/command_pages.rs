@@ -2,7 +2,8 @@
 //! milliseconds, when a link of a page's list is written over.
 //!
 //! What the title does (its executable, version 1.0.2.1, image offsets). At its graphics start it cuts one
-//! buffer (82 MiB as a Series S, made at +0x247ad45) into pages for the command data its threads record
+//! buffer (216 pages of 128 KiB on the phone; the third of five regions of one reservation, +0x1e86440,
+//! with sizes from the title's own words, no host answer) into pages for the command data its threads record
 //! (+0x247ac20: the buffer's address at +0x75df1b8, a descriptor of 0x58 bytes a page at +0x75df1c0, the
 //! page count at +0x75df1c8, a page's size at +0x75df1cc). The command allocators whose lists recorded into
 //! a page are kept as a list of nodes of 24 bytes, `{next, allocator record, generation}`, inside the page
@@ -47,7 +48,7 @@ const HEAD: u64 = 0x48;
 /// the page is given back when they reach 0, +0x4da9f80) and the allocator that took it.
 pub(super) const STATE: u64 = 0x18;
 pub(super) const REFERENCES: u64 = 0x20;
-const OWNER: u64 = 0x40;
+pub(super) const OWNER: u64 = 0x40;
 pub(super) const IN_USE: u64 = u64::MAX - 1;
 pub(super) const FREE: u64 = u64::MAX;
 /// The longest list walked: a page has a node a command list that used it, a handful.
@@ -240,6 +241,18 @@ fn callers() -> String {
     String::new()
 }
 
+/// The other title addresses that show the memory of `[at, at + len)`, if there are any: how many 64 KiB
+/// pieces, and the first few as `address also at address`.
+fn other_views(at: u64, len: u64) -> Option<String> {
+    let mut others = Vec::new();
+    super::xmem_physical::aliases(at as usize, len as usize, &mut others);
+    if others.is_empty() {
+        return None;
+    }
+    let first: Vec<String> = others.iter().take(8).map(|(page, other)| format!("{page:#x} also at {other:#x}")).collect();
+    Some(format!("{} pieces of 64 KiB ({})", others.len(), first.join(", ")))
+}
+
 /// Starts the watch if the switch asks for it, and has the GPU side log the value writes into the command
 /// pages if its switch does (`BAREMETAL_TRACE_VALUE_WRITES`: only this module knows where the pages are).
 /// Once; it costs a thread that reads.
@@ -337,6 +350,11 @@ fn watch(every: Option<Duration>, values: bool, asked: Asked) {
         every_ms = every.as_millis() as u64,
         "command pages: their lists are watched (BAREMETAL_TRACE_COMMAND_PAGES)"
     );
+    // A store through another view of the same memory goes by an address nobody watches or traps.
+    match other_views(pool.base, all) {
+        None => tracing::info!("command pages: no other title address shows their memory: a store by the title's code goes by the addresses watched"),
+        Some(others) => tracing::warn!("command pages: their memory is shown at other title addresses too, and a store through those is not trapped: {others}"),
+    }
     // A descriptor's count of uses is not at a multiple of eight: unaligned reads.
     // SAFETY: both ranges are seen readable before each look, and a node is read only where `check` found
     // it inside a page.
@@ -389,6 +407,9 @@ fn watch(every: Option<Duration>, values: bool, asked: Asked) {
                 began.elapsed().as_millis(),
                 every.as_millis(),
             );
+            if let Some(others) = other_views(page, u64::from(pool.page)) {
+                tracing::error!("command pages: page {}'s memory is shown at other title addresses too: {others}", bad.page);
+            }
             // What the GPU side has set up over the page before, this page and the page after: a view
             // that ends just before the bytes written over is the one to look for.
             if let Some(shift) = in_pool {

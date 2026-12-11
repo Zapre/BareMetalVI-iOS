@@ -14,8 +14,9 @@
 //! runtime's takes the fault of a store into such a page: it makes the page writable, notes the store in
 //! a ring of words (nothing else is safe in a handler) and returns, and the store runs again and goes
 //! through. The watch's thread turns the notes into log lines. The title takes a page again whenever it
-//! likes, before the watch sees it: a fault on a page whose state is "in use" by then is the title's own
-//! first store and is only counted. A page that caught a store stays writable until its state changes, so
+//! likes, before the watch sees it, and its first store into it is the page's end node, written while the
+//! state is still the fence value but after the descriptor's owner is set ([`the_titles_take`]). Such a
+//! fault, and one on a page whose state is "in use" by then, is the title's own and is only counted. A page that caught a store stays writable until its state changes, so
 //! a long write costs one fault a page.
 //!
 //! What it does not see: a store by the kernel on the host's behalf (a `read` into the page fails instead
@@ -26,7 +27,7 @@
 //! Cost: two `mprotect` calls each time a page is given back and taken again, and one fault for each page
 //! the title takes before the watch has seen it. Off by default.
 
-use super::command_pages::{DESCRIPTOR, FREE, IN_USE, REFERENCES, STATE, USES};
+use super::command_pages::{DESCRIPTOR, FREE, IN_USE, OWNER, REFERENCES, STATE, USES};
 
 /// What the switch asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,15 @@ pub fn given_back(state: u64) -> bool {
     state != IN_USE && state != FREE
 }
 
+/// Whether a store into a page that is not yet "in use" is the title's own, at a take. When a thread takes
+/// a page (title+0x5c280) it sets the descriptor's owner, then writes the page's end node, the last 24
+/// bytes (title+0x4e9b480 and its twin +0x50b8970), and only then sets the state to "in use" (+0x4a5a,
+/// +0x31c3a). Nothing else of the title's stores into a page in another state: blocks are handed out and
+/// the other nodes pushed only while it is in use.
+pub fn the_titles_take(owner: u64, into_page: u64, page: u64) -> bool {
+    owner != 0 && into_page >= page.saturating_sub(24)
+}
+
 /// The most pages a pool can have for the trap to take it.
 pub const MOST_PAGES: usize = 4096;
 
@@ -79,7 +89,7 @@ pub fn host_opens(_: u64, _: u64) {}
 
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 mod sys {
-    use super::{Asked, DESCRIPTOR, FREE, IN_USE, MOST_PAGES, REFERENCES, STATE, USES, given_back};
+    use super::{Asked, DESCRIPTOR, FREE, IN_USE, MOST_PAGES, OWNER, REFERENCES, STATE, USES, given_back, the_titles_take};
     use std::ffi::c_void;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -205,8 +215,10 @@ mod sys {
         // context is the handler's.
         unsafe {
             let state = ((descriptor + STATE) as *const u64).read_unaligned();
-            if state == IN_USE {
-                // The title took the page again before the watch saw it: its own first store.
+            let owner = ((descriptor + OWNER) as *const u64).read_unaligned();
+            if state == IN_USE || the_titles_take(owner, (at - base) % page, page) {
+                // The title is taking the page again, or took it before the watch saw it: its own first
+                // store (the end node, written before the state says "in use").
                 LAG.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
@@ -348,9 +360,15 @@ mod sys {
             }
             let mut descriptor = [0u64; DESCRIPTOR as usize / 8];
             let state = descriptor.as_mut_ptr().byte_add(STATE as usize);
+            let owner = descriptor.as_mut_ptr().byte_add(OWNER as usize);
             let mut result = Ok(());
-            for (given, value) in [(0x1234u64, 0x5a5a_0001u64), (IN_USE, 0x5a5a_0002)] {
+            // A store into a given-back page, the title's first store after a take the watch has not seen,
+            // and its end node at a take (the owner set, the last 24 bytes).
+            for (given, owned, into, value) in
+                [(0x1234u64, 0u64, 8, 0x5a5a_0001u64), (IN_USE, 1, 8, 0x5a5a_0002), (0x1234, 1, size - 24, 0x5a5a_0003), (0x1234, 1, 16, 0x5a5a_0004)]
+            {
                 state.write_volatile(given);
+                owner.write_volatile(owned);
                 set(at as u64, descriptor.as_ptr() as u64, 1, size as u64, 0);
                 let (notes, lag) = (HEAD.load(Ordering::Relaxed), LAG.load(Ordering::Relaxed));
                 PAGES[0].store(SHUT, Ordering::Release);
@@ -358,12 +376,14 @@ mod sys {
                     result = Err("the page could not be made read-only".into());
                     break;
                 }
-                let word = (at as *mut u64).add(1);
+                let word = at.byte_add(into).cast::<u64>();
                 word.write_volatile(value);
                 let (noted, lagged) = (HEAD.load(Ordering::Relaxed) - notes, LAG.load(Ordering::Relaxed) - lag);
-                let want = if given == IN_USE { (0, 1) } else { (1, 0) };
+                let want = if given == IN_USE || the_titles_take(owned, into as u64, size as u64) { (0, 1) } else { (1, 0) };
                 if word.read_volatile() != value || (noted, lagged) != want {
-                    result = Err(format!("a store into its page in state {given:#x} left {noted} notes and {lagged} counts of lag, not {want:?}"));
+                    result = Err(format!(
+                        "a store {into:#x} into its page in state {given:#x} with owner {owned} left {noted} notes and {lagged} counts of the title's own, not {want:?}"
+                    ));
                     break;
                 }
             }
@@ -500,7 +520,7 @@ mod sys {
             }
             if self.looks.is_power_of_two() || self.looks.is_multiple_of(4096) {
                 tracing::info!(
-                    "command pages: trap: {now_shut} of {} pages read-only now, {} made read-only so far, {} stores caught, {} first stores of the title into a page it had just taken, {} faults on a page already open (look {})",
+                    "command pages: trap: {now_shut} of {} pages read-only now, {} made read-only so far, {} stores caught, {} stores of the title's own at a take (its end node, or its first store after), {} faults on a page already open (look {})",
                     self.count,
                     self.shuts,
                     self.tail - self.first,
@@ -621,6 +641,16 @@ mod tests {
         assert_eq!(parse(Some("1")), Ok(Asked::Title));
         assert_eq!(parse(Some("2")), Ok(Asked::Both));
         assert!(parse(Some("3")).is_err());
+    }
+
+    #[test]
+    fn the_end_node_of_a_take_is_the_titles_own() {
+        assert!(the_titles_take(0x7000, 0x1ffe8, 0x20000));
+        assert!(the_titles_take(0x7000, 0x1fff8, 0x20000));
+        // No owner: nobody is taking the page. Elsewhere in the page: not the end node.
+        assert!(!the_titles_take(0, 0x1ffe8, 0x20000));
+        assert!(!the_titles_take(0x7000, 0x1ffe0, 0x20000));
+        assert!(!the_titles_take(0x7000, 0x1f7e8, 0x20000));
     }
 
     #[test]
