@@ -11,6 +11,8 @@ mod live;
 mod regions;
 #[path = "../../baremetal-gpu/src/native/give_back.rs"]
 mod give_back;
+#[path = "../../baremetal-gpu/src/fence_lag.rs"]
+mod fence_lag;
 
 /// The whole of views by page as the host puts it together, on a pool laid out as a phone's
 /// run showed the title's streaming pool: mapped whole for the GPU, and its pages mapped again

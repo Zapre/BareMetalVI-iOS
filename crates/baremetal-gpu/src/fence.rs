@@ -84,6 +84,8 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_with::<Fence>(this, |_| {
+        // Another fence may take the address.
+        LAGS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
         #[cfg(target_vendor = "apple")]
         crate::native::glue::fence_released(this);
     })
@@ -107,8 +109,26 @@ extern "system" fn completed(this: This) -> u64 {
     crate::native::glue::fence_poll(this);
     // A title polling for a value: held work that may run now does first.
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
-    fence(this).value.load(Ordering::Acquire)
+    lagged(this, fence(this).value.load(Ordering::Acquire))
 }
+
+/// `BAREMETAL_FENCE_LAG_MS`: what `GetCompletedValue` reports for a fence whose value is
+/// `value` ([`crate::fence_lag`]); `value` itself without the switch.
+fn lagged(this: This, value: u64) -> u64 {
+    static LAG: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    let lag = *LAG.get_or_init(|| {
+        let lag = crate::fence_lag::parse(baremetal_core::switches::FENCE_LAG_MS.var().ok().as_deref());
+        if let Some(lag) = lag {
+            tracing::warn!(ms = lag.as_millis() as u64, "GetCompletedValue reports a fence's value this long after the fence reached it (BAREMETAL_FENCE_LAG_MS, a test)");
+        }
+        lag
+    });
+    let Some(lag) = lag else { return value };
+    LAGS.lock().unwrap_or_else(|e| e.into_inner()).entry(this as usize).or_default().report(value, std::time::Instant::now(), lag)
+}
+
+/// What each fence has reached and when, by its address ([`lagged`]).
+static LAGS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, crate::fence_lag::Lag>>> = std::sync::LazyLock::new(Mutex::default);
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     #[cfg(target_vendor = "apple")]
     crate::native::glue::fence_poll(this);

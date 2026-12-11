@@ -23,6 +23,7 @@ pub mod descriptor;
 pub mod device;
 pub mod dxgi;
 pub mod fence;
+pub mod fence_lag;
 pub mod frame;
 mod hold;
 pub mod kit;
