@@ -51,6 +51,14 @@ pub fn set_pool_release_hook(hook: fn(usize)) {
     let _ = POOL_HOOK.set(hook);
 }
 
+/// `BAREMETAL_TRACE_VALUE_WRITES=1`: the value writes the title asks of the GPU that touch
+/// `[address, address + len)` of a pool's own mapping are logged from now on, with how each
+/// was done (`baremetal_metal::value_trace`). For the system layer, which knows where the
+/// title keeps what it wants watched.
+pub fn watch_value_writes(address: usize, len: usize) {
+    baremetal_metal::value_trace::watch(address, len);
+}
+
 #[cfg(test)]
 thread_local! {
     /// The pools let go on this thread, for tests.

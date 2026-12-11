@@ -3832,13 +3832,18 @@ impl Owed {
         if refund.fills.is_empty() && refund.events.is_empty() {
             return;
         }
+        let now = crate::metal::since_start();
+        const REFUND: &str = "paid on the CPU after its command buffer's passes (a piece boundary or a refused re-encode)";
         for (buf, off, len, value) in refund.fills.iter() {
+            let at = buf.contents().as_ptr().cast::<u8>().wrapping_add(*off);
+            crate::value_trace::write(REFUND, now, at as usize, *len, *value);
             // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
-            unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
+            unsafe { std::ptr::write_bytes(at, *value, *len) };
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         for (e, v) in &refund.events {
             if e.signaledValue() < *v {
+                crate::value_trace::signal(REFUND, now, Retained::as_ptr(e) as usize, e.signaledValue(), *v);
                 e.setSignaledValue(*v);
             }
         }
@@ -3860,13 +3865,18 @@ impl Owed {
     pub(crate) fn recover(&self) {
         self.recovery.call_once(|| {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let now = crate::metal::since_start();
+            const LOST: &str = "paid on the CPU for a command buffer that failed, was lost or was left at a stop";
             for (buf, off, len, value) in &self.fills {
+                let at = buf.contents().as_ptr().cast::<u8>().wrapping_add(*off);
+                crate::value_trace::write(LOST, now, at as usize, *len, *value);
                 // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
-                unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
+                unsafe { std::ptr::write_bytes(at, *value, *len) };
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             for (e, v) in &self.events {
                 if e.signaledValue() < *v {
+                    crate::value_trace::signal(LOST, now, Retained::as_ptr(e) as usize, e.signaledValue(), *v);
                     e.setSignaledValue(*v);
                 }
             }
@@ -4539,6 +4549,7 @@ impl Metal {
                             dst.0.pool,
                         ));
                     }
+                    crate::value_trace::write("encoded for the GPU", crate::metal::since_start(), dst.1 as usize, *len, *value);
                     e.fillBuffer_range_value(&dst.0.buf, NSRange::new(o, *len), *value);
                 }
                 BlitOp::CopyTexture {
