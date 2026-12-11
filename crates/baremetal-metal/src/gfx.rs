@@ -4354,6 +4354,20 @@ pub fn report_in_flight() -> usize {
 
 /// One `tracing::warn!` line for a failed command buffer: its label and each encoder's state.
 fn trace_failure(cb: &ProtocolObject<dyn MTLCommandBuffer>, e: &objc2_foundation::NSError) {
+    // Called from Metal's completion block, which a panic cannot unwind out of: it would end
+    // the process there. A phone's run ended so, on an encoder info whose label was nil, at
+    // the one command buffer the trace was served to name. So nothing here may panic, and
+    // what does all the same is caught and the plain line printed.
+    let line = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failure_line(cb, e)));
+    match line {
+        Ok(line) => tracing::warn!("{line}"),
+        Err(_) => eprintln!("metal: command buffer failed: {e:?} ({}); its label and encoders could not be read", e.localizedDescription()),
+    }
+}
+
+/// The line of [`trace_failure`]: the command buffer's label, the error, and each encoder's
+/// state and label.
+fn failure_line(cb: &ProtocolObject<dyn MTLCommandBuffer>, e: &objc2_foundation::NSError) -> String {
     let label = cb.label().map(|l| l.to_string()).unwrap_or_default();
     let mut encoders = String::new();
     // SAFETY: the key is a Metal constant; the value is an NSArray of encoder infos.
@@ -4370,14 +4384,19 @@ fn trace_failure(cb: &ProtocolObject<dyn MTLCommandBuffer>, e: &objc2_foundation
                 MTLCommandEncoderErrorState::Affected => "Affected",
                 _ => "Unknown",
             };
-            encoders.push_str(&format!(" | [{st}] {}", i.label()));
+            // The header says the label is never nil; an iPhone gave nil for an encoder that
+            // was given none, and the binding's own `label()` panics on that.
+            // SAFETY: `label` takes no argument and returns an NSString or nil.
+            let label: Option<Retained<objc2_foundation::NSString>> = unsafe { objc2::msg_send![&*i, label] };
+            let label = label.map_or_else(|| "(no label)".to_owned(), |l| l.to_string());
+            encoders.push_str(&format!(" | [{st}] {label}"));
         }
     }
-    tracing::warn!(
+    format!(
         "metal: command buffer failed: [{label}] now={:.3} ({}){encoders}",
         crate::metal::since_start(),
         e.localizedDescription()
-    );
+    )
 }
 
 /// Caps an encoder label.
