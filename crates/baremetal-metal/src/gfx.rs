@@ -1227,26 +1227,29 @@ fn texbuf_window(offset: usize, elems: usize, elem_bytes: usize, align: usize, b
 /// the aligned start and whether the entry took them (an element offset) or fell back to a raw
 /// entry (offset not a multiple of the element, or more than 255 elements in). Logged at the
 /// 1st, 2nd, 4th, ... and then every 4096th view of each, with the running count.
-fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: u32, fits: bool) -> u64 {
-    type Seen = std::collections::HashMap<(Format, usize, bool), u64>;
+/// `at` is where the view starts in this process (for a pool that backs title addresses one
+/// to one, the title's own address) and `writable` whether shaders can store through it: a
+/// store through a view whose offset the shader ignores lands on the bytes before `at`.
+fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: u32, fits: bool, at: usize, writable: bool) -> u64 {
+    type Seen = std::collections::HashMap<(Format, usize, bool, bool), u64>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let past = offset % align;
     let count = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let n = seen.get_or_insert_with(Default::default).entry((format, past, fits)).or_insert(0);
+        let n = seen.get_or_insert_with(Default::default).entry((format, past, fits, writable)).or_insert(0);
         *n += 1;
         *n
     };
     if count.is_power_of_two() || count.is_multiple_of(4096) {
-        let offset = format!("{offset:#x}");
+        let (offset, at) = (format!("{offset:#x}"), format!("{at:#x}"));
         if fits {
             tracing::info!(
-                offset, align, past, ?format, size, count,
+                offset, at, writable, align, past, ?format, size, count,
                 "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; aligned texture buffer and an element offset in the entry"
             );
         } else {
             tracing::warn!(
-                offset, align, past, ?format, size, count,
+                offset, at, writable, align, past, ?format, size, count,
                 "typed buffer view offset is not aligned for MTLTextureTypeTextureBuffer; falling back to raw buffer entry (typed loads read 0, stores are lost)"
             );
         }
@@ -2145,7 +2148,7 @@ impl ResourceBackend for Metal {
                     );
                 });
             }
-            note_unaligned_typed_view(format, offset, align, size, fits);
+            note_unaligned_typed_view(format, offset, align, size, fits, title as usize, writable);
             if !fits {
                 self.write_buffer(heap, index, buffer, title, size);
                 return false;
