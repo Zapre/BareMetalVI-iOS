@@ -104,7 +104,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_READ_CACHE` | string | unset | value | experimental | &lt;dir&gt;:&lt;prefix&gt;: keeps 64 KiB DirectStorage read blocks of files under &lt;prefix&gt; in &lt;dir&gt; across runs |
 | `BAREMETAL_REPORT_HDR` | bool | off | only 1 | experimental | Reports HDR to the title and presents 10-bit output as PQ/BT.2020 |
 | `BAREMETAL_STICK_DEADZONE` | float | unset | value | experimental | Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn |
-| `BAREMETAL_TRACE_COMMAND_PAGES` | int | off | value | diagnostic | Milliseconds between looks at the title's GPU command pages' fence lists; a link written over is logged |
+| `BAREMETAL_TRACE_COMMAND_PAGES` | int | off | value | diagnostic | Milliseconds between looks at the lists in the title's GPU command pages; a link written over is logged |
 | `BAREMETAL_TRACE_DSP` | bool | off | set | diagnostic | Logs the first 8 floats of each convolution DSP stream's own impulse response at activation |
 | `BAREMETAL_TRACE_DSTORAGE_FILES` | bool | off | set | diagnostic | Logs per source file the DirectStorage request count and bytes, at the first and each power of two |
 | `BAREMETAL_TRACE_FILES` | bool | off | set | diagnostic | Logs each CreateFile path and access mask, and each ReadFile, on the macOS file host |

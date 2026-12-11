@@ -142,7 +142,7 @@ super::switches! {
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
     TRACE_COMMAND_PAGES: Int = "off", Hle, Diagnostic, Value,
-        "Milliseconds between looks at the title's GPU command pages' fence lists; a link written over is logged";
+        "Milliseconds between looks at the lists in the title's GPU command pages; a link written over is logged";
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
         "Logs the first 8 floats of each convolution DSP stream's own impulse response at activation";
     TRACE_DSTORAGE_FILES: Bool = "off", Hle, Diagnostic, Set,

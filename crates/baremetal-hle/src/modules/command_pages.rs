@@ -1,14 +1,17 @@
 //! A watch on the title's pool of GPU command pages (`BAREMETAL_TRACE_COMMAND_PAGES`): says, within
-//! milliseconds, when a link of a page's fence list is written over.
+//! milliseconds, when a link of a page's list is written over.
 //!
 //! What the title does (its executable, version 1.0.2.1, image offsets). At its graphics start it cuts one
 //! buffer (82 MiB as a Series S, made at +0x247ad45) into pages for the command data its threads record
 //! (+0x247ac20: the buffer's address at +0x75df1b8, a descriptor of 0x58 bytes a page at +0x75df1c0, the
-//! page count at +0x75df1c8, a page's size at +0x75df1cc). The fences a page still waits for are a list of
-//! nodes of 24 bytes, `{next, tracker, value}`, kept inside the page among the data (+0x188430 pushes one,
-//! +0x4e9b480 leaves one at the page's end); the list's head is in the page's descriptor at +0x48, and the
-//! descriptor's count at +0x24 goes up each time the page is taken again (+0x5c280). Before a page is used
-//! again +0x4e9b480 walks its list.
+//! page count at +0x75df1c8, a page's size at +0x75df1cc). The command allocators whose lists recorded into
+//! a page are kept as a list of nodes of 24 bytes, `{next, allocator record, generation}`, inside the page
+//! among the data (+0x188430 pushes one, +0x4e9b480 leaves one at the page's end); the list's head is in
+//! the page's descriptor at +0x48, and the descriptor's count at +0x24 goes up each time the page is taken
+//! again (+0x5c280). A page is given back when its references reach 0 (+0x4da9f80) and can be taken again
+//! once the fence value in its descriptor is reached (+0x4dad040: `ID3D12Fence::GetCompletedValue`).
+//! Before it is used again +0x4e9b480 walks its list and has each allocator reset that was not since
+//! (+0x4e9b530: `ID3D12CommandAllocator::Reset`).
 //!
 //! On a phone that walk read a link of 1 at the world's first frames, twice in two runs: the title faulted
 //! at +0x4e9b480 reading address 9 and took it for a crash. A link is only ever 0 or a node of the same
@@ -36,6 +39,15 @@ const PAGE_SIZE: usize = 0x75D_F1CC;
 const DESCRIPTOR: u64 = 0x58;
 const USES: u64 = 0x24;
 const HEAD: u64 = 0x48;
+/// What the page waits for (+0x4a5a, +0x5c280, +0x4dad000): [`IN_USE`] while a thread records into it,
+/// [`FREE`] when it can be taken, else the fence value of a queue (its number in the top byte) that
+/// `GetCompletedValue` must reach before it is taken again. And who holds it: its references (four bytes;
+/// the page is given back when they reach 0, +0x4da9f80) and the allocator that took it.
+const STATE: u64 = 0x18;
+const REFERENCES: u64 = 0x20;
+const OWNER: u64 = 0x40;
+const IN_USE: u64 = u64::MAX - 1;
+const FREE: u64 = u64::MAX;
 /// The longest list walked: a page has a node a command list that used it, a handful.
 const LONGEST: u32 = 4096;
 
@@ -57,6 +69,22 @@ pub struct Bad {
     pub link: u64,
     /// How many nodes of the list came before it.
     pub at: u32,
+    /// The page's state, references and uses when the link was read: whether a thread was recording
+    /// into the page then or it had been given back.
+    pub state: u64,
+    pub references: u32,
+    pub uses: u32,
+}
+
+impl Bad {
+    /// What [`Bad::state`] says of the page.
+    pub fn held(&self) -> &'static str {
+        match self.state {
+            IN_USE => "in use: a thread is recording into the page, so its own writes cover a node its list still names",
+            FREE => "free: nothing of the title's writes into the page now",
+            _ => "given back and waiting for a fence: nothing of the title's writes into the page now",
+        }
+    }
 }
 
 /// Whether `link` can be a node of the page at `[page, page + size)`.
@@ -79,7 +107,8 @@ pub fn check(pool: &Pool, read: &dyn Fn(u64) -> u64) -> Vec<Bad> {
                 break None;
             }
             if !a_node(link, page, size) {
-                break Some(Bad { page: i, node: from, link, at });
+                let references = read(descriptor + REFERENCES) as u32;
+                break Some(Bad { page: i, node: from, link, at, state: read(descriptor + STATE), references, uses: before.1 });
             }
             (from, link, at) = (link, read(link), at + 1);
         };
@@ -178,7 +207,7 @@ fn watch(every: Duration) {
         page_kib = pool.page >> 10,
         base = format_args!("{:#x}", pool.base),
         every_ms = every.as_millis() as u64,
-        "command pages: the fence lists of the title's command pages are watched (BAREMETAL_TRACE_COMMAND_PAGES)"
+        "command pages: the lists of the title's command pages are watched (BAREMETAL_TRACE_COMMAND_PAGES)"
     );
     let (all, lists) = (u64::from(pool.count) * u64::from(pool.page), u64::from(pool.count) * DESCRIPTOR);
     // A descriptor's count of uses is not at a multiple of eight: unaligned reads.
@@ -208,13 +237,18 @@ fn watch(every: Duration) {
                     .collect()
             };
             tracing::error!(
-                "command pages: a link of page {}'s fence list was written over: node {:#x} ({:#x} into its page at {:#x}, number {} of the list) has next={:#x}; the 16 words before it {:?}, the node and 5 words after {:?}; look {} at {} ms, {} ms since the look before",
+                "command pages: a link of page {}'s list was written over: node {:#x} ({:#x} into its page at {:#x}, number {} of the list) has next={:#x}; the page is {} (state {:#x}, {} references, taken {} times, owner {:#x}); the 16 words before the node {:?}, the node and 5 words after {:?}; look {} at {} ms, {} ms since the look before",
                 bad.page,
                 bad.node,
                 bad.node.wrapping_sub(page),
                 page,
                 bad.at,
                 bad.link,
+                bad.held(),
+                bad.state,
+                bad.references,
+                bad.uses,
+                read(pool.descriptors + u64::from(bad.page) * DESCRIPTOR + OWNER),
                 around(-128, 16),
                 around(0, 8),
                 looks,
@@ -250,17 +284,25 @@ mod tests {
             (p + 0x1_0400, 1),
         ]);
         let read = |at: u64| m.borrow().get(&at).copied().unwrap_or(0);
-        assert_eq!(check(&POOL, &read), [Bad { page: 1, node: p + 0x1_0400, link: 1, at: 2 }]);
+        let found = check(&POOL, &read);
+        assert_eq!(found, [Bad { page: 1, node: p + 0x1_0400, link: 1, at: 2, state: 0, references: 0, uses: 0 }]);
+        assert!(found[0].held().starts_with("given back"));
         // A head that points into another page, and a link that is not a multiple of 8.
         m.borrow_mut().insert(d + 2 * DESCRIPTOR + HEAD, p + 0x100);
         m.borrow_mut().insert(p + 0x1_0400, p + 0x1_0404);
+        // Page 1 is in use, with two references, taken five times.
+        m.borrow_mut().insert(d + DESCRIPTOR + STATE, IN_USE);
+        m.borrow_mut().insert(d + DESCRIPTOR + REFERENCES, 2);
+        m.borrow_mut().insert(d + DESCRIPTOR + USES, 5);
+        let found = check(&POOL, &read);
         assert_eq!(
-            check(&POOL, &read),
+            found,
             [
-                Bad { page: 1, node: p + 0x1_0400, link: p + 0x1_0404, at: 2 },
-                Bad { page: 2, node: d + 2 * DESCRIPTOR + HEAD, link: p + 0x100, at: 0 },
+                Bad { page: 1, node: p + 0x1_0400, link: p + 0x1_0404, at: 2, state: IN_USE, references: 2, uses: 5 },
+                Bad { page: 2, node: d + 2 * DESCRIPTOR + HEAD, link: p + 0x100, at: 0, state: 0, references: 0, uses: 0 },
             ]
         );
+        assert!(found[0].held().starts_with("in use"));
         // A node must leave room for its 24 bytes at the page's end.
         assert!(a_node(p + 0xffe8, p, 0x1_0000) && !a_node(p + 0xfff0, p, 0x1_0000) && !a_node(p - 8, p, 0x1_0000));
     }
@@ -280,7 +322,7 @@ mod tests {
         };
         assert_eq!(check(&POOL, &read), []);
         // Unchanged the next time round, it is reported.
-        assert_eq!(check(&POOL, &read), [Bad { page: 0, node: p + 0x100, link: 0x4242, at: 1 }]);
+        assert_eq!(check(&POOL, &read), [Bad { page: 0, node: p + 0x100, link: 0x4242, at: 1, state: 0, references: 0, uses: 7 }]);
     }
 
     #[test]
