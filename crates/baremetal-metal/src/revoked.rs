@@ -18,6 +18,16 @@
 //! So from the first ignored submission on nothing more is paid: the title stops at its next
 //! wait for the GPU, with its memory as it was, and one line says the run is over.
 //! `BAREMETAL_GPU_REVOKED_PAYS=1` keeps paying, as before.
+//!
+//! The same from the first command buffer that hangs or faults the GPU, with
+//! `BAREMETAL_GPU_FAULT_STOPS` (on on iOS). Three phone runs in a row corrupted the title within
+//! 0.1 s of such a command buffer being paid on the CPU: its fences said work had run that had
+//! not, and the title used what that work was to write (lists, job records). Holding the payment
+//! alone does not hold the title: fences only go up, and the next command buffer of the queue
+//! signals a higher value on the GPU. So the host also stops committing: from then on a
+//! submission is dropped with nothing paid, and the title stops at its next wait. The run ends
+//! as a stand the log names, not as a corruption that reads like a new defect. What the failed
+//! command buffer owed is still logged (`value_trace::paid`), marked as not paid.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -38,8 +48,41 @@ pub(crate) fn note(revoked: &AtomicBool, before: &AtomicU32, code: isize) -> Opt
     (!revoked.swap(true, Ordering::AcqRel)).then(|| before.load(Ordering::Relaxed))
 }
 
+/// `MTLCommandBufferErrorTimeout` and `...PageFault`: what iOS's "Caused GPU Hang Error" and a
+/// GPU address fault come as.
+pub(crate) const HANG: isize = 2;
+pub(crate) const PAGE_FAULT: isize = 3;
+
+/// Whether a command buffer that failed with `code` stops the GPU: a hang or a fault, where
+/// `stops` (the switch) says so.
+pub(crate) fn stops_on(code: isize, stops: bool) -> bool {
+    stops && (code == HANG || code == PAGE_FAULT)
+}
+
+/// `BAREMETAL_GPU_FAULT_STOPS`: `0` off, anything else on; unset: on on iOS.
+pub(crate) fn fault_stops(raw: Option<&str>, ios: bool) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => ios,
+        Some(v) => v != "0",
+    }
+}
+
+fn stops() -> bool {
+    static STOPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STOPS.get_or_init(|| fault_stops(baremetal_core::switches::GPU_FAULT_STOPS.var().ok().as_deref(), cfg!(target_os = "ios")))
+}
+
 /// A command buffer failed with `code`.
 pub(crate) fn failed(code: isize) {
+    if stops_on(code, stops()) && !REVOKED.swap(true, Ordering::AcqRel) {
+        let before = FAILED_BEFORE.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            "metal: a command buffer hung or faulted the GPU (Metal error {code}): the host stops the GPU here (BAREMETAL_GPU_FAULT_STOPS), after {before} failed before it. \
+             Nothing it owed is paid on the CPU and nothing more is committed: the title stops at its next wait for the GPU, and the run is over. \
+             What the title does after this line is not a finding."
+        );
+        return;
+    }
     if let Some(before) = note(&REVOKED, &FAILED_BEFORE, code) {
         tracing::error!(
             "metal: the system has revoked this process's use of the GPU after {before} failed command buffers \
@@ -65,7 +108,8 @@ pub fn revoked() -> bool {
     REVOKED.load(Ordering::Acquire)
 }
 
-/// Whether what command buffers owe is no longer paid from the CPU.
+/// Whether what command buffers owe is no longer paid from the CPU, and no new command buffer
+/// is committed.
 pub(crate) fn holds() -> bool {
     revoked() && !pays()
 }
@@ -73,6 +117,17 @@ pub(crate) fn holds() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hang_or_a_fault_stops_the_gpu_where_the_switch_says_so() {
+        assert!(stops_on(HANG, true) && stops_on(PAGE_FAULT, true));
+        assert!(!stops_on(HANG, false) && !stops_on(PAGE_FAULT, false));
+        // Out of memory (8) and an ignored submission (4) are not a hang or a fault.
+        assert!(!stops_on(8, true) && !stops_on(SUBMISSIONS_IGNORED, true));
+        // Unset: on on iOS only; 0: off; anything else: on.
+        assert!(fault_stops(None, true) && !fault_stops(None, false));
+        assert!(!fault_stops(Some(" 0 "), true) && fault_stops(Some("1"), false));
+    }
 
     #[test]
     fn the_first_ignored_submission_revokes_and_says_how_many_failed_before() {

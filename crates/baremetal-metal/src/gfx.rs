@@ -2701,6 +2701,13 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        // The GPU is stopped (`revoked`): nothing is committed and nothing paid, so the title
+        // stops at its next wait. Not a failure to the host, which would pay the fills itself.
+        if crate::revoked::holds() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("metal: the GPU is stopped: submissions are dropped with nothing paid from here on"));
+            return Ok(());
+        }
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
         let guest = self.guest.pending.take();
@@ -3878,9 +3885,18 @@ impl Owed {
     /// buffer as done, so a later attach pays at once: a command buffer the GPU never reports on
     /// ([`recover_lost`]) or left at a stop has no completion handler to pay it (#10).
     pub(crate) fn recover(&self) {
-        // Once the system ignores the process's GPU work, nothing more is paid (`revoked`): the
-        // title stops at its next wait instead of running on over work that never ran.
+        // Once the GPU is stopped or the system ignores the process's GPU work, nothing more is
+        // paid (`revoked`): the title stops at its next wait instead of running on over work that
+        // never ran. What would have been paid is still said, once.
         if crate::revoked::holds() {
+            self.recovery.call_once(|| {
+                let at: Vec<(usize, usize, u8)> = self
+                    .fills
+                    .iter()
+                    .map(|(buf, off, len, value)| (buf.contents().as_ptr().cast::<u8>().wrapping_add(*off) as usize, *len, *value))
+                    .collect();
+                crate::value_trace::paid("NOT paid (the GPU is stopped) for a command buffer that failed", crate::metal::since_start(), &at);
+            });
             return;
         }
         self.recovery.call_once(|| {
