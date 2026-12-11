@@ -7027,6 +7027,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         #[cfg(target_vendor = "apple")]
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
+                        // `BAREMETAL_TRACE_DISPATCH_INPUT`: the named shader's view, the
+                        // title's beside the host's, now that this command's tables are mirrored.
+                        #[cfg(target_vendor = "apple")]
+                        if super::dispatch_note::on()
+                            && let Some(binding) = pso.binding.as_ref()
+                        {
+                            super::dispatch_note::check(self, &binding.name, root);
+                        }
                     }
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     cmd_barriers.push(std::mem::take(&mut pending_barrier));

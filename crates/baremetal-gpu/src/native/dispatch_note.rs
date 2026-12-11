@@ -23,6 +23,50 @@ pub(super) fn on() -> bool {
     spec().is_some()
 }
 
+/// A dispatch of the pipeline named `name` (`compute <hash> ...`) is about to be submitted, its
+/// tables mirrored: if it is the named shader's, what the title's view at the named table entry
+/// is, beside what the host's heap entry holds there. The title writes its descriptors into
+/// heap memory and uses a slot again for another view; the host's entry follows by mirroring.
+/// A shader that is handed an older view than the title's stores where that one is: a phone's
+/// strand simulation wrote its records over the title's command pages, which a long view made
+/// before starts with.
+pub(super) fn check<B: super::host::DescriptorBackend>(
+    host: &super::host::NativeHost<B>, name: &str, root: &[Option<super::list::Root<B>>],
+) {
+    use super::list::Root;
+    let Some(spec) = spec() else { return };
+    if !name.contains(spec.hash.as_str()) {
+        return;
+    }
+    let Some(Some(Root::Table(heap, start))) = root.get(spec.table.0) else { return };
+    let index = start + spec.table.1;
+    if index >= heap.count {
+        return;
+    }
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let title = host.entry_buffer(heap, index);
+    let held = host.backend.argument_words(&heap.heap, index);
+    let differs = match (title, held) {
+        (Some((_, size)), Some(words)) => words[2] as u32 != size,
+        _ => false,
+    };
+    let n = LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 400 && !differs {
+        return;
+    }
+    let title_text = title.map_or_else(|| "no buffer view".to_owned(), |(address, size)| format!("{size} bytes at title address {address:#x}"));
+    let held_text = held.map_or_else(|| "not readable".to_owned(), |w| format!("{} bytes at GPU address {:#x}", w[2] as u32, w[0]));
+    let line = format!(
+        "dispatch view of compute {}: table slot {} entry {} (heap index {index}): the title's view is {title_text}; the host's entry holds {held_text}",
+        spec.hash, spec.table.0, spec.table.1
+    );
+    if differs {
+        tracing::warn!("{line}: NOT the title's view by its length");
+    } else {
+        tracing::info!("{line}");
+    }
+}
+
 /// A direct dispatch of `pipeline` with compute root `root` was recorded: if it is the named
 /// shader's, its input block is noted as it is now.
 pub(super) fn note<B: super::host::DescriptorBackend>(
