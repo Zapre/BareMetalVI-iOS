@@ -374,6 +374,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     page_view: RefCell<Option<((u64, u64), Rc<PageView>)>>,
     /// The frame the runs last followed the mapping list for a command ([`Self::run_for`]).
     runs_fresh: Cell<u64>,
+    /// `BAREMETAL_POOL_PAGES_KEEP=1`: runs are never dropped.
+    keep_runs: bool,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -982,6 +984,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             regions,
             page_view: RefCell::default(),
             runs_fresh: Cell::new(u64::MAX),
+            keep_runs: baremetal_core::switches::POOL_PAGES_KEEP.on(),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -5180,7 +5183,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return view.clone();
         }
-        let cpu_only = super::cpu_kind::cpu_only(maps.iter().map(|m| m.at));
+        // `BAREMETAL_POOL_PAGES_HIDE`: which pages go without a view (both kinds unless set).
+        let (hide_cpu, hide_free) = pages_hidden();
+        let cpu_only = if hide_cpu { super::cpu_kind::cpu_only(maps.iter().map(|m| m.at)) } else { vec![false; maps.len()] };
+        let views = if hide_free { views } else { Vec::new() };
         let (mut pieces, mut for_gpu, mut paged) = (Vec::with_capacity(maps.len()), Vec::with_capacity(maps.len()), std::collections::HashSet::new());
         for (m, &cpu_only) in maps.iter().zip(&cpu_only) {
             // A pager's own view shows every page of its pool, handed out or not: it is no
@@ -5229,7 +5235,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let c = page * addr::PAGE / chunk;
                     super::regions::bit(reach, page) && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
                 };
-                gone.extend(runs.collect(pool, &shown, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
+                // `BAREMETAL_POOL_PAGES_KEEP=1`: no run goes, so no pair or buffer of one does.
+                if !self.keep_runs {
+                    gone.extend(runs.collect(pool, &shown, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
+                }
                 let longest = if view.paged.contains(&pool) { super::regions::LONGEST_PAGED } else { super::regions::LONGEST };
                 runs.cover(pool, len, longest, &shown);
             }
@@ -8145,6 +8154,21 @@ pub(super) mod mirror_tests;
 fn graphics_pairs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| pairs_asked("graphics"))
+}
+
+/// `BAREMETAL_POOL_PAGES_HIDE`: whether pages the title mapped for the CPU only, and pages only
+/// a pager's own view shows, go without a view. Both unless the switch names fewer.
+fn pages_hidden() -> (bool, bool) {
+    static HIDE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *HIDE.get_or_init(|| hidden(baremetal_core::switches::POOL_PAGES_HIDE.var().ok().as_deref()))
+}
+
+/// [`pages_hidden`] for the switch's value `asked`.
+fn hidden(asked: Option<&str>) -> (bool, bool) {
+    match asked {
+        None => (true, true),
+        Some(v) => (v.split(',').any(|w| w.trim() == "cpu"), v.split(',').any(|w| w.trim() == "free")),
+    }
 }
 
 /// Whether `BAREMETAL_POOL_PAIRS` names `what` (its values can be joined by commas:

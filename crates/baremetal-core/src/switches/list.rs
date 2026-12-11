@@ -370,6 +370,10 @@ super::switches! {
         "With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out";
     POOL_PAGES_GAP_KB: Int = "0", Gpu, Experimental, Value,
         "With BAREMETAL_POOL_PAIRS=pages, KiB of CPU-only pages a view goes over to hold the next GPU pages: fewer, longer views";
+    POOL_PAGES_HIDE: List = "cpu,free", Gpu, Experimental, Value,
+        "With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none";
+    POOL_PAGES_KEEP: Bool = "off", Gpu, Experimental, Number,
+        "With BAREMETAL_POOL_PAIRS=pages, 1: a run of pages keeps its view and buffer for good, also when its pages go";
     POOL_PAIRS: Enum = "live", Gpu, Experimental, Value,
         "With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks";
     POOL_PAIRS_IDLE: Int = "0", Gpu, Experimental, Value,
