@@ -31,6 +31,8 @@ super::switches! {
         "Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off";
     STREAM_BUDGET_MIB: Int = "2048 on iOS, else the title's", Host, Experimental, Value,
         "The title's budget for streamed textures and geometry in MiB, only ever lowered; title = its own (3977 as a Series S)";
+    STREAM_GIVE_BACK: String = "2 on iOS, else off", Host, Experimental, Value,
+        "Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried";
     STREAM_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,

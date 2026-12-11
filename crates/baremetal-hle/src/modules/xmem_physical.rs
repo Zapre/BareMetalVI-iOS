@@ -239,6 +239,241 @@ struct Physical {
     shown: HashMap<(usize, usize), Addresses>,
     /// Who made each view, by address (`BAREMETAL_TRACE_OWNERS` only).
     owners: BTreeMap<usize, Owner>,
+    /// The title's pager's pool, once known (`BAREMETAL_STREAM_GIVE_BACK`).
+    #[cfg(target_vendor = "apple")]
+    pager: Option<Pager>,
+}
+
+/// The pool of the title's pager and the pages of it the pager has let go (`stream_give_back`).
+#[cfg(target_vendor = "apple")]
+struct Pager {
+    pool: Arc<Pool>,
+    /// The view the pager mapped all of the pool's pages in (address, bytes): an address in it shows a
+    /// page whether or not the pager has handed the page out.
+    view: (usize, usize),
+    let_go: super::stream_give_back::LetGo,
+}
+
+#[cfg(target_vendor = "apple")]
+impl Pager {
+    fn in_view(&self, at: usize) -> bool {
+        (self.view.0..self.view.0 + self.view.1).contains(&at)
+    }
+}
+
+/// Whether pages the title's pager lets go are followed: not known yet, yes, no.
+#[cfg(target_vendor = "apple")]
+static GIVE_BACK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(GIVE_BACK_UNKNOWN);
+#[cfg(target_vendor = "apple")]
+const GIVE_BACK_UNKNOWN: u8 = 0;
+#[cfg(target_vendor = "apple")]
+const GIVE_BACK_ON: u8 = 1;
+#[cfg(target_vendor = "apple")]
+const GIVE_BACK_OFF: u8 = 2;
+
+/// Finds the pager's pool the first time a page loses an address while the pager is up, and starts
+/// the thread that gives pages back. False while there is no pager to follow, and for good when the
+/// switch is off, the title is another build, the pool is not a file or the system does not drop the
+/// pages of a hole.
+#[cfg(target_vendor = "apple")]
+fn pager_found(physical: &mut Physical) -> bool {
+    use super::stream_give_back as give_back;
+    match GIVE_BACK.load(Ordering::Relaxed) {
+        GIVE_BACK_ON => return true,
+        GIVE_BACK_OFF => return false,
+        _ => {}
+    }
+    let off = |why: &str| {
+        GIVE_BACK.store(GIVE_BACK_OFF, Ordering::Relaxed);
+        if !why.is_empty() {
+            tracing::info!(
+                "streamed memory: pages the title's pager lets go stay in memory (BAREMETAL_STREAM_GIVE_BACK): {why}"
+            );
+        }
+        false
+    };
+    let Some(asked) = give_back::asked() else {
+        return off("");
+    };
+    let (base, len) = match super::stream_budget::pager_view() {
+        None => return false,
+        Some(None) => return off("the title is not the build whose pager is known"),
+        Some(Some(view)) => view,
+    };
+    let Some((size, slice)) = physical.views.get(&base) else {
+        return off("the pager's view of its pool is not a view of physical pages");
+    };
+    if *size != len || slice.index != 0 || slice.pool.info.len < len || slice.pool.backs {
+        return off("the pager's view does not show one whole pool of physical pages");
+    }
+    if !slice.pool.info.file_backed {
+        return off("the pool is not a file (BAREMETAL_POOL_BACKING)");
+    }
+    let tried = mem::give_back_works();
+    if let Err(seen) = &tried
+        && !asked.forced
+    {
+        return off(&format!("tried on a small pool, {seen}"));
+    }
+    physical.pager = Some(Pager {
+        pool: slice.pool.clone(),
+        view: (base, len),
+        let_go: give_back::LetGo::default(),
+    });
+    let spawned = std::thread::Builder::new()
+        .name("pool give-back".into())
+        .spawn(move || give_back_loop(asked.grace_ms));
+    if let Err(error) = spawned {
+        physical.pager = None;
+        return off(&format!("no thread to give them back: {error}"));
+    }
+    GIVE_BACK.store(GIVE_BACK_ON, Ordering::Relaxed);
+    give_back::started();
+    tracing::info!(
+        "streamed memory: pages the title's pager lets go are given back to the system {} s later, as holes in the pool's file (BAREMETAL_STREAM_GIVE_BACK; 0 = they stay); pool of {} MiB; tried on a small pool: {}",
+        asked.grace_ms / 1000,
+        len >> 20,
+        match &tried {
+            Ok(seen) | Err(seen) => seen.as_str(),
+        },
+    );
+    true
+}
+
+/// Pages that lost an address and are left with one: (the page's key in `shown`, the address left, the
+/// address gone). Those of the pager's pool whose address left is the pool's own view have been let go.
+#[cfg(target_vendor = "apple")]
+fn let_go(physical: &mut Physical, left: &[((usize, usize), usize, usize)]) {
+    if !pager_found(physical) {
+        return;
+    }
+    let Some(pager) = physical.pager.as_mut() else {
+        return;
+    };
+    let (pool, now) = (Arc::as_ptr(&pager.pool) as usize, super::stream_give_back::now_ms());
+    for &((of, index), only, gone) in left {
+        if of == pool && pager.in_view(only) && !pager.in_view(gone) {
+            pager.let_go.let_go(index, now);
+        }
+    }
+    super::stream_give_back::waiting(pager.let_go.len());
+}
+
+/// What a pass of [`give_back_due`] found.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Nothing more is due now.
+    Idle,
+    /// More is due; the page table was let go of for the title's own calls.
+    More,
+    /// Giving back is off for the rest of the run.
+    Off,
+}
+
+/// Gives back pages of the pager's pool that were let go at least `grace_ms` ago and that still nothing
+/// but the pool's own view shows, for at most [`GIVE_BACK_HOLD`] with the page table locked: a page the
+/// title maps, or a storage read writes, waits for the hole to be done and gets a zeroed page.
+#[cfg(target_vendor = "apple")]
+fn give_back_due(grace_ms: u64) -> Pass {
+    use super::stream_give_back as give_back;
+    /// Calls this slow are counted; after [`SLOW_MOST`] of them giving back stops for the run.
+    const SLOW: std::time::Duration = std::time::Duration::from_millis(250);
+    const SLOW_MOST: u64 = 3;
+    const FAILED_MOST: u64 = 8;
+    static SLOW_CALLS: AtomicU64 = AtomicU64::new(0);
+    static FAILED_RUNNING: AtomicU64 = AtomicU64::new(0);
+    let began = std::time::Instant::now();
+    let mut guard = physical();
+    let Physical { shown, pager, .. } = &mut *guard;
+    let Some(pager) = pager.as_mut() else {
+        return Pass::Off;
+    };
+    let pool = Arc::as_ptr(&pager.pool) as usize;
+    // Nothing has waited long enough while the run is younger than the wait.
+    let Some(until) = give_back::now_ms().checked_sub(grace_ms) else {
+        return Pass::Idle;
+    };
+    let runs = pager.let_go.due(until, GIVE_BACK_RUNS, GIVE_BACK_RUN_PAGES);
+    let mut pass = Pass::Idle;
+    for (i, &(first, n)) in runs.iter().enumerate() {
+        if began.elapsed() > GIVE_BACK_HOLD {
+            pass = Pass::More;
+            break;
+        }
+        pass = if i + 1 == GIVE_BACK_RUNS { Pass::More } else { Pass::Idle };
+        // Kept true by `record` and `runs`; a page that something shows after all keeps its bytes.
+        let free = (first..first + n).all(|index| {
+            shown
+                .get(&(pool, index))
+                .is_some_and(|a| matches!(a.as_slice(), [only] if pager.in_view(*only)))
+        });
+        pager.let_go.done(first, n);
+        if !free {
+            continue;
+        }
+        let call = std::time::Instant::now();
+        let result = pager.pool.pool.give_back(first * PAGE, n * PAGE);
+        let took = call.elapsed();
+        let sampled = CALLS_SAMPLED.fetch_add(1, Ordering::Relaxed) < give_back::SAMPLED;
+        let kept = (sampled && result.is_ok())
+            .then(|| mem::touched(pager.pool.info.base + first * PAGE, n * PAGE).map(|t| t.resident))
+            .flatten();
+        give_back::gave(n, took.as_micros() as u64, result.is_ok(), kept);
+        match result {
+            Ok(()) => FAILED_RUNNING.store(0, Ordering::Relaxed),
+            Err(error) => {
+                if FAILED_RUNNING.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_MOST {
+                    tracing::warn!(
+                        %error,
+                        "streamed memory: giving pages back failed {FAILED_MOST} times in a row; they stay in memory from here on"
+                    );
+                    pass = Pass::Off;
+                    break;
+                }
+            }
+        }
+        if took > SLOW && SLOW_CALLS.fetch_add(1, Ordering::Relaxed) + 1 >= SLOW_MOST {
+            tracing::warn!(
+                ms = took.as_millis() as u64,
+                mib = (n * PAGE) >> 20,
+                "streamed memory: giving pages back held the title's page table this long for the third time; they stay in memory from here on (BAREMETAL_STREAM_GIVE_BACK)"
+            );
+            pass = Pass::Off;
+            break;
+        }
+    }
+    give_back::waiting(pager.let_go.len());
+    if pass == Pass::Off {
+        GIVE_BACK.store(GIVE_BACK_OFF, Ordering::Relaxed);
+        guard.pager = None;
+    }
+    pass
+}
+
+/// How long one pass keeps the page table, how many holes it makes at most and how long one is (64 MiB).
+#[cfg(target_vendor = "apple")]
+const GIVE_BACK_HOLD: std::time::Duration = std::time::Duration::from_millis(20);
+#[cfg(target_vendor = "apple")]
+const GIVE_BACK_RUNS: usize = 256;
+#[cfg(target_vendor = "apple")]
+const GIVE_BACK_RUN_PAGES: usize = 1024;
+#[cfg(target_vendor = "apple")]
+static CALLS_SAMPLED: AtomicU64 = AtomicU64::new(0);
+
+/// The thread that gives pages back: four passes a second, more while pages are due.
+#[cfg(target_vendor = "apple")]
+fn give_back_loop(grace_ms: u64) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        loop {
+            match give_back_due(grace_ms) {
+                Pass::Idle => break,
+                Pass::More => std::thread::sleep(std::time::Duration::from_millis(2)),
+                Pass::Off => return,
+            }
+        }
+    }
 }
 
 enum Addresses {
@@ -886,7 +1121,8 @@ impl View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let physical = physical();
+    #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+    let mut physical = physical();
     let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
         let slice = physical.pages.get(page)?;
@@ -897,6 +1133,18 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
                 *n += 1;
             }
             _ => runs.push((slice.clone(), 1)),
+        }
+    }
+    // A read the title pointed at pages its pager took from the free ones may land before the
+    // pages are mapped: they are not to be given back (`stream_give_back`).
+    #[cfg(target_vendor = "apple")]
+    if let Some(pager) = physical.pager.as_mut() {
+        for (slice, n) in &runs {
+            if Arc::ptr_eq(&pager.pool, &slice.pool) {
+                for k in 0..*n {
+                    pager.let_go.taken(slice.index + k);
+                }
+            }
         }
     }
     Some(runs)
@@ -1250,6 +1498,16 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
         }
         physical.owners.insert(base, owner);
     }
+    #[cfg(target_vendor = "apple")]
+    if let Some(pager) = physical.pager.as_mut()
+        && Arc::ptr_eq(&pager.pool, &slice.pool)
+        && !pager.in_view(base)
+    {
+        // The pager handed these out again.
+        for k in 0..len / PAGE {
+            pager.let_go.taken(slice.index + k);
+        }
+    }
     for k in 0..len / PAGE {
         let at = base + k * PAGE;
         match physical.shown.entry(slice.key(k)) {
@@ -1324,6 +1582,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let end = base + len;
     // Pinned page numbers whose page went from `shown` (Windows may show it again, `remap`).
     let mut unpinned = Vec::new();
+    // Pages left with one address (`let_go`).
+    #[cfg(target_vendor = "apple")]
+    let mut left = Vec::new();
+    #[cfg(target_vendor = "apple")]
+    let following = GIVE_BACK.load(Ordering::Relaxed) != GIVE_BACK_OFF;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let mut preceding = physical
@@ -1345,12 +1608,17 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // A Mach mapping is cut where the range is.
         let (from, to) = (at.max(base), (at + size).min(end));
         for k in (from - at) / PAGE..(to - at) / PAGE {
-            if let Entry::Occupied(mut entry) = physical.shown.entry(slice.key(k))
-                && entry.get_mut().remove(at + k * PAGE)
-            {
-                entry.remove();
-                if physical.pinned.contains_key(&slice.key(k)) {
-                    unpinned.push(slice.key(k));
+            if let Entry::Occupied(mut entry) = physical.shown.entry(slice.key(k)) {
+                if entry.get_mut().remove(at + k * PAGE) {
+                    entry.remove();
+                    if physical.pinned.contains_key(&slice.key(k)) {
+                        unpinned.push(slice.key(k));
+                    }
+                } else {
+                    #[cfg(target_vendor = "apple")]
+                    if following && let [only] = entry.get().as_slice() {
+                        left.push((slice.key(k), *only, at + k * PAGE));
+                    }
                 }
             }
         }
@@ -1383,6 +1651,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         {
             physical.free.insert(number);
         }
+    }
+    #[cfg(target_vendor = "apple")]
+    if !left.is_empty() {
+        let_go(physical, &left);
     }
 }
 
@@ -2250,6 +2522,75 @@ mod tests {
         assert_eq!(trips("a view over another"), [(second, first)]);
         assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn pages_the_pager_lets_go_are_given_back() {
+        let tmp = std::env::temp_dir();
+        // A pool as the title's pager makes it: a file here, all its pages in one view.
+        let file = PagePool::new_file_backed(8 * PAGE, &tmp).expect("file pool");
+        let info = PoolInfo {
+            id: usize::MAX - 90,
+            base: file.base().expect("mapped") as usize,
+            len: file.len(),
+            memory_entry: Some(file.memory_entry()),
+            file_backed: true,
+        };
+        let pool = Arc::new(Pool {
+            pool: std::mem::ManuallyDrop::new(file),
+            info,
+            owner: None,
+            backs: false,
+        });
+        let pages = physical().number(&pool, 8);
+        let (view, window) = (reserve(8), reserve(8));
+        assert_eq!(XMemMapPhysicalPages(view, 8, pages.as_ptr()), view);
+        physical().pager = Some(Pager {
+            pool: pool.clone(),
+            view: (view as usize, 8 * PAGE),
+            let_go: Default::default(),
+        });
+        GIVE_BACK.store(GIVE_BACK_ON, Ordering::Relaxed);
+        let waiting = || physical().pager.as_ref().map(|p| p.let_go.due(u64::MAX, 64, 64));
+        // Pages 2, 3, 5 and 6 go under the window, as the pager's flush maps them, and are written.
+        assert_eq!(XMemMapPhysicalPages(window, 2, pages[2..].as_ptr()), window);
+        assert!(map_alias(at(window, 4) as u64, at(view, 5) as u64, 2 * PAGE as u64));
+        for k in [0, 1, 4, 5] {
+            // SAFETY: mapped read-write just above.
+            unsafe { at(window, k).cast::<u8>().write(0x44) };
+        }
+        assert_eq!(waiting(), Some(vec![]));
+        // The pager unmaps three of them: those are let go.
+        assert_eq!(XMemMapPhysicalPages(window, 2, std::ptr::null()), window);
+        assert!(map_alias(at(window, 5) as u64, 0, PAGE as u64));
+        assert_eq!(waiting(), Some(vec![(2, 2), (6, 1)]));
+        // One is handed out again and a storage read is pointed at another: both have owners.
+        assert_eq!(XMemMapPhysicalPages(at(window, 7), 1, pages[3..].as_ptr()), at(window, 7));
+        assert!(write_physical(&pages[6..7], 0, &[9]));
+        assert_eq!(waiting(), Some(vec![(2, 1)]));
+        // The last is given back, but not before it has waited.
+        assert!(give_back_due(u64::MAX) == Pass::Idle);
+        assert_eq!(waiting(), Some(vec![(2, 1)]));
+        assert!(give_back_due(0) == Pass::Idle);
+        assert_eq!(waiting(), Some(vec![]));
+        // It reads as zeros where the file system makes holes; the others kept their bytes.
+        let holes = !matches!(mem::try_give_back(&tmp), Err(seen) if seen.starts_with("the hole"));
+        // SAFETY: the view shows all eight pages read-write; window page 7 was mapped above.
+        unsafe {
+            if holes {
+                assert_eq!(at(view, 2).cast::<u8>().read(), 0);
+            }
+            assert_eq!(at(view, 3).cast::<u8>().read(), 0x44);
+            assert_eq!(at(window, 7).cast::<u8>().read(), 0x44);
+            assert_eq!(at(view, 5).cast::<u8>().read(), 0x44);
+            assert_eq!(at(view, 6).cast::<u8>().read(), 9);
+        }
+        GIVE_BACK.store(GIVE_BACK_OFF, Ordering::Relaxed);
+        physical().pager = None;
+        assert_eq!(XMemMapPhysicalPages(window, 8, std::ptr::null()), window);
+        assert_eq!(XMemMapPhysicalPages(view, 8, std::ptr::null()), view);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 
     #[test]

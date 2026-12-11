@@ -135,6 +135,32 @@ fn title() -> Option<Option<usize>> {
     Some(*TITLE.get_or_init(|| known.then_some(base)))
 }
 
+/// The pager's init and its first bytes (compared before its two words are read), the address of the view
+/// it maps all of its pool's pages in, and the pool's size.
+const PAGER_INIT: usize = 0x1E6_C110;
+const PAGER_INIT_BYTES: [u8; 23] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0x3d,
+    0x99, 0x19, 0xfb, 0x07, 0x00,
+];
+const PAGER_VIEW: usize = 0x71B_FAA8;
+const PAGER_POOL_SIZE: usize = 0x71B_FAC8;
+
+/// The view of its whole pool the title's pager made (address, bytes), read from the title's own words:
+/// `None` before the pager is up, `Some(None)` for another build of the title.
+pub(crate) fn pager_view() -> Option<Option<(usize, usize)>> {
+    let Some(base) = title()? else {
+        return Some(None);
+    };
+    // SAFETY: the known build's mapped image, which reaches past the budget's word and so past these.
+    unsafe {
+        if std::slice::from_raw_parts((base + PAGER_INIT) as *const u8, PAGER_INIT_BYTES.len()) != PAGER_INIT_BYTES {
+            return Some(None);
+        }
+        let (view, size) = (word(base, PAGER_VIEW).read_volatile(), word(base, PAGER_POOL_SIZE).read_volatile());
+        (view != 0 && size != 0).then_some(Some((view as usize, size as usize)))
+    }
+}
+
 /// The title's eight bytes at image offset `at`.
 ///
 /// # Safety

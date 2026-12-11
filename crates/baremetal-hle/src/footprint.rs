@@ -34,7 +34,11 @@
 //! `pack_cache` the packed-data reader's. `stream_used`, `stream_budget` and `stream_peak` are
 //! the title's own count of its pool of streamed textures and geometry, its budget
 //! (`BAREMETAL_STREAM_BUDGET_MIB`) and the use's peak; `stream_starved` says it refused a request
-//! for the budget since its last frame. A line that counted the pools' pages is
+//! for the budget since its last frame. `stream_given_back` is the MiB of that pool given back to
+//! the system after the title's pager let them go (`BAREMETAL_STREAM_GIVE_BACK`), `stream_let_go`
+//! those waiting their turn, `give_back_calls`, `give_back_failed` and `give_back_ms` the calls
+//! and their time, `give_back_kept` the MiB of the first 64 calls still in memory right after
+//! (all -1 while nothing is given back). A line that counted the pools' pages is
 //! preceded by `footprint: pools of 64 MiB and more`: each pool's MiB in memory of its size. Every sixth line is followed by `footprint: heap`
 //! lines: those blocks by size, and the places that hold the most (`heap_watch`).
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
@@ -202,6 +206,9 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
     if let Some(([used, budget, _], starved)) = stream {
         crate::modules::stream_budget::note_starved(starved, used, budget);
     }
+    // Pages the title's pager let go, given back (`BAREMETAL_STREAM_GIVE_BACK`); -1: none in this run.
+    let back = crate::modules::stream_give_back::figures();
+    let back = |f: fn(&crate::modules::stream_give_back::Figures) -> u64| back.as_ref().map_or(-1, |b| f(b) as i64);
     let (dropped, untouched, written) = xmem_physical::decommit_zeroed();
     let zeroing = if mem::zero_drop_failed() {
         "write (the host's drop did not zero)"
@@ -231,6 +238,12 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         stream_budget,
         stream_peak,
         stream_starved,
+        stream_given_back = back(|b| b.given_mib),
+        stream_let_go = back(|b| b.waiting_mib),
+        give_back_calls = back(|b| b.calls),
+        give_back_failed = back(|b| b.failed),
+        give_back_ms = back(|b| b.ms),
+        give_back_kept = back(|b| b.kept_mib),
         dstorage_running = running,
         dstorage_staged_kib = staged >> 10,
         decommit_dropped = dropped >> 20,
