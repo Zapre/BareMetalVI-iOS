@@ -305,6 +305,54 @@ fn several_console_waves_if_convert_acyclic_divergent_flow() {
     assert!(l.predicated && l.uniform_barriers);
 }
 
+/// A branch on a scalar the program loads is voted on by the group. The console loads a scalar
+/// once for a wave; the host's threads each load it, and where the memory changes under the
+/// dispatch they can read different values and leave the branch apart. The exchange behind it
+/// is a group barrier, which then waits for ever for the threads that went the other way (a
+/// phone's GPU never finished a command buffer of one culling program). A branch on a program
+/// input (here the table's address) is the same in every thread and gets no vote.
+#[test]
+fn a_branch_on_a_loaded_scalar_is_voted_on_by_the_group() {
+    let exchange = [
+        0x7E04_0281, // v2 = 1
+        0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0xBF88_0003, // skip readlane and move
+        0xD760_0009,
+        0x0001_5100, // readlane s9, v0, 40
+        0x7E04_0209, // v2 = s9
+        0x88FE_0A7E, // restore EXEC
+    ];
+    let body = |compare: u32| {
+        let mut body = vec![
+            0xF420_0382,
+            0xFA00_0000, // s_buffer_load_dword s14, s[4:7], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            compare,
+            0xBF85_0008, // s_cbranch_scc1 past the exchange
+        ];
+        body.extend(exchange);
+        body
+    };
+    // s_cmp_eq_u32 s14, 0 (the loaded scalar) and s_cmp_eq_u32 s2, 0 (the table's address).
+    let loaded = lower_body(&body(0xBF06_800E), 64, true).unwrap();
+    let input = lower_body(&body(0xBF06_8002), 64, true).unwrap();
+    assert!(loaded.console_flow && input.console_flow);
+    // One vote: a slot store between two group barriers.
+    assert_eq!(loaded.barriers, input.barriers + 2, "{} and {}", loaded.barriers, input.barriers);
+    // Lockstep on the split wave stands on the same thing and votes the same way.
+    let lockstep = |compare: u32| {
+        let native = body_native(&body(compare), 64, 512);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let p = super::lockstep::branches(&p);
+        let st = structure::lockstep(&p).unwrap();
+        lower_structured(&native, &p, &st, super::Options { wave32_host: true, ..Default::default() }).unwrap()
+    };
+    let (loaded, input) = (lockstep(0xBF06_800E), lockstep(0xBF06_8002));
+    assert!(!loaded.console_flow && !input.console_flow);
+    assert_eq!(loaded.barriers, input.barriers + 2, "{} and {}", loaded.barriers, input.barriers);
+}
+
 #[test]
 fn title_memory_with_lds_does_not_enter_console_flow() {
     let branch = [

@@ -18908,6 +18908,7 @@ impl<'a> Lower<'a> {
                         (c, taken, not_taken)
                     }
                 }};
+                let cond = self.lockstep_vote(when, cond);
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];

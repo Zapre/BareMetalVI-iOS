@@ -71,7 +71,12 @@ impl Lower<'_> {
         let (any, set) = match name {
             "s_cbranch_scc0" | "s_cbranch_scc1" => {
                 let v = inst.read(Reg::Scc).ok_or("a branch's SCC")?;
-                let scc = self.scc_bit(v)?;
+                // A scalar's own bit, not a mask's (which the halves have already joined).
+                let own = matches!(self.vals.get(&v), Some(&Val::Bit(_)));
+                let mut scc = self.scc_bit(v)?;
+                if own && self.one_split_wave() && self.read_from_memory(v) {
+                    scc = self.group_vote(self.cur, scc, None).0;
+                }
                 (scc, name == "s_cbranch_scc1")
             }
             "s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_execz" | "s_cbranch_execnz" => {
@@ -97,6 +102,68 @@ impl Lower<'_> {
             let t = self.s.m.bool(true);
             self.s.m.bin(c, Bin::Xor, any, t)
         })
+    }
+
+    /// Whether scalar `v` is computed from something read from memory (a scalar or vector load,
+    /// an atomic, LDS, an image): what the threads of a group can see differently.
+    ///
+    /// The console runs a scalar instruction once for a wave, so a wave has one value of a
+    /// scalar load and one way through a branch on it. The host runs it in every thread, and
+    /// the threads of a group do not read at the same moment: where the memory changes under a
+    /// dispatch (the title rewrites constants the GPU still reads, or the host a heap entry),
+    /// they can read different values and leave such a branch apart. Console flow stands on
+    /// every thread following the wave's branches, because its exchanges are group barriers:
+    /// a thread that waits at one for threads that went the other way waits for ever, and the
+    /// command buffer never ends (a phone's GPU at the world's first frame: one culling
+    /// program, three branches on a flags word and a count it loads, 38 barriers behind them).
+    /// So the group votes on such a branch ([`Lower::group_vote`]): every thread goes the way
+    /// the first lanes of the two halves went. What comes from the program's inputs alone
+    /// (root constants) is the same in every thread and needs no vote.
+    pub(super) fn read_from_memory(&self, v: Value) -> bool {
+        let (mut seen, mut todo) = (HashSet::new(), vec![v]);
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Some(&b) = self.def_block.get(&v) else { continue };
+            let block = &self.x.p.blocks[b];
+            if let Some(phi) = block.phis.iter().find(|p| p.value == v) {
+                todo.extend(&phi.args);
+                continue;
+            }
+            let Some(inst) = block.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else { continue };
+            let name = inst.name();
+            if name.contains("load") || name.contains("atomic") || name.starts_with("ds_") || name.starts_with("image_") {
+                return true;
+            }
+            todo.extend(inst.reads.iter().map(|r| r.1));
+        }
+        false
+    }
+
+    /// Whether the group is one console wave run as two host halves: where a branch is the whole
+    /// group's. In a group of several waves each wave has its own scalars and its own way, and
+    /// the forms that run those (`synchronized.rs`, `predicate.rs`) bring every thread to every
+    /// exchange whatever a wave's scalars are.
+    fn one_split_wave(&self) -> bool {
+        self.halves && self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 64)
+    }
+
+    /// Lockstep on a wave the host splits stands on the same thing as console flow (every
+    /// thread takes every branch alike, or a group barrier waits for ever): the group votes on
+    /// a branch whose condition has a scalar read from memory in it ([`Self::read_from_memory`]).
+    pub(super) fn lockstep_vote(&mut self, when: Bool, cond: V) -> V {
+        if !(self.x.st.lockstep && self.one_split_wave()) {
+            return cond;
+        }
+        let loaded = self
+            .x
+            .st
+            .bools
+            .support(when)
+            .into_iter()
+            .any(|atom| matches!(atom, Atom::Uniform(v) if self.read_from_memory(v)));
+        if loaded { self.group_vote(self.cur, cond, None).0 } else { cond }
     }
 
     /// Console flow: an SCC value as a bit. A mask operation's SCC (result
