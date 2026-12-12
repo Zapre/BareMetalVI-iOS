@@ -31,6 +31,9 @@ mod host;
 /// Starting a title as a library call (an app that owns the process: the iPhone app).
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub mod launch;
+/// A job the job runner calls through 0x100000000: skipped, and the stores into its memory logged.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub mod bad_job;
 /// What the guest held when it dispatched to an address that is no code.
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub mod bad_target;

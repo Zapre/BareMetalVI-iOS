@@ -245,7 +245,7 @@ fn place(images: &[(u64, u64, String)], address: u64) -> (String, Option<(String
 unsafe extern "C" fn unresolved(cpu: *mut baremetal_rt::Cpu, target: u64) {
     use std::io::Write;
     static WRITING: Mutex<()> = Mutex::new(());
-    let message = {
+    let (message, from) = {
         let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         // Not guest [rsp]: after a jump (a switch case) that is a local, not a return address.
@@ -272,8 +272,14 @@ unsafe extern "C" fn unresolved(cpu: *mut baremetal_rt::Cpu, target: u64) {
                 Err(e) => tracing::error!(file = %lift.seeds.display(), error = %e, "boot: cannot note the seed"),
             }
         }
-        message
+        (message, from)
     };
+    // `BAREMETAL_WATCH_BAD_JOB`: the job runner calling a job whose function reads 0x100000000 skips the job,
+    // and the stores into its memory are logged; the run goes on.
+    // SAFETY: as above.
+    if !cpu.is_null() && crate::bad_job::skip(unsafe { &mut *cpu }, target, &from) {
+        return;
+    }
     crate::footprint::milestone("missing lifted function");
     outcome().set(Err(message));
     loop {
