@@ -313,7 +313,7 @@ pub fn view(kind: &'static str, at: usize, len: usize, title: u64) {
     if let Some(span) = span()
         && can_store(kind)
     {
-        span_view(&span, kind, title, len as u64);
+        span_view(&span, kind, title, len as u64, at);
     }
     touches(kind, at, len, &format_args!("title address {title:#x}"));
 }
@@ -336,7 +336,7 @@ pub fn view(kind: &'static str, at: usize, len: usize, title: u64) {
 //
 // The bytes of value writes (one-byte fills: the lists' bottom-of-pipe writes, as the title's
 // sync slots get theirs) are counted, not logged. Not seen: a shader's store past its view's
-// end, and a view of a second mapping of the same memory.
+// end. A view under a second mapping of the span's pages is found by its pages.
 
 /// `BAREMETAL_TRACE_GPU_WRITES_SPAN`: title addresses `[start, start + len)` and the lines to
 /// print at most.
@@ -444,11 +444,29 @@ impl SpanLog {
             let from = at64.max(span.start);
             return Some((from, at64.saturating_add(len64).min(span.end()) - from));
         }
+        self.piece_of(at, len)
+    }
+
+    /// The span's title addresses that pool address range `[at, at + len)` holds, through the
+    /// span's pieces.
+    fn piece_of(&self, at: usize, len: usize) -> Option<(u64, u64)> {
         let end = at.saturating_add(len.max(1));
         self.pieces.iter().find(|&&(_, n, pool)| pool < end && at < pool + n).map(|&(title, n, pool)| {
             let (from, to) = (at.max(pool), end.min(pool + n));
             (title + (from - pool) as u64, (to - from) as u64)
         })
+    }
+
+    /// The line for a view a shader can store through, at title address `title` and `pool_at` in
+    /// its pool's own mapping: in the span by its title address, or by its pages, which the span
+    /// shares under another title address (memory mapped twice, or taken back by the title under
+    /// a new address while a view of the old one still stands).
+    fn view_line(&mut self, span: &Span, kind: &'static str, title: u64, len: u64, pool_at: usize, now: f64) -> Option<String> {
+        if span.overlaps(title, len) {
+            return self.line(span, kind, title, len, &"", now);
+        }
+        let (at, n) = self.piece_of(pool_at, len as usize)?;
+        self.line(span, kind, at, n, &format_args!(" (through another mapping: the view is at title {title:#x})"), now)
     }
 
     /// The line for a store into the span, if it is new and lines are left.
@@ -528,11 +546,10 @@ pub fn span_page_table(name: &str) {
     }));
 }
 
-/// A view a shader can store through, at title address `title`.
-fn span_view(span: &Span, kind: &'static str, title: u64, len: u64) {
-    if span.overlaps(title, len) {
-        say(with_span_log(|l| l.line(span, kind, title, len, &"", now())));
-    }
+/// A view a shader can store through, at title address `title` and `pool_at` in its pool's own
+/// mapping.
+fn span_view(span: &Span, kind: &'static str, title: u64, len: u64, pool_at: usize) {
+    say(with_span_log(|l| l.view_line(span, kind, title, len, pool_at, now())));
 }
 
 /// A store of `len` bytes at `at` (this process's address) when its command buffer is encoded.
@@ -726,6 +743,26 @@ mod tests {
         let last = log.line(&span, "a fill", 0x1100, 16, &"", 3.0).expect("another pipeline");
         assert!(last.ends_with("(the last line of this trace)"), "{last}");
         assert!(log.line(&span, "a copy from a buffer", 0x1200, 4, &"", 4.0).is_none(), "no lines left");
+    }
+
+    /// A view over the span's own pages under another title address is a store into the span:
+    /// the pages are found through the span's pieces, not by the view's title address.
+    #[test]
+    fn a_view_of_the_spans_pages_under_another_address_is_said() {
+        let span = Span { start: 0x70_0000_0000, len: 0x2_0000, most: 8 };
+        let mut log = SpanLog {
+            pieces: vec![(0x70_0000_0000, 0x1_0000, 0x1_0000_0000), (0x70_0001_0000, 0x1_0000, 0x2_0000_0000)],
+            ..SpanLog::default()
+        };
+        let kind = "a buffer view shaders can store through (unordered access)";
+        // By title address, as before.
+        let own = log.view_line(&span, kind, 0x70_0000_0100, 0x20, 0x1_0000_0100, 1.0).expect("in the span");
+        assert!(!own.contains("another mapping"), "{own}");
+        // Another title address over the span's second piece.
+        let other = log.view_line(&span, kind, 0x79_1000_0300, 0x300, 0x2_0000_0300, 2.0).expect("its pages are the span's");
+        assert!(other.contains("at title 0x700001030") && other.contains("through another mapping: the view is at title 0x7910000300"), "{other}");
+        // Neither its title address nor its pages.
+        assert!(log.view_line(&span, kind, 0x79_1000_0300, 0x300, 0x3_0000_0300, 3.0).is_none());
     }
 
     #[test]
