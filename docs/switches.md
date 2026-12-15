@@ -113,13 +113,13 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_OWNERS` | bool | off | set | diagnostic | Keeps the owners of physical-page views and logs when two owners come to share pages |
 | `BAREMETAL_TRACE_RESUME` | bool | off | set | diagnostic | Prints rip, return address and rsp each time an exception resumes at an unwound context |
 | `BAREMETAL_WASAPI_WAV` | string | unset | value | diagnostic | Path of a float WAV file that records all audio the title sends to the audio device |
-| `BAREMETAL_WATCH_BAD_JOB` | int | off | value | diagnostic | Non-zero: a job the job runner calls through 0x100000000 is skipped and reported, the run goes on; 1 to 600 (once seconds) |
-| `BAREMETAL_WATCH_CHANGES` | list | unset | value | diagnostic | Title memory read every 1 ms, each change logged with the threads that ran: &lt;address or image+offset&gt;:&lt;len&gt;[:&lt;first N&gt;],... |
+| `BAREMETAL_WATCH_BAD_JOB` | int | off | value | diagnostic | 1 to 600 (once seconds): a job the job runner calls through 0x100000000 is skipped and reported; the run goes on |
+| `BAREMETAL_WATCH_CHANGES` | list | unset | value | diagnostic | Comma list &lt;address\|image+offset&gt;:&lt;len&gt;[:&lt;first N&gt;]: read every 1 ms, each change logged with the threads that ran |
 | `BAREMETAL_WATCH_HANDLE` | int | unset | value | diagnostic | Hex handle (0x optional) whose waits and releases are logged with the caller chain; 0 or junk is none (needs `BAREMETAL_TRACE_HANDLES`) |
 | `BAREMETAL_WATCH_IMAGE_POINTERS` | int | off | value | diagnostic | Seconds between scans of the title's data for pointers into its image; one whose low half is zeroed is logged |
-| `BAREMETAL_WATCH_RECORDS` | list | unset | value | diagnostic | Spans scanned, resident pages only, for new {0x100000000, x&lt;&lt;32\|1} records: &lt;address or image+offset&gt;:&lt;len&gt;[@&lt;MiB/s&gt;],... |
+| `BAREMETAL_WATCH_RECORDS` | list | unset | value | diagnostic | Comma list &lt;address\|image+offset&gt;:&lt;len&gt;[@&lt;MiB/s&gt;]: resident pages scanned for new {0x100000000, x&lt;&lt;32\|1} records |
 | `BAREMETAL_WATCH_WORDS` | list | unset | value | diagnostic | Title words logged every 5 s: &lt;address or image+offset&gt;[*][:&lt;qwords&gt;],...; * logs the words a pointer there points to |
-| `BAREMETAL_WATCH_WRITES` | list | unset | value | diagnostic | Stores into title memory no pool backs logged from boot: &lt;address or image+offset&gt;:&lt;len&gt;[:&lt;first N&gt;],...; then by new code only |
+| `BAREMETAL_WATCH_WRITES` | list | unset | value | diagnostic | Stores into title memory no pool backs, logged from boot: &lt;address\|image+offset&gt;:&lt;len&gt;[:&lt;first N&gt;],...; then new code |
 | `BAREMETAL_XMA_DUMP` | string | unset | value | diagnostic | Directory where the context words and input buffer of the first 32 enabled XMA voices are saved |
 
 ## GPU host (`baremetal-gpu`) (218)
