@@ -229,6 +229,8 @@ mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
 #[cfg(test)]
 mod container_tests;
+#[cfg(test)]
+mod limit_exit_tests;
 pub mod graphics;
 mod ordered;
 mod mesh;

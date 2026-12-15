@@ -185,7 +185,7 @@ pub(crate) struct Lowered {
     /// (`Lower::stopped_lanes_pass_barriers`).
     #[cfg(test)]
     pub stopped_passes: Vec<u32>,
-    /// Mesh loops whose stopped lanes leave through the loop's own exit instead.
+    /// Loops (mesh, and compute with group barriers) whose stopped lanes leave through the loop's own exit instead.
     #[cfg(test)]
     pub stopped_exits: u32,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
@@ -19153,7 +19153,12 @@ impl<'a> Lower<'a> {
     /// In a mesh program, a lane a loop stopped at [`LOOP_LIMIT`] leaves the loop through the
     /// loop's own exit and goes on with the rest of the program, as if the loop had ended
     /// there; where the loop has no such exit, it passes as many group barriers as the rest of
-    /// its group still passes from that loop on, then returns.
+    /// its group still passes from that loop on, then returns. In a compute program whose group
+    /// meets at barriers, the first of these: a lane, or a whole wave, that returned at the limit
+    /// left the others at the next barrier for good, and the GPU silently stopped. The title's
+    /// exposure analysis (e622b718b6d9b057, first bound at the frame build 0210 stood at) runs a
+    /// loop over the histogram in its group's first wave only, whose limit branch returned past
+    /// the barriers the three other waves wait at.
     ///
     /// A path to the return that skips the group's barriers breaks the group in two ways, even
     /// if no lane ever takes it. A lane that returned at the limit left its group waiting at
@@ -19175,10 +19180,11 @@ impl<'a> Lower<'a> {
     /// ([`super::bitcode::Module::calls_to_end`]); elsewhere the lane returns.
     fn stopped_lanes_pass_barriers(&mut self) {
         let Some(abort) = self.abort else { return };
-        if self.s.mesh.is_none() || self.s.pixel || self.rect_pass.is_some() {
+        const BARRIER: &str = "dx.op.barrier";
+        let mesh = self.s.mesh.is_some();
+        if self.s.pixel || self.rect_pass.is_some() || !mesh && !self.s.m.declares(BARRIER) {
             return;
         }
-        const BARRIER: &str = "dx.op.barrier";
         for latch in self.s.m.branching_to(abort) {
             let Some(&header) = self.s.m.successors(latch).iter().find(|&&s| s != abort) else { continue };
             if let [test] = self.s.m.branching_to(latch)[..]
@@ -19198,6 +19204,10 @@ impl<'a> Lower<'a> {
                     self.stopped_exits += 1;
                     continue;
                 }
+            }
+            // The barrier pass writes mesh first-lane exchange slots: mesh programs only.
+            if !mesh {
+                continue;
             }
             let Some(n) = self.s.m.calls_to_end(header, abort, BARRIER).filter(|&n| n > 0) else { continue };
             let pass = self.s.m.new_block();

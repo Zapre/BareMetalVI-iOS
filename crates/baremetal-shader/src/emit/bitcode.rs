@@ -576,6 +576,11 @@ impl Module {
     }
 
     /// Calls in `block`'s body to the function named `name`.
+    /// Whether the module calls `name` anywhere (has declared it).
+    pub fn declares(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
+    }
+
     pub fn calls_in(&self, block: usize, name: &str) -> u32 {
         let Some(&f) = self.func_ids.get(name) else { return 0 };
         self.blocks[block]
