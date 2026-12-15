@@ -7238,7 +7238,60 @@ impl<'a> Lower<'a> {
             &[flat, z, z, z],
         );
         self.end_guarded(at, &[]);
+        self.mesh_vertex_defaults(mesh);
         Ok(())
+    }
+
+    /// A mesh program that exports clip or cull distances: each lane first gives its vertex a
+    /// position of (0, 0, 0, 1) and distances of 0, which the program's own exports overwrite.
+    /// The counts are the declared maxima ([`Self::mesh_prologue`]), so a group whose own counts
+    /// are 0 or past its maxima (the console then allocates one vertex and one primitive, writes
+    /// no vertex and exports a null primitive) left every primitive culled onto vertex 0, which
+    /// nothing wrote: the clipper read whatever that output memory held as its position and its
+    /// distances. Mesh draws hung the phone's GPU within a second of their command buffer only in
+    /// programs that export clip distances (builds 1022 and 2023: df4b2c7798c14c90,
+    /// a6a6702e5c2a8ba9, adb3ace598f95ee2, 84f26a52a0d16172; the last two have no loop), and only
+    /// in some frames. Not proven to be the cause; defined vertices are right either way. Other
+    /// mesh programs are left as they were, so their translations stay the same.
+    fn mesh_vertex_defaults(&mut self, mesh: super::shader::Mesh) {
+        if !self.s.outputs.iter().any(|o| matches!(o.kind, 6 | 7)) {
+            return;
+        }
+        let stores: Vec<(usize, u8, u32)> = self
+            .s
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| matches!(o.kind, 3 | 6 | 7) && o.comp == 9)
+            .flat_map(|(id, o)| {
+                let position = o.kind == 3;
+                (0..o.cols).map(move |col| (id, col, if position && col == 3 { 1.0f32 } else { 0.0 }.to_bits()))
+            })
+            .collect();
+        // Always in a block of their own: Apple's converter gathers the stores of one output in a
+        // block into a vector at the first of them, so the program's own stores of the position
+        // after these in one block would have their values used before they were made.
+        let e = self.s.entry;
+        let most = self.s.m.i32(mesh.max_vertices);
+        let (guard, slot) = match self.split_vertex() {
+            Some((own, slot)) => {
+                let inside = self.s.m.cmp(e, pred::IULT, slot, most);
+                (self.s.m.bin(e, Bin::And, own, inside), slot)
+            }
+            None => {
+                let flat = self.mesh_thread();
+                (self.s.m.cmp(e, pred::IULT, flat, most), flat)
+            }
+        };
+        let values: Vec<V> = stores.iter().map(|&(_, _, bits)| self.s.m.f32(bits)).collect();
+        let at = self.begin_guarded(Some(guard));
+        let void = self.s.t.void;
+        for (&(id, col, _), x) in stores.iter().zip(values) {
+            let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), x, slot];
+            self.s.op(self.cur, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            self.s.outputs[id].usage |= 1 << col;
+        }
+        self.end_guarded(at, &[]);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and

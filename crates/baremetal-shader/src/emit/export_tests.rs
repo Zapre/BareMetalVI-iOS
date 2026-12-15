@@ -122,6 +122,40 @@ fn a_mesh_primitive_with_a_corner_past_the_vertices_is_culled_when_asked() {
     assert!(bounded.dxil.len() > plain.dxil.len());
 }
 
+/// A mesh program that exports clip distances first gives every vertex a position of
+/// (0, 0, 0, 1) and distances of 0, in a block of its own, before its own exports: a group whose
+/// counts are 0 writes no vertex, and its primitives are all culled onto vertex 0, which then
+/// held whatever the output memory did. A program without clip or cull distances is unchanged.
+#[test]
+fn a_mesh_program_with_clip_distances_gives_every_vertex_defined_values_first() {
+    let words = [
+        0x7E0E_02F2u32, // v_mov_b32 v7, 1.0
+        0x7E12_02FF,
+        0x0020_0400, // v_mov_b32 v9, 0x200400 (corners 0, 1, 2)
+        0xF800_0941,
+        0x0000_0009, // exp prim v9, off, off, off done
+        0xF800_08CF,
+        0x0707_0707, // exp pos0 v7, v7, v7, v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let io = || {
+        StageIo::Ms(MeshIo { outputs: vec![], clip_cntl: 0x0040_000F, threads: 32, max_vertices: 32, max_primitives: 32, topology: 2, lds_bytes: 0 })
+    };
+    let position = || element("SV_Position", 0, 3, 0, 4, false);
+    let clip = element("SV_ClipDistance", 0, 6, 1, 4, false);
+    let with = lowered(HwStage::Ms, io(), &words, vec![position(), clip], vec![]).unwrap();
+    let without = lowered(HwStage::Ms, io(), &words, vec![position()], vec![]).unwrap();
+    // Four position values and four distances first, then the program's four; `check` holds
+    // that no stored value is made after the first store of its element in its block.
+    assert_eq!(check(&with, "storeVertexOutput"), (12, 4));
+    assert_eq!(check(&without, "storeVertexOutput"), (4, 4), "no defaults without distances");
+    let stores: Vec<_> = with.output_stores.iter().filter(|s| s.name.starts_with("dx.op.storeVertexOutput.")).collect();
+    assert!(stores[..8].iter().all(|s| s.args[3].1.is_none()), "the defaults are constants");
+    assert!(stores[..8].iter().all(|s| s.block == stores[0].block), "the defaults share one block");
+    assert!(stores[8..].iter().all(|s| s.block != stores[0].block), "the program's stores are not in it");
+    assert!(stores.iter().all(|s| s.args[4] == stores[0].args[4]), "each lane stores its own vertex");
+}
+
 /// The stores named `dx.op.<name>.*`, checked: per block and output element, no stored value is
 /// made after the first store. Returns how many stores there are and how many of them store a
 /// value an instruction made (a constant has no place to be late at).
