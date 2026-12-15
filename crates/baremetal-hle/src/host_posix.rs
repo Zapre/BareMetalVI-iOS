@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
 use baremetal_gpu::clock;
@@ -118,7 +118,128 @@ pub extern "system" fn GetTickCount() -> u32 {
 pub extern "system" fn Sleep(ms: u32) {
     // Noted for the stall report (a thread that polls with Sleep shows as sleeping); never progress.
     let _note = (ms != 0).then(|| baremetal_core::progress::waiting(&"Sleep", u64::from(ms), 0));
-    sleep_with(ms, std::thread::yield_now, thread::sleep);
+    sleep_with(ms, yield_now, thread::sleep);
+}
+
+/// Yields after 128 yields in a row this tight a loop (each within this long of the last).
+const TIGHT_YIELD: Duration = Duration::from_micros(200);
+const TIGHT_STREAK: u32 = 128;
+
+/// A thread's run of yields (`Sleep(0)`, `SwitchToThread`) in a tight loop.
+///
+/// The title waits for its GPU fences in such a loop (title+0x4fb0ad0: `monitorx`, read the
+/// fence's value, `mwaitx` with a timer, `Sleep(0)`, a hang check). On the console `mwaitx`
+/// parks the core until the value is written or the timer runs out; lifted, it does nothing, and
+/// the loop is a `sched_yield` storm on a performance core for as long as the GPU takes (most of
+/// the CPU samples of the 1744 build's 90 s report). Once a thread has yielded
+/// [`TIGHT_STREAK`] times, each within [`TIGHT_YIELD`] of the last, each further yield of that
+/// run naps instead: a fence or a lock released meanwhile is seen at most a nap late.
+#[derive(Default)]
+struct Yields {
+    /// When the last yield of this thread ended.
+    last: Option<Instant>,
+    streak: u32,
+    /// Whether this thread has been told about in the log.
+    noted: bool,
+}
+
+impl Yields {
+    /// What a yield at `now` does: `None` yields, `Some(nap)` sleeps that long.
+    fn next(&mut self, now: Instant, nap: Duration) -> Option<Duration> {
+        let napping = self.streak >= TIGHT_STREAK;
+        let tight = self.last.is_some_and(|last| {
+            now.saturating_duration_since(last) < TIGHT_YIELD + if napping { nap } else { Duration::ZERO }
+        });
+        self.streak = if tight { self.streak.saturating_add(1) } else { 0 };
+        (self.streak >= TIGHT_STREAK && !nap.is_zero()).then_some(nap)
+    }
+}
+
+/// `BAREMETAL_YIELD_NAP_US` read: the nap of a yield in a tight loop. Unset: 250 µs on iOS (two
+/// performance cores to share), else none.
+fn yield_nap(raw: Option<&str>, ios: bool) -> Duration {
+    let us = raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(if ios { 250 } else { 0 });
+    Duration::from_micros(us.min(10_000))
+}
+
+/// `Sleep(0)` and `SwitchToThread`: a yield, or a nap in a tight loop of them ([`Yields`]).
+pub(crate) fn yield_now() {
+    thread_local! {
+        static YIELDS: std::cell::RefCell<Yields> = std::cell::RefCell::new(Yields::default());
+    }
+    static NAP: LazyLock<Duration> = LazyLock::new(|| {
+        yield_nap(
+            baremetal_core::switches::YIELD_NAP_US.var().ok().as_deref(),
+            cfg!(target_os = "ios"),
+        )
+    });
+    let nap = *NAP;
+    let action = YIELDS.with(|y| y.borrow_mut().next(Instant::now(), nap));
+    match action {
+        Some(nap) => {
+            let first = YIELDS.with(|y| !std::mem::replace(&mut y.borrow_mut().noted, true));
+            if first {
+                tracing::info!(
+                    thread = thread::current_id(),
+                    name = std::thread::current().name().unwrap_or("?"),
+                    nap_us = nap.as_micros() as u64,
+                    "a thread yields in a tight loop (Sleep(0) or SwitchToThread): its yields in such a loop nap"
+                );
+            }
+            thread::sleep(nap);
+        }
+        None => std::thread::yield_now(),
+    }
+    YIELDS.with(|y| y.borrow_mut().last = Some(Instant::now()));
+}
+
+#[test]
+fn a_tight_loop_of_yields_naps_after_its_streak() {
+    let nap = Duration::from_micros(250);
+    let mut y = Yields::default();
+    let mut t = Instant::now();
+    let mut naps = 0;
+    for i in 0..200 {
+        let action = y.next(t, nap);
+        if i < TIGHT_STREAK as usize {
+            assert_eq!(action, None, "yield {i} napped");
+        } else {
+            assert_eq!(action, Some(nap), "yield {i} did not nap");
+            naps += 1;
+        }
+        // The yield or the nap took this long, and the loop comes back 2 µs after it ended.
+        t += action.unwrap_or(Duration::from_micros(3));
+        y.last = Some(t);
+        t += Duration::from_micros(2);
+    }
+    assert_eq!(naps, 200 - TIGHT_STREAK as usize);
+    // A pause longer than the loop's beat and a nap starts a new run, which yields again.
+    t += Duration::from_millis(2);
+    assert_eq!(y.next(t, nap), None);
+    // A nap of zero never naps.
+    let mut y = Yields::default();
+    for _ in 0..1000 {
+        assert_eq!(y.next(t, Duration::ZERO), None);
+        y.last = Some(t);
+        t += Duration::from_micros(1);
+    }
+    // Yields far apart never nap.
+    let mut y = Yields::default();
+    for _ in 0..1000 {
+        assert_eq!(y.next(t, nap), None);
+        y.last = Some(t);
+        t += Duration::from_millis(1);
+    }
+}
+
+#[test]
+fn the_yield_nap_switch_parses() {
+    assert_eq!(yield_nap(None, true), Duration::from_micros(250));
+    assert_eq!(yield_nap(None, false), Duration::ZERO);
+    assert_eq!(yield_nap(Some("0"), true), Duration::ZERO);
+    assert_eq!(yield_nap(Some(" 100 "), false), Duration::from_micros(100));
+    assert_eq!(yield_nap(Some("x"), true), Duration::from_micros(250));
+    assert_eq!(yield_nap(Some("99999"), false), Duration::from_millis(10));
 }
 
 fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {

@@ -643,7 +643,7 @@ pub extern "system" fn WakeByAddressAll(address: *mut c_void) {
 // Yielding.
 
 pub extern "system" fn SwitchToThread() -> i32 {
-    std::thread::yield_now();
+    super::yield_now();
     1
 }
 

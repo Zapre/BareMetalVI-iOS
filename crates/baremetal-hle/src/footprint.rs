@@ -44,7 +44,8 @@
 //! lines: those blocks by size, and the places that hold the most (`heap_watch`).
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
 //! zeroed, `BAREMETAL_DECOMMIT_ZERO`). Counting the pools' pages costs a lookup per page
-//! (`pool_scan_ms`); when that passes 200 ms it is done on every fourth line only.
+//! (`pool_scan_ms`); when that passes 200 ms it is done on every fourth line or rarer
+//! (`scan_now`), from a thread below the title's.
 //!
 //! A third line is the phone's memory as a whole, every process and the kernel (MiB):
 //!
@@ -359,10 +360,12 @@ static LAST_SCAN_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_vendor = "apple")]
 static LINES_SINCE_SCAN: AtomicU64 = AtomicU64::new(0);
 
-/// Whether this line counts the pools' pages: always while a count is quick, every fourth line
-/// once one took longer than 200 ms.
+/// Whether this line counts the pools' pages: always while a count is quick; once one took
+/// longer than 200 ms, every fourth line, or rarer for a slower count, so that counting costs
+/// about one in fifty of the five-second lines' time (a count of 810 ms, as world entry's in the
+/// 2314 build, every ninth line).
 fn scan_now(last_ms: u64, lines_since: u64) -> bool {
-    last_ms <= 200 || lines_since >= 3
+    last_ms <= 200 || lines_since + 1 >= last_ms.div_ceil(100).max(4)
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -384,6 +387,9 @@ pub fn start() {
         let spawned = std::thread::Builder::new()
             .name("footprint".into())
             .spawn(move || {
+                // Below the title's threads: a count of the pools' pages can take most of a second.
+                #[cfg(target_vendor = "apple")]
+                baremetal_platform::thread::lower_priority();
                 loop {
                     log(None);
                     std::thread::sleep(std::time::Duration::from_secs(seconds));
@@ -424,8 +430,10 @@ mod tests {
         assert!(scan_now(0, 0));
         assert!(scan_now(200, 0));
         assert!(!scan_now(201, 0));
-        assert!(!scan_now(900, 2));
-        assert!(scan_now(900, 3));
+        assert!(!scan_now(300, 2));
+        assert!(scan_now(300, 3));
+        assert!(!scan_now(900, 7));
+        assert!(scan_now(900, 8));
     }
 
     #[test]

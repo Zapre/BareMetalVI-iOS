@@ -185,6 +185,8 @@ super::switches! {
         "Stores into title memory no pool backs, logged from boot: <address|image+offset>:<len>[:<first N>],...; then new code";
     XMA_DUMP: String = "unset", Hle, Diagnostic, Value,
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
+    YIELD_NAP_US: Int = "250 on iOS, else 0", Hle, Experimental, Value,
+        "Microseconds each Sleep(0)/SwitchToThread naps after 128 yields in a tight loop (the title's fence wait); 0 = yield";
 
     // Gpu
     AMBIENT: Enum = "1, 0 with BVH_BUILDER", Gpu, Stable, Value,
