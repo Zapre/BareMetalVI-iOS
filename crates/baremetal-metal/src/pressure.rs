@@ -37,6 +37,13 @@ pub fn system_warning() {
     RAISED.fetch_or(WARNING, Relaxed);
 }
 
+/// Memory warnings and GPU out-of-memory failures so far, whoever took them: for a reader that
+/// must not take the pressure from the host (`render_warm` stops at the first).
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn raised_so_far() -> u32 {
+    COUNTS[0].load(Relaxed) + COUNTS[1].load(Relaxed)
+}
+
 /// A command buffer failed with `MTLCommandBufferErrorOutOfMemory`.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn gpu_out_of_memory() {

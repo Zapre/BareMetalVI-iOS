@@ -14,7 +14,9 @@
 //! field of the state, so a pipeline is only ever handed out for exactly the description it was
 //! made from. Off by default because what is made and never asked for this run holds memory (at
 //! most [`MEMO_MOST`] pipelines). A description the host asked for before the warm-up reached it
-//! is skipped, and a copy the warm-up made while the host made its own is dropped.
+//! is skipped, and a copy the warm-up made while the host made its own is dropped. The warm-up
+//! stops when wired memory passes [`WIRED_STOP_MIB`], and at a memory warning (or a GPU
+//! out-of-memory failure) it also lets go of every pipeline not asked for yet.
 
 use crate::render_record::{self, Hash};
 use std::collections::{BTreeSet, HashMap};
@@ -25,6 +27,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 const MEMO_MOST: usize = 4096;
 /// Warm-up threads at most.
 const MOST_THREADS: usize = 4;
+/// Wired memory past which no more pipelines are made (the phone's ran at 8.5 GB in the world).
+const WIRED_STOP_MIB: u64 = 8 * 1024 + 512;
 
 type Made = (crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>);
 
@@ -38,6 +42,21 @@ fn memo() -> std::sync::MutexGuard<'static, HashMap<Hash, crate::archive::Sendab
 static ASKED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// [`crate::pressure::raised_so_far`] as last seen: a change lets go of every pipeline waiting and
+/// stops the warm-up.
+static PRESSURE_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether memory was short since last seen (then every pipeline waiting is let go of).
+fn memory_short() -> bool {
+    let now = crate::pressure::raised_so_far();
+    if PRESSURE_SEEN.swap(now, Relaxed) == now {
+        return false;
+    }
+    let dropped = std::mem::take(&mut *memo()).len();
+    tracing::info!(dropped, "render warm-up: memory warning, pipelines not asked for yet let go of");
+    true
+}
 
 /// `BAREMETAL_RENDER_WARM`: warm-up threads, 0 (none) to [`MOST_THREADS`].
 fn threads() -> usize {
@@ -57,6 +76,9 @@ pub(crate) fn take(metal: &crate::metal::Metal, key: &Hash) -> Option<Made> {
         return None;
     }
     start(metal);
+    if memory_short() {
+        STOPPED.store(true, Relaxed);
+    }
     let made = memo().remove(key).map(|m| m.0);
     match made {
         Some(_) => {
@@ -88,6 +110,7 @@ fn start(metal: &crate::metal::Metal) {
         return;
     }
     STARTED.call_once(|| {
+        PRESSURE_SEEN.store(crate::pressure::raised_so_far(), Relaxed);
         let n = threads();
         let Some((records, dxil_dir)) = render_record::files() else { return };
         let Ok(bytes) = std::fs::read(&records) else { return };
@@ -130,20 +153,36 @@ struct Shared {
     started: std::time::Instant,
 }
 
+/// Set at a memory warning: no more pipelines are made this run.
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
     baremetal_platform::thread::lower_priority();
     let records = render_record::records(&shared.bytes);
     let (h0, m0) = crate::archive_counts();
+    let mut why = "done";
     loop {
         if memo().len() >= MEMO_MOST {
+            why = "most waiting";
+            break;
+        }
+        if STOPPED.load(Relaxed) || memory_short() {
+            // What waits was given up too; the host makes those itself when asked.
+            STOPPED.store(true, Relaxed);
+            why = "memory warning";
+            break;
+        }
+        if shared.next.load(Relaxed).is_multiple_of(16) && crate::memory_trace::wired_mib().is_some_and(|w| w > WIRED_STOP_MIB) {
+            why = "wired memory";
             break;
         }
         let Some(&(key, desc)) = records.get(shared.next.fetch_add(1, Relaxed)) else { break };
         match warm_one(compiler, &shared.dxil_dir, &key, desc) {
-            Some(made) => {
+            Some(made) if !STOPPED.load(Relaxed) => {
                 memo().insert(key, crate::archive::Sendable(made));
                 shared.made.fetch_add(1, Relaxed);
             }
+            Some(_) => {}
             None => {
                 shared.missed.fetch_add(1, Relaxed);
             }
@@ -159,6 +198,7 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
             archive_hit = h1.saturating_sub(h0),
             compiled = m1.saturating_sub(m0),
             secs = shared.started.elapsed().as_secs(),
+            stopped = why,
             "render and mesh pipelines of earlier runs made in the background (BAREMETAL_RENDER_WARM)"
         );
     }
