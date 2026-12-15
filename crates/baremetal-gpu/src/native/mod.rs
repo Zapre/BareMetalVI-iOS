@@ -36,6 +36,7 @@ mod ab;
 pub mod addr;
 pub(crate) mod live;
 pub(crate) mod regions;
+pub(crate) mod texture_pages;
 pub mod give_back;
 pub mod console_state;
 mod command_verify;

@@ -258,6 +258,31 @@ impl Regions {
         gone
     }
 
+    /// Drops the runs of pool `pool` that hold a page `excluded` says no view should show, but
+    /// for those made for a command's range that was asked for in the last frames; [`Self::cover`]
+    /// then makes runs of the pages left (`BAREMETAL_POOL_TEXTURE_PAGES`). Returns them,
+    /// `(from, length)`.
+    pub fn recut(&mut self, pool: usize, excluded: &dyn Fn(u64) -> bool, frame: u64) -> Vec<(u64, u64)> {
+        let idle = self.idle;
+        let Some(p) = self.pools.get_mut(&pool) else { return Vec::new() };
+        let fresh = |last: u64| idle == 0 || frame.saturating_sub(last) <= idle;
+        let mut gone = Vec::new();
+        let named = &mut p.named;
+        p.main.retain(|&(from, n)| {
+            let keep = named.get(&from).is_some_and(|&last| fresh(last)) || !(from / PAGE..(from + n).div_ceil(PAGE)).any(excluded);
+            if !keep {
+                named.remove(&from);
+                gone.push((from, n));
+            }
+            keep
+        });
+        if !gone.is_empty() {
+            self.generation += 1;
+            self.dropped += gone.len() as u64;
+        }
+        gone
+    }
+
     /// The run that holds the page table's page at byte `at` of pool `pool`.
     pub fn find(&self, pool: usize, at: u64) -> Option<(u64, u64)> {
         let p = self.pools.get(&pool)?;
@@ -607,6 +632,27 @@ mod tests {
     }
 
     /// What views of a fixed length would have to show of the same pages.
+    /// A run that holds a page only sampled textures lie on is dropped and its other pages are
+    /// covered again without it; one a command asked for lately stays.
+    #[test]
+    fn a_run_over_a_texture_only_page_is_cut_around_it() {
+        let len = 16 * PAGE;
+        let mut r = Regions::new(0, 10);
+        r.cover(1, len, LONGEST, &|p| p < 8);
+        assert_eq!(r.find(1, 3 * PAGE), Some((0, 8 * PAGE)));
+        let texture = |p: u64| (3..5).contains(&p);
+        assert_eq!(r.recut(1, &texture, 100), [(0, 8 * PAGE)]);
+        r.cover(1, len, LONGEST, &|p| p < 8 && !texture(p));
+        assert_eq!(r.find(1, 3 * PAGE), None, "the texture's pages have no run");
+        assert_eq!(r.find(1, 0), Some((0, 3 * PAGE)));
+        assert_eq!(r.find(1, 6 * PAGE), Some((5 * PAGE, 3 * PAGE)));
+        // A command's run over a texture page, asked for in the last frames, stays.
+        let named = r.hold(1, len, 3 * PAGE, PAGE, 100);
+        assert!(r.recut(1, &texture, 105).is_empty());
+        assert_eq!(r.find(1, 3 * PAGE), Some(named));
+        assert_eq!(r.recut(1, &texture, 200), [named], "not once it was idle");
+    }
+
     #[test]
     fn blocks_that_hold_a_page() {
         let mut bits = vec![0u64; 4];

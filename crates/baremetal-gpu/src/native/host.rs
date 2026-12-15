@@ -374,6 +374,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     page_view: RefCell<Option<((u64, u64), Rc<PageView>)>>,
     /// The frame the runs last followed the mapping list for a command ([`Self::run_for`]).
     runs_fresh: Cell<u64>,
+    /// Pool pages only sampled textures lie on (`texture_pages`), as the title last counted
+    /// them, how many times it did, and the count the runs were last cut by.
+    texture_pages: RefCell<Rc<super::texture_pages::TexturePages>>,
+    texture_pages_counted: Cell<u64>,
+    texture_pages_cut: Cell<u64>,
     /// `BAREMETAL_POOL_PAGES_KEEP=1`: runs are never dropped.
     keep_runs: bool,
     /// `BAREMETAL_POOL_PAGES_SHOW=mapped`: a page the GPU can reach has a view whether or not
@@ -987,6 +992,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             regions,
             page_view: RefCell::default(),
             runs_fresh: Cell::new(u64::MAX),
+            texture_pages: RefCell::default(),
+            texture_pages_counted: Cell::new(0),
+            texture_pages_cut: Cell::new(0),
             keep_runs: baremetal_core::switches::POOL_PAGES_KEEP.on(),
             runs_by_mapping: super::regions::by_mapping(
                 baremetal_core::switches::POOL_PAGES_SHOW.var().ok().as_deref(),
@@ -5305,6 +5313,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let view = self.page_view(generation, &maps);
         let (chunk, frame) = (live.chunk(), crate::frame::current());
         let mut gone = Vec::new();
+        // `BAREMETAL_POOL_TEXTURE_PAGES=1`: pages only sampled textures lie on get no run, and a
+        // run that holds one is cut around it once the title's count of them changed.
+        let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().clone());
+        let counted = self.texture_pages_counted.get();
+        let recut = textures.is_some() && counted != self.texture_pages_cut.get() && !self.keep_runs;
         {
             let mut runs = regions.borrow_mut();
             for &(pool, _, len) in &pools {
@@ -5313,10 +5326,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // in a chunk the scan found written, which it looks for every 200 ms; a shader
                 // that reads such a page meanwhile reads zeros.
                 let alive = if self.runs_by_mapping { None } else { bits.get(&pool) };
+                let texture = |page: u64| textures.as_ref().is_some_and(|t| t.has(pool, page));
                 let shown = |page: u64| {
                     let c = page * addr::PAGE / chunk;
-                    super::regions::bit(reach, page) && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
+                    super::regions::bit(reach, page)
+                        && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
+                        && !texture(page)
                 };
+                if recut {
+                    gone.extend(runs.recut(pool, &texture, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
+                }
                 // `BAREMETAL_POOL_PAGES_KEEP=1`: no run goes, so no pair or buffer of one does.
                 if !self.keep_runs {
                     gone.extend(runs.collect(pool, &shown, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
@@ -5331,14 +5350,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 windows.remove(key);
             }
         }
+        if recut {
+            self.texture_pages_cut.set(counted);
+        }
         self.runs_fresh.set(frame);
         Some((view, before))
     }
 
+    /// The title's count of the pool pages only sampled textures lie on (`texture_pages`): with
+    /// `BAREMETAL_POOL_TEXTURE_PAGES=1` the runs leave them out from the next page table on.
+    pub(crate) fn set_texture_pages(&self, pages: super::texture_pages::TexturePages) {
+        if **self.texture_pages.borrow() == pages {
+            return;
+        }
+        *self.texture_pages.borrow_mut() = Rc::new(pages);
+        self.texture_pages_counted.set(self.texture_pages_counted.get() + 1);
+        if super::texture_pages::on() {
+            self.runs_fresh.set(u64::MAX);
+        }
+    }
+
+    /// Bytes of pool pages only sampled textures lie on, and of the runs' pages now.
+    pub(crate) fn texture_pages_bytes(&self) -> (u64, u64) {
+        let runs = self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
+        (self.texture_pages.borrow().bytes, runs)
+    }
+
     /// The part of a page table's stamp that says which runs of pages there are.
     fn runs_stamp(&self) -> u64 {
-        // Also which views are a pager's own: a table made before one was known shows it.
-        self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (super::give_back::pager_views().0 << 40)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        // Also which views are a pager's own: a table made before one was known shows it. And
+        // with `BAREMETAL_POOL_TEXTURE_PAGES=1`, the title's count of the pages only sampled
+        // textures lie on: a new count makes the table again, which cuts the runs first.
+        let counted = if super::texture_pages::on() { self.texture_pages_counted.get() << 52 } else { 0 };
+        self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (super::give_back::pager_views().0 << 40)).wrapping_add(counted).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
     }
 
     /// With views over runs of pages: the run that holds `[at, at + size)` of pool `id` for a

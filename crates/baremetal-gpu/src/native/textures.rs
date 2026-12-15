@@ -55,6 +55,7 @@ mod pressure;
 #[cfg(target_vendor = "apple")]
 pub(super) mod names;
 mod shrink;
+mod pool_pages;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -3683,6 +3684,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_vendor = "apple")]
         let _budget = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBudget);
         self.keep_to_budget();
+        self.count_texture_pages();
         let t = sync_phase(timed, 1, t);
         self.give_up_covered();
         self.trim_heap_reads();
