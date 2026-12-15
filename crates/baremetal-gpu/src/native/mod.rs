@@ -45,6 +45,7 @@ pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
 mod gpu_write_span;
 mod held_trace;
+mod stale_views;
 pub(crate) mod compute_warm;
 mod fast_trace;
 pub mod descriptors;

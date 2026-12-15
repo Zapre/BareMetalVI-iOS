@@ -5366,6 +5366,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
     /// contract only for the call.
+    /// What a view shows (a buffer's title address and size, a texture), against the resources
+    /// the host knows now (`descriptors::decode`).
+    pub(super) fn decode_view(&self, view: &crate::descriptor::View) -> Option<super::descriptors::Decoded> {
+        super::descriptors::decode(view, &self.resources.borrow())
+    }
+
     pub(super) fn null_view(&self) -> Result<Rc<Pages<B>>, String> {
         let mut c = self.contract.borrow_mut();
         if c.null.is_none() {

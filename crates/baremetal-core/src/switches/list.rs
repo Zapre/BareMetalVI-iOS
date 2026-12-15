@@ -544,6 +544,10 @@ super::switches! {
         "Frames: every 64 frames reports heap residency, including entries no bound table named for that long";
     TRACE_HOLD: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each queue head when it is first found held and when it goes on";
+    TRACE_UAV_TARGETS: List = "unset", Gpu, Diagnostic, Value,
+        "16-digit shader hashes: each table entry their draws and dispatches use, what it shows and if pending";
+    STALE_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a buffer-only dispatch's table entry the mirror put off keeps its earlier view, as before";
     TRACE_HELD_WRITES: Bool = "off", Gpu, Diagnostic, Set,
         "Once a queue head is held on a value for 3 s: where the writes it waits for are, and the held backlogs";
     TRACE_IC: Int = "unset", Gpu, Diagnostic, Value,

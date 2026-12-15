@@ -58,6 +58,18 @@ impl Check {
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
     ) {
+        self.sync_tables_mirrored(host, root, binding);
+        // An entry the mirror left showing an earlier view (`BAREMETAL_STALE_VIEWS`), and
+        // `BAREMETAL_TRACE_UAV_TARGETS`.
+        super::super::stale_views::after_mirror(host, root, binding);
+    }
+
+    fn sync_tables_mirrored<B: DescriptorBackend>(
+        &mut self,
+        host: &NativeHost<B>,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+    ) {
         // `BAREMETAL_TRACE_GPU_WRITES_SPAN`: the views mirrored below are put to this pipeline.
         super::super::gpu_write_span::note(host, root, binding);
         if self
