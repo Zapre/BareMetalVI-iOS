@@ -2784,6 +2784,11 @@ fn typed_store_cs_after(setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
 /// [`typed_store_cs_after`] with a descriptor of `dwords` (4, or 8 for an
 /// image) in s[8:].
 fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, ShaderError> {
+    store_cs_declared(dwords, setup, store, 0)
+}
+
+/// [`store_cs`] with the UAV's used-resource entry declaring `stride` bytes an element.
+fn store_cs_declared(dwords: u8, setup: &[u32], store: [u32; 2], stride: u32) -> Result<Lowered, ShaderError> {
     let mut words = vec![
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -2819,7 +2824,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
             root: RootType::Table,
             table_offset_dwords: 0,
             lower_bound: 0,
-            stride: 0,
+            stride,
             dwords,
             user_data: 0,
             slot: 0,
@@ -2908,6 +2913,27 @@ fn typed_buffer_stores_ask_for_the_views_length() {
     }
     let raw = store_cs(4, &[], [0xE070_0000, 0x8002_0100]).expect("buffer_store_dword");
     assert_eq!(raw.dimension_calls.len(), 0, "{:?}", raw.dimension_calls);
+}
+
+/// A buffer stored to by element through a table is addressed with the stride of the view the
+/// descriptor names (the host's view-stride table), as the console's hardware addresses it, not
+/// with the stride the program declares. Before, a stride-4 view bound to a program declared for
+/// 8-byte elements took each u32 to 8 bytes on: four bytes in every eight, over twice the view.
+/// The store is one dword (mask 1, aligned 4) at a byte offset the program computes from the
+/// table's stride (a raw store, no element offset), after one read of that table.
+#[test]
+fn a_buffer_stored_by_element_through_a_table_takes_the_views_stride() {
+    // buffer_store_dword v1, v0, s[8:11], 0 idxen: lane v0's element.
+    let store = [0xE070_2000, 0x8002_0100];
+    for declared in [0, 4, 8, 16] {
+        let l = store_cs_declared(4, &[], store, declared).unwrap_or_else(|e| panic!("declared {declared}: {e}"));
+        let [(_, args)] = &l.raw_stores[..] else { panic!("declared {declared}: {:?}", l.raw_stores) };
+        // (opcode, handle, byte offset, element offset, four values, mask, alignment)
+        assert_eq!(args.len(), 10, "declared {declared}: {args:?}");
+        assert_eq!(args[3], None, "declared {declared}: a raw store at a byte offset, no element offset: {args:?}");
+        assert_eq!((args[8], args[9]), (Some(1), Some(4)), "declared {declared}: one dword: {args:?}");
+        assert_eq!(l.raw_loads.len(), 1, "declared {declared}: the stride table is read once: {:?}", l.raw_loads);
+    }
 }
 
 /// A typed view has no bytes inside an element to address: a typed store at

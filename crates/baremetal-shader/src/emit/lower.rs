@@ -172,6 +172,9 @@ pub(crate) struct Lowered {
     /// The raw buffer loads, with their constant arguments.
     #[cfg(test)]
     pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
+    /// The raw buffer stores, with their constant arguments.
+    #[cfg(test)]
+    pub raw_stores: Vec<(String, Vec<Option<i64>>)>,
     /// The quad reads and quad operations, with their constant arguments.
     #[cfg(test)]
     pub quad_calls: Vec<(String, Vec<Option<i64>>)>,
@@ -2884,6 +2887,8 @@ impl<'a> Lower<'a> {
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
             #[cfg(test)]
             raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
+            #[cfg(test)]
+            raw_stores: self.s.m.written_call_args("dx.op.rawBufferStore"),
             #[cfg(test)]
             quad_calls: self.s.m.written_call_args("dx.op.quad"),
             #[cfg(test)]
@@ -17673,13 +17678,35 @@ impl<'a> Lower<'a> {
         // So is one from a table whose entry (FSPX metadata, which gives no
         // stride) names none: the view's heap index is its table offset plus
         // the load's, in the same heap.
+        //
+        // A view from a table or the heap is addressed with that view's stride even where the
+        // used-resource entry gives one: the console's hardware takes the stride from the buffer
+        // descriptor, not from what the shader was compiled for, and the two can differ. With
+        // the declared stride, a stride-4 view bound to a program declared for an 8-byte element
+        // took each u32 element to 8 bytes on: four bytes written in every eight, over twice the
+        // view's length, into the objects after it (phone runs from cutscene entry on). Where the
+        // table holds 0 (no buffer view at that index) the declared stride stays; a view the
+        // program builds itself, or a root view, has no table entry and keeps it too.
+        let declared = used.map_or(0, |u| u.stride);
         let index = match index {
-            Some(i) if used.is_none_or(|u| u.stride == 0) && !typed => {
+            Some(i) if declared == 0 && !typed => {
                 let stride = self.view_stride(src)?;
                 let rows = self.s.m.bin(c, Bin::Mul, i, stride);
                 off = self.s.m.bin(c, Bin::Add, rows, off);
                 None
             }
+            Some(i) if !typed => match self.view_stride(src) {
+                Ok(table) => {
+                    let c = self.cur;
+                    let (zero, declared) = (self.s.m.i32(0), self.s.m.i32(declared));
+                    let none = self.s.m.cmp(c, pred::EQ, table, zero);
+                    let stride = self.s.m.select(c, none, declared, table);
+                    let rows = self.s.m.bin(c, Bin::Mul, i, stride);
+                    off = self.s.m.bin(c, Bin::Add, rows, off);
+                    None
+                }
+                Err(_) => Some(i),
+            },
             index => index,
         };
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
