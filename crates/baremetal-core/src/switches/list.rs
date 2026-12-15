@@ -406,8 +406,8 @@ super::switches! {
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
-    PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
-        "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
+    PLAIN_READS: Bool = "on on iOS, else off", Gpu, Experimental, Value,
+        "Reads title memory pools show by copies from the pools' own mappings, no kernel call; 0 = off (#704, review 2026-12-23)";
     POOL_MAP_SIGNATURE: Enum = "off", Gpu, Experimental, Value,
         "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
     DISPLAY_MODE: String = "auto", Gpu, Experimental, Value,

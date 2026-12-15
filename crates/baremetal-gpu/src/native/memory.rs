@@ -76,10 +76,104 @@ thread_local! {
 }
 
 pub(crate) fn let_go_of_pool(id: usize) {
+    // The hook unmaps the pool's own mapping: copies from it that began before its release end first.
+    wait_for_copies(id);
     #[cfg(test)]
     LET_GO.with(|l| l.borrow_mut().push(id));
     if let Some(hook) = POOL_HOOK.get() {
         hook(id);
+    }
+}
+
+/// Copies running from pools' own mappings without the table's lock ([`PoolTable::read_plain`],
+/// [`PoolTable::read_mapped_plain`]): `(pool id, how many)` (ids are never reused; a few at a
+/// time, so a list that keeps its room), and how many threads wait for some to end.
+struct Copies {
+    running: Vec<(usize, usize)>,
+    waiting: usize,
+}
+
+static COPIES: Mutex<Copies> = Mutex::new(Copies { running: Vec::new(), waiting: 0 });
+static COPIES_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn copies() -> std::sync::MutexGuard<'static, Copies> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The most pools one [`Copying`] counts.
+const COPYING_POOLS: usize = 4;
+
+/// Copies from up to [`COPYING_POOLS`] pools under way (each pool once): counted while it lives.
+#[derive(Default)]
+struct Copying {
+    ids: [usize; COPYING_POOLS],
+    n: usize,
+}
+
+impl Copying {
+    fn has(&self, id: usize) -> bool {
+        self.ids[..self.n].contains(&id)
+    }
+
+    fn full(&self) -> bool {
+        self.n == COPYING_POOLS
+    }
+
+    /// Adds pool `id` (not counted yet, and room left) to what [`Self::begin`] counts.
+    fn add(&mut self, id: usize) {
+        self.ids[self.n] = id;
+        self.n += 1;
+    }
+
+    /// Counts the copies. Called with the table's lock held, so a pool it names cannot be
+    /// released before it is counted.
+    fn begin(self) -> Copying {
+        if self.n > 0 {
+            let mut c = copies();
+            for &id in &self.ids[..self.n] {
+                match c.running.iter_mut().find(|r| r.0 == id) {
+                    Some(r) => r.1 += 1,
+                    None => c.running.push((id, 1)),
+                }
+            }
+        }
+        self
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        let mut c = copies();
+        let mut ended = false;
+        for &id in &self.ids[..self.n] {
+            if let Some(i) = c.running.iter().position(|r| r.0 == id) {
+                c.running[i].1 -= 1;
+                if c.running[i].1 == 0 {
+                    c.running.swap_remove(i);
+                    ended = true;
+                }
+            }
+        }
+        // Read under the lock a waiter counts itself under: no wake-up is lost, none is sent for nobody.
+        let wake = ended && c.waiting > 0;
+        drop(c);
+        if wake {
+            COPIES_DONE.notify_all();
+        }
+    }
+}
+
+/// Returns once no copy from pool `id`'s own mapping is under way. A copy that starts later cannot
+/// name the pool: the caller took it out of the table first.
+fn wait_for_copies(id: usize) {
+    let mut c = copies();
+    while c.running.iter().any(|r| r.0 == id) {
+        c.waiting += 1;
+        c = COPIES_DONE.wait(c).unwrap_or_else(|e| e.into_inner());
+        c.waiting -= 1;
     }
 }
 
@@ -607,14 +701,18 @@ impl PoolTable {
     /// pool shows all of it in one contiguous run ([`Self::with_linear_mapping`]); false when it
     /// does not (unmapped bytes, two pools, a gap), when `out` is empty or longer than
     /// [`PLAIN_READ_MAX`], or when the pool has no mapping of its own. The caller then reads the
-    /// way it did before (`safe_read`'s kernel call), so a refusal changes nothing.
+    /// way it did before (`safe_read`'s kernel call), so a refusal changes nothing (and leaves
+    /// `out` alone).
     ///
-    /// Why it is safe without a kernel check: the copy runs while `inner` is held. A pool's own
-    /// mapping is never moved, protected or unmapped before `pool_released`, which needs `inner`,
-    /// and the runtime unmaps it only after that call returns (or later, at `let_go_of_pool`). So
-    /// the bytes stay mapped and readable for the whole copy. The title's view of the pool at
-    /// `addr` may change meanwhile; then the copy shows the bytes it showed a moment before, as a
-    /// kernel read that ran a moment earlier would.
+    /// Why it is safe without a kernel check: a pool's own mapping is never moved, protected or
+    /// unmapped while the pool lives, and once it is released it goes only after the release took
+    /// the pool out of the table (under `inner`) and then waited for the copies counted from it
+    /// ([`Copying`]; `let_go_of_pool`, or `pool_released` without a hook). The run is found and
+    /// its pool counted under `inner`, so the bytes stay mapped and readable for the whole copy,
+    /// which runs without the lock (a page that must come in from a file or the compressor does
+    /// not hold up title threads that map memory). The title's view of the pool at `addr` may
+    /// change meanwhile; then the copy shows the bytes it showed a moment before, as a kernel read
+    /// that ran a moment earlier would.
     ///
     /// What differs from the kernel read: a title view the title protected against reads (none is
     /// known) reads as its bytes here, which is what the GPU sees through the pool's buffer.
@@ -622,18 +720,108 @@ impl PoolTable {
         if out.is_empty() || out.len() > PLAIN_READ_MAX {
             return false;
         }
-        self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
-            if pool.base == 0 {
-                return false;
+        let found = self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
+            (pool.base != 0).then(|| {
+                let mut copying = Copying::default();
+                copying.add(pool.id);
+                (src, copying.begin())
+            })
+        });
+        let Some(Some((src, copying))) = found else { return false };
+        // SAFETY: `src` points into the pool's own read-write mapping for `out.len()` bytes
+        // (`with_linear_mapping` walked mappings covering the whole range in that pool), and the
+        // mapping stays mapped while `copying` counts the pool (see above). Title threads and the
+        // GPU may store into those bytes concurrently: volatile reads take whatever is there and
+        // never let the compiler assume the memory is unchanged. `[u8; N]` has alignment 1.
+        unsafe { copy_volatile(src, out) };
+        drop(copying);
+        true
+    }
+
+    /// [`Self::read_mapped_with`] with the reading done here: each piece of `[addr, addr +
+    /// out.len())` a mapping shows is copied from its pool's own mapping (volatile loads, no kernel
+    /// call), unmapped gaps are zeroed. A piece of a pool without a mapping of its own (`base`
+    /// 0) goes to `fallback`, as `read_mapped_with` hands every span to its closure. The same
+    /// answer: `None` when no mapping overlaps the range (`out` untouched), else whether every
+    /// byte was mapped and read.
+    ///
+    /// As [`Self::read_plain`], the copies run without the table's lock: the pieces of up to
+    /// [`PLAIN_SPAN`] bytes are found, and their pools counted ([`Copying`]), under it, then
+    /// copied. The only difference from the kernel read is `read_plain`'s.
+    pub fn read_mapped_plain(
+        &self,
+        addr: usize,
+        out: &mut [u8],
+        mut fallback: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<bool> {
+        /// Pieces copied per hold of the lock (a step ends early at the next one past these).
+        const PIECES: usize = 16;
+        if out.is_empty() {
+            return Some(true);
+        }
+        let end = addr.checked_add(out.len())?;
+        // `(title address, length, address in the pool's own mapping or 0 for `fallback`)`.
+        let mut pieces = [(0usize, 0usize, 0usize); PIECES];
+        // `out` is written up to `cur`: gaps are zeroed once a later piece shows the range is
+        // mapped somewhere, so a range no mapping overlaps leaves `out` alone.
+        let (mut cur, mut any, mut whole) = (addr, false, true);
+        let mut from = addr;
+        while from < end {
+            let mut to = from.saturating_add(PLAIN_SPAN).min(end);
+            let mut n = 0;
+            let copying = {
+                let g = self.lock();
+                let mut copying = Copying::default();
+                let before = g.maps.range(..from).next_back().filter(|&(&a, m)| a.saturating_add(m.len) > from);
+                for (&a, m) in before.into_iter().chain(g.maps.range(from..to)) {
+                    let Some(pool) = g.pools.get(&m.pool) else { continue };
+                    let (start, stop) = (from.max(a), to.min(a.saturating_add(m.len)));
+                    if start >= stop {
+                        continue;
+                    }
+                    let own = pool.base != 0;
+                    // No room for this piece: the step ends where it starts (the first always fits).
+                    if n == PIECES || (own && !copying.has(m.pool) && copying.full()) {
+                        to = start;
+                        break;
+                    }
+                    pieces[n] = (start, stop - start, if own { pool.base + m.offset + (start - a) } else { 0 });
+                    n += 1;
+                    if own && !copying.has(m.pool) {
+                        copying.add(m.pool);
+                    }
+                }
+                copying.begin()
+            };
+            for &(at, len, src) in &pieces[..n] {
+                if cur < at {
+                    out[cur - addr..at - addr].fill(0);
+                    whole = false;
+                }
+                let dst = &mut out[at - addr..at - addr + len];
+                if src == 0 {
+                    whole &= fallback(at, dst);
+                } else {
+                    // SAFETY: `[src, src + len)` lies in the pool's own read-write mapping (the
+                    // table placed this piece there), which stays mapped while `copying` counts
+                    // the pool (see `read_plain`). Title threads and the GPU may store into those
+                    // bytes meanwhile: volatile loads take whatever is there.
+                    unsafe { copy_volatile(src as *const u8, dst) };
+                }
+                cur = at + len;
+                any = true;
             }
-            // SAFETY: `src` points into the pool's own read-write mapping for `out.len()` bytes
-            // (`with_linear_mapping` walked mappings covering the whole range in that pool), and
-            // the mapping stays mapped while `inner` is held (see above). Title threads and the
-            // GPU may store into those bytes concurrently: volatile reads take whatever is there
-            // and never let the compiler assume the memory is unchanged. `[u8; N]` has alignment 1.
-            unsafe { copy_volatile(src, out) };
-            true
-        }) == Some(true)
+            drop(copying);
+            from = to;
+        }
+        if !any {
+            return None;
+        }
+        if cur < end {
+            out[cur - addr..].fill(0);
+            whole = false;
+        }
+        Some(whole)
     }
 
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
@@ -664,11 +852,14 @@ impl PoolTable {
     }
 }
 
-/// The longest read [`PoolTable::read_plain`] serves. It copies while holding the pool table's
-/// lock, which title threads take to map and unmap memory: 64 KiB is a few microseconds. Longer
-/// reads (whole textures, in 1 MiB chunks) pay one kernel call per chunk, which is little next to
-/// the copy itself.
+/// The longest read [`PoolTable::read_plain`] serves (one pool, one run). Longer reads go piece by
+/// piece through [`PoolTable::read_mapped_plain`] (`safe_read`, `BAREMETAL_PLAIN_READS`).
 pub const PLAIN_READ_MAX: usize = 64 << 10;
+
+/// The most of a [`PoolTable::read_mapped_plain`] read whose pieces are found under one hold of
+/// the table's lock and copied under one count of their pools: what a pool's release may wait
+/// for (a few pages to come in at worst).
+const PLAIN_SPAN: usize = 256 << 10;
 
 /// Copies `out.len()` bytes from `src` with volatile 8-byte (then 1-byte) loads.
 ///
@@ -702,16 +893,23 @@ impl PoolObserver for PoolTable {
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
-        let mut g = self.lock();
-        g.generation += 1;
-        g.pools.remove(&pool.id);
-        let gone: Vec<(usize, usize)> = g.maps.iter().filter(|(_, m)| m.pool == pool.id).map(|(&at, m)| (at, at + m.len)).collect();
-        for (a, b) in gone {
-            g.note_change(a, b);
+        {
+            let mut g = self.lock();
+            g.generation += 1;
+            g.pools.remove(&pool.id);
+            let gone: Vec<(usize, usize)> = g.maps.iter().filter(|(_, m)| m.pool == pool.id).map(|(&at, m)| (at, at + m.len)).collect();
+            for (a, b) in gone {
+                g.note_change(a, b);
+            }
+            g.maps.retain(|_, m| m.pool != pool.id);
+            g.released.push(pool.id);
+            self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
         }
-        g.maps.retain(|_, m| m.pool != pool.id);
-        g.released.push(pool.id);
-        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        // Without a hook the runtime unmaps the pool's own mapping when this returns; with one,
+        // at `let_go_of_pool`, which waits itself.
+        if POOL_HOOK.get().is_none() {
+            wait_for_copies(pool.id);
+        }
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
@@ -1250,6 +1448,183 @@ mod plain_read_tests {
         t.mapped(at, 0x1000, &pool, 0);
         t.pool_released(&pool);
         assert!(!t.read_plain(at, &mut out), "released");
+    }
+
+    const PAGE: usize = 0x1_0000;
+
+    /// Two pools over `a` and `b`, with title pages at 0x9000_0000 + i * PAGE mapped as
+    /// `(title page, pool 0 or 1, pool page)`.
+    fn scattered(a: &[u8], b: &[u8], pages: &[(usize, usize, usize)]) -> PoolTable {
+        let t = PoolTable::default();
+        let pools = [
+            PoolInfo { id: 11, base: a.as_ptr() as usize, len: a.len(), memory_entry: None },
+            PoolInfo { id: 12, base: b.as_ptr() as usize, len: b.len(), memory_entry: None },
+        ];
+        for p in &pools {
+            t.pool_created(p);
+        }
+        for &(page, pool, at) in pages {
+            t.mapped(0x9000_0000 + page * PAGE, PAGE, &pools[pool], at * PAGE);
+        }
+        t
+    }
+
+    /// What a read of title pages `[0, n)` must give: each mapped page's pool bytes, zeros elsewhere.
+    fn expected(a: &[u8], b: &[u8], pages: &[(usize, usize, usize)], n: usize) -> Vec<u8> {
+        let mut out = vec![0u8; n * PAGE];
+        for &(page, pool, at) in pages.iter().filter(|p| p.0 < n) {
+            let src = if pool == 0 { a } else { b };
+            out[page * PAGE..(page + 1) * PAGE].copy_from_slice(&src[at * PAGE..(at + 1) * PAGE]);
+        }
+        out
+    }
+
+    /// Scattered pages of two pools in descending pool order, a hole and unmapped fine mips (as
+    /// `read_mapped_with_coalesces_adjacent_pages_across_pools_and_zeroes_gaps`): the same bytes
+    /// as the pools hold, the same answer as `read_mapped_with`, at offsets inside pages and
+    /// across the copy's 256 KiB steps.
+    #[test]
+    fn a_plain_span_read_gives_the_pools_bytes_and_zeros_for_holes() {
+        let a: Vec<u8> = (0..8 * PAGE).map(|i| (i * 7 + i / PAGE) as u8).collect();
+        let b: Vec<u8> = (0..8 * PAGE).map(|i| (i * 13 + 5) as u8).collect();
+        let holes = [(0, 0, 5), (2, 1, 2), (3, 0, 1), (5, 1, 7), (6, 1, 6)];
+        let t = scattered(&a, &b, &holes);
+        let want = expected(&a, &b, &holes, 8);
+        for (from, len) in [(0, 8 * PAGE), (0x123, 5 * PAGE + 77), (2 * PAGE, 2 * PAGE), (PAGE, PAGE), (7 * PAGE - 9, 9)] {
+            let mut out = vec![0xeeu8; len];
+            let got = t.read_mapped_plain(0x9000_0000 + from, &mut out, |_, _| panic!("every pool has its own mapping"));
+            let mut with = vec![0xeeu8; len];
+            let answer = t.read_mapped_with(0x9000_0000 + from, &mut with, |_, _| true);
+            assert_eq!(got, answer, "from {from:#x}, length {len:#x}");
+            if got.is_some() {
+                assert!(out == want[from..from + len], "from {from:#x}, length {len:#x}");
+            } else {
+                assert!(out.iter().all(|&b| b == 0xee), "untouched");
+            }
+        }
+        // Every page mapped: whole.
+        let all = [(0, 0, 5), (1, 0, 0), (2, 1, 2), (3, 0, 1), (4, 1, 3), (5, 1, 7), (6, 1, 6), (7, 0, 4)];
+        let t = scattered(&a, &b, &all);
+        let mut out = vec![0u8; 8 * PAGE];
+        assert_eq!(t.read_mapped_plain(0x9000_0000, &mut out, |_, _| unreachable!()), Some(true));
+        assert!(out == expected(&a, &b, &all, 8));
+    }
+
+    #[test]
+    fn a_plain_span_read_of_nothing_mapped_leaves_out_alone_and_refuses() {
+        let a = vec![1u8; 4 * PAGE];
+        let t = scattered(&a, &a, &[(5, 0, 0)]);
+        // Past 256 KiB of nothing before the page: still `None` only when nothing at all is mapped.
+        let mut out = vec![0xeeu8; 5 * PAGE];
+        assert_eq!(t.read_mapped_plain(0x9000_0000, &mut out, |_, _| unreachable!()), None);
+        assert!(out.iter().all(|&b| b == 0xee));
+        let mut out = vec![0xeeu8; 6 * PAGE];
+        assert_eq!(t.read_mapped_plain(0x9000_0000, &mut out, |_, _| unreachable!()), Some(false));
+        assert!(out[..5 * PAGE].iter().all(|&b| b == 0) && out[5 * PAGE..].iter().all(|&b| b == 1));
+        assert_eq!(t.read_mapped_plain(0x9000_0000, &mut [], |_, _| unreachable!()), Some(true));
+    }
+
+    /// A pool without a mapping of its own: its pieces go to the fallback, whose answer counts.
+    #[test]
+    fn a_plain_span_read_hands_pieces_of_a_pool_without_a_mapping_to_the_fallback() {
+        let a = vec![3u8; 2 * PAGE];
+        let t = PoolTable::default();
+        let own = PoolInfo { id: 21, base: a.as_ptr() as usize, len: a.len(), memory_entry: None };
+        let none = PoolInfo { id: 22, base: 0, len: 2 * PAGE, memory_entry: None };
+        t.pool_created(&own);
+        t.pool_created(&none);
+        t.mapped(0x9000_0000, PAGE, &own, 0);
+        t.mapped(0x9000_0000 + PAGE, PAGE, &none, PAGE);
+        let mut asked = Vec::new();
+        let mut out = vec![0u8; 2 * PAGE];
+        let got = t.read_mapped_plain(0x9000_0000, &mut out, |at, dst| {
+            asked.push((at, dst.len()));
+            dst.fill(9);
+            false
+        });
+        assert_eq!(got, Some(false), "the fallback could not read its piece");
+        assert_eq!(asked, [(0x9000_0000 + PAGE, PAGE)]);
+        assert!(out[..PAGE].iter().all(|&b| b == 3) && out[PAGE..].iter().all(|&b| b == 9));
+    }
+
+    /// A released pool's own mapping is let go only after copies that found it in the table end.
+    #[test]
+    fn letting_go_of_a_pool_waits_for_copies_from_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ended = AtomicBool::new(false);
+        let started = std::sync::Barrier::new(2);
+        let counting = |id: usize| {
+            let mut c = Copying::default();
+            c.add(id);
+            c.begin()
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let copying = counting(31);
+                started.wait();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ended.store(true, Ordering::SeqCst);
+                drop(copying);
+            });
+            started.wait();
+            let_go_of_pool(31);
+            assert!(ended.load(Ordering::SeqCst), "let go while a copy ran");
+        });
+        // A pool nobody copies from goes at once; another pool's copy does not hold it up.
+        let other = counting(32);
+        let_go_of_pool(33);
+        drop(other);
+        assert!(!copies().running.iter().any(|r| r.0 == 31 || r.0 == 32), "counts go when copies end");
+    }
+
+    /// Many small mappings from more pools than one step counts: steps end early, the bytes are
+    /// the same.
+    #[test]
+    fn a_plain_span_read_over_many_pieces_and_pools_takes_more_steps() {
+        const SMALL: usize = 0x1000;
+        let pools: Vec<Vec<u8>> = (0..6u8).map(|p| (0..16 * SMALL).map(|i| (i as u8) ^ (p * 37)).collect()).collect();
+        let t = PoolTable::default();
+        let infos: Vec<PoolInfo> = pools
+            .iter()
+            .enumerate()
+            .map(|(i, v)| PoolInfo { id: 40 + i, base: v.as_ptr() as usize, len: v.len(), memory_entry: None })
+            .collect();
+        let mut want = vec![0u8; 80 * SMALL];
+        for i in 0..80usize {
+            if i % 13 == 5 {
+                continue; // a hole
+            }
+            let (p, off) = (i % 6, (i / 6) * SMALL);
+            t.mapped(0x9000_0000 + i * SMALL, SMALL, &infos[p], off);
+            want[i * SMALL..(i + 1) * SMALL].copy_from_slice(&pools[p][off..off + SMALL]);
+        }
+        let mut out = vec![0xeeu8; 80 * SMALL - 3];
+        assert_eq!(t.read_mapped_plain(0x9000_0000 + 3, &mut out, |_, _| unreachable!()), Some(false));
+        assert!(out == want[3..]);
+    }
+
+    /// Copies racing releases and remaps: each sees the pool's bytes or zeros, never a fault.
+    #[test]
+    fn plain_span_reads_race_releases_safely() {
+        let a = vec![6u8; 8 * PAGE];
+        let t = PoolTable::default();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..200usize {
+                    let p = PoolInfo { id: 1000 + i, base: a.as_ptr() as usize, len: a.len(), memory_entry: None };
+                    t.pool_created(&p);
+                    t.mapped(0x9000_0000, 8 * PAGE, &p, 0);
+                    t.pool_released(&p);
+                    let_go_of_pool(p.id);
+                }
+            });
+            let mut out = vec![0u8; 8 * PAGE];
+            for _ in 0..2000 {
+                if t.read_mapped_plain(0x9000_0000, &mut out, |_, _| unreachable!()).is_some() {
+                    assert!(out.iter().all(|&b| b == 6 || b == 0));
+                }
+            }
+        });
     }
 
     #[test]

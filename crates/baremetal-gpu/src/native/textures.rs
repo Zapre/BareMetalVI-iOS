@@ -632,16 +632,20 @@ fn read_texture_chunk(
 /// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
-    if let Some(whole) = memory.and_then(|m| {
-        m.read_mapped_with(at, out, |span_at, dst| {
-            if super::safe_read(span_at as *const u8, dst) {
-                true
-            } else {
-                let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
-                false
-            }
-        })
-    }) {
+    let span = |span_at: usize, dst: &mut [u8]| {
+        if super::safe_read(span_at as *const u8, dst) {
+            true
+        } else {
+            let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
+            false
+        }
+    };
+    // `BAREMETAL_PLAIN_READS`: copies from the pools' own mappings, no kernel call (#704).
+    #[cfg(target_vendor = "apple")]
+    if let Some(whole) = super::title_reads::read_pooled(memory, at, out, span) {
+        return whole;
+    }
+    if let Some(whole) = memory.and_then(|m| m.read_mapped_with(at, out, span)) {
         return whole;
     }
     read_texture_bytes_known(at as *const u8, out, known_partial)

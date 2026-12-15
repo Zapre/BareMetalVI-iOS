@@ -1,0 +1,65 @@
+//! Reading title memory without a kernel call (#704). MetricKit samples of phone runs put
+//! `safe_read`'s `mach_vm_read_overwrite` (a Mach message; for more than a few pages the kernel
+//! builds a VM copy of the range and moves it into the destination) at 22 to 37% of every sample
+//! the host took, from the texture scanner's rounds, the probes at submission and the reads before
+//! an upload; the scanner's thread showed 75 to 95% of a core in stall reports. Title memory a
+//! pool shows can be copied from the pool's own mapping instead
+//! ([`super::memory::PoolTable::read_mapped_plain`]): the same bytes, no kernel call.
+//!
+//! `BAREMETAL_PLAIN_READS` (on on iOS, else off; `0` or `off` turns it off) chooses those copies
+//! for every read that pools show.
+
+use super::memory::PoolTable;
+
+/// An on/off switch whose unset (or empty) value is `ios`, and `0` or `off` is off: the rule of
+/// `BAREMETAL_THREAD_CLASSES` (`baremetal_hle::thread_class`), which `BAREMETAL_PLAIN_READS` follows.
+pub(super) fn on_unless_off(raw: Option<&str>, ios: bool) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => ios,
+        Some(v) => v != "0" && !v.eq_ignore_ascii_case("off"),
+    }
+}
+
+/// `BAREMETAL_PLAIN_READS` as the process starts.
+pub(super) fn plain_reads_at_launch() -> bool {
+    on_unless_off(baremetal_core::switches::PLAIN_READS.var().ok().as_deref(), cfg!(target_os = "ios"))
+}
+
+/// Reads `[at, at + out.len())` by copies from the pools' own mappings when plain reads are on and
+/// a pool shows some of it (`memory`, else the host's table): what
+/// [`PoolTable::read_mapped_with`] answers, with `fallback` for a pool without its own mapping.
+/// `None`: the caller reads as it did before.
+pub(super) fn read_pooled(
+    memory: Option<&PoolTable>,
+    at: usize,
+    out: &mut [u8],
+    fallback: impl FnMut(usize, &mut [u8]) -> bool,
+) -> Option<bool> {
+    if !super::plain_reads() {
+        return None;
+    }
+    let read = memory.unwrap_or_else(|| super::glue::pools().as_ref()).read_mapped_plain(at, out, fallback);
+    if read.is_some() {
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::PlainReads, 1);
+    }
+    read
+}
+
+#[cfg(test)]
+mod tests {
+    use super::on_unless_off;
+
+    #[test]
+    fn unset_follows_the_platform_and_zero_or_off_turns_it_off() {
+        assert!(on_unless_off(None, true));
+        assert!(!on_unless_off(None, false));
+        assert!(on_unless_off(Some(" "), true));
+        assert!(!on_unless_off(Some(""), false));
+        for off in ["0", "off", "OFF", " 0 "] {
+            assert!(!on_unless_off(Some(off), true), "{off:?}");
+        }
+        for on in ["1", "on", "yes"] {
+            assert!(on_unless_off(Some(on), false), "{on:?}");
+        }
+    }
+}
