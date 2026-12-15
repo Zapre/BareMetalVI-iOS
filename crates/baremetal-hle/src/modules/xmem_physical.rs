@@ -890,7 +890,7 @@ fn naming_calls() -> bool {
     let releases = super::xmem_released::on();
     #[cfg(not(target_vendor = "apple"))]
     let releases = false;
-    tracing_owners() || releases
+    tracing_owners() || releases || super::xmem_moves::on()
 }
 
 /// The outermost public call this thread is in (empty outside one, or when calls are not named).
@@ -1795,19 +1795,42 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
             physical.met_hole = true;
         }
     }
+    let moves = super::xmem_moves::on();
     for k in 0..len / PAGE {
         let at = base + k * PAGE;
         match physical.shown.entry(slice.key(k)) {
             Entry::Vacant(entry) => {
                 entry.insert(Addresses::One(at));
+                if moves {
+                    super::xmem_moves::came(moved_page(&slice, k), at, &[], current_call());
+                }
             }
             Entry::Occupied(mut entry) => {
                 let shown = entry.get_mut();
                 shown.push(at);
+                if moves {
+                    let others: Vec<usize> = shown
+                        .as_slice()
+                        .iter()
+                        .copied()
+                        .filter(|&a| a != at)
+                        .collect();
+                    super::xmem_moves::came(moved_page(&slice, k), at, &others, current_call());
+                }
             }
         }
     }
     physical.views.insert(base, (len, slice));
+}
+
+/// Page `k` of the slices from `slice` on, as `BAREMETAL_TRACE_PAGE_MOVES` names it.
+fn moved_page(slice: &Slice, k: usize) -> super::xmem_moves::Page {
+    super::xmem_moves::Page {
+        key: slice.key(k),
+        pool: slice.pool.info.id,
+        index: slice.index + k,
+        pool_at: slice.pool.info.base + (slice.index + k) * PAGE,
+    }
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
@@ -1899,7 +1922,21 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let (from, to) = (at.max(base), (at + size).min(end));
         for k in (from - at) / PAGE..(to - at) / PAGE {
             if let Entry::Occupied(mut entry) = physical.shown.entry(slice.key(k)) {
-                if entry.get_mut().remove(at + k * PAGE) {
+                let last = entry.get_mut().remove(at + k * PAGE);
+                if super::xmem_moves::on() {
+                    let rest = if last {
+                        &[][..]
+                    } else {
+                        entry.get().as_slice()
+                    };
+                    super::xmem_moves::left(
+                        moved_page(&slice, k),
+                        at + k * PAGE,
+                        rest,
+                        current_call(),
+                    );
+                }
+                if last {
                     entry.remove();
                     if physical.pinned.contains_key(&slice.key(k)) {
                         unpinned.push(slice.key(k));

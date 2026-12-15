@@ -47,6 +47,8 @@ pub mod xmem_blocks;
 #[cfg(target_vendor = "apple")]
 pub mod xmem_physical;
 #[cfg(target_vendor = "apple")]
+mod xmem_moves;
+#[cfg(target_vendor = "apple")]
 mod xmem_posix;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod xmem_released;
