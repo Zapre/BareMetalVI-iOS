@@ -101,7 +101,8 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
             continue;
         }
         let span = NativeHost::table_span(h, slot, *at, Some(binding));
-        if guard {
+        // Nearly always nothing is pending: no walk over the span then.
+        if guard && !h.pending_mirror.borrow().is_empty() {
             let nulled = {
                 let pending = h.pending_mirror.borrow();
                 let may = |i: usize| h.shown(i).is_none() && storable_or_unknown(h.start, h.kind, i);
