@@ -207,7 +207,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MEMORY_TABLE_FAST` | enum | off | value | experimental | 1 builds page tables per mapping run without per-page lookups. verify compares legacy (#1, expires 2026-12-17) |
 | `BAREMETAL_MESH_FIT` | bool | on | unless 0 | kill switch | 0 leaves an over-limit linked mesh program as linked, so it is refused as before |
 | `BAREMETAL_MESH_OVER_LIMIT` | bool | off | only 1 | diagnostic | 1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion |
-| `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | int | unset | value | experimental | MiB of host texture copies to keep before evicting the least recently used; unset, 0 or not a number: no limit |
+| `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | int | unset | value | experimental | MiB of sampled host texture copies (not targets, depth or GPU-written) to keep; past it, least recently used first; unset, 0 or not a number: no limit |
 | `BAREMETAL_TEXTURE_WIRED_CEILING_MB` | int | 8192 on iOS, else unset | value | experimental | MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off |
 | `BAREMETAL_MIRROR_BATCH` | bool | on | unless 0 | kill switch | 0 mirrors each descriptor of a range one at a time instead of as a batch |
 | `BAREMETAL_MIRROR_CACHE` | bool | on | unless 0 | kill switch | 0 disables the bounded descriptor-content cache, so each changed slot is decoded again |

@@ -19,14 +19,16 @@ BAREMETAL_CONSOLE_PIPELINES=0
 BAREMETAL_OUTPUT=1280x720
 BAREMETAL_RENDER_SCALE=0.5
 
-# Host texture copies: past this many MiB, copies nothing shows are given up, then textures heap
-# entries show are made again as their mip tails (256 texels a side at most), least recently named
-# first; giving a shown texture up whole and clearing its entries (BAREMETAL_COLD_HEAP_EVICT) is
-# the last resort. The top two mip levels of large sampled textures are left off throughout
-# (level 0 from 1024 a side, level 1 too from 4096). The budget also comes down by what wired
-# memory is past BAREMETAL_TEXTURE_WIRED_CEILING_MB (8192 on a phone unless set). Runs 2314
-# (texture copies 1.81 GB, 8.6 GB wired) held; run 2358 (2.3 GB, 9.2 GB wired) ran out of memory.
-BAREMETAL_METAL_TEXTURE_BUDGET_MB=1792
+# Host texture copies: the budget is for sampled copies filled from title memory (targets, depth
+# and GPU-written textures stay whatever it is: 1,640 MiB of them in build 0043). Past this many
+# MiB, copies nothing shows are given up, then textures heap entries show are made again as their
+# mip tails (256 texels a side at most), least recently named first; giving a shown texture up
+# whole and clearing its entries (BAREMETAL_COLD_HEAP_EVICT) is the last resort, and only while
+# wired memory is past BAREMETAL_TEXTURE_WIRED_CEILING_MB (8192 on a phone unless set), which also
+# lowers the budget by the excess. The top two mip levels of large sampled textures are left off
+# throughout (level 0 from 1024 a side, level 1 too from 4096). Run 2358 (2.3 GB of copies, 9.2 GB
+# wired) ran out of memory; 0043's sampled copies were 164 MiB on the host.
+BAREMETAL_METAL_TEXTURE_BUDGET_MB=1024
 BAREMETAL_TEXTURE_DROP_TOP_MIP=2
 BAREMETAL_COLD_HEAP_EVICT=1
 

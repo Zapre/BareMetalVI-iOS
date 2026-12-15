@@ -14,9 +14,16 @@
 //! their entries show a texture, blurry, not nothing. One is made whole again when a draw the scan
 //! sees or a submission's tables name it, or when the budget has room again. Giving up a shown
 //! texture whole and clearing its entries is left as the last resort, still under
-//! `BAREMETAL_COLD_HEAP_EVICT=1`, and logged. On a phone the budget also comes down by what the
-//! system's wired memory is past `BAREMETAL_TEXTURE_WIRED_CEILING_MB`: what the GPU holds is wired,
-//! and the system ends the app when it runs short, whatever the app's own figures say.
+//! `BAREMETAL_COLD_HEAP_EVICT=1`, and logged; where a wired ceiling is set (a phone), only while
+//! wired memory is past it. On a phone the budget also comes down by what the system's wired
+//! memory is past `BAREMETAL_TEXTURE_WIRED_CEILING_MB`: what the GPU holds is wired, and the system
+//! ends the app when it runs short, whatever the app's own figures say.
+//!
+//! The budget is for the copies it can give up or shrink: sampled textures filled only from title
+//! memory. Targets, depth, GPU-written textures and those viewed for unordered access stay
+//! whatever the budget, so counting them only left it less room for the rest: in build 0043 they
+//! were 1,640 of 1,806 MiB of copies, the budget 1,792 MiB, and the last resort cleared entries
+//! with the phone's wired memory at 3.3 GB.
 
 use super::super::host::DescriptorBackend;
 use super::super::title::Title;
@@ -29,7 +36,7 @@ pub(super) const TAIL_SIDE: u32 = 256;
 
 /// The least the budget comes down to for wired memory: below it, giving up copies costs more in
 /// uploads than it saves.
-pub(super) const WIRED_FLOOR: u64 = 256 << 20;
+pub(super) const WIRED_FLOOR: u64 = 64 << 20;
 
 /// Shrunk textures made whole again at one check while the budget has room.
 const RESTORE_PER_CHECK: usize = 8;
@@ -65,17 +72,35 @@ pub(super) fn wired_ceiling(var: Option<&str>, phone: bool) -> u64 {
     }
 }
 
-/// Bytes of wired memory past the ceiling, read at most twice a second.
+/// Whether the last resort may clear entries: where a wired ceiling is set, only while wired
+/// memory is past it (with room, a material made blank costs more than the memory it frees);
+/// where none is, as the switch says.
+pub(super) fn clear_allowed(watched: bool, excess: u64) -> bool {
+    !watched || excess > 0
+}
+
+/// The wired ceiling in bytes (0: none).
 #[cfg(target_vendor = "apple")]
-fn wired_excess() -> u64 {
-    use std::sync::Mutex;
+fn ceiling() -> u64 {
     static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let ceiling = *CEILING.get_or_init(|| {
+    *CEILING.get_or_init(|| {
         wired_ceiling(
             baremetal_core::switches::TEXTURE_WIRED_CEILING_MB.var().ok().as_deref(),
             cfg!(target_os = "ios"),
         )
-    });
+    })
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn ceiling() -> u64 {
+    0
+}
+
+/// Bytes of wired memory past the ceiling, read at most twice a second.
+#[cfg(target_vendor = "apple")]
+fn wired_excess() -> u64 {
+    use std::sync::Mutex;
+    let ceiling = ceiling();
     if ceiling == 0 {
         return 0;
     }
@@ -101,9 +126,35 @@ fn wired_excess() -> u64 {
 static SHRINK_TRACE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
-    /// The budget this check keeps to ([`effective_limit`]).
+    /// The budget this check keeps to ([`effective_limit`]), for [`Self::budget_counted`].
     pub(super) fn budget_limit(&self) -> u64 {
-        effective_limit(self.budget.limit, self.budget.live, wired_excess())
+        effective_limit(self.budget.limit, self.budget_counted(), wired_excess())
+    }
+
+    /// Bytes of the copies the budget is for: those it can give up or shrink.
+    pub(super) fn budget_counted(&self) -> u64 {
+        self.budget.live.saturating_sub(self.budget.fixed)
+    }
+
+    /// Counts again, every `RECHECK` submissions, the copies the budget can neither give up nor
+    /// shrink ([`Title::holds_only_memory`] does not hold for them).
+    pub(super) fn count_fixed(&mut self) {
+        let serial = self.budget.serial;
+        if self.budget.fixed_at != 0 && serial.saturating_sub(self.budget.fixed_at) < super::RECHECK {
+            return;
+        }
+        self.budget.fixed_at = serial.max(1);
+        self.budget.fixed = self
+            .textures
+            .iter()
+            .filter(|&(&key, t)| !self.holds_only_memory(key, t))
+            .map(|(_, t)| t.host_bytes)
+            .sum();
+    }
+
+    /// [`clear_allowed`] now.
+    pub(super) fn may_clear_entries(&self) -> bool {
+        clear_allowed(ceiling() != 0, wired_excess())
     }
 
     /// Whether texture `key`, which a heap entry shows, may be made again as its mip tail: filled
@@ -209,7 +260,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 continue;
             };
             let whole = t.info.host_desc_without(t.info.dropped_levels()).map_or(0, |d| super::host_texture_bytes(&d));
-            if limit != 0 && self.budget.live + whole > limit / 4 * 3 {
+            if limit != 0 && self.budget_counted() + whole > limit / 4 * 3 {
                 break;
             }
             self.restore_shrunk(key);
@@ -264,6 +315,13 @@ mod tests {
         assert_eq!(effective_limit(1024 * MIB, 1800 * MIB, 500 * MIB), 1024 * MIB, "a lower budget stays");
         assert_eq!(effective_limit(0, 1800 * MIB, 500 * MIB), 1300 * MIB, "an excess makes a budget");
         assert_eq!(effective_limit(0, 300 * MIB, 500 * MIB), WIRED_FLOOR, "not below the floor");
+    }
+
+    #[test]
+    fn entries_are_cleared_only_past_a_set_wired_ceiling() {
+        assert!(!clear_allowed(true, 0), "a phone with room: never");
+        assert!(clear_allowed(true, 300 * MIB), "a phone past its ceiling: the last resort");
+        assert!(clear_allowed(false, 0), "no ceiling (a Mac): as the switch says");
     }
 
     #[test]

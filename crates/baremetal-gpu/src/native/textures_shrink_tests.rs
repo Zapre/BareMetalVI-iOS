@@ -137,3 +137,47 @@ fn shrunk_textures_come_back_whole_when_the_budget_has_room() {
     t.keep_to_budget();
     assert!(t.shrunk.contains(&1), "too little room");
 }
+
+/// The budget is for the copies it can give up or shrink: a render target's bytes do not count, so
+/// a budget the sampled copies fit leaves them alone however large the targets are.
+#[test]
+fn targets_and_depth_do_not_count_against_the_budget() {
+    let (mut t, _mem) = shown_texture(1024, 11);
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 2048,
+        height: 2048,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let target = vec![0u8; layout.size as usize];
+    t.texture_created(
+        2,
+        TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 2048,
+            height: 2048,
+            depth_or_layers: 1,
+            flags: RENDER_TARGET,
+            layout,
+            memory: target.as_ptr(),
+            size: target.len(),
+        },
+    );
+    assert!(t.realize(2));
+    let sampled = t.textures[&1].host_bytes;
+    assert!(t.budget.live > sampled + (16 << 20), "the target is most of the copies");
+    t.set_texture_budget(sampled + (1 << 20));
+    t.budget.serial = 200;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert_eq!(t.budget.fixed, t.textures[&2].host_bytes, "the target is what the budget cannot touch");
+    assert!(!t.shrunk.contains(&1), "the sampled copy fits its budget: not shrunk");
+    assert_eq!(t.textures[&1].dropped, 0);
+}

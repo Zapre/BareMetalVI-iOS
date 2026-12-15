@@ -4863,6 +4863,11 @@ pub struct Budget {
     next_check: u64,
     /// When the trace last logged.
     logged: Option<std::time::Instant>,
+    /// Bytes of copies the budget can neither give up nor shrink (targets, depth, GPU-written,
+    /// viewed for unordered access), as last counted, and the submission counted at (0: never):
+    /// the budget is for the rest (`shrink.rs`).
+    pub(super) fixed: u64,
+    pub(super) fixed_at: u64,
     /// Resources the tables of submissions being made (and of their held work) name, with how many
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
@@ -5250,9 +5255,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
         self.trace_shrink();
-        // The budget set, less what wired memory is past its ceiling (`shrink.rs`).
+        // The budget is for copies it can give up or shrink, and comes down by what wired memory
+        // is past its ceiling (`shrink.rs`).
+        self.count_fixed();
         let limit = self.budget_limit();
-        let over = self.budget.live.saturating_sub(limit);
+        let counted = self.budget_counted();
+        let over = counted.saturating_sub(limit);
         let check = limit > 0 && over > 0 && serial >= self.budget.next_check;
         if over == 0 {
             self.restore_with_room();
@@ -5299,7 +5307,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
             // right at the budget boundary.
             let low_water = limit * 9 / 10;
-            let target_free = self.budget.live.saturating_sub(low_water).max(over);
+            let target_free = counted.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
             let freed_unshown: u64 = to_evict
                 .iter()
@@ -5314,7 +5322,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 0
             };
             let freed = freed_unshown + shrunk;
-            if freed < target_free && !cold_heap.is_empty() {
+            if freed < target_free && !cold_heap.is_empty() && self.may_clear_entries() {
                 // Not one shrunk at this check: its tail is counted as freed already.
                 let before = shrunk_before.unwrap_or_default();
                 cold_heap.retain(|&(key, _, _)| {
