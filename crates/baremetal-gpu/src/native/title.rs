@@ -1147,6 +1147,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             match host.execute(&q, &refs, &[], &signals) {
                 Ok(()) => {
+                    super::held_trace::submitted(host.backend.work_mark(), queue, &lists);
                     back.submitted(host, textures, ours);
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;
@@ -1289,6 +1290,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     hold_text(&h.kind, &read, &fence)
                 )
             }));
+        if super::held_trace::on() {
+            let fence_text = |token: usize, value: u64| match fence(token) {
+                Some((key, done, note)) => format!("fence {key:#x} for {value}, GPU at {done}{note}"),
+                None => format!("a fence for {value} (gone)"),
+            };
+            let queues = super::held_trace::queues_of(&self.held, &fence_text);
+            super::held_trace::report(&queues, &read, &|mark| self.host.backend.work_done(mark));
+        }
         out
     }
 

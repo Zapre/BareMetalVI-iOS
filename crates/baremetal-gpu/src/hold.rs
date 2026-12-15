@@ -130,6 +130,9 @@ fn note(done: &mut Pumped, queue: usize, held_since: &mut Option<Instant>, ok: b
     }
 }
 
+/// A queue's key, how long its head has been held and its items, in order ([`Held::backlogs`]).
+pub(crate) type Backlog<'a, S> = (usize, Option<Duration>, Vec<&'a Item<S>>);
+
 /// Every queue's held work.
 pub(crate) struct Held<S> {
     queues: Vec<(usize, Fifo<S>)>,
@@ -266,6 +269,18 @@ impl<S> Held<S> {
                     Item::FenceWait(token, value) => HoldKind::Fence { token: *token, value: *value },
                 };
                 Some(Hold { queue: *queue, items: items.len(), held_for: at.elapsed(), kind })
+            })
+            .collect()
+    }
+
+    /// Every queue's items in order, with how long its head has been held (`None`: not found
+    /// held), for a report (`native::held_trace`).
+    pub(crate) fn backlogs(&self) -> Vec<Backlog<'_, S>> {
+        self.queues
+            .iter()
+            .map(|(queue, items)| {
+                let held_for = items.front().and_then(|(_, _, at)| at.map(|at| at.elapsed()));
+                (*queue, held_for, items.iter().map(|(item, ..)| item).collect())
             })
             .collect()
     }

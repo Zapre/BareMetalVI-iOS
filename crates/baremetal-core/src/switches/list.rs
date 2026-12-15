@@ -540,6 +540,8 @@ super::switches! {
         "Frames: every 64 frames reports heap residency, including entries no bound table named for that long";
     TRACE_HOLD: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each queue head when it is first found held and when it goes on";
+    TRACE_HELD_WRITES: Bool = "off", Gpu, Diagnostic, Set,
+        "Once a queue head is held on a value for 3 s: where the writes it waits for are, and the held backlogs";
     TRACE_IC: Int = "unset", Gpu, Diagnostic, Value,
         "Traces the irradiance cache verify pass one frame in N; empty or 0 is off; a non-number means 16";
     TRACE_KIT: Bool = "off", Gpu, Diagnostic, Set,
