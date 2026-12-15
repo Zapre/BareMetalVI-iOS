@@ -10,12 +10,35 @@ unsafe extern "C" {
     fn pthread_self() -> usize;
     fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
     fn pthread_get_qos_class_np(thread: usize, qos: *mut u32, relative_priority: *mut i32) -> i32;
+    fn pthread_override_qos_class_start_np(thread: usize, qos: u32, relative_priority: i32) -> usize;
 }
 
 /// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
 pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+/// `QOS_CLASS_USER_INITIATED` in `<sys/qos.h>`.
+pub const QOS_CLASS_USER_INITIATED: u32 = 0x19;
 /// `QOS_CLASS_DEFAULT` in `<sys/qos.h>`.
 pub const QOS_CLASS_DEFAULT: u32 = 0x15;
+/// `QOS_CLASS_UTILITY` in `<sys/qos.h>`: the system keeps such threads on the efficiency cores.
+pub const QOS_CLASS_UTILITY: u32 = 0x11;
+
+/// Puts the calling thread in QoS class `qos` (one of the `QOS_CLASS_*`) at `relative_priority`
+/// (0 to -15); whether the system took it.
+pub fn set_qos(qos: u32, relative_priority: i32) -> bool {
+    // SAFETY: libSystem's documented call, for the calling thread only.
+    unsafe { pthread_set_qos_class_self_np(qos, relative_priority) == 0 }
+}
+
+/// Raises another thread of this process (its `pthread_t`) to at least QoS class `qos` for as long as
+/// the process lives (`pthread_override_qos_class_start_np`, never ended): for a thread whose code
+/// is not ours to change. Whether the system took it.
+///
+/// # Safety
+/// `thread` is a live thread of this process.
+pub unsafe fn raise_other(thread: usize, qos: u32) -> bool {
+    // SAFETY: as the caller promises.
+    unsafe { pthread_override_qos_class_start_np(thread, qos, 0) != 0 }
+}
 
 /// A thread started by [`spawn`].
 #[derive(Debug)]

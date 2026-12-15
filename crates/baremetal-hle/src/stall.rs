@@ -418,8 +418,7 @@ fn start_load_line() {
         return;
     };
     let spawned = std::thread::Builder::new().name("thread-load".into()).spawn(move || {
-        #[cfg(target_vendor = "apple")]
-        baremetal_platform::thread::lower_priority();
+        crate::thread_class::bookkeeping();
         loop {
             std::thread::sleep(Duration::from_secs(every));
             let seen = threads();
@@ -445,6 +444,50 @@ fn start_load_line() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "no thread for the thread load line");
+    }
+}
+
+/// Raises the host threads of other crates that the classes put in the frame class by name
+/// (`thread_class::RAISED_BY_NAME`: the GPU's submit thread, which title threads wait for when
+/// its queue is full) with an override, once each: 5, 15 and 30 s after the title starts, then
+/// every minute, as such threads are made when the title first needs them.
+fn start_raising() {
+    if !crate::thread_class::on() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("thread-classes".into()).spawn(|| {
+        crate::thread_class::bookkeeping();
+        let mut raised: Vec<u32> = Vec::new();
+        for wait in [5u64, 10, 15].into_iter().chain(std::iter::repeat(60)) {
+            std::thread::sleep(Duration::from_secs(wait));
+            for t in threads() {
+                if t.key == 0
+                    || raised.contains(&t.id)
+                    || !crate::thread_class::RAISED_BY_NAME.contains(&t.name.as_str())
+                {
+                    continue;
+                }
+                raised.push(t.id);
+                // SAFETY: the thread was alive a moment ago, and these threads live as long as the
+                // process (the submit thread ends only with it).
+                let ok = unsafe {
+                    baremetal_platform::thread::raise_other(
+                        t.key,
+                        baremetal_platform::thread::QOS_CLASS_USER_INTERACTIVE,
+                    )
+                };
+                tracing::info!(
+                    name = %t.name,
+                    id = t.id,
+                    priority_before = t.priority,
+                    raised = ok,
+                    "thread class: a host thread of the frame is raised to user-interactive"
+                );
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no thread to raise the frame's host threads");
     }
 }
 
@@ -760,6 +803,7 @@ pub fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         start_load_line();
+        start_raising();
         let raw = baremetal_core::switches::STALL_REPORT.var().ok();
         let Some(limit) = limit_of(raw.as_deref(), cfg!(target_os = "ios")) else {
             return;
@@ -767,6 +811,7 @@ pub fn start() {
         let spawned = std::thread::Builder::new()
             .name("stall-report".into())
             .spawn(move || {
+                crate::thread_class::bookkeeping();
                 #[cfg(target_vendor = "apple")]
                 progress::add_reporter("title", title_wait);
                 let mut watch = Watch {

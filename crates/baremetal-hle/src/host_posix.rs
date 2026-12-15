@@ -677,8 +677,11 @@ pub(crate) fn set_thread_priority(handle: *mut c_void, priority: i32) -> bool {
         return false;
     };
     t.priority.store(priority, Ordering::Relaxed);
-    if priority >= 1 && promote_asked() && t.tid.load(Ordering::Relaxed) == thread::current_id() {
-        thread::set_user_interactive();
+    if t.tid.load(Ordering::Relaxed) == thread::current_id() {
+        if priority >= 1 && promote_asked() {
+            thread::set_user_interactive();
+        }
+        crate::thread_class::title_priority_set(priority);
     }
     true
 }
@@ -1225,6 +1228,12 @@ pub extern "system" fn CreateThread(
                 if promote_asked() && me.priority.load(Ordering::Relaxed) >= 1 {
                     thread::set_user_interactive();
                 }
+                // Its class (`BAREMETAL_THREAD_CLASSES`), from its function and that priority.
+                crate::thread_class::title_thread_started(
+                    me.start,
+                    me.param,
+                    me.priority.load(Ordering::Relaxed),
+                );
             },
             move |code| {
                 system::fls_thread_exit();

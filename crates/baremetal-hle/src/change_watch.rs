@@ -1141,21 +1141,30 @@ mod sys {
                 })
                 .collect();
             // The fixed ranges' thread also serves the records the scan promotes.
-            let spawned = std::thread::Builder::new().name("change watch".into()).spawn(move || fixed(ranges));
+            let spawned = std::thread::Builder::new().name("change watch".into()).spawn(move || {
+                crate::thread_class::bookkeeping();
+                fixed(ranges)
+            });
             if let Err(error) = spawned {
                 return tracing::warn!(%error, "change watch: no thread; nothing watched");
             }
             let spans = records.len();
             if !records.is_empty() {
                 let n = records.len();
-                let spawned = std::thread::Builder::new().name("record scan".into()).spawn(move || scan(records));
+                let spawned = std::thread::Builder::new().name("record scan".into()).spawn(move || {
+                    crate::thread_class::bookkeeping();
+                    scan(records)
+                });
                 if let Err(error) = spawned {
                     tracing::warn!(%error, spans = n, "change watch: no thread for the record scan");
                 }
             }
             let halves_n = halving.len();
             for span in halving {
-                let spawned = std::thread::Builder::new().name("halves scan".into()).spawn(move || halves(span));
+                let spawned = std::thread::Builder::new().name("halves scan".into()).spawn(move || {
+                    crate::thread_class::bookkeeping();
+                    halves(span)
+                });
                 if let Err(error) = spawned {
                     tracing::warn!(%error, "change watch: no thread for a low-half scan");
                 }

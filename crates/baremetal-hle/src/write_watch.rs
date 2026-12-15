@@ -498,7 +498,10 @@ mod sys {
             PAGE.store(page(), Ordering::Release);
             if let Err(e) = std::thread::Builder::new()
                 .name("write watch".into())
-                .spawn(run)
+                .spawn(|| {
+                    crate::thread_class::bookkeeping();
+                    run()
+                })
             {
                 result = Err(format!("no thread for the watch: {e}"));
             }

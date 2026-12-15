@@ -275,7 +275,10 @@ pub fn start() {
         if every.is_none() && !values {
             return;
         }
-        let spawned = std::thread::Builder::new().name("command pages".into()).spawn(move || watch(every, values, trap));
+        let spawned = std::thread::Builder::new().name("command pages".into()).spawn(move || {
+            crate::thread_class::bookkeeping();
+            watch(every, values, trap)
+        });
         if let Err(error) = spawned {
             tracing::warn!(%error, "command pages: no thread for the watch");
         }

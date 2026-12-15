@@ -15,6 +15,8 @@ pub mod abi;
 pub mod footprint;
 /// Pipelines earlier runs made, made again at boot (`baremetal_core::warm`).
 mod pipeline_warm;
+/// Which cores each thread asks for on the phone (`BAREMETAL_THREAD_CLASSES`).
+mod thread_class;
 /// The system's allocator with large blocks counted by size and by where they were asked for.
 #[cfg(target_vendor = "apple")]
 pub mod heap_watch;

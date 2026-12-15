@@ -635,13 +635,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        // Streamed textures and geometry: frames wait for them.
+                        crate::thread_class::work();
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
         if baremetal_core::switches::DSTORAGE_LOG.on() {
             let _ = std::thread::Builder::new().name("dstorage log".into()).spawn(|| {
+                crate::thread_class::bookkeeping();
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     let g = scheduler.lock();

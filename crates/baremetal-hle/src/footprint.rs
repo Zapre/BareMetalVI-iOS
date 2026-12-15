@@ -389,7 +389,7 @@ pub fn start() {
             .spawn(move || {
                 // Below the title's threads: a count of the pools' pages can take most of a second.
                 #[cfg(target_vendor = "apple")]
-                baremetal_platform::thread::lower_priority();
+                crate::thread_class::bookkeeping();
                 loop {
                     log(None);
                     std::thread::sleep(std::time::Duration::from_secs(seconds));

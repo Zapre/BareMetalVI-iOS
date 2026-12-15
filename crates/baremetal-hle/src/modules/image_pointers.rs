@@ -140,7 +140,10 @@ mod sys {
                 Ok(None) => return,
                 Err(why) => return tracing::warn!("image pointers: {why}; not watched"),
             };
-            let spawned = std::thread::Builder::new().name("image pointers".into()).spawn(move || watch(every));
+            let spawned = std::thread::Builder::new().name("image pointers".into()).spawn(move || {
+                crate::thread_class::bookkeeping();
+                watch(every)
+            });
             if let Err(error) = spawned {
                 tracing::warn!(%error, "image pointers: no thread for the watch");
             }

@@ -1,0 +1,203 @@
+//! Which cores each thread asks for on the phone (`BAREMETAL_THREAD_CLASSES`, on on iOS): two
+//! performance cores and four efficiency cores, and frames that wait on a few threads.
+//!
+//! * frame, user-interactive (kept on the performance cores): as before the title's main thread
+//!   and the thread that presents (`TitleQos::Frame`) and our audio threads; now also the title's
+//!   render thread (its entry title+0x23cefb0, which the title starts at BELOW_NORMAL), title
+//!   threads it asks HIGHEST or TIME_CRITICAL for, and the GPU's submit thread (raised from
+//!   outside with an override: its code is the GPU crate's);
+//! * work, user-initiated: title threads asked ABOVE_NORMAL for, the DirectStorage workers;
+//! * bookkeeping, utility (the efficiency cores): title threads asked LOWEST or IDLE for, and our
+//!   own watchers: the footprint line, the stall report and the load line, the memory watches.
+//!
+//! Everything else keeps what the system gives it. Title threads follow this only while
+//! `BAREMETAL_TITLE_QOS` is unset: a value there governs them as before. Each title thread's class
+//! is logged once with its function and priority, so a log has the title's thread table.
+
+use std::sync::LazyLock;
+
+/// The class a thread is put in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    Frame,
+    Work,
+    Bookkeeping,
+}
+
+impl Class {
+    fn name(self) -> &'static str {
+        match self {
+            Class::Frame => "frame (user-interactive)",
+            Class::Work => "work (user-initiated)",
+            Class::Bookkeeping => "bookkeeping (utility)",
+        }
+    }
+}
+
+/// `BAREMETAL_THREAD_CLASSES` read: unset is on on iOS only; `0` or `off` is off.
+pub(crate) fn on_of(raw: Option<&str>, ios: bool) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => ios,
+        Some(v) => v != "0" && !v.eq_ignore_ascii_case("off"),
+    }
+}
+
+pub(crate) fn on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        on_of(
+            baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref(),
+            cfg!(target_os = "ios"),
+        )
+    });
+    *ON
+}
+
+/// Whether title threads follow the classes: on, and `BAREMETAL_TITLE_QOS` not set.
+fn for_title() -> bool {
+    on() && !baremetal_core::switches::TITLE_QOS.is_set()
+}
+
+/// The class of a title thread the title asked `priority` for (Windows' THREAD_PRIORITY_*).
+pub(crate) fn of_priority(priority: i32) -> Option<Class> {
+    match priority {
+        2.. => Some(Class::Frame),
+        1 => Some(Class::Work),
+        ..=-2 => Some(Class::Bookkeeping),
+        _ => None,
+    }
+}
+
+/// The title's thread trampoline (its `CreateThread` start: the thread's function is the first word
+/// of its parameter) and the render thread's function, with their first bytes, in the known build.
+const TRAMPOLINE: usize = 0x221_5EA0;
+const TRAMPOLINE_BYTES: [u8; 10] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x65, 0x48, 0x8b, 0x14, 0x25];
+const RENDER: usize = 0x23C_EFB0;
+const RENDER_BYTES: [u8; 12] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x31, 0xc9, 0xff, 0x15];
+
+/// The class of a title thread whose function is at image offset `function` (when known) and
+/// that the title asked `priority` for.
+pub(crate) fn of_title_thread(function: Option<usize>, priority: i32) -> Option<Class> {
+    if function == Some(RENDER) {
+        return Some(Class::Frame);
+    }
+    of_priority(priority)
+}
+
+/// Puts the calling thread in `class`.
+pub(crate) fn apply(class: Class) {
+    #[cfg(target_vendor = "apple")]
+    {
+        use baremetal_platform::thread as t;
+        let _ = match class {
+            Class::Frame => t::set_qos(t::QOS_CLASS_USER_INTERACTIVE, 0),
+            Class::Work => t::set_qos(t::QOS_CLASS_USER_INITIATED, 0),
+            Class::Bookkeeping => t::set_qos(t::QOS_CLASS_UTILITY, 0),
+        };
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = class;
+}
+
+/// For a watcher of ours: utility while the classes are on, else the lowest of the default class.
+pub(crate) fn bookkeeping() {
+    if on() {
+        apply(Class::Bookkeeping);
+    } else {
+        #[cfg(target_vendor = "apple")]
+        baremetal_platform::thread::lower_priority();
+    }
+}
+
+/// For a worker of ours that frames wait for (DirectStorage): user-initiated while the classes are on.
+pub(crate) fn work() {
+    if on() {
+        apply(Class::Work);
+    }
+}
+
+/// The image offset of the function a title thread runs, if it was started through the known
+/// build's trampoline: the first word of its parameter.
+fn title_function(start: usize, param: usize) -> Option<usize> {
+    let base = crate::modules::stream_budget::image()??;
+    if start != base + TRAMPOLINE || param == 0 {
+        return None;
+    }
+    // SAFETY: the known build's mapped image holds the trampoline and the render thread's entry.
+    let same = |at: usize, bytes: &[u8]| unsafe {
+        std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) == bytes
+    };
+    if !same(TRAMPOLINE, &TRAMPOLINE_BYTES) || !same(RENDER, &RENDER_BYTES) {
+        return None;
+    }
+    // The parameter is the title's (made by the trampoline's caller): read without trusting it.
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    {
+        let mut word = [0u64; 1];
+        if !crate::guest_stack::read_words(param as u64, &mut word) {
+            return None;
+        }
+        word[0].checked_sub(base as u64).map(|o| o as usize)
+    }
+    #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
+    None
+}
+
+/// A title thread starts its own code (on that thread, after any suspension): its class from its
+/// function and the priority the title asked for, logged once.
+pub(crate) fn title_thread_started(start: usize, param: usize, priority: i32) {
+    if !for_title() {
+        return;
+    }
+    let function = title_function(start, param);
+    let class = of_title_thread(function, priority);
+    if let Some(class) = class {
+        apply(class);
+    }
+    #[cfg(target_vendor = "apple")]
+    let thread = baremetal_platform::thread::current_id();
+    #[cfg(not(target_vendor = "apple"))]
+    let thread = 0u32;
+    tracing::info!(
+        thread,
+        function = %function.map_or_else(|| format!("{start:#x}"), |f| format!("title+{f:#x}")),
+        priority,
+        class = class.map_or("unchanged (default)", Class::name),
+        "thread class: a title thread starts"
+    );
+}
+
+/// The title set the calling thread's priority while it runs.
+pub(crate) fn title_priority_set(priority: i32) {
+    if let Some(class) = of_priority(priority).filter(|_| for_title()) {
+        apply(class);
+    }
+}
+
+/// Host threads of other crates raised to the frame class by name, from outside.
+pub(crate) const RAISED_BY_NAME: &[&str] = &["baremetal submit"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_parses() {
+        assert!(on_of(None, true));
+        assert!(!on_of(None, false));
+        assert!(!on_of(Some("0"), true));
+        assert!(!on_of(Some("off"), true));
+        assert!(on_of(Some("1"), false));
+    }
+
+    #[test]
+    fn title_threads_are_classed_by_function_then_priority() {
+        assert_eq!(of_title_thread(Some(RENDER), -1), Some(Class::Frame));
+        assert_eq!(of_title_thread(Some(0x221_5A60), 15), Some(Class::Frame));
+        assert_eq!(of_title_thread(None, 2), Some(Class::Frame));
+        assert_eq!(of_title_thread(None, 1), Some(Class::Work));
+        assert_eq!(of_title_thread(None, 0), None);
+        assert_eq!(of_title_thread(None, -1), None);
+        assert_eq!(of_title_thread(None, -2), Some(Class::Bookkeeping));
+        assert_eq!(of_title_thread(None, -15), Some(Class::Bookkeeping));
+    }
+}
