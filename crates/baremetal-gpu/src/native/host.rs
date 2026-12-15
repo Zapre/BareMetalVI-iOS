@@ -3933,6 +3933,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
         true
     }
 
+    /// An entry whose new record cannot be made into a view now (a zeroed descriptor, a released
+    /// resource's record, a console descriptor, a view of a resource the host does not know)
+    /// shows nothing until it can, unless it shows a texture (kept as before: a texture made again
+    /// later is written then, and a texture is the host's copy, not the title's pages). Left as it
+    /// was, it kept the buffer view of the slot's earlier record, over the pages that view was
+    /// made over, which the title may since have unmapped and mapped at another address for
+    /// something else: run 2023's heap victims took dispatch arguments that way, and a store
+    /// through such a slot cannot happen on the console, where the GPU reads the slot as it runs.
+    /// The record stays pending and is mirrored when it can be.
+    fn show_nothing_for_now(&self, heap: &NativeHeap<B>, index: usize) {
+        if heap.shown(index).is_some() {
+            return;
+        }
+        let earlier = heap.title_views.borrow_mut().remove(&index);
+        heap.typed_pending.borrow_mut().set(index, false, false);
+        self.backend.clear_entry(&heap.heap, index);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if let Some((addr, len, sig)) = earlier
+            && (n <= 32 || n.is_power_of_two())
+        {
+            let now = match self.alias_signature(addr, len) {
+                None => "not mapped now",
+                Some(s) if Some(s) == sig => "mapped as when the view was made",
+                Some(_) => "mapped to other pages now",
+            };
+            tracing::info!(
+                cleared = n,
+                heap = format_args!("{:#x}", heap.start),
+                index,
+                earlier = format_args!("{addr:#x}+{len:#x}"),
+                now,
+                "a descriptor slot whose record cannot be made into a view no longer shows its earlier buffer view"
+            );
+        }
+    }
+
     /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
     fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
         self.mirror_record_typed(heap, index, record, memory, epoch, false)
@@ -3962,6 +3999,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let Some(view) = view else {
             let _miss = self.miss_counter(miss, None, None, nothing);
+            self.show_nothing_for_now(heap, index);
             return Ok(false);
         };
         let mut stamp = self.stamp_of(record, memory, epoch, &view);
@@ -3974,7 +4012,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             || !matches!(&decoded, Some(Decoded::Buffer { addr, .. }) if *addr != 0)
             || typed_buffer(&view, &resources).is_some();
         let miss = self.miss_counter(miss, decoded.as_ref(), Some(&view), nothing);
-        let Some(decoded) = decoded else { return Ok(false); };
+        let Some(decoded) = decoded else {
+            drop(resources);
+            self.show_nothing_for_now(heap, index);
+            return Ok(false);
+        };
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }

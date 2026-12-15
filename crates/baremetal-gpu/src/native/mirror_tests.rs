@@ -1276,6 +1276,57 @@ fn unchanged_uav_follows_remaps_and_recovers_after_an_unmapped_attempt() {
     assert_eq!((old[0], new[0]), (44, 22));
 }
 
+/// A slot the title writes a record into that cannot be made into a view (a zeroed descriptor,
+/// bytes that are no view) stops showing its earlier buffer view: a store through it reaches
+/// nothing, not the pages the earlier view was made over (which the title may have handed out at
+/// another address since). The record is mirrored again once it is a view.
+#[test]
+fn a_slot_whose_new_record_is_no_view_stops_writing_its_earlier_buffer() {
+    let h = NativeHost::new(Recording::default());
+    let mut pages = vec![0u32; 16384];
+    let pool = PoolInfo { id: 1, base: pages.as_mut_ptr() as usize, len: 65536, memory_entry: None };
+    let address = 0x7000_0000usize;
+    h.memory.pool_created(&pool);
+    h.memory.mapped(address, 65536, &pool, 0);
+    let mut slots = [0u32; 8];
+    let handle = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    let mut res = [0u32; 14];
+    res[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8], view[10]) = (1, 1, 1, address as u32);
+    let place = || crate::descriptor::create_placed_uav(std::ptr::null_mut(), &res, &view, handle);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let write = |value: u32| {
+        h.remirror_tables(&roots, None);
+        let (ptr, size) = heap.heap.borrow().get(&0).copied().unwrap_or((0, 0));
+        if size >= 4 {
+            // SAFETY: the recording backend's non-null view resolves into the live vector.
+            unsafe { (ptr as *mut u32).write(value) };
+        }
+    };
+    place();
+    write(11);
+    assert_eq!(pages[0], 11);
+    // The title writes bytes that are no view (floats) into the slot.
+    // SAFETY: the slot is this test's array.
+    unsafe { (handle as *mut [u32; 3]).write([0x3f1c_09bf, 0x3eaf_8af7, 0xbe19_9a31]) };
+    write(22);
+    assert_eq!(pages[0], 11, "no store through the slot's earlier view");
+    // A zeroed descriptor, after a view: the same.
+    place();
+    write(33);
+    assert_eq!(pages[0], 33);
+    // SAFETY: as above.
+    unsafe { (handle as *mut [u32; 3]).write([0; 3]) };
+    write(44);
+    assert_eq!(pages[0], 33, "a zeroed slot reaches nothing");
+    // A view again: mirrored again.
+    place();
+    write(55);
+    assert_eq!(pages[0], 55);
+}
+
 #[test]
 fn submitted_table_buffer_owns_memory_after_more_than_eight_remaps() {
     let h = NativeHost::new(Recording::default());
