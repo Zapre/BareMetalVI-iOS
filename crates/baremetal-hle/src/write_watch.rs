@@ -1,6 +1,5 @@
 //! Watches on title memory: every store into a watched range is logged with the code and thread that made
-//! it (`BAREMETAL_WATCH_WRITES`, and the skipped job of `BAREMETAL_WATCH_BAD_JOB`), and chosen words are
-//! logged every few seconds (`BAREMETAL_WATCH_WORDS`).
+//! it (`BAREMETAL_WATCH_WRITES`), and chosen words are logged every few seconds (`BAREMETAL_WATCH_WORDS`).
 //!
 //! Why. Phone runs ended on title objects whose first word read 0x100000000: a job the job runner called
 //! (0x70062eba80 in builds 202612120206 and 1022's first launch, the same address with the same registers)
@@ -8,18 +7,24 @@
 //! 32-byte records of another kind, written by the title's CPU code. The same build writes the same records
 //! over the same addresses, so a watch armed from boot sees every owner the memory has before the end.
 //!
-//! How. The host pages holding a range are made read-only once the title has committed them (read-write),
-//! in the title's view and in the pool's own mapping (the host's own writes into physical pages go through
-//! that one). A store into them faults; the handler notes the address, the code (pc, lr and the frame
+//! Never over pool-backed memory. Committed `XMemVirtualAlloc` memory and mapped physical pages (the title's
+//! heaps among them) are pool-backed, and the GPU backend wraps that memory in Metal buffers. A page made
+//! read-only there loses the GPU's writes into the buffers that wrap it: in build 202612151500 the title's GPU
+//! sync slots never advanced while the watch held two heap pages of the same 64 MiB read-only, and the run
+//! froze at a cutscene; with the watch off they advanced. Such pages are refused, with one warning per range.
+//! What stays watchable is title memory no pool backs: the image's own sections, stacks, host heap blocks.
+//!
+//! How. The host pages holding a range are made read-only once the title has committed them (read-write)
+//! and no pool backs them. A store into them faults; the handler notes the address, the code (pc, lr and the frame
 //! records of the thread's own stack) and the thread, makes the page writable and lets the store run again.
 //! The watch's thread makes opened pages read-only again every `RESHUT`, logs the notes, and every `LOOK`
 //! looks at the ranges' pages again: pages committed since are armed, pages the host mapped anew are made
-//! read-only again, pages no longer committed are let go. Per range the first `most` stores are logged, then
+//! read-only again, pages no longer committed or now pool-backed are let go. Per range the first `most` stores are logged, then
 //! only stores by code not seen storing there before. Stores into the pages outside every range are counted.
 //!
 //! Limits. A store into a page in the `RESHUT` after another store into it is not seen (the page is open).
 //! The kernel does not fault on its own writes into a read-only page: a file read into those pages fails
-//! (EFAULT) while they are watched. The GPU writes through its own mappings and is not seen. Between the
+//! (EFAULT) while they are watched. Between the
 //! look that finds a page read-write and making it read-only, the host may decommit it: it is then readable
 //! until the next look. The handler goes in front of the others (the runtime's take every fault in lifted
 //! code) when the first page is armed; if another handler comes in front later, every page is let go and
@@ -196,6 +201,20 @@ pub fn signed(offset: i64) -> String {
     }
 }
 
+/// The host pages of `[at, at + len)` that may be made read-only, and those that may not: the pages
+/// `pool_backed` says pool-backed memory holds, which Metal buffers wrap (module docs).
+pub fn armable(
+    at: u64,
+    len: u64,
+    page: u64,
+    pool_backed: &dyn Fn(u64) -> bool,
+) -> (Vec<u64>, Vec<u64>) {
+    let (first, n) = pages_of(at, len, page);
+    (0..n)
+        .map(|i| first + i * page)
+        .partition(|&p| !pool_backed(p))
+}
+
 /// What the drain does with a store into a range: log it as one of the first, log it as by new code, or
 /// only count it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,11 +254,10 @@ mod sys {
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
-    /// Watched pages at most: the ranges' pages in the title's view and in the pool's own mapping.
+    /// Watched pages at most.
     pub const MOST_PAGES: usize = 64;
-    /// A watched page's address (0: none), and what to add to an address in it for the title's address.
+    /// A watched page's address (0: none).
     static PAGES: [AtomicU64; MOST_PAGES] = [const { AtomicU64::new(0) }; MOST_PAGES];
-    static SHIFT: [AtomicU64; MOST_PAGES] = [const { AtomicU64::new(0) }; MOST_PAGES];
     /// 1 while a fault has made the page writable and the watch's thread has not made it read-only again.
     static OPENED: [AtomicU8; MOST_PAGES] = [const { AtomicU8::new(0) }; MOST_PAGES];
     static PAGE: AtomicU64 = AtomicU64::new(0);
@@ -251,8 +269,7 @@ mod sys {
     const ADDR: usize = 1;
     const PC: usize = 2;
     const LR: usize = 3;
-    const VIA: usize = 4;
-    const NAME: usize = 5;
+    const NAME: usize = 4;
     const FRAME: usize = NAME + 4;
     const FIELDS: usize = FRAME + FRAMES;
     static HEAD: AtomicU64 = AtomicU64::new(0);
@@ -293,7 +310,6 @@ mod sys {
             return false;
         }
         OPENED[k].store(1, Ordering::Release);
-        let shift = SHIFT[k].load(Ordering::Relaxed);
         let n = HEAD.fetch_add(1, Ordering::Relaxed);
         let slot = &RING[(n % SLOTS) as usize];
         slot[SEQ].store(0, Ordering::Release);
@@ -306,10 +322,9 @@ mod sys {
                 (*machine).__ss.__fp,
                 (*machine).__ss.__sp,
             );
-            slot[ADDR].store(addr.wrapping_add(shift), Ordering::Relaxed);
+            slot[ADDR].store(addr, Ordering::Relaxed);
             slot[PC].store(pc, Ordering::Relaxed);
             slot[LR].store(lr, Ordering::Relaxed);
-            slot[VIA].store(u64::from(shift != 0), Ordering::Relaxed);
             let me = libc::pthread_self();
             let mut name = [0u8; 32];
             libc::pthread_getname_np(me, name.as_mut_ptr().cast(), name.len());
@@ -417,11 +432,11 @@ mod sys {
         at: Place,
         len: u64,
         most: u32,
-        /// When the watch on it ends (`None`: with the run).
-        until: Option<Instant>,
         tally: Tally,
         /// `at` resolved, once the image's base is known.
         start: Option<u64>,
+        /// Pool-backed memory holds some of it, and the warning was given.
+        refused: bool,
     }
 
     struct State {
@@ -456,33 +471,22 @@ mod sys {
     }
 
     /// Watches the stores into `[at, at + len)` (a title address), logging the first `most` and then those
-    /// by new code, until `until` or the end of the run, with offsets from `origin` (default `at`). The pages
-    /// are armed once committed.
-    pub fn watch(
-        name: String,
-        at: Place,
-        len: u64,
-        origin: Option<u64>,
-        most: u32,
-        until: Option<Instant>,
-    ) -> Result<(), String> {
-        let origin = origin
-            .or_else(|| at.resolve(crate::runtime::main_image().map(|b| b as u64)))
-            .unwrap_or(0);
+    /// by new code, with offsets from `at`. The pages are armed once committed, if no pool backs them.
+    fn watch(name: String, at: Place, len: u64, most: u32) -> Result<(), String> {
         {
             let mut state = state();
-            if state.ranges.len() >= MOST_RANGES * 2 {
+            if state.ranges.len() >= MOST_RANGES {
                 return Err(format!("{} ranges are watched already", state.ranges.len()));
             }
             state.ranges.push(Range {
                 name,
-                origin,
+                origin: 0,
                 at,
                 len,
                 most,
-                until,
                 tally: Tally::default(),
                 start: None,
+                refused: false,
             });
         }
         start_thread()
@@ -576,23 +580,13 @@ mod sys {
         })
     }
 
-    /// Looks at the ranges' pages: arms those committed since, makes those the host mapped anew read-only
-    /// again, lets go those no longer committed, and those of ranges whose watch ended.
+    /// Looks at the ranges' pages: arms those committed since that no pool backs, makes those the host mapped
+    /// anew read-only again, lets go those no longer committed or now pool-backed.
     fn look(state: &mut State, page: u64, image: Option<u64>) {
-        let now = Instant::now();
-        let mut ended = Vec::new();
-        state.ranges.retain(|r| {
-            let live = r.until.is_none_or(|u| now < u);
-            if !live {
-                ended.push((r.name.clone(), r.tally.seen));
-            }
-            live
-        });
-        for (name, seen) in ended {
-            tracing::warn!(stores = seen, "write watch: the watch on {name} ended");
-        }
-        // The pages wanted: each range's title pages, and where the pool's own mapping has them.
-        let mut wanted: Vec<(u64, u64)> = Vec::new();
+        // The pages wanted: each range's pages that no pool backs (module docs).
+        let pool_backed =
+            |p: u64| crate::modules::xmem_physical::pool_backed(p as usize, page as usize);
+        let mut wanted: Vec<u64> = Vec::new();
         for r in &mut state.ranges {
             if r.start.is_none() {
                 r.start = r.at.resolve(image);
@@ -601,54 +595,54 @@ mod sys {
                 }
             }
             let Some(start) = r.start else { continue };
-            let (first, n) = pages_of(start, r.len, page);
-            for i in 0..n {
-                let title = first + i * page;
-                if !wanted.iter().any(|&(at, _)| at == title) {
-                    wanted.push((title, 0));
+            let (pages, refused) = armable(start, r.len, page, &pool_backed);
+            if let Some(&first) = refused.first()
+                && !r.refused
+            {
+                r.refused = true;
+                tracing::warn!(
+                    "write watch: {} [{start:#x}, {:#x}) is not watched where pool-backed memory holds it (from page {first:#x}, {} of {} pages): Metal buffers wrap that memory and a read-only page there loses the GPU's writes",
+                    r.name,
+                    start + r.len,
+                    refused.len(),
+                    refused.len() + pages.len(),
+                );
+            }
+            for p in pages {
+                if !wanted.contains(&p) {
+                    wanted.push(p);
                 }
             }
         }
-        let mut places = Vec::new();
-        for &(title, _) in &wanted {
-            let ours = PAGES.iter().any(|p| p.load(Ordering::Relaxed) == title);
-            if !committed(title, ours) {
-                continue;
-            }
-            places.push((title, 0));
-            if let Some(own) = crate::modules::xmem_physical::in_pool(title as usize, page as usize)
-            {
-                places.push((own as u64, title.wrapping_sub(own as u64)));
-            }
-        }
-        // Let go: pages no longer wanted or committed.
+        let places: Vec<u64> = wanted
+            .into_iter()
+            .filter(|&p| committed(p, PAGES.iter().any(|w| w.load(Ordering::Relaxed) == p)))
+            .collect();
+        // Let go: pages no longer wanted, committed, or free of pools.
         for k in 0..MOST_PAGES {
             let at = PAGES[k].load(Ordering::Acquire);
-            if at == 0 {
+            if at == 0 || places.contains(&at) {
                 continue;
             }
-            let shift = SHIFT[k].load(Ordering::Relaxed);
-            if !places.contains(&(at, shift)) {
-                // Writable first, forgotten then: a store in between must not reach the handlers after this one.
-                if OPENED[k].load(Ordering::Acquire) == 0 && committed(at, true) {
-                    // SAFETY: a page this watch made read-only; back to read-write.
-                    unsafe {
-                        libc::mprotect(
-                            at as *mut c_void,
-                            page as usize,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                        )
-                    };
-                }
-                PAGES[k].store(0, Ordering::Release);
-                OPENED[k].store(0, Ordering::Release);
+            // Writable first, forgotten then: a store in between must not reach the handlers after this one.
+            if OPENED[k].load(Ordering::Acquire) == 0 && committed(at, true) {
+                // SAFETY: a page this watch made read-only; back to read-write.
+                unsafe {
+                    libc::mprotect(
+                        at as *mut c_void,
+                        page as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                };
             }
+            PAGES[k].store(0, Ordering::Release);
+            OPENED[k].store(0, Ordering::Release);
         }
         // Arm: new pages, and watched pages the host made read-write without a fault.
         if places.is_empty() || !may_arm(state, page) {
             return;
         }
-        for &(at, shift) in &places {
+        for &at in &places {
             let k = match (0..MOST_PAGES).find(|&k| PAGES[k].load(Ordering::Relaxed) == at) {
                 Some(k) => {
                     if OPENED[k].load(Ordering::Acquire) == 1 || !committed(at, false) {
@@ -662,13 +656,12 @@ mod sys {
                     else {
                         continue;
                     };
-                    SHIFT[k].store(shift, Ordering::Relaxed);
                     PAGES[k].store(at, Ordering::Release);
                     k
                 }
             };
             OPENED[k].store(0, Ordering::Release);
-            // SAFETY: committed title memory (or the pool's own mapping of it); only its protection changes.
+            // SAFETY: committed title memory no pool backs; only its protection changes.
             unsafe { libc::mprotect(at as *mut c_void, page as usize, libc::PROT_READ) };
         }
     }
@@ -725,15 +718,10 @@ mod sys {
             crate::stall::host_frame(&mut pc, field(PC));
             crate::stall::host_frame(&mut lr, field(LR));
             tracing::warn!(
-                "write watch: store {} at {at:#x} ({}{}) {}by {pc} (lr {lr}), calls {}; thread {:?}; the word there now {now}{}",
+                "write watch: store {} at {at:#x} ({}{}) by {pc} (lr {lr}), calls {}; thread {:?}; the word there now {now}{}",
                 r.tally.seen,
                 r.name,
                 signed(at.wrapping_sub(r.origin) as i64),
-                if field(VIA) == 1 {
-                    "through the pool's own mapping "
-                } else {
-                    ""
-                },
                 named(&frames),
                 String::from_utf8_lossy(&name),
                 if verdict == Verdict::NewCode {
@@ -829,7 +817,7 @@ mod sys {
             state().words = words.clone();
             for asked in &writes {
                 let name = format!("{}:{:#x}", asked.at, asked.len);
-                if let Err(why) = watch(name, asked.at, asked.len, None, asked.most, None) {
+                if let Err(why) = watch(name, asked.at, asked.len, asked.most) {
                     return tracing::warn!("write watch: {why}; nothing watched");
                 }
             }
@@ -846,7 +834,7 @@ mod sys {
 }
 
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-pub use sys::{start, watch};
+pub use sys::start;
 
 #[cfg(test)]
 mod tests {
@@ -934,6 +922,27 @@ mod tests {
         assert_eq!(pages_of(0x70_062e_bf00, 0x200, page), (0x70_062e_8000, 2));
         assert_eq!(pages_of(0x70_062e_8000, 0x4000, page), (0x70_062e_8000, 1));
         assert_eq!(pages_of(0x70_062e_8000, 0x4001, page), (0x70_062e_8000, 2));
+    }
+
+    #[test]
+    fn pool_backed_pages_are_never_armed() {
+        let page = 0x4000;
+        // Two pages, the second pool-backed (Metal wraps it): only the first may be made read-only.
+        let pool = |p: u64| p >= 0x70_062e_c000;
+        assert_eq!(
+            armable(0x70_062e_bf00, 0x200, page, &pool),
+            (vec![0x70_062e_8000], vec![0x70_062e_c000])
+        );
+        // All of it pool-backed, as the title's heap is: nothing armed.
+        assert_eq!(
+            armable(0x70_062e_ba40, 0x180, page, &|_| true),
+            (vec![], vec![0x70_062e_8000])
+        );
+        // No pool: every page.
+        assert_eq!(
+            armable(0x1_4000_1000, 0x4001, page, &|_| false),
+            (vec![0x1_4000_0000, 0x1_4000_4000], vec![])
+        );
     }
 
     #[test]

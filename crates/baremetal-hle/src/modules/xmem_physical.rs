@@ -660,6 +660,17 @@ pub fn in_pool(at: usize, len: usize) -> Option<usize> {
     Some(pool.info.base + start)
 }
 
+/// Whether a physical-page view shows any of title memory `[at, at + len)`: pool-backed memory (committed
+/// `XMemVirtualAlloc` memory and mapped physical pages), which the GPU backend wraps in Metal buffers. A page
+/// made read-only there loses the GPU's writes into the buffers that wrap it (build 202612151500: the title's
+/// GPU sync slots never advanced while a write watch held a page of the same chunk read-only).
+pub fn pool_backed(at: usize, len: usize) -> bool {
+    let physical = physical();
+    let end = at.saturating_add(len);
+    // Views do not overlap: the last one starting before `end` is the only one that can reach past `at`.
+    physical.views.range(..end).next_back().is_some_and(|(&base, (size, _))| base + size > at)
+}
+
 /// The view of the title's pager over its whole pool, once the title has mapped it
 /// ([`Observer::pager_view`]): the pool, the view's address and its length.
 pub fn pager_view() -> Option<(PoolInfo, usize, usize)> {
@@ -2763,6 +2774,22 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(r as *mut c_void, 5, std::ptr::null()), r as *mut c_void);
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn pool_backed_memory_is_where_a_view_shows() {
+        let a = allocate(1);
+        let r = reserve(3);
+        assert_eq!(XMemMapPhysicalPages(at(r, 1), 1, a.as_ptr()), at(r, 1));
+        let base = r as usize;
+        assert!(!pool_backed(base, PAGE));
+        assert!(pool_backed(base + PAGE - 1, 2));
+        assert!(pool_backed(base + PAGE + 8, 8));
+        assert!(!pool_backed(base + 2 * PAGE, PAGE));
+        assert!(pool_backed(base, 3 * PAGE));
+        assert_eq!(XMemMapPhysicalPages(at(r, 1), 1, std::ptr::null()), at(r, 1));
+        assert!(!pool_backed(base, 3 * PAGE));
+        assert_eq!(XMemFreePhysicalPages(1, a.as_ptr()), 1);
     }
 
     #[cfg(target_vendor = "apple")]

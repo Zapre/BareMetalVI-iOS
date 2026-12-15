@@ -160,7 +160,7 @@ super::switches! {
     WASAPI_WAV: String = "unset", Hle, Diagnostic, Value,
         "Path of a float WAV file that records all audio the title sends to the audio device";
     WATCH_BAD_JOB: Int = "off", Hle, Diagnostic, Value,
-        "Seconds the stores into a job the job runner calls through 0x100000000 are logged; the job is skipped";
+        "Non-zero: a job the job runner calls through 0x100000000 is skipped and reported, the run goes on; 1 to 600 (once seconds)";
     WATCH_HANDLE: Int = "unset", Hle, Diagnostic, Value,
         "Hex handle (0x optional) whose waits and releases are logged with the caller chain; 0 or junk is none", requires TRACE_HANDLES;
     WATCH_IMAGE_POINTERS: Int = "off", Hle, Diagnostic, Value,
@@ -168,7 +168,7 @@ super::switches! {
     WATCH_WORDS: List = "unset", Hle, Diagnostic, Value,
         "Title words logged every 5 s: <address or image+offset>[*][:<qwords>],...; * logs the words a pointer there points to";
     WATCH_WRITES: List = "unset", Hle, Diagnostic, Value,
-        "Stores into title memory logged from boot: <address or image+offset>:<len>[:<first N>],...; then only stores by new code";
+        "Stores into title memory no pool backs logged from boot: <address or image+offset>:<len>[:<first N>],...; then by new code only";
     XMA_DUMP: String = "unset", Hle, Diagnostic, Value,
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 

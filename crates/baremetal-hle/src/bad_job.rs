@@ -1,37 +1,28 @@
 //! `BAREMETAL_WATCH_BAD_JOB`: when the title's job runner (image +0x63cd0) calls a job whose function reads
-//! 0x100000000, the run goes on without that job, and for the seconds the switch gives every store into the
-//! job's memory is logged with the code that made it.
+//! 0x100000000, the run goes on without that job, after the usual report of the bad dispatch.
 //!
 //! Why. Phone runs ended in the job runner calling 0x100000000. The job (0x70062eba80 in build 202612120206)
-//! lay in the title's first committed `XMemVirtualAlloc` block (1162 MiB, one pool), inside the title's own
-//! heap: no host allocator hands out blocks there, and the host released or decommitted none of that block in
-//! the whole run. The memory around the job held 32-byte records of another kind, with pointers into the same
-//! block and into the image: the title's CPU code had written it, so the job's memory has another owner. Who
-//! that owner is says which title allocator handed the job's block out again. The memory there is still
-//! written after the failure (the new owner keeps using it), so the stores that follow name the owner.
+//! lay in the title's own heap, in pool-backed memory, and the memory around it held 32-byte records of
+//! another kind written by the title's CPU code: the job's memory had another owner. Going on shows what the
+//! run does next and keeps the words around the job readable for `BAREMETAL_WATCH_WORDS`.
 //!
 //! How. The job is skipped as an import that returns 0 would be: `rax` 0 and the return address popped. The
-//! stores into `[job - LEAD, job + SPAN)` are logged by a write watch ([`crate::write_watch`], which has the
-//! method and its limits), up to `MOST_LINES`, as "write watch: store ... (bad job <job>+<offset>)".
+//! job's memory is not made read-only (it was until build 202612151500): it is pool-backed, Metal buffers wrap
+//! that memory, and a read-only page there loses the GPU's writes ([`crate::write_watch`]).
 //!
-//! Limits. At most `MOST_JOBS` jobs are watched and `MOST_SKIPS` skipped; the next bad dispatch ends the run
-//! as before. Off by default.
+//! Limits. At most `MOST_SKIPS` jobs are skipped; the next bad dispatch ends the run as before. Off by
+//! default. The switch's value is still a number of seconds (1 to 600) so that settings written for the
+//! earlier watch keep working; any of them turns the skip on.
 
 use std::time::Duration;
 
 /// The value a pointer into the image reads with its low half zeroed: the function the runner was given.
 pub const ZEROED: u64 = 0x1_0000_0000;
-/// Watched bytes before the job and from the job on.
-pub const LEAD: u64 = 0x40;
-pub const SPAN: u64 = 0x140;
-/// Jobs watched at most, and jobs skipped at most.
-pub const MOST_JOBS: usize = 4;
+/// Jobs skipped at most.
 pub const MOST_SKIPS: u32 = 16;
-/// Stores logged per job at most.
-pub const MOST_LINES: u32 = 256;
 
-/// The switch's value: seconds to watch, 1 to 600; unset, empty, `0` or `off` is off (the run ends at the
-/// bad dispatch).
+/// The switch's value: seconds, 1 to 600 (any of them turns the skip on; module docs); unset, empty, `0` or
+/// `off` is off (the run ends at the bad dispatch).
 pub fn parse(raw: Option<&str>) -> Result<Option<Duration>, String> {
     match raw.map(str::trim) {
         None | Some("" | "0" | "off") => Ok(None),
@@ -45,7 +36,7 @@ pub fn parse(raw: Option<&str>) -> Result<Option<Duration>, String> {
 }
 
 /// Whether a dispatch to `target` from the lifted function `from` is the job runner calling a job whose
-/// function reads [`ZEROED`]: the one bad dispatch the watch skips.
+/// function reads [`ZEROED`]: the one bad dispatch that is skipped.
 pub fn the_bad_job(target: u64, from: &str) -> bool {
     target == ZEROED && from.ends_with("+0x63cd0")
 }
@@ -53,14 +44,12 @@ pub fn the_bad_job(target: u64, from: &str) -> bool {
 mod sys {
     use super::*;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     static SKIPS: AtomicU32 = AtomicU32::new(0);
-    /// The jobs watched (0: none).
-    static JOBS: [AtomicU64; MOST_JOBS] = [const { AtomicU64::new(0) }; MOST_JOBS];
 
-    fn asked() -> Option<Duration> {
-        static ASKED: OnceLock<Option<Duration>> = OnceLock::new();
+    fn asked() -> bool {
+        static ASKED: OnceLock<bool> = OnceLock::new();
         *ASKED.get_or_init(|| {
             match parse(
                 baremetal_core::switches::WATCH_BAD_JOB
@@ -68,65 +57,30 @@ mod sys {
                     .ok()
                     .as_deref(),
             ) {
-                Ok(asked) => asked,
+                Ok(asked) => asked.is_some(),
                 Err(e) => {
                     tracing::warn!("{e}");
-                    None
+                    false
                 }
             }
         })
     }
 
-    /// Watches the memory of `job` ([`crate::write_watch`]). Returns the watched range, or why it is not
-    /// watched.
-    fn arm(job: u64, asked: Duration) -> Result<(u64, u64), String> {
-        let slot = JOBS
-            .iter()
-            .position(|j| {
-                j.compare_exchange(0, job, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            })
-            .ok_or_else(|| format!("{MOST_JOBS} jobs are watched already"))?;
-        let from = job.saturating_sub(LEAD);
-        let until = std::time::Instant::now() + asked;
-        let place = crate::write_watch::Place::At(from);
-        crate::write_watch::watch(
-            format!("bad job {job:#x}"),
-            place,
-            LEAD + SPAN,
-            Some(job),
-            MOST_LINES,
-            Some(until),
-        )
-        .inspect_err(|_| JOBS[slot].store(0, Ordering::Release))?;
-        Ok((from, job.saturating_add(SPAN)))
-    }
-
     /// At an unresolved dispatch: if the switch is on and this is the job runner calling a job whose function
-    /// reads 0x100000000, skips the job as a call that returns 0, watches the job's memory, and returns
-    /// `true`; the run goes on. `false` otherwise: the run ends at the dispatch as before.
+    /// reads 0x100000000, skips the job as a call that returns 0 and returns `true`; the run goes on. `false`
+    /// otherwise: the run ends at the dispatch as before.
     pub fn skip(cpu: &mut baremetal_rt::Cpu, target: u64, from: &str) -> bool {
-        let Some(asked) = asked() else {
+        if !asked() || !the_bad_job(target, from) {
             return false;
-        };
-        if !the_bad_job(target, from) || SKIPS.fetch_add(1, Ordering::Relaxed) >= MOST_SKIPS {
+        }
+        let n = SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > MOST_SKIPS {
             return false;
         }
         let job = cpu.r[3];
-        let watched = if JOBS.iter().any(|j| j.load(Ordering::Relaxed) == job) {
-            Err("it is watched already".to_string())
-        } else {
-            arm(job, asked)
-        };
-        match watched {
-            Ok((from_at, to)) => tracing::error!(
-                "bad job: the job at {job:#x} is skipped and the run goes on (BAREMETAL_WATCH_BAD_JOB); stores into [{from_at:#x}, {to:#x}) are logged for {} s",
-                asked.as_secs()
-            ),
-            Err(why) => tracing::error!(
-                "bad job: the job at {job:#x} is skipped and the run goes on; its memory is not watched: {why}"
-            ),
-        }
+        tracing::error!(
+            "bad job: the job at {job:#x} is skipped and the run goes on (BAREMETAL_WATCH_BAD_JOB, skip {n} of at most {MOST_SKIPS}); its memory is not watched"
+        );
         // The callee's `ret`: rax 0, the return address the call pushed popped.
         cpu.r[0] = 0;
         cpu.r[4] = cpu.r[4].wrapping_add(8);

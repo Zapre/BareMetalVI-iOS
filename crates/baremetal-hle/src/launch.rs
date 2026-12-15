@@ -274,8 +274,8 @@ unsafe extern "C" fn unresolved(cpu: *mut baremetal_rt::Cpu, target: u64) {
         }
         (message, from)
     };
-    // `BAREMETAL_WATCH_BAD_JOB`: the job runner calling a job whose function reads 0x100000000 skips the job,
-    // and the stores into its memory are logged; the run goes on.
+    // `BAREMETAL_WATCH_BAD_JOB`: the job runner calling a job whose function reads 0x100000000 skips the job;
+    // the run goes on.
     // SAFETY: as above.
     if !cpu.is_null() && crate::bad_job::skip(unsafe { &mut *cpu }, target, &from) {
         return;
