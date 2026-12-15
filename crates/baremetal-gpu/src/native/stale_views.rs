@@ -16,9 +16,9 @@
 //! of two.
 //!
 //! `BAREMETAL_TRACE_UAV_TARGETS=<16-digit hash>,...`: for each draw or dispatch of a pipeline
-//! with one of those shaders, after the mirror, one line per table entry it uses: the heap, the
-//! entry, what its record is (a view and of what, released, a console descriptor, empty), whether
-//! it is pending, and the frame; the first 4,096 lines.
+//! with one of those shaders, after the mirror, a line per table entry it uses each time what the
+//! entry holds changes: the heap, the entry, what its record is (a view and of what, released, a
+//! console descriptor, empty), whether it is pending, and the frame; 4,096 lines at most.
 
 use super::host::{DescriptorBackend, NativeHost};
 use super::list::{Binding, Root};
@@ -117,6 +117,11 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
         if trace {
             let pending = h.pending_mirror.borrow();
             for index in span {
+                // Once per pipeline, entry, record and pending state: what changes, the whole run.
+                let key = (binding.name.to_string(), h.start, index, record_at(h.start, h.kind, index), pending.contains_key(&index));
+                if !first_time(key) {
+                    continue;
+                }
                 let line = format!(
                     "{}: table slot {slot}, heap {:#x} entry {index}: {}{}, frame {}",
                     binding.name,
@@ -174,6 +179,17 @@ fn said_nulled(pipeline: &str, heap: u64, index: usize, record: &str) {
             "a buffer-only compute pipeline's table entry still showed an earlier view (its record could not be mirrored): given the null view for this dispatch (BAREMETAL_STALE_VIEWS)"
         );
     }
+}
+
+/// A pipeline, a heap and entry, the record there and whether it is pending.
+type Said = (String, u64, usize, Option<[u8; 12]>, bool);
+
+/// Whether the trace has not said this pipeline, entry, record and pending state yet.
+fn first_time(key: Said) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<Said>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    seen.len() < TRACE_LINES as usize && seen.insert(key)
 }
 
 fn said_traced(line: &str) {
