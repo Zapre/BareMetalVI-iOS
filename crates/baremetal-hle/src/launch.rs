@@ -597,6 +597,8 @@ fn prepare(start: Start) -> Result<Running> {
     // Before the runtime's fault handlers, so that a fault they pass on reaches it: a trap, an abort or a host
     // fault under a title call then leaves the thread's guest call stack in the log.
     crate::guest_stack::install();
+    // Every guest stack made from now on is checked against the title's memory (logged at once if it overlaps).
+    baremetal_loader::native::teb::set_stack_overlap_check(crate::host_posix::title_memory_in);
     crate::arm64::install();
     tracing::info!(runtime = %runtime.display(), "boot: runtime loaded");
     stage("runtime loaded");

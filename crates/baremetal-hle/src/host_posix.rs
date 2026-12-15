@@ -212,6 +212,23 @@ pub(crate) fn hold_regions() -> impl Sized {
     lock(&REGIONS)
 }
 
+/// What of the title's memory `[at, at + len)` overlaps: a region `VirtualAlloc` or `XMemVirtualAlloc` made, or
+/// pool-backed memory; `None` if neither (or if another thread holds the books: not waited for, the caller may be
+/// a thread making its guest stack inside a call that holds them). For each guest stack made
+/// (`teb::set_stack_overlap_check`).
+pub(crate) fn title_memory_in(at: usize, len: usize) -> Option<String> {
+    let end = at.saturating_add(len);
+    if let Ok(regions) = REGIONS.try_lock()
+        && let Some((&base, &size)) = regions.range(..end).next_back()
+        && base + size > at
+    {
+        return Some(format!("the title's region {base:#x}+{size:#x}"));
+    }
+    crate::modules::xmem_physical::try_pool_backed(at, len)
+        .unwrap_or(false)
+        .then(|| "pool-backed memory (physical-page views)".to_string())
+}
+
 /// Whether one region holds all of `[base, base + len)`; if not, the nearest region at or
 /// below `base` (for `BAREMETAL_TRACE_OWNERS`).
 pub(crate) fn region_of(base: usize, len: usize) -> Result<(), Held> {
@@ -1521,6 +1538,25 @@ mod memory_tests {
         for p in bases {
             assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
         }
+    }
+
+    /// A guest stack over a title region is named (`teb::set_stack_overlap_check`); one elsewhere is not.
+    #[test]
+    fn memory_the_title_holds_is_found_for_a_guest_stack() {
+        let p = VirtualAlloc(std::ptr::null_mut(), GRANULARITY, MEM_COMMIT, 0x04);
+        assert!(!p.is_null());
+        let at = p as usize;
+        let named = title_memory_in(at + 0x100, 0x100).expect("inside the region");
+        assert!(named.contains(&format!("{at:#x}")), "{named}");
+        // Straddling its end, and ending right at its start.
+        assert!(title_memory_in(at + GRANULARITY - 8, 0x100).is_some());
+        assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
+        // A stack the system mapped for us, as the loader makes them, is no title memory.
+        // SAFETY: fresh address space, given back below.
+        let stack = unsafe { mem::alloc(None, 1 << 20, Protect::READ_WRITE) }.expect("mapped");
+        assert_eq!(title_memory_in(stack as usize, 1 << 20), None);
+        // SAFETY: the mapping just made.
+        unsafe { mem::release(stack, 1 << 20) }.expect("released");
     }
 
     /// `VirtualAlloc(NULL, n, MEM_COMMIT)` reserves as well, as on Windows.

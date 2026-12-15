@@ -671,6 +671,18 @@ pub fn pool_backed(at: usize, len: usize) -> bool {
     physical.views.range(..end).next_back().is_some_and(|(&base, (size, _))| base + size > at)
 }
 
+/// [`pool_backed`] without waiting for the page table: `None` if another thread holds it (a thread making
+/// its guest stack may be inside a call that holds it).
+pub fn try_pool_backed(at: usize, len: usize) -> Option<bool> {
+    let physical = match PHYSICAL.try_lock() {
+        Ok(p) => p,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let end = at.saturating_add(len);
+    Some(physical.views.range(..end).next_back().is_some_and(|(&base, (size, _))| base + size > at))
+}
+
 /// The view of the title's pager over its whole pool, once the title has mapped it
 /// ([`Observer::pager_view`]): the pool, the view's address and its length.
 pub fn pager_view() -> Option<(PoolInfo, usize, usize)> {

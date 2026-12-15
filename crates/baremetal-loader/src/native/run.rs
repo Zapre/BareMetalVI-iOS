@@ -57,7 +57,9 @@ fn notices() -> std::sync::MutexGuard<'static, Vec<Notice>> {
 }
 
 fn disabled_set() -> std::sync::MutexGuard<'static, Vec<usize>> {
-    DISABLED_THREAD_CALLS.lock().unwrap_or_else(|e| e.into_inner())
+    DISABLED_THREAD_CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Has `image`'s TLS callbacks told of every title thread from now on.
@@ -233,6 +235,8 @@ unsafe fn spawn_title_thread_with_qos(
     on_exit: impl FnOnce(u32) + Send + 'static,
 ) -> std::io::Result<Thread> {
     thread::spawn(name, host_stack(stack_size), move || {
+        // Before anything makes this thread's TEB: its guest stack is at least what the title asked for.
+        teb::request_guest_stack(stack_size);
         thread::apply_worker_thread_qos_for(qos);
         on_start();
         notify_threads(DLL_THREAD_ATTACH);

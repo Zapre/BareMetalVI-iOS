@@ -171,7 +171,15 @@ pub fn line(c: &Context, r: &ExceptionRecord, bounds: Bounds) -> String {
         if let Some(describe) = DESCRIBER.get() {
             out.push_str(&format!(" hle={}", describe(at)));
         }
+        if let Some(stack) = super::super::teb::stack_holding(at) {
+            out.push_str(&format!(" address_in=[{stack}]"));
+        }
     }
+    // Whether rsp is in a guest stack at all, and whose (a thread on another's stack, or in a guard, is wrong).
+    out.push_str(&format!(
+        " rsp_in=[{}]",
+        super::super::teb::stack_holding(rsp).unwrap_or_else(|| "no guest stack".to_string())
+    ));
     out
 }
 
@@ -304,7 +312,7 @@ mod tests {
             got,
             format!(
                 "chain=[\"image+0x10\", \"image+0x45\"] stack=[\"+0x0:image+0x45\"] address={at:#x} \
-                 host=unmapped hle=asked about {at:#x}"
+                 host=unmapped hle=asked about {at:#x} rsp_in=[no guest stack]"
             )
         );
     }

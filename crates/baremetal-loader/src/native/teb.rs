@@ -7,7 +7,7 @@
 //! `docs/native-host.md` has the layout.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -139,8 +139,24 @@ impl ThreadTeb {
             tls_array[i].store(block as usize, Ordering::Relaxed);
             blocks.push((block, layout));
         }
-        let guest = zeroed(GUEST_STACK, "a guest stack");
-        let (top, size) = (guest.at as usize + GUEST_STACK, GUEST_STACK);
+        let len = guest_stack_len(REQUESTED.with(Cell::take));
+        let guest = zeroed(len, "a guest stack");
+        // The guard below the stack: no access, so a stack that runs past its limit faults (on the
+        // emergency stack: the limit is above it) instead of writing into the mapping below.
+        // SAFETY: the bottom of the mapping just made, ours alone.
+        let guarded = guest.mapped
+            && unsafe {
+                baremetal_platform::mem::protect(
+                    guest.at,
+                    GUEST_GUARD,
+                    baremetal_platform::mem::Protect::NO_ACCESS,
+                )
+            }
+            .is_ok();
+        let low = guest.at as usize;
+        let limit = if guarded { low + GUEST_GUARD } else { low };
+        let (top, size) = (low + len, low + len - limit);
+        note_stack(low, limit, top, guarded);
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -155,7 +171,10 @@ impl ThreadTeb {
         );
         put(OFF_TLS_ARRAY, tls_array.as_ptr() as usize);
         put(OFF_PEB, peb());
-        put(OFF_EMERGENCY_BASE, emergency_stack as usize + EMERGENCY_STACK_SIZE);
+        put(
+            OFF_EMERGENCY_BASE,
+            emergency_stack as usize + EMERGENCY_STACK_SIZE,
+        );
         put(OFF_EMERGENCY_LIMIT, emergency_stack as usize);
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -193,6 +212,7 @@ impl Drop for ThreadTeb {
             // SAFETY: allocated in `new` with this layout.
             unsafe { dealloc(block, layout) };
         }
+        forget_stack(self.stacks[0].at as usize);
         for stack in &self.stacks {
             // SAFETY: made in `new` this way and with this length; the thread that ran on it has ended.
             unsafe {
@@ -242,8 +262,122 @@ pub fn tls_slots() -> *mut usize {
     unsafe { current().add(OFF_TLS_SLOTS).cast() }
 }
 
-/// Lifted code uses a separate stack, owned by the thread along with its TEB.
+/// Lifted code uses a separate stack, owned by the thread along with its TEB: this long at least, or what the
+/// title asked for (`CreateThread`'s size), plus [`GUEST_GUARD`].
 const GUEST_STACK: usize = 16 << 20;
+
+/// Bytes at the bottom of every guest stack mapping left without access. On an iPhone the guest stacks and
+/// the title's heaps are all large "anywhere" mappings near 0x70_0000_0000, side by side: a stack that ran
+/// past its limit with nothing below it wrote into a heap (build 202612151609 and earlier: call frames over
+/// title objects).
+pub const GUEST_GUARD: usize = 64 << 10;
+
+thread_local! {
+    /// The guest stack the calling thread's TEB gets at least, when it is made ([`request_guest_stack`]).
+    static REQUESTED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Asks for at least `size` bytes of guest stack in the TEB this thread makes next (`CreateThread`'s size;
+/// 0 for the default).
+pub fn request_guest_stack(size: usize) {
+    REQUESTED.with(|r| r.set(size));
+}
+
+/// The length of a guest stack mapping for a request: the request rounded up to 64 KiB, at least
+/// [`GUEST_STACK`], and the guard.
+pub fn guest_stack_len(requested: usize) -> usize {
+    requested.next_multiple_of(64 << 10).max(GUEST_STACK) + GUEST_GUARD
+}
+
+/// A live guest stack: its thread, its mapping's start, its limit (above the guard) and its base (top).
+#[derive(Clone, Debug)]
+pub struct StackRange {
+    pub id: u64,
+    pub name: String,
+    pub low: usize,
+    pub limit: usize,
+    pub base: usize,
+}
+
+static STACKS: Mutex<Vec<StackRange>> = Mutex::new(Vec::new());
+
+/// What can tell whether a range overlaps memory the title holds (the HLE's regions and pools).
+static OVERLAP: std::sync::OnceLock<fn(usize, usize) -> Option<String>> =
+    std::sync::OnceLock::new();
+
+/// Has every guest stack made from now on checked against the title's memory: `check(start, len)` says what of
+/// the title's it overlaps, if anything.
+pub fn set_stack_overlap_check(check: fn(usize, usize) -> Option<String>) {
+    let _ = OVERLAP.set(check);
+}
+
+fn note_stack(low: usize, limit: usize, base: usize, guarded: bool) {
+    let id = baremetal_platform::thread::current_id();
+    let name = std::thread::current().name().unwrap_or("").to_owned();
+    let overlap = OVERLAP.get().and_then(|check| check(low, base - low));
+    match &overlap {
+        Some(what) => tracing::error!(
+            "guest stack of thread {name:?} id {id} [{limit:#x}, {base:#x}) overlaps the title's memory: {what}"
+        ),
+        None => tracing::info!(
+            "guest stack of thread {name:?} id {id}: [{limit:#x}, {base:#x}), {} KiB, {}",
+            (base - limit) >> 10,
+            if guarded {
+                "a 64 KiB guard below"
+            } else {
+                "no guard (a heap block)"
+            }
+        ),
+    }
+    STACKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(StackRange {
+            id: id as u64,
+            name,
+            low,
+            limit,
+            base,
+        });
+}
+
+fn forget_stack(low: usize) {
+    STACKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|s| s.low != low);
+}
+
+/// Whose guest stack (or its guard) holds `at`, in `stacks`: in words, or `None`.
+pub fn stack_holding_in(stacks: &[StackRange], at: usize) -> Option<String> {
+    let s = stacks.iter().find(|s| (s.low..s.base).contains(&at))?;
+    Some(if at < s.limit {
+        format!(
+            "the guard below the guest stack of thread {:?} id {} [{:#x}, {:#x}) (an overflow)",
+            s.name, s.id, s.limit, s.base
+        )
+    } else {
+        format!(
+            "the guest stack of thread {:?} id {} [{:#x}, {:#x}) at +{:#x} below its base",
+            s.name,
+            s.id,
+            s.limit,
+            s.base,
+            s.base - at
+        )
+    })
+}
+
+/// Whose guest stack holds `at`, for a fault report: `None` if none does, or if another thread holds the list
+/// (the faulting thread must not wait for a thread that may be suspended with the lock held).
+pub fn stack_holding(at: usize) -> Option<String> {
+    let stacks = match STACKS.try_lock() {
+        Ok(stacks) => stacks,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    stack_holding_in(&stacks, at)
+}
 
 /// Zeroed memory of a thread: where it is, and whether it is a mapping of its own or a heap block.
 struct Zeroed {
@@ -266,15 +400,29 @@ fn stack_layout(len: usize) -> Layout {
 fn zeroed(len: usize, what: &str) -> Zeroed {
     if baremetal_core::switches::LAZY_BLOCKS.on() {
         // SAFETY: a fresh mapping wherever the system has room.
-        match unsafe { baremetal_platform::mem::alloc(None, len, baremetal_platform::mem::Protect::READ_WRITE) } {
-            Ok(at) => return Zeroed { at, len, mapped: true },
-            Err(error) => tracing::warn!(%error, len, "no mapping for {what}: it comes from the host heap"),
+        match unsafe {
+            baremetal_platform::mem::alloc(None, len, baremetal_platform::mem::Protect::READ_WRITE)
+        } {
+            Ok(at) => {
+                return Zeroed {
+                    at,
+                    len,
+                    mapped: true,
+                };
+            }
+            Err(error) => {
+                tracing::warn!(%error, len, "no mapping for {what}: it comes from the host heap")
+            }
         }
     }
     // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
     let at = unsafe { alloc_zeroed(stack_layout(len)) };
     assert!(!at.is_null(), "out of memory for {what}");
-    Zeroed { at, len, mapped: false }
+    Zeroed {
+        at,
+        len,
+        mapped: false,
+    }
 }
 
 #[cfg(test)]
@@ -303,11 +451,73 @@ mod tests {
             let array = *(teb.add(OFF_TLS_ARRAY) as *const *const AtomicUsize);
             (*array.add(index as usize)).load(Ordering::Acquire) as *const u8
         };
-        assert!(!block.is_null(), "live thread must receive a TLS block for late-loaded DLL");
+        assert!(
+            !block.is_null(),
+            "live thread must receive a TLS block for late-loaded DLL"
+        );
         // SAFETY: `block` has `INIT.len() + zero_fill` bytes allocated by `alloc_tls_block`.
         let bytes = unsafe { std::slice::from_raw_parts(block, 16) };
         assert_eq!(&bytes[..8], &INIT);
         assert_eq!(&bytes[8..16], &[0u8; 8]);
+    }
+
+    #[test]
+    fn a_guest_stack_is_what_was_asked_for_and_never_less_than_the_default() {
+        assert_eq!(guest_stack_len(0), GUEST_STACK + GUEST_GUARD);
+        assert_eq!(guest_stack_len(1 << 20), GUEST_STACK + GUEST_GUARD);
+        assert_eq!(guest_stack_len(32 << 20), (32 << 20) + GUEST_GUARD);
+        assert_eq!(
+            guest_stack_len((32 << 20) + 1),
+            (32 << 20) + (64 << 10) + GUEST_GUARD
+        );
+    }
+
+    #[test]
+    fn an_address_is_placed_in_a_stack_or_its_guard() {
+        let stacks = [StackRange {
+            id: 7,
+            name: "title-thread".into(),
+            low: 0x79_cb00_0000,
+            limit: 0x79_cb01_0000,
+            base: 0x79_cc01_0000,
+        }];
+        let at = |a: usize| stack_holding_in(&stacks, a);
+        assert!(
+            at(0x79_cb06_bcc8)
+                .unwrap()
+                .starts_with("the guest stack of thread \"title-thread\" id 7")
+        );
+        assert!(at(0x79_cb00_8000).unwrap().starts_with("the guard below"));
+        assert_eq!(at(0x79_caff_fff8), None);
+        assert_eq!(at(0x79_cc01_0000), None);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_thread_s_guest_stack_has_its_guard_and_is_listed_while_it_lives() {
+        std::thread::spawn(|| {
+            request_guest_stack(0);
+            let teb = current();
+            // SAFETY: this thread's TEB.
+            let (base, limit) = unsafe {
+                (
+                    *(teb.add(OFF_STACK_BASE) as *const usize),
+                    *(teb.add(OFF_STACK_LIMIT) as *const usize),
+                )
+            };
+            assert!(stack_holding(base - 8).is_some_and(|s| s.starts_with("the guest stack")));
+            if baremetal_core::switches::LAZY_BLOCKS.on() {
+                assert_eq!(base - limit, GUEST_STACK);
+                let low = limit - GUEST_GUARD;
+                assert!(stack_holding(low).is_some_and(|s| s.starts_with("the guard below")));
+                assert_eq!(
+                    baremetal_platform::mem::query(low).map(|r| r.protect),
+                    Some(baremetal_platform::mem::Protect::NO_ACCESS)
+                );
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
