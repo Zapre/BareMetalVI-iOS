@@ -718,6 +718,8 @@ fn prepare(start: Start) -> Result<Running> {
             crate::modules::command_pages::start();
             // `BAREMETAL_WATCH_IMAGE_POINTERS`: pointers into the image whose low half is zeroed.
             crate::modules::image_pointers::start();
+            // `BAREMETAL_WATCH_WRITES`, `BAREMETAL_WATCH_WORDS`: stores into chosen title memory, chosen words.
+            crate::write_watch::start();
             if let Some(before) = before_title {
                 before();
                 stage("before-title work done");
