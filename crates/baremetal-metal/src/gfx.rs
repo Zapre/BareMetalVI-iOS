@@ -3124,6 +3124,8 @@ impl GraphicsBackend for Metal {
                 }
                 crate::revoked::failed(e.code());
                 owed.recover();
+            } else if let Some(at) = *owed.paid_at.lock().unwrap_or_else(|e| e.into_inner()) {
+                crate::late_work::ran_after_payment(at.elapsed());
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
@@ -3739,6 +3741,8 @@ impl crate::metal::Compiler {
 /// The fills retain their buffer wrappers so the pool keeps the title memory mapped.
 pub(crate) struct Owed {
     recovery: std::sync::Once,
+    /// When [`Self::recover`] paid it on the CPU (`crate::late_work`).
+    paid_at: std::sync::Mutex<Option<std::time::Instant>>,
     events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     /// Buffer, offset, length, byte.
     #[allow(clippy::type_complexity)]
@@ -3801,6 +3805,7 @@ impl Owed {
         }
         Owed {
             recovery: std::sync::Once::new(),
+            paid_at: std::sync::Mutex::new(None),
             events,
             fills,
             signals,
@@ -3908,6 +3913,7 @@ impl Owed {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let now = crate::metal::since_start();
             const LOST: &str = "paid on the CPU for a command buffer that failed, was lost or was left at a stop";
+            *self.paid_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             let mut paid = Vec::with_capacity(self.fills.len());
             for (buf, off, len, value) in &self.fills {
                 let at = buf.contents().as_ptr().cast::<u8>().wrapping_add(*off);
@@ -4060,9 +4066,9 @@ fn landed(serial: u64, queue: usize, failed: bool) {
 }
 
 /// How long after Metal failed a command buffer the ones committed before it on its queue, and
-/// still not reported on, count as lost; and how long any command buffer may go unreported.
+/// still not reported on, count as lost (how long any command buffer may go unreported:
+/// `crate::late_work::lost_after`).
 const LOST_BEHIND_A_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
-const LOST_ANYWAY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `MTLCommandBufferErrorOutOfMemory`: the GPU found no memory for a command buffer's resources.
 /// Its work is lost like any failed one's; what the host holds idle is given up before the next
@@ -4083,15 +4089,18 @@ const OUT_OF_MEMORY: isize = 8;
 /// this is our recovery, not console behaviour: the title goes on and the lost frames' draws are
 /// missing.
 pub fn recover_lost() -> usize {
-    recover_lost_after(LOST_BEHIND_A_FAILURE, LOST_ANYWAY)
+    recover_lost_after(LOST_BEHIND_A_FAILURE, crate::late_work::lost_after_switch())
 }
 
-fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::Duration) -> usize {
+/// `anyway`: how long any command buffer may go unreported (`BAREMETAL_RECOVER_LOST_S`); `None`
+/// pays only those behind a failure. One paid on age that the GPU was only slow on still runs,
+/// after the title saw it done (`crate::late_work`).
+fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: Option<std::time::Duration>) -> usize {
     let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lost: Vec<Flight> = {
         let mut flying = flights();
         let is_lost = |f: &Flight| {
-            f.since.elapsed() >= anyway
+            anyway.is_some_and(|a| f.since.elapsed() >= a)
                 || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure)
         };
         let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
@@ -7572,18 +7581,23 @@ mod owed_tests {
         m.submit_passes(&q, &PassSubmission { waits: &waits, passes: &passes, signals: &signals }).unwrap();
         // Not old enough by either rule: nothing is lost.
         let (long, zero) = (std::time::Duration::from_secs(3600), std::time::Duration::ZERO);
-        assert_eq!(recover_lost_after(long, long), 0);
+        assert_eq!(recover_lost_after(long, Some(long)), 0);
+        // With the age rule off, an old command buffer is not paid either.
+        assert_eq!(recover_lost_after(long, None), 0);
         assert_eq!(m.completed(&fence), 0);
         // Other tests' command buffers may be in flight too (those that do not mind): at least ours.
-        assert!(recover_lost_after(long, zero) >= 1);
+        let late = crate::late_work::late_runs();
+        assert!(recover_lost_after(long, Some(zero)) >= 1);
         // SAFETY: inside the region.
         assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x5A; 8]);
         assert_eq!(m.completed(&fence), 3);
-        // Let it finish: a late completion of a recovered command buffer changes nothing.
+        // Let it finish: a late completion of a recovered command buffer pays nothing again, but it
+        // ran after the title was told it was done, and that is said.
         never.0.setSignaledValue(1);
         let after = [(&fence, 4)];
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &after }).unwrap();
         assert!(m.wait(&fence, 4, 5000), "the queue runs on behind the recovered command buffer");
+        assert!(crate::late_work::late_runs() > late, "a paid command buffer that ran after all is counted");
     }
 
     /// A stop wakes a command buffer asleep on an event nobody signals, as a title's queues are

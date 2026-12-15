@@ -42,6 +42,8 @@ pub mod live_source;
 pub mod value_trace;
 pub mod flight_watch;
 pub mod revoked;
+#[cfg(target_vendor = "apple")]
+pub mod late_work;
 mod split_trace;
 // The test files name this crate as cargo's test executables do.
 #[cfg(all(target_vendor = "apple", feature = "selftest"))]
