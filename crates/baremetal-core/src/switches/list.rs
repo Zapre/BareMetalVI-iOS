@@ -41,6 +41,8 @@ super::switches! {
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
+    THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
+        "Seconds between log lines naming the busiest threads: CPU share, priority, state, innermost function; 0 = off";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
     UI_SIZE: String = "the title's", Host, Experimental, Value,

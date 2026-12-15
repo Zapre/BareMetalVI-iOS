@@ -76,6 +76,9 @@ struct Seen {
     state: &'static str,
     /// Recent share of one core, in percent.
     cpu: u32,
+    /// The scheduler's priority for it now (47 user-interactive, 37 user-initiated, 31 default,
+    /// 20 utility, 4 background; lower within a class for a negative relative priority).
+    priority: i32,
     /// Return addresses, innermost first.
     frames: Vec<u64>,
 }
@@ -101,7 +104,9 @@ fn threads() -> Vec<Seen> {
             if key != me || key == 0 {
                 let mut words = [0i32; THREAD_EXTENDED_INFO_COUNT as usize];
                 let mut n = THREAD_EXTENDED_INFO_COUNT;
-                let (name, state, cpu) =
+                // thread_extended_info: user and system time (4 words), cpu usage, policy, run state, flags,
+                // sleep time, current priority, base priority, most priority, name.
+                let (name, state, cpu, priority) =
                     if thread_info(port, THREAD_EXTENDED_INFO, words.as_mut_ptr(), &mut n) == 0 {
                         let name: Vec<u8> = words[12..]
                             .iter()
@@ -112,9 +117,10 @@ fn threads() -> Vec<Seen> {
                             String::from_utf8_lossy(&name).into_owned(),
                             run_state(words[6]),
                             (words[4].max(0) as u32).div_ceil(10),
+                            words[9],
                         )
                     } else {
-                        (String::new(), "?", 0)
+                        (String::new(), "?", 0, 0)
                     };
                 let mut ident = [0u64; THREAD_IDENTIFIER_INFO_COUNT as usize / 2];
                 let mut n = THREAD_IDENTIFIER_INFO_COUNT;
@@ -145,6 +151,7 @@ fn threads() -> Vec<Seen> {
                     id: id as u32,
                     state,
                     cpu,
+                    priority,
                     frames,
                 });
             }
@@ -351,6 +358,94 @@ fn report(what: &str, number: u32, line: &mut dyn FnMut(&str)) {
     line(&format!(
         "stall: end of report {number}: {with_title} threads with title code or in a noted wait"
     ));
+}
+
+/// Most threads the load line names.
+const LOAD_THREADS: usize = 10;
+/// Threads below this share of a core are left out of the load line.
+const LOAD_LEAST_CPU: u32 = 3;
+
+/// One thread of the load line: name, id, CPU share, priority, state, and where it is (the
+/// innermost lifted function, else the innermost host frame).
+struct Load<'a> {
+    name: &'a str,
+    id: u32,
+    cpu: u32,
+    priority: i32,
+    state: &'static str,
+    at: String,
+}
+
+/// The load line: the busiest threads first, those under [`LOAD_LEAST_CPU`] left out.
+fn load_line(mut threads: Vec<Load<'_>>, total: usize) -> String {
+    threads.retain(|t| t.cpu >= LOAD_LEAST_CPU);
+    threads.sort_by(|a, b| b.cpu.cmp(&a.cpu).then(a.id.cmp(&b.id)));
+    let busy: u32 = threads.iter().map(|t| t.cpu).sum();
+    let mut line = format!(
+        "threads: {busy}% of a core in {} of {total} threads at {LOAD_LEAST_CPU}% or more (name id cpu priority state: where)",
+        threads.len()
+    );
+    for t in threads.iter().take(LOAD_THREADS) {
+        let _ = write!(
+            line,
+            "; '{}' {} {}% p{} {}: {}",
+            t.name,
+            t.id,
+            t.cpu,
+            t.priority,
+            t.state,
+            t.at
+        );
+    }
+    line
+}
+
+/// The seconds between load lines: `raw` is the switch's value, `phone` whether this is the
+/// host where it is on by default. `None` is off.
+fn load_every(raw: Option<&str>, phone: bool) -> Option<u64> {
+    match raw.map(str::trim) {
+        None | Some("") => phone.then_some(30),
+        Some(v) => v.parse::<u64>().ok().filter(|&s| s > 0),
+    }
+}
+
+/// Logs the busiest threads every `BAREMETAL_THREAD_LOAD` seconds (30 on iOS, off elsewhere), from
+/// a thread of its own: which threads take the cores in a normal run, at what priority (are the
+/// frame's threads on the fast cores?), and in which function.
+fn start_load_line() {
+    let raw = baremetal_core::switches::THREAD_LOAD.var().ok();
+    let Some(every) = load_every(raw.as_deref(), cfg!(target_os = "ios")) else {
+        return;
+    };
+    let spawned = std::thread::Builder::new().name("thread-load".into()).spawn(move || {
+        #[cfg(target_vendor = "apple")]
+        baremetal_platform::thread::lower_priority();
+        loop {
+            std::thread::sleep(Duration::from_secs(every));
+            let seen = threads();
+            let loads = seen
+                .iter()
+                .filter(|t| t.cpu >= LOAD_LEAST_CPU)
+                .map(|t| {
+                    let at = match t.frames.iter().find_map(|&a| guest_frame(a)) {
+                        Some((image, rva)) => format!("{} {rva:x}", String::from_utf8_lossy(image)),
+                        None => {
+                            let mut text = String::new();
+                            if let Some(&a) = t.frames.first() {
+                                host_frame(&mut text, a);
+                            }
+                            text.chars().take(90).collect()
+                        }
+                    };
+                    Load { name: &t.name, id: t.id, cpu: t.cpu, priority: t.priority, state: t.state, at }
+                })
+                .collect();
+            tracing::info!("{}", load_line(loads, seen.len()));
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no thread for the thread load line");
+    }
 }
 
 /// The seconds without progress after which a stall is reported: `raw` is the switch's value, `phone` whether this
@@ -664,6 +759,7 @@ enum Look {
 pub fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        start_load_line();
         let raw = baremetal_core::switches::STALL_REPORT.var().ok();
         let Some(limit) = limit_of(raw.as_deref(), cfg!(target_os = "ios")) else {
             return;
@@ -721,6 +817,49 @@ pub fn start() {
             tracing::warn!(error = %e, "stall: no thread for the stall report");
         }
     });
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn the_load_line_names_the_busiest_threads_first_and_leaves_out_idle_ones() {
+        let t = |name: &'static str, id, cpu, priority, at: &str| Load {
+            name,
+            id,
+            cpu,
+            priority,
+            state: "running",
+            at: at.to_owned(),
+        };
+        let line = load_line(
+            vec![
+                t("title-thread", 2, 54, 31, "game 40ec0"),
+                t("title-main", 1, 100, 47, "game 507b460"),
+                t("idle", 3, 1, 31, "x"),
+                t("baremetal submit", 4, 30, 31, "BareMetal safe_read+0x11c"),
+            ],
+            105,
+        );
+        assert_eq!(
+            line,
+            "threads: 184% of a core in 3 of 105 threads at 3% or more (name id cpu priority state: where); \
+             'title-main' 1 100% p47 running: game 507b460; 'title-thread' 2 54% p31 running: game 40ec0; \
+             'baremetal submit' 4 30% p31 running: BareMetal safe_read+0x11c"
+        );
+        let many: Vec<_> = (0..20).map(|i| t("w", i, 50, 31, "a")).collect();
+        assert_eq!(load_line(many, 20).matches(" 'w' ").count(), LOAD_THREADS);
+    }
+
+    #[test]
+    fn the_load_line_is_every_30_s_on_a_phone_and_off_elsewhere_unless_set() {
+        assert_eq!(load_every(None, true), Some(30));
+        assert_eq!(load_every(None, false), None);
+        assert_eq!(load_every(Some("0"), true), None);
+        assert_eq!(load_every(Some(" 10 "), false), Some(10));
+        assert_eq!(load_every(Some("x"), true), None);
+    }
 }
 
 #[cfg(test)]
