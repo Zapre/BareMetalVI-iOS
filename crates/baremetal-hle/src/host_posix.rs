@@ -212,10 +212,10 @@ pub(crate) fn hold_regions() -> impl Sized {
     lock(&REGIONS)
 }
 
-/// What of the title's memory `[at, at + len)` overlaps: a region `VirtualAlloc` or `XMemVirtualAlloc` made, or
-/// pool-backed memory; `None` if neither (or if another thread holds the books: not waited for, the caller may be
-/// a thread making its guest stack inside a call that holds them). For each guest stack made
-/// (`teb::set_stack_overlap_check`).
+/// What of the title's memory `[at, at + len)` overlaps: a region `VirtualAlloc` or `XMemVirtualAlloc` made,
+/// pool-backed memory, or addresses the title released before (kept with `BAREMETAL_FAULT_STACK`). `None` if
+/// none, or if another thread holds the books: not waited for, the caller may be a thread making its guest
+/// stack inside a call that holds them. For each guest stack made (`teb::set_stack_overlap_check`).
 pub(crate) fn title_memory_in(at: usize, len: usize) -> Option<String> {
     let end = at.saturating_add(len);
     if let Ok(regions) = REGIONS.try_lock()
@@ -224,9 +224,11 @@ pub(crate) fn title_memory_in(at: usize, len: usize) -> Option<String> {
     {
         return Some(format!("the title's region {base:#x}+{size:#x}"));
     }
-    crate::modules::xmem_physical::try_pool_backed(at, len)
-        .unwrap_or(false)
-        .then(|| "pool-backed memory (physical-page views)".to_string())
+    if crate::modules::xmem_physical::try_pool_backed(at, len).unwrap_or(false) {
+        return Some("pool-backed memory (physical-page views)".to_string());
+    }
+    crate::modules::xmem_released::released_over(at, len)
+        .map(|what| format!("addresses the title gave back: {what}"))
 }
 
 /// Whether one region holds all of `[base, base + len)`; if not, the nearest region at or

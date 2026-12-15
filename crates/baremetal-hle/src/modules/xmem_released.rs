@@ -79,6 +79,20 @@ fn over(recent: &VecDeque<Release>, at: usize) -> Vec<Release> {
         .collect()
 }
 
+/// The newest release that gave the address space back to the system (not a decommit or an unmapped view,
+/// which keep it reserved) and overlaps `[at, at + len)`: what, where, and how long ago. A guest stack made there
+/// shares its addresses with memory the title had, so a stale title pointer would write on the stack, and the
+/// stack on what the pointer was for. `None` if none, or if another thread holds the ring.
+pub(crate) fn released_over(at: usize, len: usize) -> Option<String> {
+    let recent = RECENT.try_lock().ok()?;
+    let end = at.saturating_add(len);
+    recent
+        .iter()
+        .rev()
+        .find(|r| r.what != "VirtualFree decommit" && r.what != "view unmapped" && r.base < end && at < r.base + r.len)
+        .map(|r| format!("{} {:#x}+{:#x} {:.1} s before", r.what, r.base, r.len, r.when.elapsed().as_secs_f64()))
+}
+
 /// What the HLE knows about `at`: the `VirtualAlloc` region holding it, if any, the releases
 /// over it, and how far back the releases kept go. It runs on the faulting thread and only tries
 /// each lock: a thread `SuspendThread` stopped while it held one would otherwise hang the
