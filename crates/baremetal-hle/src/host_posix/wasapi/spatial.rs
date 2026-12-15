@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use super::{
     DEVICE_CHANNELS, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, IID_UNKNOWN,
-    MIX_RATE, Output, S_OK, STEREO, Shared, Simple, coreaudio, guid, leak, lock, parse_format, put,
-    read_guid, signal, simple, table, warn_once,
+    MIX_RATE, Output, S_OK, STEREO, Shared, Simple, coreaudio, guid, lead_ms, leak, lock,
+    parse_format, put, read_guid, signal, simple, table, warn_once,
 };
 
 pub const IID_CLIENT: [u8; 16] =
@@ -236,6 +236,7 @@ impl Clock {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
+            super::raise_audio_thread("event clock");
             let mut next = Instant::now();
             while !flag.load(Ordering::Acquire) {
                 let (event, wait) = shared.tick();
@@ -300,6 +301,13 @@ extern "efiapi" fn activate_stream(
         return super::AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
     let shared = Shared::new(STEREO, PERIOD * 5, PERIOD);
+    if let Some((least, most)) = lead_ms(
+        baremetal_core::switches::AUDIO_LEAD_MS.var().ok().as_deref(),
+        cfg!(target_os = "ios"),
+    ) {
+        let frames = |ms: u32| (MIX_RATE as usize * ms as usize).div_ceil(1000);
+        shared.set_lead(frames(least), frames(most));
+    }
     lock(&shared.state).event = event;
     let render = shared.clone();
     let output = coreaudio::open_default(
@@ -323,6 +331,7 @@ extern "efiapi" fn activate_stream(
         max_dynamic = max,
         params = size,
         event = event != 0,
+        lead_frames = shared.lead(),
         "WASAPI: spatial audio stream activated"
     );
     let stream = leak(Stream {
@@ -427,6 +436,7 @@ extern "efiapi" fn stream_begin(this: *mut Stream, available: *mut u32, frames: 
     if s.updating.swap(true, Ordering::AcqRel) {
         return SPTLAUDCLNT_E_OUT_OF_ORDER;
     }
+    super::raise_audio_thread("title's spatial passes");
     for o in lock(&s.objects).iter() {
         lock(&o.data).samples.fill(0.0);
     }
@@ -451,9 +461,7 @@ extern "efiapi" fn stream_end(this: *mut Stream) -> HRESULT {
     }
     // The title's passes are paced by our event; a stray extra one must not
     // grow the queue without bound.
-    if s.shared.padding() < PERIOD * 8 {
-        s.shared.push(&mixed);
-    }
+    s.shared.push_pass(&mixed);
     S_OK
 }
 

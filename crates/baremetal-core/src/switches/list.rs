@@ -109,6 +109,12 @@ super::switches! {
         "Upscaler the title picks: 6 its own, 7 FidelityFX, 9 7 upscaled by MetalFX, 9-check MetalFX compared (#745)";
 
     // Hle
+    AUDIO_DEVICE_BUFFERS: Int = "6 on iOS, else 3", Hle, Experimental, Value,
+        "10 ms buffers the CoreAudio queue keeps enqueued, 2 to 16: more ride out a late callback, each adds 10 ms delay";
+    AUDIO_LEAD_MS: String = "50-250 on iOS, else 50", Hle, Experimental, Value,
+        "Audio a spatial stream keeps queued in ms: <ms> fixed, or <least>-<most>: grows after a dry spell, eases back";
+    AUDIO_QOS: Enum = "on on iOS, else off", Hle, Experimental, Value,
+        "The title's audio thread and the audio event clock at user-interactive QoS; 0 or off = off, 1 = on";
     DSTORAGE_LOG: Bool = "off", Hle, Diagnostic, Set,
         "Logs DirectStorage staging bytes and per-lane queue counts every 3 s";
     DSTORAGE_REUSE_FILE_INPUT: Bool = "off", Hle, Experimental, OnlyOne,

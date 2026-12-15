@@ -241,6 +241,127 @@ impl Wav {
     }
 }
 
+/// Seconds of play without a dry spell after which an adaptive [`Lead`] comes down a period.
+const CALM_SECONDS: usize = 10;
+/// Frames faded out where the queue runs dry, and faded in where sound comes back: a gap
+/// without a click.
+const FADE: usize = 64;
+
+/// How much audio the event clock keeps queued ahead of the device, in frames. A fixed lead stays
+/// at its size. An adaptive one grows by half (at least two periods) each time the device finds
+/// the queue dry, up to `most`, and comes down a period after each [`CALM_SECONDS`] played
+/// without a dry spell, to `least`: a title whose audio thread is late by more than the lead
+/// (a frame of the title's that takes seconds holds the cores) leaves one gap, not one a second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lead {
+    now: usize,
+    least: usize,
+    most: usize,
+    /// Frames played since the last dry spell or the last step down.
+    calm: usize,
+}
+
+impl Lead {
+    fn fixed(frames: usize) -> Lead {
+        Lead { now: frames, least: frames, most: frames, calm: 0 }
+    }
+
+    fn adaptive(&self) -> bool {
+        self.most > self.least
+    }
+
+    fn dry(&mut self, period: usize) {
+        self.now = (self.now + (self.now / 2).max(2 * period)).min(self.most);
+        self.calm = 0;
+    }
+
+    fn played(&mut self, frames: usize, period: usize, rate: usize) {
+        if self.now <= self.least {
+            return;
+        }
+        self.calm += frames;
+        if self.calm >= CALM_SECONDS * rate {
+            self.calm = 0;
+            self.now = self.now.saturating_sub(period).max(self.least);
+        }
+    }
+}
+
+/// `BAREMETAL_AUDIO_LEAD_MS` read: the least and most milliseconds of audio a spatial stream keeps
+/// queued ahead of the device, `<ms>` (fixed) or `<least>-<most>`. Unset: 50 to 250 on iOS, where
+/// the title's audio thread shares six cores with its job threads, else `None` (the stream's
+/// own 50 ms, fixed). A value that does not parse is `None`.
+fn lead_ms(raw: Option<&str>, ios: bool) -> Option<(u32, u32)> {
+    let raw = match raw.map(str::trim) {
+        Some(v) if !v.is_empty() => v,
+        _ => return ios.then_some((50, 250)),
+    };
+    let (a, b) = raw.split_once('-').unwrap_or((raw, raw));
+    let (a, b) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+    let least = a.clamp(10, 1000);
+    Some((least, b.clamp(least, 1000)))
+}
+
+/// `BAREMETAL_AUDIO_QOS` read: whether the thread that feeds the device and the event clock run at
+/// user-interactive QoS. Unset: on iOS only; `0` or `off` is off, anything else on.
+fn audio_qos(raw: Option<&str>, ios: bool) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => ios,
+        Some(v) => v != "0" && !v.eq_ignore_ascii_case("off"),
+    }
+}
+
+/// Raises the calling thread once (the title's audio thread, at its first pass, or our event
+/// clock) to user-interactive QoS if `BAREMETAL_AUDIO_QOS` says so, and logs what it ran at
+/// before. At the default class a late tick or pass under a busy frame leaves the device short.
+pub(super) fn raise_audio_thread(who: &'static str) {
+    thread_local! {
+        static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if RAISED.with(|r| r.replace(true)) {
+        return;
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        audio_qos(
+            baremetal_core::switches::AUDIO_QOS.var().ok().as_deref(),
+            cfg!(target_os = "ios"),
+        )
+    });
+    let (qos, relative) = baremetal_platform::thread::current_qos();
+    if *ON {
+        baremetal_platform::thread::set_user_interactive();
+    }
+    tracing::info!(
+        who,
+        thread = baremetal_platform::thread::current_id(),
+        qos_before = format!("{qos:#x}"),
+        relative,
+        raised = *ON,
+        "WASAPI: audio thread"
+    );
+}
+
+/// Stereo samples faded linearly to silence over their last `FADE` frames.
+fn fade_out(stereo: &mut [f32]) {
+    let (frames, _) = stereo.as_chunks_mut::<DEVICE_CHANNELS>();
+    let n = frames.len().min(FADE);
+    let start = frames.len() - n;
+    for (i, frame) in frames[start..].iter_mut().enumerate() {
+        let g = (n - i) as f32 / (n + 1) as f32;
+        frame.iter_mut().for_each(|s| *s *= g);
+    }
+}
+
+/// Stereo samples faded in linearly from silence over their first `FADE` frames.
+fn fade_in(stereo: &mut [f32]) {
+    let (frames, _) = stereo.as_chunks_mut::<DEVICE_CHANNELS>();
+    let n = frames.len().min(FADE);
+    for (i, frame) in frames[..n].iter_mut().enumerate() {
+        let g = (i + 1) as f32 / (n + 1) as f32;
+        frame.iter_mut().for_each(|s| *s *= g);
+    }
+}
+
 struct State {
     ring: Ring,
     running: bool,
@@ -254,6 +375,20 @@ struct State {
     peak: f32,
     logged: Instant,
     wav: Option<Wav>,
+    lead: Lead,
+    /// The last frames the device took ran short: silence until the queue is back to half the
+    /// lead (adaptive leads), and the sound that comes back fades in.
+    dry: bool,
+    /// Since the last log line: frames of silence the device played while running, the dry
+    /// spells they came in, frames a pass brought that the queue had no room for, and the
+    /// longest times between two passes of the title and between two device callbacks.
+    dry_frames: u64,
+    dry_spells: u32,
+    dropped: u64,
+    last_pass: Option<Instant>,
+    longest_pass: Duration,
+    last_take: Option<Instant>,
+    longest_take: Duration,
 }
 
 /// What the title's objects and CoreAudio's thread share.
@@ -280,6 +415,15 @@ impl Shared {
                 peak: 0.0,
                 logged: Instant::now(),
                 wav: baremetal_core::switches::WASAPI_WAV.var().ok().and_then(|p| Wav::create(&p)),
+                lead: Lead::fixed(buffer_frames),
+                dry: false,
+                dry_frames: 0,
+                dry_spells: 0,
+                dropped: 0,
+                last_pass: None,
+                longest_pass: Duration::ZERO,
+                last_take: None,
+                longest_take: Duration::ZERO,
             }),
             format,
             buffer_frames,
@@ -328,12 +472,53 @@ impl Shared {
         S_OK
     }
 
+    /// Lets the event clock keep from `least` to `most` frames queued (see [`Lead`]); the
+    /// stream's buffer, fixed, until this is called.
+    pub fn set_lead(&self, least: usize, most: usize) {
+        let least = least.max(self.period);
+        lock(&self.state).lead = Lead { now: least, least, most: most.max(least), calm: 0 };
+    }
+
+    /// Frames the event clock keeps queued now.
+    pub fn lead(&self) -> usize {
+        lock(&self.state).lead.now
+    }
+
     /// Queues stereo frames for the device.
     pub fn push(&self, stereo: &[f32]) {
         let mut state = lock(&self.state);
+        Self::note_pass(&mut state);
         state.released += (stereo.len() / DEVICE_CHANNELS) as u64;
         state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
         state.ring.push(stereo);
+    }
+
+    /// Queues one pass of a title that is paced by the event clock, if the queue has room for
+    /// it: a stray pass beyond the lead and three periods must not grow the queue without
+    /// bound (it is counted as dropped instead). Returns whether it was queued.
+    pub fn push_pass(&self, stereo: &[f32]) -> bool {
+        let room = {
+            let mut state = lock(&self.state);
+            let room = (state.lead.now + 3 * self.period).max(8 * self.period);
+            if state.ring.frames() >= room {
+                Self::note_pass(&mut state);
+                state.dropped += (stereo.len() / DEVICE_CHANNELS) as u64;
+                false
+            } else {
+                true
+            }
+        };
+        if room {
+            self.push(stereo);
+        }
+        room
+    }
+
+    fn note_pass(state: &mut State) {
+        let now = Instant::now();
+        if let Some(last) = state.last_pass.replace(now) {
+            state.longest_pass = state.longest_pass.max(now - last);
+        }
     }
 
     /// One tick of the clock of a title's event: the event to set, if the
@@ -349,19 +534,26 @@ impl Shared {
     /// that fell behind catches up, and is never given two passes back to
     /// back (the second of two such passes came back silent when a sound
     /// was starting).
+    ///
+    /// The queue the clock keeps is the lead ([`Lead`]): the stream's buffer, or more for a
+    /// spatial stream on a phone after the device found it dry.
     pub fn tick(&self) -> (Option<usize>, Duration) {
         let state = lock(&self.state);
         let frames = state.ring.frames();
-        let event = (state.running && state.event != 0 && frames < self.buffer_frames)
-            .then_some(state.event);
+        let lead = state.lead.now;
+        let event = (state.running && state.event != 0 && frames < lead).then_some(state.event);
         let period =
             Duration::from_micros(self.period as u64 * 1_000_000 / u64::from(self.format.rate));
-        let short = frames + 2 * self.period < self.buffer_frames;
+        let short = frames + 2 * self.period < lead;
         (event, if short { period / 2 } else { period })
     }
 
     /// CoreAudio wants `out` (stereo floats). Returns the title's event
     /// handle if a period has passed.
+    ///
+    /// Where the queue runs dry the last frames fade out and the device plays silence; with an
+    /// adaptive lead it stays silent until the queue is back to half the lead (one gap, not a
+    /// crackle of short ones), the lead grows, and the sound that comes back fades in.
     pub fn render(&self, out: &mut [f32]) -> Option<usize> {
         let mut state = lock(&self.state);
         if !state.running {
@@ -369,7 +561,33 @@ impl Shared {
             return None;
         }
         let frames = out.len() / DEVICE_CHANNELS;
-        state.ring.pull(out);
+        let now = Instant::now();
+        if let Some(last) = state.last_take.replace(now) {
+            state.longest_take = state.longest_take.max(now - last);
+        }
+        let st = &mut *state;
+        let held = st.dry && st.lead.adaptive() && st.ring.frames() < (st.lead.now / 2).max(frames);
+        let real = if held {
+            out.fill(0.0);
+            0
+        } else {
+            st.ring.pull(out)
+        };
+        if real > 0 && st.dry {
+            fade_in(&mut out[..real * DEVICE_CHANNELS]);
+        }
+        if real < frames {
+            fade_out(&mut out[..real * DEVICE_CHANNELS]);
+            st.dry_frames += (frames - real) as u64;
+            if real > 0 || !st.dry {
+                st.dry_spells += 1;
+                st.lead.dry(self.period);
+            }
+            st.dry = true;
+        } else {
+            st.dry = false;
+            st.lead.played(frames, self.period, self.format.rate as usize);
+        }
         state.position += frames as u64;
         if let Some(wav) = &mut state.wav {
             let bytes: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -377,16 +595,27 @@ impl Shared {
                 wav.frames += frames as u64;
             }
         }
-        if state.logged.elapsed().as_secs() >= 1 {
-            if state.released > 0 {
+        let interval = state.logged.elapsed();
+        if interval.as_secs() >= 1 {
+            if state.released > 0 || state.dry_frames > 0 {
+                let ms = |d: Duration| d.as_millis() as u64;
                 tracing::info!(
                     frames = state.released,
                     peak = state.peak,
                     padding = state.ring.frames(),
+                    interval_ms = ms(interval),
+                    silent = state.dry_frames,
+                    dry_spells = state.dry_spells,
+                    dropped = state.dropped,
+                    lead_ms = state.lead.now as u64 * 1000 / u64::from(self.format.rate),
+                    longest_pass_ms = ms(state.longest_pass),
+                    longest_take_ms = ms(state.longest_take),
                     "WASAPI: render client released frames in the last second"
                 );
             }
             (state.released, state.peak, state.logged) = (0, 0.0, Instant::now());
+            (state.dry_frames, state.dry_spells, state.dropped) = (0, 0, 0);
+            (state.longest_pass, state.longest_take) = (Duration::ZERO, Duration::ZERO);
             if let Some(wav) = &mut state.wav {
                 let _ = wav.header();
             }
@@ -1146,6 +1375,7 @@ extern "efiapi" fn render_get_buffer(this: *mut Sub, frames: u32, out: *mut *mut
     if out.is_null() {
         return E_POINTER;
     }
+    raise_audio_thread("title's render client");
     // SAFETY: the title's object.
     match unsafe { &*this }.shared.get_buffer(frames as usize) {
         Ok(p) => put(out, p),
@@ -1232,8 +1462,27 @@ mod tests {
     /// its event set. Returns the frames of silence played and the shortest
     /// time between two passes.
     fn play(oversleeps: bool) -> (usize, u64) {
+        let r = play_with(if oversleeps { 15_000 } else { 0 }, None);
+        (r.silent, r.closest)
+    }
+
+    struct Played {
+        /// Frames of silence after the first 100 ms, and in the last five seconds.
+        silent: usize,
+        silent_late: usize,
+        closest: u64,
+        lead: usize,
+    }
+
+    /// [`play`] for ten seconds with the title asleep for the first `asleep_us` of every second,
+    /// and the lead (in frames) `lead` gives, else the stream's buffer.
+    fn play_with(asleep_us: u64, lead: Option<(usize, usize)>) -> Played {
         const PERIOD: usize = 480;
         let shared = Shared::new(STEREO_F32, 5 * PERIOD, PERIOD);
+        if let Some((least, most)) = lead {
+            shared.set_lead(least, most);
+        }
+        let mut silent_late = 0;
         {
             let mut state = lock(&shared.state);
             state.running = true;
@@ -1249,11 +1498,10 @@ mod tests {
                 set |= event.is_some();
                 tick += wait.as_micros() as u64;
             }
-            // 15 ms asleep in every second.
-            let asleep = oversleeps && now % 1_000_000 < 15_000;
+            let asleep = now % 1_000_000 < asleep_us;
             if set && !asleep {
                 set = false;
-                shared.push(&[0.25; 2 * PERIOD]);
+                shared.push_pass(&[0.25; 2 * PERIOD]);
                 closest = closest.min(last.map_or(u64::MAX, |l| now - l));
                 last = Some(now);
             }
@@ -1263,15 +1511,123 @@ mod tests {
                     owed -= PERIOD;
                     let mut out = vec![0.0; 2 * PERIOD];
                     shared.render(&mut out);
+                    let quiet = out.iter().filter(|&&s| s == 0.0).count() / 2;
                     if now >= 100_000 {
-                        silent += out.iter().filter(|&&s| s == 0.0).count() / 2;
+                        silent += quiet;
+                    }
+                    if now >= 5_000_000 {
+                        silent_late += quiet;
                     }
                 }
                 cycle += 10_667;
             }
-            assert!(shared.padding() <= 5 * PERIOD);
+            assert!(shared.padding() <= shared.lead() + PERIOD);
         }
-        (silent, closest)
+        Played { silent, silent_late, closest, lead: shared.lead() }
+    }
+
+    #[test]
+    fn a_title_late_by_more_than_the_lead_leaves_gaps_with_a_fixed_lead() {
+        // 120 ms asleep each second, against 50 ms queued: a gap every second.
+        let fixed = play_with(120_000, None);
+        assert!(fixed.silent_late >= 5 * 3_000, "{} frames of silence late on", fixed.silent_late);
+        assert_eq!(fixed.lead, 5 * 480);
+    }
+
+    #[test]
+    fn an_adaptive_lead_grows_after_a_dry_spell_and_then_plays_through() {
+        let adaptive = play_with(120_000, Some((5 * 480, 25 * 480)));
+        assert_eq!(adaptive.silent_late, 0, "frames of silence late on");
+        assert!(adaptive.lead > 5 * 480 + 3_000, "lead {}", adaptive.lead);
+        assert!(adaptive.silent > 0, "the first stall still leaves a gap");
+        // A title that keeps up never makes it grow.
+        let steady = play_with(0, Some((5 * 480, 25 * 480)));
+        assert_eq!((steady.silent, steady.lead), (0, 5 * 480));
+    }
+
+    #[test]
+    fn an_adaptive_lead_eases_back_after_calm_seconds() {
+        let mut lead = Lead { now: 2400, least: 2400, most: 12_000, calm: 0 };
+        lead.dry(480);
+        assert_eq!(lead.now, 3600);
+        lead.dry(480);
+        assert_eq!(lead.now, 5400);
+        lead.played(48_000 * CALM_SECONDS - 1, 480, 48_000);
+        assert_eq!(lead.now, 5400);
+        lead.played(1, 480, 48_000);
+        assert_eq!(lead.now, 4920);
+        for _ in 0..20 {
+            lead.played(48_000 * CALM_SECONDS, 480, 48_000);
+        }
+        assert_eq!(lead.now, 2400);
+        let mut fixed = Lead::fixed(2400);
+        fixed.dry(480);
+        assert_eq!(fixed.now, 2400);
+    }
+
+    #[test]
+    fn a_gap_fades_out_and_the_sound_after_it_fades_in() {
+        let shared = Shared::new(STEREO_F32, 4800, 480);
+        lock(&shared.state).running = true;
+        shared.push(&[0.5; 2 * 100]);
+        let mut out = vec![9.0; 2 * 480];
+        shared.render(&mut out);
+        assert_eq!(out[0], 0.5);
+        assert!(out[2 * 99] < 0.01 && out[2 * 99] > 0.0, "last frame {}", out[2 * 99]);
+        assert!(out[2 * 100..].iter().all(|&s| s == 0.0));
+        shared.push(&[0.5; 2 * 480]);
+        let mut out = vec![9.0; 2 * 480];
+        shared.render(&mut out);
+        assert!(out[0] < 0.01 && out[0] > 0.0, "first frame {}", out[0]);
+        assert_eq!(out[2 * FADE], 0.5);
+        assert_eq!(out[2 * 479], 0.5);
+        let state = lock(&shared.state);
+        assert_eq!((state.dry_frames, state.dry_spells), (380, 1));
+    }
+
+    #[test]
+    fn an_adaptive_lead_holds_silence_until_the_queue_is_back_to_half() {
+        let shared = Shared::new(STEREO_F32, 2400, 480);
+        shared.set_lead(2400, 12_000);
+        lock(&shared.state).running = true;
+        let mut out = vec![0.0; 2 * 480];
+        shared.render(&mut out); // dry: the lead grows to 3600
+        assert_eq!(shared.lead(), 3600);
+        shared.push(&[0.5; 2 * 960]);
+        shared.render(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0), "held below half the lead");
+        shared.push(&[0.5; 2 * 960]);
+        shared.render(&mut out);
+        assert!(out[2 * 479] == 0.5, "plays once 1920 of 3600 are queued");
+        assert_eq!(lock(&shared.state).dry_spells, 1);
+    }
+
+    #[test]
+    fn a_pass_beyond_the_room_is_dropped_and_counted() {
+        let shared = Shared::new(STEREO_F32, 2400, 480);
+        for _ in 0..8 {
+            assert!(shared.push_pass(&[0.1; 2 * 480]));
+        }
+        assert!(!shared.push_pass(&[0.1; 2 * 480]));
+        assert_eq!(shared.padding(), 8 * 480);
+        assert_eq!(lock(&shared.state).dropped, 480);
+    }
+
+    #[test]
+    fn the_lead_and_audio_qos_switches_parse() {
+        assert_eq!(lead_ms(None, true), Some((50, 250)));
+        assert_eq!(lead_ms(Some(" "), true), Some((50, 250)));
+        assert_eq!(lead_ms(None, false), None);
+        assert_eq!(lead_ms(Some("80"), false), Some((80, 80)));
+        assert_eq!(lead_ms(Some("40-300"), false), Some((40, 300)));
+        assert_eq!(lead_ms(Some("300-40"), true), Some((300, 300)));
+        assert_eq!(lead_ms(Some("5-5000"), true), Some((10, 1000)));
+        assert_eq!(lead_ms(Some("fast"), true), None);
+        assert!(audio_qos(None, true));
+        assert!(!audio_qos(None, false));
+        assert!(!audio_qos(Some("0"), true));
+        assert!(!audio_qos(Some("OFF"), true));
+        assert!(audio_qos(Some("1"), false));
     }
 
     #[test]

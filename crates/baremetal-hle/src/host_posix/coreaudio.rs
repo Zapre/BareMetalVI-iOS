@@ -134,7 +134,27 @@ unsafe extern "C" {
 /// `'lpcm'`, linear PCM; float, packed.
 const FORMAT_LINEAR_PCM: u32 = 0x6C70_636D;
 const FLAGS_FLOAT_PACKED: u32 = 1 | 8;
-const BUFFERS: usize = 3;
+
+/// `BAREMETAL_AUDIO_DEVICE_BUFFERS` read: how many 10 ms buffers the queue keeps enqueued, 2 to 16.
+/// Unset: 6 on iOS, else 3. The queue's callback runs on a thread of AudioToolbox's at no
+/// real-time priority; on a phone a frame that holds every core for seconds made it late by
+/// more than three buffers, and each buffer it could not refill in time played as a gap. Each
+/// buffer more is 10 ms more delay.
+fn device_buffers(raw: Option<&str>, ios: bool) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(if ios { 6 } else { 3 })
+        .clamp(2, 16)
+}
+
+fn buffers() -> usize {
+    static N: LazyLock<usize> = LazyLock::new(|| {
+        device_buffers(
+            baremetal_core::switches::AUDIO_DEVICE_BUFFERS.var().ok().as_deref(),
+            cfg!(target_os = "ios"),
+        )
+    });
+    *N
+}
 /// How many times `AudioQueueStart` is tried, and how long between tries.
 const RETRIES: usize = 3;
 const START_RETRY_MS: u64 = 250;
@@ -383,7 +403,7 @@ impl MixerQueue {
             cleanup(std::ptr::null_mut());
             return Err(("AudioQueueNewOutput", status));
         }
-        for _ in 0..BUFFERS {
+        for _ in 0..buffers() {
             let mut buffer: *mut AudioQueueBuffer = std::ptr::null_mut();
             // SAFETY: the queue just made.
             let status = unsafe { (api.allocate_buffer)(queue, bytes, &mut buffer) };
