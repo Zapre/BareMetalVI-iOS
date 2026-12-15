@@ -89,8 +89,21 @@ pub(crate) fn released_over(at: usize, len: usize) -> Option<String> {
     recent
         .iter()
         .rev()
-        .find(|r| r.what != "VirtualFree decommit" && r.what != "view unmapped" && r.base < end && at < r.base + r.len)
-        .map(|r| format!("{} {:#x}+{:#x} {:.1} s before", r.what, r.base, r.len, r.when.elapsed().as_secs_f64()))
+        .find(|r| {
+            r.what != "VirtualFree decommit"
+                && r.what != "view unmapped"
+                && r.base < end
+                && at < r.base + r.len
+        })
+        .map(|r| {
+            format!(
+                "{} {:#x}+{:#x} {:.1} s before",
+                r.what,
+                r.base,
+                r.len,
+                r.when.elapsed().as_secs_f64()
+            )
+        })
 }
 
 /// What the HLE knows about `at`: the `VirtualAlloc` region holding it, if any, the releases
