@@ -10,6 +10,9 @@
 //! (the passes after wait too), and waits for the queue's done event (`Queue`'s `.4`) to reach the
 //! command buffer before it. On an ordered queue the order event and fences already do this.
 //! `BAREMETAL_ORDER_FILLS=0` turns it off.
+//!
+//! The wait for the queue's earlier command buffers (here and before the fence signals) is off
+//! unless `BAREMETAL_QUEUE_DONE_WAITS=1` ([`chained`]).
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -32,6 +35,30 @@ std::thread_local! {
     pub(crate) static OWN_WAITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Tests: the waits on the queue's earlier command buffers.
     pub(crate) static EARLIER_WAITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether an unordered queue's command buffers wait on the GPU for the one before them (before
+/// their fence signals and value writes) and raise the queue's done event for the next.
+/// `BAREMETAL_QUEUE_DONE_WAITS=1`; off by default. The phone's Metal already runs a queue's
+/// command buffers one after another (build 2217: six queued behind a 1.15 s one had no GPU time
+/// and ended just after it, signal-only ones included), so the waits ordered nothing there. And
+/// its GPU watchdog counts a command buffer parked on an event wait: behind one that ran 10.4 s
+/// (build 2314), the command buffers parked on these waits were failed as having caused a GPU
+/// timeout (a signal-only one among them), which stops the GPU; queued without a wait, they
+/// would have waited unblamed.
+pub(crate) fn chained() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CHAINED.with(|c| c.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::QUEUE_DONE_WAITS.on())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests: [`chained`] on this thread, else the switch.
+    pub(crate) static CHAINED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 impl FillOrder {
@@ -69,7 +96,7 @@ impl FillOrder {
                 OWN_WAITS.with(|n| n.set(n.get() + 1));
             }
         }
-        if !self.after_earlier {
+        if !self.after_earlier && chained() {
             self.after_earlier = true;
             let before = queue.5.get();
             if before > 0 {

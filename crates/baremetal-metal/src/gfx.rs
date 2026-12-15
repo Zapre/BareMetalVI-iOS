@@ -2987,14 +2987,17 @@ impl GraphicsBackend for Metal {
         if ordered && !held {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
-        // An unordered queue: the fence signals below wait for every earlier command buffer of
-        // the queue to finish, and this one raises the queue's done event after them (`Queue`'s
-        // `.4`). Held, the completion handler raises it after the fills, with the signals.
-        let done = (!ordered).then(|| {
+        // An unordered queue, with `BAREMETAL_QUEUE_DONE_WAITS=1` (`fill_order::chained`): the
+        // fence signals below wait for every earlier command buffer of the queue to finish, and
+        // this one raises the queue's done event after them (`Queue`'s `.4`). Held, the
+        // completion handler raises it after the fills, with the signals.
+        let done = (!ordered && crate::fill_order::chained()).then(|| {
             let (before, mine) = (queue.5.get(), queue.5.get() + 1);
             queue.5.set(mine);
             if before > 0 {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.4), before);
+                #[cfg(test)]
+                crate::fill_order::EARLIER_WAITS.with(|n| n.set(n.get() + 1));
             }
             (queue.4.clone(), mine)
         });
@@ -7236,6 +7239,7 @@ mod owed_tests {
     #[test]
     fn a_signal_on_an_unordered_queue_follows_the_queues_earlier_command_buffers() {
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        crate::fill_order::CHAINED.with(|c| c.set(Some(true)));
         let m = Metal::new().unwrap();
         const BIG: usize = 16 << 20;
         let region = Region::new(BIG + page_size(), None).unwrap();
@@ -7257,6 +7261,7 @@ mod owed_tests {
         let last = unsafe { region.ptr.add(BIG - 1).read_volatile() };
         assert_eq!(last, 9, "the signal was reached before the earlier command buffer's fill landed");
         assert!(q.4.signaledValue() >= 2, "the queue's done event reached the second command buffer");
+        crate::fill_order::CHAINED.with(|c| c.set(None));
     }
 
     /// On an unordered queue a value write (a fill) follows every earlier command buffer of the
@@ -7267,6 +7272,7 @@ mod owed_tests {
     #[test]
     fn a_value_write_on_an_unordered_queue_follows_the_queues_earlier_command_buffers() {
         let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        crate::fill_order::CHAINED.with(|c| c.set(Some(true)));
         let m = Metal::new().unwrap();
         const BIG: usize = 16 << 20;
         let region = Region::new(BIG + page_size(), None).unwrap();
@@ -7283,8 +7289,8 @@ mod owed_tests {
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &write, signals: &[] }).unwrap();
         assert_eq!(
             crate::fill_order::EARLIER_WAITS.with(|n| n.get()),
-            1,
-            "only the second command buffer has an earlier one to wait for"
+            2,
+            "only the second command buffer has an earlier one to wait for (before its fill and at its end)"
         );
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_millis(300) {
@@ -7302,6 +7308,35 @@ mod owed_tests {
         // SAFETY: inside the region; the first command buffer finished before the marker landed.
         let last = unsafe { region.ptr.add(BIG - 1).read_volatile() };
         assert_eq!(last, 9, "the value write landed before the earlier command buffer's fill");
+        crate::fill_order::CHAINED.with(|c| c.set(None));
+    }
+
+    /// By default an unordered queue's command buffers do not wait on the GPU for the ones before
+    /// them: the phone's GPU watchdog fails a command buffer parked on an event wait behind a long
+    /// one (build 2314), and its Metal already runs a queue's command buffers in order. A value
+    /// write still waits for the earlier passes of its own command buffer.
+    #[test]
+    fn by_default_no_command_buffer_waits_on_the_gpu_for_another() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        crate::fill_order::CHAINED.with(|c| c.set(Some(false)));
+        let m = Metal::new().unwrap();
+        let region = Region::new(2 * page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |n: usize| region.ptr.wrapping_add(n) as *const u8;
+        let fill = |n: usize, value: u8| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(n)), len: 4096, value }]);
+        let q = m.create_queue().unwrap();
+        q.1.set(false);
+        let fence = m.create_fence(0).unwrap();
+        crate::fill_order::EARLIER_WAITS.with(|n| n.set(0));
+        crate::fill_order::OWN_WAITS.with(|n| n.set(0));
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[fill(0, 1)], signals: &[(&fence, 1)] }).unwrap();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 2)] }).unwrap();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[fill(0, 2), fill(4096, 3)], signals: &[(&fence, 3)] }).unwrap();
+        assert_eq!(crate::fill_order::EARLIER_WAITS.with(|n| n.get()), 0, "a wait on another command buffer");
+        assert_eq!(q.5.get(), 0, "the queue's done event is not counted");
+        assert_eq!(crate::fill_order::OWN_WAITS.with(|n| n.get()), 1, "the second fill waits for the first");
+        assert!(m.wait(&fence, 3, 5000), "all three ran");
+        crate::fill_order::CHAINED.with(|c| c.set(None));
     }
 
     /// A value write after other passes of its own command buffer waits for them; one that is the

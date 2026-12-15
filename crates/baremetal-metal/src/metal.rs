@@ -287,7 +287,9 @@ pub struct Queue(
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
-    /// An unordered queue's done event: each command buffer, at its end, waits for the one
+    /// With `BAREMETAL_QUEUE_DONE_WAITS=1` (off: the phone's Metal already runs a queue's command
+    /// buffers in order, and its watchdog fails ones parked on an event wait behind a long one,
+    /// `fill_order::chained`), an unordered queue's done event: each command buffer, at its end, waits for the one
     /// before it to have raised it, then raises it to its own count (`.5`), so it is raised in
     /// queue order and a value reached means every command buffer up to it has finished. The
     /// title's fence signals go between that wait and the raise: on the console a queue's signal
