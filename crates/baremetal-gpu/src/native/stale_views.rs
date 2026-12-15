@@ -6,8 +6,10 @@
 //! view of a resource the host has not made) is put off (`pending_mirror`) and keeps the view it
 //! showed before: whatever buffer the slot named last. A shader that stores through it writes into
 //! that earlier buffer's memory, which the title may have freed and taken for something else since.
-//! Run 2023's corruption was such a store's footprint: dispatch arguments reset to {0, 1, 1} in
-//! 32-byte records over a long-lived object, the work of compute shaders like b0dacb40e18deaeb.
+//! Run 2023's corruption had the footprint of such a store (dispatch arguments reset to {0, 1, 1}
+//! in 32-byte records over a long-lived object, the work of compute shaders like b0dacb40e18deaeb);
+//! that it came this way is not shown. Only the entries the shaders declare are looked at
+//! ([`declared_entries`]): past them the title keeps other data, which is no view.
 //!
 //! So for a compute stage that uses only buffers (`Binding::buffer_only`, where any table entry is a
 //! buffer), an entry left pending is given the null view for the dispatch: its stores go nowhere
@@ -50,6 +52,18 @@ pub(crate) fn hashes(raw: Option<&str>) -> Vec<String> {
 /// Whether a pipeline named `name` (its shaders' hashes in it) uses one of `list`.
 pub(crate) fn names_one(name: &str, list: &[String]) -> bool {
     list.iter().any(|h| name.contains(h.as_str()))
+}
+
+/// How many entries of the table at root slot `slot` the pipeline's shaders declare they read
+/// (`Binding::table_entries`, both stages); `None` when none declares that table.
+pub(crate) fn declared_entries(binding: &Binding, slot: usize) -> Option<usize> {
+    let slot = u8::try_from(slot).ok()?;
+    std::iter::once(binding)
+        .chain(binding.ps.as_deref())
+        .flat_map(|b| b.table_entries.iter())
+        .filter(|&&(s, _)| s == slot)
+        .map(|&(_, n)| n)
+        .max()
 }
 
 /// The entries of a table span to give the null view, for a buffer-only stage: those still pending
@@ -100,7 +114,13 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
         if matches!(h.records.get(), super::list::Records::Released) {
             continue;
         }
+        // Only the entries the shaders declare they read: the host checks at least 16 of every
+        // table (`NativeHost::TABLE_CHECK`), and past a shader's own the title keeps other data
+        // (floats, indices) that is no view and never read as one. Run 2136's 39 nulls were all
+        // such entries; a table no shader declares is left alone.
+        let Some(declared) = declared_entries(binding, slot) else { continue };
         let span = NativeHost::table_span(h, slot, *at, Some(binding));
+        let span = span.start..span.end.min(at.saturating_add(declared));
         // Nearly always nothing is pending: no walk over the span then.
         if guard && !h.pending_mirror.borrow().is_empty() {
             let nulled = {
@@ -211,6 +231,25 @@ mod tests {
         assert!(names_one("compute b0dacb40e18deaeb", &list));
         assert!(!names_one("compute 6a00f3f2f3518924", &list));
         assert!(hashes(None).is_empty());
+    }
+
+    /// The span the guard and the trace look at ends at the entries the shaders declare: past
+    /// them is the title's other data, not views (run 2136: 39 entries nulled there, none read).
+    #[test]
+    fn only_the_entries_a_shader_declares_are_its_tables() {
+        let cs = Binding { table_entries: vec![(1, 5), (0, 2)], ..Binding::default() };
+        assert_eq!(declared_entries(&cs, 1), Some(5));
+        assert_eq!(declared_entries(&cs, 0), Some(2));
+        assert_eq!(declared_entries(&cs, 3), None);
+        let vs = Binding {
+            table_entries: vec![(2, 4)],
+            ps: Some(std::rc::Rc::new(Binding { table_entries: vec![(2, 9)], ..Binding::default() })),
+            ..Binding::default()
+        };
+        assert_eq!(declared_entries(&vs, 2), Some(9));
+        // A pending entry past the declared five is not touched.
+        let pending = |i: usize| i == 6 || i == 3;
+        assert_eq!(to_null(true, 0..5, pending, |_| true), [3]);
     }
 
     #[test]
