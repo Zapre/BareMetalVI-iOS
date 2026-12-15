@@ -91,6 +91,62 @@ struct Map {
     mapped_at: u64,
 }
 
+/// The title ranges outside `[at, at + len)` that map the same pages of pool `pool` (offsets
+/// `[offset, offset + len)`): each overlap's title address, length and pool offset.
+fn other_mappings(maps: &BTreeMap<usize, Map>, at: usize, len: usize, pool: usize, offset: usize) -> Vec<(usize, usize, usize)> {
+    let end = offset.saturating_add(len);
+    maps.iter()
+        .filter(|&(&a, m)| m.pool == pool && m.offset < end && offset < m.offset + m.len && !(a < at + len && at < a + m.len))
+        .map(|(&a, m)| {
+            let (from, to) = (m.offset.max(offset), (m.offset + m.len).min(end));
+            (a + (from - m.offset), to - from, from)
+        })
+        .collect()
+}
+
+/// `BAREMETAL_TRACE_GPU_WRITES_SPAN`: a mapping that puts pool pages under the span while they
+/// are still mapped at another title address, or puts pages the span shows under another
+/// address: the title recycling physical pages (its old address is unmapped later, in batches).
+/// Until then, the GPU's views of the other address write the span (said by `value_trace` as
+/// "through another mapping"). The first 64 such lines.
+fn say_shared_pages(maps: &BTreeMap<usize, Map>, at: usize, len: usize, pool: usize, offset: usize) {
+    let Some(span) = baremetal_metal::value_trace::span() else { return };
+    let in_span = |a: usize, l: usize| span.overlaps(a as u64, l as u64);
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.load(std::sync::atomic::Ordering::Relaxed) >= 64 {
+        return;
+    }
+    // A mapping into the span is looked up against every other (rare); any other mapping only
+    // against the span's own few, not the whole table each time the world streams.
+    let found = if in_span(at, len) {
+        other_mappings(maps, at, len, pool, offset)
+    } else {
+        let (start, end) = (span.start as usize, span.start.saturating_add(span.len) as usize);
+        let first = maps.range(..start).next_back().map_or(start, |(&a, _)| a);
+        let near: BTreeMap<usize, Map> = maps
+            .range(first..end)
+            .filter(|&(&a, m)| in_span(a, m.len))
+            .map(|(&a, m)| (a, Map { len: m.len, pool: m.pool, offset: m.offset, mapped_at: m.mapped_at }))
+            .collect();
+        other_mappings(&near, at, len, pool, offset)
+    };
+    for (other, n, pool_offset) in found {
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 64 {
+            return;
+        }
+        let new_at = at + (pool_offset - offset);
+        tracing::info!(
+            new = format_args!("{new_at:#x}"),
+            also = format_args!("{other:#x}"),
+            len = format_args!("{n:#x}"),
+            pool,
+            pool_offset = format_args!("{pool_offset:#x}"),
+            frame = crate::frame::current(),
+            "GPU writes span: the title mapped pages at a new address while they stay mapped at another; the GPU's views of either write both"
+        );
+    }
+}
+
 fn hash_mapping(hash: &mut impl std::hash::Hasher, at: usize, len: usize, pool: usize, offset: usize) {
     use std::hash::Hash;
     (at, len, pool, offset).hash(hash);
@@ -669,6 +725,7 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
+        say_shared_pages(&g.maps, at, len, pool.id, offset);
         g.note_change(at, at + len);
         let mapped_at = g.generation;
         g.maps.insert(
@@ -702,6 +759,22 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    /// Pages of a pool mapped at a second title address are found with their overlap; the new
+    /// mapping's own range and other pools' pages are not.
+    #[test]
+    fn pages_mapped_at_two_addresses_are_found() {
+        let mut maps = BTreeMap::new();
+        maps.insert(0x78fb_0000, Map { len: 0x2_0000, pool: 3, offset: 0x10_0000, mapped_at: 1 });
+        maps.insert(0x7911_0000, Map { len: 0x1_0000, pool: 4, offset: 0x10_0000, mapped_at: 1 });
+        maps.insert(0x7004_d4e0_00, Map { len: 0x1_0000, pool: 3, offset: 0x11_0000, mapped_at: 2 });
+        // The heap's new pages (pool 3, offset 0x110000) are still the second half of 0x78fb0000.
+        assert_eq!(other_mappings(&maps, 0x7004_d4e0_00, 0x1_0000, 3, 0x11_0000), [(0x78fc_0000, 0x1_0000, 0x11_0000)]);
+        // Mapping 0x78fb0000 again finds the heap's overlap only.
+        assert_eq!(other_mappings(&maps, 0x78fb_0000, 0x2_0000, 3, 0x10_0000), [(0x7004_d4e0_00, 0x1_0000, 0x11_0000)]);
+        // Another pool's pages at the same offset are other pages.
+        assert!(other_mappings(&maps, 0x5000_0000, 0x1000, 5, 0x10_0000).is_empty());
     }
 
     /// A cached signature is never served after the table changed: remapping or unmapping what a
