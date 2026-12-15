@@ -1004,16 +1004,21 @@ fn remember_crash<T>(r: &Result<T, String>, key: &str) {
 }
 
 /// `f`'s result if it comes within `deadline`; else `None`, and `late` gets it when it comes.
-fn with_deadline<T: Send + 'static>(
+/// Where no thread can be started for it, `f` runs on the caller's thread, with no deadline: a
+/// failed start panicked here, which ended the `pipeline-compile` thread that asked.
+fn with_deadline<T: Send + 'static, F: FnOnce() -> T + Send + 'static, L: FnOnce(T) + Send + 'static>(
     deadline: Duration,
-    f: impl FnOnce() -> T + Send + 'static,
-    late: impl FnOnce(T) + Send + 'static,
+    f: F,
+    late: L,
 ) -> Option<T> {
     use std::sync::{Arc, Mutex, mpsc};
     let gave_up = Arc::new(Mutex::new(false));
     let (tx, rx) = mpsc::channel();
     let flag = gave_up.clone();
-    std::thread::spawn(move || {
+    let work = Arc::new(Mutex::new(Some((f, late))));
+    let theirs = work.clone();
+    let spawned = std::thread::Builder::new().name("pipeline-compile-call".into()).spawn(move || {
+        let Some((f, late)) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let r = f();
         let gave_up = flag.lock().unwrap_or_else(|e| e.into_inner());
         if *gave_up {
@@ -1022,6 +1027,12 @@ fn with_deadline<T: Send + 'static>(
             let _ = tx.send(r);
         }
     });
+    if let Err(e) = spawned {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::error!(error = %e, "no thread could be started for a pipeline compile: it runs on its caller's thread, with no deadline"));
+        let (f, _) = work.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        return Some(f());
+    }
     match rx.recv_timeout(deadline) {
         Ok(r) => Some(r),
         Err(_) => {

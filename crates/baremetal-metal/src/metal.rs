@@ -771,7 +771,13 @@ fn compile_later(job: Job) {
                         }
                     };
                     drop(jobs);
-                    objc2::rc::autoreleasepool(|_| job());
+                    // A job that panics drops its channel, so its lookup has an error at once;
+                    // the thread goes on. Before, it ended with the job, and once every
+                    // `pipeline-compile` thread had, no compile ever answered again.
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| objc2::rc::autoreleasepool(|_| job())));
+                    if ran.is_err() {
+                        tracing::error!("a pipeline compile panicked: its pipeline is refused for this run; the compile thread goes on");
+                    }
                 }
             });
         }
@@ -781,16 +787,67 @@ fn compile_later(job: Job) {
 }
 
 /// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
-/// wait on it, which a receiver (taken by one lookup) cannot do.
-#[derive(Default)]
+/// wait on it, which a receiver (taken by one lookup) cannot do. It also knows when its job was
+/// queued and when a `pipeline-compile` thread started it, to tell a compile that is slow from one
+/// whose answer will never come ([`CompileDone::lost`]).
 pub(crate) struct CompileDone {
     done: std::sync::Mutex<bool>,
     ready: std::sync::Condvar,
+    queued: std::time::Instant,
+    started: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The longest the job's compile may take ([`crate::archive::compile_deadline`]).
+    deadline: std::time::Duration,
 }
 
+impl Default for CompileDone {
+    fn default() -> Self {
+        CompileDone::new(crate::archive::compile_deadline(std::time::Duration::ZERO))
+    }
+}
+
+/// Past its compile deadline, what a started job may still take to answer (its conversion).
+const ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a job may wait for a `pipeline-compile` thread before it counts as lost.
+const START_LOST: std::time::Duration = std::time::Duration::from_secs(600);
+
 impl CompileDone {
+    fn new(deadline: std::time::Duration) -> Self {
+        CompileDone {
+            done: std::sync::Mutex::new(false),
+            ready: std::sync::Condvar::new(),
+            queued: std::time::Instant::now(),
+            started: std::sync::Mutex::new(None),
+            deadline,
+        }
+    }
+
     fn is_done(&self) -> bool {
         *self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A `pipeline-compile` thread started the job at `at`.
+    fn start(&self, at: std::time::Instant) {
+        *self.started.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+
+    /// Why the job's answer will not come, at `now`: started and past its deadline by more than
+    /// [`ANSWER_GRACE`] (its compile thread answers at the deadline at the latest), or not started
+    /// [`START_LOST`] after it was queued. `None` for a job that is done or may still answer.
+    fn lost(&self, now: std::time::Instant) -> Option<String> {
+        if self.is_done() {
+            return None;
+        }
+        match *self.started.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(at) => {
+                let ran = now.saturating_duration_since(at);
+                (ran > self.deadline + ANSWER_GRACE)
+                    .then(|| format!("started {ran:.0?} ago, its deadline {:.0?}", self.deadline))
+            }
+            None => {
+                let waited = now.saturating_duration_since(self.queued);
+                (waited > START_LOST).then(|| format!("queued {waited:.0?} ago and never started"))
+            }
+        }
     }
 
     fn finish(&self) {
@@ -899,6 +956,13 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
     let started = compiling.borrow_mut().remove(&key);
     let (rx, done, wait) = match started {
         Some((rx, done)) => {
+            // A compile whose answer will not come is given up, loudly, and its pipeline
+            // refused: kept, each later lookup took it as still compiling and put its work off,
+            // with nothing in the log, for the rest of the run.
+            if let Some(why) = done.lost(std::time::Instant::now()) {
+                tracing::error!(why, "a pipeline compile was given up: its compile thread never answered; the pipeline is refused for this run");
+                return Err(format!("its compile was given up with no answer ({why})"));
+            }
             // Another lookup's compile is still running: a caller that records again defers on
             // it too, so its draw is not put off for want of a wait.
             if mesh && !done.is_done() && capture_render_wait(wait, &done) {
@@ -910,10 +974,11 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let done = std::sync::Arc::new(CompileDone::default());
+            let done = std::sync::Arc::new(CompileDone::new(crate::archive::compile_deadline(wait)));
             let finish = Finish(done.clone());
             compile_later(Box::new(move || {
                 let _finish = finish;
+                _finish.0.start(std::time::Instant::now());
                 let _ = tx.send(crate::archive::Sendable(job()));
             }));
             if mesh && capture_render_wait(wait, &done) {
@@ -963,6 +1028,49 @@ fn a_new_mesh_compile_can_be_waited_on_outside_the_lookup() {
     wait.wait();
     another_wait.wait();
     assert_eq!(within(&compiling, key, Duration::ZERO, true, never_start).unwrap(), Some(7));
+}
+
+/// A compile job that panics answers its lookup with an error, and the `pipeline-compile` threads
+/// go on: more panics than there are threads, then a compile that works still answers.
+#[test]
+fn a_compile_that_panics_answers_and_the_compile_threads_go_on() {
+    use std::time::Duration;
+    let compiling = Compiling::<u8>::default();
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    for n in 0..=baremetal_platform::thread::pool_size(cores) as u8 {
+        let made = within(&compiling, [n; 32], Duration::from_secs(30), false, || Ok(|| -> u8 { panic!("a compile that panics") }));
+        assert!(made.is_err_and(|e| e.contains("ended without a result")));
+    }
+    assert_eq!(within(&compiling, [0xff; 32], Duration::from_secs(30), false, || Ok(|| 9u8)), Ok(Some(9)));
+}
+
+/// A compile whose answer will not come is given up with an error, not taken as still compiling
+/// for the rest of the run: one started past its deadline and grace, one never started.
+#[test]
+fn a_compile_with_no_answer_past_its_time_is_given_up() {
+    use std::time::{Duration, Instant};
+    let never_start = || -> Result<fn() -> u8, String> { panic!("already queued") };
+    let compiling = Compiling::<u8>::default();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let done = std::sync::Arc::new(CompileDone::new(Duration::from_secs(120)));
+    done.start(Instant::now() - Duration::from_secs(200));
+    compiling.borrow_mut().insert([1; 32], (rx, done));
+    // Started 200 s ago with a 120 s deadline: inside its grace, still compiling.
+    assert_eq!(within(&compiling, [1; 32], Duration::ZERO, false, never_start), Ok(None));
+    let (_, done) = compiling.borrow_mut().remove(&[1; 32]).unwrap();
+    assert!(done.lost(Instant::now() + Duration::from_secs(60)).is_some_and(|why| why.contains("deadline 120s")));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let done = std::sync::Arc::new(CompileDone::new(Duration::from_secs(120)));
+    done.start(Instant::now() - Duration::from_secs(181));
+    compiling.borrow_mut().insert([1; 32], (rx, done));
+    assert!(within(&compiling, [1; 32], Duration::ZERO, false, never_start).is_err_and(|e| e.contains("given up")));
+    assert!(compiling.borrow().is_empty(), "given up, not kept");
+    // Queued and never started.
+    let queued = CompileDone { queued: Instant::now() - START_LOST - Duration::from_secs(1), ..CompileDone::new(Duration::from_secs(60)) };
+    assert!(queued.lost(Instant::now()).is_some_and(|why| why.contains("never started")));
+    // Done is never lost.
+    queued.finish();
+    assert_eq!(queued.lost(Instant::now()), None);
 }
 
 fn compile_key(dxil: &[u8], layout: Option<&RootLayout>) -> [u8; 32] {
