@@ -368,6 +368,23 @@ pub fn stack_holding_in(stacks: &[StackRange], at: usize) -> Option<String> {
     })
 }
 
+/// The live guest stack that overlaps `[at, at + len)`, if any, in words: what must never be mapped over,
+/// decommitted or released by a call on the title's behalf (our stacks carry no VM tag, so the platform's own
+/// check for foreign memory cannot see them). `None` also if another thread holds the list.
+pub fn stack_overlapping(at: usize, len: usize) -> Option<String> {
+    let stacks = match STACKS.try_lock() {
+        Ok(stacks) => stacks,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let end = at.saturating_add(len);
+    let s = stacks.iter().find(|s| s.low < end && at < s.base)?;
+    Some(format!(
+        "the guest stack of thread {:?} id {} [{:#x}, {:#x})",
+        s.name, s.id, s.low, s.base
+    ))
+}
+
 /// Whose guest stack holds `at`, for a fault report: `None` if none does, or if another thread holds the list
 /// (the faulting thread must not wait for a thread that may be suspended with the lock held).
 pub fn stack_holding(at: usize) -> Option<String> {
@@ -490,6 +507,27 @@ mod tests {
         assert!(at(0x79_cb00_8000).unwrap().starts_with("the guard below"));
         assert_eq!(at(0x79_caff_fff8), None);
         assert_eq!(at(0x79_cc01_0000), None);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_range_over_a_live_guest_stack_is_named() {
+        std::thread::spawn(|| {
+            request_guest_stack(0);
+            let teb = current();
+            // SAFETY: this thread's TEB.
+            let base = unsafe { *(teb.add(OFF_STACK_BASE) as *const usize) };
+            assert!(stack_overlapping(base - 0x10000, 0x8000).is_some());
+            assert!(
+                stack_overlapping(base - 8, 0x10_0000).is_some(),
+                "straddling its top"
+            );
+            assert!(
+                stack_overlapping(base, 0x1000).is_none_or(|s| !s.contains(&format!("{base:#x})")))
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[cfg(target_vendor = "apple")]

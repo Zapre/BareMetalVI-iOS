@@ -1251,8 +1251,29 @@ pub fn decommit_zeroed() -> (u64, u64, u64) {
 /// still read there, and pages `XMemAllocatePhysicalPages` made outlive their mappings, since
 /// the title may map them again. Guess: the console keeps those pages' contents too; what it does
 /// is unknown, and `BAREMETAL_TRACE_OWNERS` names such a decommit.
+/// Whether `[base, base + len)` reaches a live guest stack, which a call on the title's behalf must never map
+/// over, decommit or release: logged (the first few, then each power of two) and refused.
+pub(crate) fn refuse_over_stack(what: &str, base: usize, len: usize) -> bool {
+    #[cfg(target_vendor = "apple")]
+    if let Some(stack) = baremetal_loader::native::teb::stack_overlapping(base, len) {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::error!(
+                "refused {what} over {base:#x}+{len:#x}: it reaches {stack} ({n} refused so far)"
+            );
+        }
+        return true;
+    }
+    let _ = (what, base, len);
+    false
+}
+
 #[cfg(target_vendor = "apple")]
 pub(crate) fn decommit(base: usize, len: usize) -> bool {
+    if refuse_over_stack("a decommit", base, len) {
+        return false;
+    }
     let decommit = |at: usize, len| {
         // SAFETY: the title decommits inside its own reservation.
         len == 0 || unsafe { mem::decommit(at as *mut u8, len) }.is_ok()
@@ -1767,6 +1788,9 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in the title's reservation (on Windows, one placeholder).
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    if refuse_over_stack("mapping physical pages", base, len) {
+        return false;
+    }
     if let Err(error) = host_map(base, len, &slice) {
         tracing::warn!(
             address = format_args!("{base:#x}"),

@@ -373,10 +373,15 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         }
         return i32::from(inside);
     } else if kind & MEM_RELEASE != 0 {
-        let Some(len) = lock(&REGIONS).remove(&(address as usize)) else {
+        let Some(len) = lock(&REGIONS).get(&(address as usize)).copied() else {
             set_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
+        if xmem_physical::refuse_over_stack("a VirtualFree release", address as usize, len) {
+            set_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        lock(&REGIONS).remove(&(address as usize));
         // The physical-page views in it go first (`XMemVirtualAlloc`'s pool backing, views
         // `XMemMapPhysicalPages` put there), as `XMemFreeDefault`'s release does.
         crate::modules::xmem::forget_physical(address as usize, len);
