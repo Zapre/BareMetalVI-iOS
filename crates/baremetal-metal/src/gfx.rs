@@ -2627,7 +2627,7 @@ impl ResourceBackend for Metal {
 }
 
 /// Identity of all stages and state owned by an off-thread render compile.
-fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
+pub(crate) fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
     let state = format!(
         "{} {:?}",
         d.vs.len(),
@@ -2682,11 +2682,21 @@ impl GraphicsBackend for Metal {
         wait: std::time::Duration,
     ) -> Result<Option<RenderPipeline>, String> {
         let key = render_key(d);
+        // Made by the warm-up from an earlier run's record (`render_warm`), unless already started here.
+        if !self.compiling_render.borrow().contains_key(&key)
+            && let Some((pso, mesh)) = crate::render_warm::take(self, &key)
+        {
+            return self.finish_render(d, pso, mesh).map(Some);
+        }
         let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some() || crate::metal::render_offlock(), || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
             Ok(move || compiler.render(&owned.desc()))
         })?;
-        made.map(|made| made.and_then(|(pso, mesh)| self.finish_render(d, pso, mesh))).transpose()
+        let made = made.map(|made| made.and_then(|(pso, mesh)| self.finish_render(d, pso, mesh))).transpose();
+        if let Ok(Some(_)) = &made {
+            crate::render_warm::made_here(&key, d);
+        }
+        made
     }
 
     fn render_pipeline_targetless(&self, p: &RenderPipeline) -> bool {

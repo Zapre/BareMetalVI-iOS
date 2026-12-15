@@ -48,6 +48,10 @@ pub mod late_work;
 mod fill_order;
 #[cfg(target_vendor = "apple")]
 mod stalled;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod render_record;
+#[cfg(target_vendor = "apple")]
+mod render_warm;
 mod split_trace;
 // The test files name this crate as cargo's test executables do.
 #[cfg(all(target_vendor = "apple", feature = "selftest"))]
