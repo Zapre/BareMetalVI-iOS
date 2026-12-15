@@ -5,8 +5,10 @@
 //! new render pipelines) find them made; and what this run records is appended to the store
 //! every few seconds.
 //!
-//! `BAREMETAL_PIPELINE_WARM`: unset is on on iOS and off elsewhere; `record` only records (no
-//! warm-up); `0` or `off` does neither. `BAREMETAL_PIPELINE_WARM_THREADS`: threads that make
+//! `BAREMETAL_PIPELINE_WARM`: off unless set (the GPU side keeps and warms its render and mesh
+//! pipelines itself, `baremetal-metal`'s `render_record` and `render_warm`, and never calls
+//! `baremetal_core::warm`: with this on too there would be two warm-ups); `record` only records (no
+//! warm-up); any other value both. `BAREMETAL_PIPELINE_WARM_THREADS`: threads that make
 //! pipelines, 1 to 4 (2). The threads run at the lowest priority of the default class, below the
 //! title's, and stop when the phone's memory is short: what is left is made when a frame asks.
 
@@ -36,15 +38,9 @@ pub(crate) enum Mode {
     Warm,
 }
 
-pub(crate) fn mode_of(raw: Option<&str>, ios: bool) -> Mode {
+pub(crate) fn mode_of(raw: Option<&str>) -> Mode {
     match raw.map(str::trim) {
-        None | Some("") => {
-            if ios {
-                Mode::Warm
-            } else {
-                Mode::Off
-            }
-        }
+        None | Some("") => Mode::Off,
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => Mode::Off,
         Some(v) if v.eq_ignore_ascii_case("record") => Mode::Record,
         Some(_) => Mode::Warm,
@@ -80,10 +76,7 @@ pub(crate) fn store_path(cache: &Path) -> PathBuf {
 /// Starts the warm-up and the recording once, as the switches say, with the store at `path`.
 pub(crate) fn start(path: PathBuf) {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    let mode = mode_of(
-        baremetal_core::switches::PIPELINE_WARM.var().ok().as_deref(),
-        cfg!(target_os = "ios"),
-    );
+    let mode = mode_of(baremetal_core::switches::PIPELINE_WARM.var().ok().as_deref());
     if mode == Mode::Off {
         return;
     }
@@ -224,12 +217,12 @@ mod tests {
 
     #[test]
     fn the_switches_parse() {
-        assert_eq!(mode_of(None, true), Mode::Warm);
-        assert_eq!(mode_of(None, false), Mode::Off);
-        assert_eq!(mode_of(Some("0"), true), Mode::Off);
-        assert_eq!(mode_of(Some("OFF"), true), Mode::Off);
-        assert_eq!(mode_of(Some("record"), true), Mode::Record);
-        assert_eq!(mode_of(Some("1"), false), Mode::Warm);
+        assert_eq!(mode_of(None), Mode::Off);
+        assert_eq!(mode_of(Some(" ")), Mode::Off);
+        assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("OFF")), Mode::Off);
+        assert_eq!(mode_of(Some("record")), Mode::Record);
+        assert_eq!(mode_of(Some("1")), Mode::Warm);
         assert_eq!(threads_of(None), 2);
         assert_eq!(threads_of(Some("9")), 4);
         assert_eq!(threads_of(Some("0")), 1);

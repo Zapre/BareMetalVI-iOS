@@ -34,7 +34,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_HEAP_OWNERS_KIB` | int | 1024 | value | diagnostic | Host heap blocks from this many KiB are followed by who asked for them, a stack walk each; 128 names more owners |
 | `BAREMETAL_LAZY_BLOCKS` | bool | on | unless 0 | kill switch | Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks |
 | `BAREMETAL_LOG` | string | default level | value | stable | Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG |
-| `BAREMETAL_PIPELINE_WARM` | enum | on on iOS, else off | value | experimental | Pipelines earlier runs made are made again at boot once the GPU side can; record = only store them; 0 = off |
+| `BAREMETAL_PIPELINE_WARM` | enum | off | value | experimental | Host store of pipeline descriptions made again at boot by a maker the GPU sets (none does; see RENDER_WARM); record |
 | `BAREMETAL_PIPELINE_WARM_THREADS` | int | 2 | value | experimental | Background threads that make stored pipelines at boot, 1 to 4, below the title's priority |
 | `BAREMETAL_POOL_BACKING` | enum | anon | value | experimental | Title page pools: anon = anonymous memory; file = unlinked temp files, outside an iOS footprint; file:&lt;MiB&gt; = large only |
 | `BAREMETAL_STALL_REPORT` | int | 10 on iOS, else off | value | diagnostic | Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off |
