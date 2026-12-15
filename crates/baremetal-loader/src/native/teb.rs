@@ -156,7 +156,13 @@ impl ThreadTeb {
         let low = guest.at as usize;
         let limit = if guarded { low + GUEST_GUARD } else { low };
         let (top, size) = (low + len, low + len - limit);
-        note_stack(low, limit, top, guarded);
+        note_stack(
+            low,
+            limit,
+            top,
+            guarded,
+            (emergency_stack as usize, EMERGENCY_STACK_SIZE),
+        );
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -212,7 +218,7 @@ impl Drop for ThreadTeb {
             // SAFETY: allocated in `new` with this layout.
             unsafe { dealloc(block, layout) };
         }
-        forget_stack(self.stacks[0].at as usize);
+        forget_stack(self.stacks[0].at as usize, self.stacks[1].at as usize);
         for stack in &self.stacks {
             // SAFETY: made in `new` this way and with this length; the thread that ran on it has ended.
             unsafe {
@@ -292,6 +298,8 @@ pub fn guest_stack_len(requested: usize) -> usize {
 /// A live guest stack: its thread, its mapping's start, its limit (above the guard) and its base (top).
 #[derive(Clone, Debug)]
 pub struct StackRange {
+    /// "guest stack" or "SEH emergency stack".
+    pub what: &'static str,
     pub id: u64,
     pub name: String,
     pub low: usize,
@@ -311,41 +319,73 @@ pub fn set_stack_overlap_check(check: fn(usize, usize) -> Option<String>) {
     let _ = OVERLAP.set(check);
 }
 
-fn note_stack(low: usize, limit: usize, base: usize, guarded: bool) {
-    let id = baremetal_platform::thread::current_id();
-    let name = std::thread::current().name().unwrap_or("").to_owned();
-    let overlap = OVERLAP.get().and_then(|check| check(low, base - low));
-    match &overlap {
-        Some(what) => tracing::error!(
-            "guest stack of thread {name:?} id {id} [{limit:#x}, {base:#x}) overlaps the title's memory: {what}"
-        ),
-        None => tracing::info!(
-            "guest stack of thread {name:?} id {id}: [{limit:#x}, {base:#x}), {} KiB, {}",
-            (base - limit) >> 10,
-            if guarded {
-                "a 64 KiB guard below"
-            } else {
-                "no guard (a heap block)"
-            }
-        ),
-    }
-    STACKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(StackRange {
-            id: id as u64,
-            name,
-            low,
-            limit,
-            base,
-        });
+unsafe extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_get_stackaddr_np(thread: usize) -> usize;
+    fn pthread_get_stacksize_np(thread: usize) -> usize;
 }
 
-fn forget_stack(low: usize) {
+/// The calling thread's host (pthread) stack: its lowest and highest address.
+fn host_stack_range() -> (usize, usize) {
+    // SAFETY: plain queries about the calling thread.
+    unsafe {
+        let me = pthread_self();
+        let top = pthread_get_stackaddr_np(me);
+        (top.saturating_sub(pthread_get_stacksize_np(me)), top)
+    }
+}
+
+fn note_stack(low: usize, limit: usize, base: usize, guarded: bool, emergency: (usize, usize)) {
+    let id = baremetal_platform::thread::current_id();
+    let name = std::thread::current().name().unwrap_or("").to_owned();
+    let (host_low, host_top) = host_stack_range();
+    let check = |at: usize, len: usize| OVERLAP.get().and_then(|check| check(at, len));
+    for (what, at, len) in [
+        ("guest stack", low, base - low),
+        ("SEH emergency stack", emergency.0, emergency.1),
+    ] {
+        if let Some(overlap) = check(at, len) {
+            tracing::error!(
+                "{what} of thread {name:?} id {id} [{at:#x}, {:#x}) overlaps the title's memory: {overlap}",
+                at + len
+            );
+        }
+    }
+    tracing::info!(
+        "guest stack of thread {name:?} id {id}: [{limit:#x}, {base:#x}), {} KiB, {}; host stack [{host_low:#x}, {host_top:#x}); emergency stack [{:#x}, {:#x})",
+        (base - limit) >> 10,
+        if guarded {
+            "a 64 KiB guard below"
+        } else {
+            "no guard (a heap block)"
+        },
+        emergency.0,
+        emergency.0 + emergency.1,
+    );
+    let mut stacks = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    stacks.push(StackRange {
+        what: "guest stack",
+        id: id as u64,
+        name: name.clone(),
+        low,
+        limit,
+        base,
+    });
+    stacks.push(StackRange {
+        what: "SEH emergency stack",
+        id: id as u64,
+        name,
+        low: emergency.0,
+        limit: emergency.0,
+        base: emergency.0 + emergency.1,
+    });
+}
+
+fn forget_stack(low: usize, emergency: usize) {
     STACKS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|s| s.low != low);
+        .retain(|s| s.low != low && s.low != emergency);
 }
 
 /// Whose guest stack (or its guard) holds `at`, in `stacks`: in words, or `None`.
@@ -353,12 +393,13 @@ pub fn stack_holding_in(stacks: &[StackRange], at: usize) -> Option<String> {
     let s = stacks.iter().find(|s| (s.low..s.base).contains(&at))?;
     Some(if at < s.limit {
         format!(
-            "the guard below the guest stack of thread {:?} id {} [{:#x}, {:#x}) (an overflow)",
-            s.name, s.id, s.limit, s.base
+            "the guard below the {} of thread {:?} id {} [{:#x}, {:#x}) (an overflow)",
+            s.what, s.name, s.id, s.limit, s.base
         )
     } else {
         format!(
-            "the guest stack of thread {:?} id {} [{:#x}, {:#x}) at +{:#x} below its base",
+            "the {} of thread {:?} id {} [{:#x}, {:#x}) at +{:#x} below its base",
+            s.what,
             s.name,
             s.id,
             s.limit,
@@ -380,8 +421,8 @@ pub fn stack_overlapping(at: usize, len: usize) -> Option<String> {
     let end = at.saturating_add(len);
     let s = stacks.iter().find(|s| s.low < end && at < s.base)?;
     Some(format!(
-        "the guest stack of thread {:?} id {} [{:#x}, {:#x})",
-        s.name, s.id, s.low, s.base
+        "the {} of thread {:?} id {} [{:#x}, {:#x})",
+        s.what, s.name, s.id, s.low, s.base
     ))
 }
 
@@ -492,6 +533,7 @@ mod tests {
     #[test]
     fn an_address_is_placed_in_a_stack_or_its_guard() {
         let stacks = [StackRange {
+            what: "guest stack",
             id: 7,
             name: "title-thread".into(),
             low: 0x79_cb00_0000,

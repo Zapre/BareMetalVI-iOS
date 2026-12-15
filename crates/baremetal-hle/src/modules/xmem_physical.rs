@@ -1072,6 +1072,31 @@ fn may_map(physical: &Physical, base: usize, len: usize) -> bool {
                 || mem::next_region(at).is_none_or(|r| r.base >= at + PAGE)
         };
         if (base..base.saturating_add(len)).step_by(PAGE).all(ours) {
+            // The free pages are claimed with the kernel before the mapping overwrites them: between the look
+            // above and the mapping, another thread may have been given them (a thread's stack, a heap block),
+            // and the mapping would replace that without a word. A fixed reservation fails instead.
+            let free: Vec<usize> = (base..base.saturating_add(len))
+                .step_by(PAGE)
+                .filter(|&at| view_at(physical, at).is_none())
+                .collect();
+            let mut claimed = Vec::new();
+            for &at in &free {
+                // SAFETY: fresh address space at a fixed address, which fails if anything is there.
+                if unsafe { mem::reserve(Some(at), PAGE) }.is_err() {
+                    for &mine in &claimed {
+                        // SAFETY: the reservation just made.
+                        let _ = unsafe { mem::release(mine as *mut u8, PAGE) };
+                    }
+                    let there = mem::query(at).map(|r| format!("{:#x}+{:#x}", r.base, r.len));
+                    tracing::error!(
+                        address = format_args!("{at:#x}"),
+                        there = there.as_deref().unwrap_or("-"),
+                        "refused to map physical pages: a page that was free when looked at was taken before the mapping"
+                    );
+                    return false;
+                }
+                claimed.push(at);
+            }
             return true;
         }
         if !LOGGED.swap(true, Ordering::Relaxed) {
@@ -2810,6 +2835,27 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(r as *mut c_void, 5, std::ptr::null()), r as *mut c_void);
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// Pages mapped where nothing is (outside every region) are claimed with a fixed reservation first, so a
+    /// mapping another thread got there meanwhile would be refused, not replaced; a free hole still maps.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn pages_map_into_a_free_hole_after_claiming_it() {
+        let a = allocate(1);
+        // A hole, 64 KiB aligned, outside every region: address space reserved and given back at once.
+        // SAFETY: fresh address space, given back right away.
+        let raw = unsafe { mem::reserve(None, 2 * PAGE) }.expect("reserved");
+        // SAFETY: the reservation just made.
+        unsafe { mem::release(raw, 2 * PAGE) }.expect("released");
+        let hole = (raw as usize).next_multiple_of(PAGE) as *mut c_void;
+        assert!(mem::query(hole as usize).is_none_or(|r| r.base >= hole as usize + PAGE));
+        assert_eq!(XMemMapPhysicalPages(hole, 1, a.as_ptr()), hole);
+        assert!(pool_backed(hole as usize, PAGE));
+        assert_eq!(XMemMapPhysicalPages(hole, 1, std::ptr::null()), hole);
+        // SAFETY: what the unmap left (a reservation of ours).
+        let _ = unsafe { mem::release(hole.cast(), PAGE) };
+        assert_eq!(XMemFreePhysicalPages(1, a.as_ptr()), 1);
     }
 
     #[test]
