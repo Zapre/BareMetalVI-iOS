@@ -36,6 +36,8 @@ pub mod launch;
 pub mod bad_job;
 /// Stores into chosen title memory logged with the code that made them, and chosen words logged.
 pub mod write_watch;
+/// Changes to chosen title memory, by reads only, with the threads that ran; new records in chosen spans.
+pub mod change_watch;
 /// What the guest held when it dispatched to an address that is no code.
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub mod bad_target;

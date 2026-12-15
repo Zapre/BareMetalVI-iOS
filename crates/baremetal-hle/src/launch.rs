@@ -720,6 +720,8 @@ fn prepare(start: Start) -> Result<Running> {
             crate::modules::image_pointers::start();
             // `BAREMETAL_WATCH_WRITES`, `BAREMETAL_WATCH_WORDS`: stores into chosen title memory, chosen words.
             crate::write_watch::start();
+            // `BAREMETAL_WATCH_CHANGES`, `BAREMETAL_WATCH_RECORDS`: changes to chosen title memory, by reads only.
+            crate::change_watch::start();
             if let Some(before) = before_title {
                 before();
                 stage("before-title work done");

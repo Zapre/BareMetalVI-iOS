@@ -161,10 +161,14 @@ super::switches! {
         "Path of a float WAV file that records all audio the title sends to the audio device";
     WATCH_BAD_JOB: Int = "off", Hle, Diagnostic, Value,
         "Non-zero: a job the job runner calls through 0x100000000 is skipped and reported, the run goes on; 1 to 600 (once seconds)";
+    WATCH_CHANGES: List = "unset", Hle, Diagnostic, Value,
+        "Title memory read every 1 ms, each change logged with the threads that ran: <address or image+offset>:<len>[:<first N>],...";
     WATCH_HANDLE: Int = "unset", Hle, Diagnostic, Value,
         "Hex handle (0x optional) whose waits and releases are logged with the caller chain; 0 or junk is none", requires TRACE_HANDLES;
     WATCH_IMAGE_POINTERS: Int = "off", Hle, Diagnostic, Value,
         "Seconds between scans of the title's data for pointers into its image; one whose low half is zeroed is logged";
+    WATCH_RECORDS: List = "unset", Hle, Diagnostic, Value,
+        "Spans scanned, resident pages only, for new {0x100000000, x<<32|1} records: <address or image+offset>:<len>[@<MiB/s>],...";
     WATCH_WORDS: List = "unset", Hle, Diagnostic, Value,
         "Title words logged every 5 s: <address or image+offset>[*][:<qwords>],...; * logs the words a pointer there points to";
     WATCH_WRITES: List = "unset", Hle, Diagnostic, Value,
