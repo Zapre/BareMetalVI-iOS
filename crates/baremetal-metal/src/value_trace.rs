@@ -139,6 +139,7 @@ pub(crate) fn outside_the_rule(from: usize, at: usize, len: usize) -> Option<&'s
 
 impl Touched {
     /// Notes one; whether it is new and among the first [`SAID`] (those get a line each).
+    #[cfg(test)]
     fn note(&mut self, what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug, now: f64) -> bool {
         self.note_new(what, at, len, detail, now).1
     }
