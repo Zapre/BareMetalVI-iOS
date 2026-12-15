@@ -506,12 +506,25 @@ impl Archive {
         )
     }
 
-    /// As [`Self::render`], for a compute function.
+    /// [`Self::compute_within`] with the plain [`COMPILE_DEADLINE`].
+    #[cfg(test)]
     pub(crate) fn compute(
         self: &Arc<Self>,
         dev: &Dev,
         d: &MTLComputePipelineDescriptor,
         crash_key: &str,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+        self.compute_within(dev, d, crash_key, COMPILE_DEADLINE)
+    }
+
+    /// As [`Self::render`], for a compute function, compiling for at most `deadline`
+    /// ([`compile_deadline`]).
+    pub(crate) fn compute_within(
+        self: &Arc<Self>,
+        dev: &Dev,
+        d: &MTLComputePipelineDescriptor,
+        crash_key: &str,
+        deadline: Duration,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
         if let Some(p) = self.lookup(
@@ -524,7 +537,7 @@ impl Archive {
         d.setBinaryArchives(None);
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLComputePipelineDescriptor| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok();
         let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), add);
-        let p = compile_compute(dev, d, crash_key, Some(kept))?;
+        let p = compile_compute(dev, d, crash_key, Some(kept), deadline)?;
         self.queue("compute pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
     }
@@ -773,6 +786,23 @@ impl Drop for Archive {
 /// waits for them only inside its own budget (`metal::within`).
 const COMPILE_DEADLINE: Duration = Duration::from_secs(60);
 
+/// The deadline of a compile its caller waits `wait` for: [`COMPILE_DEADLINE`], or `wait` when
+/// that is longer. A compute pipeline that holds its frame until it is made
+/// (`BAREMETAL_COMPUTE_WAIT_S`, 120 s on iOS) and a pipeline of the BVH builder (120 s) are waited
+/// for past the deadline so that none of their dispatches is dropped. Refused at the deadline, such
+/// a pipeline was refused for the rest of the run while its frame still waited for it, and every
+/// later dispatch of it was dropped. In a world frame on the phone, compute b538852f58c99307
+/// compiled cold in 55 s and two others of its family in 42 and 51 s, one at a time (#43).
+pub(crate) fn compile_deadline(wait: Duration) -> Duration {
+    deadline_over(COMPILE_DEADLINE, wait)
+}
+
+/// `deadline`, or `wait` when that is longer, up to ten minutes (the most
+/// `BAREMETAL_COMPUTE_WAIT_S` gives): a compile that never ends must still free its thread.
+fn deadline_over(deadline: Duration, wait: Duration) -> Duration {
+    deadline.max(wait.min(Duration::from_secs(600)))
+}
+
 type RenderPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type ComputePso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
@@ -930,11 +960,18 @@ pub(crate) fn compile_mesh(dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash
     })
 }
 
-/// As [`compile_render`], for a compute pipeline descriptor.
-pub(crate) fn compile_compute(dev: &Dev, d: &MTLComputePipelineDescriptor, crash_key: &str, kept: Option<Kept>) -> Result<ComputePso, String> {
+/// As [`compile_render`], for a compute pipeline descriptor, waiting at most `deadline`
+/// ([`compile_deadline`]).
+pub(crate) fn compile_compute(
+    dev: &Dev,
+    d: &MTLComputePipelineDescriptor,
+    crash_key: &str,
+    kept: Option<Kept>,
+    deadline: Duration,
+) -> Result<ComputePso, String> {
     use objc2_foundation::NSCopying;
     let job = Sendable((dev.clone(), d.copy()));
-    compile_with_deadline("compute pipeline compiled", crash_key, kept, move || {
+    compile_within(deadline, "compute pipeline compiled", crash_key, kept, move || {
         let job = job;
         let (dev, d) = &job.0;
         dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::None, None)
@@ -1230,6 +1267,25 @@ mod tests {
         // Only the late success; the other two senders are gone once their threads end.
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("ok"));
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    /// A compile its caller waits for longer than the deadline (a compute pipeline holding its
+    /// frame, a BVH builder pipeline) is not refused for the run at the deadline; one nobody waits
+    /// for still is.
+    #[test]
+    fn a_compile_waited_for_past_the_deadline_is_made_in_that_time() {
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok::<u8, String>(4)
+        };
+        let deadline = Duration::from_millis(20);
+        let held = compile_within(deadline_over(deadline, Duration::from_secs(5)), "test", "held", None, slow);
+        assert_eq!(held, Ok(4));
+        let put_off = compile_within(deadline_over(deadline, Duration::ZERO), "test", "put off", None, slow);
+        assert!(put_off.is_err_and(|e| e.contains("took over")));
+        assert_eq!(compile_deadline(Duration::ZERO), COMPILE_DEADLINE);
+        assert_eq!(compile_deadline(Duration::from_secs(120)), Duration::from_secs(120));
+        assert_eq!(compile_deadline(Duration::MAX), Duration::from_secs(600));
     }
 
     #[test]

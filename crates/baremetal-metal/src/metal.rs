@@ -989,8 +989,9 @@ fn crash_key(dxil: &[u8], target: Option<&str>) -> String {
 }
 
 impl Compiler {
-    /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
-    fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
+    /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled,
+    /// for at most `deadline` ([`crate::archive::compile_deadline`]).
+    fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>, deadline: std::time::Duration) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
         let crash_key = crash_key(dxil, self.msc.target_key());
         if crate::disk::crashed(crash_key.as_bytes()) {
@@ -1007,8 +1008,8 @@ impl Compiler {
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&f));
         let pso = match &self.archive {
-            Some(a) => a.compute(&self.dev, &d, &crash_key),
-            None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None),
+            Some(a) => a.compute_within(&self.dev, &d, &crash_key, deadline),
+            None => crate::archive::compile_compute(&self.dev, &d, &crash_key, None, deadline),
         }?;
         crate::memory_trace::record(crate::memory_trace::Activity::Compute);
         Ok(pso)
@@ -1334,7 +1335,8 @@ impl ComputeBackend for Metal {
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?, false))
+        let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
+        Ok(Pipeline(self.compiler()?.compute(dxil, None, deadline)?, self.static_samplers(None)?, false))
     }
 
     fn create_compute_pipeline_with(
@@ -1342,20 +1344,23 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?, layout.bounds_checked))
+        let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
+        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout), deadline)?, self.static_samplers(Some(layout))?, layout.bounds_checked))
     }
 
     /// Converted and compiled on a `pipeline-compile` thread, so pipelines put off past `wait`
-    /// are made side by side while the frame goes on.
+    /// are made side by side while the frame goes on. A compile `wait` outlasts may take as long
+    /// (`archive::compile_deadline`): its caller holds the frame for it.
     fn create_compute_pipeline_within(
         &self,
         dxil: &[u8],
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
+        let deadline = crate::archive::compile_deadline(wait);
         let made = within(&self.compiling, compile_key(dxil, layout), wait, compute_offlock(), || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || compiler.compute(&dxil, layout.as_ref()))
+            Ok(move || compiler.compute(&dxil, layout.as_ref(), deadline))
         })?;
         made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
@@ -1777,7 +1782,8 @@ mod tests {
         let asked = std::time::Instant::now();
         assert!(m.create_compute_pipeline_within(AFFINE, None, std::time::Duration::from_secs(30)).unwrap().is_none());
         assert!(asked.elapsed() < std::time::Duration::from_secs(10));
-        tx.send(crate::archive::Sendable(m.compiler().unwrap().compute(AFFINE, None))).unwrap();
+        let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
+        tx.send(crate::archive::Sendable(m.compiler().unwrap().compute(AFFINE, None, deadline))).unwrap();
         assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
         // One nothing has started is compiled on its own thread and waited for.
