@@ -1338,6 +1338,8 @@ fn start_scanner() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("baremetal texture scan".into()).spawn(|| {
+            #[cfg(target_vendor = "apple")]
+            crate::native::title_reads::scanner_thread();
             let mut buf = vec![0u8; 1 << 20];
             let mut traced = std::time::Instant::now();
             let (mut counted, mut rounds) = (RoundCount::default(), 0u64);

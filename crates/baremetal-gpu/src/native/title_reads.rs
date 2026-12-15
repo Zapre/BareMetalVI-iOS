@@ -7,7 +7,8 @@
 //! ([`super::memory::PoolTable::read_mapped_plain`]): the same bytes, no kernel call.
 //!
 //! `BAREMETAL_PLAIN_READS` (on on iOS, else off; `0` or `off` turns it off) chooses those copies
-//! for every read that pools show.
+//! for every read that pools show; and the scanner's thread runs at the utility class (the
+//! efficiency cores) while `BAREMETAL_THREAD_CLASSES` is on, as the system layer's watchers do.
 
 use super::memory::PoolTable;
 
@@ -43,6 +44,20 @@ pub(super) fn read_pooled(
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::PlainReads, 1);
     }
     read
+}
+
+/// Run by the texture scanner's thread as it starts: the utility class while
+/// `BAREMETAL_THREAD_CLASSES` is on (a round then takes longer when the cores are busy; the
+/// round's reads and the probes at submission are unchanged), and one line saying how it reads.
+pub(super) fn scanner_thread() {
+    use baremetal_platform::thread as t;
+    let classes = on_unless_off(baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref(), cfg!(target_os = "ios"));
+    let utility = classes && t::set_qos(t::QOS_CLASS_UTILITY, 0);
+    tracing::info!(
+        plain_reads = super::plain_reads(),
+        utility,
+        "texture scanner: reads pool memory by plain copies (BAREMETAL_PLAIN_READS), runs at the utility class (BAREMETAL_THREAD_CLASSES)"
+    );
 }
 
 #[cfg(test)]
