@@ -329,7 +329,14 @@ impl L<'_> {
                 self.emit(&format!("rt_trap(\"int {n:#x}\");"));
             }
             M::Hlt => self.emit("rt_trap(\"hlt\");"),
-            M::Monitorx | M::Mwaitx | M::Monitor | M::Mwait => {}
+            // monitorx arms a wait on the word at rax; mwaitx parks the thread until that word changes or its timer
+            // (ebx, in rdtsc ticks: nanoseconds) runs out, ecx bit 1 saying the timer is on. The title spins on a GPU
+            // fence value this way (f_4fb0ad0); as nothing, the loop became a storm of yields. The runtime parks on
+            // the address (rt_host.c). Declared in the block so that rt.h, which every unit includes, stays as it is.
+            M::Monitorx => self.emit("{ extern void rt_monitorx(u64); rt_monitorx(r0); }"),
+            M::Mwaitx => self.emit("{ extern void rt_mwaitx(u32, u32); rt_mwaitx((u32)r1, (u32)r3); }"),
+            // The ring-0 forms never run in a title.
+            M::Monitor | M::Mwait => {}
             M::Clzero => self.emit("memset((u8*)(r0 & ~63ull), 0, 64);"),
             M::Enter => {
                 let size = i.immediate(0) as u16;

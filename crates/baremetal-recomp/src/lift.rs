@@ -1467,6 +1467,41 @@ mod tests {
     }
 
     #[test]
+    fn monitorx_and_mwaitx_call_the_runtime_with_their_registers() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(rax, rdi).unwrap();
+        a.db(&[0x0f, 0x01, 0xfa]).unwrap(); // monitorx
+        a.mov(ecx, 2).unwrap();
+        a.db(&[0x0f, 0x01, 0xfb]).unwrap(); // mwaitx
+        a.db(&[0x0f, 0x01, 0xc8]).unwrap(); // monitor (ring 0): nothing
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        assert!(ins.iter().any(|i| i.mnemonic() == Mnemonic::Monitorx), "{ins:?}");
+        assert!(ins.iter().any(|i| i.mnemonic() == Mnemonic::Mwaitx), "{ins:?}");
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(c.contains("{ extern void rt_monitorx(u64); rt_monitorx(r0); }"), "{c}");
+        assert!(c.contains("{ extern void rt_mwaitx(u32, u32); rt_mwaitx((u32)r1, (u32)r3); }"), "{c}");
+        assert_eq!(c.matches("rt_monitorx(r0)").count(), 1, "{c}");
+        // In order: the address is in rax before monitorx, ecx is set before mwaitx.
+        let (m, w) = (c.find("rt_monitorx(r0)").unwrap(), c.find("rt_mwaitx(").unwrap());
+        assert!(m < w, "{c}");
+    }
+
+    #[test]
     fn abi_spill_keeps_the_full_spill_where_the_callee_may_read_everything() {
         // The test counts the spill macros: BAREMETAL_LIFT_WRITE_SPILL in the environment writes them out.
         if crate::write_spill() != crate::write_spill::Mode::Full {

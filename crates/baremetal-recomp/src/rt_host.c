@@ -396,6 +396,70 @@ u64 rt_xgetbv(u32 index) { return index == 0 ? 7 : 0; } /* x87 | SSE | AVX */
 /* One tick per nanosecond, the same 1 GHz the HLE reports for the performance counter. */
 u64 rt_rdtsc(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
+/* ---- monitorx / mwaitx: park on a word until it changes ----
+ * monitorx arms a wait on the 8-byte word holding rax (the hardware watches the cache line; the title polls one
+ * word of it, a GPU fence value, so the word is what is watched here). mwaitx then parks the thread until the
+ * word differs from what it held at monitorx, or until its timer runs out: ebx rdtsc ticks (nanoseconds) when
+ * ecx bit 1 is set, else RT_MWAIT_MOST_NS, and never longer than that. Returning early is always allowed: the
+ * title reads the word again and loops. A writer that wants the waiter woken at once calls
+ * os_sync_wake_by_address_all(address, 8, OS_SYNC_WAKE_BY_ADDRESS_NONE) after its store; without that the waiter
+ * sees the store when its timer ends. Declared by the lifted code itself (lift/legacy.rs), not in rt.h. */
+#define RT_MWAIT_MOST_NS 1000000ull
+static __thread const u64 *rt_mon_at;
+static __thread u64 rt_mon_was;
+void rt_monitorx(u64 addr) {
+  rt_mon_at = (const u64 *)(addr & ~7ull);
+  rt_mon_was = __atomic_load_n(rt_mon_at, __ATOMIC_ACQUIRE);
+}
+#if defined(__APPLE__)
+#include <errno.h>
+/* The phone's build has a minimal sysroot (tools/ios/sysroot): these two are declared here, as Darwin has them. */
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 60
+#endif
+int nanosleep(const struct timespec *, struct timespec *);
+/* os_sync_wait_on_address_with_timeout (iOS 17.4, macOS 14.4), looked up so that the runtime still loads on an older
+ * system; there it naps instead. Arguments: address, expected value, size, flags (0: this process), clock
+ * (OS_CLOCK_MACH_ABSOLUTE_TIME, 32), relative timeout in nanoseconds. */
+typedef int (*rt_wait_on_address_fn)(void *, uint64_t, size_t, uint32_t, uint32_t, uint64_t);
+static rt_wait_on_address_fn rt_wait_on_address(void) {
+  static rt_wait_on_address_fn fn;
+  static int looked;
+  if (!__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&fn, (rt_wait_on_address_fn)dlsym(RTLD_DEFAULT, "os_sync_wait_on_address_with_timeout"), __ATOMIC_RELAXED);
+    __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
+  }
+  return __atomic_load_n(&fn, __ATOMIC_RELAXED);
+}
+static void rt_nap(u64 ns) { struct timespec t = {0, (long)ns}; nanosleep(&t, 0); }
+#else
+__declspec(dllimport) void __stdcall Sleep(unsigned long ms);
+static void rt_nap(u64 ns) { Sleep(ns >= 1000000 ? 1 : 0); }
+#endif
+void rt_mwaitx(u32 ecx, u32 ebx) {
+  const u64 *at = rt_mon_at;
+  rt_mon_at = 0; /* one wait per monitorx, as the hardware's */
+  if (!at) return;
+  u64 ns = (ecx & 2) ? ebx : RT_MWAIT_MOST_NS;
+  if (ns > RT_MWAIT_MOST_NS) ns = RT_MWAIT_MOST_NS;
+  u64 end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ns;
+  for (;;) {
+    if (__atomic_load_n(at, __ATOMIC_ACQUIRE) != rt_mon_was) return;
+    u64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= end) return;
+#if defined(__APPLE__)
+    rt_wait_on_address_fn wait = rt_wait_on_address();
+    if (wait) {
+      /* Returns when woken, when the word no longer holds the value, or with ETIMEDOUT; EINTR waits again. Any
+       * other error (an address the kernel does not take) naps until the end, as without the call. */
+      if (wait((void *)at, rt_mon_was, 8, 0, 32, end - now) >= 0 || errno == ETIMEDOUT) return;
+      if (errno == EINTR) continue;
+    }
+#endif
+    rt_nap(end - now < 50000 ? end - now : 50000);
+  }
+}
+
 /* ---- exceptions: frames, resuming at a landing pad, faults in lifted code ---- */
 static __thread RtFrame *rt_frames;
 __thread u64 rt_resume_va;
