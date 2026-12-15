@@ -20,7 +20,12 @@
 //! `BAREMETAL_TRACE_UAV_TARGETS=<16-digit hash>,...`: for each draw or dispatch of a pipeline
 //! with one of those shaders, after the mirror, a line per table entry it uses each time what the
 //! entry holds changes: the heap, the entry, what its record is (a view and of what, released, a
-//! console descriptor, empty), whether it is pending, and the frame; 4,096 lines at most.
+//! console descriptor, empty), whether it is pending, and the frame; 4,096 lines at most. And for
+//! each buffer it reaches (a table entry's buffer view or a root view), what the title's memory
+//! holds there as the work is prepared, that is what earlier work left: the first dwords (8 of a
+//! table entry's buffer, 32 of a root view, constants mostly) as floats and in hex, and for a
+//! buffer of 4 KiB or less the sum of its dwords and how many are not 0 (a histogram); again when
+//! that changes, at most once a second an entry; 4,096 such lines at most.
 
 use super::host::{DescriptorBackend, NativeHost};
 use super::list::{Binding, Root};
@@ -109,6 +114,13 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
     if !trace && !guard {
         return;
     }
+    if trace {
+        for (slot, r) in root.iter().enumerate() {
+            if let Some(Root::View(addr)) = r {
+                said_bytes(&binding.name, &format!("root slot {slot}"), *addr, 128, 32);
+            }
+        }
+    }
     for (slot, r) in root.iter().enumerate() {
         let Some(Root::Table(h, at)) = r else { continue };
         if matches!(h.records.get(), super::list::Records::Released) {
@@ -137,6 +149,11 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
         }
         if trace {
             let pending = h.pending_mirror.borrow();
+            for index in span.clone() {
+                if let Some((addr, size)) = buffer_of(host, h.start, h.kind, index) {
+                    said_bytes(&binding.name, &format!("table slot {slot} entry {index}"), addr, size, 8);
+                }
+            }
             for index in span {
                 // Once per pipeline, entry, record and pending state: what changes, the whole run.
                 let key = (binding.name.to_string(), h.start, index, record_at(h.start, h.kind, index), pending.contains_key(&index));
@@ -187,6 +204,69 @@ fn record_text<B: DescriptorBackend>(host: &NativeHost<B>, start: u64, kind: bar
     }
 }
 
+/// The title address and size of the buffer the record at `index` of the heap at `start` views.
+fn buffer_of<B: DescriptorBackend>(host: &NativeHost<B>, start: u64, kind: baremetal_backend::resources::HeapKind, index: usize) -> Option<(u64, u32)> {
+    let record = record_at(start, kind, index)?;
+    let view = crate::descriptor::view_records().get(record).ok()?.clone();
+    match host.decode_view(&view) {
+        Some(super::descriptors::Decoded::Buffer { addr, size }) => Some((addr, size)),
+        _ => None,
+    }
+}
+
+/// What `bytes` holds, for a line: up to `dwords` dwords as floats and in hex, and for 4 KiB or
+/// less, the sum of every dword and how many are not 0.
+pub(crate) fn bytes_text(bytes: &[u8], dwords: usize) -> String {
+    let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    let shown: Vec<String> = words.iter().take(dwords).map(|&w| format!("{}={w:#x}", f32::from_bits(w))).collect();
+    let mut text = shown.join(" ");
+    if words.len() > dwords && bytes.len() <= 4096 {
+        let sum: u64 = words.iter().map(|&w| u64::from(w)).sum();
+        let nonzero = words.iter().filter(|&&w| w != 0).count();
+        text.push_str(&format!(" | {} dwords: sum {sum}, {nonzero} not 0", words.len()));
+    }
+    text
+}
+
+/// Per pipeline and entry, the hash of the bytes last said and when.
+type LastBytes = std::collections::HashMap<(String, String), (u64, std::time::Instant)>;
+
+/// A line of what the buffer at `addr` (`size` bytes) holds now, for `pipeline`'s `what`, when it
+/// differs from the last line of that entry and that line is a second old.
+fn said_bytes(pipeline: &str, what: &str, addr: u64, size: u32, dwords: usize) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<LastBytes>> = std::sync::Mutex::new(None);
+    if N.load(Ordering::Relaxed) >= TRACE_LINES {
+        return;
+    }
+    let len = (size as usize).min(4096);
+    let mut bytes = vec![0u8; len - len % 4];
+    if bytes.is_empty() || !super::safe_read(addr as *const u8, &mut bytes) {
+        return;
+    }
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        h.finish()
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = last.get_or_insert_with(Default::default);
+    let key = (pipeline.to_string(), what.to_string());
+    if let Some(&(h, at)) = last.get(&key)
+        && (h == hash || at.elapsed() < std::time::Duration::from_secs(1))
+    {
+        return;
+    }
+    last.insert(key, (hash, std::time::Instant::now()));
+    N.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        "uav targets: {pipeline}: {what}: {size:#x} bytes at {addr:#x} hold {}, frame {}",
+        bytes_text(&bytes, dwords),
+        crate::frame::current()
+    );
+}
+
 fn said_nulled(pipeline: &str, heap: u64, index: usize, record: &str) {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -223,6 +303,18 @@ fn said_traced(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffers_bytes_are_said_as_floats_and_hex_with_a_sum_past_those() {
+        let mut bytes: Vec<u8> = [1.0f32, 0.5].iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+        assert_eq!(bytes_text(&bytes, 8), "1=0x3f800000 0.5=0x3f000000");
+        bytes.extend([7u8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            bytes_text(&bytes, 2),
+            "1=0x3f800000 0.5=0x3f000000 | 4 dwords: sum 2181038087, 3 not 0",
+            "a histogram's total and how many bins hold anything"
+        );
+    }
 
     #[test]
     fn the_trace_takes_sixteen_digit_hashes_and_matches_pipeline_names() {
