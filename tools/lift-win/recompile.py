@@ -293,4 +293,5 @@ def main():
     log(f'done; the report is {work / "report.txt"}')
 
 
-main()
+if __name__ == '__main__':
+    main()

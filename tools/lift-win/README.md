@@ -218,6 +218,45 @@ every path must reach `dmb ish` before a load, a store, a call, a return or an i
 compiler's own reloads from the native stack frame and GOT loads may come first). It also counts the atomics
 by mnemonic and the exclusive loads and stores (none: no load-linked loop).
 
+## An entry probe in a few lifted functions: `probe.py`
+
+`probe.py` makes a dist folder in which a few lifted functions log their guest registers, and memory reached from
+them, when they are entered. Only the units that define those functions are compiled again, with `-DRT_PROBE`;
+nothing is lifted, and the lift and the folders the base was built from are only read:
+
+    python tools/lift-win/probe.py D:\port\bmvi-lift\lift D:\port\bmvi-lift\dist-p2048-fence ^
+        D:\port\bmvi-lift\probe-7645f0\work D:\port\bmvi-lift\probe-7645f0\dist ^
+        --rva game_scarlett_master:7645f0 --overlay D:\port\bmvi-lift\p2048\a\build ^
+        --base-build D:\port\bmvi-lift\p2048-fence\a
+
+`--base-build` is the work folder of the `recompile.py` run that made the base dist folder: the probed units are
+compiled with its flags (here `-DRT_LOCK_FENCE`) and linked with its objects. Each unit gets the `rt.h` block
+between `RT_PROBE begin` and `end` after its `#include "rt.h"`, and `RT_PROBE_ENTRY(<rva>)` first in each listed
+function. The tool stops unless the base's objects, linked here, give the base image byte for byte, and unless
+the new object differs from the base's only in the listed functions (each calling `rt_probe_hit`) and the
+probe's own functions. A listed function gains one call at entry; every other function's code is unchanged.
+
+At run time (`baremetal.env` on the phone) the probe logs nothing unless `BAREMETAL_PROBE` names the function:
+
+    BAREMETAL_PROBE=7645f0:rcx+0x340:0x18,7645f0:rcx+0x348*:0x40,7645f0:rcx+0x350*:0x40,7645f0:rcx+0x348**,7645f0:rcx+0x350**
+    BAREMETAL_PROBE_WHEN=unreadable
+    BAREMETAL_PROBE_HITS=8
+
+An item is `<rva>` (the registers and `[rsp]`, the return address) or `<rva>:<expr>[:<len>]`, which adds `<len>`
+bytes (default 8, at most 0x100) at `<expr>`: a register, then any of `+<n>`, `-<n>` and `*`, where `*` reads
+the qword at the address so far (a pointer to follow). Memory is read through the kernel, so an unmapped address
+is logged as unreadable instead of faulting, and a null pointer followed as null. With
+`BAREMETAL_PROBE_WHEN=unreadable` a hit is logged only when one of its items has an address that cannot be read:
+for a function entered often (a destructor), the call that would fault is the one logged. Each function logs
+its first `BAREMETAL_PROBE_HITS` hits (default 8) to stderr, which is the run log: `probe: f_7645f0 hit 1 of 16, cpu ...: rax=... [rsp]=image+0x7645a0`, then one
+`probe:   <item> at <address> <qwords>` line per item.
+
+`check/probe_test.py` tests both halves on a unit written for it: compiled for the phone, only the listed
+function changes; run on this PC, the log has the registers, a pointer followed, a null one, the hit limit and
+the items it cannot read, and with `BAREMETAL_PROBE_WHEN=unreadable` only the calls with an unmapped pointer.
+Measured 2026-12-15 for f_7645f0: one unit (`tu_00016.c`, 2,027 functions) compiled in 121 CPU s, about 4
+minutes in all with the control link and the new link.
+
 ## Display values baked into the lift
 
 `lift_input` bakes `BAREMETAL_OUTPUT`, `BAREMETAL_UPSCALER`, `BAREMETAL_RENDER_SCALE` and the watchdog

@@ -392,6 +392,162 @@ void rt_write_spill_mismatch(const char *fn, int reg);
        x8=c->x[8],x9=c->x[9],x10=c->x[10],x11=c->x[11],x12=c->x[12],x13=c->x[13],x14=c->x[14],x15=c->x[15]; \
   Fl F = {0}; (void)F
 
+/* RT_PROBE begin */
+/* An entry probe for a few lifted functions: their guest registers, and memory reached from them, written to stderr
+ * (the run log). A build flag, not a lift option: tools/lift-win/probe.py compiles only the units that define the
+ * listed functions again, with -DRT_PROBE, this block after `#include "rt.h"`, and RT_PROBE_ENTRY(rva) first in
+ * each listed function (before its prologue). Every other function's code is unchanged.
+ *   BAREMETAL_PROBE=<item>,<item>,...   unset: nothing is logged
+ *     <rva>                     the guest registers at entry of f_<rva>, and [rsp] (the return address)
+ *     <rva>:<expr>[:<len>]      also <len> bytes (default 8) at <expr>
+ *     <expr> = <reg> then any of +<n>, -<n>, * (read the qword at the address so far: a pointer to follow)
+ *     e.g. 7645f0:rcx+0x340:0x18,7645f0:rcx+0x350*:0x40   (the fields, then 0x40 bytes of the pointee)
+ *   BAREMETAL_PROBE_HITS=<n>            hits logged per function (default 8)
+ *   BAREMETAL_PROBE_WHEN=unreadable     log only the hits where an item's address cannot be read (a null pointer
+ *                                       followed is logged as null and does not count): a function entered often,
+ *                                       caught at the call that would fault
+ * Memory is read through the kernel (mach_vm_read_overwrite), so an unmapped address is logged, not faulted on. */
+#if defined(RT_PROBE) && !defined(RT_PROBE_DEFINED)
+#define RT_PROBE_DEFINED 1
+#if defined(__APPLE__)
+extern unsigned int mach_task_self_;
+extern int mach_vm_read_overwrite(unsigned int task, u64 address, u64 size, u64 data, u64 *outsize);
+static int rt_probe_read(u64 a, void *buf, u64 n) {
+  u64 got = 0;
+  return a && mach_vm_read_overwrite(mach_task_self_, a, n, (u64)(uintptr_t)buf, &got) == 0 && got == n;
+}
+#elif defined(_WIN32)
+__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+__declspec(dllimport) int __stdcall ReadProcessMemory(void *, const void *, void *, size_t, size_t *);
+static int rt_probe_read(u64 a, void *buf, u64 n) {
+  size_t got = 0;
+  return a && ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)a, buf, (size_t)n, &got) && got == n;
+}
+#else
+static int rt_probe_read(u64 a, void *buf, u64 n) { if (!a) return 0; memcpy(buf, (const void *)(uintptr_t)a, n); return 1; }
+#endif
+enum { RT_PROBE_ITEMS = 32, RT_PROBE_OPS = 8, RT_PROBE_LEN = 0x100 };
+typedef struct { u64 rva; int reg; int nops; u32 len; s64 op[RT_PROBE_OPS]; char text[64]; } RtProbeItem;
+static RtProbeItem rt_probe_item[RT_PROBE_ITEMS];
+static int rt_probe_items, rt_probe_state;   /* state: 0 not read, 1 being read, 2 read */
+static u32 rt_probe_limit = 8;
+static int rt_probe_when_bad;                 /* BAREMETAL_PROBE_WHEN=unreadable */
+static const char *const rt_probe_regs[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                              "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+#define RT_PROBE_DEREF ((s64)0x7fffffffffffffffll)   /* an op that reads the qword at the address */
+static void rt_probe_parse(const char *s) {
+  while (s && *s && rt_probe_items < RT_PROBE_ITEMS) {
+    while (*s == ',' || *s == ';' || *s == ' ') s++;
+    if (!*s) break;
+    RtProbeItem it; memset(&it, 0, sizeof it); it.reg = -1; it.len = 8;
+    const char *start = s; char *e;
+    it.rva = strtoull(s, &e, 16);
+    int ok = e != s;
+    s = e;
+    if (ok && *s == ':') {
+      s++;
+      for (int r = 0; r < 16; r++) {
+        size_t n = strlen(rt_probe_regs[r]);
+        if (!strncmp(s, rt_probe_regs[r], n) && !(s[n] >= '0' && s[n] <= '9')) { it.reg = r; s += n; break; }
+      }
+      ok = it.reg >= 0;
+      while (ok && (*s == '+' || *s == '-' || *s == '*') && it.nops < RT_PROBE_OPS) {
+        if (*s == '*') { it.op[it.nops++] = RT_PROBE_DEREF; s++; continue; }
+        int neg = *s++ == '-';
+        u64 v = strtoull(s, &e, 0);
+        ok = e != s; s = e;
+        it.op[it.nops++] = neg ? -(s64)v : (s64)v;
+      }
+      if (ok && *s == ':') {
+        u64 v = strtoull(s + 1, &e, 0);
+        ok = e != s + 1 && v > 0; s = e;
+        it.len = (u32)(v < RT_PROBE_LEN ? v : RT_PROBE_LEN);
+      }
+    }
+    size_t tl = 0;
+    while (start + tl < s && tl < sizeof it.text - 1) tl++;
+    memcpy(it.text, start, tl);
+    if (ok && (!*s || *s == ',' || *s == ';' || *s == ' ')) rt_probe_item[rt_probe_items++] = it;
+    else {
+      fprintf(stderr, "probe: BAREMETAL_PROBE: cannot read the item at \"%s\"\n", start);
+      while (*s && *s != ',' && *s != ';' && *s != ' ') s++;
+    }
+  }
+}
+static int rt_probe_ready(void) {
+  int s = __atomic_load_n(&rt_probe_state, __ATOMIC_ACQUIRE);
+  if (s == 2) return 1;
+  if (s != 0 || !__atomic_compare_exchange_n(&rt_probe_state, &s, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+  rt_probe_parse(getenv("BAREMETAL_PROBE"));
+  const char *h = getenv("BAREMETAL_PROBE_HITS");
+  if (h && *h) rt_probe_limit = (u32)strtoul(h, 0, 0);
+  const char *w = getenv("BAREMETAL_PROBE_WHEN");
+  rt_probe_when_bad = w && !strcmp(w, "unreadable");
+  if (w && *w && !rt_probe_when_bad) fprintf(stderr, "probe: BAREMETAL_PROBE_WHEN=%s is not known (unreadable)\n", w);
+  __atomic_store_n(&rt_probe_state, 2, __ATOMIC_RELEASE);
+  return 1;
+}
+static __attribute__((noinline, cold)) void rt_probe_hit(Cpu *c, u64 rva, u32 *hits) {
+  if (!rt_probe_ready()) return;
+  int named = 0;
+  for (int i = 0; i < rt_probe_items; i++) named |= rt_probe_item[i].rva == rva;
+  if (!named) return;
+  if (!rt_probe_when_bad && __atomic_load_n(hits, __ATOMIC_RELAXED) >= rt_probe_limit) return;
+  /* The items first: with BAREMETAL_PROBE_WHEN=unreadable a hit is logged only when one of them cannot be read. */
+  char text[8192]; int k = 0, bad = 0;
+#define RT_PROBE_PUT(...) do { if (k < (int)sizeof text) k += snprintf(text + k, sizeof text - k, __VA_ARGS__); } while (0)
+  for (int i = 0; i < rt_probe_items; i++) {
+    const RtProbeItem *it = &rt_probe_item[i];
+    if (it->rva != rva || it->reg < 0) continue;
+    RT_PROBE_PUT("probe:   %s", it->text);
+    u64 a = c->r[it->reg]; int ok = 1;
+    for (int j = 0; j < it->nops && ok; j++) {
+      if (it->op[j] != RT_PROBE_DEREF) { a += (u64)it->op[j]; continue; }
+      u64 p = 0;
+      if (!rt_probe_read(a, &p, 8)) { RT_PROBE_PUT(" = unreadable at %#llx", (unsigned long long)a); ok = 0; bad |= a != 0; }
+      else if (!p) { RT_PROBE_PUT(" = null (at %#llx)", (unsigned long long)a); ok = 0; }
+      a = p;
+    }
+    if (ok) {
+      u8 buf[RT_PROBE_LEN];
+      RT_PROBE_PUT(" at %#llx", (unsigned long long)a);
+      if (!rt_probe_read(a, buf, it->len)) { RT_PROBE_PUT(" unreadable"); bad |= a != 0; }
+      else if (it->len % 8 == 0)
+        for (u32 j = 0; j < it->len; j += 8) { u64 q; memcpy(&q, buf + j, 8); RT_PROBE_PUT(" %#llx", (unsigned long long)q); }
+      else
+        for (u32 j = 0; j < it->len; j++) RT_PROBE_PUT(" %02x", buf[j]);
+    }
+    RT_PROBE_PUT("\n");
+  }
+  if (k >= (int)sizeof text) { text[sizeof text - 2] = '\n'; text[sizeof text - 1] = 0; }
+#undef RT_PROBE_PUT
+  if (rt_probe_when_bad && !bad) return;
+  u32 n = __atomic_fetch_add(hits, 1, __ATOMIC_RELAXED);
+  if (n >= rt_probe_limit) return;
+  char line[1024]; int m = 0;
+#define RT_PROBE_PUT(...) do { if (m < (int)sizeof line) m += snprintf(line + m, sizeof line - m, __VA_ARGS__); } while (0)
+  u64 ret = 0;
+  RT_PROBE_PUT("probe: f_%llx hit %u of %u%s, cpu %p:", (unsigned long long)rva, n + 1, rt_probe_limit,
+               rt_probe_when_bad ? " with an unreadable item" : "", (void *)c);
+  for (int r = 0; r < 16; r++) RT_PROBE_PUT(" %s=%#llx", rt_probe_regs[r], (unsigned long long)c->r[r]);
+  if (rt_probe_read(c->r[4], &ret, 8)) {
+    u64 rel = ret - (u64)(uintptr_t)IMG;
+    if (rel < 0x40000000ull) RT_PROBE_PUT(" [rsp]=image+%#llx", (unsigned long long)rel);
+    else RT_PROBE_PUT(" [rsp]=%#llx", (unsigned long long)ret);
+  } else RT_PROBE_PUT(" [rsp] unreadable");
+  RT_PROBE_PUT("\n");
+  if (m >= (int)sizeof line) { line[sizeof line - 2] = '\n'; line[sizeof line - 1] = 0; }
+#undef RT_PROBE_PUT
+  /* One write for the whole hit, so the lines of two threads do not interleave. */
+  char all[sizeof line + sizeof text];
+  size_t a = strlen(line), b = strlen(text);
+  memcpy(all, line, a); memcpy(all + a, text, b + 1);
+  fputs(all, stderr);
+}
+#define RT_PROBE_ENTRY(rva) do { static u32 rt_probe_hits_; rt_probe_hit(c, (rva), &rt_probe_hits_); } while (0)
+#endif
+/* RT_PROBE end */
+
 /* `pad`: a landing pad of some function (a jump to it resumes in that function's frame), not a function start. */
 typedef struct { u32 rva; RtFn fn; u32 pad; } RtEntry;
 extern const RtEntry rt_table[];
