@@ -207,7 +207,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MEMORY_TABLE_FAST` | enum | off | value | experimental | 1 builds page tables per mapping run without per-page lookups. verify compares legacy (#1, expires 2026-12-17) |
 | `BAREMETAL_MESH_FIT` | bool | on | unless 0 | kill switch | 0 leaves an over-limit linked mesh program as linked, so it is refused as before |
 | `BAREMETAL_MESH_OVER_LIMIT` | bool | off | only 1 | diagnostic | 1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion |
-| `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | int | unset | value | experimental | MiB of sampled host texture copies (not targets, depth or GPU-written) to keep; past it, least recently used first; unset, 0 or not a number: no limit |
+| `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | int | unset | value | experimental | MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none |
 | `BAREMETAL_TEXTURE_WIRED_CEILING_MB` | int | 8192 on iOS, else unset | value | experimental | MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off |
 | `BAREMETAL_MIRROR_BATCH` | bool | on | unless 0 | kill switch | 0 mirrors each descriptor of a range one at a time instead of as a batch |
 | `BAREMETAL_MIRROR_CACHE` | bool | on | unless 0 | kill switch | 0 disables the bounded descriptor-content cache, so each changed slot is decoded again |
@@ -235,7 +235,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_POOL_CHUNK_MB` | int | 64 | value | experimental | With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out |
 | `BAREMETAL_POOL_PAGES_GAP_KB` | int | 0 | value | experimental | With BAREMETAL_POOL_PAIRS=pages, KiB of CPU-only pages a view goes over to hold the next GPU pages: fewer, longer views |
 | `BAREMETAL_POOL_PAGES_HIDE` | list | cpu,free | value | experimental | With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none |
-| `BAREMETAL_POOL_TEXTURE_PAGES` | bool | off | number | experimental | With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (the GPU reads textures' host copies), so it stops holding them |
+| `BAREMETAL_POOL_TEXTURE_PAGES` | bool | off | number | experimental | With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (it reads host copies) |
 | `BAREMETAL_POOL_PAGES_KEEP` | bool | off | number | experimental | With BAREMETAL_POOL_PAIRS=pages, 1: a run of pages keeps its view and buffer for good, also when its pages go |
 | `BAREMETAL_POOL_PAGES_SHOW` | enum | mapped on iOS, else written | value | experimental | With POOL_PAIRS=pages, which mapped pages get a view: mapped (all the GPU can reach) or written (a scan found data) |
 | `BAREMETAL_POOL_PAIRS` | enum | live | value | experimental | With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks |

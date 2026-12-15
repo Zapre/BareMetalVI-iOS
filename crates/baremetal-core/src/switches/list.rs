@@ -347,7 +347,7 @@ super::switches! {
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion";
     METAL_TEXTURE_BUDGET_MB: Int = "unset", Gpu, Experimental, Value,
-        "MiB of sampled host texture copies (not targets, depth or GPU-written) to keep; past it, least recently used first; unset, 0 or not a number: no limit";
+        "MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none";
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -403,7 +403,7 @@ super::switches! {
     POOL_PAGES_HIDE: List = "cpu,free", Gpu, Experimental, Value,
         "With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none";
     POOL_TEXTURE_PAGES: Bool = "off", Gpu, Experimental, Number,
-        "With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (the GPU reads textures' host copies), so it stops holding them";
+        "With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (it reads host copies)";
     POOL_PAGES_KEEP: Bool = "off", Gpu, Experimental, Number,
         "With BAREMETAL_POOL_PAIRS=pages, 1: a run of pages keeps its view and buffer for good, also when its pages go";
     POOL_PAGES_SHOW: Enum = "mapped on iOS, else written", Gpu, Experimental, Value,
