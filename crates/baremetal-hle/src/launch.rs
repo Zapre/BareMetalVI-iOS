@@ -681,6 +681,8 @@ fn prepare(start: Start) -> Result<Running> {
     // as `G:` and temporary files as `T:`.
     let cfg = config(&data_root)?;
     baremetal_gpu::shader_cache::use_native_cache(cfg.cache_subdir("native-shaders")?);
+    // Pipelines earlier runs made, made again once the GPU side can (`BAREMETAL_PIPELINE_WARM`).
+    crate::pipeline_warm::start(crate::pipeline_warm::store_path(&cfg.cache_dir));
     let manifest = match dll::find_file(&title_dir, "MicrosoftGame.config") {
         Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
         None => {

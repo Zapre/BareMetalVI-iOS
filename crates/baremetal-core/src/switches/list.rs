@@ -25,6 +25,10 @@ super::switches! {
         "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
+    PIPELINE_WARM: Enum = "on on iOS, else off", Host, Experimental, Value,
+        "Pipelines earlier runs made are made again at boot once the GPU side can; record = only store them; 0 = off";
+    PIPELINE_WARM_THREADS: Int = "2", Host, Experimental, Value,
+        "Background threads that make stored pipelines at boot, 1 to 4, below the title's priority";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,
         "Title page pools: anon = anonymous memory; file = unlinked temp files, outside an iOS footprint; file:<MiB> = large only";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,

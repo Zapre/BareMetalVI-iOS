@@ -7,6 +7,7 @@
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
 //! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
+//! * [`warm`]: pipeline descriptions kept across runs and made again early.
 
 pub mod config;
 pub mod fast_hash;
@@ -17,6 +18,7 @@ pub mod sandbox;
 pub mod switch;
 pub mod switches;
 pub mod trace_counters;
+pub mod warm;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
