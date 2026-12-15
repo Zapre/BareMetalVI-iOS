@@ -256,11 +256,27 @@ fn ppm(w: usize, h: usize, format: Format, raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A dump switch's folder: on iOS a relative one is under `Documents` (`logs/dumps` lands in
+/// `Documents/logs/dumps`, which the app's log push and report zip take), since the container's
+/// path changes with every install and the app's working folder is not writable. Elsewhere, and
+/// for an absolute path, as given.
+pub(crate) fn dump_dir(dir: &str) -> std::path::PathBuf {
+    under(dir, baremetal_core::sandbox::documents())
+}
+
+fn under(dir: &str, documents: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    let path = std::path::Path::new(dir);
+    match documents {
+        Some(docs) if path.is_relative() => docs.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Writes `bytes` to `dir/name`, making the folder first. The first failure is logged, later
 /// ones are not.
 fn write(dir: &str, name: &str, bytes: &[u8]) -> bool {
     static WARNED: AtomicBool = AtomicBool::new(false);
-    let dir = std::path::Path::new(dir);
+    let dir = &dump_dir(dir);
     let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), bytes));
     if let Err(e) = &result
         && !WARNED.swap(true, Ordering::Relaxed)
@@ -276,6 +292,14 @@ fn write(dir: &str, name: &str, bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_relative_dump_folder_is_under_documents_where_there_are_documents() {
+        let docs = std::path::PathBuf::from("/var/mobile/Containers/Data/Application/X/Documents");
+        assert_eq!(super::under("logs/dumps", Some(docs.clone())), docs.join("logs/dumps"));
+        assert_eq!(super::under("/tmp/dumps", Some(docs)), std::path::PathBuf::from("/tmp/dumps"));
+        assert_eq!(super::under("logs/dumps", None), std::path::PathBuf::from("logs/dumps"));
+    }
+
     use super::*;
 
     #[test]

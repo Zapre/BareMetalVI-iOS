@@ -1696,7 +1696,7 @@ fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 3]>) {
 /// logged; later failures are not, so a bad folder costs one line, not one per image.
 fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> bool {
     static WARNED: AtomicBool = AtomicBool::new(false);
-    let dir = std::path::Path::new(dir);
+    let dir = &super::present_dump::dump_dir(dir);
     let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), bytes));
     if let Err(e) = &result {
         if !WARNED.swap(true, Ordering::Relaxed) {
