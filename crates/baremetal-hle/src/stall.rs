@@ -398,9 +398,16 @@ fn title_wait(line: &mut dyn FnMut(&str)) {
         return line("the system the main thread's phase end waits for is not made yet");
     };
     let word = |at: usize| read(object + at).map_or_else(|| "?".to_string(), |v| format!("{v:#x}"));
-    let streamed = crate::modules::stream_budget::figures().map_or_else(String::new, |([used, budget, _], starved)| {
-        format!("; streamed memory {} of {} MiB, refusing {starved}", used >> 20, budget >> 20)
-    });
+    let streamed = crate::modules::stream_budget::figures().map_or_else(
+        String::new,
+        |([used, budget, _], starved)| {
+            format!(
+                "; streamed memory {} of {} MiB, refusing {starved}",
+                used >> 20,
+                budget >> 20
+            )
+        },
+    );
     line(&format!(
         "the system whose work the main thread's phase end waits for (title+0x99aad40): object {object:#x}, methods {}, work still owed (count at +0x48, 0x80000000 = a waiter) {}, its event's handle {}, flags at +0x6f8 {}{streamed}",
         word(0),
@@ -409,6 +416,143 @@ fn title_wait(line: &mut dyn FnMut(&str)) {
         read(object + 0x6f8).map_or_else(|| "?".to_string(), |v| format!("{:#x}", v & 0xff_ffff)),
     ));
     line(&job_groups(&read, image));
+    line(&frame_batch(&read, image));
+    line(&job_queues(&read, image));
+}
+
+/// The object whose work the main thread waits for at its frame's end (its executable, version 1.0.2.1): +0x6c5350
+/// waits (+0x5098940, as for the phase end) on the object at image offset +0x93f35d8, whose count of work still
+/// owed is at +0x48 and whose event's handle is at +0x50. The work is one job queued by the previous wait
+/// (+0x5098a70); that job (its call at job +0xb0 is +0x258d740, then +0x500a0f0) loops over the object's items,
+/// takes one from the count and sets the event when a waiter sleeps: it never blocks. A phone stood on a frame for
+/// minutes with the main thread in this wait and every job worker asleep.
+#[cfg(any(test, target_vendor = "apple"))]
+fn frame_batch(read: &dyn Fn(usize) -> Option<usize>, image: usize) -> String {
+    const BATCH: usize = 0x93F_35D8;
+    let head = "the batch the main thread's frame end waits for (title+0x93f35d8)";
+    let Some(object) = read(image + BATCH).filter(|&o| o != 0) else {
+        return format!("{head}: not made yet");
+    };
+    let owed = read(object + 0x48).map_or_else(|| "?".to_string(), |v| format!("{:#x}", v as u32));
+    let event = read(object + 0x50).map_or_else(|| "?".to_string(), |v| format!("{v:#x}"));
+    format!(
+        "{head}: object {object:#x}, work still owed (count at +0x48, 0x80000000 = a waiter) {owed}, its event's \
+         handle {event} (the job that owes it calls title+0x258d740 and never blocks)"
+    )
+}
+
+/// The title's job queues (its executable, version 1.0.2.1), for the report. Four queues of 0x40 bytes lie at
+/// image offset +0x71bfd00; a job goes to the one its byte +0xb names (+0x50f6bb0) and to the sub-queue its byte
+/// +0xc names (+0x4da41a0). A queue: +0 its workers, 0x40 bytes each (+0x10 1 while marked awake, +0x18 the handle
+/// of the event it sleeps on); +8 its sub-queues, 0x6008 bytes each (+0 where the next job is put, +4 where the
+/// next is taken, +8 2048 sequence words, +0x2008 2048 job slots; +0x4d9da60 takes the job at +4 only once its
+/// sequence word is that position + 1); +0x14 the count of workers; +0x18 the highest sub-queue; +0x1c the work
+/// queued and running. A worker (+0x221c1f0) marks itself asleep, looks once more and sleeps on its event; whoever
+/// queues work (+0x4da4240) marks sleeping workers awake and sets their events. A job: +8 the count of jobs it
+/// still waits for, +0xb0 its call. A queued job with its queue's workers asleep is a wake that never came; a head
+/// that is not ready holds its whole sub-queue; nothing queued while work is owed means the job was taken.
+#[cfg(any(test, target_vendor = "apple"))]
+fn job_queues(read: &dyn Fn(usize) -> Option<usize>, image: usize) -> String {
+    const QUEUES: usize = 0x71B_FD00;
+    const QUEUE_COUNT: usize = 4;
+    const SUB_QUEUE: usize = 0x6008;
+    const RING: u32 = 0x800;
+    const JOBS_SHOWN: u32 = 4;
+    let word = |at: usize| read(at).map(|v| v as u32);
+    let mut text = String::from("the title's job queues (title+0x71bfd00):");
+    for queue in 0..QUEUE_COUNT {
+        let at = image + QUEUES + queue * 0x40;
+        let _ = write!(text, " {queue}:");
+        let (Some(workers), Some(subs), Some(count), Some(top), Some(work)) = (
+            read(at),
+            read(at + 8),
+            word(at + 0x14),
+            word(at + 0x18),
+            word(at + 0x1c),
+        ) else {
+            text.push_str(" ?;");
+            continue;
+        };
+        if workers == 0 || subs == 0 {
+            text.push_str(" not made;");
+            continue;
+        }
+        let mut asleep = 0;
+        let mut awake = Vec::new();
+        for worker in 0..(count as usize).min(64) {
+            let worker = workers + worker * 0x40;
+            match (word(worker + 0x10), read(worker + 0x18)) {
+                (Some(0), _) => asleep += 1,
+                (Some(_), Some(event)) => awake.push(format!("{event:#x}")),
+                _ => awake.push("?".to_string()),
+            }
+        }
+        let _ = write!(
+            text,
+            " work {}, {count} workers, {asleep} marked asleep, marked awake (by event) [{}],",
+            work as i32,
+            awake.join(" ")
+        );
+        let mut queued = false;
+        for sub in 0..=(top as i32).clamp(-1, 15) {
+            let sub_queue = subs + sub as usize * SUB_QUEUE;
+            let (Some(put), Some(taken)) = (word(sub_queue), word(sub_queue + 4)) else {
+                queued = true;
+                let _ = write!(text, " sub-queue {sub} ?,");
+                continue;
+            };
+            let waiting = put.wrapping_sub(taken);
+            if waiting == 0 {
+                continue;
+            }
+            queued = true;
+            if waiting > RING {
+                let _ = write!(
+                    text,
+                    " sub-queue {sub}: positions {put:#x} and {taken:#x} (not a count),"
+                );
+                continue;
+            }
+            let slot = |position: u32| (position % RING) as usize;
+            let head = match word(sub_queue + 8 + slot(taken) * 4) {
+                Some(sequence) if sequence == taken.wrapping_add(1) => "ready".to_string(),
+                Some(sequence) => format!(
+                    "not ready (sequence {sequence:#x}, wants {:#x})",
+                    taken.wrapping_add(1)
+                ),
+                None => "?".to_string(),
+            };
+            let _ = write!(
+                text,
+                " sub-queue {sub}: {waiting} waiting from {taken:#x}, head {head}, jobs"
+            );
+            for position in (0..waiting.min(JOBS_SHOWN)).map(|n| taken.wrapping_add(n)) {
+                let Some(job) = read(sub_queue + 0x2008 + slot(position) * 8).filter(|&j| j != 0)
+                else {
+                    text.push_str(" ?");
+                    continue;
+                };
+                let call = read(job + 0xb0).map_or_else(
+                    || "?".to_string(),
+                    |c| match c.checked_sub(image) {
+                        Some(offset) if offset < 0x1000_0000 => format!("title+{offset:#x}"),
+                        _ => format!("{c:#x}"),
+                    },
+                );
+                let waits =
+                    read(job + 8).map_or_else(|| "?".to_string(), |v| (v & 0xffff).to_string());
+                let _ = write!(text, " {job:#x} (calls {call}, waits for {waits})");
+            }
+            text.push(',');
+        }
+        if !queued {
+            text.push_str(" nothing queued,");
+        }
+        text.pop();
+        text.push(';');
+    }
+    text.pop();
+    text
 }
 
 /// The groups of work whose end the title's frame waits for (its executable, version 1.0.2.1). The object at
@@ -419,11 +563,12 @@ fn title_wait(line: &mut dyn FnMut(&str)) {
 /// sleeps on the event until whoever finishes the last piece sets it. The main thread waits for group 2 near its
 /// frame's end (+0x8c4e60) and for group 0 at +0x5df580. A phone stood on a frame for minutes with the main thread
 /// in the wait for group 2 while every job worker and DirectStorage were idle; the counts say how many pieces of
-/// each group were still owed.
+/// each group were still owed. Only groups 0 to 2 are shown: nothing calls the wait for a later group, and the
+/// fourth entry read as float data, not as a count and a handle.
 #[cfg(any(test, target_vendor = "apple"))]
 fn job_groups(read: &dyn Fn(usize) -> Option<usize>, image: usize) -> String {
     const OWNER: usize = 0xAB7_60A0;
-    const GROUPS_SHOWN: usize = 4;
+    const GROUPS_SHOWN: usize = 3;
     let head = "the groups of work the main thread's frame waits for (title+0xab760a0, +0x468)";
     let Some(owner) = read(image + OWNER).filter(|&o| o != 0) else {
         return format!("{head}: not made yet");
@@ -626,7 +771,10 @@ mod tests {
     #[test]
     fn a_frame_count_that_stands_is_a_stall_of_its_own() {
         // Half a minute at the least, and three times the limit for no progress at all.
-        assert_eq!((frame_limit(5), frame_limit(10), frame_limit(20)), (30, 30, 60));
+        assert_eq!(
+            (frame_limit(5), frame_limit(10), frame_limit(20)),
+            (30, 30, 60)
+        );
         // The same watch, fed the title's frame count: frames a few seconds apart are none.
         let mut w = Watch::default();
         for frame in 1..20 {
@@ -639,7 +787,13 @@ mod tests {
             assert_eq!(w.look(20, 1, frame_limit(10)), Look::Nothing);
         }
         assert_eq!(w.look(20, 1, frame_limit(10)), Look::Report(1));
-        assert_eq!(w.look(21, 1, frame_limit(10)), Look::Over { quiet: 30, reports: 1 });
+        assert_eq!(
+            w.look(21, 1, frame_limit(10)),
+            Look::Over {
+                quiet: 30,
+                reports: 1
+            }
+        );
     }
 
     #[test]
@@ -685,7 +839,7 @@ mod tests {
         words.insert(groups + 0x18, entries);
         words.insert(groups + 0x28, slots);
         // Group 0 in slot 1, nothing owed; group 1 not in use; group 2 in slot 3, two pieces owed and a waiter;
-        // group 3 without a slot. The words past each field are noise the reader must drop.
+        // group 3, not shown, without a slot. The words past each field are noise the reader must drop.
         words.insert(entries + 8, 0xdead_0000_0000_0001);
         words.insert(entries + 0x10, 0xff00 | 1);
         words.insert(entries + 20 + 8, 0xffff_ffff);
@@ -701,8 +855,96 @@ mod tests {
             job_groups(&read(&words), image),
             "the groups of work the main thread's frame waits for (title+0xab760a0, +0x468): object 0x7000000000, \
              groups 0x7000010000; 0: slot 1, owed 0x0, event 0xd58, 1: not in use, 2: slot 3, owed 0x80000002, \
-             event 0xea0, 3: no slot (owed: pieces not finished yet, 0x80000000 = a waiter sleeps on the event)"
+             event 0xea0 (owed: pieces not finished yet, 0x80000000 = a waiter sleeps on the event)"
         );
+    }
+
+    #[test]
+    fn the_batch_a_frame_end_waits_for_says_what_it_owes() {
+        use std::collections::HashMap;
+        let image = 0x1_4000_0000;
+        let object = 0x70_1414_0000;
+        let mut words: HashMap<usize, usize> = HashMap::new();
+        let read = |words: &HashMap<usize, usize>| {
+            let words = words.clone();
+            move |at: usize| words.get(&at).copied()
+        };
+        assert_eq!(
+            frame_batch(&read(&words), image),
+            "the batch the main thread's frame end waits for (title+0x93f35d8): not made yet"
+        );
+        words.insert(image + 0x93F_35D8, object);
+        words.insert(object + 0x48, 0x5555_0000_8000_0001);
+        words.insert(object + 0x50, 0xee0);
+        assert_eq!(
+            frame_batch(&read(&words), image),
+            "the batch the main thread's frame end waits for (title+0x93f35d8): object 0x7014140000, work still owed \
+             (count at +0x48, 0x80000000 = a waiter) 0x80000001, its event's handle 0xee0 (the job that owes it \
+             calls title+0x258d740 and never blocks)"
+        );
+    }
+
+    #[test]
+    fn the_job_queues_say_what_waits_and_who_sleeps() {
+        use std::collections::HashMap;
+        let image = 0x1_4000_0000;
+        let queue = |n: usize| image + 0x71B_FD00 + n * 0x40;
+        let (workers, subs, job, other) = (
+            0x70_0000_0000,
+            0x70_1000_0000,
+            0x70_2000_0000,
+            0x70_2000_1000,
+        );
+        let mut words: HashMap<usize, usize> = HashMap::new();
+        // Queue 0: two workers, one marked asleep and one marked awake (its event 0x4e8); sub-queue 0 empty,
+        // sub-queue 1 holding two jobs from position 0x900 (slot 0x100), the head ready. Queue 1 not made; queues 2
+        // and 3 not readable. The words past each field are noise the reader must drop.
+        words.insert(queue(0), workers);
+        words.insert(queue(0) + 8, subs);
+        words.insert(queue(0) + 0x14, 0x1_0000_0002);
+        words.insert(queue(0) + 0x18, 0x2_0000_0001);
+        words.insert(queue(0) + 0x1c, 0x3_0000_0002);
+        words.insert(workers + 0x10, 0x9_0000_0000);
+        words.insert(workers + 0x18, 0x47c);
+        words.insert(workers + 0x40 + 0x10, 1);
+        words.insert(workers + 0x40 + 0x18, 0x4e8);
+        words.insert(subs, 0x7_0000_0005);
+        words.insert(subs + 4, 5);
+        let sub = subs + 0x6008;
+        words.insert(sub, 0x902);
+        words.insert(sub + 4, 0x900);
+        words.insert(sub + 8 + 0x100 * 4, 0x901);
+        words.insert(sub + 0x2008 + 0x100 * 8, job);
+        words.insert(sub + 0x2008 + 0x101 * 8, other);
+        words.insert(job + 8, 0xabcd_0000);
+        words.insert(job + 0xb0, image + 0x258_D740);
+        words.insert(other + 8, 2);
+        words.insert(other + 0xb0, 0x5_0000);
+        words.insert(queue(1), 0);
+        words.insert(queue(1) + 8, 0);
+        words.insert(queue(1) + 0x14, 0);
+        words.insert(queue(1) + 0x18, 0);
+        words.insert(queue(1) + 0x1c, 0);
+        let read = |words: &HashMap<usize, usize>| {
+            let words = words.clone();
+            move |at: usize| words.get(&at).copied()
+        };
+        assert_eq!(
+            job_queues(&read(&words), image),
+            "the title's job queues (title+0x71bfd00): 0: work 2, 2 workers, 1 marked asleep, marked awake (by \
+             event) [0x4e8], sub-queue 1: 2 waiting from 0x900, head ready, jobs 0x7020000000 (calls \
+             title+0x258d740, waits for 0) 0x7020001000 (calls 0x50000, waits for 2); 1: not made; 2: ?; 3: ?"
+        );
+        // The head's sequence word not yet its position + 1: the job is not ready and holds the sub-queue.
+        words.insert(sub + 8 + 0x100 * 4, 0x100);
+        assert!(job_queues(&read(&words), image).contains(
+            "sub-queue 1: 2 waiting from 0x900, head not ready (sequence 0x100, wants 0x901), jobs"
+        ));
+        // Nothing queued: the job was taken.
+        words.insert(sub, 0x900);
+        assert!(job_queues(&read(&words), image)
+            .starts_with("the title's job queues (title+0x71bfd00): 0: work 2, 2 workers, 1 marked asleep, marked \
+                          awake (by event) [0x4e8], nothing queued; 1: not made"));
     }
 
     #[test]
