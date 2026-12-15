@@ -736,12 +736,11 @@ impl PoolTable {
     /// unmapped while the pool lives, and once it is released it goes only after the release took
     /// the pool out of the table (under `inner`) and the copies counted from it ([`Copying`])
     /// ended: the last of them unmaps it if `let_go_of_pool` came first, and `pool_released`
-    /// without a hook waits for them. The run is found and
-    /// its pool counted under `inner`, so the bytes stay mapped and readable for the whole copy,
-    /// which runs without the lock (a page that must come in from a file or the compressor does
-    /// not hold up title threads that map memory). The title's view of the pool at `addr` may
-    /// change meanwhile; then the copy shows the bytes it showed a moment before, as a kernel read
-    /// that ran a moment earlier would.
+    /// without a hook waits for them. The run is found and its pool counted under `inner`, so the
+    /// bytes stay mapped and readable for the whole copy, which runs without the lock (a page
+    /// that must come in from a file or the compressor does not hold up title threads that map
+    /// memory). The title's view of the pool at `addr` may change meanwhile; then the copy shows
+    /// the bytes it showed a moment before, as a kernel read that ran a moment earlier would.
     ///
     /// What differs from the kernel read: a title view the title protected against reads (none is
     /// known) reads as its bytes here, which is what the GPU sees through the pool's buffer.

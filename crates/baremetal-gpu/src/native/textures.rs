@@ -628,9 +628,10 @@ fn read_texture_chunk(
     whole
 }
 
-/// Reads `[at, at + out.len())` of title memory: coalescing mapped spans through [`PoolTable`]
-/// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
-/// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
+/// Reads `[at, at + out.len())` of title memory: with `BAREMETAL_PLAIN_READS` by copies from the
+/// pools' own mappings where pools show it, else coalescing mapped spans through [`PoolTable`]
+/// when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span); zero
+/// syscalls over unmapped fine-mip holes either way; else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
     let span = |span_at: usize, dst: &mut [u8]| {
         if super::safe_read(span_at as *const u8, dst) {
