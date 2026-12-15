@@ -2973,7 +2973,18 @@ impl GraphicsBackend for Metal {
         if ordered && !held {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
-        let mut events = Vec::with_capacity(work.signals.len() + 1);
+        // An unordered queue: the fence signals below wait for every earlier command buffer of
+        // the queue to finish, and this one raises the queue's done event after them (`Queue`'s
+        // `.4`). Held, the completion handler raises it after the fills, with the signals.
+        let done = (!ordered).then(|| {
+            let (before, mine) = (queue.5.get(), queue.5.get() + 1);
+            queue.5.set(mine);
+            if before > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.4), before);
+            }
+            (queue.4.clone(), mine)
+        });
+        let mut events = Vec::with_capacity(work.signals.len() + 2);
         if ordered {
             events.push((queue.2.clone(), queue.3.get()));
         } else if held {
@@ -3003,6 +3014,13 @@ impl GraphicsBackend for Metal {
                     first_error.get_or_insert_with(|| e.to_string());
                 }
             }
+        }
+        if let Some((event, mine)) = done {
+            if !held {
+                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*event), mine);
+            }
+            // Paid with the rest if the command buffer fails or is lost, so the queue goes on.
+            events.insert(0, (event, mine));
         }
         let owed = if held {
             // Only in the refund, so a failed command buffer's recovery writes the fills first;
@@ -7193,6 +7211,38 @@ mod owed_tests {
             bytes.iter().step_by(4096).all(|&b| b == 7),
             "the refused pass's fill was re-encoded"
         );
+    }
+
+    /// On an unordered queue (no residency sets, as on the phone) a fence signal follows every
+    /// earlier command buffer of the queue, as on the console, not only the work encoded before
+    /// it in its own: the title takes a reached fence to mean the queue's work is done and
+    /// recycles the pages it used. Here the first command buffer is held on the GPU by a wait the
+    /// CPU satisfies later, then fills; the second does nothing but signal. Its signal must not
+    /// be reached before the first has run, and once reached, the fill has landed.
+    #[test]
+    fn a_signal_on_an_unordered_queue_follows_the_queues_earlier_command_buffers() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap();
+        const BIG: usize = 16 << 20;
+        let region = Region::new(BIG + page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = m.create_queue().unwrap();
+        q.1.set(false); // no residency sets: no order event between command buffers
+        let (gate, fence) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+        let passes = [Pass::Blit(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: BIG, value: 9 }])];
+        m.submit_passes(&q, &PassSubmission { waits: &[(&gate, 1)], passes: &passes, signals: &[] }).unwrap();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 1)] }).unwrap();
+        assert_eq!(q.5.get(), 2, "each committed command buffer of the queue is counted");
+        assert!(
+            !m.wait(&fence, 1, 300),
+            "the signal was reached while the queue's earlier command buffer had not run"
+        );
+        m.signal(&gate, 1);
+        assert!(m.wait(&fence, 1, 5000), "the signal was reached once the earlier work ran");
+        // SAFETY: inside the region; the GPU wrote it before the signal was reached.
+        let last = unsafe { region.ptr.add(BIG - 1).read_volatile() };
+        assert_eq!(last, 9, "the signal was reached before the earlier command buffer's fill landed");
+        assert!(q.4.signaledValue() >= 2, "the queue's done event reached the second command buffer");
     }
 
     /// A refused pass's fills whose re-encode Metal refuses too (no blit encoder for the command

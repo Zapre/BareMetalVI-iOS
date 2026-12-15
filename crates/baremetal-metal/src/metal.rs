@@ -287,6 +287,18 @@ pub struct Queue(
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
+    /// An unordered queue's done event: each command buffer, at its end, waits for the one
+    /// before it to have raised it, then raises it to its own count (`.5`), so it is raised in
+    /// queue order and a value reached means every command buffer up to it has finished. The
+    /// title's fence signals go between that wait and the raise: on the console a queue's signal
+    /// follows every earlier command buffer of the queue, and Metal promises an event signal only
+    /// after the work encoded before it in its own command buffer. A signal raised while an
+    /// earlier command buffer still ran told the title that work was done; the title then hands
+    /// the pages it used to something else (it recycles physical pages once the GPU is done with
+    /// them), and the earlier work's late stores land there. With the queue ordered (`.1`), the
+    /// order event (`.2`) does this, and more.
+    pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    pub(crate) std::cell::Cell<u64>,
 );
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
@@ -1186,7 +1198,8 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        let done = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), done, std::cell::Cell::new(0)))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
