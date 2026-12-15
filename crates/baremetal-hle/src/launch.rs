@@ -259,6 +259,22 @@ unsafe extern "C" fn unresolved(cpu: *mut baremetal_rt::Cpu, target: u64) {
             // SAFETY: the runtime passes the dispatching thread's own Cpu, in use only by this thread.
             let regs = unsafe { (*cpu).r };
             crate::bad_target::report(&regs, target, &from);
+            // Which registers point into a guest stack, and whose; rsp first (CONTEXT order: rax rcx rdx
+            // rbx rsp rbp rsi rdi r8..r15). A heap object (a job) in another thread's stack is the overlap.
+            const NAMES: [&str; 16] = [
+                "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+                "r15",
+            ];
+            let mut held: Vec<String> = Vec::new();
+            for (name, &value) in NAMES.iter().zip(regs.iter()) {
+                if let Some(stack) = baremetal_loader::native::teb::stack_holding(value as usize) {
+                    held.push(format!("{name}={value:#x} in {stack}"));
+                }
+            }
+            if held.iter().all(|h| !h.starts_with("rsp=")) {
+                held.insert(0, format!("rsp={:#x} in no guest stack", regs[4]));
+            }
+            tracing::error!("boot: registers in guest stacks: {}", held.join("; "));
         }
         if let (Some((stem, rva)), Some(lift)) = (seed, LIFT.get()) {
             let line = format!("{stem} {rva:#x} caller {from}\n");
