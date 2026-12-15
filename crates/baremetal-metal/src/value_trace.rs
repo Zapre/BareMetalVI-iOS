@@ -12,6 +12,10 @@
 //! `1`: the writes that touch the range the system layer asked to have watched ([`watch`]),
 //! and every signal paid on the CPU. `all`: every write. Each line has the seconds since the
 //! start, as the command-page watch's has.
+//!
+//! `BAREMETAL_TRACE_GPU_WRITES_SPAN` ([`span`]) is the same idea for a span of title addresses:
+//! everything of the GPU's that can store into it, said once per place, length and pipeline.
+//! See "The span" below.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -68,6 +72,9 @@ const MOST: u32 = 50_000;
 /// A value write of `len` bytes of `value` at `at` (this process's address of the pool's
 /// memory). `how`: encoded for the GPU, or paid on the CPU and why.
 pub(crate) fn write(how: &str, seconds: f64, at: usize, len: usize, value: u8) {
+    if let Some(span) = span() {
+        span_fill(&span, how, at, len, value);
+    }
     let asked = asked();
     if asked == Asked::Off {
         return;
@@ -199,6 +206,13 @@ fn now() -> f64 {
 /// the translated shader checked the index. `at` is this process's address, as the pool's own
 /// mapping has it; a view of a second mapping of the same memory is not seen.
 pub(crate) fn touches(what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Debug) {
+    // A copy's destination is a store; a view the backend notes here is noted by the host as
+    // well, by its title address ([`view`]).
+    if let Some(span) = span()
+        && what.starts_with("a copy")
+    {
+        span_store(&span, what, at, len, &format_args!("{detail:?}"));
+    }
     if asked() == Asked::Off {
         return;
     }
@@ -281,9 +295,10 @@ pub(crate) fn paid(why: &str, seconds: f64, fills: &[(usize, usize, u8)]) {
     }
 }
 
-/// Whether the switch is on: for a caller that has work to do before it can note anything.
+/// Whether views are to be noted ([`view`]): this switch or [`span`] is on. For a caller that
+/// has work to do before it can note anything.
 pub fn on() -> bool {
-    asked() != Asked::Off
+    asked() != Asked::Off || span().is_some()
 }
 
 /// A buffer view the host wrote into a descriptor heap by a path that does not pass the
@@ -294,7 +309,256 @@ pub fn on() -> bool {
 /// view found in the watched pages whose title address is not theirs was carried there by the
 /// wrong distance.
 pub fn view(kind: &'static str, at: usize, len: usize, title: u64) {
+    if let Some(span) = span()
+        && can_store(kind)
+    {
+        span_view(&span, kind, title, len as u64);
+    }
     touches(kind, at, len, &format_args!("title address {title:#x}"));
+}
+
+// The span.
+//
+// `BAREMETAL_TRACE_GPU_WRITES_SPAN`: what of the GPU's can store into a span of title
+// addresses (by default the title's general heap block), for a title whose live CPU objects
+// there are found written over with records no CPU code wrote (the CPU write watch cannot see
+// the GPU). Pure logging: nothing is protected, and nothing the host does changes. A line for
+// each new place, length and pipeline, up to the switch's number of lines:
+//
+// * a buffer view a shader can store through, as the host writes it into a descriptor heap (by
+//   its title address; a plain view, which the host cannot tell, counts), with the draw or
+//   dispatch the host was preparing;
+// * a root view a shader can store through (`gpu_write_span` in the native host);
+// * a pipeline that reaches title memory at addresses it computes (the page table), once: its
+//   stores are not seen one by one;
+// * a copy or a fill whose destination lies in the span, when its command buffer is encoded.
+//
+// The bytes of value writes (one-byte fills: the lists' bottom-of-pipe writes, as the title's
+// sync slots get theirs) are counted, not logged. Not seen: a shader's store past its view's
+// end, and a view of a second mapping of the same memory.
+
+/// `BAREMETAL_TRACE_GPU_WRITES_SPAN`: title addresses `[start, start + len)` and the lines to
+/// print at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: u64,
+    pub len: u64,
+    pub most: u32,
+}
+
+impl Span {
+    /// Whether `[at, at + len)` overlaps the span; a length of 0 counts as one byte.
+    pub fn overlaps(&self, at: u64, len: u64) -> bool {
+        at < self.start.saturating_add(self.len) && self.start < at.saturating_add(len.max(1))
+    }
+
+    fn end(&self) -> u64 {
+        self.start.saturating_add(self.len)
+    }
+}
+
+/// The span `1` names: the title's general heap, its first `XMemVirtualAlloc` block (one
+/// file-backed pool), where the phone's runs found live objects written over from cutscene
+/// entry on (builds 202612120206 to 202612151500).
+pub const HEAP_BLOCK: Span = Span { start: 0x70_0000_0000, len: 0x48a0_0000, most: 512 };
+
+/// The switch's value: unset, empty, `0` or `off` is off; `1`, `on` or `heap` is
+/// [`HEAP_BLOCK`]; else `<start>:<len>[:<lines>]`, the two in hex (`0x` optional).
+pub fn parse_span(raw: Option<&str>) -> Result<Option<Span>, String> {
+    let Some(raw) = raw.map(str::trim) else { return Ok(None) };
+    match raw {
+        "" | "0" | "off" => return Ok(None),
+        "1" | "on" | "heap" => return Ok(Some(HEAP_BLOCK)),
+        _ => {}
+    }
+    let bad = |why: &str| format!("BAREMETAL_TRACE_GPU_WRITES_SPAN={raw}: {why}; give 1 or <start>:<len>[:<lines>]");
+    let hex = |v: &str| {
+        let v = v.trim();
+        u64::from_str_radix(v.strip_prefix("0x").unwrap_or(v), 16).map_err(|_| bad(&format!("{v} is not a hex number")))
+    };
+    let parts: Vec<&str> = raw.split(':').collect();
+    let (start, len, most) = match parts[..] {
+        [start, len] => (hex(start)?, hex(len)?, HEAP_BLOCK.most),
+        [start, len, most] => (hex(start)?, hex(len)?, most.trim().parse::<u32>().map_err(|_| bad("lines is not a number"))?),
+        _ => return Err(bad("not a span")),
+    };
+    if len == 0 || most == 0 {
+        return Err(bad("an empty span or no lines"));
+    }
+    Ok(Some(Span { start, len, most }))
+}
+
+/// The span the switch names, read once (a value it cannot read is said, and the trace is off).
+pub fn span() -> Option<Span> {
+    static SPAN: std::sync::OnceLock<Option<Span>> = std::sync::OnceLock::new();
+    *SPAN.get_or_init(|| match parse_span(baremetal_core::switches::TRACE_GPU_WRITES_SPAN.var().ok().as_deref()) {
+        Ok(Some(s)) => {
+            tracing::info!(
+                "GPU writes that can reach title memory {:#x}..{:#x} are logged, {} lines at most (BAREMETAL_TRACE_GPU_WRITES_SPAN)",
+                s.start,
+                s.end(),
+                s.most
+            );
+            Some(s)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!("{e}: the trace is off");
+            None
+        }
+    })
+}
+
+/// Whether a view of this kind ([`view`]) is one a shader can store through: a constant or a
+/// read-only view is not; a plain one may be.
+fn can_store(kind: &str) -> bool {
+    kind.contains("store through") || kind.contains("writing") || kind.contains("can be written")
+}
+
+/// What the span's trace keeps.
+#[derive(Default)]
+struct SpanLog {
+    /// Where the span's pages lie in this process, as the native host last said: (title
+    /// address, length, address in the pool's own mapping).
+    pieces: Vec<(u64, usize, usize)>,
+    /// The draw or dispatch the host prepared last: its pipeline's name, and the frame.
+    draw: String,
+    frame: u64,
+    /// What was said: (what, title address, length, pipeline).
+    seen: std::collections::HashSet<(&'static str, u64, u64, String)>,
+    lines: u32,
+    /// Lines of pipelines that reach title memory through the page table.
+    tables: u32,
+    /// Bytes of value writes into the span, counted and not logged.
+    value_bytes: u64,
+}
+
+impl SpanLog {
+    /// The title addresses `[at, at + len)` of this process shows in the span, cut to it: the
+    /// address itself where it is one (a buffer over the title's own pages), else through a
+    /// piece of a pool's own mapping.
+    fn title_of(&self, span: &Span, at: usize, len: usize) -> Option<(u64, u64)> {
+        let (at64, len64) = (at as u64, len.max(1) as u64);
+        if span.overlaps(at64, len64) {
+            let from = at64.max(span.start);
+            return Some((from, at64.saturating_add(len64).min(span.end()) - from));
+        }
+        let end = at.saturating_add(len.max(1));
+        self.pieces.iter().find(|&&(_, n, pool)| pool < end && at < pool + n).map(|&(title, n, pool)| {
+            let (from, to) = (at.max(pool), end.min(pool + n));
+            (title + (from - pool) as u64, (to - from) as u64)
+        })
+    }
+
+    /// The line for a store into the span, if it is new and lines are left.
+    fn line(&mut self, span: &Span, what: &'static str, title: u64, len: u64, detail: &dyn std::fmt::Display, now: f64) -> Option<String> {
+        if self.lines >= span.most || !self.seen.insert((what, title, len, self.draw.clone())) {
+            return None;
+        }
+        self.lines += 1;
+        let last = if self.lines == span.most { " (the last line of this trace)" } else { "" };
+        Some(format!(
+            "GPU write into the span: {what} at title {title:#x}..{:#x} ({len} bytes){detail}; the draw or dispatch prepared last: {} (frame {}); value-write bytes into the span so far {}; t={now:.3}{last}",
+            title.saturating_add(len),
+            if self.draw.is_empty() { "none yet" } else { &self.draw },
+            self.frame,
+            self.value_bytes
+        ))
+    }
+}
+
+static SPAN_LOG: Mutex<Option<SpanLog>> = Mutex::new(None);
+
+fn with_span_log<R>(f: impl FnOnce(&mut SpanLog) -> R) -> R {
+    f(SPAN_LOG.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
+}
+
+fn say(line: Option<String>) {
+    if let Some(line) = line {
+        tracing::warn!("{line}");
+    }
+}
+
+/// The native host is preparing a draw or dispatch of pipeline `name` in frame `frame`: views it
+/// now writes into heaps are put to it.
+pub fn span_draw(name: &str, frame: u64) {
+    with_span_log(|l| {
+        if l.draw != name {
+            l.draw.clear();
+            l.draw.push_str(name);
+        }
+        l.frame = frame;
+    });
+}
+
+/// Where the span's pages lie in the pools' own mappings now: (title address, length, address
+/// in the pool's own mapping), from the native host's pool table when it changed over the span.
+pub fn span_pieces(pieces: Vec<(u64, usize, usize)>) {
+    with_span_log(|l| l.pieces = pieces);
+}
+
+/// A root view a shader can store through, at title address `at` (no length: 4 bytes shown).
+pub fn span_root_view(at: u64) {
+    let Some(span) = span() else { return };
+    if span.overlaps(at, 4) {
+        say(with_span_log(|l| l.line(&span, "a root view shaders can store through (unordered access)", at, 4, &"", now())));
+    }
+}
+
+/// A pipeline that reaches title memory at addresses it computes (the page table holds a view
+/// of every page the GPU can reach, the span's too): said once per pipeline, for at most a
+/// quarter of the lines, so that views, copies and fills keep the rest.
+pub fn span_page_table(name: &str) {
+    let Some(span) = span() else { return };
+    say(with_span_log(|l| {
+        if l.tables >= span.most / 4 {
+            return None;
+        }
+        let line = l.line(
+            &span,
+            "a pipeline that stores or reads at addresses it computes (page table), its stores not seen one by one,",
+            span.start,
+            span.len,
+            &format_args!(" ({name})"),
+            now(),
+        );
+        l.tables += u32::from(line.is_some());
+        line
+    }));
+}
+
+/// A view a shader can store through, at title address `title`.
+fn span_view(span: &Span, kind: &'static str, title: u64, len: u64) {
+    if span.overlaps(title, len) {
+        say(with_span_log(|l| l.line(span, kind, title, len, &"", now())));
+    }
+}
+
+/// A store of `len` bytes at `at` (this process's address) when its command buffer is encoded.
+fn span_store(span: &Span, what: &'static str, at: usize, len: usize, detail: &dyn std::fmt::Display) {
+    say(with_span_log(|l| {
+        let (title, n) = l.title_of(span, at, len)?;
+        l.line(span, what, title, n, &format_args!(" ({detail})"), now())
+    }));
+}
+
+/// A fill: a value write's byte is counted (the first one is said), any other is a store.
+fn span_fill(span: &Span, how: &str, at: usize, len: usize, value: u8) {
+    if len > 1 {
+        return span_store(span, "a fill", at, len, &format_args!("value {value:#x}, {how}"));
+    }
+    let first = with_span_log(|l| {
+        if l.title_of(span, at, len).is_none() {
+            return false;
+        }
+        l.value_bytes += 1;
+        l.value_bytes == 1
+    });
+    if first {
+        tracing::info!(
+            "GPU writes into the span: value writes (one-byte fills, the lists' bottom-of-pipe writes the title's sync slots get) are counted, not logged"
+        );
+    }
 }
 
 /// What of the GPU's has been set up over `[address, address + len)` (the pool's own mapping)
@@ -409,5 +673,67 @@ mod tests {
         assert!(t.0.len() <= KEPT && t.0.len() > KEPT / 2, "{}", t.0.len());
         assert!(t.covering(0x1_ffc0, 64).is_empty(), "the oldest are gone");
         assert_eq!(t.covering(0x1000_0000 + KEPT - 1, 1).len(), 1);
+    }
+
+    #[test]
+    fn the_span_switch_names_the_heap_block_or_a_span_of_its_own() {
+        assert_eq!(parse_span(None), Ok(None));
+        for off in ["", " 0 ", "off"] {
+            assert_eq!(parse_span(Some(off)), Ok(None), "{off:?}");
+        }
+        for on in ["1", "on", "heap"] {
+            assert_eq!(parse_span(Some(on)), Ok(Some(HEAP_BLOCK)), "{on:?}");
+        }
+        assert_eq!(HEAP_BLOCK.start + HEAP_BLOCK.len, 0x70_48a0_0000);
+        assert_eq!(parse_span(Some("0x7004000000:10000")), Ok(Some(Span { start: 0x70_0400_0000, len: 0x1_0000, most: 512 })));
+        assert_eq!(parse_span(Some("7004000000:0x400:32")), Ok(Some(Span { start: 0x70_0400_0000, len: 0x400, most: 32 })));
+        for bad in ["0x7000:0", "0x7000:10:0", "0x7000", "zz:10", "1:2:3:4", "1:2:x"] {
+            assert!(parse_span(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_store_is_found_in_the_span_by_its_title_address_or_through_a_pool_piece() {
+        let span = Span { start: 0x70_0000_0000, len: 0x10_0000, most: 8 };
+        assert!(span.overlaps(0x70_000f_fffc, 8) && span.overlaps(0x6f_ffff_fff8, 16) && span.overlaps(0x70_0000_0000, 0));
+        assert!(!span.overlaps(0x6f_ffff_fff0, 16) && !span.overlaps(0x70_0010_0000, 4));
+        // The span's first 64 KiB lie at 0x1_0000_0000 of a pool's own mapping, the next at 0x2_0000_0000.
+        let log = SpanLog {
+            pieces: vec![(0x70_0000_0000, 0x1_0000, 0x1_0000_0000), (0x70_0001_0000, 0x1_0000, 0x2_0000_0000)],
+            ..SpanLog::default()
+        };
+        // A title address itself (a buffer over the title's own pages), cut to the span.
+        assert_eq!(log.title_of(&span, 0x70_000f_fff0, 0x20), Some((0x70_000f_fff0, 0x10)));
+        // Pool addresses: inside a piece, across a piece's start, and outside every piece.
+        assert_eq!(log.title_of(&span, 0x2_0000_0100, 8), Some((0x70_0001_0100, 8)));
+        assert_eq!(log.title_of(&span, 0x0_ffff_fff8, 16), Some((0x70_0000_0000, 8)));
+        assert_eq!(log.title_of(&span, 0x3_0000_0000, 8), None);
+        assert_eq!(log.title_of(&span, 0x7a_6870_0000, 8), None);
+    }
+
+    #[test]
+    fn a_store_is_said_once_per_place_length_and_pipeline_up_to_the_lines_asked() {
+        let span = Span { start: 0x1000, len: 0x1000, most: 3 };
+        let mut log = SpanLog::default();
+        log.draw = "compute 0123456789abcdef".into();
+        log.frame = 3311;
+        let first = log.line(&span, "a fill", 0x1100, 16, &"", 1.0).expect("new");
+        assert!(first.contains("a fill at title 0x1100..0x1110 (16 bytes)") && first.contains("compute 0123456789abcdef (frame 3311)"), "{first}");
+        assert!(log.line(&span, "a fill", 0x1100, 16, &"", 2.0).is_none(), "the same place, length and pipeline");
+        assert!(log.line(&span, "a fill", 0x1100, 8, &"", 2.0).is_some(), "another length");
+        log.draw = "vertex 1 pixel 2".into();
+        let last = log.line(&span, "a fill", 0x1100, 16, &"", 3.0).expect("another pipeline");
+        assert!(last.ends_with("(the last line of this trace)"), "{last}");
+        assert!(log.line(&span, "a copy from a buffer", 0x1200, 4, &"", 4.0).is_none(), "no lines left");
+    }
+
+    #[test]
+    fn only_views_a_shader_can_store_through_are_stores() {
+        assert!(can_store("a buffer view shaders can store through (unordered access)"));
+        assert!(can_store("a buffer view (plain, for reading or writing)"));
+        assert!(can_store("a typed buffer view that can be written"));
+        assert!(!can_store("a buffer view for reading (shader resource)"));
+        assert!(!can_store("a constant buffer view"));
+        assert!(!can_store("a typed buffer view"));
     }
 }

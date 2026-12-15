@@ -58,6 +58,8 @@ impl Check {
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
     ) {
+        // `BAREMETAL_TRACE_GPU_WRITES_SPAN`: the views mirrored below are put to this pipeline.
+        super::super::gpu_write_span::note(host, root, binding);
         if self
             .dependencies
             .is_none_or(|deps| deps != host.batch_dependencies())
