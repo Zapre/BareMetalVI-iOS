@@ -13,6 +13,17 @@ typedef struct { X128 l, h; } Y;
 #else
 #define RT_NH(n) n
 #endif
+/* With clang (unless -DRT_SCALAR_INT_HELPERS), the integer helpers listed in the block "integer helpers in
+ * clang's vector types" near the end of this file are written with clang's target-independent vector types and
+ * builtins: NEON on arm64 and SSE on x86-64 from the same source, where the scalar loops compiled to 27-110
+ * arm64 instructions each. Their scalar bodies stay as <name>_scalar; tests/vec_generic.rs compares the two
+ * bit for bit, and the differential tests compare the lifted helpers with the x86 CPU. */
+#if defined(__clang__) && !defined(RT_SCALAR_INT_HELPERS)
+#define RT_GVEC 1
+#define RT_GV(n) n##_scalar
+#else
+#define RT_GV(n) n
+#endif
 
 static inline X128 xz(void) { X128 r; r.q[0] = 0; r.q[1] = 0; return r; }
 static inline X128 ldx8(const u8 *p) { X128 r = xz(); r.b[0] = *p; return r; }
@@ -135,32 +146,33 @@ static inline int sat_u8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 static inline int sat_s16(s64 v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (int)v; }
 static inline int sat_u16(s64 v) { return v < 0 ? 0 : v > 65535 ? 65535 : (int)v; }
 #define LB(nm, N, e) static inline X128 h_##nm(X128 a, X128 b) { X128 r; LP(N) { e; } return r; }
+#define LBG(nm, N, e) static inline X128 RT_GV(h_##nm)(X128 a, X128 b) { X128 r; LP(N) { e; } return r; }
 LB(vpminsq, 2, r.sq[k] = a.sq[k] < b.sq[k] ? a.sq[k] : b.sq[k]) LB(vpminuq, 2, r.q[k] = a.q[k] < b.q[k] ? a.q[k] : b.q[k])
 LB(vpmaxsq, 2, r.sq[k] = a.sq[k] > b.sq[k] ? a.sq[k] : b.sq[k]) LB(vpmaxuq, 2, r.q[k] = a.q[k] > b.q[k] ? a.q[k] : b.q[k])
-LB(vpaddb, 16, r.b[k] = a.b[k] + b.b[k]) LB(vpaddw, 8, r.w[k] = a.w[k] + b.w[k])
+LBG(vpaddb, 16, r.b[k] = a.b[k] + b.b[k]) LBG(vpaddw, 8, r.w[k] = a.w[k] + b.w[k])
 LB(vpaddd, 4, r.d[k] = a.d[k] + b.d[k]) LB(vpaddq, 2, r.q[k] = a.q[k] + b.q[k])
-LB(vpsubb, 16, r.b[k] = a.b[k] - b.b[k]) LB(vpsubw, 8, r.w[k] = a.w[k] - b.w[k])
+LBG(vpsubb, 16, r.b[k] = a.b[k] - b.b[k]) LBG(vpsubw, 8, r.w[k] = a.w[k] - b.w[k])
 LB(vpsubd, 4, r.d[k] = a.d[k] - b.d[k]) LB(vpsubq, 2, r.q[k] = a.q[k] - b.q[k])
-LB(vpaddsb, 16, r.sb[k] = sat_s8(a.sb[k] + b.sb[k])) LB(vpaddsw, 8, r.sw[k] = sat_s16(a.sw[k] + b.sw[k]))
-LB(vpaddusb, 16, r.b[k] = sat_u8(a.b[k] + b.b[k])) LB(vpaddusw, 8, r.w[k] = sat_u16(a.w[k] + b.w[k]))
-LB(vpsubsb, 16, r.sb[k] = sat_s8(a.sb[k] - b.sb[k])) LB(vpsubsw, 8, r.sw[k] = sat_s16(a.sw[k] - b.sw[k]))
-LB(vpsubusb, 16, r.b[k] = sat_u8(a.b[k] - b.b[k])) LB(vpsubusw, 8, r.w[k] = sat_u16(a.w[k] - b.w[k]))
-LB(vpmullw, 8, r.w[k] = a.w[k] * b.w[k]) LB(vpmulld, 4, r.d[k] = a.d[k] * b.d[k])
-LB(vpmulhw, 8, r.sw[k] = (s16)(((s32)a.sw[k] * b.sw[k]) >> 16)) LB(vpmulhuw, 8, r.w[k] = (u16)(((u32)a.w[k] * b.w[k]) >> 16))
-LB(vpmulhrsw, 8, r.sw[k] = (s16)((((s32)a.sw[k] * b.sw[k] >> 14) + 1) >> 1))
+LBG(vpaddsb, 16, r.sb[k] = sat_s8(a.sb[k] + b.sb[k])) LBG(vpaddsw, 8, r.sw[k] = sat_s16(a.sw[k] + b.sw[k]))
+LBG(vpaddusb, 16, r.b[k] = sat_u8(a.b[k] + b.b[k])) LBG(vpaddusw, 8, r.w[k] = sat_u16(a.w[k] + b.w[k]))
+LBG(vpsubsb, 16, r.sb[k] = sat_s8(a.sb[k] - b.sb[k])) LBG(vpsubsw, 8, r.sw[k] = sat_s16(a.sw[k] - b.sw[k]))
+LBG(vpsubusb, 16, r.b[k] = sat_u8(a.b[k] - b.b[k])) LBG(vpsubusw, 8, r.w[k] = sat_u16(a.w[k] - b.w[k]))
+LBG(vpmullw, 8, r.w[k] = a.w[k] * b.w[k]) LB(vpmulld, 4, r.d[k] = a.d[k] * b.d[k])
+LBG(vpmulhw, 8, r.sw[k] = (s16)(((s32)a.sw[k] * b.sw[k]) >> 16)) LBG(vpmulhuw, 8, r.w[k] = (u16)(((u32)a.w[k] * b.w[k]) >> 16))
+LBG(vpmulhrsw, 8, r.sw[k] = (s16)((((s32)a.sw[k] * b.sw[k] >> 14) + 1) >> 1))
 LB(vpmuludq, 2, r.q[k] = (u64)a.d[2 * k] * b.d[2 * k]) LB(vpmuldq, 2, r.sq[k] = (s64)a.sd[2 * k] * b.sd[2 * k])
 LB(vpmaddwd, 4, r.d[k] = (u32)(a.sw[2 * k] * b.sw[2 * k]) + (u32)(a.sw[2 * k + 1] * b.sw[2 * k + 1]))
-LB(vpmaddubsw, 8, r.sw[k] = sat_s16(a.b[2 * k] * b.sb[2 * k] + a.b[2 * k + 1] * b.sb[2 * k + 1]))
-LB(vpavgb, 16, r.b[k] = (a.b[k] + b.b[k] + 1) >> 1) LB(vpavgw, 8, r.w[k] = (a.w[k] + b.w[k] + 1) >> 1)
-LB(vpminsb, 16, r.sb[k] = a.sb[k] < b.sb[k] ? a.sb[k] : b.sb[k]) LB(vpminsw, 8, r.sw[k] = a.sw[k] < b.sw[k] ? a.sw[k] : b.sw[k])
-LB(vpminsd, 4, r.sd[k] = a.sd[k] < b.sd[k] ? a.sd[k] : b.sd[k]) LB(vpminub, 16, r.b[k] = a.b[k] < b.b[k] ? a.b[k] : b.b[k])
-LB(vpminuw, 8, r.w[k] = a.w[k] < b.w[k] ? a.w[k] : b.w[k]) LB(vpminud, 4, r.d[k] = a.d[k] < b.d[k] ? a.d[k] : b.d[k])
-LB(vpmaxsb, 16, r.sb[k] = a.sb[k] > b.sb[k] ? a.sb[k] : b.sb[k]) LB(vpmaxsw, 8, r.sw[k] = a.sw[k] > b.sw[k] ? a.sw[k] : b.sw[k])
-LB(vpmaxsd, 4, r.sd[k] = a.sd[k] > b.sd[k] ? a.sd[k] : b.sd[k]) LB(vpmaxub, 16, r.b[k] = a.b[k] > b.b[k] ? a.b[k] : b.b[k])
-LB(vpmaxuw, 8, r.w[k] = a.w[k] > b.w[k] ? a.w[k] : b.w[k]) LB(vpmaxud, 4, r.d[k] = a.d[k] > b.d[k] ? a.d[k] : b.d[k])
-LB(vpcmpeqb, 16, r.b[k] = a.b[k] == b.b[k] ? 0xff : 0) LB(vpcmpeqw, 8, r.w[k] = a.w[k] == b.w[k] ? 0xffff : 0)
+LBG(vpmaddubsw, 8, r.sw[k] = sat_s16(a.b[2 * k] * b.sb[2 * k] + a.b[2 * k + 1] * b.sb[2 * k + 1]))
+LBG(vpavgb, 16, r.b[k] = (a.b[k] + b.b[k] + 1) >> 1) LBG(vpavgw, 8, r.w[k] = (a.w[k] + b.w[k] + 1) >> 1)
+LBG(vpminsb, 16, r.sb[k] = a.sb[k] < b.sb[k] ? a.sb[k] : b.sb[k]) LBG(vpminsw, 8, r.sw[k] = a.sw[k] < b.sw[k] ? a.sw[k] : b.sw[k])
+LB(vpminsd, 4, r.sd[k] = a.sd[k] < b.sd[k] ? a.sd[k] : b.sd[k]) LBG(vpminub, 16, r.b[k] = a.b[k] < b.b[k] ? a.b[k] : b.b[k])
+LBG(vpminuw, 8, r.w[k] = a.w[k] < b.w[k] ? a.w[k] : b.w[k]) LB(vpminud, 4, r.d[k] = a.d[k] < b.d[k] ? a.d[k] : b.d[k])
+LBG(vpmaxsb, 16, r.sb[k] = a.sb[k] > b.sb[k] ? a.sb[k] : b.sb[k]) LBG(vpmaxsw, 8, r.sw[k] = a.sw[k] > b.sw[k] ? a.sw[k] : b.sw[k])
+LB(vpmaxsd, 4, r.sd[k] = a.sd[k] > b.sd[k] ? a.sd[k] : b.sd[k]) LBG(vpmaxub, 16, r.b[k] = a.b[k] > b.b[k] ? a.b[k] : b.b[k])
+LBG(vpmaxuw, 8, r.w[k] = a.w[k] > b.w[k] ? a.w[k] : b.w[k]) LB(vpmaxud, 4, r.d[k] = a.d[k] > b.d[k] ? a.d[k] : b.d[k])
+LBG(vpcmpeqb, 16, r.b[k] = a.b[k] == b.b[k] ? 0xff : 0) LBG(vpcmpeqw, 8, r.w[k] = a.w[k] == b.w[k] ? 0xffff : 0)
 LB(vpcmpeqd, 4, r.d[k] = a.d[k] == b.d[k] ? ~0u : 0) LB(vpcmpeqq, 2, r.q[k] = a.q[k] == b.q[k] ? ~0ull : 0)
-LB(vpcmpgtb, 16, r.b[k] = a.sb[k] > b.sb[k] ? 0xff : 0) LB(vpcmpgtw, 8, r.w[k] = a.sw[k] > b.sw[k] ? 0xffff : 0)
+LBG(vpcmpgtb, 16, r.b[k] = a.sb[k] > b.sb[k] ? 0xff : 0) LBG(vpcmpgtw, 8, r.w[k] = a.sw[k] > b.sw[k] ? 0xffff : 0)
 LB(vpcmpgtd, 4, r.d[k] = a.sd[k] > b.sd[k] ? ~0u : 0) LB(vpcmpgtq, 2, r.q[k] = a.sq[k] > b.sq[k] ? ~0ull : 0)
 LB(vpsignb, 16, r.sb[k] = b.sb[k] < 0 ? -a.sb[k] : b.sb[k] == 0 ? 0 : a.sb[k])
 LB(vpsignw, 8, r.sw[k] = b.sw[k] < 0 ? -a.sw[k] : b.sw[k] == 0 ? 0 : a.sw[k])
@@ -181,15 +193,16 @@ static inline X128 h_vphaddsw(X128 a, X128 b) { X128 r; LP(4) { r.sw[k] = sat_s1
 static inline X128 h_vphsubsw(X128 a, X128 b) { X128 r; LP(4) { r.sw[k] = sat_s16(a.sw[2 * k] - a.sw[2 * k + 1]); r.sw[k + 4] = sat_s16(b.sw[2 * k] - b.sw[2 * k + 1]); } return r; }
 
 /* Packs. */
-static inline X128 h_vpacksswb(X128 a, X128 b) { X128 r; LP(8) { r.sb[k] = sat_s8(a.sw[k]); r.sb[k + 8] = sat_s8(b.sw[k]); } return r; }
-static inline X128 h_vpackuswb(X128 a, X128 b) { X128 r; LP(8) { r.b[k] = sat_u8(a.sw[k]); r.b[k + 8] = sat_u8(b.sw[k]); } return r; }
+static inline X128 RT_GV(h_vpacksswb)(X128 a, X128 b) { X128 r; LP(8) { r.sb[k] = sat_s8(a.sw[k]); r.sb[k + 8] = sat_s8(b.sw[k]); } return r; }
+static inline X128 RT_GV(h_vpackuswb)(X128 a, X128 b) { X128 r; LP(8) { r.b[k] = sat_u8(a.sw[k]); r.b[k + 8] = sat_u8(b.sw[k]); } return r; }
 static inline X128 RT_NH(h_vpackssdw)(X128 a, X128 b) { X128 r; LP(4) { r.sw[k] = sat_s16(a.sd[k]); r.sw[k + 4] = sat_s16(b.sd[k]); } return r; }
 static inline X128 h_vpackusdw(X128 a, X128 b) { X128 r; LP(4) { r.w[k] = sat_u16(a.sd[k]); r.w[k + 4] = sat_u16(b.sd[k]); } return r; }
 
 /* Shifts: the count is the low qword of `cnt` (immediates are passed as a qword). */
 #define SHF(nm, L, W, N, e) static inline X128 h_##nm(X128 a, X128 cnt) { X128 r; u64 c = cnt.q[0]; LP(N) { e; } return r; }
-SHF(vpsllw, w, 16, 8, r.w[k] = c > 15 ? 0 : (u16)(a.w[k] << c)) SHF(vpsrlw, w, 16, 8, r.w[k] = c > 15 ? 0 : a.w[k] >> c)
-SHF(vpsraw, w, 16, 8, r.sw[k] = a.sw[k] >> (c > 15 ? 15 : c))
+#define SHFG(nm, L, W, N, e) static inline X128 RT_GV(h_##nm)(X128 a, X128 cnt) { X128 r; u64 c = cnt.q[0]; LP(N) { e; } return r; }
+SHFG(vpsllw, w, 16, 8, r.w[k] = c > 15 ? 0 : (u16)(a.w[k] << c)) SHFG(vpsrlw, w, 16, 8, r.w[k] = c > 15 ? 0 : a.w[k] >> c)
+SHFG(vpsraw, w, 16, 8, r.sw[k] = a.sw[k] >> (c > 15 ? 15 : c))
 SHF(vpslld, d, 32, 4, r.d[k] = c > 31 ? 0 : a.d[k] << c) SHF(vpsrld, d, 32, 4, r.d[k] = c > 31 ? 0 : a.d[k] >> c)
 SHF(vpsrad, d, 32, 4, r.sd[k] = a.sd[k] >> (c > 31 ? 31 : c))
 SHF(vpsllq, q, 64, 2, r.q[k] = c > 63 ? 0 : a.q[k] << c) SHF(vpsrlq, q, 64, 2, r.q[k] = c > 63 ? 0 : a.q[k] >> c)
@@ -208,7 +221,8 @@ static inline X128 h_vunpckhps(X128 a, X128 b) { X128 r; r.f[0] = a.f[2]; r.f[1]
 static inline X128 h_vunpcklpd(X128 a, X128 b) { X128 r; r.q[0] = a.q[0]; r.q[1] = b.q[0]; return r; }
 static inline X128 h_vunpckhpd(X128 a, X128 b) { X128 r; r.q[0] = a.q[1]; r.q[1] = b.q[1]; return r; }
 #define UNP(nm, L, N, off) static inline X128 h_##nm(X128 a, X128 b) { X128 r; LP(N / 2) { r.L[2 * k] = a.L[off + k]; r.L[2 * k + 1] = b.L[off + k]; } return r; }
-UNP(vpunpcklbw, b, 16, 0) UNP(vpunpckhbw, b, 16, 8) UNP(vpunpcklwd, w, 8, 0) UNP(vpunpckhwd, w, 8, 4)
+#define UNPG(nm, L, N, off) static inline X128 RT_GV(h_##nm)(X128 a, X128 b) { X128 r; LP(N / 2) { r.L[2 * k] = a.L[off + k]; r.L[2 * k + 1] = b.L[off + k]; } return r; }
+UNPG(vpunpcklbw, b, 16, 0) UNPG(vpunpckhbw, b, 16, 8) UNPG(vpunpcklwd, w, 8, 0) UNPG(vpunpckhwd, w, 8, 4)
 UNP(vpunpckldq, d, 4, 0) UNP(vpunpckhdq, d, 4, 2) UNP(vpunpcklqdq, q, 2, 0) UNP(vpunpckhqdq, q, 2, 1)
 static inline X128 h_vpshufd(X128 a, int m) { X128 r; LP(4) r.d[k] = a.d[(m >> (2 * k)) & 3]; return r; }
 static inline X128 h_vpshufhw(X128 a, int m) { X128 r = a; LP(4) r.w[4 + k] = a.w[4 + ((m >> (2 * k)) & 3)]; return r; }
@@ -501,6 +515,97 @@ static inline u32 h_pcmpstr(X128 a, X128 b, long long la, long long lb, int imm,
   if (!res) return n;
   return (imm & 0x40) ? 31 - __builtin_clz(res) : __builtin_ctz(res);
 }
+
+/* ---- integer helpers in clang's vector types (see RT_GV at the top) ----
+ * Each gives the bits of its scalar helper (<name>_scalar) for every input: element arithmetic is done on
+ * unsigned elements where it wraps, saturation and min/max with clang's elementwise builtins, widening products in
+ * 32-bit lanes (16-bit for vpmaddubsw, whose products fit), narrowing by clamping first. */
+#ifdef RT_GVEC
+typedef u8 gv_u8 __attribute__((ext_vector_type(16)));
+typedef s8 gv_s8 __attribute__((ext_vector_type(16)));
+typedef u16 gv_u16 __attribute__((ext_vector_type(8)));
+typedef s16 gv_s16 __attribute__((ext_vector_type(8)));
+typedef u16 gv_u16x16 __attribute__((ext_vector_type(16)));
+typedef s16 gv_s16x16 __attribute__((ext_vector_type(16)));
+typedef u32 gv_u32x8 __attribute__((ext_vector_type(8)));
+typedef s32 gv_s32x8 __attribute__((ext_vector_type(8)));
+typedef u8 gv_u8x8 __attribute__((ext_vector_type(8)));
+typedef s8 gv_s8x8 __attribute__((ext_vector_type(8)));
+#define GV_IO(T, nm) \
+  static inline __attribute__((always_inline)) T gv_in_##nm(X128 x) { T v; memcpy(&v, &x, 16); return v; } \
+  static inline __attribute__((always_inline)) X128 gv_out_##nm(T v) { X128 r; memcpy(&r, &v, 16); return r; }
+GV_IO(gv_u8, u8) GV_IO(gv_s8, s8) GV_IO(gv_u16, u16) GV_IO(gv_s16, s16)
+#define GVI static inline __attribute__((always_inline))
+/* r = a OP b on one element type. */
+#define GV2(nm, T, e) GVI X128 h_##nm(X128 x, X128 y) { gv_##T a = gv_in_##T(x), b = gv_in_##T(y); return gv_out_##T(e); }
+GV2(vpaddb, u8, a + b) GV2(vpaddw, u16, a + b) GV2(vpsubb, u8, a - b) GV2(vpsubw, u16, a - b)
+GV2(vpaddsb, s8, __builtin_elementwise_add_sat(a, b)) GV2(vpaddsw, s16, __builtin_elementwise_add_sat(a, b))
+GV2(vpaddusb, u8, __builtin_elementwise_add_sat(a, b)) GV2(vpaddusw, u16, __builtin_elementwise_add_sat(a, b))
+GV2(vpsubsb, s8, __builtin_elementwise_sub_sat(a, b)) GV2(vpsubsw, s16, __builtin_elementwise_sub_sat(a, b))
+GV2(vpsubusb, u8, __builtin_elementwise_sub_sat(a, b)) GV2(vpsubusw, u16, __builtin_elementwise_sub_sat(a, b))
+GV2(vpmullw, u16, a * b)
+GV2(vpminsb, s8, __builtin_elementwise_min(a, b)) GV2(vpminsw, s16, __builtin_elementwise_min(a, b))
+GV2(vpminub, u8, __builtin_elementwise_min(a, b)) GV2(vpminuw, u16, __builtin_elementwise_min(a, b))
+GV2(vpmaxsb, s8, __builtin_elementwise_max(a, b)) GV2(vpmaxsw, s16, __builtin_elementwise_max(a, b))
+GV2(vpmaxub, u8, __builtin_elementwise_max(a, b)) GV2(vpmaxuw, u16, __builtin_elementwise_max(a, b))
+/* Compares give -1 (all bits) or 0 in a signed element of the same width. */
+GV2(vpcmpeqb, u8, (gv_u8)(a == b)) GV2(vpcmpeqw, u16, (gv_u16)(a == b))
+GVI X128 h_vpcmpgtb(X128 x, X128 y) { gv_s8 a = gv_in_s8(x), b = gv_in_s8(y); return gv_out_s8((gv_s8)(a > b)); }
+GVI X128 h_vpcmpgtw(X128 x, X128 y) { gv_s16 a = gv_in_s16(x), b = gv_in_s16(y); return gv_out_s16((gv_s16)(a > b)); }
+/* High halves of 16 x 16 products, and the rounded scaled form; the 32-bit products cannot overflow. */
+GVI X128 h_vpmulhw(X128 x, X128 y) {
+  gv_s32x8 p = __builtin_convertvector(gv_in_s16(x), gv_s32x8) * __builtin_convertvector(gv_in_s16(y), gv_s32x8);
+  return gv_out_u16(__builtin_convertvector((gv_u32x8)(p >> 16), gv_u16));
+}
+GVI X128 h_vpmulhuw(X128 x, X128 y) {
+  gv_u32x8 p = __builtin_convertvector(gv_in_u16(x), gv_u32x8) * __builtin_convertvector(gv_in_u16(y), gv_u32x8);
+  return gv_out_u16(__builtin_convertvector(p >> 16, gv_u16));
+}
+GVI X128 h_vpmulhrsw(X128 x, X128 y) {
+  gv_s32x8 p = __builtin_convertvector(gv_in_s16(x), gv_s32x8) * __builtin_convertvector(gv_in_s16(y), gv_s32x8);
+  return gv_out_u16(__builtin_convertvector((gv_u32x8)(((p >> 14) + 1) >> 1), gv_u16));
+}
+/* Unsigned bytes times signed bytes: each product fits 16 bits, so the pair sum saturates as the scalar's. */
+GVI X128 h_vpmaddubsw(X128 x, X128 y) {
+  gv_s16x16 p = __builtin_convertvector(__builtin_convertvector(gv_in_u8(x), gv_u16x16), gv_s16x16) *
+                __builtin_convertvector(gv_in_s8(y), gv_s16x16);
+  gv_s16 ev = __builtin_shufflevector(p, p, 0, 2, 4, 6, 8, 10, 12, 14);
+  gv_s16 od = __builtin_shufflevector(p, p, 1, 3, 5, 7, 9, 11, 13, 15);
+  return gv_out_s16(__builtin_elementwise_add_sat(ev, od));
+}
+GVI X128 h_vpavgb(X128 x, X128 y) {
+  gv_u16x16 s = __builtin_convertvector(gv_in_u8(x), gv_u16x16) + __builtin_convertvector(gv_in_u8(y), gv_u16x16);
+  return gv_out_u8(__builtin_convertvector((s + 1) >> 1, gv_u8));
+}
+GVI X128 h_vpavgw(X128 x, X128 y) {
+  gv_u32x8 s = __builtin_convertvector(gv_in_u16(x), gv_u32x8) + __builtin_convertvector(gv_in_u16(y), gv_u32x8);
+  return gv_out_u16(__builtin_convertvector((s + 1) >> 1, gv_u16));
+}
+/* Packs: clamp to the narrow type's range, then narrow; a's half first. */
+GVI X128 h_vpacksswb(X128 x, X128 y) {
+  gv_s16 lo = (gv_s16)(-128), hi = (gv_s16)(127);
+  gv_s8x8 a = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(gv_in_s16(x), lo), hi), gv_s8x8);
+  gv_s8x8 b = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(gv_in_s16(y), lo), hi), gv_s8x8);
+  return gv_out_s8(__builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+}
+GVI X128 h_vpackuswb(X128 x, X128 y) {
+  gv_s16 lo = (gv_s16)(0), hi = (gv_s16)(255);
+  gv_u8x8 a = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(gv_in_s16(x), lo), hi), gv_u8x8);
+  gv_u8x8 b = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(gv_in_s16(y), lo), hi), gv_u8x8);
+  return gv_out_u8(__builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+}
+/* Interleaves of the low or high halves. */
+GV2(vpunpcklbw, u8, __builtin_shufflevector(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23))
+GV2(vpunpckhbw, u8, __builtin_shufflevector(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31))
+GV2(vpunpcklwd, u16, __builtin_shufflevector(a, b, 0, 8, 1, 9, 2, 10, 3, 11))
+GV2(vpunpckhwd, u16, __builtin_shufflevector(a, b, 4, 12, 5, 13, 6, 14, 7, 15))
+/* Word shifts by the low qword of cnt: a count past 15 gives 0 (logical) or the sign (arithmetic). */
+GVI X128 h_vpsllw(X128 x, X128 cnt) { u64 c = cnt.q[0]; return c > 15 ? xz() : gv_out_u16(gv_in_u16(x) << (u16)c); }
+GVI X128 h_vpsrlw(X128 x, X128 cnt) { u64 c = cnt.q[0]; return c > 15 ? xz() : gv_out_u16(gv_in_u16(x) >> (u16)c); }
+GVI X128 h_vpsraw(X128 x, X128 cnt) { u64 c = cnt.q[0]; return gv_out_s16(gv_in_s16(x) >> (s16)(c > 15 ? 15 : c)); }
+#undef GV2
+#undef GVI
+#endif
 
 /* ---- arm64 NEON fast paths: -DRT_NEON_HELPERS (on by default; BAREMETAL_LIFT_NEON_HELPERS=0 disables) ----
  * Each fast path gives the same bits as its scalar helper (<name>_scalar above) for every input, under the

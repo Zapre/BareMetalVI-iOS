@@ -265,6 +265,47 @@ only). The phone lift uses the GPU track's `crates/baremetal-metal/ios/phone-def
 `BAREMETAL_OUTPUT=1280x720`, `BAREMETAL_RENDER_SCALE=0.5`, and the title's own upscaler
 (`BAREMETAL_UPSCALER=6`, the script's default). They are recorded in `<lift>\.settings`.
 
+## Where the phone's CPU time goes: `check/metrickit_profile.py`
+
+When the app has used 90 s of CPU within a few minutes, iOS writes a `metrickit-diagnostics-*.json` with
+`cpuExceptionDiagnostics`: a sampled call tree of the whole process, which the app uploads beside its logs. The
+script names those samples:
+
+    python tools/lift-win/check/metrickit_profile.py "D:\port\bmvi-lift\dist-p2048-fence;<folder with BareMetal>" ^
+        <report.json> [<report.json> ...] [--pcs]
+
+The first argument holds `;`-separated folders. It finds each frame's binary by UUID among their Mach-O files (a dist
+folder of the lift, and the app's `BareMetal` taken from the .ipa of the same build), and names the frame after the
+nearest symbol: a lifted `_f_<rva>`, a runtime function or a host Rust function. It prints samples by binary, self and inclusive samples by function, and the callers of the top
+functions. `--pcs` also classes each leaf sample in a lifted image by the instruction at the pc: a barrier, an atomic, an
+acquire or release access, a plain load or store with its base register (`sp`, or the `Cpu` pointer), `yield` or other.
+`--self-test` builds a two-function dylib and a report for it. Keep its output with the logs, outside the repo.
+
+## Integer helpers in clang's vector types: `RT_GV`
+
+`rt_vec.h` writes 40 integer helpers with clang's target-independent vector types and builtins (adds and subtracts with and
+without saturation, `pmullw`, `pmulhw`, `pmulhuw`, `pmulhrsw`, `pmaddubsw`, `pavgb`/`w`, min/max, compares, packs to bytes, byte and
+word unpacks, word shifts). They compile to NEON on the phone and to SSE on this PC. The scalar loops took 27-112 arm64
+instructions each; these take 6-16. The scalar bodies stay as `<name>_scalar`. `-DRT_SCALAR_INT_HELPERS` keeps the
+scalar ones, and then a unit compiles to the objects it gave before (checked on bink's unit). `tests/vec_generic.rs`
+compares the two forms bit for bit, at -O2 and -O1, over edge and random inputs. `diff_vex` and `diff_forms` compare
+the lifted helpers with the CPU. A change to `rt_vec.h` changes `rt.h`, so the next `lift_win.py` run compiles every unit again.
+
+## Lifted `monitorx`/`mwaitx`, and a lift with them changed in one unit
+
+`monitorx` calls `rt_monitorx(rax)`, which records the 8-byte word there. `mwaitx` calls `rt_mwaitx(ecx, ebx)`, which
+parks until that word changes or its timer runs out. The timer is ebx rdtsc ticks (nanoseconds) when ecx bit 1 is
+set, and at most 1 ms. On the phone it parks in `os_sync_wait_on_address_with_timeout`; where that is missing it
+naps. The lifted unit declares both helpers itself, so `rt.h` does not change. The title has them in one function
+only, its wait for a GPU fence value (f_4fb0ad0), and only that unit compiles differently.
+`dist-aw-p2048-fence-mw` is `dist-aw-p2048-fence` with this change. It was built without `lift_win.py`, as follows:
+- The main image was lifted again into a scratch folder. All 281 other C files matched `lift-aw`'s.
+- As controls, the old unit compiled with the fence build's flags gave its object byte for byte, and the base
+  objects linked again gave the base image byte for byte.
+- The one new object was linked in. `librt.dylib` was rebuilt from `rt_host.c`, and the HEAD runtime linked the
+  same way gives the base's byte for byte. It adds two exports.
+- The other 16 dylibs are the base's.
+
 ## Differential tests on this PC
 
 `crates/baremetal-recomp/tests/win-compat/README.md`: the same snippets as on the Mac, with the real
