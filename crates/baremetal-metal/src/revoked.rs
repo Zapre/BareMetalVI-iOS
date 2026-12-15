@@ -97,6 +97,28 @@ pub(crate) fn failed(code: isize) {
     }
 }
 
+/// The GPU finished nothing for `quiet` with command buffer `serial` in flight for `age`, and
+/// Metal said nothing (`crate::stalled`): said once, and with `BAREMETAL_GPU_FAULT_STOPS` the GPU
+/// is stopped as for a hang error.
+pub(crate) fn stalled(serial: u64, age: std::time::Duration, quiet: std::time::Duration, label: Option<String>) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let what = label.unwrap_or_else(|| "its passes are named with BAREMETAL_TRACE_GPU_FAILS=1".to_string());
+    let stop = stops() && !REVOKED.swap(true, Ordering::AcqRel);
+    tracing::error!(
+        "metal: the GPU has stopped without an error from Metal: command buffer #{serial} has been in flight {:.0} s and no command buffer has finished for {:.0} s          (a group waiting at a barrier for a thread that left, or a pass that never ends): {what}. {}",
+        age.as_secs_f64(),
+        quiet.as_secs_f64(),
+        if stop {
+            "The host stops the GPU here, as for a hang error (BAREMETAL_GPU_FAULT_STOPS): nothing more is paid or committed, the title stops at its next wait, and the run is over."
+        } else {
+            "Nothing behind it will run."
+        }
+    );
+}
+
 /// `BAREMETAL_GPU_REVOKED_PAYS=1`: pay on, as before.
 fn pays() -> bool {
     static PAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -4079,6 +4079,7 @@ fn notify_completion() {
 
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
 fn landed(serial: u64, queue: usize, failed: bool) {
+    crate::stalled::landed();
     flights().retain(|f| f.serial != serial);
     if let Some(pipes) = CB_PIPES.lock().unwrap_or_else(|e| e.into_inner()).remove(&serial)
         && failed
@@ -4131,6 +4132,14 @@ pub fn recover_lost() -> usize {
 /// pays only those behind a failure. One paid on age that the GPU was only slow on still runs,
 /// after the title saw it done (`crate::late_work`).
 fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: Option<std::time::Duration>) -> usize {
+    // A GPU that stopped without a word from Metal is stopped as after a hang error, and what it
+    // never ran is not paid (`crate::stalled`).
+    let oldest = flights().iter().map(|f| (f.serial, f.since.elapsed())).max_by_key(|f| f.1);
+    if crate::revoked::holds()
+        || crate::stalled::check(oldest, |serial| IN_FLIGHT.lock().ok()?.get(&serial).map(|(_, d)| d.clone()))
+    {
+        return 0;
+    }
     let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lost: Vec<Flight> = {
         let mut flying = flights();

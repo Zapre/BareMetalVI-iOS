@@ -692,6 +692,8 @@ super::switches! {
         "On a queue without residency sets, the title's value writes wait for the queue's earlier work, as on the console";
     QUEUE_DONE_WAITS: Bool = "off", Metal, Experimental, Number,
         "Without residency sets, a command buffer waits on the GPU for the one before it before its signals and value writes";
+    GPU_STALL_S: Int = "45", Metal, Experimental, Value,
+        "Seconds with nothing finished and a command buffer that long in flight before the GPU counts as stopped; 0: never";
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,
         "Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,

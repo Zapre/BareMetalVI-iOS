@@ -46,6 +46,8 @@ pub mod revoked;
 pub mod late_work;
 #[cfg(target_vendor = "apple")]
 mod fill_order;
+#[cfg(target_vendor = "apple")]
+mod stalled;
 mod split_trace;
 // The test files name this crate as cargo's test executables do.
 #[cfg(all(target_vendor = "apple", feature = "selftest"))]
