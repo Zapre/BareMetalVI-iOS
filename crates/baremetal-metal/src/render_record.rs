@@ -609,6 +609,51 @@ fn write_records(records: &Path, dxil_dir: &Path, rx: std::sync::mpsc::Receiver<
     }
 }
 
+/// What a records file holds (`examples/render_records.rs`, for a phone's file pulled to a PC).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub records: usize,
+    /// Records whose description reads back whole, its stages all in the store.
+    pub whole: usize,
+    pub mesh: usize,
+    pub with_pixel: usize,
+    /// Distinct stages named, and those of them missing from the store.
+    pub stages: usize,
+    pub stages_missing: usize,
+    pub dxil_bytes: u64,
+    /// Bytes past the last whole record (an unfinished write the recorder will cut off).
+    pub cut_bytes: usize,
+}
+
+/// Summarizes records file `file`, its DXIL in `dxil_dir`.
+pub fn summarize(file: &[u8], dxil_dir: &Path) -> Summary {
+    let (records, whole_len) = parse(file);
+    let mut sum = Summary { records: records.len(), cut_bytes: file.len().saturating_sub(whole_len.max(MAGIC.len())), ..Summary::default() };
+    let mut seen: std::collections::HashMap<Hash, bool> = std::collections::HashMap::new();
+    for (_, desc) in records {
+        let named = std::cell::RefCell::new(Vec::new());
+        let rec = decode(desc, &|h| {
+            named.borrow_mut().push(*h);
+            load(dxil_dir, h)
+        });
+        for h in named.into_inner() {
+            if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(h) {
+                let len = std::fs::metadata(dxil_dir.join(hex(&h))).map(|m| m.len()).ok();
+                sum.dxil_bytes += len.unwrap_or(0);
+                e.insert(len.is_some());
+            }
+        }
+        if let Some(rec) = rec {
+            sum.whole += 1;
+            sum.mesh += usize::from(rec.mesh.is_some());
+            sum.with_pixel += usize::from(rec.ps.is_some());
+        }
+    }
+    sum.stages = seen.len();
+    sum.stages_missing = seen.values().filter(|&&there| !there).count();
+    sum
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -807,5 +852,29 @@ pub(crate) mod tests {
         assert_eq!(round::<Compare>(), 8);
         assert_eq!(round::<Cull>(), 4);
         assert_eq!(round::<StencilOp>(), 8);
+    }
+
+    #[test]
+    fn a_summary_counts_whole_records_and_missing_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = case();
+        let d = full(&c);
+        let mut store: HashMap<Hash, Vec<u8>> = HashMap::new();
+        let bytes = encode(&d, &mut |h, b| drop(store.insert(*h, b.to_vec())));
+        let plain_bytes = encode(&plain(&c), &mut |_, _| ());
+        let mut file = MAGIC.to_vec();
+        file.extend(record_bytes(&[1; 32], &bytes));
+        file.extend(record_bytes(&[2; 32], &plain_bytes));
+        file.extend([7, 7]);
+        // Every stage but the amplification stage is stored.
+        for (h, b) in &store {
+            if b != &c.amp {
+                std::fs::write(dir.path().join(hex(h)), b).unwrap();
+            }
+        }
+        let sum = summarize(&file, dir.path());
+        assert_eq!((sum.records, sum.whole, sum.mesh, sum.with_pixel), (2, 1, 0, 0), "the mesh record misses a stage");
+        assert_eq!((sum.stages, sum.stages_missing, sum.cut_bytes), (4, 1, 2), "vs, ps, mesh read before the missing one");
+        assert_eq!(sum.dxil_bytes, (c.vs.len() + c.ps.len() + c.mesh.len()) as u64);
     }
 }
