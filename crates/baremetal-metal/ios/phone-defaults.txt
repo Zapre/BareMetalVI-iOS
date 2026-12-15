@@ -19,12 +19,14 @@ BAREMETAL_CONSOLE_PIPELINES=0
 BAREMETAL_OUTPUT=1280x720
 BAREMETAL_RENDER_SCALE=0.5
 
-# Host texture copies: evict the least recently used past this many MiB, and drop the top two
-# mip levels of large sampled textures (level 0 from 1024 a side, level 1 too from 4096).
-# The budget starts low on purpose: under another host layer on a PC the start screen already
-# held 4.6 to 5.5 GB resident plus 1.9 GB of GPU memory, and on a phone both count against one
-# limit of about 6,655 MB. Raise it once the memory trace of a device run shows room.
-BAREMETAL_METAL_TEXTURE_BUDGET_MB=512
+# Host texture copies: past this many MiB, copies nothing shows are given up, then textures heap
+# entries show are made again as their mip tails (256 texels a side at most), least recently named
+# first; giving a shown texture up whole and clearing its entries (BAREMETAL_COLD_HEAP_EVICT) is
+# the last resort. The top two mip levels of large sampled textures are left off throughout
+# (level 0 from 1024 a side, level 1 too from 4096). The budget also comes down by what wired
+# memory is past BAREMETAL_TEXTURE_WIRED_CEILING_MB (8192 on a phone unless set). Runs 2314
+# (texture copies 1.81 GB, 8.6 GB wired) held; run 2358 (2.3 GB, 9.2 GB wired) ran out of memory.
+BAREMETAL_METAL_TEXTURE_BUDGET_MB=1792
 BAREMETAL_TEXTURE_DROP_TOP_MIP=2
 BAREMETAL_COLD_HEAP_EVICT=1
 

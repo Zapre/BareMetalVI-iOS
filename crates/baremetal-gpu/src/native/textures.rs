@@ -54,6 +54,7 @@ mod memory_trace;
 mod pressure;
 #[cfg(target_vendor = "apple")]
 pub(super) mod names;
+mod shrink;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -3613,44 +3614,53 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 continue;
             };
-            let Ok(new_tex) = self.host.texture(&new_desc) else {
+            if self.replace_levels(key, new_dropped, &new_desc, floor).is_none() {
                 continue;
-            };
-            let new_host_bytes = match self.host.backend.texture_bytes(&new_tex) {
-                0 => host_texture_bytes(&new_desc),
-                b => b,
-            };
-            if let Some(t) = self.textures.get_mut(&key) {
-                let old_host_bytes = t.host_bytes;
-                t.texture = new_tex.clone();
-                t.dropped = new_dropped;
-                t.host_bytes = new_host_bytes;
-                self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
-                t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                #[cfg(target_vendor = "apple")]
-                { t.write_watch = Default::default(); }
-                (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
-                (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
-                t.partial = new_dropped > floor;
-                #[cfg(target_vendor = "apple")]
-                t.target_views.clear();
-            }
-            self.hot_keys.retain(|&k| k != key);
-            self.blank_keys.retain(|&k| k != key);
-            watch(|w| w.released(key));
-            self.unloaded.insert(key);
-            let mut keys = vec![key];
-            keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
-            keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
-            for k in keys {
-                self.host.register_texture(k, &new_tex);
-                self.host.set_dropped_levels(k, new_dropped, new_desc.mips);
-                self.host.remirror_shown(k);
             }
             if new_dropped <= floor {
                 self.trimmed.remove(&key);
             }
         }
+    }
+
+    /// Replaces the host copy of title texture `key` with a new one of `desc`, its top `dropped`
+    /// levels left off (`floor`: those [`TextureInfo::dropped_levels`] leaves off anyway), to be
+    /// filled from title memory at the next sync; the copies and shares of it and every heap
+    /// entry that shows any of them take the new one. Its old and new host bytes; `None` when
+    /// Metal makes no texture (the old copy stays).
+    pub(super) fn replace_levels(&mut self, key: usize, dropped: usize, desc: &TextureDesc, floor: usize) -> Option<(u64, u64)> {
+        let new_tex = self.host.texture(desc).ok()?;
+        let new_host_bytes = match self.host.backend.texture_bytes(&new_tex) {
+            0 => host_texture_bytes(desc),
+            b => b,
+        };
+        let t = self.textures.get_mut(&key)?;
+        let old_host_bytes = t.host_bytes;
+        t.texture = new_tex.clone();
+        t.dropped = dropped;
+        t.host_bytes = new_host_bytes;
+        self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
+        t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_vendor = "apple")]
+        { t.write_watch = Default::default(); }
+        (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
+        (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
+        t.partial = dropped > floor;
+        #[cfg(target_vendor = "apple")]
+        t.target_views.clear();
+        self.hot_keys.retain(|&k| k != key);
+        self.blank_keys.retain(|&k| k != key);
+        watch(|w| w.released(key));
+        self.unloaded.insert(key);
+        let mut keys = vec![key];
+        keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
+        keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
+        for k in keys {
+            self.host.register_texture(k, &new_tex);
+            self.host.set_dropped_levels(k, dropped, desc.mips);
+            self.host.remirror_shown(k);
+        }
+        Some((old_host_bytes, new_host_bytes))
     }
 
     fn begin_sync(&mut self) -> FastSet<usize> {
@@ -5178,6 +5188,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if self.host.is_evicted(key) {
                 self.realize(key);
             }
+            if !self.shrunk.is_empty() {
+                let owner = self.owner_of(key);
+                self.restore_shrunk(self.sharing_object(owner).unwrap_or(owner));
+            }
         }
     }
 
@@ -5235,8 +5249,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
-        let over = self.budget.live.saturating_sub(self.budget.limit);
-        let check = self.budget.limit > 0 && over > 0 && serial >= self.budget.next_check;
+        self.trace_shrink();
+        // The budget set, less what wired memory is past its ceiling (`shrink.rs`).
+        let limit = self.budget_limit();
+        let over = self.budget.live.saturating_sub(limit);
+        let check = limit > 0 && over > 0 && serial >= self.budget.next_check;
+        if over == 0 {
+            self.restore_with_room();
+        }
         if !check && !trace {
             return;
         }
@@ -5245,7 +5265,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // default because compute dispatches or missed bindless reads can sample an unchanged
         // heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
-        let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
+        let (mut candidates, mut cold_heap, mut shrinkable, mut shown) = (Vec::new(), Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
         for key in keys {
             let t = &self.textures[&key];
@@ -5256,19 +5276,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else if self.evictable(key, t) {
                 candidates.push((key, t.host_bytes, t.used));
             } else if self.host.texture_in_use(key) {
+                // A shown texture's `used` moves only when a draw the scan sees or a submission's
+                // tables name it: the order in which shown textures are shrunk.
                 shown += t.host_bytes;
-                if self.cold_heap_evict {
-                    if self.holds_only_memory(key, t)
-                        && Rc::strong_count(&t.texture) <= 2
-                        && !self.heap_read_lately(key)
-                        && self.retired_epoch > 0
-                        && t.last_named_epoch < self.retired_epoch
-                        && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
-                    {
-                        cold_heap.push((key, t.host_bytes, t.used));
-                    }
-                } else {
-                    self.textures.get_mut(&key).expect("listed").used = serial;
+                if self.shrinkable(key, COLD_HEAP_IDLE) {
+                    shrinkable.push((key, t.host_bytes, t.used));
+                }
+                if self.cold_heap_evict
+                    && self.holds_only_memory(key, t)
+                    && Rc::strong_count(&t.texture) <= 2
+                    && !self.heap_read_lately(key)
+                    && self.retired_epoch > 0
+                    && t.last_named_epoch < self.retired_epoch
+                    && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
+                {
+                    cold_heap.push((key, t.host_bytes, t.used));
                 }
             }
         }
@@ -5276,20 +5298,40 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if check {
             // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
             // right at the budget boundary.
-            let low_water = self.budget.limit * 9 / 10;
+            let low_water = limit * 9 / 10;
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
             let freed_unshown: u64 = to_evict
                 .iter()
                 .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
                 .sum();
-            if freed_unshown < target_free && !cold_heap.is_empty() {
-                to_evict.extend(choose_evictions(cold_heap, target_free - freed_unshown));
+            // Then shown textures, as their mip tails (`shrink.rs`), and only past that, as the
+            // last resort, shown textures whole with their entries cleared.
+            let shrunk_before = (freed_unshown < target_free && !cold_heap.is_empty()).then(|| self.shrunk.clone());
+            let shrunk = if freed_unshown < target_free {
+                self.shrink_to(shrinkable, target_free - freed_unshown)
+            } else {
+                0
+            };
+            let freed = freed_unshown + shrunk;
+            if freed < target_free && !cold_heap.is_empty() {
+                // Not one shrunk at this check: its tail is counted as freed already.
+                let before = shrunk_before.unwrap_or_default();
+                cold_heap.retain(|&(key, _, _)| {
+                    self.textures.contains_key(&key) && (!self.shrunk.contains(&key) || before.contains(&key))
+                });
+                let last = choose_evictions(cold_heap, target_free - freed);
+                let bytes: u64 = last.iter().filter_map(|k| self.textures.get(k).map(|t| t.host_bytes)).sum();
+                if !last.is_empty() {
+                    self.note_cleared(last.len() as u64, bytes, target_free - freed);
+                }
+                to_evict.extend(last);
             }
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
                 let bytes = t.host_bytes;
                 let info = t.info.clone();
+                self.shrunk.remove(&key);
                 self.host.evict_texture(key);
                 self.texture_released(key);
                 // Made again when a view names it next ([`Self::realize`]).
@@ -5505,3 +5547,7 @@ mod offlock_probe_tests;
 #[cfg(all(test, target_vendor = "apple"))]
 #[path = "textures_barrier_ownership_tests.rs"]
 mod barrier_ownership_tests;
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[path = "textures_shrink_tests.rs"]
+mod shrink_tests;

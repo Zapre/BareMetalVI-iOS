@@ -3016,6 +3016,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let stamp = self.sync_serial.saturating_add(1);
             self.heap_read.insert(owner, stamp);
             self.heap_read.insert(key, stamp);
+            // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
+            self.restore_shrunk(owner);
             let serial = self.budget.serial.saturating_add(1);
             let mut queue_upload = false;
             if let Some(t) = self.textures.get_mut(&owner) {
@@ -3232,6 +3234,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let stamp = self.sync_serial.saturating_add(1);
                 self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
+                // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
+                self.restore_shrunk(owner);
                 let serial = self.budget.serial.saturating_add(1);
                 let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {
@@ -3361,6 +3365,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let stamp = self.sync_serial.saturating_add(1);
                 self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
+                // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
+                self.restore_shrunk(owner);
                 let serial = self.budget.serial.saturating_add(1);
                 let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {

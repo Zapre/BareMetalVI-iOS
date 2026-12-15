@@ -31,12 +31,24 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             copies += 1;
             bytes += host;
         }
+        // Textures heap entries show, idle or not, as their mip tails (`shrink.rs`): their entries
+        // keep showing a texture. Those a draw or table names are made whole again then.
+        let shown: Vec<(usize, u64, u64)> = self
+            .textures
+            .iter()
+            .filter(|&(&k, _)| self.host.texture_in_use(k) && self.shrinkable(k, 0))
+            .map(|(&k, t)| (k, t.host_bytes, t.used))
+            .collect();
+        let before = self.shrunk.len();
+        let shrunk_bytes = self.shrink_to(shown, u64::MAX);
+        let shrunk = self.shrunk.len().saturating_sub(before);
         let (wraps, wrap_bytes) = self.host.trim_under_pressure();
         tracing::warn!(
-            "memory pressure ({} warnings from the system, {} command buffers the GPU had no memory for): gave up {copies} texture copies ({} MiB) and {wraps} wraps of title pages ({} MiB); {} MiB of copies stay (targets, depth, GPU-written, shown or named)",
+            "memory pressure ({} warnings from the system, {} command buffers the GPU had no memory for): gave up {copies} texture copies ({} MiB), shrank {shrunk} shown textures to their mip tails ({} MiB) and gave up {wraps} wraps of title pages ({} MiB); {} MiB of copies stay (targets, depth, GPU-written, shown or named)",
             pressure.warnings,
             pressure.gpu_failures,
             bytes >> 20,
+            shrunk_bytes >> 20,
             wrap_bytes >> 20,
             self.budget.live >> 20,
         );

@@ -377,7 +377,8 @@ fn keep_to_budget_evicts_cold_heap_textures_after_retired_epoch() {
     t.textures.get_mut(&1).unwrap().last_named_epoch = 4;
 
     // By default (`cold_heap_evict == false`), a shown-but-never-named heap texture survives
-    // `keep_to_budget` and refreshes `used` so compute dispatches / missed bindless reads stay safe.
+    // `keep_to_budget` (one level: no mip tail to shrink it to either). Its `used` moves only when
+    // a draw or table names it, the order the budget shrinks shown textures in (`shrink.rs`).
     t.budget.serial = 200;
     t.budget.next_check = 0;
     t.keep_to_budget();
@@ -385,9 +386,10 @@ fn keep_to_budget_evicts_cold_heap_textures_after_retired_epoch() {
         t.textures.contains_key(&1),
         "shown texture survives when cold_heap_evict is off"
     );
-    assert_eq!(t.textures[&1].used, 201);
+    assert_eq!(t.textures[&1].used, 0, "not refreshed for being shown");
 
     // Under `cold_heap_evict = true`, not yet idle for 128 submissions: stays.
+    t.textures.get_mut(&1).unwrap().used = 201;
     t.cold_heap_evict = true;
     t.budget.serial = 210;
     t.budget.next_check = 0;

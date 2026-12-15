@@ -348,6 +348,8 @@ super::switches! {
         "1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion";
     METAL_TEXTURE_BUDGET_MB: Int = "unset", Gpu, Experimental, Value,
         "MiB of host texture copies to keep before evicting the least recently used; unset, 0 or not a number: no limit";
+    TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
+        "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,

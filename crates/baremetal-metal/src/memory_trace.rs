@@ -162,7 +162,8 @@ fn host_pages() -> Option<(libc::mach_port_t, u64)> {
     })
 }
 
-fn wired_mib() -> Option<u64> {
+/// The system's wired memory, MiB (`host_statistics64`).
+pub fn wired_mib() -> Option<u64> {
     let (host, page_bytes) = host_pages()?;
     let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;

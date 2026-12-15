@@ -444,6 +444,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) trimmed: HashSet<usize>,
     pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
+    /// Textures heap entries show that the budget made again as their mip tails (`shrink.rs`).
+    pub(super) shrunk: HashSet<usize>,
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
     /// memory-only textures still shown by descriptor heap entries once idle and retired.
     pub(super) cold_heap_evict: bool,
@@ -630,6 +632,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
+            shrunk: Default::default(),
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             gpu_epoch: 0,
             retired_epoch: 0,
