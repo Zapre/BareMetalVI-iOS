@@ -224,15 +224,38 @@ pub(crate) fn bytes_text(bytes: &[u8], dwords: usize) -> String {
         let sum: u64 = words.iter().map(|&w| u64::from(w)).sum();
         let nonzero = words.iter().filter(|&&w| w != 0).count();
         text.push_str(&format!(" | {} dwords: sum {sum}, {nonzero} not 0", words.len()));
+        if words.len() >= 32 {
+            let parts: Vec<String> = profile(&words).iter().map(u64::to_string).collect();
+            text.push_str(&format!(", in 16 parts [{}]", parts.join(" ")));
+        }
     }
     text
 }
 
-/// Per pipeline and entry, the hash of the bytes last said and when.
-type LastBytes = std::collections::HashMap<(String, String), (u64, std::time::Instant)>;
+/// The sums of 16 equal runs of `words` (the last takes what is left): where a histogram's
+/// counts lie.
+fn profile(words: &[u32]) -> [u64; 16] {
+    let mut parts = [0u64; 16];
+    let run = words.len().div_ceil(16).max(1);
+    for (i, &w) in words.iter().enumerate() {
+        parts[(i / run).min(15)] += u64::from(w);
+    }
+    parts
+}
+
+/// Whether a buffer's bytes are said again: changed and a second since its last line, or ten
+/// seconds since it at all (a value that stays put is still seen to).
+fn due(last: Option<(u64, std::time::Duration)>, hash: u64) -> bool {
+    last.is_none_or(|(h, since)| (h != hash && since >= std::time::Duration::from_secs(1)) || since >= std::time::Duration::from_secs(10))
+}
+
+/// Per pipeline and buffer address, the hash of the bytes last said and when.
+type LastBytes = std::collections::HashMap<(String, u64), (u64, std::time::Instant)>;
 
 /// A line of what the buffer at `addr` (`size` bytes) holds now, for `pipeline`'s `what`, when it
-/// differs from the last line of that entry and that line is a second old.
+/// is [`due`]. By address, not by entry: a title that writes its descriptors anew each frame names
+/// the same buffer under another entry every frame, and lines by entry spent the trace's lines in
+/// a few frames.
 fn said_bytes(pipeline: &str, what: &str, addr: u64, size: u32, dwords: usize) {
     static N: AtomicU64 = AtomicU64::new(0);
     static LAST: std::sync::Mutex<Option<LastBytes>> = std::sync::Mutex::new(None);
@@ -252,10 +275,8 @@ fn said_bytes(pipeline: &str, what: &str, addr: u64, size: u32, dwords: usize) {
     };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let last = last.get_or_insert_with(Default::default);
-    let key = (pipeline.to_string(), what.to_string());
-    if let Some(&(h, at)) = last.get(&key)
-        && (h == hash || at.elapsed() < std::time::Duration::from_secs(1))
-    {
+    let key = (pipeline.to_string(), addr);
+    if !due(last.get(&key).map(|&(h, at)| (h, at.elapsed())), hash) {
         return;
     }
     last.insert(key, (hash, std::time::Instant::now()));
@@ -314,6 +335,20 @@ mod tests {
             "1=0x3f800000 0.5=0x3f000000 | 4 dwords: sum 2181038087, 3 not 0",
             "a histogram's total and how many bins hold anything"
         );
+        let histogram: Vec<u8> = (0..256u32).flat_map(|i| u32::from(i >= 240).to_le_bytes()).collect();
+        assert!(bytes_text(&histogram, 2).ends_with("| 256 dwords: sum 16, 16 not 0, in 16 parts [0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16]"));
+    }
+
+    #[test]
+    fn a_buffer_is_said_again_when_it_changed_a_second_on_or_ten_seconds_on() {
+        let s = std::time::Duration::from_secs;
+        assert!(due(None, 1));
+        assert!(!due(Some((1, s(5))), 1), "unchanged");
+        assert!(due(Some((1, s(10))), 1), "unchanged, but ten seconds on");
+        assert!(!due(Some((1, std::time::Duration::from_millis(500))), 2), "changed within a second");
+        assert!(due(Some((1, s(1))), 2));
+        assert_eq!(profile(&[1; 17])[..2], [2, 2], "runs of two");
+        assert_eq!(profile(&[1; 17])[8], 1, "the last takes what is left");
     }
 
     #[test]
