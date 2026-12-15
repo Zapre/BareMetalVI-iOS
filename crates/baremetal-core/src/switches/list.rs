@@ -163,6 +163,8 @@ super::switches! {
         "1 to 600 (once seconds): a job the job runner calls through 0x100000000 is skipped and reported; the run goes on";
     WATCH_CHANGES: List = "unset", Hle, Diagnostic, Value,
         "Comma list <address|image+offset>:<len>[:<first N>]: read every 1 ms, each change logged with the threads that ran";
+    WATCH_HALVES: List = "unset", Hle, Diagnostic, Value,
+        "Comma list image or <address|image+offset>:<len>, each [@<MiB/s>]: pointers whose low half became 0 logged";
     WATCH_HANDLE: Int = "unset", Hle, Diagnostic, Value,
         "Hex handle (0x optional) whose waits and releases are logged with the caller chain; 0 or junk is none", requires TRACE_HANDLES;
     WATCH_IMAGE_POINTERS: Int = "off", Hle, Diagnostic, Value,

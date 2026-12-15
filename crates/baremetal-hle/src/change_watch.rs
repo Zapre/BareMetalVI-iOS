@@ -1,7 +1,7 @@
 //! A change sampler for title memory, by reads only: chosen ranges are read every `TICK` and each change is
 //! logged with the threads that ran just before it (`BAREMETAL_WATCH_CHANGES`), and chosen spans are scanned at
 //! a set rate for 32-byte records of the signature that kept turning up over live objects
-//! (`BAREMETAL_WATCH_RECORDS`).
+//! (`BAREMETAL_WATCH_RECORDS`), or for pointers whose low half became 0 (`BAREMETAL_WATCH_HALVES`).
 //!
 //! Why. Phone runs ended on title objects (a job, an object behind a vtable call, another in run 3 of build
 //! 202612151500) whose memory held records of one kind: a qword 0x0000000100000000, then a qword whose low half
@@ -18,6 +18,15 @@
 //! in MiB/s, resident pages only (`mincore`), with the same kernel copy. The first look at a page notes the
 //! records already there; a record that turns up in a page looked at before is logged with its neighbours, and
 //! its 96 bytes become a fixed range (up to `MOST_PROMOTED`), so later changes to it are logged with threads.
+//!
+//! The low-half scan reads the main image's writable sections (`image`) or a range, resident pages only, in
+//! mapped regions only (a range may span gaps, as 0x7000000000:0x1000000000 for every heap). It notes per page
+//! which qwords hold a pointer: a high half of the image's (1) or a heap's (0x70 to 0x7f) and a low half that is
+//! not 0. A qword that held one and reads the same kind of high half with a low half of 0 at the next read of
+//! its page is logged with its neighbours, how many in that page at once (a loop or a shader clearing a field
+//! of each element of an array zeroes several at a stride), and its 64 bytes become a 1 ms range. Build
+//! 202612151609 died on a pointer that read 0x7800000000; 0206's image-pointer watch saw image words go from
+//! 0x1_4xxxxxxx to 0x1_00000000 at strides of 0x3e0 and 0x760 within 100 ms.
 //!
 //! Limits. A change is seen once per `TICK`; several stores in one tick are one change, and a value that changes
 //! and changes back between two reads is not seen. The threads named are those that ran in a window of up to
@@ -242,6 +251,133 @@ impl Records {
     /// Records held now, as last looked at.
     pub fn count(&self) -> u64 {
         self.held.iter().map(|w| u64::from(w.count_ones())).sum()
+    }
+}
+
+/// Bytes a low-half scan may cover at most, and pages it notes at most: a bit per qword, so 2 GiB of resident
+/// 16 KiB pages cost about 40 MB with the map's own bytes; pages past it are counted, not read.
+pub const MOST_HALF_SPAN: u64 = 64 << 30;
+pub const MOST_HALF_PAGES: usize = 1 << 17;
+/// Pointers that lost their low half logged at most, for all spans together.
+pub const MOST_HALVES: u32 = 512;
+
+/// What a low-half scan covers: the main image's writable sections, or a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    Image,
+    Range(Place, u64),
+}
+
+/// A low-half scan: `image[@<MiB/s>]` or `<place>:<len>[@<MiB/s>]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HalfSpan {
+    pub cover: Cover,
+    pub rate: u64,
+}
+
+/// `BAREMETAL_WATCH_HALVES`: spans separated by commas; unset, empty, `0` or `off` is none.
+pub fn parse_halves(raw: Option<&str>) -> Result<Vec<HalfSpan>, String> {
+    let Some(raw) = off(raw) else {
+        return Ok(Vec::new());
+    };
+    let spans = raw
+        .split(',')
+        .map(|item| {
+            let (what, rate) = item.split_once('@').unwrap_or((item, ""));
+            let rate = if rate.trim().is_empty() {
+                RATE_DEFAULT
+            } else {
+                number(rate)
+                    .filter(|r| (RATE_BOUNDS.0..=RATE_BOUNDS.1).contains(r))
+                    .ok_or_else(|| {
+                        format!("{item}: MiB/s from {} to {}", RATE_BOUNDS.0, RATE_BOUNDS.1)
+                    })?
+            };
+            let cover = if what.trim() == "image" {
+                Cover::Image
+            } else {
+                let (place, len) = what.split_once(':').ok_or_else(|| {
+                    format!("{item}: image or <address>:<len>, then [@<MiB per s>]")
+                })?;
+                let len = number(len)
+                    .filter(|l| (8..=MOST_HALF_SPAN).contains(l))
+                    .ok_or_else(|| format!("{item}: a length from 8 to {MOST_HALF_SPAN:#x}"))?;
+                Cover::Range(Place::parse(place)?, len)
+            };
+            Ok(HalfSpan { cover, rate })
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| format!("BAREMETAL_WATCH_HALVES: {e}"))?;
+    if spans.len() > MOST_SPANS {
+        return Err(format!(
+            "BAREMETAL_WATCH_HALVES: {MOST_SPANS} spans at most"
+        ));
+    }
+    Ok(spans)
+}
+
+/// Whether `high` is the high half of an address the title's pointers hold: the image's (`image_high`) or a
+/// heap's (0x70 to 0x7f).
+pub fn address_high(high: u32, image_high: u32) -> bool {
+    high == image_high || (0x70..=0x7f).contains(&high)
+}
+
+/// The qwords of pages, as last read: which held a pointer (an address high half and a low half not 0).
+pub struct Halves {
+    pages: std::collections::HashMap<u64, Vec<u64>>,
+    image_high: u32,
+    /// Pages not noted because `MOST_HALF_PAGES` were.
+    pub full: u64,
+}
+
+impl Halves {
+    pub fn new(image_high: u32) -> Halves {
+        Halves {
+            pages: std::collections::HashMap::new(),
+            image_high,
+            full: 0,
+        }
+    }
+
+    /// One look at the page at `at`, its contents `words`: the indices of the qwords that held a pointer at the
+    /// look before and now hold the same kind of high half with a low half of 0. The first look at a page notes
+    /// what is there and reports nothing.
+    pub fn look(&mut self, at: u64, words: &[u64]) -> Vec<usize> {
+        let image_high = self.image_high;
+        let high = |v: u64| address_high((v >> 32) as u32, image_high);
+        let pointer = |v: u64| v as u32 != 0 && high(v);
+        let mut lost = Vec::new();
+        let Some(bits) = self.pages.get_mut(&at) else {
+            if self.pages.len() >= MOST_HALF_PAGES {
+                self.full += 1;
+                return lost;
+            }
+            let mut bits = vec![0u64; words.len().div_ceil(64)];
+            for (i, &v) in words.iter().enumerate() {
+                if pointer(v) {
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+            }
+            self.pages.insert(at, bits);
+            return lost;
+        };
+        for (i, &v) in words.iter().enumerate() {
+            let was = bits[i / 64] >> (i % 64) & 1 == 1;
+            if was && v as u32 == 0 && high(v) {
+                lost.push(i);
+            }
+            if pointer(v) {
+                bits[i / 64] |= 1 << (i % 64);
+            } else {
+                bits[i / 64] &= !(1 << (i % 64));
+            }
+        }
+        lost
+    }
+
+    /// Pages noted.
+    pub fn pages(&self) -> usize {
+        self.pages.len()
     }
 }
 
@@ -617,6 +753,154 @@ mod sys {
     }
 
     static PROMOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// Pointers that lost their low half, for all spans.
+    static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Pieces of memory: address and length.
+    type Pieces = Vec<(u64, u64)>;
+
+    /// The main image's base, size and writable sections, from its headers.
+    fn image_layout() -> Option<(u64, u64, Pieces)> {
+        let base = crate::runtime::main_image()?;
+        // SAFETY: the mapped image's headers.
+        let read32 = |off: u32| unsafe { ((base + off as usize) as *const u32).read_unaligned() };
+        let (size, sections) = crate::modules::image_pointers::layout(&read32)?;
+        let pieces = sections
+            .iter()
+            .map(|s| (base as u64 + u64::from(s.rva), u64::from(s.len)))
+            .collect();
+        Some((base as u64, u64::from(size), pieces))
+    }
+
+    /// One low-half scan's thread: its pieces in slices, resident pages only, at its rate.
+    fn halves(span: HalfSpan) {
+        use baremetal_platform::mem::next_region;
+        // SAFETY: plain query.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let (image_base, image_size, pieces) = loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let Some((base, size, sections)) = image_layout() else {
+                continue;
+            };
+            let pieces = match span.cover {
+                Cover::Image => sections,
+                Cover::Range(place, len) => match place.resolve(Some(base)) {
+                    Some(at) => vec![(at, len)],
+                    None => continue,
+                },
+            };
+            break (base, size, pieces);
+        };
+        let named = |at: u64| {
+            if (image_base..image_base + image_size).contains(&at) {
+                format!(" (image+{:#x})", at - image_base)
+            } else {
+                String::new()
+            }
+        };
+        let mut halves = Halves::new((image_base >> 32) as u32);
+        let mut seen: HashMap<u64, Instant> = HashMap::new();
+        let mut buf = vec![0u64; (page / 8) as usize];
+        let began = Instant::now();
+        let mut summary = Instant::now();
+        let mut found = 0u64;
+        let bytes_per_s = span.rate as f64 * (1u64 << 20) as f64;
+        loop {
+            let (pass, mut bytes) = (Instant::now(), 0u64);
+            for &(start, len) in &pieces {
+                let end = start.saturating_add(len);
+                let mut at = start & !(page - 1);
+                while at < end {
+                    let Some(region) = next_region(at as usize) else {
+                        break;
+                    };
+                    let (rb, re) = (region.base as u64, (region.base + region.len) as u64);
+                    if rb >= end {
+                        break;
+                    }
+                    let (from, to) = (at.max(rb), re.min(end).next_multiple_of(page));
+                    at = to;
+                    if region.protect.0 & 1 == 0 {
+                        continue;
+                    }
+                    let mut s = from;
+                    while s < to {
+                        let e = (s + SLICE).min(to);
+                        let pages = (e - s) / page;
+                        let mut resident = vec![0u8; pages as usize];
+                        // SAFETY: `resident` has a byte per page of the range; the call only reports.
+                        let ok = unsafe {
+                            libc::mincore(
+                                s as *const libc::c_void,
+                                (e - s) as usize,
+                                resident.as_mut_ptr().cast(),
+                            )
+                        } == 0;
+                        for (i, r) in resident.iter().enumerate().filter(|_| ok) {
+                            if r & 1 == 0 {
+                                continue;
+                            }
+                            let p = s + i as u64 * page;
+                            if !crate::guest_stack::read_words(p, &mut buf) {
+                                continue;
+                            }
+                            bytes += page;
+                            let lost = halves.look(p, &buf);
+                            let before = seen.insert(p, Instant::now());
+                            for &k in &lost {
+                                found += 1;
+                                let n = LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if n >= MOST_HALVES {
+                                    continue;
+                                }
+                                let addr = p + 8 * k as u64;
+                                let lo = k.saturating_sub(2);
+                                let hi = (k + 3).min(buf.len());
+                                tracing::warn!(
+                                    "change watch: pointer {} lost its low half at {addr:#x}{}: reads {:#x} now; it held a pointer with that high half when its page was read {} ms before ({} in this page at this read); words from {:#x} [{}]; {} ms into the scan",
+                                    n + 1,
+                                    named(addr),
+                                    buf[k],
+                                    before.map_or(0, |t| t.elapsed().as_millis()),
+                                    lost.len(),
+                                    p + 8 * lo as u64,
+                                    words(&buf[lo..hi]),
+                                    began.elapsed().as_millis(),
+                                );
+                                let mut promote = PROMOTE.lock().unwrap_or_else(|e| e.into_inner());
+                                if PROMOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    < MOST_PROMOTED as u32
+                                {
+                                    promote.push((
+                                        format!("pointer at {addr:#x}"),
+                                        addr - PROMOTED_LEAD,
+                                    ));
+                                }
+                            }
+                        }
+                        s = e;
+                        // At the rate asked.
+                        let due = Duration::from_secs_f64(bytes as f64 / bytes_per_s);
+                        if let Some(wait) = due.checked_sub(pass.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                }
+            }
+            if summary.elapsed() >= Duration::from_secs(30) {
+                summary = Instant::now();
+                tracing::info!(
+                    pages = halves.pages(),
+                    not_noted = halves.full,
+                    lost_so_far = found,
+                    pass_ms = pass.elapsed().as_millis(),
+                    "change watch: low halves so far ({:?})",
+                    span.cover
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     /// At boot: the fixed ranges of `BAREMETAL_WATCH_CHANGES` and the spans of `BAREMETAL_WATCH_RECORDS`.
     pub fn start() {
@@ -624,11 +908,14 @@ mod sys {
         STARTED.call_once(|| {
             let changes = parse_changes(baremetal_core::switches::WATCH_CHANGES.var().ok().as_deref());
             let records = parse_records(baremetal_core::switches::WATCH_RECORDS.var().ok().as_deref());
-            let (changes, records) = match (changes, records) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => return tracing::warn!("change watch: {e}; nothing watched"),
+            let halving = parse_halves(baremetal_core::switches::WATCH_HALVES.var().ok().as_deref());
+            let (changes, records, halving) = match (changes, records, halving) {
+                (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    return tracing::warn!("change watch: {e}; nothing watched");
+                }
             };
-            if changes.is_empty() && records.is_empty() {
+            if changes.is_empty() && records.is_empty() && halving.is_empty() {
                 return;
             }
             let ranges: Vec<Range> = changes
@@ -657,10 +944,18 @@ mod sys {
                     tracing::warn!(%error, spans = n, "change watch: no thread for the record scan");
                 }
             }
+            let halves_n = halving.len();
+            for span in halving {
+                let spawned = std::thread::Builder::new().name("halves scan".into()).spawn(move || halves(span));
+                if let Err(error) = spawned {
+                    tracing::warn!(%error, "change watch: no thread for a low-half scan");
+                }
+            }
             tracing::info!(
                 ranges = changes.len(),
                 spans,
-                "change watch: ranges read every 1 ms, spans scanned for records (BAREMETAL_WATCH_CHANGES, BAREMETAL_WATCH_RECORDS)"
+                halves = halves_n,
+                "change watch: ranges read every 1 ms, spans scanned (BAREMETAL_WATCH_CHANGES, BAREMETAL_WATCH_RECORDS, BAREMETAL_WATCH_HALVES)"
             );
         });
     }
@@ -761,6 +1056,66 @@ mod tests {
         assert_eq!(changed(&[1, 2, 3], &[1, 9, 3]), vec![1]);
         assert_eq!(changed(&[1, 2, 3], &[0, 2, 0]), vec![0, 2]);
         assert!(changed(&[1, 2], &[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn the_halves_switch() {
+        assert_eq!(parse_halves(Some("off")), Ok(vec![]));
+        assert_eq!(
+            parse_halves(Some("image,0x7000000000:0x1000000000@512")),
+            Ok(vec![
+                HalfSpan {
+                    cover: Cover::Image,
+                    rate: RATE_DEFAULT
+                },
+                HalfSpan {
+                    cover: Cover::Range(Place::At(0x70_0000_0000), 0x10_0000_0000),
+                    rate: 512
+                },
+            ])
+        );
+        assert!(parse_halves(Some("image@4096")).is_err());
+        assert!(
+            parse_halves(Some("0x7000000000:0x1000000008")).is_err(),
+            "past 64 GiB"
+        );
+        assert!(parse_halves(Some("0x7000000000")).is_err());
+    }
+
+    #[test]
+    fn a_pointer_that_loses_its_low_half_is_found_at_the_next_read() {
+        let mut h = Halves::new(1);
+        let mut page = vec![0u64; 16];
+        page[2] = 0x1_44fa_c3d7; // into the image (based at 0x140000000)
+        page[3] = 0x78_5f70_0630; // into a heap
+        page[4] = 0x1_0000_0000; // a number, not a pointer
+        page[5] = 0x7_0000_0001; // no address high half
+        // The first read notes, reports nothing.
+        assert!(h.look(0x1000, &page).is_empty());
+        // Both pointers lose their low half; the number and the other value change in other ways.
+        page[2] = 0x1_0000_0000;
+        page[3] = 0x78_0000_0000;
+        page[5] = 0x7_0000_0000;
+        assert_eq!(h.look(0x1000, &page), vec![2, 3]);
+        // Once zeroed they are no pointers: not reported again.
+        assert!(h.look(0x1000, &page).is_empty());
+        // A pointer that becomes another pointer, or 0, is not reported.
+        page[2] = 0x1_4000_1000;
+        assert!(h.look(0x1000, &page).is_empty());
+        page[2] = 0;
+        assert!(h.look(0x1000, &page).is_empty());
+        // A heap pointer whose low half goes to 0 under another heap high half counts too.
+        page[6] = 0x70_0000_0040;
+        assert!(h.look(0x1000, &page).is_empty());
+        page[6] = 0x71_0000_0000;
+        assert_eq!(h.look(0x1000, &page), vec![6]);
+        assert_eq!(h.pages(), 1);
+        assert!(
+            address_high(1, 1)
+                && address_high(0x7f, 1)
+                && !address_high(0x80, 1)
+                && !address_high(0, 1)
+        );
     }
 
     #[test]
