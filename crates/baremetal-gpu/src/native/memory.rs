@@ -76,24 +76,44 @@ thread_local! {
 }
 
 pub(crate) fn let_go_of_pool(id: usize) {
-    // The hook unmaps the pool's own mapping: copies from it that began before its release end first.
-    wait_for_copies(id);
     #[cfg(test)]
     LET_GO.with(|l| l.borrow_mut().push(id));
+    // The hook unmaps the pool's own mapping. A copy from it that began before the release (the
+    // pool is out of the table, so no other can begin) lets go of it as it ends: the host thread
+    // calling this does not wait for a copy on a thread of lower priority.
+    {
+        let mut c = copies();
+        if c.running.iter().any(|r| r.0 == id) {
+            c.let_go.push(id);
+            return;
+        }
+    }
+    unmap_pool(id);
+}
+
+fn unmap_pool(id: usize) {
+    #[cfg(test)]
+    UNMAPPED.lock().unwrap_or_else(|e| e.into_inner()).push(id);
     if let Some(hook) = POOL_HOOK.get() {
         hook(id);
     }
 }
 
+/// The pools whose own mapping went (the hook was called, or would have been), for tests.
+#[cfg(test)]
+static UNMAPPED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// Copies running from pools' own mappings without the table's lock ([`PoolTable::read_plain`],
 /// [`PoolTable::read_mapped_plain`]): `(pool id, how many)` (ids are never reused; a few at a
-/// time, so a list that keeps its room), and how many threads wait for some to end.
+/// time, so a list that keeps its room); pools let go of while copies from them ran, whose
+/// mapping goes when the last ends; and how many threads wait for copies to end.
 struct Copies {
     running: Vec<(usize, usize)>,
+    let_go: Vec<usize>,
     waiting: usize,
 }
 
-static COPIES: Mutex<Copies> = Mutex::new(Copies { running: Vec::new(), waiting: 0 });
+static COPIES: Mutex<Copies> = Mutex::new(Copies { running: Vec::new(), let_go: Vec::new(), waiting: 0 });
 static COPIES_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 fn copies() -> std::sync::MutexGuard<'static, Copies> {
@@ -148,12 +168,17 @@ impl Drop for Copying {
         }
         let mut c = copies();
         let mut ended = false;
-        for &id in &self.ids[..self.n] {
+        let mut unmap = [None; COPYING_POOLS];
+        for (k, &id) in self.ids[..self.n].iter().enumerate() {
             if let Some(i) = c.running.iter().position(|r| r.0 == id) {
                 c.running[i].1 -= 1;
                 if c.running[i].1 == 0 {
                     c.running.swap_remove(i);
                     ended = true;
+                    if let Some(j) = c.let_go.iter().position(|&g| g == id) {
+                        c.let_go.swap_remove(j);
+                        unmap[k] = Some(id);
+                    }
                 }
             }
         }
@@ -162,6 +187,9 @@ impl Drop for Copying {
         drop(c);
         if wake {
             COPIES_DONE.notify_all();
+        }
+        for id in unmap.into_iter().flatten() {
+            unmap_pool(id);
         }
     }
 }
@@ -706,8 +734,9 @@ impl PoolTable {
     ///
     /// Why it is safe without a kernel check: a pool's own mapping is never moved, protected or
     /// unmapped while the pool lives, and once it is released it goes only after the release took
-    /// the pool out of the table (under `inner`) and then waited for the copies counted from it
-    /// ([`Copying`]; `let_go_of_pool`, or `pool_released` without a hook). The run is found and
+    /// the pool out of the table (under `inner`) and the copies counted from it ([`Copying`])
+    /// ended: the last of them unmaps it if `let_go_of_pool` came first, and `pool_released`
+    /// without a hook waits for them. The run is found and
     /// its pool counted under `inner`, so the bytes stay mapped and readable for the whole copy,
     /// which runs without the lock (a page that must come in from a file or the compressor does
     /// not hold up title threads that map memory). The title's view of the pool at `addr` may
@@ -1547,34 +1576,64 @@ mod plain_read_tests {
         assert!(out[..PAGE].iter().all(|&b| b == 3) && out[PAGE..].iter().all(|&b| b == 9));
     }
 
-    /// A released pool's own mapping is let go only after copies that found it in the table end.
+    /// A released pool's own mapping goes only after copies that found it in the table end: the
+    /// last of them lets go of it, the caller of `let_go_of_pool` does not wait.
     #[test]
-    fn letting_go_of_a_pool_waits_for_copies_from_it() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let ended = AtomicBool::new(false);
-        let started = std::sync::Barrier::new(2);
+    fn a_pool_let_go_of_during_copies_goes_when_the_last_ends() {
         let counting = |id: usize| {
             let mut c = Copying::default();
             c.add(id);
             c.begin()
         };
+        let gone = |id: usize| UNMAPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&id);
+        let (first, second) = (counting(0x7a31), counting(0x7a31));
+        let_go_of_pool(0x7a31);
+        assert!(!gone(0x7a31), "went while copies ran");
+        drop(first);
+        assert!(!gone(0x7a31), "went while a copy ran");
+        drop(second);
+        assert!(gone(0x7a31), "the last copy lets go of it");
+        // A pool nobody copies from goes at once; another pool's copy does not hold it up.
+        let other = counting(0x7a32);
+        let_go_of_pool(0x7a33);
+        assert!(gone(0x7a33) && !gone(0x7a32));
+        drop(other);
+        assert!(!gone(0x7a32), "a pool not let go of stays");
+        assert!(!copies().running.iter().any(|r| r.0 == 0x7a31 || r.0 == 0x7a32), "counts go when copies end");
+        // From another thread: the copy's thread lets go of it.
+        let copying = counting(0x7a34);
+        std::thread::scope(|s| {
+            s.spawn(|| let_go_of_pool(0x7a34)).join().unwrap();
+        });
+        assert!(!gone(0x7a34));
+        drop(copying);
+        assert!(gone(0x7a34));
+    }
+
+    /// Without a hook the runtime unmaps a pool as `pool_released` returns: it waits for copies.
+    #[test]
+    fn a_release_without_a_hook_waits_for_copies() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let bytes = vec![0u8; PAGE];
+        let t = PoolTable::default();
+        let p = PoolInfo { id: 0x7a35, base: bytes.as_ptr() as usize, len: PAGE, memory_entry: None };
+        t.pool_created(&p);
+        let ended = AtomicBool::new(false);
+        let started = std::sync::Barrier::new(2);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let copying = counting(31);
+                let mut copying = Copying::default();
+                copying.add(0x7a35);
+                let copying = copying.begin();
                 started.wait();
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 ended.store(true, Ordering::SeqCst);
                 drop(copying);
             });
             started.wait();
-            let_go_of_pool(31);
-            assert!(ended.load(Ordering::SeqCst), "let go while a copy ran");
+            t.pool_released(&p);
+            assert!(ended.load(Ordering::SeqCst), "released while a copy ran");
         });
-        // A pool nobody copies from goes at once; another pool's copy does not hold it up.
-        let other = counting(32);
-        let_go_of_pool(33);
-        drop(other);
-        assert!(!copies().running.iter().any(|r| r.0 == 31 || r.0 == 32), "counts go when copies end");
     }
 
     /// Many small mappings from more pools than one step counts: steps end early, the bytes are
