@@ -111,7 +111,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_FILES` | bool | off | set | diagnostic | Logs each CreateFile path and access mask, and each ReadFile, on the macOS file host |
 | `BAREMETAL_TRACE_HANDLES` | bool | off | set | diagnostic | Logs handle creation, semaphores and title thread exit, and turns on handle wait/release tracking |
 | `BAREMETAL_TRACE_OWNERS` | bool | off | set | diagnostic | Keeps the owners of physical-page views and logs when two owners come to share pages |
-| `BAREMETAL_TRACE_PAGE_MOVES` | list | unset | value | diagnostic | Comma list &lt;address&gt;:&lt;len&gt; (hex): pages coming to or leaving these addresses logged with their other and earlier addresses |
+| `BAREMETAL_TRACE_PAGE_MOVES` | list | unset | value | diagnostic | Comma list &lt;address&gt;:&lt;len&gt; (hex): pages coming to or leaving these logged with their other and earlier addresses |
 | `BAREMETAL_TRACE_RESUME` | bool | off | set | diagnostic | Prints rip, return address and rsp each time an exception resumes at an unwound context |
 | `BAREMETAL_WASAPI_WAV` | string | unset | value | diagnostic | Path of a float WAV file that records all audio the title sends to the audio device |
 | `BAREMETAL_WATCH_BAD_JOB` | int | off | value | diagnostic | 1 to 600 (once seconds): a job the job runner calls through 0x100000000 is skipped and reported; the run goes on |

@@ -156,7 +156,7 @@ super::switches! {
     TRACE_OWNERS: Bool = "off", Hle, Diagnostic, Set,
         "Keeps the owners of physical-page views and logs when two owners come to share pages";
     TRACE_PAGE_MOVES: List = "unset", Hle, Diagnostic, Value,
-        "Comma list <address>:<len> (hex): pages coming to or leaving these addresses logged with their other and earlier addresses";
+        "Comma list <address>:<len> (hex): pages coming to or leaving these logged with their other and earlier addresses";
     TRACE_RESUME: Bool = "off", Hle, Diagnostic, Set,
         "Prints rip, return address and rsp each time an exception resumes at an unwound context";
     WASAPI_WAV: String = "unset", Hle, Diagnostic, Value,
