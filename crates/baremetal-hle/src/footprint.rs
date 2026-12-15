@@ -45,6 +45,19 @@
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
 //! zeroed, `BAREMETAL_DECOMMIT_ZERO`). Counting the pools' pages costs a lookup per page
 //! (`pool_scan_ms`); when that passes 200 ms it is done on every fourth line only.
+//!
+//! A third line is the phone's memory as a whole, every process and the kernel (MiB):
+//!
+//! ```text
+//! footprint: phone free=310 wired=8950 active=1200 inactive=900 speculative=40 file_backed=1500 anonymous=600 compressor=300 purgeable=20 throttled=0 pageins=120 pageouts=0 swapouts=0
+//! ```
+//!
+//! `wired` is memory nothing can page out or compress: the kernel's, and pages a driver holds for
+//! its work (the GPU driver holds the pool pages the GPU's buffers wrap while work uses them).
+//! File-backed pools do not count in `footprint`, so a phone can run out of pages it can free
+//! with this process far under its limit and no memory warning: then everything that needs a page
+//! waits in the kernel. `pageins`, `pageouts` and `swapouts` are the MiB paged since the line
+//! before (-1 on the first), all processes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -138,6 +151,7 @@ fn log(milestone: Option<&str>) {
         Ordering::Relaxed,
     );
     log_parts(footprint, compressed, scan);
+    log_phone();
     if milestone.is_none()
         && PARTS_LINES
             .fetch_add(1, Ordering::Relaxed)
@@ -254,6 +268,40 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         zeroing,
         "footprint: parts"
     );
+}
+
+/// The third line: the phone's memory as a whole ([module docs](self)).
+#[cfg(target_vendor = "apple")]
+fn log_phone() {
+    static BEFORE: std::sync::Mutex<Option<mem::HostMemory>> = std::sync::Mutex::new(None);
+    let Some(now) = mem::host_memory() else {
+        return;
+    };
+    let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    let page = mem::page_size() as u64;
+    // MiB paged since the last line; -1 on the first.
+    let since = |f: fn(&mem::HostMemory) -> u64| {
+        before
+            .as_ref()
+            .map_or(-1, |b| ((f(&now).saturating_sub(f(b)) * page) >> 20) as i64)
+    };
+    tracing::info!(
+        free = now.free >> 20,
+        wired = now.wired >> 20,
+        active = now.active >> 20,
+        inactive = now.inactive >> 20,
+        speculative = now.speculative >> 20,
+        file_backed = now.file_backed >> 20,
+        anonymous = now.anonymous >> 20,
+        compressor = now.compressor >> 20,
+        purgeable = now.purgeable >> 20,
+        throttled = now.throttled >> 20,
+        pageins = since(|m| m.pageins),
+        pageouts = since(|m| m.pageouts),
+        swapouts = since(|m| m.swapouts),
+        "footprint: phone"
+    );
+    *before = Some(now);
 }
 
 /// Every sixth line: the host heap's large blocks by size, and the places that hold the most.

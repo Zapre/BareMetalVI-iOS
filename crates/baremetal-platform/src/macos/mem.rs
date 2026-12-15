@@ -540,6 +540,82 @@ pub fn vm_counts() -> VmCounts {
     }
 }
 
+/// The whole machine's memory (every process and the kernel), in bytes, and its paging since
+/// boot, in pages (`host_statistics64`, `HOST_VM_INFO64`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostMemory {
+    pub free: u64,
+    pub active: u64,
+    pub inactive: u64,
+    /// Pages no one can page out or compress: kernel memory, and pages a driver (the GPU's
+    /// among them) holds for its work.
+    pub wired: u64,
+    pub speculative: u64,
+    /// Pages of files (page pools on a file are these), and anonymous pages.
+    pub file_backed: u64,
+    pub anonymous: u64,
+    /// What the compressor's own pages take.
+    pub compressor: u64,
+    pub purgeable: u64,
+    pub throttled: u64,
+    pub pageins: u64,
+    pub pageouts: u64,
+    pub swapouts: u64,
+}
+
+/// `HOST_VM_INFO64_COUNT`: `vm_statistics64` in 32-bit words.
+const HOST_VM_INFO64_WORDS: usize = 38;
+
+/// [`HostMemory`] from the words of a `vm_statistics64` and the size of a page.
+fn host_memory_of(words: &[u32; HOST_VM_INFO64_WORDS], page: u64) -> HostMemory {
+    let count = |i: usize| u64::from(words[i]);
+    let pages = |i: usize| count(i) * page;
+    // A 64-bit counter at 32-bit word `i` (8-byte aligned in the structure).
+    let wide = |i: usize| u64::from(words[i]) | (u64::from(words[i + 1]) << 32);
+    HostMemory {
+        free: pages(0),
+        active: pages(1),
+        inactive: pages(2),
+        wired: pages(3),
+        // Words 4..22: zero_fill_count, reactivations, pageins, pageouts, faults, cow_faults,
+        // lookups, hits, purges (64 bits each).
+        pageins: wide(8),
+        pageouts: wide(10),
+        purgeable: pages(22),
+        speculative: pages(23),
+        // Words 24..32: decompressions, compressions, swapins, swapouts.
+        swapouts: wide(30),
+        compressor: pages(32),
+        throttled: pages(33),
+        file_backed: pages(34),
+        anonymous: pages(35),
+    }
+}
+
+/// The machine's memory now ([`HostMemory`]), or `None` if the kernel refuses.
+pub fn host_memory() -> Option<HostMemory> {
+    const HOST_VM_INFO64: i32 = 4;
+    unsafe extern "C" {
+        fn mach_host_self() -> MachPort;
+        fn host_statistics64(
+            host: MachPort,
+            flavor: i32,
+            info: *mut u32,
+            count: *mut u32,
+        ) -> KernReturn;
+    }
+    // `mach_host_self` makes a send right each call: one for the process.
+    static HOST: std::sync::OnceLock<MachPort> = std::sync::OnceLock::new();
+    // SAFETY: a plain Mach trap with no preconditions.
+    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+    let mut words = [0u32; HOST_VM_INFO64_WORDS];
+    let mut count = HOST_VM_INFO64_WORDS as u32;
+    // SAFETY: a buffer of `count` 32-bit words, the size of `vm_statistics64`.
+    let kr = unsafe { host_statistics64(host, HOST_VM_INFO64, words.as_mut_ptr(), &mut count) };
+    (kr == KERN_SUCCESS && count as usize == HOST_VM_INFO64_WORDS)
+        .then(|| host_memory_of(&words, page_size() as u64))
+}
+
 /// The host heap (every malloc zone): bytes in blocks in use, and bytes the allocator holds
 /// from the system for them. `None` where the system gives no such numbers.
 pub fn heap() -> Option<(usize, usize)> {
@@ -1423,6 +1499,40 @@ pub unsafe fn unmap(addr: *mut u8, len: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words of `vm_statistics64` land in the right fields: 32-bit page counts times the page
+    /// size, 64-bit counters from two words.
+    #[test]
+    fn host_memory_reads_each_field_of_the_statistics() {
+        let mut words = [0u32; HOST_VM_INFO64_WORDS];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = 100 + i as u32;
+        }
+        // pageins (words 8, 9), pageouts (10, 11) and swapouts (30, 31) with a high half.
+        (words[8], words[9]) = (5, 1);
+        (words[10], words[11]) = (6, 0);
+        (words[30], words[31]) = (7, 2);
+        let m = host_memory_of(&words, 16384);
+        let pages = |n: u64| n * 16384;
+        assert_eq!(
+            m,
+            HostMemory {
+                free: pages(100),
+                active: pages(101),
+                inactive: pages(102),
+                wired: pages(103),
+                pageins: (1 << 32) | 5,
+                pageouts: 6,
+                purgeable: pages(122),
+                speculative: pages(123),
+                swapouts: (2 << 32) | 7,
+                compressor: pages(132),
+                throttled: pages(133),
+                file_backed: pages(134),
+                anonymous: pages(135),
+            }
+        );
+    }
 
     #[test]
     fn the_zeroing_method_is_the_switch_within_what_the_host_can_do() {
