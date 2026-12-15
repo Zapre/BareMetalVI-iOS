@@ -408,6 +408,56 @@ fn title_wait(line: &mut dyn FnMut(&str)) {
         word(0x50),
         read(object + 0x6f8).map_or_else(|| "?".to_string(), |v| format!("{:#x}", v & 0xff_ffff)),
     ));
+    line(&job_groups(&read, image));
+}
+
+/// The groups of work whose end the title's frame waits for (its executable, version 1.0.2.1). The object at
+/// image offset +0xab760a0 keeps them at its +0x468: +0x18 an array of 20-byte entries, one per group (+8 a
+/// signed state, below 0 for a group not in use; +0x10 its slot, top bit set for none) and +0x28 the slots, 16
+/// bytes each (the count of pieces still owed, with 0x80000000 added by a waiter; +8 the handle of the event the
+/// waiter sleeps on). +0x5df600 is the wait: it adds 0x80000000 to the count and, if pieces were still owed,
+/// sleeps on the event until whoever finishes the last piece sets it. The main thread waits for group 2 near its
+/// frame's end (+0x8c4e60) and for group 0 at +0x5df580. A phone stood on a frame for minutes with the main thread
+/// in the wait for group 2 while every job worker and DirectStorage were idle; the counts say how many pieces of
+/// each group were still owed.
+#[cfg(any(test, target_vendor = "apple"))]
+fn job_groups(read: &dyn Fn(usize) -> Option<usize>, image: usize) -> String {
+    const OWNER: usize = 0xAB7_60A0;
+    const GROUPS_SHOWN: usize = 4;
+    let head = "the groups of work the main thread's frame waits for (title+0xab760a0, +0x468)";
+    let Some(owner) = read(image + OWNER).filter(|&o| o != 0) else {
+        return format!("{head}: not made yet");
+    };
+    let groups = read(owner + 0x468).filter(|&g| g != 0);
+    let arrays = groups.and_then(|g| Some((read(g + 0x18)?, read(g + 0x28)?)));
+    let Some((entries, slots)) = arrays.filter(|&(e, s)| e != 0 && s != 0) else {
+        return format!("{head}: object {owner:#x}, its groups not readable or not made");
+    };
+    let mut text = format!(
+        "{head}: object {owner:#x}, groups {:#x};",
+        groups.unwrap_or(0)
+    );
+    for group in 0..GROUPS_SHOWN {
+        let entry = entries + group * 20;
+        let state = read(entry + 8).map(|v| v as u32 as i32);
+        let slot = read(entry + 0x10).map(|v| v & 0xff);
+        let _ = match (state, slot) {
+            (Some(state), _) if state < 0 => write!(text, " {group}: not in use"),
+            (Some(_), Some(slot)) if slot & 0x80 != 0 => write!(text, " {group}: no slot"),
+            (Some(_), Some(slot)) => {
+                let at = slots + slot * 16;
+                let owed = read(at).map_or_else(|| "?".to_string(), |v| format!("{:#x}", v as u32));
+                let event = read(at + 8).map_or_else(|| "?".to_string(), |v| format!("{v:#x}"));
+                write!(text, " {group}: slot {slot}, owed {owed}, event {event}")
+            }
+            _ => write!(text, " {group}: ?"),
+        };
+        if group + 1 < GROUPS_SHOWN {
+            text.push(',');
+        }
+    }
+    text.push_str(" (owed: pieces not finished yet, 0x80000000 = a waiter sleeps on the event)");
+    text
 }
 
 /// The seconds the title's frame count may stand before that is reported by itself, given the limit for no
@@ -608,6 +658,51 @@ mod tests {
         assert_eq!(w.look(0, 45, 10), Look::Report(1));
         assert_eq!(w.look(0, 45, 10), Look::Nothing);
         assert_eq!(w.look(0, 45, 10), Look::Report(2));
+    }
+
+    #[test]
+    fn the_groups_a_frame_waits_for_say_what_is_still_owed() {
+        use std::collections::HashMap;
+        let image = 0x1_4000_0000;
+        let mut words: HashMap<usize, usize> = HashMap::new();
+        let read = |words: &HashMap<usize, usize>| {
+            let words = words.clone();
+            move |at: usize| words.get(&at).copied()
+        };
+        assert_eq!(
+            job_groups(&read(&words), image),
+            "the groups of work the main thread's frame waits for (title+0xab760a0, +0x468): not made yet"
+        );
+        let (owner, groups, entries, slots) = (
+            0x70_0000_0000,
+            0x70_0001_0000,
+            0x70_0002_0000,
+            0x70_0003_0000,
+        );
+        words.insert(image + 0xAB7_60A0, owner);
+        assert!(job_groups(&read(&words), image).ends_with("its groups not readable or not made"));
+        words.insert(owner + 0x468, groups);
+        words.insert(groups + 0x18, entries);
+        words.insert(groups + 0x28, slots);
+        // Group 0 in slot 1, nothing owed; group 1 not in use; group 2 in slot 3, two pieces owed and a waiter;
+        // group 3 without a slot. The words past each field are noise the reader must drop.
+        words.insert(entries + 8, 0xdead_0000_0000_0001);
+        words.insert(entries + 0x10, 0xff00 | 1);
+        words.insert(entries + 20 + 8, 0xffff_ffff);
+        words.insert(entries + 40 + 8, 0);
+        words.insert(entries + 40 + 0x10, 3);
+        words.insert(entries + 60 + 8, 5);
+        words.insert(entries + 60 + 0x10, 0x80);
+        words.insert(slots + 16, 0x1234_0000_0000);
+        words.insert(slots + 16 + 8, 0xd58);
+        words.insert(slots + 48, 0x8000_0002);
+        words.insert(slots + 48 + 8, 0xea0);
+        assert_eq!(
+            job_groups(&read(&words), image),
+            "the groups of work the main thread's frame waits for (title+0xab760a0, +0x468): object 0x7000000000, \
+             groups 0x7000010000; 0: slot 1, owed 0x0, event 0xd58, 1: not in use, 2: slot 3, owed 0x80000002, \
+             event 0xea0, 3: no slot (owed: pieces not finished yet, 0x80000000 = a waiter sleeps on the event)"
+        );
     }
 
     #[test]
