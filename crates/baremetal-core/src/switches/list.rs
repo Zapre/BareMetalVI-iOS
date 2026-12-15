@@ -432,6 +432,10 @@ super::switches! {
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     COMPUTE_WAIT_S: Int = "120 on iOS, else off", Gpu, Experimental, Value,
         "Seconds a compute pipeline may hold its frame to be made, so its dispatch is not dropped; 0 = the frame's budget";
+    COMPUTE_WARM: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: on iOS, compute pipelines earlier runs bound are no longer made in the background at boot";
+    COMPILE_THREADS: Int = "3 on iOS, else the performance cores but two", Metal, Experimental, Value,
+        "Threads that make new pipelines, 1 to 8; each compile runs in Metal's compiler service";
     COMPUTE_COMPILE_OFFLOCK: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs with the title and list locks released (#1)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

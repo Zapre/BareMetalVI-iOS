@@ -759,7 +759,12 @@ fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        for _ in 0..baremetal_platform::thread::pool_size(cores) {
+        let threads = compile_threads(
+            baremetal_core::switches::COMPILE_THREADS.var().ok().as_deref(),
+            cfg!(target_os = "ios"),
+            baremetal_platform::thread::pool_size(cores),
+        );
+        for _ in 0..threads {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
                 baremetal_platform::thread::lower_priority();
                 loop {
@@ -784,6 +789,28 @@ fn compile_later(job: Job) {
     });
     JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).push(job);
     JOBS.1.notify_one();
+}
+
+/// How many `pipeline-compile` threads to start: `BAREMETAL_COMPILE_THREADS` (1 to 8), else 3 on
+/// iOS, else `pool` (the performance cores but two, at least two). A phone has two performance
+/// cores, so it had two threads, and a cold world frame's pipelines compiled two at a time at
+/// most; the compiles themselves run in Metal's compiler service, outside the app's memory.
+fn compile_threads(raw: Option<&str>, ios: bool, pool: usize) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(1, 8),
+        None if ios => 3,
+        None => pool,
+    }
+}
+
+#[test]
+fn the_compile_threads_are_three_on_a_phone_unless_set() {
+    assert_eq!(compile_threads(None, true, 2), 3);
+    assert_eq!(compile_threads(None, false, 6), 6);
+    assert_eq!(compile_threads(Some(" 4 "), true, 2), 4);
+    assert_eq!(compile_threads(Some("99"), false, 2), 8);
+    assert_eq!(compile_threads(Some("0"), true, 2), 1);
+    assert_eq!(compile_threads(Some("many"), true, 2), 3);
 }
 
 /// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
@@ -1121,6 +1148,27 @@ impl Compiler {
         }?;
         crate::memory_trace::record(crate::memory_trace::Activity::Compute);
         Ok(pso)
+    }
+}
+
+/// Makes compute pipelines from any thread, into the pipeline archive, as a dispatch would
+/// ([`Compiler::compute`]): a later dispatch of the same pipeline then finds it there instead of
+/// compiling it. Not through the `pipeline-compile` threads: a lookup that finds a compile started
+/// by someone else does not wait for it, and a dispatch held for its pipeline would be dropped.
+pub struct ComputeWarmer(Compiler);
+
+impl Metal {
+    /// A [`ComputeWarmer`] for this device, its converter and pipeline archive.
+    pub fn compute_warmer(&self) -> Result<ComputeWarmer, String> {
+        Ok(ComputeWarmer(self.compiler()?))
+    }
+}
+
+impl ComputeWarmer {
+    /// Makes the compute pipeline of `dxil` with `layout`, from the archive or compiled (then
+    /// added to it), within the plain compile deadline.
+    pub fn warm(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<(), String> {
+        self.0.compute(dxil, layout, crate::archive::compile_deadline(std::time::Duration::ZERO)).map(drop)
     }
 }
 

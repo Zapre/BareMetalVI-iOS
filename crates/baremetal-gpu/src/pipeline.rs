@@ -226,6 +226,8 @@ fn prewarm(shader: &Arc<Shader>) {
         }
         let first = with_first_binds(|l| l.len());
         tracing::info!(threads = n, first_binds = first, "shader prewarm pool started");
+        // And on iOS the compute pipelines of what earlier runs bound, beside it.
+        crate::native::compute_warm::start();
         true
     });
     if on {
