@@ -24,7 +24,13 @@
 //! which qwords hold a pointer: a high half of the image's (1) or a heap's (0x70 to 0x7f) and a low half that is
 //! not 0. A qword that held one and reads the same kind of high half with a low half of 0 at the next read of
 //! its page is logged with its neighbours, how many in that page at once (a loop or a shader clearing a field
-//! of each element of an array zeroes several at a stride), and its 64 bytes become a 1 ms range. Build
+//! of each element of an array zeroes several at a stride), and its 64 bytes become a 1 ms range. A hit whose
+//! next qword has low half 1 is a grid hit, the shape of every phone crash (a 32-byte grid that writes only low
+//! dwords: 0 at +0, 1 at +8, two hashes at +0x10 and +0x18; IOS_PORT_LIFT.md): it is logged apart, with the
+//! grid's first and last slot, its phase, and the page then becomes a 1 ms range that logs only stripe writes
+//! (pointers losing their low half) with the threads that ran, up to `MOST_GRID_PAGES`. In the image, a plain hit
+//! is told only when the old value was a return address (the bytes before it end a `call`): the image's
+//! {u32 x, u32 1} pairs and floats look like image addresses and were most of 0206's hits. Build
 //! 202612151609 died on a pointer that read 0x7800000000; 0206's image-pointer watch saw image words go from
 //! 0x1_4xxxxxxx to 0x1_00000000 at strides of 0x3e0 and 0x760 within 100 ms.
 //!
@@ -258,8 +264,54 @@ impl Records {
 /// 16 KiB pages cost about 40 MB with the map's own bytes; pages past it are counted, not read.
 pub const MOST_HALF_SPAN: u64 = 64 << 30;
 pub const MOST_HALF_PAGES: usize = 1 << 17;
-/// Pointers that lost their low half logged at most, for all spans together.
+/// Pointers that lost their low half logged at most, for all spans together; grid hits logged at most; pages a
+/// grid hit adds as 1 ms ranges at most; bytes a grid's extent is followed each way at most.
 pub const MOST_HALVES: u32 = 512;
+pub const MOST_GRIDS: u32 = 256;
+pub const MOST_GRID_PAGES: usize = 4;
+pub const GRID_WALK: u64 = 0x1_0000;
+/// The grid's stride.
+pub const GRID: u64 = 0x20;
+
+/// Whether `q0` and the qword after it, `q1`, are a slot of the overwrite grid of the phone crashes: low dword 0,
+/// then low dword 1 (the high dwords are whatever was there).
+pub fn grid_slot(q0: u64, q1: u64) -> bool {
+    q0 as u32 == 0 && q1 as u32 == 1
+}
+
+/// How far the grid through the slot at `at` reaches, at its stride, `most` bytes each way at most: its first and
+/// last slot and how many. `read` gives the two qwords at an address, `None` where memory cannot be read.
+pub fn grid_extent(at: u64, most: u64, read: &dyn Fn(u64) -> Option<[u64; 2]>) -> (u64, u64, u32) {
+    let slot = |a: u64| read(a).is_some_and(|[q0, q1]| grid_slot(q0, q1));
+    let (mut first, mut last, mut n) = (at, at, 1u32);
+    while at - first < most && first >= GRID && slot(first - GRID) {
+        first -= GRID;
+        n += 1;
+    }
+    while last - at < most && slot(last + GRID) {
+        last += GRID;
+        n += 1;
+    }
+    (first, last, n)
+}
+
+/// Whether the 8 bytes before an address (`before[7]` the byte right before it) end a `call`: `E8 rel32`, or
+/// `FF /2` through a register, `[reg]`, `[reg+disp8]`, `[reg+disp32]`, `[rip+disp32]` or a SIB form. The address
+/// is then a return address.
+pub fn follows_call(before: &[u8; 8]) -> bool {
+    let b = |back: usize| before[8 - back];
+    let ff2 = |back: usize, modrm: u8| b(back) == 0xff && b(back - 1) == modrm;
+    let ff2_in = |back: usize, lo: u8| b(back) == 0xff && (lo..lo + 8).contains(&b(back - 1));
+    b(5) == 0xe8
+        || ff2(6, 0x15)
+        || ff2_in(2, 0xd0)
+        || (ff2_in(2, 0x10) && !matches!(b(1), 0x14 | 0x15))
+        || (ff2_in(3, 0x50) && b(2) != 0x54)
+        || (ff2_in(6, 0x90) && b(5) != 0x94)
+        || ff2(3, 0x14)
+        || ff2(4, 0x54)
+        || ff2(7, 0x94)
+}
 
 /// What a low-half scan covers: the main image's writable sections, or a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,24 +377,28 @@ pub fn address_high(high: u32, image_high: u32) -> bool {
 /// The qwords of pages, as last read: which held a pointer (an address high half and a low half not 0).
 pub struct Halves {
     pages: std::collections::HashMap<u64, Vec<u64>>,
+    /// The low half of each qword that holds a pointer, by address, when asked for (the image's words: a hit is
+    /// told only when the old value was a return address).
+    lows: Option<std::collections::HashMap<u64, u32>>,
     image_high: u32,
     /// Pages not noted because `MOST_HALF_PAGES` were.
     pub full: u64,
 }
 
 impl Halves {
-    pub fn new(image_high: u32) -> Halves {
+    pub fn new(image_high: u32, keep_lows: bool) -> Halves {
         Halves {
             pages: std::collections::HashMap::new(),
+            lows: keep_lows.then(std::collections::HashMap::new),
             image_high,
             full: 0,
         }
     }
 
     /// One look at the page at `at`, its contents `words`: the indices of the qwords that held a pointer at the
-    /// look before and now hold the same kind of high half with a low half of 0. The first look at a page notes
-    /// what is there and reports nothing.
-    pub fn look(&mut self, at: u64, words: &[u64]) -> Vec<usize> {
+    /// look before and now hold the same kind of high half with a low half of 0, each with its old low half when
+    /// kept. The first look at a page notes what is there and reports nothing.
+    pub fn look(&mut self, at: u64, words: &[u64]) -> Vec<(usize, Option<u32>)> {
         let image_high = self.image_high;
         let high = |v: u64| address_high((v >> 32) as u32, image_high);
         let pointer = |v: u64| v as u32 != 0 && high(v);
@@ -356,6 +412,9 @@ impl Halves {
             for (i, &v) in words.iter().enumerate() {
                 if pointer(v) {
                     bits[i / 64] |= 1 << (i % 64);
+                    if let Some(lows) = self.lows.as_mut() {
+                        lows.insert(at + 8 * i as u64, v as u32);
+                    }
                 }
             }
             self.pages.insert(at, bits);
@@ -363,13 +422,20 @@ impl Halves {
         };
         for (i, &v) in words.iter().enumerate() {
             let was = bits[i / 64] >> (i % 64) & 1 == 1;
+            let addr = at + 8 * i as u64;
             if was && v as u32 == 0 && high(v) {
-                lost.push(i);
+                lost.push((i, self.lows.as_ref().and_then(|l| l.get(&addr).copied())));
             }
             if pointer(v) {
                 bits[i / 64] |= 1 << (i % 64);
+                if let Some(lows) = self.lows.as_mut() {
+                    lows.insert(addr, v as u32);
+                }
             } else {
                 bits[i / 64] &= !(1 << (i % 64));
+                if was && let Some(lows) = self.lows.as_mut() {
+                    lows.remove(&addr);
+                }
             }
         }
         lost
@@ -533,9 +599,22 @@ mod sys {
         last: Option<Vec<u64>>,
         logged: u32,
         changes: u64,
+        /// Only stripe writes are logged: pointers whose low half became 0 (a grid hit's page).
+        stripes: bool,
     }
 
-    static PROMOTE: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    /// A range a scan adds to the 1 ms reads.
+    struct Promoted {
+        name: String,
+        at: u64,
+        len: u64,
+        stripes: bool,
+    }
+
+    static PROMOTE: Mutex<Vec<Promoted>> = Mutex::new(Vec::new());
+    /// Pages grid hits added, for all spans.
+    static GRID_PAGES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static GRIDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     fn image() -> Option<u64> {
         crate::runtime::main_image().map(|b| b as u64)
@@ -555,16 +634,17 @@ mod sys {
         let mut summary = Instant::now();
         loop {
             std::thread::sleep(TICK);
-            for (name, at) in PROMOTE.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            for p in PROMOTE.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 ranges.push(Range {
-                    name,
-                    at: Place::At(at),
-                    len: PROMOTED_LEN,
+                    name: p.name,
+                    at: Place::At(p.at),
+                    len: p.len,
                     most: MOST_DEFAULT,
-                    start: Some(at),
+                    start: Some(p.at),
                     last: None,
                     logged: 0,
                     changes: 0,
+                    stripes: p.stripes,
                 });
             }
             if ranges.is_empty() {
@@ -592,6 +672,47 @@ mod sys {
                 };
                 let which = changed(&last, &now);
                 if which.is_empty() {
+                    continue;
+                }
+                if r.stripes {
+                    let image_high = image().map_or(1, |b| (b >> 32) as u32);
+                    let lost: Vec<usize> = which
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            let (o, n) = (last[i], now[i]);
+                            o as u32 != 0
+                                && address_high((o >> 32) as u32, image_high)
+                                && n as u32 == 0
+                                && n >> 32 == o >> 32
+                        })
+                        .collect();
+                    let Some(&i) = lost.first() else { continue };
+                    r.changes += 1;
+                    if r.logged >= r.most {
+                        continue;
+                    }
+                    r.logged += 1;
+                    let threads = window
+                        .get_or_insert_with(|| ran(&before, &snapshot(true), taken.elapsed()))
+                        .clone();
+                    let after = now.get(i + 1).copied();
+                    tracing::warn!(
+                        "change watch: stripe write {} in {}: {} pointers lost their low half, first at {:#x}: {:#x} -> {:#x}, the qword after now {}{}; {}",
+                        r.changes,
+                        r.name,
+                        lost.len(),
+                        start + 8 * i as u64,
+                        last[i],
+                        now[i],
+                        after.map_or("-".to_string(), |v| format!("{v:#x}")),
+                        if after.is_some_and(|q1| grid_slot(now[i], q1)) {
+                            " (a grid slot)"
+                        } else {
+                            ""
+                        },
+                        threads,
+                    );
                     continue;
                 }
                 r.changes += 1;
@@ -726,7 +847,12 @@ mod sys {
                         if PROMOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                             < MOST_PROMOTED as u32
                         {
-                            promote.push((format!("record at {at:#x}"), at - PROMOTED_LEAD));
+                            promote.push(Promoted {
+                                name: format!("record at {at:#x}"),
+                                at: at - PROMOTED_LEAD,
+                                len: PROMOTED_LEN,
+                                stripes: false,
+                            });
                         }
                     }
                 }
@@ -772,6 +898,21 @@ mod sys {
         Some((base as u64, u64::from(size), pieces))
     }
 
+    /// Whether `value` is a return address into the image: in it, right after a `call`.
+    fn return_address(value: u64, image_base: u64, image_size: u64) -> bool {
+        if !(image_base + 8..image_base + image_size).contains(&value) {
+            return false;
+        }
+        let from = (value - 8) & !7;
+        let mut q = [0u64; 2];
+        if !crate::guest_stack::read_words(from, &mut q) {
+            return false;
+        }
+        let bytes: Vec<u8> = q.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let at = (value - 8 - from) as usize;
+        follows_call(bytes[at..at + 8].try_into().expect("eight bytes"))
+    }
+
     /// One low-half scan's thread: its pieces in slices, resident pages only, at its rate.
     fn halves(span: HalfSpan) {
         use baremetal_platform::mem::next_region;
@@ -798,7 +939,8 @@ mod sys {
                 String::new()
             }
         };
-        let mut halves = Halves::new((image_base >> 32) as u32);
+        let mut halves = Halves::new((image_base >> 32) as u32, span.cover == Cover::Image);
+        let mut filtered = 0u64;
         let mut seen: HashMap<u64, Instant> = HashMap::new();
         let mut buf = vec![0u64; (page / 8) as usize];
         let began = Instant::now();
@@ -847,20 +989,82 @@ mod sys {
                             bytes += page;
                             let lost = halves.look(p, &buf);
                             let before = seen.insert(p, Instant::now());
-                            for &k in &lost {
+                            // Grids already reported at this read of the page: first and last slot.
+                            let mut extents: Vec<(u64, u64)> = Vec::new();
+                            for &(k, old_lo) in &lost {
                                 found += 1;
+                                let addr = p + 8 * k as u64;
+                                let after = buf.get(k + 1).copied().or_else(|| {
+                                    let mut q = [0u64];
+                                    crate::guest_stack::read_words(addr + 8, &mut q).then_some(q[0])
+                                });
+                                if after.is_some_and(|q1| grid_slot(buf[k], q1)) {
+                                    if extents.iter().any(|&(a, b)| (a..=b).contains(&addr)) {
+                                        continue;
+                                    }
+                                    let read2 = |a: u64| {
+                                        let mut q = [0u64; 2];
+                                        crate::guest_stack::read_words(a, &mut q).then_some(q)
+                                    };
+                                    let (first, last, count) = grid_extent(addr, GRID_WALK, &read2);
+                                    extents.push((first, last));
+                                    let g =
+                                        GRIDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if g < MOST_GRIDS {
+                                        let lo = k.saturating_sub(2);
+                                        let hi = (k + 6).min(buf.len());
+                                        tracing::warn!(
+                                            "change watch: grid hit {} at {addr:#x}{}: a pointer's low half is 0 ({:#x} now) and the qword after has low half 1; the grid runs from {first:#x} to {last:#x} ({count} slots, stride {GRID:#x}, phase {:#x}); its page was read {} ms before; words from {:#x} [{}]; {} ms into the scan",
+                                            g + 1,
+                                            named(addr),
+                                            buf[k],
+                                            first % GRID,
+                                            before.map_or(0, |t| t.elapsed().as_millis()),
+                                            p + 8 * lo as u64,
+                                            words(&buf[lo..hi]),
+                                            began.elapsed().as_millis(),
+                                        );
+                                    }
+                                    // The page's other pointers are read every 1 ms from now on, for the next stripe.
+                                    let mut pages =
+                                        GRID_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+                                    if pages.len() < MOST_GRID_PAGES && !pages.contains(&p) {
+                                        pages.push(p);
+                                        PROMOTE.lock().unwrap_or_else(|e| e.into_inner()).push(
+                                            Promoted {
+                                                name: format!("grid page {p:#x}"),
+                                                at: p,
+                                                len: page,
+                                                stripes: true,
+                                            },
+                                        );
+                                    }
+                                    continue;
+                                }
+                                // The image's words: only when the old value was a return address (the rest is
+                                // pairs of 32-bit numbers and floats that look like image addresses).
+                                let old = old_lo.map(|lo| (buf[k] & !0xffff_ffff) | u64::from(lo));
+                                if let Some(old) = old
+                                    && !return_address(old, image_base, image_size)
+                                {
+                                    filtered += 1;
+                                    continue;
+                                }
                                 let n = LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if n >= MOST_HALVES {
                                     continue;
                                 }
-                                let addr = p + 8 * k as u64;
                                 let lo = k.saturating_sub(2);
                                 let hi = (k + 3).min(buf.len());
                                 tracing::warn!(
-                                    "change watch: pointer {} lost its low half at {addr:#x}{}: reads {:#x} now; it held a pointer with that high half when its page was read {} ms before ({} in this page at this read); words from {:#x} [{}]; {} ms into the scan",
+                                    "change watch: pointer {} lost its low half at {addr:#x}{}: reads {:#x} now{}; it held a pointer with that high half when its page was read {} ms before ({} in this page at this read); words from {:#x} [{}]; {} ms into the scan",
                                     n + 1,
                                     named(addr),
                                     buf[k],
+                                    old.map_or(String::new(), |o| format!(
+                                        ", was {o:#x}, a return address (image+{:#x})",
+                                        o - image_base
+                                    )),
                                     before.map_or(0, |t| t.elapsed().as_millis()),
                                     lost.len(),
                                     p + 8 * lo as u64,
@@ -871,10 +1075,12 @@ mod sys {
                                 if PROMOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                                     < MOST_PROMOTED as u32
                                 {
-                                    promote.push((
-                                        format!("pointer at {addr:#x}"),
-                                        addr - PROMOTED_LEAD,
-                                    ));
+                                    promote.push(Promoted {
+                                        name: format!("pointer at {addr:#x}"),
+                                        at: addr - PROMOTED_LEAD,
+                                        len: PROMOTED_LEN,
+                                        stripes: false,
+                                    });
                                 }
                             }
                         }
@@ -893,6 +1099,8 @@ mod sys {
                     pages = halves.pages(),
                     not_noted = halves.full,
                     lost_so_far = found,
+                    not_after_a_call = filtered,
+                    grids = GRIDS.load(std::sync::atomic::Ordering::Relaxed),
                     pass_ms = pass.elapsed().as_millis(),
                     "change watch: low halves so far ({:?})",
                     span.cover
@@ -929,6 +1137,7 @@ mod sys {
                     last: None,
                     logged: 0,
                     changes: 0,
+                    stripes: false,
                 })
                 .collect();
             // The fixed ranges' thread also serves the records the scan promotes.
@@ -1084,7 +1293,7 @@ mod tests {
 
     #[test]
     fn a_pointer_that_loses_its_low_half_is_found_at_the_next_read() {
-        let mut h = Halves::new(1);
+        let mut h = Halves::new(1, false);
         let mut page = vec![0u64; 16];
         page[2] = 0x1_44fa_c3d7; // into the image (based at 0x140000000)
         page[3] = 0x78_5f70_0630; // into a heap
@@ -1096,7 +1305,7 @@ mod tests {
         page[2] = 0x1_0000_0000;
         page[3] = 0x78_0000_0000;
         page[5] = 0x7_0000_0000;
-        assert_eq!(h.look(0x1000, &page), vec![2, 3]);
+        assert_eq!(h.look(0x1000, &page), vec![(2, None), (3, None)]);
         // Once zeroed they are no pointers: not reported again.
         assert!(h.look(0x1000, &page).is_empty());
         // A pointer that becomes another pointer, or 0, is not reported.
@@ -1108,7 +1317,7 @@ mod tests {
         page[6] = 0x70_0000_0040;
         assert!(h.look(0x1000, &page).is_empty());
         page[6] = 0x71_0000_0000;
-        assert_eq!(h.look(0x1000, &page), vec![6]);
+        assert_eq!(h.look(0x1000, &page), vec![(6, None)]);
         assert_eq!(h.pages(), 1);
         assert!(
             address_high(1, 1)
@@ -1116,6 +1325,57 @@ mod tests {
                 && !address_high(0x80, 1)
                 && !address_high(0, 1)
         );
+    }
+
+    #[test]
+    fn the_image_s_old_low_halves_are_kept() {
+        let mut h = Halves::new(1, true);
+        let mut page = vec![0u64; 4];
+        page[1] = 0x1_44fa_c3d7;
+        assert!(h.look(0x2000, &page).is_empty());
+        page[1] = 0x1_0000_0000;
+        assert_eq!(h.look(0x2000, &page), vec![(1, Some(0x44fa_c3d7))]);
+    }
+
+    #[test]
+    fn a_grid_is_low_dwords_0_then_1_every_0x20() {
+        assert!(grid_slot(0x78_0000_0000, 0x78_0000_0001));
+        assert!(grid_slot(0, 1));
+        assert!(!grid_slot(0x78_0000_0000, 0x78_0000_0002));
+        assert!(!grid_slot(0x78_0000_0010, 1));
+        // Five slots at 0x1010, 0x1030, .. 0x1090 (phase 0x10), over other data.
+        let mem: std::collections::HashMap<u64, [u64; 2]> = (0..5u64)
+            .map(|i| (0x1010 + 0x20 * i, [0x78_0000_0000, 0x40_0000_0001]))
+            .collect();
+        let read = |a: u64| Some(*mem.get(&a).unwrap_or(&[0x78_5f70_0630, 0x14_3f6e_b30]));
+        assert_eq!(grid_extent(0x1050, GRID_WALK, &read), (0x1010, 0x1090, 5));
+        // At most `most` bytes each way.
+        assert_eq!(grid_extent(0x1050, 0x20, &read), (0x1030, 0x1070, 3));
+        // Memory that cannot be read ends it.
+        let none = |a: u64| if a == 0x1070 { None } else { read(a) };
+        assert_eq!(grid_extent(0x1050, GRID_WALK, &none), (0x1010, 0x1050, 3));
+    }
+
+    #[test]
+    fn return_addresses_follow_a_call() {
+        let ends = |tail: &[u8]| {
+            let mut b = [0x90u8; 8];
+            b[8 - tail.len()..].copy_from_slice(tail);
+            follows_call(&b)
+        };
+        assert!(ends(&[0xe8, 1, 2, 3, 4])); // call rel32
+        assert!(ends(&[0xff, 0x15, 1, 2, 3, 4])); // call [rip+disp32]
+        assert!(ends(&[0xff, 0xd0])); // call rax
+        assert!(ends(&[0x41, 0xff, 0xd3])); // call r11
+        assert!(ends(&[0xff, 0x10])); // call [rax]
+        assert!(ends(&[0xff, 0x50, 0x18])); // call [rax+0x18]
+        assert!(ends(&[0xff, 0x90, 1, 2, 3, 4])); // call [rax+disp32]
+        assert!(ends(&[0xff, 0x14, 0x24])); // call [rsp]
+        assert!(ends(&[0xff, 0x54, 0x24, 0x08])); // call [rsp+8]
+        // A float pair and plain data are not.
+        assert!(!ends(&[0x00, 0x00, 0x80, 0x3f]));
+        assert!(!ends(&[0xff, 0xe0])); // jmp rax
+        assert!(!ends(&[0xff, 0x60, 0x18])); // jmp [rax+0x18]
     }
 
     #[test]
