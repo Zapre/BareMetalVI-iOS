@@ -3784,7 +3784,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
             if let Some(pages) = &*addresses { pages.write_at(8 * index, &address); }
             // No texture view takes this path: no minimum LOD clamp.
-            if let Some(pages) = &*strides { Self::write_stride_words(pages, index, stride, 0); }
+            if let Some(pages) = &*strides { Self::write_stride_words(pages, index, stride, 0, 0); }
         };
         match quick {
             Quick::General => None,
@@ -5013,20 +5013,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// `HEAP_VIEWS` its image metadata ([`super::descriptors::image_word`]).
     fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
         let image = view.map_or(0, |v| self.image_word(v));
-        Self::write_stride_words(pages, index, self.stride_word(view), image);
+        let kind = view.map_or(0, |v| self.kind_word(v));
+        Self::write_stride_words(pages, index, self.stride_word(view), image, kind);
+    }
+
+    /// [`super::descriptors::kind_word`], where the heap kind guard is on (0 elsewhere: no
+    /// table section holds it).
+    pub(super) fn kind_word(&self, view: &crate::descriptor::View) -> u32 {
+        if !super::shaders::heap_kind_guard() {
+            return 0;
+        }
+        super::descriptors::kind_word(view, &self.resources.borrow())
     }
 
     fn image_word(&self, view: &crate::descriptor::View) -> u32 {
         super::descriptors::image_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
     }
 
-    /// [`Self::write_strides`] with the two dwords given.
-    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, image: u32) {
+    /// [`Self::write_strides`] with the dwords given: the stride, the image metadata, and the
+    /// view kind where the table has its section (the heap kind guard).
+    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, image: u32, kind: u32) {
         // Shaders read no view index past `HEAP_VIEWS`; the image words follow there.
         let views = baremetal_shader::emit::HEAP_VIEWS as usize;
         if index < views {
             pages.write_at(index, &[stride]);
             pages.write_at(views + index, &[image]);
+            if pages.len() >= table_bytes(true) {
+                pages.write_at(baremetal_shader::emit::VIEW_KINDS as usize + index, &[kind]);
+            }
         }
     }
 
@@ -5044,8 +5058,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(made.clone());
         }
         self.write_null_buffers(heap)?;
-        // A stride, then image metadata, for every index a shader can compute.
-        let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
+        // A stride, then image metadata (then with the heap kind guard the view kind), for every
+        // index a shader can compute.
+        let pages = Rc::new(Pages::new(&self.backend, table_bytes(super::shaders::heap_kind_guard()))?);
         // Read in place, a chunk of the heap per lock of the view table (#13).
         self.each_view(heap, |index, view| self.write_strides(&pages, index, Some(view)));
         *heap.strides.borrow_mut() = Some(pages.clone());
@@ -8376,4 +8391,11 @@ fn the_pool_window_is_32_mib_on_a_phone_and_none_elsewhere_unless_asked() {
     assert_eq!(window_bytes(Some(""), true), 32 << 20);
     assert_eq!(window_bytes(Some("many"), true), 32 << 20);
     assert_eq!(window_bytes(Some("many"), false), 0);
+}
+
+/// Bytes of a heap's view-stride table: a stride and an image metadata word for every index a
+/// shader can compute (`HEAP_VIEWS`), and with the heap kind guard a view-kind word too
+/// (`baremetal_shader::emit::VIEW_KINDS`).
+pub(super) fn table_bytes(kind_guard: bool) -> usize {
+    baremetal_shader::emit::HEAP_VIEWS as usize * if kind_guard { 12 } else { 8 }
 }

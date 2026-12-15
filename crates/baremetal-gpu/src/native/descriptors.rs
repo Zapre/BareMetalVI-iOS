@@ -434,6 +434,18 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
     std::array::from_fn(|i| (mapping >> (3 * i) & 7).min(5) as u8)
 }
 
+/// The view-kind word at `VIEW_KINDS + i` (`baremetal_shader::emit`, "Heap kind guard",
+/// `BAREMETAL_SHADER_HEAP_KIND_GUARD`): 0 where the slot holds no texture view (nothing, a null
+/// view, a buffer, a sampler), else 1 plus its dimension (1: the texture's own; then 2D, 2D array,
+/// 3D, cube, cube array). A guarded shader samples a heap slot it computed only where this is not
+/// 0, and reads zeros elsewhere, as the console does from an empty descriptor.
+pub(super) fn kind_word<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> u32 {
+    match decode(view, resources) {
+        Some(Decoded::Image { dim, .. }) => 1 + dim.map_or(0, |d| 1 + d as u32),
+        _ => 0,
+    }
+}
+
 /// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
 /// UAV's W range. Other descriptors write zero.
 pub(super) fn image_word<T, S: std::hash::BuildHasher>(
@@ -931,6 +943,28 @@ mod tests {
         assert_eq!(word(View::Placed(true, resource, placed)), 12);
         resource[0] = 3;
         assert_eq!(word(View::Placed(true, resource, placed)), 0);
+    }
+
+    /// The view-kind words of the heap kind guard: not 0 for a texture view (shader or
+    /// unordered access, a view of part of it or the whole texture), 0 for what holds no texture
+    /// (a buffer view, a constant buffer, a view of an object the host does not know).
+    #[test]
+    fn kind_words_mark_texture_views_only() {
+        use super::{BUFFER, Res, TEXTURE_2D, kind_word};
+        use crate::descriptor::View;
+        let resources: std::collections::HashMap<usize, Res<()>> = [(7, Res::Buffer(0x1000, 0x1000)), (9, Res::Texture(()))].into();
+        let word = |view: View| kind_word(&view, &resources);
+        let srv = |format: u32, dimension: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[6]) = (format, dimension, 16);
+            d
+        };
+        assert_ne!(word(View::Shader(9, None)), 0, "a whole texture");
+        assert_ne!(word(View::Shader(9, Some(srv(28, TEXTURE_2D)))), 0, "a 2D view of it");
+        assert_eq!(word(View::Shader(7, Some(srv(0, BUFFER)))), 0, "a buffer view");
+        assert_eq!(word(View::Shader(7, None)), 0, "a whole buffer");
+        assert_eq!(word(View::Constant(0x1000, 256)), 0, "a constant buffer");
+        assert_eq!(word(View::Shader(8, Some(srv(28, TEXTURE_2D)))), 0, "an object the host does not know");
     }
 
     #[test]

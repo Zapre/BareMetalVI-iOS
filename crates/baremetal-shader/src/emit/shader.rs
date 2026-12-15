@@ -36,6 +36,10 @@ pub const MEMORY_SPACE: u32 = 2;
 /// are at least this large, the slots past their own null (`emit`, "Heap
 /// indices").
 pub const HEAP_VIEWS: u32 = 1 << 21;
+/// Where the view-kind words start in the view-stride table, in dwords
+/// (`emit`, "Heap kind guard"): after the strides and the image metadata,
+/// one per index below [`HEAP_VIEWS`]; 0 where the slot holds no texture view.
+pub const VIEW_KINDS: u32 = 2 * HEAP_VIEWS;
 pub const HEAP_SAMPLERS: u32 = 2048;
 /// The heap index of the host's null raw buffer view (the null raw
 /// unordered access view at the index below), read instead of a slot that

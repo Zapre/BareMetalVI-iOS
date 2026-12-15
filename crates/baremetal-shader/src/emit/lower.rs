@@ -396,6 +396,7 @@ fn lower_program_with(
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
         lower.native_f16 = options.native_f16;
+        lower.heap_kind_guard = options.heap_kind_guard;
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -816,6 +817,12 @@ struct Lower<'a> {
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
+    /// [`Options::heap_kind_guard`](super::Options).
+    heap_kind_guard: bool,
+    /// The heap kind guard's block around the image instruction being
+    /// lowered, opened at its texture handle ([`Self::handle`]) and closed
+    /// with its results ([`Self::image`]).
+    texture_guard: Option<Option<(usize, usize)>>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1772,6 +1779,8 @@ impl<'a> Lower<'a> {
             mesh_index_bounds: false,
             frame_seconds_at: None,
             native_f16: false,
+            heap_kind_guard: false,
+            texture_guard: None,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -11625,7 +11634,13 @@ impl<'a> Lower<'a> {
             &[table, at, iu, mask, four],
         );
         let x = self.s.m.extract(c, r, 0);
-        let stride = self.as_int(x);
+        let mut stride = self.as_int(x);
+        // With the heap kind guard, only the stride bits: an integer image's
+        // word holds its format kind and no stride, and is no buffer view.
+        if self.heap_kind_guard {
+            let bits = self.s.m.i32(VIEW_STRIDE_BITS);
+            stride = self.s.m.bin(c, Bin::And, stride, bits);
+        }
         let zero = self.s.m.i32(0);
         let none = self.s.m.cmp(c, pred::EQ, stride, zero);
         // The null unordered access view sits just below the null SRV.
@@ -16014,13 +16029,117 @@ impl<'a> Lower<'a> {
     /// notes, "Read marks") after it.
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         self.s.texture_reads.clear();
+        // With the heap kind guard: what each result register holds where the
+        // guard skips the read (0 for the instruction's lanes, the old value
+        // for the others), made here, before any block the read opens.
+        // The block opens before the instruction's own code, which keeps the
+        // block it starts in for what it emits.
+        let mut skipped = Vec::new();
+        if self.heap_kind_guard
+            && let Some(index) = self.texture_guard_index(inst, (b, i))?
+        {
+            skipped = self.image_skipped(inst, b, i)?;
+            self.open_texture_guard(index);
+        }
         let lowered = self.image_op(inst, b, i);
+        if let Some(at) = self.texture_guard.take() {
+            self.close_texture_guard(at, &skipped, lowered.is_ok());
+        }
         for index in std::mem::take(&mut self.s.texture_reads) {
             if lowered.is_ok() {
                 self.mark_view_read(index);
             }
         }
         lowered
+    }
+
+    /// The values of `inst`'s result registers where the heap kind guard
+    /// skips it: 0 under its lane guard, what the register held elsewhere.
+    fn image_skipped(&mut self, inst: &Inst, b: usize, i: usize) -> Result<Vec<(Value, V)>, Why> {
+        let guard = self.guard(b, i)?;
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let mut out = Vec::new();
+        for &(reg, w) in &inst.writes {
+            if !matches!(reg, Reg::V(_)) {
+                continue;
+            }
+            let old = inst.read(reg).and_then(|o| self.i32_of(o).ok());
+            let v = match (guard, old) {
+                (Some(g), Some(old)) => self.s.m.select(c, g, zero, old),
+                _ => zero,
+            };
+            out.push((w, v));
+        }
+        Ok(out)
+    }
+
+    /// The resource-heap index of the texture `inst` reads, where the heap
+    /// kind guard applies: a read (sample, gather, load, size or level
+    /// query, not a store or an atomic) of a descriptor the program takes
+    /// from the resource heap itself at an index every lane shares (a
+    /// branch on a lane's own index would leave derivatives undefined).
+    fn texture_guard_index(&mut self, inst: &Inst, site: Site) -> Result<Option<V>, Why> {
+        let name = inst.name();
+        let reads = ["image_sample", "image_gather4", "image_load", "image_get_resinfo", "image_get_lod"]
+            .iter()
+            .any(|p| name.starts_with(p));
+        if !reads {
+            return Ok(None);
+        }
+        let Some(&src) = self.descriptors.get(&(site, false)) else { return Ok(None) };
+        if !self.is_heap_direct(src) {
+            return Ok(None);
+        }
+        let &Source::Loaded { load, first } = src else { return Ok(None) };
+        if self.x.res.waterfall.loads.contains(&load) {
+            return Ok(None);
+        }
+        let index = match self.entry_address(load) {
+            Some(address) => {
+                let here = std::mem::replace(&mut self.cur, self.s.entry);
+                let index = self.entry_heap_index(address, first, false);
+                self.cur = here;
+                index
+            }
+            None => self.heap_index(load, first, false)?,
+        };
+        Ok(Some(index))
+    }
+
+    /// Opens the heap kind guard's block for a texture at heap index
+    /// `index`: the read runs only where the slot holds a texture view.
+    fn open_texture_guard(&mut self, index: V) {
+        let c = self.cur;
+        // Clamped as the handle's index is (`Shader::heap_handle`).
+        let last = self.s.m.i32(super::HEAP_VIEWS - 1);
+        let over = self.s.m.cmp(c, pred::IUGT, index, last);
+        let index = self.s.m.select(c, over, last, index);
+        let kinds = self.s.m.i32(super::VIEW_KINDS);
+        let at = self.s.m.bin(c, Bin::Add, index, kinds);
+        let word = self.view_word(at);
+        let zero = self.s.m.i32(0);
+        let texture = self.s.m.cmp(self.cur, pred::NE, word, zero);
+        self.texture_guard = Some(self.begin_guarded(Some(texture)));
+    }
+
+    /// Closes the heap kind guard's block: each result register takes what
+    /// the read gave inside and its `skipped` value outside.
+    fn close_texture_guard(&mut self, at: Option<(usize, usize)>, skipped: &[(Value, V)], lowered: bool) {
+        let mut pairs = Vec::new();
+        let mut names = Vec::new();
+        if lowered {
+            for &(w, outside) in skipped {
+                if let Some(Val::I32(inside)) = self.vals.get(&w) {
+                    pairs.push((*inside, outside));
+                    names.push(w);
+                }
+            }
+        }
+        let merged = self.end_guarded(at, &pairs);
+        for (w, v) in names.into_iter().zip(merged) {
+            self.vals.insert(w, Val::I32(v));
+        }
     }
 
     /// Sets the read mark of resource-heap index `index` (module notes,

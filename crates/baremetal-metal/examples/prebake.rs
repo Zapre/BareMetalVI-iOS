@@ -99,6 +99,7 @@ mod run {
             water_tile_lighting: s::SHADER_WATER_TILE_LIGHTING.on(),
             quad_sample_mask: s::SAMPLE_MASK.on(),
             native_f16: s::NATIVE_F16.on(),
+            heap_kind_guard: s::SHADER_HEAP_KIND_GUARD.on(),
             ..Options::default()
         }
     }

@@ -123,6 +123,8 @@ pub(super) struct CachedMirror<E> {
     stride: u32,
     /// The image metadata word (`descriptors::image_word`).
     image_word: u32,
+    /// The view-kind word (`descriptors::kind_word`; 0 without the heap kind guard).
+    kind_word: u32,
     address: [u32; 8],
 }
 
@@ -245,7 +247,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pages.write_at(8 * index, &c.address);
         }
         if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, c.stride, c.image_word);
+            Self::write_stride_words(pages, index, c.stride, c.image_word, c.kind_word);
         }
         if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
         if let Some(title) = c.title {
@@ -290,6 +292,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
             stride: self.stride_word(Some(view)),
             image_word: self.image_word(view),
+            kind_word: self.kind_word(view),
             address: self.address_words(Some(view)),
         };
         let mut cache = self.mirror_cache.borrow_mut();

@@ -664,6 +664,11 @@ impl<B: ComputeBackend> Pages<B> {
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
     /// dword old or new (one aligned store a dword), not the words all old or all new.
+    /// Its size in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
     pub fn write_at(&self, at: usize, words: &[u32]) {
         assert!((at + words.len()) * 4 <= self.len);
         for (i, &w) in words.iter().enumerate() {

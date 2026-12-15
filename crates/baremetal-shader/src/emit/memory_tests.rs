@@ -1196,3 +1196,75 @@ fn a_view_descriptors_tail_dwords_are_the_arrays_fields() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+/// The heap kind guard (`emit`, "Heap kind guard"): with it, a texture read at a resource-heap
+/// slot the program computes, at an index every lane shares, first reads the slot's view-kind
+/// word (the view-stride table, root SRV `VIEW_STRIDES`) and stays valid DXIL; without it the
+/// program is as before, with no table bound.
+#[test]
+fn the_heap_kind_guard_reads_the_kind_table_only_when_on() {
+    let lower_with = |guard: bool| {
+        let mut w = vec![s_mov_b32(5, ZERO as u8)];
+        w.extend(s_load(3, 12, 4, 32));
+        w.push(S_WAITCNT_ALL);
+        w.extend((0..2).map(|v| v_mov_b32(v, ZERO)));
+        // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+        w.extend([0xF000_1F08, 0x0003_0200]);
+        w.push(S_WAITCNT_ALL);
+        w.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            view_marks: false,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            zero_copy_memory: false,
+            volume_uav_range: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            builder_fenced: false,
+        };
+        let options = super::Options { heap_kind_guard: guard, ..Default::default() };
+        lower::lower_graphics_pruned(&parts, false, None, options).expect("lower")
+    };
+    let off = lower_with(false);
+    let on = lower_with(true);
+    assert!(off.heap && on.heap, "a heap-direct read");
+    assert!(off.root_srvs.is_empty(), "without the guard no table is bound");
+    assert_eq!(on.root_srvs, [super::VIEW_STRIDES], "the guard reads the view-kind words");
+    assert_ne!(on.dxil, off.dxil);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut on.dxil.clone()).expect("DXIL validation failed");
+    }
+}

@@ -784,6 +784,8 @@ super::switches! {
         "Turns before a vertex or mesh program's loop stops, if below SHADER_LOOP_LIMIT: caps draws whose loop counts are wrong";
     SHADER_OPT: Int = "1024", Shader, Experimental, Value,
         "64 raw loads, 128 quad swaps, 512 LDS wave lockstep first, 1024 declared early depth (#23, #627, #745, review 12-15)";
+    SHADER_HEAP_KIND_GUARD: Bool = "off", Shader, Experimental, Number,
+        "1: a texture at a heap slot a shader computes is read only where the slot holds one, else zeros (needs a prebake)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

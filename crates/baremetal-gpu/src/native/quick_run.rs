@@ -121,7 +121,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     pages.write_at(8 * index, &address);
                 }
                 if let Some(pages) = &*strides {
-                    Self::write_stride_words(pages, index, stride, 0);
+                    Self::write_stride_words(pages, index, stride, 0, 0);
                 }
             }
         };

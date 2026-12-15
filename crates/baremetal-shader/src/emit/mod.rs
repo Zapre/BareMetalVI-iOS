@@ -100,6 +100,15 @@
 //!   buffer SRV (UAV). The index comes from data, and a texture descriptor
 //!   read as a buffer one is a wild address (the texture's shifted 8 bits
 //!   down: GPU faults at low addresses).
+//! * **Heap kind guard** ([`Options::heap_kind_guard`], added 2026-12-16):
+//!   a texture sampled, gathered, loaded or sized at a resource-heap slot
+//!   the program computes, at an index every lane shares, is read in a block
+//!   of its own entered only where the slot's view-kind word (the view-stride
+//!   table's dword [`VIEW_KINDS`]` + i`) is not 0; elsewhere its results are
+//!   0 for the instruction's lanes, as the console reads from an empty
+//!   descriptor. Metal leaves a texture read through a null or non-texture
+//!   heap entry undefined, and Apple GPUs were seen to hang on draws that
+//!   sample textures at indices from data.
 //! * **Heap access** ([`HostShader::heap`], [`HostShader::heap_writes`],
 //!   added 2026-11-24): whether the shader takes descriptors from the
 //!   resource heap itself, and unordered access views among them; the
@@ -300,7 +309,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use shader::{
-    ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
+    ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW, VIEW_KINDS,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
     VIEW_WRITES_BYTES,
@@ -630,6 +639,11 @@ pub struct Options {
     /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
     /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
     pub native_f16: bool,
+    /// A texture read at a resource-heap slot the program computes runs only where the slot
+    /// holds a texture view, by the view-kind words (module notes, "Heap kind guard"), and
+    /// reads zeros elsewhere. Off by default; the native host sets it from
+    /// `BAREMETAL_SHADER_HEAP_KIND_GUARD=1` and must then keep the view-kind words.
+    pub heap_kind_guard: bool,
     /// A mesh primitive with a corner past the program's vertices is culled. A corner is nine
     /// bits of what the program exports, so up to 511, and the program's vertices are 256 at
     /// most: on the console a meshlet's own data keeps its corners inside, but where the lists

@@ -61,6 +61,14 @@ pub(crate) fn fenced_builder(on: bool, container: &[u8], o: Options) -> Options 
     Options { builder_fenced: on && crate::pipeline::is_builder_container(container), ..o }
 }
 
+/// `BAREMETAL_SHADER_HEAP_KIND_GUARD`: translated shaders sample a texture at a resource-heap
+/// slot they compute only where the slot holds a texture view, zeros elsewhere (`emit`, "Heap
+/// kind guard"), and the host keeps the view-kind words they read for that. Off by default.
+pub(crate) fn heap_kind_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::SHADER_HEAP_KIND_GUARD.on())
+}
+
 pub(super) fn sample_mask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
@@ -93,6 +101,10 @@ pub fn options() -> Options {
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.
         native_f16: baremetal_core::switches::NATIVE_F16.on(),
+        // `BAREMETAL_SHADER_HEAP_KIND_GUARD=1`: textures at heap slots a shader computes are read
+        // only where the slot holds one (the view-kind table, [`heap_kind_guard`]). Part of the
+        // options, so of the shader cache key.
+        heap_kind_guard: heap_kind_guard(),
         ..Options::default()
     }
 }

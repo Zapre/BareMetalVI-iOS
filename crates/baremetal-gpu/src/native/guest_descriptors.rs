@@ -321,7 +321,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pages.write_at(8 * index, &[0; 8]);
         }
         if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, 0, 0);
+            Self::write_stride_words(pages, index, 0, 0, 0);
         }
     }
 
