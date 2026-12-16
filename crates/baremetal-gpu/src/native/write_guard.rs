@@ -30,9 +30,10 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::GPU_WRITE_GUARD.on())
 }
 
-/// A bit per page of the pool at `base` (`len` bytes) that only the title's CPU code writes, from
-/// the ranges `ranges` gives (`cpu_only`'s shape: the first range overlapping a span); `None` where
-/// there is none.
+/// A bit per page of the pool at `base` (`len` bytes) wholly inside a range only the title's CPU code
+/// writes, from the ranges `ranges` gives (`cpu_only`'s shape: the first range overlapping a span);
+/// `None` where there is none. A page a range covers in part keeps its run: job rings are not page
+/// aligned, and the first and last page of a queue's rings hold other title data the GPU may read.
 pub(crate) fn pages_in(base: usize, len: u64, ranges: &dyn Fn(usize, usize) -> Option<(usize, usize)>) -> Option<Vec<u64>> {
     let end = base.saturating_add(len as usize);
     let page = PAGE as usize;
@@ -44,14 +45,14 @@ pub(crate) fn pages_in(base: usize, len: u64, ranges: &dyn Fn(usize, usize) -> O
             break;
         }
         let bits = bits.get_or_insert_with(|| vec![0; (len.div_ceil(PAGE) as usize).div_ceil(64)]);
-        for p in (from - base) / page..(to - base).div_ceil(page) {
+        for p in (from - base).div_ceil(page)..(to - base) / page {
             if let Some(w) = bits.get_mut(p / 64) {
                 *w |= 1 << (p % 64);
             }
         }
         at = to;
     }
-    bits
+    bits.filter(|b| b.iter().any(|&w| w != 0))
 }
 
 /// With the guard: the pages of the pool at `base` the system layer says only the title's CPU code
@@ -180,14 +181,18 @@ mod tests {
 
     #[test]
     fn the_pages_of_cpu_only_ranges_are_found_in_a_pool() {
-        // Two ranges in the pool at 0x10_0000 (16 pages): pages 1-2 and the second half of 9.
+        // In the pool at 0x10_0000 (16 pages): pages 1-2 whole (command pages), the second half of
+        // page 9 (a ring's first page), and a ring span from the middle of page 11 to the middle of
+        // page 14: only the pages wholly inside a range lose their run.
         let ranges = |at: usize, len: usize| {
-            [(0x11_0000usize, 0x2_0000usize), (0x19_8000, 0x8000)]
+            [(0x11_0000usize, 0x2_0000usize), (0x19_8000, 0x8000), (0x1b_8000, 0x3_0000)]
                 .into_iter()
                 .find(|&(s, n)| s < at + len && at < s + n)
         };
         let bits = pages_in(0x10_0000, 16 * PAGE, &ranges).unwrap();
-        assert_eq!(bits, [0b10_0000_0110]);
+        assert_eq!(bits, [0b11_0000_0000_0110]);
+        let partial = |at: usize, len: usize| (0x19_8000usize < at + len && at < 0x1a_0000).then_some((0x19_8000usize, 0x8000usize));
+        assert_eq!(pages_in(0x10_0000, 16 * PAGE, &partial), None, "a page covered in part keeps its run");
         assert_eq!(pages_in(0x40_0000, 16 * PAGE, &ranges), None, "none in another pool");
     }
 
