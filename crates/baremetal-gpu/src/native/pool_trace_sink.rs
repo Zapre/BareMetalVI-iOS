@@ -163,6 +163,17 @@ fn sample(metal_allocated: u64, spans: u64) -> Sample {
     }
 }
 
+/// What release let go of and what the entries it mirrored again keep, in bytes since launch
+/// (`release_views`).
+static RELEASE: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
+
+pub(crate) fn release(freed: u64, kept: u64) {
+    if on() {
+        RELEASE[0].store(freed, Relaxed);
+        RELEASE[1].store(kept, Relaxed);
+    }
+}
+
 /// The texture copies' bytes and what the budget counts, as the title keeps to its budget.
 pub(crate) fn textures(copies: u64, counted: u64) {
     if on() {

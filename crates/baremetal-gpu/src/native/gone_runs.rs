@@ -12,20 +12,20 @@
 //!    holds such an entry mirrors it again, over the runs there are now, before it is encoded.
 //! 2. It waits as the view pair of a gone run waits ([`Idle`]: some frames, then the work
 //!    submitted until then). The entries that still name it were not mirrored since step 1, so no
-//!    work since read them through a table: they get the null view and stay without a stamp, so
-//!    they are mirrored again at their next use. An entry stamped again meanwhile (a path that
-//!    wrote the buffer into it again) is not nulled: it loses its stamp, and the buffers of that
-//!    step wait anew.
+//!    work since read them through a table: each is mirrored again now, over the runs there are
+//!    now (a run is made for its view where none holds it), never given the null view
+//!    (`release_views`). An entry stamped again meanwhile (a path that wrote the buffer into it
+//!    again) loses its stamp. A buffer an entry still names after that (its mirror failed, or such
+//!    a path) waits anew; the others go on to step 3.
 //! 3. Once the work submitted before step 2 has finished, the handle goes, and the buffer with
 //!    the last reference Metal keeps (a heap holds a removed allocation until the work before its
 //!    removal is done). Until then a buffer in the queue's residency set also stays there.
 //!
 //! The buffers of a pool the title releases meanwhile go with the pool's (`forget_released`).
-//! shortcut: a shader that takes an entry from the heap at an index it computes, which no table
-//! names, reads the null view after step 2 until something mirrors the entry again (the title
-//! writing its record, a table that holds it, a change of the pages under it); and an entry whose
-//! mirror failed in a table keeps the buffer for that submission's work, which step 2 may then
-//! null under it. Both read zeros there, not freed memory.
+//! Step 2 once gave such entries the null view, and a shader that takes an entry from the heap at
+//! an index it computes, which no table names, read zeros there until something mirrored the entry
+//! again: that kept the switch off on the phone. Mirrored again instead, the entry keeps showing the
+//! title's buffer over a run of its own, which costs that run's pages (counted, `Tally`).
 use super::super::live::Idle;
 use super::*;
 
@@ -53,6 +53,8 @@ pub(super) struct GoneRuns<Buf> {
     idle: Idle<u64>,
     /// Nulled, oldest first, waiting for step 3.
     nulled: std::collections::VecDeque<Nulled<Buf>>,
+    /// What step 2 let go of and what the entries it mirrored again keep.
+    pub tally: crate::native::release_views::Tally,
 }
 
 impl<Buf> GoneRuns<Buf> {
@@ -65,6 +67,7 @@ impl<Buf> GoneRuns<Buf> {
             next: 0,
             idle: Idle::default(),
             nulled: Default::default(),
+            tally: Default::default(),
         }
     }
 
@@ -222,52 +225,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if ready.is_empty() {
             return;
         }
-        // Without the null view the entries keep naming the buffers, as without the switch.
-        let Ok(null) = self.null_view() else { return };
         let bufs: Vec<Rc<B::Buffer>> = ready.iter().map(|h| h.buf.clone()).collect();
-        let (mut nulled, mut again) = (0usize, 0usize);
+        let runs_bytes = || self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
+        let before = runs_bytes();
+        let (mut mirrored, mut again) = (0usize, 0usize);
         for heap in self.gone_heaps() {
             let found = self.backend.entries_naming(&heap.heap, &bufs);
             let (quiet, stamped) = split_entries(found, heap.count, |i| {
                 heap.mirrored.borrow().contains_key(&i)
             });
-            // The view's range stays noted (`title_views`): a change of the pages under it mirrors
-            // the entry again, as for a view of unmapped memory.
+            let step = Self::step(heap.kind);
             for &index in &quiet {
-                self.backend
-                    .write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
                 self.unstamp(&heap, index);
-                heap.typed_pending.borrow_mut().set(index, false, false);
+                // The title's record as it is now, over the runs there are now; a failure leaves
+                // the entry naming the buffer, which then waits anew below.
+                let _ = self.mirror(heap.start + index as u64 * step);
             }
             for &index in &stamped {
                 self.unstamp(&heap, index);
             }
-            // The heap's residency follows now, so the allocations go once their work is done.
             if !quiet.is_empty() {
                 self.backend.flush_heap(&heap.heap);
             }
-            (nulled, again) = (nulled + quiet.len(), again + stamped.len());
+            (mirrored, again) = (mirrored + quiet.len(), again + stamped.len());
         }
-        let buffers = ready.len();
-        if again == 0 {
-            self.gone_runs
-                .borrow_mut()
-                .nulled(ready, frame, self.backend.work_mark());
+        let kept = runs_bytes().saturating_sub(before);
+        // Only a buffer no entry of the title's names any more goes (`release_views`).
+        let heaps = self.gone_heaps();
+        let names = |bufs: &[Rc<B::Buffer>]| {
+            heaps.iter().any(|heap| self.backend.entries_naming(&heap.heap, bufs).into_iter().any(|i| i < heap.count))
+        };
+        let (go, wait) = if names(&bufs) {
+            crate::native::release_views::split_named(ready, |h| names(std::slice::from_ref(&h.buf)))
         } else {
-            // A path wrote one of them into an entry after step 1: forgotten again, they wait anew.
+            (ready, Vec::new())
+        };
+        let freed: u64 = go.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
+        let (buffers, waiting) = (go.len(), wait.len());
+        if !wait.is_empty() {
+            let bufs: Vec<Rc<B::Buffer>> = wait.iter().map(|h| h.buf.clone()).collect();
             self.forget_gone(&bufs);
-            self.gone_runs.borrow_mut().wait(ready);
+            self.gone_runs.borrow_mut().wait(wait);
         }
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n <= 16 || n.is_power_of_two() {
-            tracing::info!(
-                buffers,
-                nulled,
-                again,
-                times = n,
-                "gone runs: the heap entries that still named their buffers show nothing until mirrored again; the buffers go once the work before has finished (BAREMETAL_POOL_RELEASE_GONE_RUNS)"
-            );
+        if !go.is_empty() {
+            self.gone_runs.borrow_mut().nulled(go, frame, self.backend.work_mark());
+        }
+        let line = {
+            let mut g = self.gone_runs.borrow_mut();
+            g.tally.note(freed, kept);
+            super::super::pool_trace_sink::release(g.tally.freed, g.tally.kept);
+            g.tally.line(std::time::Instant::now())
+        };
+        if let Some(line) = line {
+            tracing::info!(buffers, waiting, mirrored, again, "{line} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");
         }
     }
 
