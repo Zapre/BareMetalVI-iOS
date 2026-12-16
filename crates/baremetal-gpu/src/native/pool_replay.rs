@@ -5,10 +5,12 @@
 //! * runs: how many, and their bytes;
 //! * the working set: every buffer over pool memory that is alive (runs, buffers of gone runs the
 //!   host still holds, the trace's other buffers), each counted whole, overlaps counted per buffer;
-//! * wired, estimated: [`WIRED_BASE_MIB`] plus the buffers alive that work has used, each whole. On
-//!   the phone, after the GPU first used the pool's buffers, wired was Metal's allocation plus 1,314
-//!   MiB (sd 516 MiB, 80 samples of 9 launches, 2026-12-16); before that use it was ~3 GB lower at
-//!   the same allocation. A buffer costs its whole size once work uses it, whatever pages it touched;
+//! * wired, estimated: [`WIRED_BASE_MIB`] plus Metal's allocation as the replay has it: the working
+//!   set, and the texture copies and spans of the trace's last sample (the policy does not change
+//!   them). On the phone wired was Metal's allocation plus 1,268 MiB (sd 37, the 4 samples of
+//!   capture 1 before its memory warning; the logs of 9 launches gave 1,314, sd 516), and Metal's
+//!   allocation was the live runs, the gone runs' buffers still held, the texture copies and the
+//!   spans to within ±0.3 GB: every live buffer whole, used or not, overlaps counted per buffer;
 //! * violations: a page a sweep found marked (a lookup of the GPU's through the page table) or a
 //!   command named, which the replayed policy had let go: its loads read zeros, and its stores are
 //!   lost if the mark says it was written. A page stays violated until a run holds it again.
@@ -32,13 +34,13 @@
 //! never a violation.
 
 use super::follow::{FollowInputs, FollowOpts, PoolIn, follow_pools};
-use super::pool_trace::{BufferEvent, BufferKind, Header, Mark, PoolSeen, Record, Sample, bits_of_runs};
+use super::pool_trace::{BufferEvent, BufferKind, Header, Mark, PoolSeen, Record, Sample, bits_of_runs, id_place};
 use super::regions::{PAGE, Regions, bit};
 use super::runs_idle::RunsIdle;
 use std::collections::{HashMap, HashSet};
 
 /// Wired memory the phone had besides the pool's buffers, in MiB (see the module's notes).
-pub(crate) const WIRED_BASE_MIB: u64 = 1314;
+pub(crate) const WIRED_BASE_MIB: u64 = 1268;
 /// What `NativeHost` gives `Regions::new` as the frames a command's run stays (`RUN_IDLE`).
 const RUN_IDLE: u64 = 600;
 const MIB: u64 = 1 << 20;
@@ -167,8 +169,8 @@ pub(crate) struct Row {
     pub runs_mib: u64,
     pub working_set_mib: u64,
     pub wired_mib: u64,
-    /// Of `wired_mib`, the stream pool's runs (live, and gone but held) that work used: what a
-    /// smaller streaming pool or budget could take off at most.
+    /// Of `wired_mib`, the stream pool's runs (live, and gone but held): what a smaller streaming
+    /// pool or budget could take off at most.
     pub stream_mib: u64,
     /// The wired memory the trace measured here, if it did, and the rest of what it measured.
     pub measured_mib: Option<u32>,
@@ -185,6 +187,11 @@ pub(crate) struct Summary {
     pub peak_wired_mib: u64,
     /// The stream pool's part of the wired estimate at its peak ([`Row::stream_mib`]).
     pub stream_at_peak_mib: u64,
+    /// What the trace's own run let go by release and what views kept alive in its place (made
+    /// again for entries mirrored again), MiB since launch at its last sample: what the release
+    /// that ran there saved, and what option (b) cost of it. `None` without release.
+    pub trace_released_mib: Option<u32>,
+    pub trace_view_kept_mib: Option<u32>,
     pub end_runs_mib: u64,
     /// Marks of pages no run held: each a frame's loads that read zeros.
     pub touches: u64,
@@ -214,6 +221,8 @@ pub(crate) struct Summary {
 
 /// A replay in progress.
 pub(crate) struct Replay {
+    /// The texture copies and spans of the trace's last sample, in bytes.
+    copies_spans: u64,
     policy: Policy,
     header: Header,
     idle: RunsIdle,
@@ -243,6 +252,7 @@ impl Replay {
         let idle = RunsIdle::with(policy.frames, policy.loading, policy.cut, policy.burst);
         let runs = Regions::new(policy.gap, RUN_IDLE);
         Replay {
+            copies_spans: 0,
             policy,
             header,
             idle,
@@ -457,23 +467,26 @@ impl Replay {
         let runs = self.bufs.iter().map(|(k, (_, b))| (Some(k.0), *b));
         let gone = self.gone.iter().map(|&(_, pool, b)| (Some(pool), b));
         let all = runs.chain(gone).chain(self.other.values().map(|&b| (None, b)));
-        let (mut ws, mut wired, mut stream_wired) = (0, 0, 0);
+        let (mut ws, mut stream_ws) = (0, 0);
         for (pool, b) in all {
             ws += b.bytes;
-            if b.used {
-                wired += b.bytes;
-                if pool.is_some() && pool == stream {
-                    stream_wired += b.bytes;
-                }
+            if pool.is_some() && pool == stream {
+                stream_ws += b.bytes;
             }
         }
+        if let (Some(c), Some(sp)) = (sample.texture_copies_mib, sample.spans_mib) {
+            self.copies_spans = (u64::from(c) + u64::from(sp)) * MIB;
+        }
+        let s = &mut self.summary;
+        s.trace_released_mib = sample.released_mib.or(s.trace_released_mib);
+        s.trace_view_kept_mib = sample.view_kept_mib.or(s.trace_view_kept_mib);
         let row = Row {
             frame: self.frame,
             runs: census.runs,
             runs_mib: mib(census.bytes),
             working_set_mib: mib(ws),
-            wired_mib: WIRED_BASE_MIB + mib(wired),
-            stream_mib: mib(stream_wired),
+            wired_mib: WIRED_BASE_MIB + mib(ws + self.copies_spans),
+            stream_mib: mib(stream_ws),
             measured_mib: sample.wired_mib,
             sample,
             violated: self.open.len() as u64,
@@ -518,20 +531,22 @@ pub(crate) fn replay(header: &Header, records: &[Record], policy: Policy) -> (Su
 pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], rows: bool) -> String {
     use std::fmt::Write;
     let mut out = String::from(
-        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB  violated pages stream/other (first)\n",
+        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB  violated pages stream/other (first)  trace's released/kept by views MiB\n",
     );
     for p in policies {
         let (s, rs) = replay(header, records, p.clone());
         let _ = writeln!(
             out,
-            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}  {}/{} ({})",
+            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}  {}/{} ({})  {}/{}",
             p.name, s.peak_runs_mib, s.peak_working_set_mib, s.peak_wired_mib, s.end_runs_mib, s.touches, s.lost_writes, s.pages,
             s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows,
             s.capture_misses, s.first_capture_miss.map_or("-".to_string(), |f| f.to_string()),
             s.stream_at_peak_mib,
             s.stream_pages,
             s.pages - s.stream_pages,
-            s.first_violation.map_or("-".to_string(), |f| f.to_string())
+            s.first_violation.map_or("-".to_string(), |f| f.to_string()),
+            s.trace_released_mib.map_or("-".to_string(), |v| v.to_string()),
+            s.trace_view_kept_mib.map_or("-".to_string(), |v| v.to_string())
         );
         if rows {
             for r in rs {
@@ -548,40 +563,90 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
 }
 
 /// The wired memory the trace's own run measured, fitted on what it held: at each [`Record::Frame`]
-/// with wired, `used` is the bytes of the buffers over pool memory alive that work had used (every
-/// kind, as the trace has them), with the sample's other terms. A least-squares fit of wired on
-/// `used` alone, and on `used` with each other term the trace has, with the residuals.
+/// with wired, `live` is the bytes of the buffers over pool memory made and not yet released
+/// (every kind, as the trace has them; Metal's allocation counts every live buffer, used or not),
+/// with the sample's other terms; and how much of `live` lies over pages another live buffer also
+/// covers (`pool_trace::id_place`). A least-squares fit of wired on `live` alone, and on `live` with
+/// each other term the trace has, with the residuals.
 pub(crate) fn calibrate(records: &[Record]) -> String {
     use std::fmt::Write;
-    let mut live: HashMap<u64, Buf> = HashMap::new();
-    // (wired, used, spans, texture copies, warm waiting)
+    let mut live: HashMap<u64, u64> = HashMap::new();
+    // (wired, live, spans, texture copies, warm waiting)
     let mut rows: Vec<[Option<f64>; 5]> = Vec::new();
+    let mut lines = String::new();
+    // Ids carry where a buffer lies only from the recorder of 422539f6 on; before, they count up
+    // from 1 and say nothing of it.
+    let placed = records.iter().any(|r| matches!(r, Record::Buffer { id, .. } if *id >> 32 != 0));
+    // The samples fitted stop where wired falls more than 1 GiB below its peak so far: a memory
+    // warning, the system taking memory back, the end.
+    let (mut peak, mut collapsed) = (0u32, None);
     for r in records {
         match r {
-            Record::Buffer { event, id, bytes, .. } => match event {
-                BufferEvent::Made => {
-                    live.insert(*id, Buf { bytes: *bytes, used: false, named: false });
+            Record::Buffer { event: BufferEvent::Made, id, bytes, .. } => {
+                live.insert(*id, *bytes);
+            }
+            Record::Buffer { event: BufferEvent::Released, id, .. } => {
+                live.remove(id);
+            }
+            Record::Frame { frame, sample } if sample.wired_mib.is_some() => {
+                let wired = sample.wired_mib.unwrap_or(0);
+                peak = peak.max(wired);
+                if collapsed.is_none() && wired + 1024 < peak {
+                    collapsed = Some(*frame);
                 }
-                BufferEvent::FirstUsed => live.entry(*id).or_insert(Buf { bytes: *bytes, used: true, named: false }).used = true,
-                BufferEvent::Released => {
-                    live.remove(id);
+                let all: u64 = live.values().sum();
+                // Distinct pages under the live buffers, by pool.
+                let mut spans: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+                for (&id, &bytes) in &live {
+                    let (pool, page) = id_place(id);
+                    spans.entry(pool).or_default().push((page, page + bytes.div_ceil(PAGE)));
                 }
-            },
-            Record::Frame { sample, .. } if sample.wired_mib.is_some() => {
-                let used: u64 = live.values().filter(|b| b.used).map(|b| b.bytes).sum();
+                let mut distinct = 0;
+                for v in spans.values_mut() {
+                    v.sort_unstable();
+                    let mut end = 0;
+                    for &(a, b) in v.iter() {
+                        if b > end {
+                            distinct += b - a.max(end);
+                            end = b;
+                        }
+                    }
+                }
+                let distinct = distinct * PAGE;
                 let f = |v: Option<u32>| v.map(f64::from);
-                rows.push([f(sample.wired_mib), Some((used / MIB) as f64), f(sample.spans_mib), f(sample.texture_copies_mib), f(sample.warm_waiting)]);
+                if collapsed.is_none() {
+                    rows.push([f(sample.wired_mib), Some((all / MIB) as f64), f(sample.spans_mib), f(sample.texture_copies_mib), f(sample.warm_waiting)]);
+                }
+                let o = |v: Option<u32>| v.map_or("    -".to_string(), |v| format!("{v:5}"));
+                let place = if placed {
+                    format!("over distinct pages {:5} (overlap {:5})", distinct / MIB, all.saturating_sub(distinct) / MIB)
+                } else {
+                    "(ids without places: no overlap)".to_string()
+                };
+                let _ = writeln!(
+                    lines,
+                    "  frame {frame:6}: wired {} metal {} live {:5} {place} copies {} spans {} warm waiting {} released {} kept by views {}{}",
+                    o(sample.wired_mib),
+                    o(sample.metal_allocated_mib),
+                    all / MIB,
+                    o(sample.texture_copies_mib),
+                    o(sample.spans_mib),
+                    o(sample.warm_waiting),
+                    o(sample.released_mib),
+                    o(sample.view_kept_mib),
+                    if collapsed.is_some() { "  (after the collapse: not fitted)" } else { "" }
+                );
             }
             _ => {}
         }
     }
-    let names = ["used", "spans", "texture copies", "warm waiting"];
-    let mut out = format!("calibration: {} samples with wired\n", rows.len());
-    let base: Vec<f64> = rows.iter().filter_map(|r| Some(r[0]? - r[1]?)).collect();
+    let names = ["live", "spans", "texture copies", "warm waiting"];
+    let mut out = format!("calibration: {} samples with wired fitted\n{lines}", rows.len());
+    let base: Vec<f64> = rows.iter().filter_map(|r| Some(r[0]? - r[1]? - r[2].unwrap_or(0.0) - r[3].unwrap_or(0.0))).collect();
     if !base.is_empty() {
         let mean = base.iter().sum::<f64>() / base.len() as f64;
         let sd = (base.iter().map(|b| (b - mean).powi(2)).sum::<f64>() / base.len() as f64).sqrt();
-        let _ = writeln!(out, "  wired - used: mean {mean:.0} MiB, sd {sd:.0} (the replay's base is {WIRED_BASE_MIB})");
+        let _ = writeln!(out, "  wired - (live + copies + spans): mean {mean:.0} MiB, sd {sd:.0} (the replay's base is {WIRED_BASE_MIB})");
     }
     // Terms the trace has in every row and that change.
     let have: Vec<usize> = (1..5)
@@ -726,14 +791,13 @@ mod tests {
         let (s, rows) = replay(&h, &recs, Policy::off());
         assert_eq!((s.touches, s.lost_writes, s.pages, s.dropped), (0, 0, 0, 0));
         assert_eq!((s.capture_misses, s.first_capture_miss), (10, Some(400)), "the trace's own misses");
-        // Pool 1 is the stream pool: all 9 MiB of runs work used are its.
-        assert_eq!((s.peak_wired_mib, s.stream_at_peak_mib), (WIRED_BASE_MIB + 9, 9));
+        // Pool 1 is the stream pool: 64 of the 96 MiB.
+        assert_eq!((s.peak_wired_mib, s.stream_at_peak_mib), (WIRED_BASE_MIB + 96, 64));
+        assert_eq!((s.trace_released_mib, s.trace_view_kept_mib), (None, None));
         assert_eq!(s.peak_runs_mib, 96);
-        // Wired counts a run once work used it: of pool 1's runs of 1 MiB, those of pages 0-99 (7) from
-        // frame 200 and of pages 600-609 (2) from frame 400; pool 2's never.
-        assert_eq!(rows.iter().find(|r| r.frame == 192).unwrap().wired_mib, WIRED_BASE_MIB);
-        assert_eq!(rows.iter().find(|r| r.frame == 384).unwrap().wired_mib, WIRED_BASE_MIB + 7);
-        assert_eq!(rows.last().unwrap().wired_mib, WIRED_BASE_MIB + 9);
+        // Wired counts every live buffer whole: all 96 MiB of runs, from the first follow.
+        assert_eq!(rows.iter().find(|r| r.frame == 192).unwrap().wired_mib, WIRED_BASE_MIB + 96);
+        assert_eq!(rows.last().unwrap().wired_mib, WIRED_BASE_MIB + 96);
         assert_eq!(s.peak_working_set_mib, 96);
     }
 
@@ -846,21 +910,25 @@ mod tests {
         assert_eq!(t.lines().count(), 1 + usual().len());
     }
 
-    /// The fit finds wired's terms in a made-up run: wired = 900 + used + 0.25 * warm waiting.
+    /// The fit finds wired's terms in a made-up run: wired = 900 + live + 0.25 * warm waiting, every
+    /// buffer made counting until released; and the overlap of buffers over the same pages.
     #[test]
     fn calibration_finds_the_terms() {
         let mut recs = Vec::new();
+        let id = |pool: u64, page: u64, seq: u64| pool << 56 | page << 32 | seq;
         for i in 0..40u64 {
-            recs.push(Record::Buffer { frame: i, event: BufferEvent::Made, kind: BufferKind::Window, id: i, bytes: 32 * MIB });
-            if i % 2 == 0 {
-                recs.push(Record::Buffer { frame: i, event: BufferEvent::FirstUsed, kind: BufferKind::Window, id: i, bytes: 32 * MIB });
+            // Buffers of 32 MiB, one after another in pool 3, and from i = 30 a second over each
+            // (512 pages = 32 MiB further back): 32 MiB of overlap each.
+            recs.push(Record::Buffer { frame: i, event: BufferEvent::Made, kind: BufferKind::Run, id: id(3, i * 512, i), bytes: 32 * MIB });
+            if i >= 30 {
+                recs.push(Record::Buffer { frame: i, event: BufferEvent::Made, kind: BufferKind::Run, id: id(3, (i - 30) * 512, 100 + i), bytes: 32 * MIB });
             }
-            let used = (i / 2 + 1) * 32;
+            let live = (i + 1) * 32 + i.saturating_sub(29) * 32;
             let warm = ((i * 37) % 1024 * 4) as u32;
             recs.push(Record::Frame {
                 frame: i,
                 sample: Sample {
-                    wired_mib: Some((900 + used + u64::from(warm) / 4) as u32),
+                    wired_mib: Some((900 + live + u64::from(warm) / 4) as u32),
                     warm_waiting: Some(warm),
                     ..Sample::default()
                 },
@@ -868,7 +936,8 @@ mod tests {
         }
         let text = calibrate(&recs);
         println!("{text}");
-        assert!(text.contains("wired = 900 + 1.000 * used + 0.250 * warm waiting; residual sd 0"), "{text}");
+        assert!(text.contains("wired = 900 + 1.000 * live + 0.250 * warm waiting; residual sd 0"), "{text}");
+        assert!(text.contains("frame     39: wired  2919 metal     - live  1600 over distinct pages  1280 (overlap   320)"), "{text}");
     }
 
     /// The trace's runs and pairs are not the replay's: they do not count in its working set.

@@ -18,7 +18,8 @@
 //! * [`Record::Ask`]: a range a command named (`run_for`).
 //! * [`Record::Buffer`]: a buffer the host wraps over pool memory ([`BufferKind`]: a run's, a
 //!   window's, a pool's, a pair's), made, first named by work, or let go, with its size: what Metal
-//!   wires.
+//!   wires. Its id is `(pool & 0xFF) << 56 | (first page & 0xFFFFFF) << 32 | sequence` ([`id_place`]),
+//!   so buffers over the same pages can be told.
 //! * [`Record::Frame`]: the title's frame and what was measured then ([`Sample`]): the system's
 //!   wired memory, the footprint, Metal's allocation, texture copies, spans and the render warm-up's
 //!   pipelines, for the wired estimate's terms.
@@ -28,7 +29,7 @@
 use std::io::{self, Read, Write};
 
 pub(crate) const MAGIC: [u8; 4] = *b"BMPT";
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 
 /// A set of pages (or chunks) as runs `(first, count)`, in order.
 pub(crate) type Runs = Vec<(u32, u32)>;
@@ -84,6 +85,11 @@ pub(crate) struct Sample {
     /// The render warm-up's pipelines held, waiting and taken (`baremetal_metal::render_warm_held`).
     pub warm_waiting: Option<u32>,
     pub warm_taken: Option<u32>,
+    /// With `BAREMETAL_POOL_RELEASE_GONE_RUNS`: gone runs' buffers the release let go, and runs made
+    /// again for the heap entries it mirrored again instead (what views keep alive in their place),
+    /// both in MiB since launch.
+    pub released_mib: Option<u32>,
+    pub view_kept_mib: Option<u32>,
 }
 
 impl Sample {
@@ -92,7 +98,7 @@ impl Sample {
         Sample { wired_mib: Some(mib), ..Sample::default() }
     }
 
-    fn fields(&self) -> [Option<u32>; 8] {
+    fn fields(&self) -> [Option<u32>; 10] {
         [
             self.wired_mib,
             self.footprint_mib,
@@ -102,12 +108,36 @@ impl Sample {
             self.spans_mib,
             self.warm_waiting,
             self.warm_taken,
+            self.released_mib,
+            self.view_kept_mib,
         ]
     }
 
-    fn of(f: [Option<u32>; 8]) -> Sample {
-        let [wired_mib, footprint_mib, metal_allocated_mib, texture_copies_mib, texture_budget_counted_mib, spans_mib, warm_waiting, warm_taken] = f;
-        Sample { wired_mib, footprint_mib, metal_allocated_mib, texture_copies_mib, texture_budget_counted_mib, spans_mib, warm_waiting, warm_taken }
+    fn of(f: [Option<u32>; 10]) -> Sample {
+        let [
+            wired_mib,
+            footprint_mib,
+            metal_allocated_mib,
+            texture_copies_mib,
+            texture_budget_counted_mib,
+            spans_mib,
+            warm_waiting,
+            warm_taken,
+            released_mib,
+            view_kept_mib,
+        ] = f;
+        Sample {
+            wired_mib,
+            footprint_mib,
+            metal_allocated_mib,
+            texture_copies_mib,
+            texture_budget_counted_mib,
+            spans_mib,
+            warm_waiting,
+            warm_taken,
+            released_mib,
+            view_kept_mib,
+        }
     }
 }
 
@@ -167,6 +197,11 @@ pub(crate) enum Record {
         frame: u64,
         sample: Sample,
     },
+}
+
+/// A buffer id's pool and first page (the recorder's ids since 422539f6).
+pub(crate) fn id_place(id: u64) -> (u64, u64) {
+    (id >> 56, (id >> 32) & 0xFF_FFFF)
 }
 
 /// Pages set in a bitmap (a bit per page), as runs.
@@ -380,8 +415,9 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
     }
     let mut i = In { bytes: &bytes, at: 4 };
     let version = i.u32()?;
-    if version != VERSION {
-        return Err(bad(&format!("version {version}, this reads {VERSION}")));
+    // Version 3 is version 4 with a sample of 8 fields (no release figures).
+    if !(3..=VERSION).contains(&version) {
+        return Err(bad(&format!("version {version}, this reads 3 to {VERSION}")));
     }
     let header = Header {
         page: i.u64()?,
@@ -446,8 +482,9 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
             }
             5 => {
                 let frame = b.u64()?;
-                let mut f = [None; 8];
-                for v in &mut f {
+                let mut f = [None; 10];
+                let fields = if version == 3 { 8 } else { 10 };
+                for v in &mut f[..fields] {
                     *v = Some(b.u32()?).filter(|&w| w != u32::MAX);
                 }
                 Record::Frame { frame, sample: Sample::of(f) }
@@ -494,7 +531,14 @@ mod tests {
             Record::Frame { frame: 19, sample: Sample::wired(6100) },
             Record::Frame {
                 frame: 20,
-                sample: Sample { footprint_mib: Some(2700), warm_waiting: Some(4096), warm_taken: Some(12), ..Sample::default() },
+                sample: Sample {
+                    footprint_mib: Some(2700),
+                    warm_waiting: Some(4096),
+                    warm_taken: Some(12),
+                    released_mib: Some(300),
+                    view_kept_mib: Some(40),
+                    ..Sample::default()
+                },
             },
         ];
         let mut w = Writer::new(Vec::new(), &header).unwrap();

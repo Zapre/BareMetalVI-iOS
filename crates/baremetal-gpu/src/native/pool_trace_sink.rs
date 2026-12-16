@@ -160,6 +160,8 @@ fn sample(metal_allocated: u64, spans: u64) -> Sample {
         spans_mib: mib(spans),
         warm_waiting: Some(waiting as u32),
         warm_taken: Some(taken as u32),
+        released_mib: mib(RELEASE[0].load(Relaxed)),
+        view_kept_mib: mib(RELEASE[1].load(Relaxed)),
     }
 }
 
