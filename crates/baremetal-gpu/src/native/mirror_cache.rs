@@ -42,6 +42,12 @@ pub trait DescriptorBackend: GraphicsBackend {
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
+
+    /// Whether `entry` names the allocation of one of `buffers`, raw or through a typed view
+    /// (`ResourceBackend::entries_naming`); `true` where the backend cannot tell.
+    fn names_any(&self, _entry: &Self::Descriptor, _buffers: &[Rc<Self::Buffer>]) -> bool {
+        true
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -71,6 +77,9 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
+    }
+    fn names_any(&self, entry: &Self::Descriptor, buffers: &[Rc<Self::Buffer>]) -> bool {
+        entry.allocation().is_some_and(|a| buffers.iter().any(|b| b.allocation() == a))
     }
 }
 
@@ -197,6 +206,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn forget_cached_resource(&self, key: usize) {
         self.mirror_cache.borrow_mut().retain(|record, c| {
             let keep = c.stamp.fixed_null || c.stamp.resources.is_some_and(|(r, _)| r != key);
+            self.note_cache_removal(*record, keep);
+            keep
+        });
+    }
+
+    /// Snapshots that name one of `buffers` (gone runs', `gone_runs`) go: replayed, they would
+    /// write a buffer the host is letting go back into an entry.
+    pub(super) fn forget_cached_buffers(&self, buffers: &[Rc<B::Buffer>]) {
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let names = |e: &B::Descriptor| self.backend.names_any(e, buffers);
+            let keep = !names(&c.entry) && !c.typed.as_ref().is_some_and(|(e, _)| names(e));
             self.note_cache_removal(*record, keep);
             keep
         });

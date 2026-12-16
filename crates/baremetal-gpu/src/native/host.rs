@@ -262,6 +262,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[path = "gone_runs.rs"]
+mod gone_runs;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "note_written.rs"]
@@ -370,6 +372,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `BAREMETAL_POOL_PAIRS=pages`: the runs of the pools' pages that have a view, in place
     /// of whole chunks ([`super::regions`]).
     regions: Option<RefCell<super::regions::Regions>>,
+    /// `BAREMETAL_POOL_RELEASE_GONE_RUNS`: gone runs' buffers, until no heap entry names them.
+    gone_runs: RefCell<gone_runs::GoneRuns<B::Buffer>>,
     /// What the mapping list of one generation says of the pools' pages ([`Self::page_view`]).
     page_view: RefCell<Option<((u64, u64), Rc<PageView>)>>,
     /// The frame the runs last followed the mapping list for a command ([`Self::run_for`]).
@@ -992,6 +996,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             marked: RefCell::default(),
             idling: RefCell::default(),
             regions,
+            gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on())),
             page_view: RefCell::default(),
             runs_fresh: Cell::new(u64::MAX),
             texture_pages: RefCell::default(),
@@ -1916,6 +1921,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 kept.extend(high.remove(&id));
                 let of_pool: Vec<(usize, usize, usize)> = windows.keys().filter(|k| k.0 == id).copied().collect();
                 kept.extend(of_pool.iter().filter_map(|k| windows.remove(k)));
+                kept.extend(self.gone_runs.borrow_mut().take_pool(id));
                 if let Some(live) = &self.live {
                     live.forget(id);
                     self.marked.borrow_mut().retain(|k| k.0 != id);
@@ -5375,7 +5381,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !gone.is_empty() {
             let mut windows = self.windows.borrow_mut();
             for key in &gone {
-                windows.remove(key);
+                // `BAREMETAL_POOL_RELEASE_GONE_RUNS`: the buffer is let go in steps (`gone_runs`).
+                if let Some(buf) = windows.remove(key) { self.gone_runs.borrow_mut().hold(key.0, buf); }
             }
         }
         if recut {
@@ -7088,6 +7095,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_vendor = "apple")]
         let released = Timer::new(Metric::Released);
         self.let_go_of_pools();
+        self.release_gone_runs();
         #[cfg(target_vendor = "apple")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
