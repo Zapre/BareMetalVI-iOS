@@ -51,6 +51,8 @@ const RECENT_FAULTS: usize = 8;
 struct RecentFault {
     tid: std::thread::ThreadId,
     line: String,
+    /// [`memory_lines`] as they were at the fault.
+    memory: Vec<String>,
 }
 
 static RECENT: Mutex<VecDeque<RecentFault>> = Mutex::new(VecDeque::new());
@@ -133,7 +135,32 @@ fn rest_of_registers(g: &[u64; 16], read: &dyn Fn(usize) -> Option<u64>) -> Stri
     out
 }
 
-fn remember(line: String) {
+/// For the faulting address of an access violation and each register but `rsp`, one line on the range of title
+/// memory it lies in, if the title made one there (`baremetal_core::title_memory`): whether the title made it for
+/// the GPU or the CPU only, how the CPU maps it, and when. A value read from such a range that is no pointer says
+/// whether the GPU could have written it.
+fn memory_lines(c: &Context, r: &ExceptionRecord) -> Vec<String> {
+    const NAMES: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    ];
+    let mut asked: Vec<(&str, u64)> = Vec::with_capacity(16);
+    if r.code == 0xc000_0005 {
+        asked.push(("address", r.information[1] as u64));
+    }
+    asked.extend((0..16).filter(|&i| i != 4).map(|i| (NAMES[i], c.gpr[i])));
+    let mut seen: Vec<u64> = Vec::with_capacity(16);
+    asked
+        .into_iter()
+        .filter(|&(_, at)| {
+            let new = !seen.contains(&at);
+            seen.push(at);
+            new
+        })
+        .filter_map(|(name, at)| baremetal_core::title_memory::describe(name, at))
+        .collect()
+}
+
+fn remember(line: String, memory: Vec<String>) {
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if recent.len() == RECENT_FAULTS {
         recent.pop_front();
@@ -141,6 +168,7 @@ fn remember(line: String) {
     recent.push_back(RecentFault {
         tid: std::thread::current().id(),
         line,
+        memory,
     });
 }
 
@@ -346,7 +374,8 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
         let (c, r) = (&*ctx, &*rec);
         if r.code != 0x406d_1388 && r.code != 0xe06d_7363 {
             let line = fault_line(c, r);
-            remember(line.clone());
+            let memory = memory_lines(c, r);
+            remember(line.clone(), memory.clone());
             let g = &c.gpr;
             tracing::warn!(
                 tid = format_args!("{:?}", std::thread::current().id()),
@@ -361,6 +390,9 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
             );
             // Where, what it named, and the bytes, without the summary's abbreviations.
             tracing::warn!("fault {line}");
+            for m in &memory {
+                tracing::warn!("fault memory {m}");
+            }
             // BAREMETAL_FAULT_STACK: how the thread got here and what the address it touched is.
             if super::fault_stack::on() {
                 tracing::warn!("fault stack {}", super::fault_stack::line(c, r, stack_bounds()));
@@ -604,8 +636,15 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     // The fatal path is often a later fault of its own (a null read in the title's error path):
     // the one that started it is in the line here and in the faults kept before it.
     eprintln!("baremetal: fault on {tid:?}: {line}");
+    // SAFETY: as above.
+    for m in unsafe { memory_lines(&*ctx, &*rec) } {
+        eprintln!("baremetal: fault memory {m}");
+    }
     for f in recent_faults() {
         eprintln!("baremetal: earlier fault on {:?}: {}", f.tid, f.line);
+        for m in f.memory {
+            eprintln!("baremetal: earlier fault memory {m}");
+        }
     }
     std::process::abort();
 }
@@ -998,7 +1037,7 @@ mod recent_fault_tests {
     #[test]
     fn the_fatal_report_keeps_the_last_faults_in_order() {
         for i in 0..super::RECENT_FAULTS + 2 {
-            super::remember(format!("fault {i}"));
+            super::remember(format!("fault {i}"), Vec::new());
         }
         let kept: Vec<String> = super::recent_faults().into_iter().map(|f| f.line).collect();
         let want: Vec<String> =

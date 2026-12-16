@@ -52,6 +52,15 @@ impl Said {
     }
 }
 
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Said::Protect(p) => write!(f, "protect={p:#x}"),
+            Said::MemType(t) => write!(f, "memtype={t}"),
+        }
+    }
+}
+
 /// What [`title_protection`] says of a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protection {
@@ -122,15 +131,34 @@ pub fn gone(at: u64, len: u64) {
 /// What the title said of `[at, at + len)` (`len` 0 reads as 1), or `None` if no part of it lies in a range the
 /// title made.
 pub fn title_protection(at: u64, len: u64) -> Option<Protection> {
+    protection_in(&RANGES.read().unwrap_or_else(|e| e.into_inner()), at, len)
+}
+
+/// One line for a fault report on `at` (the faulting address, or a register's value), named `name`, if it lies in
+/// a range the title made: whether the title made that range for the GPU, how the CPU maps it, what the title said
+/// and at which generation, and the generation now. `None` also when the map is being changed at this instant (a
+/// fault report does not wait for a lock).
+pub fn describe(name: &str, at: u64) -> Option<String> {
+    let map = RANGES.try_read().ok()?;
+    let p = protection_in(&map, at, 1)?;
+    drop(map);
+    let gpu = match p.gpu {
+        Some(true) => "made for the GPU",
+        Some(false) => "made for the CPU only",
+        None => "made with nothing said of the GPU",
+    };
+    let cpu = if p.write_combined { "write-combined" } else { "cached" };
+    Some(format!("{name}={at:#x}: {gpu}, {cpu}, {}, made at generation {} (now {})", p.said, p.changed, generation()))
+}
+
+fn protection_in(map: &BTreeMap<u64, (u64, Said, u64)>, at: u64, len: u64) -> Option<Protection> {
     let end = at.saturating_add(len.max(1));
-    let map = RANGES.read().unwrap_or_else(|e| e.into_inner());
     let mut parts: Vec<(u64, u64, Said, u64)> = map
         .range(..end)
         .rev()
         .take_while(|(_, (e, _, _))| *e > at)
         .map(|(s, (e, said, made_at))| (*s, *e, *said, *made_at))
         .collect();
-    drop(map);
     parts.reverse();
     let first = parts.first()?;
     let mut covered = at;
@@ -202,6 +230,20 @@ mod tests {
 
         gone(B, 0x30000);
         assert_eq!(title_protection(B, 0x30000), None);
+    }
+
+    #[test]
+    fn a_fault_report_line_names_what_the_title_made_the_memory_for() {
+        const B: u64 = 0x7710_0000_0000;
+        made(B, 0x10000, Said::Protect(0x04 | 0x400 | 0x2000));
+        made(B + 0x10000, 0x10000, Said::Protect(0x04));
+        made(B + 0x20000, 0x10000, Said::MemType(9));
+        let line = describe("rcx", B + 0x10).unwrap();
+        assert!(line.starts_with("rcx=0x771000000010: made for the GPU, write-combined, protect=0x2404, made at generation "), "{line}");
+        assert!(describe("address", B + 0x10008).unwrap().contains(": made for the CPU only, cached, protect=0x4,"));
+        assert!(describe("r8", B + 0x2fff8).unwrap().contains(": made for the GPU, cached, memtype=9,"));
+        assert_eq!(describe("rax", B + 0x30000), None);
+        gone(B, 0x30000);
     }
 
     #[test]
