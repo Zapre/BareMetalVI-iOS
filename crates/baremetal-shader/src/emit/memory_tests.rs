@@ -1268,3 +1268,78 @@ fn the_heap_kind_guard_reads_the_kind_table_only_when_on() {
         v.validate(&mut on.dxil.clone()).expect("DXIL validation failed");
     }
 }
+
+/// `Options::memory_uses` (phase 2 of the pool views): in zero-copy mode a page-table lookup also
+/// stores 1 into its entry's dword of `u0`, so the host binds it (`memory_writes`); off, the
+/// program is as before, with no `u0`.
+#[test]
+fn memory_uses_marks_the_pages_a_lookup_reaches_only_when_on() {
+    let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
+    w.push(v_mov_b32(1, ZERO));
+    w.extend(global(12, 2, 1, 0, 0, 0)); // global_load_dword v2, v1, s[0:1]: title memory
+    w.push(S_WAITCNT_ALL);
+    w.extend(buffer_store_dword(2, 8, 0));
+    w.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lower_with = |uses: bool| {
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            view_marks: false,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: true,
+            volume_uav_range: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            builder_fenced: false,
+        };
+        let options = super::Options { memory_uses: uses, wave32_host: true, zero_copy_memory: true, ..Default::default() };
+        lower::lower_graphics_pruned(&parts, false, None, options).expect("lower")
+    };
+    let off = lower_with(false);
+    let on = lower_with(true);
+    assert!(off.memory && on.memory, "title memory through the page table");
+    assert!(!off.memory_writes, "zero-copy marks nothing without the option");
+    assert!(on.memory_writes, "the uses buffer is bound with it");
+    assert_ne!(on.dxil, off.dxil);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut on.dxil.clone()).expect("DXIL validation failed");
+    }
+}

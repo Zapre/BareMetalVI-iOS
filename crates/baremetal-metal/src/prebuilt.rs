@@ -83,6 +83,10 @@ pub fn layout_of(shader: &baremetal_shader::emit::HostShader) -> Option<RootLayo
     if shader.view_marks {
         params.push(RootParam::Uav { register: VIEW_WRITES, space: MEMORY_SPACE });
     }
+    // The pages its lookups reach (`Options::memory_uses`), last.
+    if shader.memory_writes {
+        params.push(RootParam::Uav { register: 0, space: MEMORY_SPACE });
+    }
     let static_samplers: Vec<[u32; 10]> = shader
         .static_samplers
         .iter()

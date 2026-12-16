@@ -26,6 +26,13 @@ pub fn heap_kind_guard() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::SHADER_HEAP_KIND_GUARD.on())
 }
 
+/// Whether translations mark the pages their lookups reach (`Options::memory_uses`): whenever
+/// `BAREMETAL_POOL_RUNS_IDLE` asks for marks (`measure` or a frame count).
+pub fn memory_uses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::pool_runs::asked().is_ok_and(|r| r.marks()))
+}
+
 pub fn sample_mask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
@@ -63,6 +70,9 @@ pub fn native_options(atomic_locks: bool) -> Options {
         // only where the slot holds one (the view-kind table, [`heap_kind_guard`]). Part of the
         // options, so of the shader cache key.
         heap_kind_guard: heap_kind_guard(),
+        // `BAREMETAL_POOL_RUNS_IDLE` (`measure` or a frame count): page-table lookups mark the
+        // pages they reach (`u0`), for the runs used lately. Part of the options, so of the key.
+        memory_uses: memory_uses(),
         ..Options::default()
     }
 }

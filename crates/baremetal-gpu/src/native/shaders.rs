@@ -279,7 +279,10 @@ pub fn rect_stage_in() -> bool {
 /// heap itself is not refused here: the bound heaps are at the converter's heap slots for every
 /// stage (`bind_root_render`, `bind_root` in `baremetal-metal`).
 pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
-    if shader.memory_writes {
+    // With `memory_uses` a zero-copy shader marks the pages it reaches in `u0`, which the host
+    // binds (`Binding::memory_uses`); without it, `memory_writes` is the write bitmap of a
+    // translation without `zero_copy_memory`, which this host does not keep.
+    if shader.memory_writes && !options().memory_uses {
         return Some("marks the pages it writes (translated without zero_copy_memory)");
     }
     if shader.memory && !memory {

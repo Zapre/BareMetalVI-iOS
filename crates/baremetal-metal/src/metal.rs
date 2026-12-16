@@ -1454,6 +1454,10 @@ impl ComputeBackend for Metal {
         Ok((buffer, base))
     }
 
+    fn buffer_len(&self, buffer: &Buffer) -> u64 {
+        buffer.buf.length() as u64
+    }
+
     fn make_resident(&self, queue: &Queue, buffers: &[&Buffer]) -> Result<(), String> {
         if !self.pool_sets {
             return Ok(());

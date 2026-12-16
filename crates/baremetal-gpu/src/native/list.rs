@@ -541,6 +541,9 @@ pub struct Binding {
     pub buffer_only: bool,
     /// A compute stage (`buffer_only` or not).
     pub compute: bool,
+    /// The stage marks the title pages its lookups reach (`Options::memory_uses`): the host binds
+    /// the marks after the other arguments (`super::use_marks`).
+    pub memory_uses: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
     pub texture_indices: Vec<StageTextureIndex>,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
@@ -753,6 +756,8 @@ impl Binding {
             heap_access: info.heap_access,
             buffer_only: info.buffer_only,
             compute: shader.stage == baremetal_shader::HwStage::Cs,
+            // The only `memory_writes` this host takes (`shaders::unsupported`).
+            memory_uses: shader.memory_writes,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
@@ -801,6 +806,9 @@ impl Binding {
                 register: baremetal_shader::emit::VIEW_WRITES,
                 space: MEMORY_SPACE,
             });
+        }
+        if self.memory_uses {
+            params.push(RootParam::Uav { register: 0, space: MEMORY_SPACE });
         }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,

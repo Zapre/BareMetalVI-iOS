@@ -379,6 +379,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     texture_pages: RefCell<Rc<super::texture_pages::TexturePages>>,
     texture_pages_counted: Cell<u64>,
     texture_pages_cut: Cell<u64>,
+    /// `BAREMETAL_POOL_RUNS_IDLE`: the marks of the pages shaders reach (`super::use_marks`).
+    use_marks: RefCell<super::use_marks::State<B>>,
     /// `BAREMETAL_POOL_PAGES_KEEP=1`: runs are never dropped.
     keep_runs: bool,
     /// `BAREMETAL_POOL_PAGES_SHOW=mapped`: a page the GPU can reach has a view whether or not
@@ -995,6 +997,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             texture_pages: RefCell::default(),
             texture_pages_counted: Cell::new(0),
             texture_pages_cut: Cell::new(0),
+            use_marks: RefCell::default(),
             keep_runs: baremetal_core::switches::POOL_PAGES_KEEP.on(),
             runs_by_mapping: super::regions::by_mapping(
                 baremetal_core::switches::POOL_PAGES_SHOW.var().ok().as_deref(),
@@ -5073,6 +5076,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// is forgotten so that each use is seen again, and chunks idle past the limit lose their
     /// views ([`super::live::Live::expire`]).
     fn tick_live(&self) {
+        if super::options::memory_uses() {
+            self.sweep_use_marks();
+        }
         if let Some(live) = self.live.as_ref().filter(|l| l.uses())
             && live.set_frame(crate::frame::current())
         {
@@ -5442,6 +5448,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addr::build_regions(&view.for_gpu, &mut c.pairs, heap.count as u32, &|pool, at| runs.find(pool, at))
         };
         let stamp = before ^ self.runs_stamp();
+        if super::options::memory_uses() {
+            self.use_marks.borrow_mut().regions = super::use_marks::regions_of_blocks(&words);
+        }
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
         *heap.table.borrow_mut() = Some((stamp, table.clone()));
@@ -5499,6 +5508,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
             c.locks = Some(Rc::new(Pages::new(&self.backend, bytes)?));
         }
         Ok(c.locks.clone().expect("made above"))
+    }
+
+    /// What a shader that marks the pages its lookups reach is given last ([`Binding::memory_uses`]):
+    /// the marks buffer, made larger when the page table has more blocks than it holds.
+    fn use_mark_args(&self, p: &mut Prep<B>) -> Result<(), String> {
+        let mut m = self.use_marks.borrow_mut();
+        let need = super::use_marks::buffer_bytes(m.regions.len());
+        if m.buf.as_ref().is_none_or(|b| b.byte_len() < need) {
+            m.buf = Some(Rc::new(Pages::new(&self.backend, need)?));
+        }
+        let marks = m.buf.clone().expect("made above");
+        let gpu = self.backend.gpu_address(&marks.buf, marks.ptr());
+        p.bufs.push(marks.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        Ok(())
+    }
+
+    /// Every `use_marks::SWEEP_FRAMES` frames: the pages marked since the last sweep, each noted
+    /// with its run, and every `LINE_FRAMES` frames the measure line (`super::use_marks`).
+    fn sweep_use_marks(&self) {
+        use super::use_marks as um;
+        let frame = crate::frame::current();
+        let mut m = self.use_marks.borrow_mut();
+        if frame < m.last_sweep + um::SWEEP_FRAMES {
+            return;
+        }
+        m.last_sweep = frame;
+        let Some(buf) = m.buf.clone() else { return };
+        // SAFETY: the marks buffer's own shared memory, `byte_len` bytes; the GPU's stores of 1
+        // race this read harmlessly (a mark missed now is made again at the page's next lookup).
+        let words = unsafe { std::slice::from_raw_parts_mut(buf.ptr().cast::<u32>(), buf.byte_len() / 4) };
+        let marked = um::take_marked(words);
+        // The title's stream pool, by its number (the system layer says which, once it is made).
+        let stream = baremetal_core::pool_runs::stream_pool();
+        let runs = self.regions.as_ref().map(|r| r.borrow());
+        let state = &mut *m;
+        for entry in marked {
+            let Some(address) = um::address_of(entry, &state.regions) else { continue };
+            let Some((pool, ptr)) = self.memory.resolve(address, 1) else {
+                state.seen.note(address, None, false, frame);
+                continue;
+            };
+            let at = (ptr as usize).wrapping_sub(pool.base) as u64;
+            let run = runs.as_ref().and_then(|r| r.find(pool.id, at)).map(|(from, len)| ((pool.id, from), len));
+            let in_stream = stream.is_some_and(|s| s.pool == pool.id);
+            state.seen.note(address, run, in_stream, frame);
+        }
+        if frame >= state.last_line + um::LINE_FRAMES {
+            state.last_line = frame;
+            let census = runs.as_ref().map(|r| r.census());
+            let all = census.map_or((0, 0), |c| (c.runs as usize, c.bytes));
+            let (w8, w64) = (state.seen.since(frame.saturating_sub(7)), state.seen.since(frame.saturating_sub(63)));
+            let (sum, count, most) = std::mem::take(&mut state.named);
+            let named = (count > 0).then(|| ((sum / count) >> 20, most >> 20));
+            tracing::info!(frame, "{}", um::line(&w8, &w64, all, stream.map(|s| s.len as u64), named));
+            state.seen.forget_before(frame.saturating_sub(63));
+        }
     }
 
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
@@ -6796,6 +6862,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.atomic_locks {
                         { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                     }
+                    if b.memory_uses {
+                        self.use_mark_args(&mut p)?;
+                    }
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
                     #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
@@ -6868,6 +6937,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if b.atomic_locks {
                             { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
                         }
+                        if b.memory_uses {
+                            self.use_mark_args(&mut p)?;
+                        }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
                             {
@@ -6884,6 +6956,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             if ps.atomic_locks {
                                 { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(&mut p)?; }
+                            }
+                            if ps.memory_uses {
+                                self.use_mark_args(&mut p)?;
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
@@ -7306,6 +7381,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
         buffers.extend(slots.iter().filter_map(PrepSlot::extra_buffer));
+        // `BAREMETAL_POOL_RUNS_IDLE`: what this submission names, for the measure line.
+        if super::options::memory_uses() {
+            let bytes = super::use_marks::distinct_bytes(&buffers, |b| self.backend.buffer_len(b));
+            let mut m = self.use_marks.borrow_mut();
+            m.named = (m.named.0 + bytes, m.named.1 + 1, m.named.2.max(bytes));
+        }
         #[cfg(target_vendor = "apple")]
         let resident = Timer::new(Metric::Resident);
         if let Err(e) = self.backend.make_resident(queue, &buffers) {

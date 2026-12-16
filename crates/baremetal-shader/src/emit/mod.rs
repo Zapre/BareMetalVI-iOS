@@ -155,7 +155,9 @@
 //!   a copy holding each such address.
 //!   With [`Options::zero_copy_memory`] (the native Metal host, whose views are of the title's own
 //!   memory) nothing is marked: no `u0` ([`HostShader::memory_writes`] is false), no atomics, and
-//!   a miss is the null view, unrecorded.
+//!   a miss is the null view, unrecorded; unless [`Options::memory_uses`], where every lookup
+//!   stores 1 (a plain store, no atomic) into dword `block × 4096 + page` of `u0`, the page's
+//!   entry, for the pages a shader reached: the host keeps resident only what was reached lately.
 //! * **View addresses** ([`HostShader::view_addresses`]): a buffer
 //!   descriptor's dwords 0-1 read as numbers (the BVH SRV's base address)
 //!   and an image descriptor's dwords 1-3 read only for sizes come from the
@@ -446,7 +448,9 @@ pub struct HostShader {
     /// "Title memory").
     pub memory: bool,
     /// Whether the host binds the page bitmap `u0` in [`MEMORY_SPACE`]
-    /// (pages written and pages missed): whenever [`HostShader::memory`].
+    /// (pages written and pages missed): whenever [`HostShader::memory`]. With
+    /// [`Options::zero_copy_memory`] and [`Options::memory_uses`], `u0` is instead one dword per
+    /// page-table entry, set to 1 where a lookup reached the page.
     pub memory_writes: bool,
     /// Whether it reads buffer views' title addresses or texture views'
     /// sizes from their descriptors: the host binds the view addresses `t1`
@@ -644,6 +648,12 @@ pub struct Options {
     /// reads zeros elsewhere. Off by default; the native host sets it from
     /// `BAREMETAL_SHADER_HEAP_KIND_GUARD=1` and must then keep the view-kind words.
     pub heap_kind_guard: bool,
+    /// With [`Options::zero_copy_memory`]: every page-table lookup also stores 1 into the
+    /// lookup's entry of the root UAV `u0` in [`MEMORY_SPACE`], one dword per page-table entry
+    /// (`block × 4096 + page`), so the host learns which pages shaders reached (module notes,
+    /// "Title memory"); [`HostShader::memory_writes`] is then set. Off by default; the native host
+    /// sets it from `BAREMETAL_POOL_RUNS_IDLE` and must then bind that buffer.
+    pub memory_uses: bool,
     /// A mesh primitive with a corner past the program's vertices is culled. A corner is nine
     /// bits of what the program exports, so up to 511, and the program's vertices are 256 at
     /// most: on the console a meshlet's own data keeps its corners inside, but where the lists

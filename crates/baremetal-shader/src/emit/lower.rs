@@ -397,6 +397,7 @@ fn lower_program_with(
         }
         lower.native_f16 = options.native_f16;
         lower.heap_kind_guard = options.heap_kind_guard;
+        lower.memory_uses = options.memory_uses;
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -819,6 +820,8 @@ struct Lower<'a> {
     native_f16: bool,
     /// [`Options::heap_kind_guard`](super::Options).
     heap_kind_guard: bool,
+    /// [`Options::memory_uses`](super::Options).
+    memory_uses: bool,
     /// The heap kind guard's block around the image instruction being
     /// lowered, opened at its texture handle ([`Self::handle`]) and closed
     /// with its results ([`Self::image`]).
@@ -1780,6 +1783,7 @@ impl<'a> Lower<'a> {
             frame_seconds_at: None,
             native_f16: false,
             heap_kind_guard: false,
+            memory_uses: false,
             texture_guard: None,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
@@ -10173,6 +10177,19 @@ impl<'a> Lower<'a> {
         let page = self.s.m.bin(c, Bin::And, page, mask);
         let entry = self.s.m.bin(c, Bin::Shl, block, k12);
         let entry = self.s.m.bin(c, Bin::Or, entry, page);
+        if self.memory_uses && self.x.zero_copy_memory {
+            // `Options::memory_uses`: the entry's dword says a shader reached the page. A plain
+            // store of 1 from every lane that looks up: lanes agree, and one that looks up an
+            // address it then does not use marks its page too, which keeps more resident.
+            let uses = self.s.memory_dirty_handle();
+            let (k2, one) = (k(self, 2), k(self, 1));
+            let at = self.s.m.bin(c, Bin::Shl, entry, k2);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let void = self.s.t.void;
+            let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+            let args = [uses, at, iu, one, iu, iu, iu, mask, align];
+            self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+        }
         let at = self.s.m.bin(c, Bin::Shl, entry, k3);
         let at = self.s.m.bin(c, Bin::Add, at, first);
         let view = self.raw_dword(map, at);

@@ -295,6 +295,11 @@ pub trait ComputeBackend {
     fn make_resident(&self, _queue: &Self::Queue, _buffers: &[&Self::Buffer]) -> Result<(), String> {
         Ok(())
     }
+    /// The bytes `buffer` holds, as the GPU's working set counts it (0 where the backend does not
+    /// say): for the measure of buffers named per command buffer.
+    fn buffer_len(&self, _buffer: &Self::Buffer) -> u64 {
+        0
+    }
     /// The GPU address of a title address inside `buffer` (`gpu = title + delta`).
     fn gpu_address(&self, buffer: &Self::Buffer, title: *const u8) -> u64;
     /// DXIL container (`baremetal_shader::emit` output) to a compute pipeline.

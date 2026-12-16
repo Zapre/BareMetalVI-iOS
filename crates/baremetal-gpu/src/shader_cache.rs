@@ -414,6 +414,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         mesh_index_bounds: false,
         // The view-kind words are the native host's (Metal leaves null texture reads undefined).
         heap_kind_guard: false,
+        // Page marks are the native host's (its zero-copy page table).
+        memory_uses: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,
