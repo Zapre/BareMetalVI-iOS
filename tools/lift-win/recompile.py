@@ -2,7 +2,12 @@ r"""A built lift compiled again with another build flag of the runtime header (-
 folder of its own. No unit is lifted again; the lift folder and the base dist folder are read and never written.
 
     python tools/lift-win/recompile.py <lift dir> <base dist dir> <work dir> <out dist dir>
-                                       --define RT_LOCK_FENCE [--overlay <variant work>\build] [--jobs N]
+                                       --define RT_LOCK_FENCE [--also-define RT_TSO_ALL]...
+                                       [--overlay <variant work>\build] [--jobs N]
+
+--also-define names another flag whose code each image's own rt.h already holds (RT_TSO_ALL: the thread-local
+accesses ordered too). It changes what every unit's accessors mean, so every unit is compiled again (step 2 then has
+no unit to compare); the flag must appear in each image's rt.h as `defined(<flag>)` or `#ifdef <flag>`.
 
 --overlay names the `build` folder of a variant.py run (units that replace the lift's, with their objects): the
 base dist folder is then that variant's, and the new one is the same variant with the flag.
@@ -120,6 +125,9 @@ def main():
     for name in ('lift', 'dist', 'work', 'out'):
         ap.add_argument(name)
     ap.add_argument('--define', required=True, help='the build flag; rt.h must hold a block "<flag> begin" ... "<flag> end"')
+    ap.add_argument('--also-define', action='append', default=[], metavar='FLAG',
+                    help='another flag whose code is already in each image\'s own rt.h (RT_TSO_ALL); every unit is '
+                         'compiled again')
     ap.add_argument('--overlay', help='the build folder of a variant.py run whose units replace the lift\'s')
     ap.add_argument('--jobs', type=int, default=4)
     a = ap.parse_args()
@@ -150,9 +158,11 @@ def main():
     hdr.write_text(block)
     build = json.loads((lift / 'build.json').read_text())
     base_flags = build['cflags']
-    cflags = base_flags + [f'-D{a.define}', '-include', str(hdr)]
+    also = [f'-D{f}' for f in a.also_define]
+    cflags = base_flags + also + [f'-D{a.define}', '-include', str(hdr)]
     head = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
-    note(f'{lift} ({dist}) compiled again with -D{a.define}' + (f', units of {overlay} in place of the lift\'s' if overlay else ''))
+    note(f'{lift} ({dist}) compiled again with {" ".join(also + [f"-D{a.define}"])}'
+         + (f', units of {overlay} in place of the lift\'s' if overlay else ''))
     note(f'repository at {head}; block of rt.h: {hashlib.sha256(block.encode()).hexdigest()[:16]}, wraps {" ".join(names)}')
     note('compile flags: ' + ' '.join(cflags))
     rt = lift / 'rt' / 'librt.dylib'
@@ -176,8 +186,12 @@ def main():
     images, jobs, untouched = {}, [], []
     for stem in sorted(build['images']):
         src = lift / stem
-        if pattern.search((src / 'rt.h').read_bytes()):
+        own = (src / 'rt.h').read_bytes()
+        if pattern.search(own):
             sys.exit(f'{src / "rt.h"} itself names a wrapped builtin: every unit would change.')
+        for flag in a.also_define:
+            if not re.search(rb'defined\(%s\)|#ifdef %s\b' % (flag.encode(), flag.encode()), own):
+                sys.exit(f'{src / "rt.h"} has no code for {flag}: --also-define is for a flag the lift\'s header holds.')
         units = []
         for c in sorted(src.glob('tu_*.c')) + [src / 'table.c', src / 'rt_unit.c']:
             over = overlay / stem / c.name if overlay else None
@@ -187,9 +201,10 @@ def main():
             if not base_o.exists():
                 sys.exit(f'{base_o} is missing.')
             n = sites(c, pattern)
-            new_o = work / stem / base_o.name if n else base_o
+            again = bool(n or a.also_define)
+            new_o = work / stem / base_o.name if again else base_o
             units.append((c, base_o, new_o, n))
-            if n:
+            if again:
                 jobs.append((stem, c, src, new_o))
             else:
                 untouched.append((stem, c, src, base_o))
@@ -262,7 +277,7 @@ def main():
     libs = {}
     for stem, units in images.items():
         libs[f'lib{stem}.dylib'] = link(stem, [n for _, _, n, _ in units], work / stem, 'new')
-        again = [(c, b, n, k) for c, b, n, k in units if k]
+        again = [(c, b, n, k) for c, b, n, k in units if n != b]
         cpu = sum(report['units'][f'{stem}/{c.name}']['cpu'] for c, _, _, _ in again)
         code = sum(report['units'][f'{stem}/{c.name}']['code'] for c, _, _, _ in again)
         base_units = build['units']
