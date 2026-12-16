@@ -449,8 +449,9 @@ pub struct HostShader {
     pub memory: bool,
     /// Whether the host binds the page bitmap `u0` in [`MEMORY_SPACE`]
     /// (pages written and pages missed): whenever [`HostShader::memory`]. With
-    /// [`Options::zero_copy_memory`] and [`Options::memory_uses`], `u0` is instead one dword per
-    /// page-table entry, set to 1 where a lookup reached the page.
+    /// [`Options::zero_copy_memory`] and [`Options::memory_uses`], `u0` is instead two dwords per
+    /// page-table entry: the first set to 1 where a load's lookup reached the page, the second
+    /// where a store's or an atomic's did.
     pub memory_writes: bool,
     /// Whether it reads buffer views' title addresses or texture views'
     /// sizes from their descriptors: the host binds the view addresses `t1`
@@ -649,8 +650,9 @@ pub struct Options {
     /// `BAREMETAL_SHADER_HEAP_KIND_GUARD=1` and must then keep the view-kind words.
     pub heap_kind_guard: bool,
     /// With [`Options::zero_copy_memory`]: every page-table lookup also stores 1 into the
-    /// lookup's entry of the root UAV `u0` in [`MEMORY_SPACE`], one dword per page-table entry
-    /// (`block × 4096 + page`), so the host learns which pages shaders reached (module notes,
+    /// lookup's entry of the root UAV `u0` in [`MEMORY_SPACE`], two dwords per page-table entry
+    /// (`block × 4096 + page`; the first for a load, the second for a store or an atomic), so
+    /// the host learns which pages shaders reached and which they wrote (module notes,
     /// "Title memory"); [`HostShader::memory_writes`] is then set. Off by default; the native host
     /// sets it from `BAREMETAL_POOL_RUNS_IDLE` and must then bind that buffer.
     pub memory_uses: bool,

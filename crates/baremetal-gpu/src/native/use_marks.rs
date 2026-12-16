@@ -4,12 +4,13 @@
 //! In pages mode every page-table shader names every run, so all runs stay resident, and the
 //! GPU's working set counts each run's buffer whole: a phone at a 2,048 MiB stream pool had runs
 //! of 4.8 GB and 8.3-8.6 GB wired. Translated with `Options::memory_uses`, each page-table lookup
-//! also stores 1 into the lookup's entry of `u0` (one dword per page-table entry, `block × 4096 +
+//! also stores 1 into the lookup's entry of `u0` (two dwords per page-table entry, `block × 4096 +
 //! page`), which the host binds ([`super::list::Binding::memory_uses`]). Every [`SWEEP_FRAMES`]
 //! frames the host reads that buffer, clears it, and notes each marked page's run with the frame
 //! ([`Seen`]); every [`LINE_FRAMES`] frames it says how much of the runs was reached in the last 8
 //! and the last 64 frames, and of the stream pool's separately. What a sweep reads while the GPU
-//! still writes is noted at the next one.
+//! still writes is noted at the next one. Each entry has two dwords: a load's mark, then a store's
+//! or an atomic's, so the drop can keep the pages the GPU writes (`runs_idle`).
 
 use std::collections::HashMap;
 
@@ -50,13 +51,14 @@ pub(crate) fn address_of(entry: usize, regions: &[Option<u16>]) -> Option<u64> {
     Some(u64::from(l1) << 28 | (page as u64) << 16)
 }
 
-/// The entries marked in `words`, which are cleared.
-pub(crate) fn take_marked(words: &mut [u32]) -> Vec<usize> {
+/// The entries marked in `words` (two dwords an entry: a load's, then a store's or an atomic's),
+/// each with whether a store or an atomic marked it; the marks are cleared.
+pub(crate) fn take_marked(words: &mut [u32]) -> Vec<(usize, bool)> {
     let mut marked = Vec::new();
-    for (entry, word) in words.iter_mut().enumerate() {
-        if *word != 0 {
-            *word = 0;
-            marked.push(entry);
+    for (entry, pair) in words.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        if *pair != [0, 0] {
+            marked.push((entry, pair[1] != 0));
+            *pair = [0, 0];
         }
     }
     marked
@@ -91,9 +93,9 @@ pub(crate) fn distinct_bytes<T>(named: &[&T], len: impl Fn(&T) -> u64) -> u64 {
 }
 
 /// Bytes of a marks buffer for a page table of `blocks` blocks (64 at least, so a table that grows
-/// a little needs no new buffer).
+/// a little needs no new buffer): two dwords an entry.
 pub(crate) fn buffer_bytes(blocks: usize) -> usize {
-    blocks.max(64) * 4096 * 4
+    blocks.max(64) * 4096 * 8
 }
 
 /// A run by its pool and start: `(pool, start in the pool)`.
@@ -231,16 +233,17 @@ mod tests {
     }
 
     #[test]
-    fn a_marks_buffer_holds_a_dword_for_every_entry_of_the_table() {
-        assert_eq!(buffer_bytes(3), 64 * 4096 * 4);
-        assert_eq!(buffer_bytes(100), 100 * 4096 * 4);
+    fn a_marks_buffer_holds_two_dwords_for_every_entry_of_the_table() {
+        assert_eq!(buffer_bytes(3), 64 * 4096 * 8);
+        assert_eq!(buffer_bytes(100), 100 * 4096 * 8);
     }
 
     #[test]
     fn a_sweep_takes_the_marks_and_clears_them() {
-        let mut words = vec![0, 1, 0, 1, 1];
-        assert_eq!(take_marked(&mut words), [1, 3, 4]);
-        assert!(words.iter().all(|&w| w == 0));
+        // Entries 0..5: 1 loaded, 2 stored, 3 both, 4 loaded; a lone last dword is no entry.
+        let mut words = vec![0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1];
+        assert_eq!(take_marked(&mut words), [(1, false), (2, true), (3, true), (4, false)]);
+        assert!(words[..10].iter().all(|&w| w == 0));
         assert!(take_marked(&mut words).is_empty());
     }
 

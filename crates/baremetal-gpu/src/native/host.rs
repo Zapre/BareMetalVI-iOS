@@ -5612,7 +5612,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: the marks keep pages, and bring back idle ones.
         let mut idle = self.runs_idle.borrow_mut();
         let mut traced = super::pool_trace_sink::marks();
-        for entry in marked {
+        for (entry, wrote) in marked {
             let Some(address) = um::address_of(entry, &state.regions) else { continue };
             let Some((pool, ptr)) = self.memory.resolve(address, 1) else {
                 state.seen.note(address, None, false, frame);
@@ -5623,8 +5623,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let in_stream = stream.is_some_and(|s| s.pool == pool.id);
             state.seen.note(address, run, in_stream, frame);
             idle.marked(pool.id, at, run.is_some(), frame);
+            if wrote { idle.wrote(pool.id, at); }
             if let Some(t) = traced.as_mut() {
-                t.push(super::pool_trace::Mark { pool: pool.id as u64, page: (at / super::regions::PAGE) as u32, held: run.is_some(), wrote: false });
+                t.push(super::pool_trace::Mark { pool: pool.id as u64, page: (at / super::regions::PAGE) as u32, held: run.is_some(), wrote });
             }
         }
         idle.swept(frame);

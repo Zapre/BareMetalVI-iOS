@@ -67,6 +67,10 @@ struct Pool {
     last: Vec<u64>,
     /// A bit per page: shown at the last look.
     shown: Vec<u64>,
+    /// A bit per page a store or an atomic of the GPU's reached through the page table since a
+    /// mapping last changed over it ([`RunsIdle::wrote`]): never idle, since a store into a page
+    /// let go is lost.
+    wrote: Vec<u64>,
     /// What decided which pages were shown at the last look: the pages the GPU could reach (a bit
     /// per page), the chunks that held data (`None`: all), the title's count of texture pages; and
     /// whether there was a look.
@@ -86,6 +90,7 @@ impl Pool {
             first: vec![NEVER; pages],
             last: vec![0; pages],
             shown: vec![0; words],
+            wrote: vec![0; words],
             reach: vec![0; words],
             alive: None,
             counted: 0,
@@ -106,6 +111,16 @@ impl Pool {
         }
     }
 
+    /// The pages over bytes `[offset, offset + n)` are no longer known as written by the GPU.
+    fn unwrite(&mut self, offset: u64, n: u64) {
+        let end = (offset + n).div_ceil(PAGE).min(self.last.len() as u64);
+        for page in offset / PAGE..end {
+            if let Some(w) = self.wrote.get_mut((page / 64) as usize) {
+                *w &= !(1 << (page % 64));
+            }
+        }
+    }
+
     /// Whether page `page`, shown since a frame, has gone `frames` frames unmarked at `frame`.
     #[cfg(test)]
     fn idle(&self, page: u64, frame: u64, frames: u64) -> bool {
@@ -118,7 +133,7 @@ impl Pool {
     fn idle_cut(&self, page: u64, frame: u64, frames: u64, cut: Option<u64>) -> bool {
         let i = page as usize;
         match self.first.get(i) {
-            Some(&first) if first != NEVER => {
+            Some(&first) if first != NEVER && !bit(&self.wrote, page) => {
                 let since = first.max(self.last[i]);
                 frame > since.saturating_add(frames) || cut.is_some_and(|armed| since < armed)
             }
@@ -392,6 +407,9 @@ impl RunsIdle {
             for (pool, offset, n) in pages(start as u64, (end - start) as u64) {
                 if let Some(p) = self.pools.get_mut(&pool) {
                     p.fresh(offset, n, frame);
+                    // The title took the page for something else: the GPU's stores before say
+                    // nothing of it now.
+                    p.unwrite(offset, n);
                 }
             }
         }
@@ -547,6 +565,30 @@ impl RunsIdle {
         back
     }
 
+    /// A sweep found the page at byte `at` of pool `pool` written by a store or an atomic through the
+    /// page table: it is kept until a mapping changes over it ([`Pool::wrote`]). Returns whether it
+    /// was not known as written before.
+    pub fn wrote(&mut self, pool: usize, at: u64) -> bool {
+        if !self.on() {
+            return false;
+        }
+        let Some(p) = self.pools.get_mut(&pool) else {
+            return false;
+        };
+        let page = at / PAGE;
+        let Some(w) = p.wrote.get_mut((page / 64) as usize) else {
+            return false;
+        };
+        let new = *w >> (page % 64) & 1 == 0;
+        *w |= 1 << (page % 64);
+        new
+    }
+
+    /// Pages known as written by the GPU in all pools ([`Self::wrote`]).
+    fn written_pages(&self) -> u64 {
+        self.pools.values().map(|p| p.wrote.iter().map(|w| u64::from(w.count_ones())).sum::<u64>()).sum()
+    }
+
     /// A sweep in frame `frame` is done: with [`Clock::Drawn`], the frames from here on count if it
     /// found [`DRAWING`] pages marked. The runs are to be followed again if it asked a page back
     /// (until the runs have followed), or if they were not followed for [`Self::look_every`] frames.
@@ -592,7 +634,8 @@ impl RunsIdle {
                 Clock::Drawn { running: false, .. } => "standing: no drawing seen at the last sweep",
                 _ => "going",
             };
-            tracing::info!(frame, "{}; frames drawn {} ({clock})", line(&counts, self.frames), self.now(frame));
+            let written = (self.written_pages() * PAGE) >> 20;
+            tracing::info!(frame, "{}; frames drawn {} ({clock}); kept for the GPU's stores {written} MiB", line(&counts, self.frames), self.now(frame));
         }
     }
 }
@@ -749,6 +792,29 @@ mod tests {
         looked(&mut plain, 50, 0xff, &first_eight);
         assert!(!plain.first_binds(1_000, late));
         assert!(!plain.pool(POOL, &[0xff], None, &first_eight, late).keeps(2));
+    }
+
+    /// A page a store or an atomic reached through the page table (`wrote`) is never idle, past any
+    /// grace, until a mapping changes over it (a store into a page let go is lost); a page only read
+    /// goes as before; once mapped again it goes as any page does.
+    #[test]
+    fn a_page_the_gpu_wrote_stays_until_it_is_mapped_again() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        looked(&mut idle, 50, 0xff, &|p| p < 8);
+        assert!(idle.wrote(7, 3 * PAGE + 5));
+        assert!(!idle.wrote(7, 3 * PAGE), "known already");
+        assert!(!idle.wrote(4, 0), "a pool not followed");
+        assert_eq!(idle.written_pages(), 1);
+        let late = 10_000;
+        assert!(keeps(&idle, late, 3), "written: never idle");
+        assert!(!keeps(&idle, late, 2), "only read: idle");
+        // A mapping change over page 3: the title's page again, its grace starts anew.
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+        idle.mapped_since(2, late, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &|_, _| vec![(7, 3 * PAGE, PAGE)]);
+        assert_eq!(idle.written_pages(), 0);
+        assert!(keeps(&idle, late + frames, 3));
+        assert!(!keeps(&idle, late + frames + 1, 3));
     }
 
     /// Off (and measure), every page is kept, nothing is noted and the stamp stays.

@@ -1270,8 +1270,8 @@ fn the_heap_kind_guard_reads_the_kind_table_only_when_on() {
 }
 
 /// `Options::memory_uses` (phase 2 of the pool views): in zero-copy mode a page-table lookup also
-/// stores 1 into its entry's dword of `u0`, so the host binds it (`memory_writes`); off, the
-/// program is as before, with no `u0`.
+/// stores 1 into its entry's dwords of `u0` (a load's first, a store's second), so the host binds
+/// it (`memory_writes`); off, the program is as before, with no `u0`. Both lookups validate.
 #[test]
 fn memory_uses_marks_the_pages_a_lookup_reaches_only_when_on() {
     let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
@@ -1279,6 +1279,7 @@ fn memory_uses_marks_the_pages_a_lookup_reaches_only_when_on() {
     w.push(v_mov_b32(1, ZERO));
     w.extend(global(12, 2, 1, 0, 0, 0)); // global_load_dword v2, v1, s[0:1]: title memory
     w.push(S_WAITCNT_ALL);
+    w.extend(global(28, 0, 1, 2, 0, 0x40)); // global_store_dword v1, v2, s[0:1] offset:0x40
     w.extend(buffer_store_dword(2, 8, 0));
     w.push(S_ENDPGM);
     let native = NativeProgram {

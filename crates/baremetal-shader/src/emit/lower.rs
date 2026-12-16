@@ -10178,12 +10178,20 @@ impl<'a> Lower<'a> {
         let entry = self.s.m.bin(c, Bin::Shl, block, k12);
         let entry = self.s.m.bin(c, Bin::Or, entry, page);
         if self.memory_uses && self.x.zero_copy_memory {
-            // `Options::memory_uses`: the entry's dword says a shader reached the page. A plain
-            // store of 1 from every lane that looks up: lanes agree, and one that looks up an
-            // address it then does not use marks its page too, which keeps more resident.
+            // `Options::memory_uses`: the entry's two dwords say a shader reached the page, the
+            // first for a load and the second for a store or an atomic (the host keeps the pages
+            // the GPU writes: a store into a page it let go is lost). A plain store of 1 from
+            // every lane that looks up: lanes agree, and one that looks up an address it then
+            // does not use marks its page too, which keeps more resident.
             let uses = self.s.memory_dirty_handle();
-            let (k2, one) = (k(self, 2), k(self, 1));
-            let at = self.s.m.bin(c, Bin::Shl, entry, k2);
+            let (k3, one) = (k(self, 3), k(self, 1));
+            let at = self.s.m.bin(c, Bin::Shl, entry, k3);
+            let at = if write {
+                let four = k(self, 4);
+                self.s.m.bin(c, Bin::Or, at, four)
+            } else {
+                at
+            };
             let iu = self.s.m.undef(self.s.t.i32);
             let void = self.s.t.void;
             let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
