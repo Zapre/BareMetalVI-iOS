@@ -84,6 +84,9 @@ const LANE_PIECE_MIN: usize = 64 << 10;
 const LANE_PIECE_MAX: usize = 1 << 20;
 const LANE_AIM: Duration = Duration::from_secs(4);
 const LANE_BURST: Duration = Duration::from_secs(20);
+/// The lane sends a file only up to a length it saw this long ago: what was being appended then
+/// has been written since (a read of bytes still being written gave zeros on the phone).
+const LANE_SETTLE: Duration = Duration::from_secs(2);
 /// The PC's translations, a folder per translator build: only the app's own is fetched.
 const TRANSLATIONS: &str = "translations/";
 
@@ -1239,22 +1242,24 @@ impl Link {
                 check: String::new(),
                 hashed: 0,
             };
+            let durable = lane.durable(&name, len);
             let b = lane.big.entry(name.clone()).or_insert_with(fresh);
             if len < b.sent {
                 *b = fresh();
                 lane.ahead.remove(&name);
             }
-            if b.sent < len {
+            if b.sent < durable {
                 let target = b.run.clone();
                 let mut from = b.sent;
                 let mut ahead = lane.ahead.remove(&name).unwrap_or_default();
-                let mut sent =
-                    self.burst(build, &target, &name, &path, from, len, &mut ahead, lane);
+                let mut sent = self.burst(
+                    build, &target, &name, &path, from, durable, &mut ahead, lane,
+                );
                 let lost = from > 0 && matches!(sent, Ok(0));
                 if lost {
                     // The PC had lost it (its folder was cleared): again from its start, now.
                     from = 0;
-                    sent = self.burst(build, &target, &name, &path, 0, len, &mut ahead, lane);
+                    sent = self.burst(build, &target, &name, &path, 0, durable, &mut ahead, lane);
                 }
                 lane.ahead.insert(name.clone(), ahead);
                 let to = sent?;
@@ -1274,6 +1279,10 @@ impl Link {
             if let Some(b) = lane.big.get_mut(&name)
                 && self.send_hash(build, &name, &path, len, b, still)?
             {
+                if lane.big.get(&name).is_some_and(|b| b.sent == 0) {
+                    // The PC's copy did not match: whole again, from 0.
+                    lane.ahead.remove(&name);
+                }
                 save_uploads(&uploads_path, root, &lane.big);
             }
         }
@@ -1306,13 +1315,15 @@ impl Link {
             )
         };
         let mut prefix = from;
-        // In order: the first piece always, all of them on a PC that takes no gaps.
+        // In order: the first piece always, all of them on a PC that takes no gaps. Without
+        // `gap` the PC cuts its copy off after the piece (and answers 409 if it has less than
+        // `prefix`): so with pieces already past it on the PC, it goes with `gap`.
         loop {
             let n = (lane.piece as u64).min(len - prefix);
             let started = Instant::now();
             match self.request(
                 "POST",
-                &url(prefix, false),
+                &url(prefix, !ahead.is_empty()),
                 Some(&read_at(path, prefix, n)?),
             ) {
                 Ok(_) => {}
@@ -1425,8 +1436,9 @@ impl Link {
     }
 
     /// Sends `<name>.sha256` (`sha256 <hex>  size <bytes>`) beside a large file that went whole
-    /// and has not changed for a while, into the folder that holds it, once per length. Returns
-    /// whether it went.
+    /// and has not changed for a while, into the folder that holds it, once per length. The PC
+    /// checks it against its copy: on a 409 (they differ) the record starts over, so the file goes
+    /// again from 0. Returns whether the record changed.
     fn send_hash(
         &mut self,
         build: &str,
@@ -1460,8 +1472,17 @@ impl Link {
             b.run,
             percent(&format!("{name}.sha256"))
         );
-        self.request("POST", &url, Some(body.as_bytes()))?;
-        b.hashed = len;
+        match self.request("POST", &url, Some(body.as_bytes())) {
+            Ok(_) => b.hashed = len,
+            // The PC hashed its copy and it differs (it set it aside): the file goes again,
+            // whole, from 0. Returns true: the record changed.
+            Err(e) if e == "stale" => {
+                b.sent = 0;
+                b.check.clear();
+                b.hashed = 0;
+            }
+            Err(e) => return Err(e),
+        }
         Ok(true)
     }
 
@@ -1600,6 +1621,10 @@ impl Link {
                     && self.send_hash(build, &name, &path, len, b, still)?
                 {
                     big_changed = true;
+                    if pushed.big.get(&name).is_some_and(|b| b.sent == 0) {
+                        // The PC's copy did not match: whole again, from 0.
+                        pushed.files.remove(&name);
+                    }
                 }
                 continue;
             }
@@ -1674,6 +1699,10 @@ impl Link {
                 big_changed = true;
                 if to >= len {
                     self.send_hash(build, &name, &path, len, b, still)?;
+                    if b.sent == 0 {
+                        // The PC's copy did not match: whole again, from 0.
+                        state.sent = 0;
+                    }
                 }
             }
             pushed.files.insert(name, state);
@@ -1826,6 +1855,9 @@ pub struct Lane {
     resume_min: u64,
     still: Duration,
     burst: Duration,
+    /// Each file's lengths as seen, with when each was first seen ([`Lane::durable`]).
+    lengths: HashMap<String, Vec<(u64, Instant)>>,
+    settle: Duration,
 }
 
 impl Default for Lane {
@@ -1841,6 +1873,8 @@ impl Default for Lane {
             resume_min: UP_RESUME,
             still: UP_STILL,
             burst: LANE_BURST,
+            lengths: HashMap::new(),
+            settle: LANE_SETTLE,
         }
     }
 }
@@ -1859,6 +1893,36 @@ impl Lane {
         self.resume_min = min;
         self.still = still;
         self
+    }
+
+    /// With another time a length must have been seen before its bytes go (tests).
+    pub fn with_settle(mut self, settle: Duration) -> Self {
+        self.settle = settle;
+        self
+    }
+
+    /// How much of `name` (now `len` long) may go: the longest length seen at least the settle
+    /// time ago. A file is appended to (a pool trace, in drains of 64 KiB or more), so its bytes
+    /// up to a length seen then were written by now; a read of the newest bytes could find them
+    /// not yet written.
+    fn durable(&mut self, name: &str, len: u64) -> u64 {
+        let now = Instant::now();
+        let seen = self.lengths.entry(name.to_owned()).or_default();
+        if seen.last().is_some_and(|&(l, _)| len < l) {
+            // Shorter: another file of that name.
+            seen.clear();
+        }
+        if seen.last().is_none_or(|&(l, _)| l != len) {
+            seen.push((len, now));
+        }
+        let settle = self.settle;
+        let old = |&(_, t): &(u64, Instant)| now.duration_since(t) >= settle;
+        let durable = seen.iter().rev().find(|s| old(s)).map_or(0, |&(l, _)| l);
+        // The newest settled length is all that is needed of the older ones.
+        if let Some(i) = seen.iter().rposition(old) {
+            seen.drain(..i);
+        }
+        durable.min(len)
     }
 }
 
@@ -2304,6 +2368,8 @@ third
         /// Uploads under way at once, and the most there were.
         in_flight: AtomicU64,
         most_in_flight: AtomicU64,
+        /// This many `.sha256` uploads are refused (409), as the server does on a mismatch.
+        refuse_hashes: AtomicU64,
     }
 
     fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
@@ -2323,6 +2389,7 @@ third
             no_gaps: AtomicBool::new(false),
             in_flight: AtomicU64::new(0),
             most_in_flight: AtomicU64::new(0),
+            refuse_hashes: AtomicU64::new(0),
         });
         let served = Arc::clone(&pc);
         std::thread::spawn(move || {
@@ -2417,6 +2484,16 @@ third
                         )
                         .unwrap();
                     let key = format!("{}/{}", field("run="), field("name="));
+                    if key.ends_with(".sha256")
+                        && self
+                            .refuse_hashes
+                            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                    {
+                        let _ =
+                            stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
+                        continue;
+                    }
                     let gap = query.split('&').any(|f| f == "gap=1") && !self.no_gaps.load(SeqCst);
                     // Held a moment, so that pieces sent at once overlap here.
                     let now = self.in_flight.fetch_add(1, SeqCst) + 1;
@@ -3004,7 +3081,8 @@ third
         // The lane sends it, pieces several at once, and its hash.
         let mut lane = Lane::default()
             .with(4, 64 << 10, Duration::from_secs(5))
-            .with_resume(1 << 20, Duration::ZERO);
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO);
         lane_until_done(&mut link, &root, "1", &mut lane);
         let whole = std::fs::read(&trace).unwrap();
         assert_eq!(stored("1/logs/pool-1.bmpt").unwrap(), whole);
@@ -3024,7 +3102,8 @@ third
         let before = pc.uploads.lock().unwrap().len();
         let mut again = Lane::default()
             .with(4, 64 << 10, Duration::from_secs(5))
-            .with_resume(1 << 20, Duration::ZERO);
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO);
         lane_until_done(&mut link, &root, "2", &mut again);
         let whole = std::fs::read(&trace).unwrap();
         assert_eq!(stored("1/logs/pool-1.bmpt").unwrap(), whole);
@@ -3052,7 +3131,8 @@ third
         let mut link = pc.link();
         let mut lane = Lane::default()
             .with(4, 64 << 10, Duration::from_secs(5))
-            .with_resume(1 << 20, Duration::ZERO);
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO);
         lane_until_done(&mut link, &root, "1", &mut lane);
         let whole = std::fs::read(&trace).unwrap();
         assert_eq!(stored("1/logs/pool-2.bmpt").unwrap(), whole);
@@ -3080,5 +3160,108 @@ third
         assert_eq!(advance(300, &mut ahead), 400);
         assert_eq!(advance(500, &mut ahead), 600);
         assert!(ahead.is_empty());
+    }
+
+    #[test]
+    fn the_lane_sends_only_lengths_that_have_stood_a_while() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("lane-settle");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let trace = logs.join("pool-3.bmpt");
+        std::fs::write(&trace, data(15, 2 << 20)).unwrap();
+        let stored = |key: &str| pc.stored.lock().unwrap().get(key).map(Vec::len);
+        let mut link = pc.link();
+        let settle = Duration::from_millis(400);
+        let mut lane = Lane::default()
+            .with(4, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(settle);
+        // Just seen: nothing goes yet.
+        assert_eq!(link.push_big(&root, "b", "1", &mut lane).unwrap().1, 0);
+        assert_eq!(stored("1/logs/pool-3.bmpt"), None);
+        std::thread::sleep(settle);
+        link.push_big(&root, "b", "1", &mut lane).unwrap();
+        assert_eq!(stored("1/logs/pool-3.bmpt"), Some(2 << 20));
+        // Grown: the new bytes wait their turn, the old ones are on the PC.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&trace)
+            .unwrap();
+        f.write_all(&data(16, 300_000)).unwrap();
+        drop(f);
+        assert_eq!(link.push_big(&root, "b", "1", &mut lane).unwrap().1, 0);
+        std::thread::sleep(settle);
+        link.push_big(&root, "b", "1", &mut lane).unwrap();
+        let whole = std::fs::read(&trace).unwrap();
+        assert_eq!(pc.stored.lock().unwrap()["1/logs/pool-3.bmpt"], whole);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_bursts_first_piece_keeps_the_pieces_past_it_on_the_pc() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("lane-first");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let trace = logs.join("pool-4.bmpt");
+        let whole = data(17, 3 << 16);
+        std::fs::write(&trace, &whole).unwrap();
+        // The PC has [0, 64K) and [128K, 192K): the middle piece did not go in the last burst.
+        let mut on_pc = whole.clone();
+        on_pc[1 << 16..2 << 16].fill(0);
+        pc.stored
+            .lock()
+            .unwrap()
+            .insert("1/logs/pool-4.bmpt".into(), on_pc);
+        let mut ahead = vec![(2 << 16, 3 << 16)];
+        let mut lane = Lane::default().with(2, 64 << 10, Duration::from_secs(5));
+        let mut link = pc.link();
+        let to = link
+            .burst(
+                "b",
+                "1",
+                "logs/pool-4.bmpt",
+                &trace,
+                1 << 16,
+                3 << 16,
+                &mut ahead,
+                &mut lane,
+            )
+            .unwrap();
+        assert_eq!(to, 3 << 16);
+        assert_eq!(pc.stored.lock().unwrap()["1/logs/pool-4.bmpt"], whole);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_hash_the_pc_refuses_sends_the_file_again_from_its_start() {
+        let pc = pc(Vec::new(), 0);
+        pc.refuse_hashes.store(1, SeqCst);
+        let root = folder("lane-hash");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let trace = logs.join("pool-5.bmpt");
+        std::fs::write(&trace, data(18, (2 << 20) + 5)).unwrap();
+        let mut link = pc.link();
+        let mut lane = Lane::default()
+            .with(4, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO);
+        lane_until_done(&mut link, &root, "1", &mut lane);
+        let whole = std::fs::read(&trace).unwrap();
+        let stored = pc.stored.lock().unwrap().clone();
+        assert_eq!(stored["1/logs/pool-5.bmpt"], whole);
+        let sum = format!("sha256 {}  size {}\n", hex(&sha256(&[&whole])), whole.len());
+        assert_eq!(stored["1/logs/pool-5.bmpt.sha256"], sum.as_bytes());
+        let starts = pc
+            .uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.0 == "logs/pool-5.bmpt" && u.1 == 0)
+            .count();
+        assert_eq!(starts, 2, "sent again from 0 after the PC refused its hash");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

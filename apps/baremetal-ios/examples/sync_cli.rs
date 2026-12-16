@@ -99,10 +99,20 @@ fn main() {
             );
             let started = std::time::Instant::now();
             let mut total = 0u64;
+            // A length goes only once it has stood 2 s: a call that sends nothing waits that long
+            // once before the lane counts as done.
+            let mut idle = 0;
             for call in 1..=number("SYNC_LANE_CALLS", 1000) {
                 match link.push_big(root, &args[4], &args[5], &mut lane) {
-                    Ok((_, 0)) => break,
+                    Ok((_, 0)) => {
+                        idle += 1;
+                        if idle >= 2 {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2100));
+                    }
                     Ok((files, bytes)) => {
+                        idle = 0;
                         total += bytes;
                         let secs = started.elapsed().as_secs_f64();
                         println!(

@@ -31,6 +31,9 @@ Protocol (version 1), all over HTTP/1.1:
   POST /v1/upload?build=<id>&run=<id>&name=<path>&o=<offset>     -> "ok <size now>"
        (&gap=1: the bytes may land past the file's end, which is then filled with zeros, and nothing
        after them is cut off; the phone sends a large file's pieces so, several at once)
+       (<name>.sha256, "sha256 <hex>  size <bytes>": checked against <name> here first; if they
+       differ, <name> is set aside as <name>.bad-<time> and the answer is 409, so the app sends the
+       file again from 0)
   GET  /v1/range?a=<archive>&o=<offset>&n=<length>   -> those bytes of one of the title's ORIGINAL
                                              files (only with --originals DIR; see below)
   GET  /v1/hello?quiet=1                   -> as hello, without a line here (keeps a connection warm)
@@ -467,6 +470,25 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
             gap = q.get("gap") == "1"
             target = uploads / build / run / name
             target.parent.mkdir(parents=True, exist_ok=True)
+            if name.endswith(".sha256") and offset == 0 and not gap:
+                said = re.fullmatch(rb"sha256 ([0-9a-f]{64})\s+size (\d+)\s*", plain)
+                if said:
+                    copy = target.with_name(target.name[: -len(".sha256")])
+                    h, size = hashlib.sha256(), -1
+                    if copy.is_file():
+                        with open(copy, "rb") as f:
+                            for block in iter(lambda: f.read(1 << 20), b""):
+                                h.update(block)
+                        size = copy.stat().st_size
+                    if h.hexdigest() != said[1].decode() or size != int(said[2]):
+                        if size >= 0:
+                            aside = copy.with_name(f"{copy.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
+                            copy.rename(aside)
+                        print(f"{time.strftime('%H:%M:%S')} hash mismatch: {build}/{run}/{name[: -len('.sha256')]} "
+                              f"({size} bytes) is not what the phone hashed ({said[2].decode()} bytes); "
+                              f"{'set aside, ' if size >= 0 else ''}the phone sends it again")
+                        return self.reply(409)
+                    print(f"{time.strftime('%H:%M:%S')} verified {build}/{run}/{name[: -len('.sha256')]} ({size} bytes)")
             # Opened without truncating: pieces of one file may arrive on several connections at once.
             fd = os.open(target, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
             with os.fdopen(fd, "r+b") as f:
