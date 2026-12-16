@@ -271,7 +271,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
         if let Some(title) = c.title {
-            heap.title_views.borrow_mut().insert(index, title);
+            let again = heap.title_views.borrow_mut().insert(index, title).is_some();
+            self.trace_view(heap, index, title.0, title.1, again);
         } else {
             let mut title = heap.title_views.borrow_mut();
             if !title.is_empty() { title.remove(&index); }

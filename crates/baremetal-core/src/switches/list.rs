@@ -476,6 +476,8 @@ super::switches! {
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
     QUICK_NULL_EMPTY: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the quick mirror path leaves a slot whose new record is no view showing its earlier buffer view, as before";
+    GPU_WRITE_CHECK: Bool = "off", Gpu, Diagnostic, Number,
+        "1: logs a writable view bound over title pages that changed since the submission's look at them";
     GPU_WRITE_GUARD: Bool = "off", Gpu, Experimental, Number,
         "1: a root view's run stops where the title's pages stop following the pool's (past it stores drop, reads give 0)";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -746,6 +748,8 @@ super::switches! {
         "Threads, 0 to 4, that make the render and mesh pipelines earlier runs recorded, from the first render pipeline on";
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,
         "Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never";
+    ORDER_ENCODERS: Bool = "off", Metal, Experimental, Number,
+        "1: a command buffer's encoders are chained by fences on a queue without a residency set (aliased runs)";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,

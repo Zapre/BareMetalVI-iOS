@@ -2149,6 +2149,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if written != Some(true) {
             return;
         }
+        self.host.trace_write(address, info.size as u64, super::pool_trace::WriteSource::CopyBack);
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
         self.stats.copied_back += 1;

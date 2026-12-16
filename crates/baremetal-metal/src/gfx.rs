@@ -63,6 +63,23 @@ fn render_stages(bits: u8) -> MTLRenderStages {
 
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
 
+/// `BAREMETAL_ORDER_ENCODERS=1`: the encoders of a command buffer are chained by [`Order`]'s fences on
+/// a queue the host does not order otherwise (no residency set: the phone), its pieces still not
+/// waiting on each other. Metal orders encoders there only through the buffers they name, and two
+/// buffers over the same title pages are strangers to it: a run and the extra run a range across
+/// runs gets (many more with `BAREMETAL_POOL_RUNS_LONGEST_MB`), a heap view's buffer and a later run.
+/// A pass that writes through one and a later one that reads the same bytes through the other may
+/// then overlap and read what is not written yet.
+fn order_encoders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::ORDER_ENCODERS.on())
+}
+
+/// Whether a command buffer's encoders are chained: on an ordered queue, or with the switch.
+fn encoders_ordered(queue_ordered: bool, switch: bool) -> bool {
+    queue_ordered || switch
+}
+
 /// Fences ordering the encoders of one command buffer when the queue's buffers are made resident
 /// by a set instead of named: one fence chaining every encoder by default, or two waves when
 /// `BAREMETAL_FENCE_ON_BARRIER=1` is set so passes with no title barrier between them can overlap.
@@ -2799,7 +2816,7 @@ impl GraphicsBackend for Metal {
         });
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier));
+        let order = encoders_ordered(ordered, order_encoders()).then(|| Order::new(&self.dev, fence_on_barrier));
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {

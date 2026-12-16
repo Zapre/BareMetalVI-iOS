@@ -97,7 +97,7 @@ pub(crate) fn to_null(
 /// Whether the title's record at `index` may be replaced by the null buffer view: a view that can
 /// be stored through, or a record that names no view the host knows (released, a console
 /// descriptor). Views only read (SRVs, CBVs, samplers) are left: a stale read corrupts nothing.
-fn storable_or_unknown(start: u64, kind: baremetal_backend::resources::HeapKind, index: usize) -> bool {
+pub(crate) fn storable_or_unknown(start: u64, kind: baremetal_backend::resources::HeapKind, index: usize) -> bool {
     use crate::descriptor::View;
     let Some(record) = record_at(start, kind, index) else { return false };
     match crate::descriptor::view_records().get(record) {
@@ -118,6 +118,8 @@ fn record_at(start: u64, kind: baremetal_backend::resources::HeapKind, index: us
 /// `root`: the guard, then the trace.
 pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<B>>], binding: Option<&Binding>) {
     let Some(binding) = binding else { return };
+    // `BAREMETAL_GPU_WRITE_CHECK=1`: a writable entry over title pages that changed since the look.
+    check_writes(host, root, binding);
     let trace = !traced().is_empty() && names_one(&binding.name, traced());
     // A compute stage that also reads textures, and a draw: their entries are nulled with their
     // switch, said without.
@@ -375,6 +377,63 @@ fn said_traced(line: &str) {
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < TRACE_LINES {
         tracing::info!("uav targets: {line}");
+    }
+}
+
+fn write_check_on() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::GPU_WRITE_CHECK)
+}
+
+static WRITES_FOUND: AtomicU64 = AtomicU64::new(0);
+
+fn first_write(key: (u64, usize, u64)) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u64, usize, u64)>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.get_or_insert_with(Default::default).insert(key)
+}
+
+/// `BAREMETAL_GPU_WRITE_CHECK` (`write_check`), after the host mirrored the tables of a draw or
+/// dispatch of `binding` with root arguments `root`.
+fn check_writes<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<B>>], binding: &Binding) {
+    if !write_check_on() || !host.pages_moved_since_follow() {
+        return;
+    }
+    for (slot, r) in root.iter().enumerate() {
+        let Some(Root::Table(h, at)) = r else { continue };
+        if matches!(h.records.get(), super::list::Records::Released) {
+            continue;
+        }
+        let Some(declared) = declared_entries(binding, slot) else { continue };
+        let span = NativeHost::table_span(h, slot, *at, Some(binding));
+        let span = span.start..span.end.min(at.saturating_add(declared));
+        let views = h.title_views.borrow();
+        for index in span {
+            let Some(&(addr, len, Some(was))) = views.get(&index) else { continue };
+            if !storable_or_unknown(h.start, h.kind, index) {
+                continue;
+            }
+            let pages = super::write_check::compare(was, host.title_signature_now(addr, len));
+            if pages == super::write_check::Pages::Same {
+                continue;
+            }
+            let count = WRITES_FOUND.fetch_add(1, Ordering::Relaxed) + 1;
+            if !super::write_check::say(first_write((h.start, index, addr)), count) {
+                continue;
+            }
+            let now = host.title_pool_at(addr).map_or("nothing".to_string(), |(pool, off)| format!("pool {pool} at {off:#x}"));
+            tracing::warn!(
+                pipeline = %binding.name,
+                slot,
+                heap = format!("{:#x}", h.start),
+                entry = index,
+                title = format!("{addr:#x}+{len:#x}"),
+                ?pages,
+                maps_now = %now,
+                found = count,
+                frame = crate::frame::current(),
+                "gpu write check: a writable view is bound over title pages that changed since this submission's look at them: its stores go to the pages it was made over (BAREMETAL_GPU_WRITE_CHECK)"
+            );
+        }
     }
 }
 

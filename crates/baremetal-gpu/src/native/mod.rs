@@ -62,6 +62,7 @@ pub(crate) mod pool_trace_rec;
 pub(crate) mod pool_trace_sink;
 pub(crate) mod use_marks;
 pub(crate) mod write_guard;
+pub(crate) mod write_check;
 mod fast_trace;
 pub mod descriptors;
 pub(crate) mod dropped_work;

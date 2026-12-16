@@ -274,6 +274,8 @@ mod quick_run;
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[path = "trace_hooks.rs"]
+mod trace_hooks;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, GuestFeedback, GuestJob};
@@ -1794,6 +1796,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok((_, ptr)) => {
                     // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
                     unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
+                    self.trace_write(*dst, *len as u64, super::pool_trace::WriteSource::Fill);
                     #[cfg(target_vendor = "apple")]
                     super::note_texture_write(*dst as usize, *len);
                     paid += 1;
@@ -2185,6 +2188,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The signature of the title's mappings under a wrap of `[addr, addr + len)`; `None` where
     /// part of it is not mapped.
+    /// Whether the title's mappings changed since this submission's look at the pages under heap
+    /// buffer views ([`Self::follow_title_pages`]), for `write_check`.
+    pub(super) fn pages_moved_since_follow(&self) -> bool {
+        self.memory.generation() != self.followed.get()
+    }
+
+    /// [`Self::alias_signature`] for `write_check`.
+    pub(super) fn title_signature_now(&self, addr: u64, len: u64) -> Option<u64> {
+        self.alias_signature(addr, len)
+    }
+
+    /// The pool and byte in it that title address `addr` is mapped to now, for `write_check`.
+    pub(super) fn title_pool_at(&self, addr: u64) -> Option<(usize, u64)> {
+        self.memory.resolve(addr, 1).map(|(pool, ptr)| (pool.id, (ptr as usize).wrapping_sub(pool.base) as u64))
+    }
+
     fn alias_signature(&self, addr: u64, len: u64) -> Option<u64> {
         let (base, end) = Self::alias_range(addr, len)?;
         #[cfg(test)]
@@ -3831,7 +3850,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tables(words);
                 // Followed as the general path follows a view one pool run holds.
                 match sig {
-                    Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
+                    Some(sig) => {
+                        let again = heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig))).is_some();
+                        self.trace_view(heap, index, addr, u64::from(size), again);
+                    }
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
                 // `BAREMETAL_TRACE_VALUE_WRITES`: this path writes entries the backend's own
@@ -4095,7 +4117,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 .flatten()
                         });
                         if let Some(sig) = sig {
-                            heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)));
+                            let again = heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig))).is_some();
+                            self.trace_view(heap, index, addr, u64::from(size), again);
                         } else {
                             heap.title_views.borrow_mut().remove(&index);
                         }

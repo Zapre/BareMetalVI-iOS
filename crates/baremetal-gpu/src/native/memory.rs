@@ -964,6 +964,9 @@ impl PoolObserver for PoolTable {
             },
         );
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        drop(g);
+        // `BAREMETAL_POOL_TRACE`: the title's mappings, for a replay to find writes into reused memory.
+        super::pool_trace_sink::map(at as u64, len as u64, pool.id, offset as u64);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
@@ -971,6 +974,8 @@ impl PoolObserver for PoolTable {
         g.cut(at, len);
         g.note_change(at, at + len);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        drop(g);
+        super::pool_trace_sink::unmap(at as u64, len as u64);
     }
 }
 

@@ -5,7 +5,7 @@
 //! app's log push takes). It stops past 512 MiB. Off, each hook is a load of one flag.
 
 use super::follow::{self, FollowInputs, FollowOpts};
-use super::pool_trace::{BufferKind, Header, Mark, Sample};
+use super::pool_trace::{BufferKind, Header, Mark, Sample, WriteSource};
 use super::pool_trace_rec::Recorder;
 use super::regions::Regions;
 use super::runs_idle::RunsIdle;
@@ -75,6 +75,10 @@ fn open(chunk: u64) {
     match made {
         Ok(r) => {
             tracing::info!(path = %path.display(), ?stream_pool, "pool trace: writing (BAREMETAL_POOL_TRACE)");
+            let mut r = r;
+            for m in std::mem::take(&mut *EARLY.lock().unwrap_or_else(|e| e.into_inner())) {
+                put_mapping(&mut r, m);
+            }
             *g = Some(r);
             // Told by the backend as each buffer's last reference goes (`BufferEvent::Freed`).
             #[cfg(target_vendor = "apple")]
@@ -207,7 +211,71 @@ pub(crate) fn textures(copies: u64, counted: u64) {
 
 pub(crate) fn ask(pool: usize, at: u64, size: u64, root: bool) {
     if on() {
-        with(|r| r.ask(crate::frame::current(), pool, at, size, root));
+        with(|r| r.ask(crate::frame::current(), pool, at, size, root, None));
+    }
+}
+
+/// A mapping change of the title's, as the pool table hears of it: kept until the file opens, so
+/// that a trace holds every mapping from the first.
+enum Mapping {
+    Map { frame: u64, title_at: u64, len: u64, pool: usize, offset: u64 },
+    Unmap { frame: u64, title_at: u64, len: u64 },
+}
+
+/// Mapping changes heard before the file opened (at its first follow).
+static EARLY: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
+
+fn mapping(m: Mapping) {
+    let mut g = REC.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = g.as_mut() else {
+        // At most a million (boot maps some thousands): past them the earliest are what counts.
+        let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+        if early.len() < 1 << 20 {
+            early.push(m);
+        }
+        return;
+    };
+    let early = std::mem::take(&mut *EARLY.lock().unwrap_or_else(|e| e.into_inner()));
+    for m in early.into_iter().chain(std::iter::once(m)) {
+        put_mapping(r, m);
+    }
+}
+
+fn put_mapping(r: &mut Recorder<std::fs::File>, m: Mapping) {
+    // The pool table hears only of mappings over pools; what the title protects as the CPU's only
+    // is not known here yet (`gpu` true).
+    match m {
+        Mapping::Map { frame, title_at, len, pool, offset } => r.map(frame, title_at, len, (Some(pool), offset), true),
+        Mapping::Unmap { frame, title_at, len } => r.unmap(frame, title_at, len),
+    }
+}
+
+/// The title mapped `[title_at, +len)` over pool `pool` from byte `offset` (any thread).
+pub(crate) fn map(title_at: u64, len: u64, pool: usize, offset: u64) {
+    if on() {
+        mapping(Mapping::Map { frame: crate::frame::current(), title_at, len, pool, offset });
+    }
+}
+
+/// The title unmapped `[title_at, +len)` (any thread).
+pub(crate) fn unmap(title_at: u64, len: u64) {
+    if on() {
+        mapping(Mapping::Unmap { frame: crate::frame::current(), title_at, len });
+    }
+}
+
+/// Heap entry `entry` (its descriptor's address) got a view over `[offset, +len)` of `pool`, named
+/// at `title_at`; `again`: the entry had a view before.
+pub(crate) fn view(entry: u64, title_at: u64, (pool, offset): (usize, u64), len: u64, writable: bool, again: bool) {
+    if on() {
+        with(|r| r.view(crate::frame::current(), entry, title_at, (pool, offset), len, writable, again));
+    }
+}
+
+/// The host wrote `[title_at, +len)` of title memory through `[offset, +len)` of `pool`.
+pub(crate) fn write(title_at: u64, len: u64, (pool, offset): (usize, u64), source: WriteSource) {
+    if on() {
+        with(|r| r.write(crate::frame::current(), title_at, len, (pool, offset), source));
     }
 }
 

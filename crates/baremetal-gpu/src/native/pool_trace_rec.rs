@@ -3,7 +3,7 @@
 //! wrote; `pool_trace_sink` opens the file and feeds it from the host.
 
 use super::follow::FollowInputs;
-use super::pool_trace::{self as pt, BufferEvent, BufferKind, Header, Mark, PoolSeen, Record, Sample, Writer};
+use super::pool_trace::{self as pt, BufferEvent, BufferKind, Header, Mark, PoolSeen, Record, Sample, WriteSource, Writer};
 use super::regions::PAGE;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -45,6 +45,9 @@ pub(crate) struct Recorder<W: Write> {
     ids: HashMap<usize, (u64, BufferKind, u64)>,
     /// Buffers the host let go of whose last reference has not gone yet, by the same key.
     released: HashMap<usize, (u64, BufferKind, u64)>,
+    /// Each heap entry's last view written (title address, pool range, length, writable): an
+    /// entry mirrored again over the same is not written again.
+    views: HashMap<u64, (u64, usize, u64, u64, bool)>,
     used: HashSet<usize>,
     next_id: u64,
 }
@@ -65,6 +68,7 @@ impl<W: Write> Recorder<W> {
             textures: HashMap::new(),
             ids: HashMap::new(),
             released: HashMap::new(),
+            views: HashMap::new(),
             used: HashSet::new(),
             next_id: 0,
         };
@@ -181,9 +185,34 @@ impl<W: Write> Recorder<W> {
         self.put(&Record::Frame { frame, sample });
     }
 
-    /// A range a command named (`run_for`), once its run was found or made.
-    pub fn ask(&mut self, frame: u64, pool: usize, at: u64, size: u64, root: bool) {
-        self.put(&Record::Ask { frame, pool: pool as u64, at, size, root, title_at: None });
+    /// A range a command named (`run_for`), once its run was found or made; `title_at` where the
+    /// caller had the title's address.
+    pub fn ask(&mut self, frame: u64, pool: usize, at: u64, size: u64, root: bool, title_at: Option<u64>) {
+        self.put(&Record::Ask { frame, pool: pool as u64, at, size, root, title_at });
+    }
+
+    /// The title mapped `[title_at, +len)` over `pool` from `offset` (for the GPU or not).
+    pub fn map(&mut self, frame: u64, title_at: u64, len: u64, (pool, offset): (Option<usize>, u64), gpu: bool) {
+        self.put(&Record::Map { frame, title_at, len, pool: pool.map(|p| p as u64), offset, gpu });
+    }
+
+    pub fn unmap(&mut self, frame: u64, title_at: u64, len: u64) {
+        self.put(&Record::Unmap { frame, title_at, len });
+    }
+
+    /// Heap entry `entry` (its descriptor's address) got a view over `[offset, +len)` of `pool`, named
+    /// at `title_at`; `again`: the entry had a view before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view(&mut self, frame: u64, entry: u64, title_at: u64, (pool, offset): (usize, u64), len: u64, writable: bool, again: bool) {
+        if self.views.insert(entry, (title_at, pool, offset, len, writable)) == Some((title_at, pool, offset, len, writable)) {
+            return;
+        }
+        self.put(&Record::View { frame, entry, title_at, pool: pool as u64, offset, len, writable, again });
+    }
+
+    /// The host (or the GPU, as the host knows) wrote `[title_at, +len)` through `[offset, +len)` of `pool`.
+    pub fn write(&mut self, frame: u64, title_at: u64, len: u64, (pool, offset): (usize, u64), source: WriteSource) {
+        self.put(&Record::Write { frame, title_at, len, pool: pool as u64, offset, source });
     }
 
     /// A buffer over pool memory was made at byte `at` of pool `pool`; `key` is the host's for it
@@ -269,7 +298,12 @@ mod tests {
         r.made(12, 0xA0, BufferKind::Run, 8 * PAGE, (3, 2 * PAGE));
         r.named(12, [0xA0, 0xB0]);
         r.named(13, [0xA0]);
-        r.ask(13, 3, 2 * PAGE, 4096, true);
+        r.ask(13, 3, 2 * PAGE, 4096, true, None);
+        r.map(14, 0x78_0000_0000, 4 * PAGE, (Some(3), 2 * PAGE), true);
+        r.view(14, 0x1_0000_0020, 0x78_0000_0100, (3, 2 * PAGE + 0x100), 0x80, true, false);
+        r.view(15, 0x1_0000_0020, 0x78_0000_0100, (3, 2 * PAGE + 0x100), 0x80, true, true);
+        r.write(15, 0x78_0000_0200, 64, (3, 2 * PAGE + 0x200), WriteSource::CopyBack);
+        r.unmap(15, 0x78_0000_0000, 4 * PAGE);
         r.sweep(16, vec![Mark { pool: 3, page: 2, held: true, wrote: false }]);
         r.frame(16, Sample::wired(6100));
         r.released(17, 0xA0);
@@ -292,6 +326,10 @@ mod tests {
                 Record::Buffer { frame: 12, event: BufferEvent::Made, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
                 Record::Buffer { frame: 12, event: BufferEvent::FirstUsed, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
                 Record::Ask { frame: 13, pool: 3, at: 2 * PAGE, size: 4096, root: true, title_at: None },
+                Record::Map { frame: 14, title_at: 0x78_0000_0000, len: 4 * PAGE, pool: Some(3), offset: 2 * PAGE, gpu: true },
+                Record::View { frame: 14, entry: 0x1_0000_0020, title_at: 0x78_0000_0100, pool: 3, offset: 2 * PAGE + 0x100, len: 0x80, writable: true, again: false },
+                Record::Write { frame: 15, title_at: 0x78_0000_0200, len: 64, pool: 3, offset: 2 * PAGE + 0x200, source: WriteSource::CopyBack },
+                Record::Unmap { frame: 15, title_at: 0x78_0000_0000, len: 4 * PAGE },
                 Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 2, held: true, wrote: false }] },
                 Record::Frame { frame: 16, sample: Sample::wired(6100) },
                 Record::Buffer { frame: 17, event: BufferEvent::Released, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
