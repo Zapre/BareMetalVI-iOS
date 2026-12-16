@@ -107,6 +107,7 @@ impl Pool {
     }
 
     /// Whether page `page`, shown since a frame, has gone `frames` frames unmarked at `frame`.
+    #[cfg(test)]
     fn idle(&self, page: u64, frame: u64, frames: u64) -> bool {
         self.idle_cut(page, frame, frames, None)
     }

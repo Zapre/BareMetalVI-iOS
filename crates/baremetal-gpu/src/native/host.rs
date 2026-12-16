@@ -5364,6 +5364,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut runs = regions.borrow_mut();
             // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately are not shown.
             let mut idle = self.runs_idle.borrow_mut();
+            let (stream_only, stream) = (baremetal_core::switch_on!(baremetal_core::switches::POOL_RUNS_IDLE_STREAM_ONLY), baremetal_core::pool_runs::stream_pool());
             idle.begin(frame, counted, &pools);
             idle.first_binds(crate::pipeline::first_bound(), frame);
             idle.mapped_since(generation, frame, &|since| self.memory.changed_since(since), &|at, n| self.memory.pool_ranges(at, n));
@@ -5381,7 +5382,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && !texture(page)
                 };
                 let keeper = idle.pool((pool, base, len), reach, alive.map(Vec::as_slice), &shown, frame);
-                let kept = |page: u64| shown(page) && keeper.keeps(page);
+                // `BAREMETAL_POOL_RUNS_IDLE_STREAM_ONLY=1`: only the stream pool's pages go.
+                let drops = !stream_only || stream.is_some_and(|s| s.pool == pool);
+                let kept = |page: u64| shown(page) && (!drops || keeper.keeps(page));
                 if recut {
                     gone.extend(runs.recut(pool, &texture, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
                 }

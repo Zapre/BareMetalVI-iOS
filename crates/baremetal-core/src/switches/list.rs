@@ -448,6 +448,8 @@ super::switches! {
         "With POOL_RUNS_IDLE=<frames>: loading-screen frames count too, so runs go during loading (the world reads zeros first)";
     POOL_RUNS_IDLE_BURST: Bool = "off", Gpu, Experimental, Number,
         "With POOL_RUNS_IDLE_LOADING: every page's run is made again for the world's first frame (past the working set at p3977)";
+    POOL_RUNS_IDLE_STREAM_ONLY: Bool = "off", Gpu, Experimental, Number,
+        "With POOL_RUNS_IDLE=<frames>: only the stream pool's idle runs go (what the GPU only reads), no other pool's";
     POOL_RUNS_IDLE: String = "off", Gpu, Experimental, Value,
         "With POOL_PAIRS=pages, shaders mark the runs they reach: measure says how much; <frames> lets go runs unmarked that long";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
