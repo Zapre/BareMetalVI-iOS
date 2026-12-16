@@ -13,6 +13,7 @@ use crate::resources::*;
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
+mod alias_ranges;
 mod buffer_batch;
 mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;

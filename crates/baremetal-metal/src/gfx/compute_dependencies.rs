@@ -1,17 +1,16 @@
 //! Elide a title barrier only when two waves can run together (#681).
 
-use super::compute_barriers::{DependencyMode, dependency_mode, track_compute_hazards};
+use super::compute_barriers::{DependencyMode, buffer_hazards_on, dependency_mode, track_compute_hazards};
 use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLBuffer;
 use std::cell::{OnceCell, RefCell};
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 
-type Pools = RefCell<BTreeMap<u64, (u64, u64)>>;
+type Pools = RefCell<super::alias_ranges::Backing>;
 
 #[derive(Default)]
 pub(crate) struct PoolRanges(OnceCell<Rc<Pools>>);
@@ -38,7 +37,8 @@ impl PoolRanges {
         base: *const u8,
         len: usize,
     ) -> Option<PoolRange> {
-        if dependency_mode() == DependencyMode::Off && !track_compute_hazards() {
+        // The buffer hazard tracker compares pools' ranges by memory too ([`super::alias_ranges`]).
+        if dependency_mode() == DependencyMode::Off && !track_compute_hazards() && !buffer_hazards_on() {
             return None;
         }
         let gpu = buffer.gpuAddress();
@@ -55,16 +55,12 @@ impl PoolRanges {
     }
 
     pub(super) fn resolve(&self, gpu: u64, len: u64) -> Option<Range<u64>> {
-        if len == 0 {
-            return None;
-        }
-        let pools = self.0.get()?.borrow();
-        let (&base, &(end, backing)) = pools.range(..=gpu).next_back()?;
-        if gpu.checked_add(len)? > end {
-            return None;
-        }
-        let start = backing.checked_add(gpu - base)?;
-        Some(start..start.checked_add(len)?)
+        super::alias_ranges::backing_of(&self.0.get()?.borrow(), gpu, len)
+    }
+
+    /// The pools' buffers, borrowed for a dispatch's lookups; none tracked yet: `None`.
+    pub(super) fn backing(&self) -> Option<std::cell::Ref<'_, super::alias_ranges::Backing>> {
+        self.0.get().map(|p| p.borrow())
     }
 }
 
@@ -199,6 +195,7 @@ fn plan_waves<T: Copy>(
 #[allow(clippy::single_range_in_vec_init)] // one-range read and write sets read clearest as literals
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn wave(reads: &[Range<u64>], writes: &[Range<u64>]) -> Wave {
         Wave {

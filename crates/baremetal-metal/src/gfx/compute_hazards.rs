@@ -62,14 +62,23 @@ fn conflicts(prior: &[Access], next: &[Access]) -> bool {
     next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
 }
 
-fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
+/// The buffer ranges dispatch `d` reaches through its heap, each where it lies in a pool's memory
+/// when a pool's buffer holds it ([`super::alias_ranges`]): two buffers over the same pages must
+/// meet here, or a write through one and a read through the other get no barrier.
+fn legacy_accesses(metal: &Metal, d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
     let Some(heap) = d.heaps.resource else { return true };
+    let pools = metal.compute_pool_ranges.backing();
+    let compared = |start: u64, end: u64| match &pools {
+        Some(b) => super::alias_ranges::compared(b, start, end),
+        None => (start, end),
+    };
     if heap.guest.has_active() {
         return heap.guest.for_each_effective_range(
             heap.buf(),
             heap.count,
             d.heap_access.ranges,
             |start, end, writes, pool_pairs| {
+                let (start, end) = compared(start, end);
                 out.push(Access {
                     start,
                     end,
@@ -86,9 +95,10 @@ fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
             let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
             let size = u64::from(metadata as u32);
             if start != 0 && size != 0 {
+                let (start, end) = compared(start, start.saturating_add(size));
                 out.push(Access {
                     start,
-                    end: start.saturating_add(size),
+                    end,
                     writes: range.writes,
                     pool_pairs: range.pool_pairs,
                 });
@@ -198,7 +208,7 @@ pub(super) fn plan<'d, 'r>(
         let mut barrier = recorded.is_set() || previous_unknown;
         if buffer_barriers {
             next.clear();
-            let resolved = legacy_accesses(d, &mut next);
+            let resolved = legacy_accesses(metal, d, &mut next);
             unknown = !resolved;
             if unknown {
                 barrier = true;

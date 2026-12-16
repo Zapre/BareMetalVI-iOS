@@ -39,6 +39,15 @@ pub fn track_compute_hazards() -> bool {
     frame_time::enabled() || exact_hazard_mode() != DependencyMode::Off
 }
 
+/// Whether compute encoders are concurrent with barriers from the buffer hazard tracker (#526), as
+/// `encode_compute` decides: then the pools' buffers are tracked by memory ([`super::alias_ranges`]).
+pub fn buffer_hazards_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0") && switches::COMPUTE_BUFFER_BARRIERS.on()
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Off,
