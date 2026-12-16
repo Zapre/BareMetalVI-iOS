@@ -787,6 +787,15 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+/// Pipelines bound for the first time so far ([`bound`]); a burst of them is a new scene's first
+/// frame (`native::runs_idle`).
+static FIRST_BOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`FIRST_BOUND`].
+pub(crate) fn first_bound() -> u64 {
+    FIRST_BOUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
@@ -804,6 +813,7 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    FIRST_BOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let frame = crate::frame::current();
     #[cfg(target_vendor = "apple")]
     if baremetal_core::switch_on!(baremetal_core::switches::TRACE_BIND) {

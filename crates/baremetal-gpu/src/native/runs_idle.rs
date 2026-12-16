@@ -194,6 +194,10 @@ pub(crate) struct RunsIdle {
     swept_pages: u64,
     /// `BAREMETAL_POOL_RUNS_CUT_AT_WORLD`: the cut of what the loading left ([`Cut`]).
     cut: Option<Cut>,
+    /// `BAREMETAL_POOL_RUNS_IDLE_LOADING`: a burst of first binds makes every page's run again
+    /// ([`Self::first_binds`]); and the count of pipelines first bound at the last look.
+    burst_restore: bool,
+    binds: u64,
     pools: HashMap<usize, Pool>,
     /// Bumped when the runs are to be followed again ([`Self::stamp`]).
     stamp: u64,
@@ -228,6 +232,10 @@ impl Keeper<'_> {
 /// (`BAREMETAL_POOL_RUNS_CUT_AT_WORLD`): a page the world uses every frame is marked by then.
 const CUT_FRAMES: u64 = 8;
 const CUT_SWEEPS: u32 = 3;
+/// Pipelines bound for the first time between two looks at the runs that make a burst
+/// ([`RunsIdle::first_binds`]): the world's first frame bound 1,144 to 1,200 (launches 1797398109,
+/// 1797396464), a loading-screen frame 2 to 9.
+const WORLD_BINDS: u64 = 64;
 
 /// `BAREMETAL_POOL_RUNS_CUT_AT_WORLD`: the world's first frame names every run at once, and in the
 /// measure run (launch 1797399860) its lookups marked about 53 MiB of pages, in runs of 1.6 GB of
@@ -256,6 +264,8 @@ impl RunsIdle {
             clock: Clock::Frames,
             swept_pages: 0,
             cut: None,
+            burst_restore: false,
+            binds: 0,
             pools: HashMap::new(),
             stamp: 0,
             looked: 0,
@@ -275,7 +285,7 @@ impl RunsIdle {
         let frames = frames.filter(|_| pages);
         // `BAREMETAL_POOL_RUNS_IDLE_LOADING=1`: every frame counts, the loading screens' too.
         if baremetal_core::switches::POOL_RUNS_IDLE_LOADING.on() {
-            return RunsIdle::new(frames);
+            return RunsIdle { burst_restore: true, ..RunsIdle::new(frames) };
         }
         let cut = baremetal_core::switches::POOL_RUNS_CUT_AT_WORLD.on().then(Cut::default);
         RunsIdle { cut, ..RunsIdle::drawn(frames) }
@@ -416,6 +426,32 @@ impl RunsIdle {
         }
     }
 
+    /// With `BAREMETAL_POOL_RUNS_IDLE_LOADING`: `binds` pipelines were bound for the first time in
+    /// all. When [`WORLD_BINDS`] or more came since the last look (the world's first frame binds over
+    /// a thousand; a loading screen a few), every page counts as marked just before now, so the runs
+    /// of what that frame's tables reach are made before it is prepared: with the loading's runs let
+    /// go, the world's first frame read zeros and the title then faulted on the CPU (launch
+    /// 1797404838, frame 1704). The cut ([`Cut`]) lets go what it does not reach. Returns whether
+    /// it did.
+    pub fn first_binds(&mut self, binds: u64, frame: u64) -> bool {
+        let new = binds.saturating_sub(std::mem::replace(&mut self.binds, binds));
+        if !self.on() || !self.burst_restore || new < WORLD_BINDS {
+            return false;
+        }
+        let now = self.now(frame);
+        for p in self.pools.values_mut() {
+            p.fresh(0, p.len, now.saturating_sub(1));
+        }
+        self.cut = Some(Cut { armed: Some(now), sweeps: 0, done: false });
+        self.stamp += 1;
+        tracing::info!(
+            frame,
+            pipelines = new,
+            "pool runs: pipelines bound for the first time in a burst (the world's first frame, a new scene): every page's run is made again for it, and what it does not reach goes 8 frames later (BAREMETAL_POOL_RUNS_IDLE_LOADING)"
+        );
+        true
+    }
+
     /// After pool `pool`'s runs were followed: of its own runs that went, `went` (`(from, length)`),
     /// those with a page `shown` says the GPU can reach went for being idle (they would have stayed
     /// with the switch off); the pages sweeps asked back count with the runs that hold them now
@@ -519,6 +555,8 @@ impl RunsIdle {
                 }
             }
             self.clock = Clock::Drawn { at: frame, time, running: drawing };
+        } else if let Some(cut) = self.cut.as_mut().filter(|c| c.armed.is_some()) {
+            cut.sweeps = cut.sweeps.saturating_add(1);
         }
         let now = self.now(frame);
         let cut_now = self.cut_due(now).is_some() && self.cut.is_some_and(|c| !c.done);
@@ -526,7 +564,7 @@ impl RunsIdle {
             if let Some(cut) = self.cut.as_mut() {
                 cut.done = true;
             }
-            tracing::info!(frame, "pool runs: the world is drawn: pages nothing marked since the loading go now (BAREMETAL_POOL_RUNS_CUT_AT_WORLD)");
+            tracing::info!(frame, "pool runs: the world is drawn: pages nothing marked since it began go now (BAREMETAL_POOL_RUNS_CUT_AT_WORLD or _IDLE_LOADING)");
         }
         if cut_now || !self.back.is_empty() || now >= self.looked + self.look_every() {
             self.stamp += 1;
@@ -562,7 +600,7 @@ fn line(c: &Counts, frames: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::regions::Regions;
-    use super::{CUT_FRAMES, CUT_SWEEPS, Counts, Cut, DRAWING, LEAST, NEVER, PAGE, RunsIdle, line};
+    use super::{CUT_FRAMES, CUT_SWEEPS, Counts, Cut, DRAWING, LEAST, NEVER, PAGE, RunsIdle, WORLD_BINDS, line};
 
     const FRAMES: u32 = 100;
     /// Pool 7, of 16 pages.
@@ -665,6 +703,40 @@ mod tests {
             sweep(&mut plain, f, DRAWING);
         }
         assert!(plain.pool(POOL, &[0xff], None, &first_eight, frame).keeps(3));
+    }
+
+    /// Counting the loading's frames (`BAREMETAL_POOL_RUNS_IDLE_LOADING`): a burst of first binds
+    /// makes the runs of every page again (the world's first frame finds them), and the cut lets go
+    /// what it does not reach 8 frames and 3 sweeps later; a few binds change nothing, and without
+    /// the switch's mode no burst does.
+    #[test]
+    fn a_burst_of_first_binds_brings_every_page_back_until_the_cut() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle { burst_restore: true, ..RunsIdle::new(Some(FRAMES)) };
+        let first_eight = |p: u64| p < 8;
+        looked(&mut idle, 50, 0xff, &first_eight);
+        let late = 51 + frames;
+        assert!(!idle.pool(POOL, &[0xff], None, &first_eight, late).keeps(2), "let go in the loading");
+        assert!(!idle.first_binds(10, late), "a few binds: no burst");
+        let stamp = idle.stamp();
+        assert!(idle.first_binds(10 + WORLD_BINDS, late));
+        assert!(idle.stamp() > stamp, "the runs follow for the burst");
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, late).keeps(2), "made again for the burst");
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, late).keeps(3));
+        idle.marked(7, 2 * PAGE, true, late + 2);
+        let mut frame = late;
+        for _ in 0..CUT_SWEEPS {
+            frame += 8;
+            sweep(&mut idle, frame, 1);
+        }
+        assert!(frame >= late + CUT_FRAMES);
+        assert!(!idle.pool(POOL, &[0xff], None, &first_eight, frame).keeps(3), "not reached since the burst: cut");
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, frame).keeps(2), "reached: kept");
+        // Without the mode, a burst changes nothing.
+        let mut plain = RunsIdle::new(Some(FRAMES));
+        looked(&mut plain, 50, 0xff, &first_eight);
+        assert!(!plain.first_binds(1_000, late));
+        assert!(!plain.pool(POOL, &[0xff], None, &first_eight, late).keeps(2));
     }
 
     /// Off (and measure), every page is kept, nothing is noted and the stamp stays.

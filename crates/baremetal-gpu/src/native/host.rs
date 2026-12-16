@@ -5360,6 +5360,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately are not shown.
             let mut idle = self.runs_idle.borrow_mut();
             idle.begin(frame, counted, &pools);
+            idle.first_binds(crate::pipeline::first_bound(), frame);
             idle.mapped_since(generation, frame, &|since| self.memory.changed_since(since), &|at, n| self.memory.pool_ranges(at, n));
             for &(pool, base, len) in &pools {
                 let reach = view.reach.get(&pool).map_or(&[][..], Vec::as_slice);
