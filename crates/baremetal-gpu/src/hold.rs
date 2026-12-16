@@ -396,6 +396,8 @@ mod tests {
         log: Vec<String>,
         /// Bottom-of-pipe writes of each segment: (address, value).
         writes: HashMap<&'static str, Vec<(u64, u64)>>,
+        /// The GPU is stopped: what runs is dropped, its writes never land.
+        stopped: bool,
     }
 
     fn ge(address: u64, reference: u64) -> ValueWait {
@@ -409,7 +411,9 @@ mod tests {
             let mut f = fake.borrow_mut();
             for s in &segments {
                 for (a, v) in f.writes.get(s).cloned().unwrap_or_default() {
-                    f.memory.insert(a, v);
+                    if !f.stopped {
+                        f.memory.insert(a, v);
+                    }
                 }
             }
             f.log.push(format!("q{q}: {}", segments.join(" ")));
@@ -433,6 +437,59 @@ mod tests {
         assert!(!held.has_polling_head(), "the segment waits behind the fence");
         held.push(2, Item::Signal(10, 0));
         assert!(held.has_polling_head(), "an ordered action can retry without GPU completion");
+    }
+
+    /// Launch 1797432376, by its slot offsets: the host stopped the GPU, and the two pieces given to
+    /// it then were dropped, their frame-number writes with them (`p9d8`, `p998`). Five queues then
+    /// stand for good on values nothing will write: the model is right to hold them, and the run
+    /// is over. Were the two writes paid, one pump would run everything.
+    #[test]
+    fn a_stopped_gpu_leaves_five_heads_and_paying_two_lost_writes_frees_them() {
+        const N: u64 = 0x5ca;
+        let fake = RefCell::new(Fake::default());
+        fake.borrow_mut().memory.insert(0xaf8, N);
+        {
+            let mut f = fake.borrow_mut();
+            f.writes.insert("p9d8", vec![(0x9d8, N)]);
+            f.writes.insert("p998", vec![(0x998, N)]);
+            f.writes.insert("a", vec![(0x9e8, N)]);
+            f.writes.insert("d16", vec![(0x980, N)]);
+            f.writes.insert("d121", vec![(0xaf8, N + 1)]);
+            f.stopped = true;
+        }
+        let mut held = Held::default();
+        // Given to the stopped GPU: run, and lost.
+        held.push(8, Item::Segment("p9d8", vec![]));
+        held.push(9, Item::Segment("p998", vec![]));
+        pump(&mut held, &fake);
+        assert_eq!(fake.borrow().log, ["q8: p9d8", "q9: p998"]);
+        assert!(held.is_empty());
+        held.push(1, Item::Segment("a", vec![ge(0x9d8, N)]));
+        held.push(2, Item::Segment("b", vec![ge(0x9e8, N)]));
+        held.push(3, Item::Segment("c", vec![ge(0x980, N)]));
+        held.push(4, Item::Segment("d", vec![ge(0x998, N)]));
+        held.push(4, Item::Segment("d16", vec![]));
+        held.push(4, Item::Segment("d121", vec![]));
+        held.push(5, Item::Segment("e", vec![ge(0xaf8, N + 1)]));
+        for _ in 0..3 {
+            let p = pump(&mut held, &fake);
+            assert_eq!((p.segments, p.pieces), (0, 0), "nothing can move");
+        }
+        let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
+        let heads: Vec<usize> = held.holds(&read).iter().map(|h| h.queue).collect();
+        assert_eq!(heads, [1, 2, 3, 4, 5]);
+        assert_eq!(fake.borrow().log.len(), 2);
+
+        // The two lost writes, paid: everything runs in one pump.
+        {
+            let mut f = fake.borrow_mut();
+            f.stopped = false;
+            f.memory.insert(0x9d8, N);
+            f.memory.insert(0x998, N);
+        }
+        pump(&mut held, &fake);
+        assert_eq!(fake.borrow().log[2..], ["q1: a", "q2: b", "q4: d d16 d121", "q5: e", "q3: c"]);
+        assert!(held.is_empty());
     }
 
     #[test]

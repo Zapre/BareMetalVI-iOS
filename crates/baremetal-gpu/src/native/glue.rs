@@ -693,7 +693,7 @@ fn refresh(t: &mut MetalTitle) {
             let stuck = t.stuck(std::time::Duration::from_secs(2));
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
-                tracing::warn!("pending queue work or incomplete fence: {stuck:?}");
+                super::gpu_stop::report(&stuck);
                 // What a held queue or a fence waits for may be owed by a command buffer the GPU
                 // lost (out of memory): those are paid from the CPU so the title goes on.
                 let lost = baremetal_metal::gfx::recover_lost();

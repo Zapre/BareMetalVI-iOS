@@ -8,17 +8,19 @@
 //!   queue (which queue, which item, the value, whether it would satisfy the wait, and what that
 //!   queue's head waits on), in work given to the GPU that has not finished, or nowhere the host
 //!   holds;
-//! - a cycle, where each head waits on a value written only behind the next one's head, and by no
-//!   work given to the GPU that would satisfy it once it finishes (the
-//!   console would not run past it either: then the order the title submitted in is what to
-//!   look at);
+//! - the heads nothing will free (`dead:`): the pump's own fixed point over the held queues, with the
+//!   writes of work given to the GPU taken as landing unless the GPU is stopped. Every head whose
+//!   waits hold runs with all that follows it until the next wait that does not, its writes land,
+//!   and the rest is tried again until nothing moves: a head still held then waits for a write
+//!   nothing the host holds will make. A rule of cycles between heads was wrong both ways: it named
+//!   cycles a write at another queue's head undid, and none where a stopped GPU had lost the writes
+//!   (runs 1797429432, 1797462220 and 1797432376).
 //! - each held queue's backlog: its segments with their waits and value writes, its signals and
 //!   fence waits (runs of segments with neither are counted, not listed).
 //!
 //! Work given to the GPU is noted at each submitted piece ([`submitted`]) and let go once the
 //! backend reports it finished, so the trace costs nothing but a switch read when it is off.
 
-use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -152,8 +154,9 @@ pub(crate) fn queues_of<B: baremetal_backend::resources::GraphicsBackend>(
 }
 
 /// Logs the report when the trace is on and a head has been held on a value for [`AFTER`], once
-/// for each set of held heads. `done` tells whether work up to a mark has finished.
-pub(crate) fn report(queues: &[Queue], read: &dyn Fn(u64, u8) -> Option<u64>, done: &dyn Fn(u64) -> bool) {
+/// for each set of held heads. `done` tells whether work up to a mark has finished; `stopped`: the
+/// host stopped the GPU, and what was given to it and has not finished never will.
+pub(crate) fn report(queues: &[Queue], read: &dyn Fn(u64, u8) -> Option<u64>, done: &dyn Fn(u64) -> bool, stopped: bool) {
     if !on() {
         return;
     }
@@ -180,9 +183,61 @@ pub(crate) fn report(queues: &[Queue], read: &dyn Fn(u64, u8) -> Option<u64>, do
         }
         *last = Some(heads);
     }
-    for line in lines(queues, &flying, read) {
-        tracing::warn!("held writes: {line}");
+    for line in lines(queues, &flying, read, stopped) {
+        if line.starts_with("dead:") {
+            tracing::error!("held writes: {line}");
+        } else {
+            tracing::warn!("held writes: {line}");
+        }
     }
+}
+
+/// The held queues whose heads nothing will free, each with its head's waits that still do not
+/// hold: the pump's fixed point (`hold::Held::pump`) over `queues`. Memory is what `read` gives with
+/// the writes of `flying` (work given to the GPU and not finished) on top; a head whose waits hold
+/// runs with what follows it up to the next wait that does not, and its writes land. A fence Wait
+/// is taken as met: its fence follows work this model does not, so it can make a head look alive,
+/// never dead. Pass no `flying` once the GPU is stopped: those writes are lost.
+pub(crate) fn dead_heads(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(usize, Vec<ValueWait>)> {
+    let mut written: std::collections::HashMap<u64, Write> = std::collections::HashMap::new();
+    for (_, _, writes) in flying {
+        written.extend(writes.iter().map(|w| (w.address, *w)));
+    }
+    let mut at = vec![0usize; queues.len()];
+    loop {
+        let mut moved = false;
+        for (q, queue) in queues.iter().enumerate() {
+            while let Some(item) = queue.items.get(at[q]) {
+                if let Entry::Segment { waits, writes, .. } = item {
+                    let now = |address: u64, bytes: u8| match written.get(&address) {
+                        Some(w) if w.bytes >= bytes => Some(w.value),
+                        _ => read(address, bytes),
+                    };
+                    if waits.iter().any(|w| w.holds(&now) == Some(false)) {
+                        break;
+                    }
+                    written.extend(writes.iter().map(|w| (w.address, *w)));
+                }
+                at[q] += 1;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let now = |address: u64, bytes: u8| match written.get(&address) {
+        Some(w) if w.bytes >= bytes => Some(w.value),
+        _ => read(address, bytes),
+    };
+    queues
+        .iter()
+        .zip(&at)
+        .filter_map(|(queue, &i)| match queue.items.get(i) {
+            Some(Entry::Segment { waits, .. }) => Some((queue.queue, waits.iter().filter(|w| w.holds(&now) == Some(false)).copied().collect())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The head's waits that do not hold (none for a head that is not a segment).
@@ -211,19 +266,14 @@ fn writes_text(writes: &[Write]) -> String {
     each.join(" ")
 }
 
-/// The report's lines: where each waited-on value is written, cycles, then the backlogs.
-pub(crate) fn lines(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<String> {
+/// The report's lines: where each waited-on value is written, the heads nothing will free, then the
+/// backlogs. `stopped`: the GPU is stopped, so what was given to it and has not finished is lost.
+pub(crate) fn lines(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read: &dyn Fn(u64, u8) -> Option<u64>, stopped: bool) -> Vec<String> {
     let mut out = Vec::new();
-    // Which queues each held queue's head waits on, through a write behind their heads.
-    let mut behind: Vec<(usize, BTreeSet<usize>)> = Vec::new();
+    let unfinished = if stopped { "lost when the GPU was stopped" } else { "not finished" };
     for q in queues {
-        let mut needs = BTreeSet::new();
         for wait in unmet_head(q, read) {
             let mut found = Vec::new();
-            // A value unfinished GPU work writes goes when that work finishes: no edge of a cycle
-            // (run 1797429432 named four cycles whose waits were written by work in flight, and
-            // went on).
-            let in_flight = flying.iter().any(|(_, _, writes)| writes.iter().any(|w| satisfies(w, &wait) == Some(true)));
             for other in queues {
                 for (i, item) in other.items.iter().enumerate() {
                     let Entry::Segment { writes, .. } = item else { continue };
@@ -243,15 +293,12 @@ pub(crate) fn lines(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read:
                             w.value,
                             if ok { "holds" } else { "does not hold" }
                         ));
-                        if ok && i > 0 && other.queue != q.queue && !in_flight {
-                            needs.insert(other.queue);
-                        }
                     }
                 }
             }
             for (mark, queue, writes) in flying {
                 for w in writes.iter().filter(|w| satisfies(w, &wait).is_some()) {
-                    found.push(format!("given to the GPU on queue {queue:#x} (work mark {mark}), not finished: writes {:#x}", w.value));
+                    found.push(format!("given to the GPU on queue {queue:#x} (work mark {mark}), {unfinished}: writes {:#x}", w.value));
                 }
             }
             if found.is_empty() {
@@ -259,13 +306,18 @@ pub(crate) fn lines(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read:
             }
             out.push(format!("queue {:#x}'s head waits on {}: {}", q.queue, wait_text(&wait, read), found.join(" | ")));
         }
-        behind.push((q.queue, needs));
     }
-    for cycle in cycles(&behind) {
-        let path: Vec<String> = cycle.iter().map(|q| format!("{q:#x}")).collect();
+    let dead = dead_heads(queues, if stopped { &[] } else { flying }, read);
+    for (queue, waits) in &dead {
+        let each: Vec<String> = waits.iter().map(|w| wait_text(w, read)).collect();
         out.push(format!(
-            "cycle: queue {} -> back to the first: each head waits on a value written only behind the next queue's head",
-            path.join(" -> queue ")
+            "dead: queue {queue:#x}'s head waits on {}: {}",
+            each.join(", "),
+            if stopped {
+                "the GPU is stopped and nothing held writes it; the run is over"
+            } else {
+                "nothing held or given to the GPU writes it (the title has not submitted the write, or it was lost)"
+            }
         ));
     }
     for q in queues {
@@ -303,34 +355,12 @@ pub(crate) fn lines(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read:
         flush(&mut plain, &mut out);
     }
     for (mark, queue, writes) in flying {
-        out.push(format!("given to the GPU, not finished: queue {queue:#x} (work mark {mark}) writes [{}]", writes_text(writes)));
+        out.push(format!("given to the GPU, {unfinished}: queue {queue:#x} (work mark {mark}) writes [{}]", writes_text(writes)));
     }
     if out.len() > MOST_LINES {
         let cut = out.len() - MOST_LINES;
         out.truncate(MOST_LINES);
         out.push(format!("({cut} more lines not shown)"));
-    }
-    out
-}
-
-/// The cycles in `edges` (a queue and the queues its head waits on), each once, from its
-/// smallest key.
-fn cycles(edges: &[(usize, BTreeSet<usize>)]) -> Vec<Vec<usize>> {
-    fn walk(at: usize, start: usize, path: &mut Vec<usize>, edges: &[(usize, BTreeSet<usize>)], out: &mut Vec<Vec<usize>>) {
-        let Some((_, next)) = edges.iter().find(|(q, _)| *q == at) else { return };
-        for &n in next {
-            if n == start {
-                out.push(path.clone());
-            } else if n > start && !path.contains(&n) {
-                path.push(n);
-                walk(n, start, path, edges, out);
-                path.pop();
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for (q, _) in edges {
-        walk(*q, *q, &mut vec![*q], edges, &mut out);
     }
     out
 }
@@ -363,37 +393,84 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_whose_write_is_behind_another_held_head_is_named_and_a_cycle_found() {
+    fn a_wait_whose_write_is_behind_another_held_head_is_named_and_both_heads_are_dead() {
         let (x, y) = (0x7004_17f988, 0x7004_17fa78);
         let queues = vec![
             Queue { queue: 0xa, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(x, 0xc22)], vec![]), segment(vec![], vec![write(y, 0xc22)])] },
             Queue { queue: 0xb, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(y, 0xc22)], vec![]), Entry::Signal(4), segment(vec![], vec![write(x, 0xc22)])] },
         ];
         let read = |_: u64, _: u8| Some(0);
-        let lines = lines(&queues, &[], &read);
+        let lines = lines(&queues, &[], &read, false);
         assert!(lines[0].starts_with("queue 0xa's head waits on 0x700417f988"), "{lines:?}");
         assert!(lines[0].contains("queue 0xb item 2 writes 0xc22 (holds) behind its head; its head waits on 0x700417fa78"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("cycle: queue 0xa -> queue 0xb")), "{lines:?}");
-        assert_eq!(lines.iter().filter(|l| l.starts_with("cycle")).count(), 1);
+        // Each waits for a write behind the other's head: neither will ever run.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("dead: queue")).count(), 2, "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("dead: queue 0xa's head waits on 0x700417f988") && l.contains("nothing held or given to the GPU writes it")), "{lines:?}");
         assert!(lines.iter().any(|l| l == "  item 1: signal or present (action 4)"), "{lines:?}");
     }
 
     /// Run 1797429432's report: queue a's head waits on x, whose next value is written behind queue b's
     /// head, and b's head on y, written behind a's; but x's value is also written by work given to
-    /// the GPU, which a goes on with once it finishes. Not a cycle.
+    /// the GPU. Once that lands a runs, writes y, and b runs: no head is dead. With the GPU stopped
+    /// the write is lost, and both are.
     #[test]
-    fn a_wait_unfinished_work_satisfies_is_no_edge_of_a_cycle() {
+    fn a_write_given_to_the_gpu_frees_the_heads_unless_the_gpu_is_stopped() {
         let (x, y) = (0x7852_b7f980, 0x7852_b7f988);
         let queues = vec![
             Queue { queue: 0xa, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(x, 0x6ac)], vec![]), segment(vec![], vec![write(y, 0x6ac)])] },
             Queue { queue: 0xb, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(y, 0x6ac)], vec![]), segment(vec![], vec![write(x, 0x6ad)])] },
         ];
         let read = |_: u64, _: u8| Some(0x6ab);
-        let lines = lines(&queues, &[(8643, 0xb, vec![write(x, 0x6ac)])], &read);
-        assert!(lines[0].contains("given to the GPU on queue 0xb (work mark 8643), not finished: writes 0x6ac"), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.starts_with("cycle")), "{lines:?}");
-        // Without the work in flight it is one.
-        assert!(super::lines(&queues, &[], &read).iter().any(|l| l.starts_with("cycle: queue 0xa -> queue 0xb")));
+        let flying = [(8643, 0xb, vec![write(x, 0x6ac)])];
+        let running = lines(&queues, &flying, &read, false);
+        assert!(running[0].contains("given to the GPU on queue 0xb (work mark 8643), not finished: writes 0x6ac"), "{running:?}");
+        assert!(!running.iter().any(|l| l.starts_with("dead:")), "{running:?}");
+        assert!(dead_heads(&queues, &flying, &read).is_empty());
+        let stopped = lines(&queues, &flying, &read, true);
+        assert!(stopped[0].contains("lost when the GPU was stopped: writes 0x6ac"), "{stopped:?}");
+        assert_eq!(stopped.iter().filter(|l| l.starts_with("dead:") && l.ends_with("the run is over")).count(), 2, "{stopped:?}");
+    }
+
+    /// A write at another queue's head frees a head too (five of the seven false cycles of the two
+    /// healthy runs had this shape): queue b's head waits on y, which queue a's head writes once its
+    /// own wait holds, and a's wait is written by work given to the GPU.
+    #[test]
+    fn a_write_at_another_queues_head_frees_a_head() {
+        let (x, y) = (0x980, 0x988);
+        let queues = vec![
+            Queue { queue: 0xa, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(x, 7)], vec![write(y, 7)])] },
+            Queue { queue: 0xb, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(y, 7)], vec![]), segment(vec![], vec![write(x, 8)])] },
+        ];
+        let read = |_: u64, _: u8| Some(6);
+        assert!(dead_heads(&queues, &[(1, 0xc, vec![write(x, 7)])], &read).is_empty());
+        let dead: Vec<usize> = dead_heads(&queues, &[], &read).into_iter().map(|(q, _)| q).collect();
+        assert_eq!(dead, [0xa, 0xb]);
+    }
+
+    /// Launch 1797432376 after its GPU stop, by its slot offsets: five queues stand, and the two
+    /// writes the stop lost (0x9d8 and 0x998 = 0x5ca) are all that is missing.
+    #[test]
+    fn a_stopped_gpus_two_lost_writes_leave_five_heads_dead() {
+        let n = 0x5ca;
+        let queues = vec![
+            Queue { queue: 0xa, held_for: Some(Duration::from_secs(60)), items: vec![segment(vec![wait(0x9d8, n)], vec![write(0x9e8, n)])] },
+            Queue { queue: 0xb, held_for: Some(Duration::from_secs(60)), items: vec![segment(vec![wait(0x9e8, n)], vec![])] },
+            Queue { queue: 0xc, held_for: Some(Duration::from_secs(60)), items: vec![segment(vec![wait(0x980, n)], vec![])] },
+            Queue {
+                queue: 0xd,
+                held_for: Some(Duration::from_secs(60)),
+                items: vec![segment(vec![wait(0x998, n)], vec![]), segment(vec![], vec![write(0x980, n)]), segment(vec![], vec![write(0xaf8, n + 1)])],
+            },
+            Queue { queue: 0xe, held_for: Some(Duration::from_secs(60)), items: vec![segment(vec![wait(0xaf8, n + 1)], vec![])] },
+        ];
+        let read = |a: u64, _: u8| Some(if a == 0xaf8 { n } else { n - 1 });
+        let lost = [(9364, 0xf, vec![write(0x9d8, n)]), (9365, 0xf, vec![write(0x998, n)])];
+        // Still in flight, they free every head; lost with the stop, none.
+        assert!(dead_heads(&queues, &lost, &read).is_empty());
+        let dead: Vec<usize> = dead_heads(&queues, &[], &read).into_iter().map(|(q, _)| q).collect();
+        assert_eq!(dead, [0xa, 0xb, 0xc, 0xd, 0xe]);
+        let lines = lines(&queues, &lost, &read, true);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("dead:")).count(), 5, "{lines:?}");
     }
 
     #[test]
@@ -404,10 +481,11 @@ mod tests {
             items: vec![segment(vec![wait(0x10, 3), wait(0x20, 3)], vec![]), segment(vec![], vec![]), segment(vec![], vec![])],
         }];
         let read = |_: u64, _: u8| Some(0);
-        let lines = lines(&queues, &[(12, 0xc, vec![write(0x10, 3)])], &read);
+        let lines = lines(&queues, &[(12, 0xc, vec![write(0x10, 3)])], &read, false);
         assert!(lines[0].contains("given to the GPU on queue 0xc (work mark 12), not finished: writes 0x3"), "{lines:?}");
         assert!(lines[1].contains("written by nothing the host holds"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "  2 segment(s) with no waits and no value writes"), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.starts_with("cycle")));
+        // The second wait is written by nothing: the head is dead whatever lands.
+        assert!(lines.iter().any(|l| l.starts_with("dead: queue 0xa's head waits on 0x20")), "{lines:?}");
     }
 }

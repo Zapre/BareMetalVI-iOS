@@ -35,6 +35,21 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub(crate) const SUBMISSIONS_IGNORED: isize = 4;
 
 static REVOKED: AtomicBool = AtomicBool::new(false);
+/// When the host stopped the GPU (seconds on the failure trace's clock) and why, for the stall
+/// report and the screen ([`stopped_line`]).
+static STOPPED: std::sync::OnceLock<(f64, String)> = std::sync::OnceLock::new();
+
+/// What the stall report and the screen say once the GPU is stopped: the run is over, since when
+/// and why. A run that stands after a stop is the stop's aftermath (its queues wait for writes and
+/// signals of work that was dropped), not a defect of its own.
+pub(crate) fn stop_line(at: f64, why: &str) -> String {
+    format!("GPU stopped at t={at:.1} s ({why}): the run is over")
+}
+
+/// [`stop_line`] for this run, once the host has stopped the GPU or the system ignores its work.
+pub fn stopped_line() -> Option<String> {
+    STOPPED.get().map(|(at, why)| stop_line(*at, why))
+}
 /// Command buffers that failed for another reason before the revocation.
 static FAILED_BEFORE: AtomicU32 = AtomicU32::new(0);
 
@@ -72,9 +87,12 @@ fn stops() -> bool {
     *STOPS.get_or_init(|| fault_stops(baremetal_core::switches::GPU_FAULT_STOPS.var().ok().as_deref(), cfg!(target_os = "ios")))
 }
 
-/// A command buffer failed with `code`.
-pub(crate) fn failed(code: isize) {
+/// A command buffer failed with `code`, at `at` seconds on the failure trace's clock; `label`: its
+/// label, where it has one (`BAREMETAL_TRACE_GPU_FAILS`).
+pub(crate) fn failed(code: isize, at: f64, label: Option<String>) {
+    let buffer = || label.as_deref().map_or(String::new(), |l| format!(", command buffer {l}"));
     if stops_on(code, stops()) && !REVOKED.swap(true, Ordering::AcqRel) {
+        let _ = STOPPED.set((at, format!("Metal error {code}, a hang or a fault{}", buffer())));
         let before = FAILED_BEFORE.fetch_add(1, Ordering::Relaxed);
         tracing::error!(
             "metal: a command buffer hung or faulted the GPU (Metal error {code}): the host stops the GPU here (BAREMETAL_GPU_FAULT_STOPS), after {before} failed before it. \
@@ -84,6 +102,7 @@ pub(crate) fn failed(code: isize) {
         return;
     }
     if let Some(before) = note(&REVOKED, &FAILED_BEFORE, code) {
+        let _ = STOPPED.set((at, format!("the system ignores this process's GPU work{}", buffer())));
         tracing::error!(
             "metal: the system has revoked this process's use of the GPU after {before} failed command buffers \
              (kIOGPUCommandBufferCallbackErrorSubmissionsIgnored): nothing the title draws from here on runs, and the run is over. \
@@ -100,13 +119,16 @@ pub(crate) fn failed(code: isize) {
 /// The GPU finished nothing for `quiet` with command buffer `serial` in flight for `age`, and
 /// Metal said nothing (`crate::stalled`): said once, and with `BAREMETAL_GPU_FAULT_STOPS` the GPU
 /// is stopped as for a hang error.
-pub(crate) fn stalled(serial: u64, age: std::time::Duration, quiet: std::time::Duration, label: Option<String>) {
+pub(crate) fn stalled(serial: u64, age: std::time::Duration, quiet: std::time::Duration, label: Option<String>, at: f64) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.swap(true, Ordering::AcqRel) {
         return;
     }
     let what = label.unwrap_or_else(|| "its passes are named with BAREMETAL_TRACE_GPU_FAILS=1".to_string());
     let stop = stops() && !REVOKED.swap(true, Ordering::AcqRel);
+    if stop {
+        let _ = STOPPED.set((at, format!("command buffer #{serial} never finished, no error from Metal")));
+    }
     tracing::error!(
         "metal: the GPU has stopped without an error from Metal: command buffer #{serial} has been in flight {:.0} s and no command buffer has finished for {:.0} s          (a group waiting at a barrier for a thread that left, or a pass that never ends): {what}. {}",
         age.as_secs_f64(),
@@ -139,6 +161,14 @@ pub(crate) fn holds() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stop_line_says_when_why_and_that_the_run_is_over() {
+        assert_eq!(
+            stop_line(114.277, "Metal error 2, a hang or a fault, command buffer q7026bf8800 #8303"),
+            "GPU stopped at t=114.3 s (Metal error 2, a hang or a fault, command buffer q7026bf8800 #8303): the run is over"
+        );
+    }
 
     #[test]
     fn a_hang_or_a_fault_stops_the_gpu_where_the_switch_says_so() {

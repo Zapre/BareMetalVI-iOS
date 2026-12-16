@@ -1037,6 +1037,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         #[cfg(target_vendor = "apple")]
         self.timer_pump_handoff.pumped();
+        // The GPU is stopped: what is held would be dropped by the backend and counted as sent.
+        // It stays as the stop left it, for the stall report (`gpu_stop`): the run is over.
+        if self.host.backend.gpu_stopped() {
+            return;
+        }
         #[cfg(target_vendor = "apple")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
@@ -1307,7 +1312,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 None => format!("a fence for {value} (gone)"),
             };
             let queues = super::held_trace::queues_of(&self.held, &fence_text);
-            super::held_trace::report(&queues, &read, &|mark| self.host.backend.work_done(mark));
+            super::held_trace::report(&queues, &read, &|mark| self.host.backend.work_done(mark), self.host.backend.gpu_stopped());
         }
         out
     }

@@ -37,6 +37,7 @@ pub mod addr;
 pub(crate) mod live;
 pub(crate) mod regions;
 pub(crate) mod pool_hit;
+pub(crate) mod gpu_stop;
 pub(crate) mod texture_pages;
 pub mod give_back;
 pub mod console_state;

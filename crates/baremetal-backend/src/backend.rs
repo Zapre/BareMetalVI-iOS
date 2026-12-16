@@ -273,6 +273,12 @@ pub trait ComputeBackend {
     fn work_done(&self, _mark: u64) -> bool {
         true
     }
+    /// Whether the backend has stopped giving work to the GPU for good (Metal: after a command
+    /// buffer hung or faulted it, or the system revoked it): submissions are dropped from then on
+    /// with nothing paid, so what queues hold will never run and the run is over.
+    fn gpu_stopped(&self) -> bool {
+        false
+    }
     /// Lets go of backend objects retained for command buffers that have since finished, so their
     /// deallocators can run even when no new submission is made.
     fn reclaim_completed(&self) {}

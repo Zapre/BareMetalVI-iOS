@@ -52,7 +52,7 @@ pub(crate) fn check(oldest: Option<(u64, std::time::Duration)>, label: impl FnOn
     if !stopped(age, quiet, after) {
         return false;
     }
-    crate::revoked::stalled(serial, age, quiet, label(serial));
+    crate::revoked::stalled(serial, age, quiet, label(serial), crate::metal::since_start());
     true
 }
 

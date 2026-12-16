@@ -3240,7 +3240,7 @@ impl GraphicsBackend for Metal {
                 if e.code() == OUT_OF_MEMORY {
                     crate::pressure::gpu_out_of_memory();
                 }
-                crate::revoked::failed(e.code());
+                crate::revoked::failed(e.code(), crate::metal::since_start(), done.label().map(|l| l.to_string()));
                 owed.recover();
             } else if let Some(at) = *owed.paid_at.lock().unwrap_or_else(|e| e.into_inner()) {
                 crate::late_work::ran_after_payment(at.elapsed());
@@ -3529,7 +3529,7 @@ impl Metal {
                 crate::pressure::gpu_out_of_memory();
             }
             if let Some(e) = &error {
-                crate::revoked::failed(e.code());
+                crate::revoked::failed(e.code(), crate::metal::since_start(), done.label().map(|l| l.to_string()));
             }
             if dropped || error.is_some() {
                 owed.recover();

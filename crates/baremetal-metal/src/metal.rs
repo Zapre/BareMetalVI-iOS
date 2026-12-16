@@ -1300,6 +1300,10 @@ impl ComputeBackend for Metal {
         crate::gfx::work_done(mark)
     }
 
+    fn gpu_stopped(&self) -> bool {
+        crate::revoked::holds()
+    }
+
     fn reclaim_completed(&self) {
         self.let_go_of_done();
     }
