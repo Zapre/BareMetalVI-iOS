@@ -563,6 +563,141 @@ fn title_wait(line: &mut dyn FnMut(&str)) {
     line(&job_groups(&read, image));
     line(&frame_batch(&read, image));
     line(&job_queues(&read, image));
+    let read_seq = |at: usize| {
+        let mut bytes = [0u8; RING_SLOTS * 4];
+        baremetal_loader::native::read_into(at, &mut bytes)
+            .then(|| bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect())
+    };
+    for ring in job_rings(&read, &read_seq, image) {
+        line(&ring);
+    }
+}
+
+/// Slots in a sub-queue of the title's job queues ([`job_queues`]).
+#[cfg(any(test, target_vendor = "apple"))]
+const RING_SLOTS: usize = 0x800;
+
+/// What the sequence words of one sub-queue say against the pattern ([`expected_sequence`]).
+#[cfg(any(test, target_vendor = "apple"))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SequenceCheck {
+    /// Words that are not what the pattern wants.
+    off: usize,
+    /// Of those, words a push or a take in progress leaves for a moment (one behind what it wants).
+    in_flight: usize,
+    /// Of those, words that are 0 or 1.
+    zero_or_one: usize,
+    /// The first word off: its slot, its value, what it wants.
+    first: Option<(usize, u32, u32)>,
+}
+
+/// The sequence word slot `slot` of a sub-queue holds when the next job goes at position `put` and the next
+/// is taken at `taken` (the title's ring is Vyukov's bounded queue: +0x4da41c0 puts the job at `put` once the
+/// word is `put` and then makes it `put + 1`; +0x4d9da60 takes the one at `taken` once the word is `taken + 1`
+/// and then makes it `taken + 2048`). Of the positions the slot stands for, the one in
+/// `[taken, taken + 2048)`: queued (below `put`), its word is the position + 1; free, the position.
+/// Also whether the slot holds a queued job.
+#[cfg(any(test, target_vendor = "apple"))]
+fn expected_sequence(slot: usize, put: u32, taken: u32) -> (u32, bool) {
+    let position = taken.wrapping_add((slot as u32).wrapping_sub(taken) % RING_SLOTS as u32);
+    let queued = position.wrapping_sub(taken) < put.wrapping_sub(taken);
+    (if queued { position.wrapping_add(1) } else { position }, queued)
+}
+
+#[cfg(any(test, target_vendor = "apple"))]
+fn check_sequence(words: &[u32], put: u32, taken: u32) -> SequenceCheck {
+    let mut check = SequenceCheck::default();
+    for (slot, &word) in words.iter().enumerate() {
+        let (wants, queued) = expected_sequence(slot, put, taken);
+        if word == wants {
+            continue;
+        }
+        check.off += 1;
+        // A push that has moved `put` and not yet published its job leaves the position; a take that has
+        // moved `taken` and not yet freed the slot leaves the old position + 1, a lap behind.
+        if (queued && word == wants.wrapping_sub(1)) || (!queued && word == wants.wrapping_sub(RING_SLOTS as u32 - 1)) {
+            check.in_flight += 1;
+        }
+        if word <= 1 {
+            check.zero_or_one += 1;
+        }
+        check.first.get_or_insert((slot, word, wants));
+    }
+    check
+}
+
+/// Every sub-queue of the title's job queues for the report, 0 to 15 whatever the queue's highest is (a job
+/// may name one above it): where it is, where the next job is put and taken, the sequence word a push at
+/// `put` spins on (+0x4da41c0 waits for it to be `put`, a pure compare-and-swap loop), the eight words around
+/// it, and how many of the 2048 words break the pattern ([`expected_sequence`]). Workers spinning in the
+/// push while the queue says nothing is queued (phone, launch 1797401838, frame 1841) is a sequence array
+/// that is wrong or a sub-queue the queue line does not show. One line per queue that is made.
+#[cfg(any(test, target_vendor = "apple"))]
+fn job_rings(
+    read: &dyn Fn(usize) -> Option<usize>,
+    read_seq: &dyn Fn(usize) -> Option<Vec<u32>>,
+    image: usize,
+) -> Vec<String> {
+    const QUEUES: usize = 0x71B_FD00;
+    const SUB_QUEUE: usize = 0x6008;
+    const SUB_QUEUES: usize = 16;
+    let word = |at: usize| read(at).map(|v| v as u32);
+    let mut lines = Vec::new();
+    for queue in 0..4 {
+        let at = image + QUEUES + queue * 0x40;
+        let (Some(subs), Some(top)) = (read(at + 8), word(at + 0x18)) else {
+            lines.push(format!("the title's job ring {queue}: ?"));
+            continue;
+        };
+        if subs == 0 {
+            continue;
+        }
+        let top = top as i32;
+        let mut text = format!(
+            "the title's job ring {queue} (sub-queues of {SUB_QUEUE:#x} bytes from {subs:#x}, the queue's highest {top}):"
+        );
+        for sub in 0..SUB_QUEUES {
+            let base = subs + sub * SUB_QUEUE;
+            let above = if sub as i64 > i64::from(top) { " (above the highest)" } else { "" };
+            let (Some(put), Some(taken)) = (word(base), word(base + 4)) else {
+                let _ = write!(text, " {sub}{above} at {base:#x}: ?;");
+                continue;
+            };
+            let _ = write!(text, " {sub}{above} at {base:#x}: put {put:#x}, taken {taken:#x}");
+            if put.wrapping_sub(taken) > RING_SLOTS as u32 {
+                text.push_str(" (more apart than the ring holds)");
+            }
+            let Some(words) = read_seq(base + 8).filter(|w| w.len() == RING_SLOTS) else {
+                text.push_str(", sequence words ?;");
+                continue;
+            };
+            let slot = put as usize % RING_SLOTS;
+            let at_put = words[slot];
+            let verdict = if at_put == put {
+                "a push goes".to_string()
+            } else {
+                format!("a push there spins, it wants {put:#x}")
+            };
+            let first = slot.wrapping_sub(4) % RING_SLOTS;
+            let around: Vec<String> = (0..8).map(|k| format!("{:#x}", words[(first + k) % RING_SLOTS])).collect();
+            let check = check_sequence(&words, put, taken);
+            let _ = write!(
+                text,
+                ", seq[{slot:#x}] {at_put:#x} ({verdict}), seq[{first:#x}..] [{}], {} of {RING_SLOTS} words off the pattern ({} a push or take under way, {} are 0 or 1)",
+                around.join(" "),
+                check.off,
+                check.in_flight,
+                check.zero_or_one,
+            );
+            if let Some((slot, value, wants)) = check.first {
+                let _ = write!(text, ", the first seq[{slot:#x}] {value:#x} wants {wants:#x}");
+            }
+            text.push(';');
+        }
+        text.pop();
+        lines.push(text);
+    }
+    lines
 }
 
 /// The object whose work the main thread waits for at its frame's end (its executable, version 1.0.2.1): +0x6c5350
@@ -1082,6 +1217,87 @@ mod tests {
              (count at +0x48, 0x80000000 = a waiter) 0x80000001, its event's handle 0xee0 (the job that owes it \
              calls title+0x258d740 and never blocks)"
         );
+    }
+
+    /// The sequence words of a sound ring with five jobs queued from 0x900.
+    fn ring(put: u32, taken: u32) -> Vec<u32> {
+        (0..RING_SLOTS).map(|slot| expected_sequence(slot, put, taken).0).collect()
+    }
+
+    #[test]
+    fn a_rings_sequence_words_follow_its_put_and_taken() {
+        // A ring never used: each word its slot.
+        let fresh: Vec<u32> = (0..RING_SLOTS as u32).collect();
+        assert_eq!(check_sequence(&fresh, 0, 0), SequenceCheck::default());
+        // Five queued from 0x900 (slot 0x100): those words the position + 1, the rest the next position put there.
+        let words = ring(0x905, 0x900);
+        assert_eq!(words[0x100], 0x901);
+        assert_eq!(words[0x104], 0x905);
+        assert_eq!(words[0x105], 0x905, "free, and the next push goes there");
+        assert_eq!(words[0xff], 0x10ff, "taken a lap ago: the position a lap on");
+        assert_eq!(check_sequence(&words, 0x905, 0x900), SequenceCheck::default());
+        // A push that moved put and has not published, and a take that moved taken and has not freed.
+        let check = check_sequence(&words, 0x906, 0x901);
+        assert_eq!((check.off, check.in_flight, check.zero_or_one), (2, 2, 0));
+        assert_eq!(check.first, Some((0x100, 0x901, 0x1100)));
+        // Positions that wrap the 32 bits.
+        let wrapped = ring(3, u32::MAX - 1);
+        assert_eq!(check_sequence(&wrapped, 3, u32::MAX - 1), SequenceCheck::default());
+        assert_eq!(wrapped[0x7fe], u32::MAX);
+        // A stripe: three of every eight words 0 or 1.
+        let mut striped = ring(0x905, 0x900);
+        for (slot, w) in striped.iter_mut().enumerate() {
+            if slot % 8 < 3 {
+                *w = (slot % 2) as u32;
+            }
+        }
+        let check = check_sequence(&striped, 0x905, 0x900);
+        assert_eq!((check.off, check.in_flight, check.zero_or_one), (768, 0, 768));
+        assert_eq!(check.first, Some((0, 0, 0x1000)));
+    }
+
+    #[test]
+    fn the_job_rings_show_every_sub_queue_and_the_word_a_push_spins_on() {
+        use std::collections::HashMap;
+        let image = 0x1_4000_0000;
+        let queue = |n: usize| image + 0x71B_FD00 + n * 0x40;
+        let subs = 0x70_1000_0000;
+        let mut words: HashMap<usize, usize> = HashMap::new();
+        // Queue 0 with its highest sub-queue 1; queue 1 not made; queues 2 and 3 not readable.
+        words.insert(queue(0) + 8, subs);
+        words.insert(queue(0) + 0x18, 0x9_0000_0001);
+        words.insert(queue(1) + 8, 0);
+        words.insert(queue(1) + 0x18, 0);
+        // Sub-queue 0 sound with five queued; sub-queue 1 empty with the word at put wrong; sub-queue 2,
+        // above the highest, readable but its words not.
+        let sub = |n: usize| subs + n * 0x6008;
+        words.insert(sub(0), 0x905);
+        words.insert(sub(0) + 4, 0x900);
+        words.insert(sub(1), 0x40);
+        words.insert(sub(1) + 4, 0x40);
+        words.insert(sub(2), 7);
+        words.insert(sub(2) + 4, 7);
+        let mut seqs: HashMap<usize, Vec<u32>> = HashMap::new();
+        seqs.insert(sub(0) + 8, ring(0x905, 0x900));
+        let mut stuck = ring(0x40, 0x40);
+        stuck[0x40] = 1;
+        seqs.insert(sub(1) + 8, stuck);
+        let read = move |at: usize| words.get(&at).copied();
+        let read_seq = move |at: usize| seqs.get(&at).cloned();
+        let lines = job_rings(&read, &read_seq, image);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let ring0 = &lines[0];
+        assert!(ring0.starts_with(
+            "the title's job ring 0 (sub-queues of 0x6008 bytes from 0x7010000000, the queue's highest 1): 0 at \
+             0x7010000000: put 0x905, taken 0x900, seq[0x105] 0x905 (a push goes), seq[0x101..] [0x902 0x903 0x904 \
+             0x905 0x905 0x906 0x907 0x908], 0 of 2048 words off the pattern (0 a push or take under way, 0 are 0 or \
+             1); 1 at 0x7010006008: put 0x40, taken 0x40, seq[0x40] 0x1 (a push there spins, it wants 0x40)"
+        ), "{ring0}");
+        assert!(ring0.contains("1 of 2048 words off the pattern (0 a push or take under way, 1 are 0 or 1), the first seq[0x40] 0x1 wants 0x40;"), "{ring0}");
+        assert!(ring0.contains(" 2 (above the highest) at 0x701000c010: put 0x7, taken 0x7, sequence words ?;"), "{ring0}");
+        assert!(ring0.ends_with(" 15 (above the highest) at 0x701005a078: ?"), "{ring0}");
+        assert_eq!(lines[1], "the title's job ring 2: ?");
+        assert_eq!(lines[2], "the title's job ring 3: ?");
     }
 
     #[test]

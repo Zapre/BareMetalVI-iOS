@@ -66,6 +66,21 @@ pub fn read_word(at: usize) -> Option<usize> {
     read_checked(at)
 }
 
+/// Fills `out` with the bytes at `at` if all of them can be read, asked of the kernel in one call: for
+/// reports that read a whole table of title memory which may be gone.
+pub fn read_into(at: usize, out: &mut [u8]) -> bool {
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
+    }
+    let mut got = 0u64;
+    // SAFETY: `out` is `out.len()` writable bytes; the kernel checks the source.
+    let r = unsafe {
+        mach_vm_read_overwrite(mach_task_self_, at as u64, out.len() as u64, out.as_mut_ptr() as u64, &mut got)
+    };
+    r == 0 && got == out.len() as u64
+}
+
 /// A qword at `at`, if the kernel says it can be read.
 pub(crate) fn read_checked(at: usize) -> Option<usize> {
     unsafe extern "C" {
