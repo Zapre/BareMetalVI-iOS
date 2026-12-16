@@ -202,6 +202,34 @@ fn global_lines() -> Vec<String> {
         .collect()
 }
 
+static FAULT_SCAN: std::sync::OnceLock<fn(usize) -> Vec<String>> = std::sync::OnceLock::new();
+
+/// Lets the HLE, which owns title memory, search it for the pointer an access violation read through
+/// (`baremetal_core::fault_scan`): called with the faulting address on the faulting thread, inside the dispatch,
+/// at the first [`FAULT_SCANS`] access violations whose address is above 64 KiB (a null pointer's value is 0:
+/// nothing to look for). It must not fault or wait long on a lock the title may hold. Its lines go into the
+/// fault's notes.
+pub fn set_fault_scan(scan: fn(usize) -> Vec<String>) {
+    let _ = FAULT_SCAN.set(scan);
+}
+
+/// How many faults are searched for: the first, and one more in case the first was one the title expected.
+const FAULT_SCANS: u32 = 2;
+
+/// The search's lines for this fault, if it is one to search for.
+fn scan_lines(r: &ExceptionRecord) -> Vec<String> {
+    static DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let address = r.information[1];
+    if r.code != 0xc000_0005 || address < 0x1_0000 {
+        return Vec::new();
+    }
+    let Some(scan) = FAULT_SCAN.get() else { return Vec::new() };
+    if DONE.fetch_add(1, Ordering::Relaxed) >= FAULT_SCANS {
+        return Vec::new();
+    }
+    scan(address)
+}
+
 fn remember(line: String, notes: Vec<String>) {
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if recent.len() == RECENT_FAULTS {
@@ -416,7 +444,9 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
         let (c, r) = (&*ctx, &*rec);
         if r.code != 0x406d_1388 && r.code != 0xe06d_7363 {
             let line = fault_line(c, r);
-            let notes = notes(c, r);
+            let mut notes = notes(c, r);
+            // Before the title's handlers run and before anything else changes: where the bad pointer lives.
+            notes.extend(scan_lines(r));
             remember(line.clone(), notes.clone());
             let g = &c.gpr;
             tracing::warn!(

@@ -707,6 +707,32 @@ fn for_each_page(start: usize, len: usize, mut each: impl FnMut(usize, u8)) -> b
     true
 }
 
+/// Calls `each(start, len)` for every run of pages of `[addr, addr + len)` that are in physical memory
+/// now, in address order: what a diagnostic can read without bringing anything in from a file or the
+/// compressor. `false` if the system refused part of the range (nothing is mapped there).
+pub fn resident_runs(addr: usize, len: usize, mut each: impl FnMut(usize, usize)) -> bool {
+    let page = page_size();
+    let (start, end) = (addr / page * page, (addr + len).next_multiple_of(page));
+    let mut run: Option<(usize, usize)> = None;
+    let ok = for_each_page(start, end - start, |i, b| {
+        let at = start + i * page;
+        if b & MINCORE_INCORE != 0 {
+            run = match run {
+                Some((from, n)) if from + n == at => Some((from, n + page)),
+                Some((from, n)) => {
+                    each(from, n);
+                    Some((at, page))
+                }
+                None => Some((at, page)),
+            };
+        }
+    });
+    if let Some((from, n)) = run {
+        each(from, n);
+    }
+    ok
+}
+
 /// How much of a mapped range has been written to and not given back, in bytes: pages in
 /// physical memory, and pages the compressor (or, for a file mapping, the file) holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

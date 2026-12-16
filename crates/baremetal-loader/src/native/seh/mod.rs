@@ -23,7 +23,7 @@ pub mod fault_stack;
 
 pub use dispatch::{
     Handler, add_vectored_handler, backtrace, raise_record, raise_record_continuable,
-    remove_vectored_handler, set_fatal_hook, set_unhandled_filter,
+    remove_vectored_handler, set_fatal_hook, set_fault_scan, set_unhandled_filter,
 };
 
 /// The functions title code calls (bound by name in `baremetal-hle`).

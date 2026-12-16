@@ -278,6 +278,11 @@ pub(crate) fn adopt_region(base: usize, len: usize) {
     region_made(base);
 }
 
+/// The regions `VirtualAlloc` made and has not released (base, length), for a fault report.
+pub(crate) fn regions() -> Vec<(usize, usize)> {
+    lock(&REGIONS).iter().map(|(&base, &len)| (base, len)).collect()
+}
+
 pub(crate) fn forget_region(base: usize) {
     lock(&REGIONS).remove(&base);
     if tracing_owners() {

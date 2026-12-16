@@ -1401,6 +1401,88 @@ pub(crate) fn zero_title_pages(at: usize, len: usize) -> bool {
     true
 }
 
+/// What the page table says of a byte of a pool's own mapping, for a fault report (`fault_scan`).
+#[cfg(target_vendor = "apple")]
+pub(crate) struct PoolByte {
+    /// The pool's id and the byte's offset in it.
+    pub pool: usize,
+    pub offset: usize,
+    /// The title addresses that show the byte; `None` if the page table was busy.
+    pub shown: Option<Vec<usize>>,
+    /// Whether a buffer of the GPU's covers the byte's page; `None` if no GPU side says.
+    pub gpu_buffer: Option<bool>,
+}
+
+/// The page table for a fault report: read-only, and not waited for long. A thread that faults in title code
+/// holds no host lock, but another thread may be in a long mapping call.
+#[cfg(target_vendor = "apple")]
+fn physical_soon() -> Option<MutexGuard<'static, Physical>> {
+    for _ in 0..200 {
+        match PHYSICAL.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
+/// [`PoolByte`] for each of `addresses` (`None` for one in no pool's own mapping), with one look at the page table.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn pool_bytes(addresses: &[usize]) -> Vec<Option<PoolByte>> {
+    let pools = pools();
+    let table = physical_soon();
+    // The key of each pool in `shown`, from the views and pages that name it.
+    let keys: HashMap<usize, usize> = table.as_ref().map_or_else(HashMap::new, |t| {
+        t.views
+            .values()
+            .map(|(_, slice)| slice)
+            .chain(t.pages.values())
+            .map(|slice| (slice.pool.info.id, Arc::as_ptr(&slice.pool) as usize))
+            .collect()
+    });
+    addresses
+        .iter()
+        .map(|&at| {
+            let pool = pools.iter().find(|p| p.base != 0 && (p.base..p.base + p.len).contains(&at))?;
+            let offset = at - pool.base;
+            let shown = table.as_ref().map(|t| {
+                keys.get(&pool.id)
+                    .and_then(|&key| t.shown.get(&(key, offset / PAGE)))
+                    .map_or_else(Vec::new, |a| a.as_slice().iter().map(|page| page + offset % PAGE).collect())
+            });
+            let gpu_buffer = GIVE_BACK_VETO.get().map(|veto| veto(at & !7, 8));
+            Some(PoolByte { pool: pool.id, offset, shown, gpu_buffer })
+        })
+        .collect()
+}
+
+/// The parts of `regions` (base, length) that no view of physical pages covers, for a fault report; all of them
+/// if the page table is busy (a pool's pages are then searched twice, which costs time only).
+#[cfg(target_vendor = "apple")]
+pub(crate) fn not_views(regions: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let Some(table) = physical_soon() else { return regions.to_vec() };
+    let mut out = Vec::new();
+    for &(base, len) in regions {
+        let end = base + len;
+        let mut at = base;
+        let first = table.views.range(..base).next_back().filter(|(v, (size, _))| *v + size > base);
+        for (&view, &(size, _)) in first.into_iter().chain(table.views.range(base..end)) {
+            if at < view {
+                out.push((at, view.min(end) - at));
+            }
+            at = at.max(view + size);
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            out.push((at, end - at));
+        }
+    }
+    out
+}
+
 /// The pool a physical-page view shows at `at`, if any (its id: a new pool never has an old one's).
 #[cfg(test)]
 pub(crate) fn pool_shown_at(at: usize) -> Option<usize> {

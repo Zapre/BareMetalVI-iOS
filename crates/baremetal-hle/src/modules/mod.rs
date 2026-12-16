@@ -33,6 +33,8 @@ pub mod stream_budget;
 #[cfg(target_vendor = "apple")]
 pub mod stream_give_back;
 #[cfg(target_vendor = "apple")]
+pub(crate) mod fault_scan;
+#[cfg(target_vendor = "apple")]
 pub mod stripe_watch;
 #[cfg(target_vendor = "apple")]
 pub mod ui_size;
