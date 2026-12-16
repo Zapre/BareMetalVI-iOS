@@ -278,7 +278,8 @@ unsafe fn stack(views: &[*mut AnyObject]) -> *mut AnyObject {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
-    /// What a launch does by itself: sync, then checks, then boot if `Documents/autoboot` is there.
+    /// What a launch does by itself: sync, then (on a build's first launch only) the quick checks,
+    /// then boot if `Documents/autoboot` is there. The full checks run only when 'Checks' is tapped.
     Launch,
     Sync,
     Checks,
@@ -299,7 +300,7 @@ fn start_stage(stage: Stage) {
             let boot_next = match stage {
                 Stage::Launch => {
                     sync();
-                    checks(layer, false)
+                    launch_checks(layer)
                 }
                 Stage::Sync => {
                     sync();
@@ -636,6 +637,63 @@ fn checks(layer: *mut AnyObject, by_hand: bool) -> bool {
         "Results go to the PC by themselves while the link is up; 'Zip' shares logs and shader misses by hand."
     );
     failed == 0 && missing.is_empty() && autoboot && !booted
+}
+
+/// What a launch checks, after its sync. The full checks took some three minutes at every launch
+/// (the GPU tests alone two), so they run only when 'Checks' is tapped. On the first launch of a
+/// build (`Documents/.checked-build` names another) a quick subset runs instead: the Metal device
+/// and a few seconds of presenting to the layer, `Metal::new`, and loading the lifted code. Returns
+/// whether to boot now (`Documents/autoboot`).
+fn launch_checks(layer: *mut AnyObject) -> bool {
+    // Not a check: the bundle's data files the title reads from Documents (copied once).
+    crate::data::install_bundle_data();
+    let build = crate::data::build_id();
+    let marker = crate::data::documents().join(".checked-build");
+    let checked = std::fs::read_to_string(&marker).ok();
+    let mut failed = 0u32;
+    if checked.as_deref().map(str::trim) == Some(build) {
+        logln!(
+            "checks: not at launch (build {build} had its quick checks at its first launch); tap 'Checks' for the full checks"
+        );
+    } else {
+        crate::log::stage_begin("quick checks");
+        let started = std::time::Instant::now();
+        logln!(
+            "quick checks: the first launch of build {build}: the Metal device, the layer, Metal::new, the lifted code (the full checks: tap 'Checks')"
+        );
+        crate::metal::run_checks(layer);
+        let (_, lift_failed) = crate::lift::run();
+        failed += lift_failed;
+        let seconds = started.elapsed().as_secs_f64();
+        if failed == 0 {
+            let _ = std::fs::write(&marker, format!("{build}\n"));
+            crate::log::stage_end("quick checks", &format!("all passed in {seconds:.1} s"));
+        } else {
+            // Not marked: the next launch runs them again.
+            crate::log::stage_end(
+                "quick checks",
+                &format!("{failed} FAILED in {seconds:.1} s"),
+            );
+        }
+    }
+    let missing = crate::boot::missing_pieces();
+    let autoboot = crate::data::documents().join("autoboot").exists();
+    if missing.is_empty() {
+        logln!(
+            "boot: everything it needs is on the phone. Tap 'Boot'{}.",
+            if autoboot {
+                " (or wait: Documents/autoboot exists)"
+            } else {
+                ""
+            }
+        );
+    } else {
+        logln!("boot: not possible with what is on the phone:");
+        for line in &missing {
+            logln!("  - {line}");
+        }
+    }
+    failed == 0 && missing.is_empty() && autoboot && !BOOTED.load(Ordering::SeqCst)
 }
 
 /// The boot stage: starts the title and waits for it.
