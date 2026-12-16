@@ -10,8 +10,11 @@
 //!   uses, kept as its last [`KEPT`] changes (taken, recording, given back to wait for a fence value of a
 //!   queue, free) with the time and the title's frame; every [`LISTS_EVERY`] steps their lists of fence
 //!   nodes, and a link that is neither 0 nor a node of its page is a victim;
-//! * the title's job rings ([`crate::stall::sub_queues`]): every [`RINGS_EVERY`] steps every sub-queue's
-//!   sequence words, and words of 0 or 1 off the ring's pattern on two looks in a row are a victim.
+//! * the title's job rings ([`crate::stall::sub_queues`]): every [`RINGS_EVERY`] steps the sequence words of
+//!   every sub-queue up to its queue's highest, and words of 0 or 1 off the ring's pattern on two looks in a
+//!   row are a victim;
+//! * the title's pool of small objects ([`OBJECT_POOL`]): its head every step, its slab with the rings, and a
+//!   block in use (one its free list does not reach) whose first word is no vtable, on two looks, is a victim.
 //!
 //! For a victim it writes one line: what was found and the words around it, how many `{x, 1, 1}` records the
 //! 64 KiB page holds, the command page's changes with their ages, the physical page under it and the title
@@ -242,10 +245,34 @@ impl Blocks {
     }
 }
 
-/// Whether a block's first word is what the pool leaves there: a vtable in the title's image, what a free leaves
-/// of one (its low 16 bits a free index), or a bare free index of a block never used.
-fn block_word_ok(word: u64, in_image: &dyn Fn(u64) -> bool) -> bool {
-    word < 0x1_0000 || in_image(word) || in_image(word & !0xffff)
+/// The blocks on the pool's free list in `slab` (a copy of `count` blocks of `size` bytes), walked from `first` by
+/// the index in each free block's first two bytes. A free block keeps whatever lay above those two bytes, old
+/// bytes of a fresh slab included (build 1757: blocks of a new slab, the low 16 bits counting 2, 3, 4 under
+/// garbage), so only the list says which blocks are free. `None` when the walk is no list (an index past the
+/// slab, a block met twice, more steps than blocks): the copy was made while the list changed, or it is broken.
+fn free_blocks(slab: &[u8], size: usize, count: usize, first: u16) -> Option<Vec<bool>> {
+    let mut free = vec![false; count];
+    let mut next = first;
+    for _ in 0..=count {
+        if next == NO_BLOCK {
+            return Some(free);
+        }
+        let i = usize::from(next);
+        if i >= count || free[i] {
+            return None;
+        }
+        free[i] = true;
+        let at = i * size;
+        next = u16::from_le_bytes([*slab.get(at)?, *slab.get(at + 1)?]);
+    }
+    None
+}
+
+/// Whether a block the free list does not hold (one in use) starts as an object of the pool's does: a vtable in
+/// the title's image, or what a take leaves until the constructor writes one (an old vtable whose low 16 bits
+/// are a free index).
+fn live_word_ok(word: u64, in_image: &dyn Fn(u64) -> bool) -> bool {
+    in_image(word) || in_image(word & !0xffff)
 }
 
 /// Starts the watch if the switch asks for it (once): a thread that reads.
@@ -363,6 +390,7 @@ fn run() {
     let mut lines = Lines::new(Instant::now());
     let mut blocks = Blocks::default();
     let mut said_blocks: HashSet<(usize, u64)> = HashSet::new();
+    let mut last_suspects: HashSet<(usize, u64)> = HashSet::new();
     let mut slab: Vec<u8> = Vec::new();
     let mut published: Vec<(usize, usize)> = Vec::new();
     let read_word = |at: usize| baremetal_loader::native::read_word(at);
@@ -435,7 +463,9 @@ fn run() {
                 baremetal_core::stripe::set_cpu_only(cpu_only.clone());
                 published = cpu_only;
             }
-            for sub in subs {
+            // Sub-queues above a queue's highest are no rings the title uses (memory past the last, garbage or 0
+            // as put and taken, build 1757): the stall report shows them, they are no victims.
+            for sub in subs.into_iter().filter(|s| !s.above) {
                 let mut bytes = [0u8; crate::stall::RING_SLOTS * 4];
                 if !baremetal_loader::native::read_into(sub.base + 8, &mut bytes) {
                     continue;
@@ -471,23 +501,39 @@ fn run() {
                 );
             }
         }
-            // The object pool's slab: a block whose first word is no vtable of the title's was written over.
+            // The object pool's slab: a block in use (not on the free list) whose first word is no vtable of the
+            // title's, the same on two looks, was written over.
             let header = |at: usize| read_word(image + OBJECT_POOL + at);
             if let (Some(base), Some(sizes)) = (header(8), header(0x10)) {
                 let (count, size) = (sizes as u32 as usize, (sizes >> 32) as u32 as usize);
                 let total = count.saturating_mul(size);
                 slab.resize(total.min(SLAB_MOST), 0);
-                if base != 0 && count != 0 && size >= 8 && total <= SLAB_MOST && baremetal_loader::native::read_into(base, &mut slab) {
+                let before = header(0);
+                let read = base != 0
+                    && count != 0
+                    && size >= 8
+                    && total <= SLAB_MOST
+                    && baremetal_loader::native::read_into(base, &mut slab);
+                // The list as it was while the slab was read: the head the same before and after.
+                let free = (read && before.is_some() && header(0) == before)
+                    .then(|| free_blocks(&slab, size, count, head_of(before.unwrap_or_default() as u64).first))
+                    .flatten();
+                let mut suspects = HashSet::new();
+                if let Some(free) = free {
                     for (i, block) in slab.chunks_exact(size).enumerate() {
                         let word = u64::from_le_bytes(<[u8; 8]>::try_from(&block[..8]).unwrap_or_default());
-                        if block_word_ok(word, &in_image) || said_blocks.len() >= 256 || !said_blocks.insert((i, word)) {
+                        if free[i] || live_word_ok(word, &in_image) {
+                            continue;
+                        }
+                        suspects.insert((i, word));
+                        if !last_suspects.contains(&(i, word)) || said_blocks.len() >= 256 || !said_blocks.insert((i, word)) {
                             continue;
                         }
                         let Some(held) = lines.may(now) else { continue };
                         let at = base + i * size;
                         let head = blocks.last.unwrap_or(head_of(0));
                         tracing::error!(
-                            "stripe watch: object pool (title+0x7c17978) block {i} of {count} ({size:#x} bytes) at {at:#x}: its first word {word:#x} is no vtable of the title{}; words from it {}; the block {}; the pool's head: {} changes, {} free; {}; {}{}",
+                            "stripe watch: object pool (title+0x7c17978) block {i} of {count} ({size:#x} bytes) at {at:#x}: in use (not on the free list) and its first word {word:#x} is no vtable of the title on two looks{}; words from it {}; the block {}; the pool's head: {} changes, {} free; {}; {}{}",
                             if word >> 32 == 1 && (word as u32) < 0x1_0000 { ", as the {x,1,1} stripe leaves" } else { "" },
                             words_at(at, 6),
                             blocks.text(i as u16, now),
@@ -499,6 +545,7 @@ fn run() {
                         );
                     }
                 }
+                last_suspects = suspects;
             }
     }
 }
@@ -585,15 +632,43 @@ mod tests {
     }
 
     #[test]
-    fn a_blocks_first_word_is_a_vtable_what_a_free_leaves_or_an_index() {
+    fn only_the_free_list_says_which_blocks_are_free() {
+        // Eight blocks of 16 bytes. The free list 2 -> 5 -> 7; free blocks keep garbage above their index, as a
+        // fresh slab's do; blocks 0, 1, 3, 4 and 6 are in use.
+        let (count, size) = (8, 16);
+        let mut slab = vec![0u8; count * size];
+        let mut put = |i: usize, word: u64| slab[i * size..i * size + 8].copy_from_slice(&word.to_le_bytes());
+        put(2, 0xba18_0afb_232d_0005);
+        put(5, 0xba18_0afb_232d_0007);
+        put(7, 0xba18_0afb_232d_ffff);
+        for live in [0, 1, 3, 6] {
+            put(live, 0x1_4633_1a28);
+        }
+        put(4, 0x1_0000_0001);
+        let free = free_blocks(&slab, size, count, 2).unwrap();
+        assert_eq!(free, [false, false, true, false, false, true, false, true]);
         let image = 0x1_4000_0000u64;
         let in_image = |w: u64| (image..image + 0xb10_0000).contains(&w);
-        assert!(block_word_ok(0x1_4633_1a28, &in_image), "a vtable");
-        assert!(block_word_ok(0x1_4633_0007, &in_image), "a freed object: its low 16 bits a free index");
-        assert!(block_word_ok(0x0042, &in_image), "a block never used: a bare index");
-        assert!(block_word_ok(0, &in_image));
-        assert!(!block_word_ok(0x1_0000_0001, &in_image), "the stripe's {{1, 1}}");
-        assert!(!block_word_ok(0x7_0040_0000, &in_image), "a heap address");
+        let word = |i: usize| u64::from_le_bytes(slab[i * size..i * size + 8].try_into().unwrap());
+        let suspects: Vec<usize> = (0..count).filter(|&i| !free[i] && !live_word_ok(word(i), &in_image)).collect();
+        assert_eq!(suspects, [4], "only the live block with the stripe's {{1, 1}}, not the free ones with garbage");
+        // An empty list; a list that loops; an index past the slab.
+        assert_eq!(free_blocks(&slab, size, count, NO_BLOCK), Some(vec![false; count]));
+        let mut looped = slab.clone();
+        looped[7 * size..7 * size + 2].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(free_blocks(&looped, size, count, 2), None);
+        assert_eq!(free_blocks(&slab, size, count, 9), None);
+    }
+
+    #[test]
+    fn a_live_blocks_first_word_is_a_vtable_or_what_a_take_leaves() {
+        let image = 0x1_4000_0000u64;
+        let in_image = |w: u64| (image..image + 0xb10_0000).contains(&w);
+        assert!(live_word_ok(0x1_4633_1a28, &in_image), "a vtable");
+        assert!(live_word_ok(0x1_4633_0007, &in_image), "taken, its constructor not yet run");
+        assert!(!live_word_ok(0x1_0000_0001, &in_image), "the stripe's {{1, 1}}");
+        assert!(!live_word_ok(0x0042, &in_image), "a bare index in a block in use");
+        assert!(!live_word_ok(0x7_0040_0000, &in_image), "a heap address");
     }
 
     #[test]
