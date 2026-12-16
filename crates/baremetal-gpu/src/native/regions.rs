@@ -415,6 +415,11 @@ impl Regions {
         c
     }
 
+    /// Bytes of pool `pool`'s runs (its own, not those made over them for a named range).
+    pub fn pool_bytes(&self, pool: usize) -> u64 {
+        self.pools.get(&pool).map_or(0, |p| p.main.iter().map(|r| r.1).sum())
+    }
+
     /// For the memory trace: the bytes of the runs' pages that `shown` does not say the GPU can
     /// reach (what the runs show beyond what is asked of them).
     pub fn beyond(&self, pool: usize, shown: &dyn Fn(u64) -> bool) -> u64 {
@@ -502,6 +507,19 @@ mod tests {
         let c = r.census();
         assert_eq!((c.runs, c.bytes), (4, 11 * PAGE));
         assert_eq!(r.beyond(7, &second), PAGE, "page 3, in the first run's gap");
+    }
+
+    /// A pool's bytes in runs are its own runs' and no other pool's.
+    #[test]
+    fn a_pools_bytes_in_runs_are_its_runs() {
+        let mut r = Regions::new(0, 600);
+        let len = 16 * PAGE;
+        r.cover(1, len, LONGEST, &|p| (2..6).contains(&p) || p == 9);
+        r.cover(2, len, LONGEST, &|p| p == 0);
+        assert_eq!(r.pool_bytes(1), 5 * PAGE);
+        assert_eq!(r.pool_bytes(2), PAGE);
+        assert_eq!(r.pool_bytes(3), 0);
+        assert_eq!(r.census().bytes, 6 * PAGE);
     }
 
     /// A run goes when the last of its pages does, not before.

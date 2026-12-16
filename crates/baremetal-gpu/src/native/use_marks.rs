@@ -162,7 +162,7 @@ pub(crate) fn line(w8: &Window, w64: &Window, all: (usize, u64), stream_all: Opt
     );
     match stream_all {
         Some(total) => s.push_str(&format!(
-            "; stream pool ({} MiB): runs marked {} MiB (8), {} (64); pages {} (8), {} MiB (64)",
+            "; stream pool: runs marked {1} of {0} MiB (8), {2} (64); pages {3} (8), {4} MiB (64)",
             mib(total),
             mib(w8.stream_bytes),
             mib(w64.stream_bytes),
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(seen.since(0).runs, 1);
         let text = line(&w8, &w64, (5, 10 << 20), Some(4 << 20), Some((300, 900)));
         assert!(text.contains("last 8 frames 1 of 5 runs (2 of 10 MiB"), "{text}");
-        assert!(text.contains("stream pool (4 MiB): runs marked 0 MiB (8), 1 (64)"), "{text}");
+        assert!(text.contains("stream pool: runs marked 0 of 4 MiB (8), 1 (64)"), "{text}");
         assert!(text.contains("300 MiB mean, 900 most"), "{text}");
     }
 }

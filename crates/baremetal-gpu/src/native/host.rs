@@ -5562,7 +5562,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (w8, w64) = (state.seen.since(frame.saturating_sub(7)), state.seen.since(frame.saturating_sub(63)));
             let (sum, count, most) = std::mem::take(&mut state.named);
             let named = (count > 0).then(|| ((sum / count) >> 20, most >> 20));
-            tracing::info!(frame, "{}", um::line(&w8, &w64, all, stream.map(|s| s.len as u64), named));
+            // The stream pool's MiB in runs, against which its marked runs count.
+            let stream_runs = stream.and_then(|s| Some(runs.as_ref()?.pool_bytes(s.pool)));
+            tracing::info!(frame, "{}", um::line(&w8, &w64, all, stream_runs, named));
             state.seen.forget_before(frame.saturating_sub(63));
         }
     }
