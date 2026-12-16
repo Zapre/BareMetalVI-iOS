@@ -41,7 +41,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STREAM_BUDGET_MIB` | int | 2048 on iOS, else the title's | value | experimental | The title's budget for streamed textures and geometry in MiB, only ever lowered; title = its own (3977 as a Series S) |
 | `BAREMETAL_STREAM_GIVE_BACK` | string | 2 on iOS, else off | value | experimental | Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried |
 | `BAREMETAL_STREAM_POOL_MIB` | int | unset | value | experimental | Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S) |
-| `BAREMETAL_STREAM_RELIEF` | string | off | value | experimental | &lt;s&gt;[,&lt;MiB&gt;]: a frame standing &lt;s&gt; s while streaming is refused raises the budget (by MiB, else to the pool) a while |
+| `BAREMETAL_STREAM_RELIEF` | string | off | value | experimental | &lt;s&gt;[,&lt;MiB&gt;]: a frame standing &lt;s&gt; s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512 |
 | `BAREMETAL_STRIPE_WATCH` | enum | on on iOS, else off | value | diagnostic | Reads command pages and job rings for {x,1,1} words; logs the page's history and the GPU's writes; 0 or off: none |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
 | `BAREMETAL_THREAD_CLASSES` | enum | on on iOS, else off | value | experimental | Threads by role: render and urgent title threads user-interactive, streaming user-initiated, watchers utility; 0 = off |

@@ -40,7 +40,7 @@ super::switches! {
     STREAM_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     STREAM_RELIEF: String = "off", Host, Experimental, Value,
-        "<s>[,<MiB>]: a frame standing <s> s while streaming is refused raises the budget (by MiB, else to the pool) a while";
+        "<s>[,<MiB>]: a frame standing <s> s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512";
     STRIPE_WATCH: Enum = "on on iOS, else off", Host, Diagnostic, Value,
         "Reads command pages and job rings for {x,1,1} words; logs the page's history and the GPU's writes; 0 or off: none";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,

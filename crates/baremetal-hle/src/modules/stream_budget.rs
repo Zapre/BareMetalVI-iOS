@@ -303,9 +303,10 @@ pub(crate) fn pool_asked(size: usize) {
 // A title whose use is at its budget refuses its own streaming requests (+0x14c6cb sets the starved byte),
 // and what it holds is evicted and thinned at its frames. A piece of a frame's work that waits for a
 // refused request then stands the frame for good: nothing is freed until the frame moves (phone, launch
-// 1797388973: use flat at 2,039 of 2,048 MiB, the frame at 1874 for minutes). Relief raises the budget
-// toward the pool's size when the frame has stood that way for a while, holds it until frames have moved
-// on, then lowers it again, following the use down and never below it: the title reads the budget live at
+// 1797388973: use flat at 2,039 of 2,048 MiB, the frame at 1874 for minutes). Relief raises the budget a
+// step (512 MiB unless asked otherwise) when the frame has stood that way for a while, another step while it
+// still stands at the raised budget, never past the pool's size; it holds it until frames have moved on,
+// then lowers it again, following the use down and never below it: the title reads the budget live at
 // each hand-out (+0x14c6cb, +0x221c0c0) and beside its use elsewhere (+0xc17f40), and a budget under the
 // use is a state the console never shows it. It needs a pool larger than the budget (a lift made with a
 // larger `BAREMETAL_STREAM_POOL_MIB`, a lower `BAREMETAL_STREAM_BUDGET_MIB`); the pages beyond the budget
@@ -324,28 +325,33 @@ const PAGE: u64 = 0x1_0000;
 pub struct ReliefAsked {
     /// Seconds the frame stands while streaming is refused before the budget is raised.
     pub stand: u64,
-    /// Bytes the budget may rise above the one it had; `None`: up to the pool's size.
-    pub most: Option<u64>,
+    /// Bytes one raise adds to the budget, up to the pool's size; a frame that still stands that long at the
+    /// raised budget gets another.
+    pub step: u64,
 }
 
-/// `BAREMETAL_STREAM_RELIEF`: `<seconds>[,<MiB>]` (2 to 600 s, 64 to 16384 MiB), `on` for 10 s up to the
-/// pool; unset, empty, `off` or `0` for none.
+/// The step when none is asked for: room for a refused load and the next few, not the whole pool (the title
+/// fills what it is given while relief holds, up to 3.5 GB within minutes on a PC).
+const RELIEF_RAISE: u64 = 512 * MIB;
+
+/// `BAREMETAL_STREAM_RELIEF`: `<seconds>[,<MiB>]` (2 to 600 s, a step of 64 to 16384 MiB, 512 if not given),
+/// `on` for 10 s and 512 MiB; unset, empty, `off` or `0` for none. The setting to serve: `10,512`.
 pub fn parse_relief(raw: Option<&str>) -> Result<Option<ReliefAsked>, String> {
     let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty() && !matches!(*r, "off" | "0")) else {
         return Ok(None);
     };
     if raw == "on" {
-        return Ok(Some(ReliefAsked { stand: 10, most: None }));
+        return Ok(Some(ReliefAsked { stand: 10, step: RELIEF_RAISE }));
     }
-    let (stand, most) = raw.split_once(',').map_or((raw, None), |(s, m)| (s, Some(m)));
+    let (stand, step) = raw.split_once(',').map_or((raw, None), |(s, m)| (s, Some(m)));
     let stand = stand.trim().parse::<u64>().ok().filter(|s| (2..=600).contains(s));
-    let most = match most.map(|m| m.trim().parse::<u64>().ok().filter(|m| (64..=16_384).contains(m))) {
-        None => Some(None),
-        Some(Some(mib)) => Some(Some(mib * MIB)),
+    let step = match step.map(|m| m.trim().parse::<u64>().ok().filter(|m| (64..=16_384).contains(m))) {
+        None => Some(RELIEF_RAISE),
+        Some(Some(mib)) => Some(mib * MIB),
         Some(None) => None,
     };
-    match (stand, most) {
-        (Some(stand), Some(most)) => Ok(Some(ReliefAsked { stand, most })),
+    match (stand, step) {
+        (Some(stand), Some(step)) => Ok(Some(ReliefAsked { stand, step })),
         _ => Err(format!(
             "BAREMETAL_STREAM_RELIEF={raw}: expected <seconds>[,<MiB>] (2 to 600 s, 64 to 16384 MiB), on or off; no relief"
         )),
@@ -418,7 +424,24 @@ impl Relief {
         if s.frame == 0 {
             return Relieve::Nothing;
         }
+        let stood_out = self.stood >= asked.stand;
         if let Phase::Raised { at, moved, held } = &mut self.phase {
+            // Still standing refused at the raised budget: another step, up to the pool.
+            if stood_out {
+                self.stood = 0;
+                let to = s.budget.saturating_add(asked.step).min(s.pool) / PAGE * PAGE;
+                if to > s.budget && to > s.used {
+                    (*at, *moved, *held) = (s.frame, false, 0);
+                    self.raises += 1;
+                    (self.raised_frame, self.since_raise) = (s.frame, 0);
+                    return Relieve::Raise { from: s.budget, to };
+                }
+                if self.no_room_said {
+                    return Relieve::Nothing;
+                }
+                self.no_room_said = true;
+                return Relieve::NoRoom;
+            }
             *moved |= s.frame > *at;
             if *moved {
                 *held += step;
@@ -428,10 +451,9 @@ impl Relief {
             }
             return Relieve::Nothing;
         }
-        if self.stood >= asked.stand {
+        if stood_out {
             let base = self.base.unwrap_or(s.budget);
-            let most = asked.most.map_or(s.pool, |m| base.saturating_add(m));
-            let to = most.min(s.pool) / PAGE * PAGE;
+            let to = s.budget.saturating_add(asked.step).min(s.pool) / PAGE * PAGE;
             self.stood = 0;
             if to <= s.budget || to <= s.used {
                 if self.no_room_said {
@@ -476,7 +498,7 @@ pub(crate) fn start_relief() {
     };
     tracing::info!(
         stand_s = asked.stand,
-        most_mib = asked.most.map(|m| m / MIB),
+        step_mib = asked.step / MIB,
         "streamed memory: relief on: a frame that stands while the title refuses streaming raises its budget toward its pool (BAREMETAL_STREAM_RELIEF)"
     );
     let spawned = std::thread::Builder::new().name("stream-relief".into()).spawn(move || {
@@ -617,15 +639,16 @@ mod tests {
         for off in [None, Some(""), Some(" off "), Some("0")] {
             assert_eq!(parse_relief(off), Ok(None), "{off:?}");
         }
-        assert_eq!(parse_relief(Some("on")), Ok(Some(ReliefAsked { stand: 10, most: None })));
-        assert_eq!(parse_relief(Some("20")), Ok(Some(ReliefAsked { stand: 20, most: None })));
-        assert_eq!(parse_relief(Some(" 15 , 256 ")), Ok(Some(ReliefAsked { stand: 15, most: Some(256 * MIB) })));
+        assert_eq!(parse_relief(Some("on")), Ok(Some(ReliefAsked { stand: 10, step: 512 * MIB })));
+        assert_eq!(parse_relief(Some("20")), Ok(Some(ReliefAsked { stand: 20, step: 512 * MIB })));
+        assert_eq!(parse_relief(Some("10,512")), Ok(Some(ReliefAsked { stand: 10, step: 512 * MIB })));
+        assert_eq!(parse_relief(Some(" 15 , 256 ")), Ok(Some(ReliefAsked { stand: 15, step: 256 * MIB })));
         for bad in ["1", "601", "10,32", "10,16385", "10,", "x", "10,x", "-5"] {
             assert!(parse_relief(Some(bad)).is_err(), "{bad}");
         }
     }
 
-    const STAND: ReliefAsked = ReliefAsked { stand: 10, most: None };
+    const STAND: ReliefAsked = ReliefAsked { stand: 10, step: 512 * MIB };
 
     fn seen(frame: u64, used_mib: u64, budget: u64, starved: bool, pool_mib: u64) -> Seen {
         Seen { frame, used: used_mib * MIB, budget, starved, pool: pool_mib * MIB }
@@ -678,24 +701,52 @@ mod tests {
     }
 
     #[test]
-    fn a_stand_while_lowering_raises_again_from_the_first_budget() {
+    fn a_stand_while_lowering_raises_again_by_a_step() {
         let mut r = Relief::default();
-        let asked = ReliefAsked { stand: 5, most: Some(128 * MIB) };
+        let asked = ReliefAsked { stand: 5, step: 128 * MIB };
         for _ in 0..5 {
             r.look(seen(10, 2304, 2304 * MIB, true, 2560), 1, asked);
         }
-        // Raised by the most asked for, not to the pool.
+        // Raised by the step asked for, not to the pool.
         assert_eq!(r.look(seen(10, 2304, 2304 * MIB, true, 2560), 1, asked), Relieve::Raise { from: 2304 * MIB, to: 2432 * MIB });
         for frame in 11..=140 {
             r.look(seen(frame, 2400, 2432 * MIB, false, 2560), 1, asked);
         }
         assert_eq!(r.look(seen(141, 2350, 2432 * MIB, false, 2560), 1, asked), Relieve::Follow(2350 * MIB));
-        // It stands again at 2350: up again by at most 128 MiB over the first budget.
+        // It stands again at 2350 while coming down: up again by one step over the budget it has now.
         for _ in 0..5 {
             r.look(seen(142, 2350, 2350 * MIB, true, 2560), 1, asked);
         }
-        assert_eq!(r.look(seen(142, 2350, 2350 * MIB, true, 2560), 1, asked), Relieve::Raise { from: 2350 * MIB, to: 2432 * MIB });
+        assert_eq!(r.look(seen(142, 2350, 2350 * MIB, true, 2560), 1, asked), Relieve::Raise { from: 2350 * MIB, to: 2478 * MIB });
         assert_eq!(r.base, Some(2304 * MIB));
+    }
+
+    #[test]
+    fn a_frame_that_still_stands_at_the_raised_budget_gets_another_step_up_to_the_pool() {
+        let mut r = Relief::default();
+        let mut budget = 2048 * MIB;
+        // The frame stands refused at `budget`: what relief does first, within 30 s.
+        let stand = |r: &mut Relief, budget: u64| {
+            (0..30).map(|_| r.look(seen(1874, 2039, budget, true, 3977), 1, STAND)).find(|x| *x != Relieve::Nothing).unwrap_or(Relieve::Nothing)
+        };
+        assert_eq!(stand(&mut r, budget), Relieve::Raise { from: budget, to: 2560 * MIB });
+        budget = 2560 * MIB;
+        assert_eq!(stand(&mut r, budget), Relieve::Raise { from: budget, to: 3072 * MIB });
+        budget = 3072 * MIB;
+        assert_eq!(stand(&mut r, budget), Relieve::Raise { from: budget, to: 3584 * MIB });
+        budget = 3584 * MIB;
+        // The last step only to the pool, then no room (said once).
+        assert_eq!(stand(&mut r, budget), Relieve::Raise { from: budget, to: 3977 * MIB / PAGE * PAGE });
+        budget = 3977 * MIB / PAGE * PAGE;
+        assert_eq!(stand(&mut r, budget), Relieve::NoRoom);
+        assert_eq!(stand(&mut r, budget), Relieve::Nothing);
+        assert_eq!((r.raises, r.base), (4, Some(2048 * MIB)));
+        // Frames move: held, then down with the use to the first budget.
+        for step in 1..=12 {
+            assert_eq!(r.look(seen(1874 + 10 * step, 2300, budget, false, 3977), 1, STAND), Relieve::Nothing);
+        }
+        assert_eq!(r.look(seen(2000, 2300, budget, false, 3977), 1, STAND), Relieve::Follow(2300 * MIB));
+        assert_eq!(r.look(seen(2001, 2000, 2300 * MIB, false, 3977), 1, STAND), Relieve::Lowered(2048 * MIB));
     }
 
     #[test]
