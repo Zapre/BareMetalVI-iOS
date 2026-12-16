@@ -350,11 +350,14 @@ impl Regions {
 
     /// A run for a root view at byte `at` of pool `pool`, which reads on from there no one
     /// knows how far: the pool's run that holds `at` (made, up to the next run, if there is
-    /// none) where it also holds the `need` bytes from `at`, or where no run follows it; else
-    /// a run over the pool's that goes on as far as they do without a break, up to twice
-    /// [`REACH`] from a multiple of it, so that the root views of one neighbourhood share it.
-    /// In a pool of short runs ([`LONGEST_PAGED`]) it goes no further than `need`: a run over
-    /// others keeps their pages in memory after they are let go.
+    /// none) where it also holds the `need` bytes from `at` (the caller's, as far as the title's
+    /// mapping goes); else a run over the pool's that goes on as far as they do without a break,
+    /// up to twice [`REACH`] from a multiple of it, so that the root views of one neighbourhood
+    /// share it, and in any case over the `need` bytes: where the pool's runs stop short of them
+    /// (pages the idle policy let go, `runs_idle`), a view cut there read zeros past the cut, a
+    /// loading screen's draws black every other frame (build 202612162022), as a cut root view did
+    /// in build 202612161757. In a pool of short runs ([`LONGEST_PAGED`]) it goes no further than
+    /// `need`: a run over others keeps their pages in memory after they are let go.
     pub fn reach(&mut self, pool: usize, len: u64, at: u64, need: u64, frame: u64) -> (u64, u64) {
         let wanted = at.saturating_add(need.clamp(1, REACH)).min(len.max(at + 1));
         let p = self.pools.entry(pool).or_default();
@@ -392,10 +395,7 @@ impl Regions {
             end = f + m;
             next += 1;
         }
-        if end == from + n {
-            return (from, n);
-        }
-        let to = end.min(limit);
+        let to = end.min(limit).max(wanted.next_multiple_of(PAGE).min(len.max(wanted)));
         if let Some(e) = p.extra.iter_mut().find(|e| e.0 <= at && wanted.min(to) <= e.0 + e.1) {
             e.2 = frame;
             return (e.0, e.1);
@@ -622,22 +622,40 @@ mod tests {
         assert_eq!(r.census().extra_runs, 1);
         assert_eq!(r.reach(1, len, near - 5 * PAGE, REACH, 1), (0, 2 * REACH), "shared");
         assert_eq!(r.census().extra_runs, 1);
-        // In the second run, whose end nothing follows: the run itself, however much is asked.
-        assert_eq!(r.reach(1, len, 3 * REACH - 16, REACH, 1), (REACH, 2 * REACH));
-        // In the short one: the same.
-        assert_eq!(r.reach(1, len, 5 * REACH + PAGE, REACH, 1), (5 * REACH, 2 * PAGE));
-        assert_eq!(r.census().extra_runs, 1);
+        // In the second run, whose end nothing follows: a run on over what it needs, from the
+        // grid, though no run holds the pages after it (let go, or never shown).
+        assert_eq!(r.reach(1, len, 3 * REACH - 16, REACH, 1), (2 * REACH, 2 * REACH));
+        // In the short one: from its start, as far as it needs.
+        assert_eq!(r.reach(1, len, 5 * REACH + PAGE, REACH, 1), (5 * REACH, REACH + PAGE));
+        assert_eq!(r.census().extra_runs, 3);
         // On a page no run holds: a run for it among the pool's, as far as asked or to the next.
         assert_eq!(r.reach(1, len, 10 * REACH + 7, 3 * PAGE, 2), (10 * REACH, 4 * PAGE));
-        // The same just before a run: a run for the page, and as that one follows it without a
-        // break, one over both.
-        assert_eq!(r.reach(1, len, 5 * REACH - PAGE, REACH, 2), (5 * REACH - PAGE, 3 * PAGE));
+        // The same just before a run: a run for the page, and one on over the pool's after it
+        // and on to what it needs.
+        assert_eq!(r.reach(1, len, 5 * REACH - PAGE, REACH, 2), (5 * REACH - PAGE, REACH));
         assert_eq!(r.find(1, 5 * REACH - PAGE), Some((5 * REACH - PAGE, PAGE)));
-        assert_eq!(r.reach(1, len, 5 * REACH - PAGE + 1, REACH, 2), (5 * REACH - PAGE, 3 * PAGE));
-        assert_eq!(r.census().extra_runs, 2);
+        // A byte further on, it needs a page more: a run of its own.
+        assert_eq!(r.reach(1, len, 5 * REACH - PAGE + 1, REACH, 2), (5 * REACH - PAGE, REACH + PAGE));
+        assert_eq!(r.census().extra_runs, 5);
         assert_eq!(r.find(1, 10 * REACH + 2 * PAGE), Some((10 * REACH, 4 * PAGE)));
         // The end of the pool.
         assert_eq!(r.reach(1, len, len - 8, REACH, 2), (len - PAGE, PAGE));
+    }
+
+    /// A root view next to pages the idle policy let go (a gap between the pool's runs) gets a run
+    /// over all it needs, not one cut at the gap: past such a cut it read zeros.
+    #[test]
+    fn a_root_view_by_a_gap_gets_all_it_needs() {
+        let mut r = Regions::new(0, 10);
+        let len = 64 * REACH;
+        let page = |at: u64| at / PAGE;
+        // Runs of 4 MiB, as with BAREMETAL_POOL_RUNS_LONGEST_MB=4, and the second let go.
+        let mib4 = 4 << 20;
+        r.cover(1, len, mib4, &|p| p < page(3 * mib4));
+        assert_eq!(r.collect(1, &|p| p < page(mib4) || p >= page(2 * mib4) && p < page(3 * mib4), 0), [(mib4, mib4)]);
+        let at = mib4 - 64;
+        let (from, n) = r.reach(1, len, at, REACH, 1);
+        assert!(from <= at && at + REACH <= from + n, "({from:#x}, {n:#x}) holds all it needs");
     }
 
     /// In a pool whose pages a pager hands out and takes back, runs are short, so that each
