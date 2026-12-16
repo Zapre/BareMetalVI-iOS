@@ -112,6 +112,57 @@ pub fn set_image_base(base: usize) {
     unsafe { ((peb() + OFF_PEB_IMAGE_BASE) as *mut usize).write(base) };
 }
 
+/// The title's main image as [`set_image_base`] recorded it (0 before).
+pub fn image_base() -> usize {
+    match PEB.load(Ordering::Acquire) {
+        0 => 0,
+        // SAFETY: inside our PEB block.
+        p => unsafe { ((p + OFF_PEB_IMAGE_BASE) as *const usize).read() },
+    }
+}
+
+/// For a fault report: the calling thread's TEB and static TLS blocks, and whether any TEB or TLS block is held
+/// by two live threads (each thread makes its own, so one shared would mean two threads use one block: one
+/// per-thread cache, one allocator's thread state). Reads without waiting: "busy" if a list is being changed.
+pub fn tls_check() -> String {
+    let mine = CURRENT
+        .try_with(|c| c.try_borrow().ok().and_then(|t| t.as_ref().map(|t| (t.teb as usize, t.tls_array.as_ptr() as usize))))
+        .ok()
+        .flatten();
+    let Ok(live) = LIVE.try_lock() else {
+        return "busy".to_string();
+    };
+    let blocks_of = |array: usize| -> Vec<usize> {
+        (0..MAX_TLS_MODULES)
+            // SAFETY: `array` has `MAX_TLS_MODULES` entries and lives while its thread is in `LIVE`, which is locked.
+            .map(|i| unsafe { (*(array as *const AtomicUsize).add(i)).load(Ordering::Acquire) })
+            .filter(|&b| b != 0)
+            .collect()
+    };
+    let mut owners: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for t in live.iter() {
+        owners.entry(t.teb).or_default().push(t.teb);
+        for b in blocks_of(t.tls_array) {
+            owners.entry(b).or_default().push(t.teb);
+        }
+    }
+    let shared: Vec<String> = owners
+        .iter()
+        .filter(|(_, tebs)| tebs.len() > 1)
+        .map(|(at, tebs)| format!("{at:#x} held by the threads of TEBs {tebs:#x?}"))
+        .collect();
+    let this = match mine {
+        Some((teb, array)) => format!("this thread: TEB {teb:#x}, TLS blocks {:#x?}", blocks_of(array)),
+        None => "this thread: no TEB of ours".to_string(),
+    };
+    let verdict = if shared.is_empty() {
+        format!("{} live threads, {} TEBs and TLS blocks, none shared", live.len(), owners.len())
+    } else {
+        format!("{} live threads, SHARED: {}", live.len(), shared.join("; "))
+    };
+    format!("{this}; {verdict}")
+}
+
 struct ThreadTeb {
     teb: *mut u8,
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
@@ -190,6 +241,15 @@ impl ThreadTeb {
                 late_blocks: Vec::new(),
             });
         drop(modules);
+        // Every thread that runs title code, once: two threads must never hold one block.
+        tracing::info!(
+            "tls: thread {:?} (host id {}): TEB {:#x}, TLS array {:#x}, blocks {:#x?}",
+            std::thread::current().name().unwrap_or("?"),
+            baremetal_platform::thread::current_id(),
+            teb as usize,
+            tls_array.as_ptr() as usize,
+            blocks.iter().map(|(b, _)| *b as usize).collect::<Vec<_>>(),
+        );
         ThreadTeb {
             teb,
             tls_array,

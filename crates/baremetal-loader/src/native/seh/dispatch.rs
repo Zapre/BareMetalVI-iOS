@@ -51,8 +51,8 @@ const RECENT_FAULTS: usize = 8;
 struct RecentFault {
     tid: std::thread::ThreadId,
     line: String,
-    /// [`memory_lines`] as they were at the fault.
-    memory: Vec<String>,
+    /// [`notes`] as they were at the fault.
+    notes: Vec<String>,
 }
 
 static RECENT: Mutex<VecDeque<RecentFault>> = Mutex::new(VecDeque::new());
@@ -77,12 +77,13 @@ fn code_bytes(pc: usize) -> String {
 fn fault_line(c: &Context, r: &ExceptionRecord) -> String {
     let g = &c.gpr;
     let words = if (0x10000..0x7fff_ffff_0000).contains(&g[1]) {
-        let mut w = Vec::with_capacity(8);
-        for i in 0..8 {
-            let word = super::super::dump::read_checked(g[1] as usize + 8 * i);
-            w.push(word.map_or_else(|| "-".to_string(), |v| format!("{v:x}")));
-        }
-        format!(" [rcx]={w:?}")
+        // The 8 qwords before rcx's object too: a block handed to a second owner shows its neighbour's header there.
+        let row = |from: usize| -> Vec<String> {
+            (0..8)
+                .map(|i| super::super::dump::read_checked(from + 8 * i).map_or_else(|| "-".to_string(), |v| format!("{v:x}")))
+                .collect()
+        };
+        format!(" [rcx-64]={:?} [rcx]={:?}", row(g[1] as usize - 64), row(g[1] as usize))
     } else {
         String::new()
     };
@@ -160,7 +161,48 @@ fn memory_lines(c: &Context, r: &ExceptionRecord) -> Vec<String> {
         .collect()
 }
 
-fn remember(line: String, memory: Vec<String>) {
+/// What a fault report says after its fault line: the [`memory_lines`], and at an access violation the pointers
+/// in the main image's globals that `BAREMETAL_FAULT_GLOBALS` names with what they point at, and whether two live
+/// threads share a TEB or a TLS block (`teb::tls_check`). Each starts with what it is ("memory", "global", "tls").
+fn notes(c: &Context, r: &ExceptionRecord) -> Vec<String> {
+    let mut out: Vec<String> = memory_lines(c, r).into_iter().map(|m| format!("memory {m}")).collect();
+    if r.code == 0xc000_0005 {
+        out.extend(global_lines());
+        out.push(format!("tls {}", super::super::teb::tls_check()));
+    }
+    out
+}
+
+/// `BAREMETAL_FAULT_GLOBALS` (on iOS by default the pool global run 2125 faulted through): for each RVA of the
+/// main image, the pointer there and the 8 qwords it points at.
+fn global_lines() -> Vec<String> {
+    let list = match baremetal_core::switches::FAULT_GLOBALS.var() {
+        Ok(list) => list,
+        Err(_) if cfg!(target_os = "ios") => "9a631e0".to_string(),
+        Err(_) => return Vec::new(),
+    };
+    let base = super::super::teb::image_base();
+    if base == 0 {
+        return Vec::new();
+    }
+    let read = |at: usize| super::super::dump::read_checked(at);
+    list.split(',')
+        .filter_map(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+        .map(|rva| match read(base + rva) {
+            None => format!("global image+{rva:#x}: unreadable"),
+            Some(p) => {
+                let words: Vec<String> = if (0x10000..0x7fff_ffff_0000).contains(&p) {
+                    (0..8).map(|i| read(p + 8 * i).map_or_else(|| "-".to_string(), |v| format!("{v:x}"))).collect()
+                } else {
+                    Vec::new()
+                };
+                format!("global image+{rva:#x} = {p:#x} -> {words:?}")
+            }
+        })
+        .collect()
+}
+
+fn remember(line: String, notes: Vec<String>) {
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if recent.len() == RECENT_FAULTS {
         recent.pop_front();
@@ -168,7 +210,7 @@ fn remember(line: String, memory: Vec<String>) {
     recent.push_back(RecentFault {
         tid: std::thread::current().id(),
         line,
-        memory,
+        notes,
     });
 }
 
@@ -374,8 +416,8 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
         let (c, r) = (&*ctx, &*rec);
         if r.code != 0x406d_1388 && r.code != 0xe06d_7363 {
             let line = fault_line(c, r);
-            let memory = memory_lines(c, r);
-            remember(line.clone(), memory.clone());
+            let notes = notes(c, r);
+            remember(line.clone(), notes.clone());
             let g = &c.gpr;
             tracing::warn!(
                 tid = format_args!("{:?}", std::thread::current().id()),
@@ -390,8 +432,8 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
             );
             // Where, what it named, and the bytes, without the summary's abbreviations.
             tracing::warn!("fault {line}");
-            for m in &memory {
-                tracing::warn!("fault memory {m}");
+            for note in &notes {
+                tracing::warn!("fault {note}");
             }
             // BAREMETAL_FAULT_STACK: how the thread got here and what the address it touched is.
             if super::fault_stack::on() {
@@ -637,13 +679,13 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     // the one that started it is in the line here and in the faults kept before it.
     eprintln!("baremetal: fault on {tid:?}: {line}");
     // SAFETY: as above.
-    for m in unsafe { memory_lines(&*ctx, &*rec) } {
-        eprintln!("baremetal: fault memory {m}");
+    for note in unsafe { notes(&*ctx, &*rec) } {
+        eprintln!("baremetal: fault {note}");
     }
     for f in recent_faults() {
         eprintln!("baremetal: earlier fault on {:?}: {}", f.tid, f.line);
-        for m in f.memory {
-            eprintln!("baremetal: earlier fault memory {m}");
+        for note in f.notes {
+            eprintln!("baremetal: earlier fault {note}");
         }
     }
     std::process::abort();

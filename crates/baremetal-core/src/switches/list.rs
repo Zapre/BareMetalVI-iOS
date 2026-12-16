@@ -111,6 +111,8 @@ super::switches! {
     // Loader
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs a fault stack line of unwound return addresses after each first-chance exception's fault line";
+    FAULT_GLOBALS: List = "9a631e0 on iOS, else unset", Loader, Diagnostic, Value,
+        "Hex RVAs of the main image: at an access violation, logs each pointer there and the 8 qwords it points at";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
         "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
     PEEK: List = "unset", Loader, Diagnostic, Value,
