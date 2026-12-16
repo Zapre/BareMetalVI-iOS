@@ -149,6 +149,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pool = self.last_pool.borrow_mut();
         let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let snapshots = self.cache_mirrors.then(|| self.mirror_cache.borrow());
+        // `BAREMETAL_POOL_TRACE`: these entries' views are the trace's as the ordered path's are.
+        let traced = crate::native::pool_trace_sink::on();
         let mut processed = 0;
         for &(index, record, kind) in entries {
             match kind {
@@ -172,6 +174,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         pool.hits.swap(0, way);
                     }
                     self.count_quick_resolution(buffer.pool_way.is_none());
+                    if traced {
+                        self.trace_view(heap, index, addr, u64::from(size), mirrored.contains_key(&index), Self::traced_buffer(&buffer.buf));
+                    }
                     let clean = !mirrored.get(&index).is_some_and(|s| s.quick_buffer);
                     if clean {
                         forget_views(index);
@@ -276,10 +281,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if mapping_first && pool.generation == generation {
             let end = addr.checked_add(u64::from(size.max(1)))?;
             for (way, hit) in pool.hits.iter().enumerate() {
-                let Some((mapping, buf, sig)) = hit else {
+                let Some((mapping, buf, sig, held)) = hit else {
                     continue;
                 };
                 if !(mapping.at <= addr && end <= mapping.at.saturating_add(mapping.len)) {
+                    continue;
+                }
+                // The buffer remembered with the mapping is one of its pool's: with windows or runs
+                // of pages it holds only part of the mapping, and the entry's GPU address is the
+                // buffer's plus the offset from its first byte. A view it does not hold is another
+                // way's, or the ordered resolver's (`pool_hit`).
+                let ptr = (mapping.base as u64 + mapping.offset + addr - mapping.at) as *const u8;
+                let one_buffer = mapping.pool_len as usize <= self.longest && self.window == 0;
+                if !crate::native::pool_hit::holds(*held, one_buffer, ptr as usize, size as usize) {
                     continue;
                 }
                 // A buffer at an unaligned mapping edge can fit while its followed pages cross
@@ -293,7 +307,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     *sig
                 };
-                let ptr = (mapping.base as u64 + mapping.offset + addr - mapping.at) as *const u8;
                 let words = cache.and_then(|_| self.backend.buffer_words(buf, ptr, size));
                 return Some(Buffer {
                     buf: buf.clone(),
@@ -474,6 +487,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     "BAREMETAL_QUICK_RUN: descriptor mirror differs"
                 );
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod tests {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use super::mirror_tests::Recording;
+    use super::*;
+    use baremetal_backend::backend::ComputeBackend;
+
+    /// A pool shown through several buffers (windows here; runs of pages on the phone): the buffer
+    /// remembered with a mapping holds only the views near the one that was resolved. The quick
+    /// reader gave it to every view of the mapping, with a GPU address outside it for the others
+    /// (builds up to 202612170033); it takes it only for a view the buffer holds, and leaves the rest
+    /// to the ordered resolver, whose buffer it then finds as another way of the list.
+    #[test]
+    fn the_quick_reader_takes_a_remembered_buffer_only_for_a_view_it_holds() {
+        const MIB: usize = 1 << 20;
+        let mut h = NativeHost::new(Recording::default());
+        h.dense_entries = true;
+        h.window = 4 * MIB;
+        h.entry_mode.set(EntryMode::Off);
+        h.quick_buffer_cleanup = PrepMode::Off;
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 16 * MIB, memory_entry: None };
+        h.memory.mapped(0x7000_0000, 16 * MIB, &pool, 0);
+        // As a submission does: the releases are drained for this pool-table generation.
+        h.forget_released();
+        let inside = |b: &Rc<<Recording as ComputeBackend>::Buffer>, ptr: *const u8| {
+            let (at, len) = h.backend.buffer_range(b).expect("the test backend says what a wrap shows");
+            at <= ptr as usize && ptr as usize + 0x60 <= at + len
+        };
+        let quick = |addr: u64| h.quick_buffer([0; 12], addr, 0x60, &h.last_pool.borrow(), None);
+
+        // An ordered resolution remembers the mapping with the buffer that holds this view.
+        let (first, ptr) = h.resolve_pool_cached(0x7000_0100, 0x60).unwrap().unwrap();
+        assert!(inside(&first, ptr));
+        // A view the same buffer holds takes it.
+        let near = quick(0x7000_0200).expect("the remembered buffer holds it");
+        assert!(Rc::ptr_eq(&near.buf, &first) && inside(&near.buf, near.ptr));
+        // A view 8 MiB on is in the same mapping and another buffer: not the remembered one.
+        assert!(quick(0x7080_0100).is_none(), "left to the ordered resolver");
+        let (far, far_ptr) = h.resolve_pool_cached(0x7080_0100, 0x60).unwrap().unwrap();
+        assert!(!Rc::ptr_eq(&far, &first) && inside(&far, far_ptr));
+        // Both buffers are ways of the list now, and each view finds the one that holds it.
+        for (addr, buffer) in [(0x7080_0200, &far), (0x7000_0300, &first), (0x7080_0300, &far)] {
+            let found = quick(addr).expect("one way holds it");
+            assert!(Rc::ptr_eq(&found.buf, buffer) && inside(&found.buf, found.ptr), "{addr:#x}");
         }
     }
 }

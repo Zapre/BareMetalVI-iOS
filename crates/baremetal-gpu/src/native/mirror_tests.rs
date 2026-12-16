@@ -53,6 +53,8 @@ impl Drop for ReleaseToken {
 pub(in crate::native) struct RecordedBuffer {
     _memory: Option<Box<[u32]>>,
     release: Option<Rc<ReleaseToken>>,
+    /// What a wrap of title memory shows: its first byte and its length (`buffer_range`).
+    wraps: Option<(usize, usize)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::native) enum EntryDetail {
@@ -150,7 +152,10 @@ impl ComputeBackend for Recording {
     }
     fn wrap_title_memory(&self, p: *mut u8, n: usize) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: None })
+        Ok(RecordedBuffer { _memory: None, release: None, wraps: Some((p as usize, n)) })
+    }
+    fn buffer_range(&self, b: &RecordedBuffer) -> Option<(usize, usize)> {
+        b.wraps
     }
     fn wrap_title_memory_tracked(
         &self,
@@ -159,7 +164,7 @@ impl ComputeBackend for Recording {
         released: Arc<AtomicBool>,
     ) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))) })
+        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))), wraps: Some((p as usize, n)) })
     }
     fn reclaim_completed(&self) {
         self.reclaims.set(self.reclaims.get() + 1);
@@ -186,6 +191,7 @@ impl ComputeBackend for Recording {
             RecordedBuffer {
                 _memory: Some(memory),
                 release: None,
+                wraps: None,
             },
             ptr,
         ))
@@ -575,7 +581,7 @@ fn dense_table_workloads_benchmark() {
     // What the recording backend's own entry write (a hash map insert) costs in these numbers.
     let mut alone = Vec::new();
     for _ in 0..7 {
-        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None });
+        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None, wraps: None });
         let now = Instant::now();
         for i in 0..TABLES * 16 {
             backend.write_buffer(black_box(&heap), i, &buffer, (0x3000_0000 + i * 32) as *const u8, 32);

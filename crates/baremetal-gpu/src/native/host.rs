@@ -153,8 +153,10 @@ impl Drop for HeldMemories {
 type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), OwnBuffer<Buf>>>;
 
 type DepthTextures<T> = RefCell<CacheMap<usize, (Rc<T>, TextureDesc)>>;
-/// A pool mapping resolved, its buffer, and the mapping's signature if asked for.
-type PoolWay<Buf> = (Mapping, Rc<Buf>, Option<u64>);
+/// A pool mapping resolved, its buffer, the mapping's signature if asked for, and what the buffer
+/// shows (`ComputeBackend::buffer_range`): a pool in several buffers has a mapping in several, and
+/// the one remembered holds only some of the mapping's views ([`super::pool_hit`]).
+type PoolWay<Buf> = (Mapping, Rc<Buf>, Option<u64>, Option<(usize, usize)>);
 /// Pool mappings resolved last, most recent first, for one pool-table generation: a buffer view
 /// that fits one of them needs no search and no buffer lookup.
 struct PoolHits<Buf> {
@@ -1477,7 +1479,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if last.generation == generation {
                 for i in 0..ways {
                     // A pool in two buffers: which one depends on the range, not on the mapping.
-                    if let Some((m, buf, sig)) = &last.hits[i]
+                    if let Some((m, buf, sig, _)) = &last.hits[i]
                         && fits(m)
                         && m.pool_len as usize <= self.longest
                         && self.window == 0
@@ -1505,7 +1507,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             *last = PoolHits { generation, hits: Default::default() };
         }
         last.hits[..ways].rotate_right(1);
-        last.hits[0] = Some((m, buf.clone(), of_mapping));
+        last.hits[0] = Some((m, buf.clone(), of_mapping, self.backend.buffer_range(&buf)));
         #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }
         Ok(Some((buf, ptr, signature(&m, of_mapping))))

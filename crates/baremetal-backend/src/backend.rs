@@ -300,6 +300,14 @@ pub trait ComputeBackend {
     fn buffer_len(&self, _buffer: &Self::Buffer) -> u64 {
         0
     }
+    /// The memory `buffer` shows, where it is a wrap of memory and the backend keeps what it wraps:
+    /// the address of its first byte in the host's address space and its length; `None` where the
+    /// backend does not say. A view's GPU address is the buffer's plus the offset from that first
+    /// byte ([`Self::gpu_address`]), so a pointer outside this range gives an address outside the
+    /// buffer.
+    fn buffer_range(&self, _buffer: &Self::Buffer) -> Option<(usize, usize)> {
+        None
+    }
     /// The GPU address of a title address inside `buffer` (`gpu = title + delta`).
     fn gpu_address(&self, buffer: &Self::Buffer, title: *const u8) -> u64;
     /// DXIL container (`baremetal_shader::emit` output) to a compute pipeline.

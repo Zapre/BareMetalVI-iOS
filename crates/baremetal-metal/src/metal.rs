@@ -1533,6 +1533,10 @@ impl ComputeBackend for Metal {
         buffer.buf.length() as u64
     }
 
+    fn buffer_range(&self, buffer: &Buffer) -> Option<(usize, usize)> {
+        Some((buffer.base as usize, buffer.buf.length()))
+    }
+
     fn make_resident(&self, queue: &Queue, buffers: &[&Buffer]) -> Result<(), String> {
         if !self.pool_sets {
             return Ok(());
