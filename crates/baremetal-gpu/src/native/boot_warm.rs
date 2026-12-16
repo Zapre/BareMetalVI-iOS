@@ -8,11 +8,13 @@
 //! for minutes, and iOS ended the 0348 run for memory three minutes in, with the heap full of the
 //! translator's allocations. Here the shaders earlier runs bound (the list of first binds, in its
 //! order, those whose containers are kept) are translated first, on every core, into the cache the
-//! run reads. Then the compute pipelines of the ones translated now are made, for at most
-//! [`COMPUTE_MOST`]: their DXIL is new, so their pipelines are likely new to the archive. A warm
-//! cache makes the stage a few seconds of reading: a cached translation is only looked up, and no
-//! compute pipeline is made for it (the compute warm-up in the title finds those in the archive).
-//! The shaders no earlier run bound are left to the prewarm pool in the title, as before.
+//! run reads, or taken from the PC's translation map when it has them (`shader_cache`, "The
+//! translation map": no translation, so no memory gate). Then the compute pipelines of those new to
+//! the phone this way are made, for at most [`COMPUTE_MOST`]: their DXIL is new, so their pipelines
+//! are likely new to the archive. A warm cache makes the stage a few seconds of reading: a
+//! translation the phone has used is only looked up, and no compute pipeline is made for it (the
+//! compute warm-up in the title finds those in the archive). The shaders no earlier run bound are
+//! left to the prewarm pool in the title, as before.
 //!
 //! Memory: a translation takes up to 128 MiB of heap at its peak ([`NEED`]). Translations run
 //! under a budget of bytes ([`Gate`]) that each takes that much of before it starts, so no more run
@@ -183,8 +185,8 @@ pub fn before_title() {
         "shader stage before the title: translating the shaders earlier runs bound (BAREMETAL_PREWARM_FIRST)"
     );
     begin(1, files.len());
-    // Cached, translated now, refused now, damaged, refusals cached.
-    let counts = [const { AtomicUsize::new(0) }; 5];
+    // Cached, translated now, refused now, damaged, refusals cached, taken from the map.
+    let counts = [const { AtomicUsize::new(0) }; 6];
     let compute = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
@@ -193,7 +195,7 @@ pub fn before_title() {
                 while let Some(file) = files.get(next.fetch_add(1, Relaxed)) {
                     let k = translate_one(file, &gate, &compute);
                     counts[k].fetch_add(1, Relaxed);
-                    if k >= 2 {
+                    if matches!(k, 2..=4) {
                         REFUSED.fetch_add(1, Relaxed);
                     }
                     // The stall report counts this as progress.
@@ -204,6 +206,7 @@ pub fn before_title() {
                             done,
                             of = files.len(),
                             translated = counts[1].load(Relaxed),
+                            from_map = counts[5].load(Relaxed),
                             refused = counts[2].load(Relaxed),
                             secs = started.elapsed().as_secs(),
                             footprint_mb = baremetal_platform::mem::footprint() >> 20,
@@ -217,10 +220,11 @@ pub fn before_title() {
     });
     let peak = baremetal_platform::mem::footprint_peak() >> 20;
     let given_back = baremetal_platform::mem::heap_relief() >> 20;
-    let [cached, translated, refused, damaged, cached_refused] = counts.map(|c| c.into_inner());
+    let [cached, translated, refused, damaged, cached_refused, from_map] = counts.map(|c| c.into_inner());
     tracing::info!(
         shaders = files.len(),
         cached = cached + cached_refused,
+        from_map,
         translated,
         refused,
         damaged,
@@ -238,26 +242,28 @@ pub fn before_title() {
     tracing::info!(secs = started.elapsed().as_secs(), "shader stage before the title done; starting the title");
 }
 
-/// Translates the kept container in `file` into the cache, unless it is there: the index of its
-/// count in [`before_title`]. A compute shader translated now goes into `compute`.
+/// Puts the translation of the kept container in `file` into the phone's cache, unless it is there:
+/// from the translation map, else translated. Returns the index of its count in [`before_title`].
+/// A compute shader new to the phone goes into `compute`.
 #[cfg(target_vendor = "apple")]
 fn translate_one(file: &std::path::Path, gate: &Gate, compute: &Mutex<Vec<(String, HostShader)>>) -> usize {
     let Some(container) = super::shaders::read_kept(file) else { return 3 };
-    if super::shaders::cached(&container) {
+    if super::shaders::cached_here(&container) {
         return 0;
     }
+    // In the map (it is not in the phone's own cache): read, not translated, so no gate.
+    let mapped = super::shaders::cached(&container);
     let short = baremetal_platform::mem::available().is_some_and(|b| (b as u64) < SHORT);
-    let _taken = gate.take(NEED, short);
+    let _taken = (!mapped).then(|| gate.take(NEED, short));
     let (made, cached) = super::shaders::translate_with_cache_status(&container);
     match made {
         Ok(h) => {
-            if !cached
-                && h.stage == HwStage::Cs
+            if h.stage == HwStage::Cs
                 && let Some(name) = file.file_name().and_then(|n| n.to_str())
             {
                 compute.lock().unwrap_or_else(|e| e.into_inner()).push((format!("compute {name}"), h));
             }
-            usize::from(!cached)
+            if cached { 5 } else { 1 }
         }
         Err(_) if cached => 4,
         Err(_) => 2,

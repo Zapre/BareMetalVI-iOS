@@ -396,6 +396,8 @@ super::switches! {
         "Turns off the translator's acyclic if-conversion fallback; part of the shader cache key";
     NO_SHADER_CACHE: Bool = "off", Gpu, KillSwitch, SetNotEmptyNotZero,
         "Turns off the on-disk cache of native shader translations and Metal libraries";
+    TRANSLATION_MAP: String = "unset", Gpu, Experimental, Value,
+        "Folder of translations the PC made, read before translating (unset: Documents/translations on iOS)";
     NO_SHADER_PREWARM: Bool = "off", Gpu, KillSwitch, SetNotEmptyNotZero,
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,

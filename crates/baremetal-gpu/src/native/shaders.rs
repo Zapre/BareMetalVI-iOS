@@ -21,19 +21,6 @@ use std::rc::Rc;
 use baremetal_backend::resources::*;
 use baremetal_shader::emit::{HostShader, Options};
 
-/// One policy for dispatch and translation, fixed for the process before prewarm workers run.
-/// Opting in restores the existing builder path; it does not make refused stages supported.
-pub(crate) fn builder_runs() -> bool {
-    static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *RUNS.get_or_init(|| {
-        let runs = baremetal_core::switches::BVH_BUILDER.on();
-        if !runs {
-            tracing::info!("ray-tracing structure builder off (BAREMETAL_BVH_BUILDER=1 runs it)");
-        }
-        runs
-    })
-}
-
 /// With the ray-tracing structure builder on (`BAREMETAL_BVH_BUILDER=1`), its own programs
 /// translate with their atomics and coherent loads between global memory fences
 /// (`Options::builder_fenced`; the fence half of #422's port of bulbulogludemir's VIctory-Metal
@@ -61,73 +48,15 @@ pub(crate) fn fenced_builder(on: bool, container: &[u8], o: Options) -> Options 
     Options { builder_fenced: on && crate::pipeline::is_builder_container(container), ..o }
 }
 
-/// `BAREMETAL_SHADER_HEAP_KIND_GUARD`: translated shaders sample a texture at a resource-heap
-/// slot they compute only where the slot holds a texture view, zeros elsewhere (`emit`, "Heap
-/// kind guard"), and the host keeps the view-kind words they read for that. Off by default.
-pub(crate) fn heap_kind_guard() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::SHADER_HEAP_KIND_GUARD.on())
-}
-
-pub(super) fn sample_mask_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
-}
-
-/// The translation settings of the native host.
+/// The translation settings of the native host (`super::options`, which the PC's translation map
+/// tool builds too), with this GPU's answer for atomic locks.
 pub fn options() -> Options {
-    Options {
-        wave32_host: true,
-        volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
-        zero_copy_memory: true,
-        bvh_no_hit: !builder_runs(),
-        shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
-        particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
-        mesh_index_bounds: baremetal_core::switches::SHADER_MESH_INDEX_BOUNDS.on(),
-        no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
-        no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
-        no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
-        // Lockstep in the paired form as the retry for compute groups of several console waves
-        // that the other forms refuse (#376, #2); BAREMETAL_PAIRED_WAVES=0 turns it off. Part of
-        // the options, so of the shader cache key.
-        paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
-        atomic_locks: atomic_locks(),
-        barrier_fence: barrier_fence(),
-        lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
-        lds_first_init: baremetal_core::switches::LDS_FIRST_INIT.on(),
-        wide_loop_exits: baremetal_core::switches::SHADER_WIDE_LOOP_EXITS.on(),
-        water_tile_lighting: baremetal_core::switches::SHADER_WATER_TILE_LIGHTING.on(),
-        quad_sample_mask: sample_mask_on(),
-        // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
-        // options, so of the shader cache key.
-        native_f16: baremetal_core::switches::NATIVE_F16.on(),
-        // `BAREMETAL_SHADER_HEAP_KIND_GUARD=1`: textures at heap slots a shader computes are read
-        // only where the slot holds one (the view-kind table, [`heap_kind_guard`]). Part of the
-        // options, so of the shader cache key.
-        heap_kind_guard: heap_kind_guard(),
-        ..Options::default()
-    }
+    super::options::native_options(atomic_locks())
 }
 
-/// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
-/// `BarrierFence`, #323): `combined`, `lds` or `split`; unset, the translator's own. An A/B for the
-/// converter's lowering of the combined barrier; another value warns once and is ignored. Part of
-/// the options, so of the shader cache key.
-fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
-    static FORM: std::sync::OnceLock<baremetal_shader::emit::BarrierFence> = std::sync::OnceLock::new();
-    *FORM.get_or_init(|| {
-        let value = std::env::var("BAREMETAL_BARRIER_FENCE").ok();
-        baremetal_shader::emit::BarrierFence::from_switch(value.as_deref()).unwrap_or_else(|e| {
-            tracing::warn!("BAREMETAL_BARRIER_FENCE: {e}; the translator's own barriers are kept");
-            Default::default()
-        })
-    })
-}
-
-/// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
-pub fn paired_waves(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
-}
+pub(crate) use super::options::{builder_runs, heap_kind_guard};
+pub(super) use super::options::{locks_wanted, sample_mask_on};
+pub use super::options::paired_waves;
 
 /// Whether 64-bit image atomics run under lock words (`emit`, "Atomic locks"): on a GPU without
 /// them (Apple7, #117). `BAREMETAL_ATOMIC_LOCKS=0` or `1` overrides. Part of the options, so of
@@ -135,15 +64,6 @@ pub fn paired_waves(value: Option<&str>) -> bool {
 fn atomic_locks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| locks_wanted(std::env::var("BAREMETAL_ATOMIC_LOCKS").ok().as_deref(), gpu_image_atomics_64()))
-}
-
-/// [`atomic_locks`] for a switch value and whether the GPU has the atomics.
-pub(super) fn locks_wanted(switch: Option<&str>, gpu_has_them: bool) -> bool {
-    match switch.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => !gpu_has_them,
-    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -172,13 +92,36 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
     (result, !translated.load(Ordering::Relaxed))
 }
 
-/// Whether [`translate`]'s translation is in the disk cache already.
+/// What `container` is translated with for options `o` (its exposure and builder settings added),
+/// and their text, which keys its cache entry: the one place both are made, for the run and for the
+/// PC's translation map (`examples/translation_map.rs`).
+fn keyed_options(container: &[u8], o: Options) -> (Options, String) {
+    let o = fenced_options(container, super::exposure::configure(container, o));
+    let text = format!("{o:?}");
+    (o, text)
+}
+
+/// [`keyed_options`] of [`translate`]'s translation of `container` (the plain one, of [`options`]).
+pub fn translation_options(container: &[u8]) -> (Options, String) {
+    keyed_options(container, options())
+}
+
+/// Whether [`translate`]'s translation is in the disk cache or the translation map already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(target_vendor = "apple")]
-    return crate::shader_cache::native_present(
-        container,
-        &format!("{:?}", fenced_options(container, super::exposure::configure(container, options()))),
-    );
+    return crate::shader_cache::native_present(container, &translation_options(container).1);
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = container;
+        false
+    }
+}
+
+/// Whether [`translate`]'s translation is in this host's own disk cache, not only in the
+/// translation map: whether the host has used it before.
+pub fn cached_here(container: &[u8]) -> bool {
+    #[cfg(target_vendor = "apple")]
+    return crate::shader_cache::native_present_here(container, &translation_options(container).1);
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = container;
@@ -248,15 +191,18 @@ fn translate_cached_on_miss(
     o: Options,
     on_miss: impl Fn() + Send + Sync,
 ) -> Result<HostShader, String> {
-    let o = fenced_options(container, super::exposure::configure(container, o));
+    let (o, text) = keyed_options(container, o);
     let translate = |c: &[u8]| {
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
     #[cfg(target_vendor = "apple")]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
+    return crate::shader_cache::native_shader(container, &text, translate);
     #[cfg(not(target_vendor = "apple"))]
-    return translate(container);
+    {
+        let _ = text;
+        translate(container)
+    }
 }
 
 /// A compute shader's container translated for dispatches of thread counts
@@ -281,10 +227,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(target_vendor = "apple")]
-    return crate::shader_cache::native_present(
-        container,
-        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
-    );
+    return crate::shader_cache::native_present(container, &keyed_options(container, o).1);
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -301,10 +244,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(target_vendor = "apple")]
-    return crate::shader_cache::native_present(
-        container,
-        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
-    );
+    return crate::shader_cache::native_present(container, &keyed_options(container, o).1);
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (container, o);

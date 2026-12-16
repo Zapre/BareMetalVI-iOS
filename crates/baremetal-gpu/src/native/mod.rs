@@ -94,6 +94,7 @@ pub mod offline;
 mod pipeline_trace;
 mod prep_slot;
 pub mod shaders;
+pub(crate) mod options;
 pub mod silent;
 pub mod state;
 pub mod textures;

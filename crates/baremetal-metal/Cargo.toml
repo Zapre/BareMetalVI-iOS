@@ -40,3 +40,7 @@ workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# `examples/translation_map.rs` builds the native host's entry file (`baremetal-gpu`'s
+# `native_entry.rs`), which keys entries through the content-addressed cache.
+baremetal-pipeline.workspace = true
+anyhow.workspace = true

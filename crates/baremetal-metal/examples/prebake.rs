@@ -56,6 +56,11 @@ mod test_layouts;
 mod pairs;
 
 #[cfg(any(target_vendor = "apple", windows))]
+#[allow(dead_code)]
+#[path = "../../baremetal-gpu/src/native/options.rs"]
+mod native_options;
+
+#[cfg(any(target_vendor = "apple", windows))]
 mod run {
     use std::collections::BTreeMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -72,36 +77,12 @@ mod run {
     const USAGE: &str = "usage: prebake <containers> --converter <library> --out <cache folder> [--family N] [--ios N] [--id TEXT] \
                          [-j N] [--limit N] [--dual] [--rect]\n       prebake <containers> --pairs <log> --converter <library> --out <cache folder>\n       prebake --misses <cache folder> --converter <library> [-j N]";
 
-    /// The translation settings of the native host on the phone (`baremetal_gpu`'s
-    /// `native::shaders::options`, which this mirrors switch for switch). What a phone cannot
-    /// say for itself here is fixed: its GPU has 64-bit image atomics, so no lock words unless
-    /// `BAREMETAL_ATOMIC_LOCKS=1`.
+    /// The translation settings of the native host on the phone: `baremetal-gpu`'s own
+    /// (`native/options.rs`, built in here), with what a phone cannot say for itself here fixed:
+    /// its GPU has 64-bit image atomics, so no lock words unless `BAREMETAL_ATOMIC_LOCKS=1`.
     fn options() -> Options {
-        use baremetal_core::switches as s;
-        Options {
-            wave32_host: true,
-            volume_uav_range: baremetal_core::switch_on!(s::VOLUME_UAV_RANGE),
-            zero_copy_memory: true,
-            bvh_no_hit: !s::BVH_BUILDER.on(),
-            shadow_occlusion: s::SHADER_SHADOW_OCCLUSION.on(),
-            particle_local_waves: s::SHADER_PARTICLE_LOCAL_WAVES.on(),
-            mesh_index_bounds: s::SHADER_MESH_INDEX_BOUNDS.on(),
-            no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
-            no_sync_loops: baremetal_core::env_on("BAREMETAL_NO_SYNC_LOOPS"),
-            no_comm_waves: baremetal_core::env_on("BAREMETAL_NO_COMM_WAVES"),
-            paired_waves: std::env::var("BAREMETAL_PAIRED_WAVES").ok().is_none_or(|v| v.trim() != "0"),
-            atomic_locks: std::env::var("BAREMETAL_ATOMIC_LOCKS").is_ok_and(|v| v.trim() == "1"),
-            barrier_fence: baremetal_shader::emit::BarrierFence::from_switch(std::env::var("BAREMETAL_BARRIER_FENCE").ok().as_deref())
-                .unwrap_or_default(),
-            lds_bounds: s::LDS_BOUNDS.on(),
-            lds_first_init: s::LDS_FIRST_INIT.on(),
-            wide_loop_exits: s::SHADER_WIDE_LOOP_EXITS.on(),
-            water_tile_lighting: s::SHADER_WATER_TILE_LIGHTING.on(),
-            quad_sample_mask: s::SAMPLE_MASK.on(),
-            native_f16: s::NATIVE_F16.on(),
-            heap_kind_guard: s::SHADER_HEAP_KIND_GUARD.on(),
-            ..Options::default()
-        }
+        let locks = crate::native_options::locks_wanted(std::env::var("BAREMETAL_ATOMIC_LOCKS").ok().as_deref(), true);
+        crate::native_options::native_options(locks)
     }
 
     /// The containers of `path`: a folder's `.bin` files, or one file of length-prefixed

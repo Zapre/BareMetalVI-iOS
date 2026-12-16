@@ -13,20 +13,36 @@
 //! `baremetal translate --cache` fills the same cache ahead of a run, through
 //! [`host_shader`].
 //!
-//! The entry is our own encoding of [`HostShader`]; this file's text is part
-//! of the key, so changing the encoding invalidates every entry.
+//! The entry is our own encoding of [`HostShader`] (`native_entry`); that file's text is part of
+//! the key, so changing the encoding invalidates every entry. This file is not: how the cache is
+//! found and kept changes no translation.
+//!
+//! The translation map: the PC makes the native host's entries ahead, byte for byte, with the
+//! phone's own code and settings (`examples/translation_map.rs`, through [`map_entry`]), into a
+//! folder per translator named as the phone's build folder ([`build_folder`]). The phone reads that
+//! folder (`Documents/translations/<build>` on iOS, `BAREMETAL_TRANSLATION_MAP` elsewhere) before
+//! it translates anything: an entry found there is taken into its own cache as a hit, so a changed
+//! translator costs the phone a sync instead of translating every shader again.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use baremetal_pipeline::{Cache, Converter};
-use baremetal_shader::emit::{HostShader, StaticSampler, UserData};
-use baremetal_shader::{HwStage, RootType};
+use baremetal_shader::emit::HostShader;
+
+// The entries themselves: their key and their encoding, in a file of their own that the PC's
+// translation map tool builds too.
+pub use crate::native_entry::{build_folder, map_entry, map_name};
+use crate::native_entry::{build, decode, encode, native_key, seal, unseal};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// This translator's folder of the translation map (module docs), if there is a map.
+static MAP: OnceLock<PathBuf> = OnceLock::new();
+/// Entries taken from the map into the cache since the start.
+static MAP_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
@@ -84,6 +100,12 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             tracing::info!(dir = %dir.display(), "native shader cache");
             let _ = NATIVE.set(cache);
             let _ = FIRST_BINDS.set(parent.join(FIRST_BINDS_FILE));
+            let map_root = map_root();
+            if let Some(root) = &map_root {
+                let map = root.join(build_folder());
+                tracing::info!(dir = %map.display(), there = map.is_dir(), "translations made on the PC, read before translating (the translation map)");
+                let _ = MAP.set(map);
+            }
             let _ = std::fs::write(dir.join(LAST_USED), TREE);
             #[cfg(target_vendor = "apple")]
             baremetal_metal::disk::use_dir(metal.clone());
@@ -93,6 +115,9 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
                 .name("shader-cache-prune".into())
                 .spawn(move || {
                     prune(&keep, &current, KEEP_BUILDS);
+                    if let Some(root) = &map_root {
+                        prune_map(root, &build_folder());
+                    }
                     #[cfg(target_vendor = "apple")]
                     baremetal_metal::disk::prune(&metal);
                 });
@@ -103,6 +128,62 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Where the translation map's folders are: `BAREMETAL_TRANSLATION_MAP`, else `Documents/translations`
+/// on iOS; none elsewhere.
+fn map_root() -> Option<PathBuf> {
+    if let Ok(dir) = baremetal_core::switches::TRANSLATION_MAP.var() {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(target_os = "ios") {
+        return baremetal_core::sandbox::documents().map(|d| d.join("translations"));
+    }
+    None
+}
+
+/// Deletes the map folders under `root` of other translators than `current`: they cannot be read.
+fn prune_map(root: &std::path::Path, current: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for p in entries.flatten().map(|e| e.path()) {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        if p.is_dir() && name != current && name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            tracing::info!(dir = %p.display(), "deleting another translator's translation map");
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// Where the map would hold the entry of cache key `key` (as the cache names its own entries).
+fn map_path(key: &baremetal_pipeline::CacheKey) -> Option<PathBuf> {
+    Some(map_path_in(MAP.get()?, key))
+}
+
+/// The entry of `key` under the map folder `map`: named as the cache names its own.
+fn map_path_in(map: &std::path::Path, key: &baremetal_pipeline::CacheKey) -> PathBuf {
+    let hex = key.to_hex();
+    map.join(&hex[..2]).join(&hex[2..])
+}
+
+/// The map's entry for `key`, if it is there and sound.
+fn from_map(key: &baremetal_pipeline::CacheKey) -> Option<Vec<u8>> {
+    let bytes = from_map_in(MAP.get()?, key)?;
+    let n = MAP_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(taken = n, "translations taken from the PC's translation map so far");
+    }
+    Some(bytes)
+}
+
+fn from_map_in(map: &std::path::Path, key: &baremetal_pipeline::CacheKey) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(map_path_in(map, key)).ok()?;
+    unseal(&bytes)?;
+    Some(bytes)
+}
+
+/// Entries taken from the translation map since the start.
+pub fn map_hits() -> u64 {
+    MAP_HITS.load(Ordering::Relaxed)
 }
 
 /// The containers the native host bound, by their short hash, one per line, in the order of
@@ -202,63 +283,30 @@ pub(crate) fn translation_names(container: &[u8], made: &Result<HostShader, Stri
     (blake3::hash(container).to_hex()[..16].to_string(), stage)
 }
 
-/// The native host's build key for translations made with `settings`: [`build`] and the settings.
-fn native_key(settings: &str) -> [u8; 32] {
-    *blake3::Hasher::new().update(build()).update(settings.as_bytes()).finalize().as_bytes()
+/// Whether the native host's cache or the translation map holds the translation of `container`
+/// with `settings` (as [`native_shader`] would key it), without reading or translating it.
+pub fn native_present(container: &[u8], settings: &str) -> bool {
+    native_present_in(container, settings, true)
 }
 
-/// Whether the native host's cache holds the translation of `container` with `settings` (as
-/// [`native_shader`] would key it), without reading or translating it.
-pub fn native_present(container: &[u8], settings: &str) -> bool {
+/// [`native_present`] in the native host's own cache only, not the translation map: whether this
+/// phone has used the translation before.
+pub fn native_present_here(container: &[u8], settings: &str) -> bool {
+    native_present_in(container, settings, false)
+}
+
+fn native_present_in(container: &[u8], settings: &str, map: bool) -> bool {
     let Some(cache) = NATIVE.get() else { return false };
     let converter = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
     let input = [&native_key(settings)[..], container].concat();
-    cache.path_for(&baremetal_pipeline::CacheKey::new(&converter, &input)).is_file()
+    let key = baremetal_pipeline::CacheKey::new(&converter, &input);
+    cache.path_for(&key).is_file() || (map && map_path(&key).is_some_and(|p| p.is_file()))
 }
 
 /// Shaders found in the cache and translated since the start (both hosts). The slow-translation
 /// log line shows only translations of 20 ms or more, which a hit never is.
 pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
-}
-
-/// What a translation depends on besides its container: the translator
-/// (`baremetal_shader::SOURCE_HASH`: its sources, manifest, the lock file and
-/// the compiler), the entry's encoding (this file's text) and the
-/// translation settings: the loop limit, which a diagnostics build can
-/// change at run time, and the translator's environment switches
-/// ([`baremetal_shader::emit::TRANSLATION_SWITCHES`]).
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let limit = baremetal_shader::emit::loop_limit();
-        if limit != baremetal_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "BAREMETAL_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
-        let switches = baremetal_shader::emit::translation_switches();
-        if !switches.is_empty() {
-            tracing::warn!(
-                switches = switches.trim_end().replace('\n', " "),
-                "translation switches set: translations are cached apart from those made without them"
-            );
-        }
-        key(baremetal_shader::SOURCE_HASH, ENCODING, limit, switches)
-    })
-}
-
-/// This file, whose `encode` and `decode` define the entries.
-const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
-
-fn key(translator: &str, encoding: &[u8], limit: u32, switches: &str) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(translator.as_bytes());
-    h.update(blake3::hash(encoding).as_bytes());
-    h.update(&limit.to_le_bytes());
-    h.update(switches.as_bytes());
-    *h.finalize().as_bytes()
 }
 
 /// Whether translations put 64-bit image atomics under locks: under Wine,
@@ -399,13 +447,16 @@ struct Translate<F> {
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        crate::native_entry::ID
     }
     fn version(&self) -> u32 {
-        // The build fingerprint in the input does the versioning.
-        1
+        crate::native_entry::VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        // The translation map's entry, taken into the cache as it is: a hit, not a translation.
+        if let Some(entry) = from_map(&baremetal_pipeline::CacheKey::new(self, input)) {
+            return Ok(entry);
+        }
         self.ran.store(true, Ordering::Relaxed);
         Ok(seal(encode(&(self.translate)(&input[32..]))))
     }
@@ -448,236 +499,33 @@ fn cached(
     ((converter.translate)(container), false)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
-/// A container that does not translate: the reason follows.
-const REFUSED: &[u8; 4] = b"VSHE";
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// Little-endian words and length-prefixed lists; a refusal is its
-/// reason's text.
-fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
-    let s = match translation {
-        Ok(s) => s,
-        Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    };
-    // Every field by name: a field added to `HostShader` must be added here
-    // (and to `decode`).
-    let HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        memory,
-        memory_writes,
-        view_addresses,
-        heap,
-        heap_writes,
-        view_marks,
-        splits,
-        table_entries,
-    } = s;
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|x| x == stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, dxil.len() as u32);
-    out.extend(dxil);
-    word(&mut out, user_data.len() as u32);
-    for u in user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, samplers.len() as u32);
-    for sampler in samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, static_samplers.len() as u32);
-    for t in static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [root_cbvs, root_srvs, root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(
-        &mut out,
-        u32::from(*memory)
-            | u32::from(*memory_writes) << 1
-            | u32::from(*view_addresses) << 2
-            | u32::from(*heap) << 3
-            | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
-    );
-    word(&mut out, splits.len() as u32);
-    for &(a, b) in splits {
-        word(&mut out, a);
-        word(&mut out, b);
-    }
-    word(&mut out, table_entries.len() as u32);
-    for &(slot, n) in table_entries {
-        word(&mut out, u32::from(slot));
-        word(&mut out, n);
-    }
-    out
-}
-
-/// An entry: the blake3 sum of the encoding, then the encoding.
-fn seal(encoding: Vec<u8>) -> Vec<u8> {
-    [blake3::hash(&encoding).as_bytes().as_slice(), &encoding].concat()
-}
-
-/// The encoding in an entry; `None` if the sum does not match (a damaged or cut-short file).
-fn unseal(entry: &[u8]) -> Option<&[u8]> {
-    let (sum, encoding) = entry.split_at_checked(32)?;
-    (blake3::hash(encoding).as_bytes() == sum).then_some(encoding)
-}
-
-fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    if let Some(reason) = bytes.strip_prefix(REFUSED) {
-        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let memory = r.word()?;
-    let n = r.word()? as usize;
-    let mut splits = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        splits.push((r.word()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut table_entries = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        table_entries.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    r.0.is_empty().then_some(Ok(HostShader {
-        splits,
-        table_entries,
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        memory: memory & 1 != 0,
-        memory_writes: memory & 2 != 0,
-        view_addresses: memory & 4 != 0,
-        heap: memory & 8 != 0,
-        heap_writes: memory & 16 != 0,
-        view_marks: memory & 32 != 0,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baremetal_shader::emit::{StaticSampler, UserData};
+    use baremetal_shader::{HwStage, RootType};
+
+    /// The PC names a map entry ([`map_entry`]) as the cache names the same entry itself, and the
+    /// cache takes a sound one from the map as it is; a damaged one is not taken.
+    #[test]
+    fn the_maps_entries_are_named_and_read_as_the_caches_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("translated")).unwrap();
+        let settings = "the run's options";
+        let (name, entry) = map_entry(b"container", settings, |_| Ok(shader()));
+        let converter = Translate { translate: |_: &[u8]| Ok(shader()), ran: AtomicBool::new(false) };
+        let key = baremetal_pipeline::CacheKey::new(&converter, &[&native_key(settings)[..], b"container"].concat());
+        let own = cache.path_for(&key);
+        assert_eq!(own.strip_prefix(dir.path().join("translated")).unwrap(), std::path::Path::new(&name));
+        let map = dir.path().join("map");
+        assert_eq!(from_map_in(&map, &key), None, "nothing there yet");
+        std::fs::create_dir_all(map.join(&name[..2])).unwrap();
+        std::fs::write(map.join(&name), &entry).unwrap();
+        let taken = from_map_in(&map, &key).expect("a sound entry is taken");
+        assert_eq!(decode(unseal(&taken).unwrap()), Some(Ok(shader())));
+        std::fs::write(map.join(&name), &entry[..entry.len() - 1]).unwrap();
+        assert_eq!(from_map_in(&map, &key), None, "a cut-short entry is not");
+    }
 
     fn shader() -> HostShader {
         HostShader {
@@ -784,41 +632,6 @@ mod tests {
         assert_eq!(fails.load(Ordering::Relaxed), 2);
         assert_eq!(cached(&cache, &build, b"other", fail), (refused.0, true));
         assert_eq!(fails.load(Ordering::Relaxed), 2);
-    }
-
-    /// The key's parts: a change to any of them (the translator's sources,
-    /// this file's encoding, the loop limit, the translation switches) makes
-    /// another key, so no entry written before it is read.
-    #[test]
-    fn the_key_covers_translator_encoding_and_settings() {
-        let k = key("0123456789abcdef", b"encoding", 1 << 20, "");
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, ""));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, ""));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, ""));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, ""));
-        // A debug switch's translations are not those of a run without it.
-        let with = |switches| key("0123456789abcdef", b"encoding", 1 << 20, switches);
-        assert_eq!(k, with(""));
-        assert_ne!(k, with("BAREMETAL_DEBUG_PS_RED=1\n"));
-        assert_ne!(
-            with("BAREMETAL_DEBUG_PS_RED=1\n"),
-            with("BAREMETAL_DEBUG_VS_TRI=1\n")
-        );
-        assert_eq!(
-            *build(),
-            key(
-                baremetal_shader::SOURCE_HASH,
-                ENCODING,
-                baremetal_shader::emit::loop_limit(),
-                baremetal_shader::emit::translation_switches()
-            )
-        );
-        // The encoding part is this file as built.
-        assert!(
-            std::str::from_utf8(ENCODING)
-                .unwrap()
-                .contains("fn encode(translation: &Result<HostShader, String>)")
-        );
     }
 
     /// Two runs of one build: each makes the key afresh and opens the folder anew, and the second

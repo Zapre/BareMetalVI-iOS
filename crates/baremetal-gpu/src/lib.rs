@@ -44,6 +44,8 @@ mod sampler;
 #[cfg(target_vendor = "apple")]
 pub mod shader_cache;
 #[cfg(target_vendor = "apple")]
+pub mod native_entry;
+#[cfg(target_vendor = "apple")]
 mod prewarm;
 pub mod signature;
 mod switch;
