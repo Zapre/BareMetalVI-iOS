@@ -26,6 +26,10 @@
 //!   pages marked, and not on loading screens or while the title's frame count stands. What a
 //!   loading screen streams in is not marked until the world's first frame, which reads it all at
 //!   once (launch 1797398109 loaded for hundreds of frames before frame 1807).
+//!   `BAREMETAL_POOL_RUNS_IDLE_LOADING=1` counts every frame instead: the loading screens mark next
+//!   to nothing, and at a 3,977 MiB stream pool the loading alone wired 8.4 GB and iOS ended the app
+//!   (launch 1797403672). What it lets go there, the world's first frame reads as zeros where its
+//!   lookups land, and it comes back as any idle page does.
 //!
 //! shortcut: a run goes only when all its pages are idle; one page in use keeps the whole run.
 //! shortcut: a page-table store into an idle page is dropped, as its loads read zeros: what the GPU
@@ -268,8 +272,13 @@ impl RunsIdle {
         let frames = baremetal_core::pool_runs::asked()
             .ok()
             .and_then(|r| r.drop_after());
+        let frames = frames.filter(|_| pages);
+        // `BAREMETAL_POOL_RUNS_IDLE_LOADING=1`: every frame counts, the loading screens' too.
+        if baremetal_core::switches::POOL_RUNS_IDLE_LOADING.on() {
+            return RunsIdle::new(frames);
+        }
         let cut = baremetal_core::switches::POOL_RUNS_CUT_AT_WORLD.on().then(Cut::default);
-        RunsIdle { cut, ..RunsIdle::drawn(frames.filter(|_| pages)) }
+        RunsIdle { cut, ..RunsIdle::drawn(frames) }
     }
 
     /// The clock's time when the world was first drawn, once the cut is due ([`Cut`]).
