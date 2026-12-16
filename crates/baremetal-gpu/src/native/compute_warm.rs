@@ -7,10 +7,11 @@
 //! minutes of black screen on them, the second run going on with the ones the first never
 //! reached. Each run notes what it binds (the list of first binds) and keeps the shaders' containers
 //! (`prewarm::keep`), the pipelines bound and never made included. The macOS app makes those
-//! compute pipelines before it starts the title (`warm::before_title`); the phone's app has no such
-//! step, and the title's own timers start with it, so here it runs beside the title instead, on a
-//! thread of its own at low priority: the containers in the order they were first bound, each
-//! translated (from the disk cache, mostly) and its pipeline made through the archive
+//! compute pipelines before it starts the title (`warm::before_title`); the phone's app makes those
+//! whose shaders it translated before the title (`boot_warm`), and the title's own timers start
+//! with it, so the rest is made here, beside the title, on a thread of its own at low priority:
+//! the containers in the order they were first bound, each translated (from the disk cache,
+//! mostly) and its pipeline made through the archive
 //! (`ComputeWarmer`), one at a time. Not through the `pipeline-compile` threads, where a dispatch
 //! that finds its pipeline started by someone else does not wait for it and is dropped.
 //!

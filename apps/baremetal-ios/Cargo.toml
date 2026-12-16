@@ -27,6 +27,7 @@ tracing-subscriber.workspace = true
 baremetal-core.workspace = true
 baremetal-platform.workspace = true
 baremetal-hle.workspace = true
+baremetal-gpu.workspace = true
 baremetal-metal = { path = "../../crates/baremetal-metal", features = ["selftest"] }
 
 [features]

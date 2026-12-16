@@ -75,8 +75,10 @@ pub fn text() -> String {
         0 => String::new(),
         n => format!("   shaders fetched {n}"),
     };
+    // The shader stage before the title, while it runs, leads the second line.
+    let stage = baremetal_gpu::native::boot_warm::progress().map_or(String::new(), |p| format!("{p}   "));
     format!(
-        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}\nlift {}{link}{misses}{shaders}",
+        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}\n{stage}lift {}{link}{misses}{shaders}",
         crate::data::lift_name()
     )
 }

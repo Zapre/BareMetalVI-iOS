@@ -48,6 +48,8 @@ mod gpu_write_span;
 mod held_trace;
 mod stale_views;
 pub(crate) mod compute_warm;
+#[cfg(any(test, target_vendor = "apple"))]
+pub mod boot_warm;
 mod fast_trace;
 pub mod descriptors;
 pub(crate) mod dropped_work;

@@ -103,12 +103,15 @@ pub fn run(layer: *mut std::ffi::c_void) -> Result<u32, String> {
         baremetal_platform::mem::footprint() >> 20,
         baremetal_platform::mem::available().map_or(0, |a| a >> 20)
     );
-    let start = launch::Start::new(
+    let mut start = launch::Start::new(
         layer,
         &crate::data::documents(),
         &crate::data::game_dir(),
         &crate::data::frameworks(),
     );
+    // The shaders earlier runs bound, translated on every core before the title's timers start
+    // (`BAREMETAL_PREWARM_FIRST`; the status line shows how far).
+    start.before_title = Some(Box::new(baremetal_gpu::native::boot_warm::before_title));
     let running = launch::start(start)?;
     logln!(
         "boot: the title is running (the log continues below; footprint lines every few seconds)"
