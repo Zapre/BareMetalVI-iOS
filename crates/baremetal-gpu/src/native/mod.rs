@@ -87,6 +87,8 @@ pub(crate) mod rec_trace;
 #[cfg(target_vendor = "apple")]
 mod present_dump;
 #[cfg(target_vendor = "apple")]
+mod present_planes;
+#[cfg(target_vendor = "apple")]
 mod metalfx;
 pub mod prep_error;
 #[cfg(target_vendor = "apple")]

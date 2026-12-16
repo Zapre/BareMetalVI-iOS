@@ -316,7 +316,7 @@ super::switches! {
     DUMP_DESC_DIR: String = "unset", Gpu, Diagnostic, Value,
         "Folder: writes guessed pipelines' register images and dumped description blobs as .bin files";
     DUMP_PRESENTS: List = "unset", Gpu, Diagnostic, Value,
-        "`<dir>,<frame>[,<frame>...]`: writes each listed present as present_<frame>.ppm after GPU completion (#59)";
+        "`<dir>,<frame>[,...]`: writes each plane of each listed present (PPM, overlays' alpha as PGM) after GPU completion";
     DUMP_REFUSED: String = "unset", Gpu, Diagnostic, Value,
         "Folder: writes each shader container the native host cannot translate as <stage>_<hash>.bin";
     DUMP_STATE: Bool = "off", Gpu, Diagnostic, Set,

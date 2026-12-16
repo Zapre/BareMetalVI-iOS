@@ -195,7 +195,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DUMP_ALL_SHADERS` | bool | off | set | diagnostic | Writes every translated shader container to the DUMP_REFUSED folder, not only refused ones (needs `BAREMETAL_DUMP_REFUSED`) |
 | `BAREMETAL_DUMP_DESC` | bool | off | set | diagnostic | Dumps the first shaderless pipeline descriptions and the bytes behind their pointers to stderr |
 | `BAREMETAL_DUMP_DESC_DIR` | string | unset | value | diagnostic | Folder: writes guessed pipelines' register images and dumped description blobs as .bin files |
-| `BAREMETAL_DUMP_PRESENTS` | list | unset | value | diagnostic | `<dir>,<frame>[,<frame>...]`: writes each listed present as present_&lt;frame&gt;.ppm after GPU completion (#59) |
+| `BAREMETAL_DUMP_PRESENTS` | list | unset | value | diagnostic | `<dir>,<frame>[,...]`: writes each plane of each listed present (PPM, overlays' alpha as PGM) after GPU completion |
 | `BAREMETAL_DUMP_REFUSED` | string | unset | value | diagnostic | Folder: writes each shader container the native host cannot translate as &lt;stage&gt;_&lt;hash&gt;.bin |
 | `BAREMETAL_DUMP_STATE` | bool | off | set | diagnostic | Also dumps the bytes behind the host pointers at the end of each stage slot (needs `BAREMETAL_DUMP_DESC`) |
 | `BAREMETAL_DUMP_TARGETS` | list | unset | value | diagnostic | `<dir>,<seconds>[,<every>]`: writes drawn colour targets as images once (or every N s) after that time (needs `BAREMETAL_TRACE_TARGETS`) |
