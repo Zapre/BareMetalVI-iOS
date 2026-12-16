@@ -468,7 +468,10 @@ pub extern "system" fn VirtualAlloc(
         return std::ptr::null_mut();
     };
     match result {
-        Ok(p) => p.cast(),
+        Ok(p) => {
+            baremetal_core::title_memory::made(p as u64, size as u64, baremetal_core::title_memory::Said::Protect(protect));
+            p.cast()
+        }
         Err(_) => {
             set_error(ERROR_NOT_ENOUGH_MEMORY);
             std::ptr::null_mut()
@@ -510,6 +513,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             lock(&REGION_OWNERS).remove(&(address as usize));
         }
         crate::modules::xmem_released::note("VirtualFree release", address as usize, len);
+        baremetal_core::title_memory::gone(address as u64, len as u64);
         // SAFETY: a region this shim made.
         unsafe { mem::release(address.cast(), len) }.is_ok()
     } else if kind & MEM_DECOMMIT != 0 {
@@ -535,6 +539,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             xmem_physical::freeing("VirtualFree(MEM_DECOMMIT) over views", &range);
         }
         crate::modules::xmem_released::note("VirtualFree decommit", start, end - start);
+        baremetal_core::title_memory::gone(start as u64, (end - start) as u64);
         // Physical-page views there stay, zeroed.
         xmem_physical::decommit(start, end - start)
     } else {

@@ -206,6 +206,11 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             graphics_blocks().insert(block as usize);
             use baremetal_gpu::native::cpu_kind::{self, Kind, Said};
             cpu_kind::record(block as u64, size as u64, Kind::from_attributes(attributes), Said::MemType((attributes >> 29 & 0xf) as u8));
+            baremetal_core::title_memory::made(
+                block as u64,
+                size as u64,
+                baremetal_core::title_memory::Said::MemType((attributes >> 29 & 0xf) as u8),
+            );
             return block.cast();
         }
     }
