@@ -218,8 +218,10 @@ dependencies = [
 name = "baremetal-metal"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "baremetal-backend",
  "baremetal-core",
+ "baremetal-pipeline",
  "baremetal-platform",
  "baremetal-shader",
  "blake3",
