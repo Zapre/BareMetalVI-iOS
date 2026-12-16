@@ -8,7 +8,8 @@
 //!   queue (which queue, which item, the value, whether it would satisfy the wait, and what that
 //!   queue's head waits on), in work given to the GPU that has not finished, or nowhere the host
 //!   holds;
-//! - a cycle, where each head waits on a value written only behind the next one's head (the
+//! - a cycle, where each head waits on a value written only behind the next one's head, and by no
+//!   work given to the GPU that would satisfy it once it finishes (the
 //!   console would not run past it either: then the order the title submitted in is what to
 //!   look at);
 //! - each held queue's backlog: its segments with their waits and value writes, its signals and
@@ -219,6 +220,10 @@ pub(crate) fn lines(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read:
         let mut needs = BTreeSet::new();
         for wait in unmet_head(q, read) {
             let mut found = Vec::new();
+            // A value unfinished GPU work writes goes when that work finishes: no edge of a cycle
+            // (run 1797429432 named four cycles whose waits were written by work in flight, and
+            // went on).
+            let in_flight = flying.iter().any(|(_, _, writes)| writes.iter().any(|w| satisfies(w, &wait) == Some(true)));
             for other in queues {
                 for (i, item) in other.items.iter().enumerate() {
                     let Entry::Segment { writes, .. } = item else { continue };
@@ -238,7 +243,7 @@ pub(crate) fn lines(queues: &[Queue], flying: &[(u64, usize, Vec<Write>)], read:
                             w.value,
                             if ok { "holds" } else { "does not hold" }
                         ));
-                        if ok && i > 0 && other.queue != q.queue {
+                        if ok && i > 0 && other.queue != q.queue && !in_flight {
                             needs.insert(other.queue);
                         }
                     }
@@ -371,6 +376,24 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("cycle: queue 0xa -> queue 0xb")), "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.starts_with("cycle")).count(), 1);
         assert!(lines.iter().any(|l| l == "  item 1: signal or present (action 4)"), "{lines:?}");
+    }
+
+    /// Run 1797429432's report: queue a's head waits on x, whose next value is written behind queue b's
+    /// head, and b's head on y, written behind a's; but x's value is also written by work given to
+    /// the GPU, which a goes on with once it finishes. Not a cycle.
+    #[test]
+    fn a_wait_unfinished_work_satisfies_is_no_edge_of_a_cycle() {
+        let (x, y) = (0x7852_b7f980, 0x7852_b7f988);
+        let queues = vec![
+            Queue { queue: 0xa, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(x, 0x6ac)], vec![]), segment(vec![], vec![write(y, 0x6ac)])] },
+            Queue { queue: 0xb, held_for: Some(Duration::from_secs(5)), items: vec![segment(vec![wait(y, 0x6ac)], vec![]), segment(vec![], vec![write(x, 0x6ad)])] },
+        ];
+        let read = |_: u64, _: u8| Some(0x6ab);
+        let lines = lines(&queues, &[(8643, 0xb, vec![write(x, 0x6ac)])], &read);
+        assert!(lines[0].contains("given to the GPU on queue 0xb (work mark 8643), not finished: writes 0x6ac"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("cycle")), "{lines:?}");
+        // Without the work in flight it is one.
+        assert!(super::lines(&queues, &[], &read).iter().any(|l| l.starts_with("cycle: queue 0xa -> queue 0xb")));
     }
 
     #[test]
