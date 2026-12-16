@@ -179,8 +179,11 @@ pub(crate) struct Summary {
     pub touches: u64,
     /// Of them, marks that say the GPU wrote: stores lost.
     pub lost_writes: u64,
-    /// Pages that were violated at least once.
+    /// Pages that were violated at least once: on builds without write marks each is a possible lost
+    /// store too. Of them, the stream pool's; and the frame of the first violation.
     pub pages: u64,
+    pub stream_pages: u64,
+    pub first_violation: Option<u64>,
     /// The longest a page stayed violated, in frames, and the mean: from two sweeps before the one
     /// that found it marked (its lookup came after that) until a run held it.
     pub longest_frames: u64,
@@ -401,6 +404,7 @@ impl Replay {
                 self.use_page(pool, at);
             } else if reachable {
                 self.summary.touches += 1;
+                self.summary.first_violation.get_or_insert(frame);
                 self.summary.lost_writes += u64::from(m.wrote);
                 // The lookup happened since the sweep before last (work in flight at a sweep marks
                 // for the next): zeros were read from up to then.
@@ -473,6 +477,8 @@ impl Replay {
         all.extend(self.open.values().map(|&since| frame.saturating_sub(since)));
         let s = &mut self.summary;
         s.pages = self.ever.len() as u64;
+        let stream = self.header.stream_pool.map(|p| p as usize);
+        s.stream_pages = self.ever.iter().filter(|(pool, _)| Some(*pool) == stream).count() as u64;
         s.dropped_mib = s.dropped_bytes / MIB;
         s.longest_frames = all.iter().copied().max().unwrap_or(0);
         s.mean_frames = if all.is_empty() { 0 } else { all.iter().sum::<u64>() / all.len() as u64 };
@@ -493,17 +499,20 @@ pub(crate) fn replay(header: &Header, records: &[Record], policy: Policy) -> (Su
 pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], rows: bool) -> String {
     use std::fmt::Write;
     let mut out = String::from(
-        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB\n",
+        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB  violated pages stream/other (first)\n",
     );
     for p in policies {
         let (s, rs) = replay(header, records, p.clone());
         let _ = writeln!(
             out,
-            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}",
+            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}  {}/{} ({})",
             p.name, s.peak_runs_mib, s.peak_working_set_mib, s.peak_wired_mib, s.end_runs_mib, s.touches, s.lost_writes, s.pages,
             s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows,
             s.capture_misses, s.first_capture_miss.map_or("-".to_string(), |f| f.to_string()),
-            s.stream_at_peak_mib
+            s.stream_at_peak_mib,
+            s.stream_pages,
+            s.pages - s.stream_pages,
+            s.first_violation.map_or("-".to_string(), |f| f.to_string())
         );
         if rows {
             for r in rs {
@@ -716,6 +725,7 @@ mod tests {
         assert!(s.dropped > 0, "the loading's pages go");
         // The world's first sweep marks 100 pages no run holds; the cut 10 more.
         assert_eq!(s.pages, 110, "{s:?}");
+        assert_eq!((s.stream_pages, s.first_violation), (110, Some(200)), "pool 1 is the stream pool");
         assert!(s.lost_writes >= 1, "page 5 was written while let go");
         assert!(s.longest_frames <= 64, "a marked page comes back at the next follow: {s:?}");
         assert!(s.own_follows > 0);
