@@ -218,7 +218,7 @@ pub(crate) fn ask(pool: usize, at: u64, size: u64, root: bool) {
 /// A mapping change of the title's, as the pool table hears of it: kept until the file opens, so
 /// that a trace holds every mapping from the first.
 enum Mapping {
-    Map { frame: u64, title_at: u64, len: u64, pool: usize, offset: u64 },
+    Map { frame: u64, title_at: u64, len: u64, pool: usize, offset: u64, gpu: bool },
     Unmap { frame: u64, title_at: u64, len: u64 },
 }
 
@@ -242,10 +242,8 @@ fn mapping(m: Mapping) {
 }
 
 fn put_mapping(r: &mut Recorder<std::fs::File>, m: Mapping) {
-    // The pool table hears only of mappings over pools; what the title protects as the CPU's only
-    // is not known here yet (`gpu` true).
     match m {
-        Mapping::Map { frame, title_at, len, pool, offset } => r.map(frame, title_at, len, (Some(pool), offset), true),
+        Mapping::Map { frame, title_at, len, pool, offset, gpu } => r.map(frame, title_at, len, (Some(pool), offset), gpu),
         Mapping::Unmap { frame, title_at, len } => r.unmap(frame, title_at, len),
     }
 }
@@ -253,7 +251,10 @@ fn put_mapping(r: &mut Recorder<std::fs::File>, m: Mapping) {
 /// The title mapped `[title_at, +len)` over pool `pool` from byte `offset` (any thread).
 pub(crate) fn map(title_at: u64, len: u64, pool: usize, offset: u64) {
     if on() {
-        mapping(Mapping::Map { frame: crate::frame::current(), title_at, len, pool, offset });
+        // For the GPU unless the title made the range for the CPU only (`title_memory`; the pool table
+        // hears only of mappings over pools, and a range the title said nothing of counts as the GPU's).
+        let gpu = baremetal_core::title_memory::title_protection(title_at, len).and_then(|p| p.gpu) != Some(false);
+        mapping(Mapping::Map { frame: crate::frame::current(), title_at, len, pool, offset, gpu });
     }
 }
 

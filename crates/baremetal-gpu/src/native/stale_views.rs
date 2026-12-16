@@ -380,7 +380,7 @@ fn said_traced(line: &str) {
     }
 }
 
-fn write_check_on() -> bool {
+pub(crate) fn write_check_on() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::GPU_WRITE_CHECK)
 }
 
@@ -395,9 +395,13 @@ fn first_write(key: (u64, usize, u64)) -> bool {
 /// `BAREMETAL_GPU_WRITE_CHECK` (`write_check`), after the host mirrored the tables of a draw or
 /// dispatch of `binding` with root arguments `root`.
 fn check_writes<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<B>>], binding: &Binding) {
-    if !write_check_on() || !host.pages_moved_since_follow() {
+    if !write_check_on() {
         return;
     }
+    // Pages under views moved since the look at them; the title made or freed memory since the
+    // bound entries were last checked against what it made it for.
+    let moved = host.pages_moved_since_follow();
+    let generation = baremetal_core::title_memory::generation();
     for (slot, r) in root.iter().enumerate() {
         let Some(Root::Table(h, at)) = r else { continue };
         if matches!(h.records.get(), super::list::Records::Released) {
@@ -408,16 +412,42 @@ fn check_writes<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<
         let span = span.start..span.end.min(at.saturating_add(declared));
         let views = h.title_views.borrow();
         for index in span {
-            let Some(&(addr, len, Some(was))) = views.get(&index) else { continue };
+            let Some(&(addr, len, was)) = views.get(&index) else { continue };
+            let key = (h.start, index, addr);
+            let recheck = super::write_check::recheck(checked_at(key), generation);
+            if !(moved && was.is_some()) && !recheck {
+                continue;
+            }
             if !storable_or_unknown(h.start, h.kind, index) {
                 continue;
             }
+            if recheck {
+                set_checked(key, generation);
+                let made = baremetal_core::title_memory::title_protection(addr, len);
+                if super::write_check::cpu_only(made.and_then(|p| p.gpu)) {
+                    let count = WRITES_FOUND.fetch_add(1, Ordering::Relaxed) + 1;
+                    if super::write_check::say(first_write((h.start, index, addr ^ 1)), count) {
+                        tracing::warn!(
+                            pipeline = %binding.name,
+                            slot,
+                            heap = format!("{:#x}", h.start),
+                            entry = index,
+                            title = format!("{addr:#x}+{len:#x}"),
+                            made = ?made.map(|p| p.said),
+                            found = count,
+                            frame = crate::frame::current(),
+                            "gpu write check: a writable view is bound over title memory the title made for the CPU only: its stores land in the CPU's data (BAREMETAL_GPU_WRITE_CHECK)"
+                        );
+                    }
+                }
+            }
+            let Some(was) = was.filter(|_| moved) else { continue };
             let pages = super::write_check::compare(was, host.title_signature_now(addr, len));
             if pages == super::write_check::Pages::Same {
                 continue;
             }
             let count = WRITES_FOUND.fetch_add(1, Ordering::Relaxed) + 1;
-            if !super::write_check::say(first_write((h.start, index, addr)), count) {
+            if !super::write_check::say(first_write(key), count) {
                 continue;
             }
             let now = host.title_pool_at(addr).map_or("nothing".to_string(), |(pool, off)| format!("pool {pool} at {off:#x}"));
@@ -436,6 +466,21 @@ fn check_writes<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<
         }
     }
 }
+
+/// The title-memory generation each bound writable entry (heap, index, address) was last checked
+/// at against what the title made its memory for.
+fn checked_at(key: (u64, usize, u64)) -> Option<u64> {
+    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied())
+}
+
+fn set_checked(key: (u64, usize, u64), generation: u64) {
+    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, generation);
+}
+
+/// Bound writable entries (heap, index, address) and the title-memory generation each was checked at.
+type Checked = std::collections::HashMap<(u64, usize, u64), u64>;
+
+static CHECKED: std::sync::Mutex<Option<Checked>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 mod tests {

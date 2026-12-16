@@ -20,8 +20,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         crate::native::pool_trace_sink::view(entry, addr, at, len, writable, again);
     }
 
-    /// The host wrote `[addr, +len)` of title memory itself (`source`).
+    /// The host wrote `[addr, +len)` of title memory itself (`source`). With
+    /// `BAREMETAL_GPU_WRITE_CHECK=1`, said where the title made that memory for the CPU only.
     pub(crate) fn trace_write(&self, addr: u64, len: u64, source: WriteSource) {
+        if crate::native::stale_views::write_check_on() {
+            let made = baremetal_core::title_memory::title_protection(addr, len);
+            if crate::native::write_check::cpu_only(made.and_then(|p| p.gpu)) {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 64 || n.is_power_of_two() {
+                    tracing::warn!(?source, title = format!("{addr:#x}+{len:#x}"), made = ?made.map(|p| p.said), times = n, frame = crate::frame::current(), "gpu write check: the host wrote into title memory the title made for the CPU only (BAREMETAL_GPU_WRITE_CHECK)");
+                }
+            }
+        }
         if !crate::native::pool_trace_sink::on() {
             return;
         }

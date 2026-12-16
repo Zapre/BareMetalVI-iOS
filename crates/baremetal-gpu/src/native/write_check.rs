@@ -31,6 +31,18 @@ pub(crate) fn compare(was: u64, now: Option<u64>) -> Pages {
     }
 }
 
+/// Whether a write target lies in title memory the title made for the CPU only
+/// (`baremetal_core::title_memory`: `gpu` of its protection): a store there lands in CPU data.
+pub(crate) fn cpu_only(gpu: Option<bool>) -> bool {
+    gpu == Some(false)
+}
+
+/// Whether a target last checked at title-memory generation `checked` is checked again at `now`: the
+/// title made or freed memory since.
+pub(crate) fn recheck(checked: Option<u64>, now: u64) -> bool {
+    checked != Some(now)
+}
+
 /// Whether a finding is said: once per entry and title address, the first 64 and then at powers
 /// of two of all findings.
 pub(crate) fn say(first: bool, count: u64) -> bool {
@@ -46,6 +58,13 @@ mod tests {
         assert_eq!(compare(7, Some(7)), Pages::Same);
         assert_eq!(compare(7, Some(8)), Pages::Moved);
         assert_eq!(compare(7, None), Pages::Unmapped);
+    }
+
+    #[test]
+    fn a_target_is_bad_only_where_the_title_made_its_memory_for_the_cpu_alone() {
+        assert!(cpu_only(Some(false)));
+        assert!(!cpu_only(Some(true)) && !cpu_only(None), "made for the GPU, or nothing said");
+        assert!(recheck(None, 3) && recheck(Some(2), 3) && !recheck(Some(3), 3));
     }
 
     #[test]
