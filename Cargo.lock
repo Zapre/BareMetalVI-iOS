@@ -187,6 +187,7 @@ name = "baremetal-ios"
 version = "0.1.0"
 dependencies = [
  "baremetal-core",
+ "baremetal-gpu",
  "baremetal-hle",
  "baremetal-metal",
  "baremetal-platform",
