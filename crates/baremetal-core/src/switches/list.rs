@@ -135,6 +135,8 @@ super::switches! {
         "Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent";
     HANDLES_RWLOCK: Bool = "on", Hle, KillSwitch, UnlessZero,
         "Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824)";
+    HOST_MEMORY_COPIES: Enum = "auto", Hle, Experimental, Value,
+        "memcpy, memmove, memset of the title's own vcruntime140.dll from the host: on, off; auto = on with TEXTURE_WRITE_WATCH";
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
     KEYS: List = "unset", Hle, Stable, Value,

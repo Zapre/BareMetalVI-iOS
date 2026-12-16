@@ -15,12 +15,14 @@ use crate::title::call_win64;
 
 // memory
 
+/// Moves overlapping buffers as `memmove` does: Microsoft's `memcpy` is its `memmove` (one export
+/// address in `vcruntime140.dll`), and code built against it may count on that.
 pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
     }
-    // SAFETY: the title's buffers; they do not overlap by contract.
-    unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
+    // SAFETY: the title's buffers, which may overlap (above).
+    unsafe { std::ptr::copy(src, dst, n) };
     // `BAREMETAL_TRACE_COMMAND_PAGES`: a copy into a command page the title has given back is said.
     #[cfg(target_vendor = "apple")]
     crate::modules::command_pages::host_write("the title's memcpy", dst as usize, n, true);
@@ -1830,6 +1832,23 @@ mod tests {
             unsafe { super::super::bytes(strerror(9999)) },
             b"Unknown error"
         );
+    }
+
+    #[test]
+    fn memcpy_moves_overlapping_buffers_as_microsofts_does() {
+        // Forward and backward overlap, as memmove; the result is the destination.
+        let mut up: Vec<u8> = (0..32).collect();
+        let p = up.as_mut_ptr();
+        // SAFETY: inside one buffer of 32 bytes.
+        let later = unsafe { p.add(4) };
+        assert_eq!(memcpy(later, p, 16), later);
+        assert_eq!(up[4..20], (0..16).collect::<Vec<u8>>()[..]);
+        let mut down: Vec<u8> = (0..32).collect();
+        let p = down.as_mut_ptr();
+        // SAFETY: as above.
+        let later = unsafe { p.add(4) };
+        memcpy(p, later, 16);
+        assert_eq!(down[..16], (4..20).collect::<Vec<u8>>()[..]);
     }
 
     #[test]

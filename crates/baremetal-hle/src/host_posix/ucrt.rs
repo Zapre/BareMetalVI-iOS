@@ -211,14 +211,53 @@ pub(super) fn serves(dll: &str) -> bool {
         || dll.starts_with("api-ms-win-crt-")
         // `vcruntime140.dll`'s memory and string functions are the ucrt's
         // (its `memset` and `memcpy` came back as no-op stubs in a failed
-        // load, #104); a title's own DLL of that name still wins.
+        // load, #104); a title's own DLL of that name still wins, but for the
+        // copies `BAREMETAL_HOST_MEMORY_COPIES` gives the host (`lookup`).
         || (dll.starts_with("vcruntime140")
             && baremetal_loader::native::dll::find(dll).is_none())
 }
 
+/// The copies of `vcruntime140.dll` the host can serve in place of a title's own DLL of that name
+/// (`BAREMETAL_HOST_MEMORY_COPIES`). Microsoft's `memcpy` there is its `memmove` (one export address),
+/// and so is ours (`string::memcpy`).
+const HOST_COPIES: [&str; 3] = ["memcpy", "memmove", "memset"];
+
+/// `BAREMETAL_HOST_MEMORY_COPIES`: `on`/`1` or `off`/`0`; unset, empty or `auto`: on while the GPU's
+/// texture write watch (`BAREMETAL_TEXTURE_WRITE_WATCH`, `1` or `check`) wants to hear of the copies.
+fn host_copies_of(raw: Option<&str>, watch: Option<&str>) -> bool {
+    match raw.map(str::trim).unwrap_or("") {
+        "on" | "1" => true,
+        "off" | "0" => false,
+        _ => matches!(watch.map(str::trim), Some("1" | "check")),
+    }
+}
+
+fn host_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = host_copies_of(
+            baremetal_core::switches::HOST_MEMORY_COPIES.var().ok().as_deref(),
+            baremetal_core::switches::TEXTURE_WRITE_WATCH.var().ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                "ucrt: the host serves memcpy, memmove and memset for vcruntime140.dll, also where the title ships its own (BAREMETAL_HOST_MEMORY_COPIES)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `dll!name` is one of the copies the host takes from a title's own `vcruntime140.dll`.
+fn host_copy(dll: &str, name: &str, on: bool) -> bool {
+    on && dll == "vcruntime140.dll" && HOST_COPIES.contains(&name)
+}
+
 pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
     if !serves(dll) {
-        return None;
+        return host_copy(dll, name, HOST_COPIES.contains(&name) && host_copies())
+            .then(|| string::lookup(name))
+            .flatten();
     }
     heap::lookup(name)
         .or_else(|| math::lookup(name))
@@ -321,6 +360,29 @@ mod tests {
         }
         assert!(checked > 100, "only {checked} UCRT imports in the list");
         assert!(missing.is_empty(), "not served: {missing:?}");
+    }
+
+    #[test]
+    fn the_host_takes_the_copies_of_a_titles_own_vcruntime_only_when_asked() {
+        // auto: only while the GPU's texture write watch listens for them.
+        assert!(!host_copies_of(None, None));
+        assert!(!host_copies_of(Some("auto"), Some("off")));
+        assert!(host_copies_of(None, Some("1")));
+        assert!(host_copies_of(Some(" auto "), Some("check")));
+        assert!(host_copies_of(Some("on"), None));
+        assert!(host_copies_of(Some("1"), Some("off")));
+        assert!(!host_copies_of(Some("off"), Some("1")));
+        assert!(!host_copies_of(Some("0"), Some("check")));
+        // The three copies of vcruntime140.dll, nothing else of it and no other DLL.
+        for name in ["memcpy", "memmove", "memset"] {
+            assert!(host_copy("vcruntime140.dll", name, true), "{name}");
+            assert!(!host_copy("vcruntime140.dll", name, false), "{name}");
+            assert!(string::lookup(name).is_some(), "{name}");
+        }
+        assert!(!host_copy("vcruntime140.dll", "memcmp", true));
+        assert!(!host_copy("vcruntime140.dll", "__C_specific_handler", true));
+        assert!(!host_copy("vcruntime140_1.dll", "memcpy", true));
+        assert!(!host_copy("msvcp140.dll", "memcpy", true));
     }
 
     #[test]
