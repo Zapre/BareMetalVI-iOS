@@ -96,6 +96,13 @@ pub(crate) fn take(metal: &crate::metal::Metal, key: &Hash) -> Option<Made> {
 
 /// Description `d` (`key`) made by the host itself: a warm-up copy made meanwhile is dropped,
 /// and the description recorded for later runs.
+/// Pipelines the warm-up made that wait to be asked for, and those taken so far. Metal gives no
+/// size for a pipeline state, so a capture (`BAREMETAL_POOL_TRACE`) counts them per frame and the
+/// bytes each holds are read off wired memory as the count changes.
+pub fn held() -> (usize, usize) {
+    (memo().len(), TAKEN.load(Relaxed))
+}
+
 pub(crate) fn made_here(key: &Hash, d: &baremetal_backend::resources::RenderPipelineDesc<'_>) {
     if threads() > 0 {
         memo().remove(key);

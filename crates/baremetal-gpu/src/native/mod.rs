@@ -52,11 +52,13 @@ pub(crate) mod compute_warm;
 pub mod boot_warm;
 pub(crate) mod follow;
 pub(crate) mod runs_idle;
-// The pool trace's format and its replay; tools/pool-replay builds them on any host.
-#[cfg(test)]
+// The pool trace's format and its replay; tools/pool-replay builds them on any host. The
+// recorder (`BAREMETAL_POOL_TRACE`): what it writes, and the host's side.
 pub(crate) mod pool_trace;
 #[cfg(test)]
 mod pool_replay;
+pub(crate) mod pool_trace_rec;
+pub(crate) mod pool_trace_sink;
 pub(crate) mod use_marks;
 pub(crate) mod write_guard;
 mod fast_trace;

@@ -53,6 +53,8 @@ pub mod render_record;
 pub mod title_wait;
 #[cfg(target_vendor = "apple")]
 mod render_warm;
+#[cfg(target_vendor = "apple")]
+pub use render_warm::held as render_warm_held;
 mod split_trace;
 // The test files name this crate as cargo's test executables do.
 #[cfg(all(target_vendor = "apple", feature = "selftest"))]

@@ -5255,6 +5255,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn keep_to_budget(&mut self) {
         self.trace_memory();
         self.budget.serial += 1;
+        super::pool_trace_sink::textures(self.budget.live, self.budget_counted());
         if !self.pending_epochs.is_empty() {
             self.retire_gpu_epochs();
         }

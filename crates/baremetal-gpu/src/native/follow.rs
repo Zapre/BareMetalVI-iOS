@@ -55,9 +55,20 @@ pub(crate) struct FollowOpts {
     /// changed).
     pub recut: bool,
     /// The longest a run made may be, below the pool's own ([`regions::LONGEST`],
-    /// [`regions::LONGEST_PAGED`]): a replay's "smaller runs" (Metal wires a buffer whole once work
-    /// uses it). `None` on the phone.
+    /// [`regions::LONGEST_PAGED`]): smaller runs, since Metal wires a buffer whole once work uses
+    /// it. It shortens root views' runs too ([`Regions::reach`]). On the phone
+    /// `BAREMETAL_POOL_RUNS_LONGEST_MB` ([`longest_cap`]).
     pub longest_cap: Option<u64>,
+}
+
+/// `BAREMETAL_POOL_RUNS_LONGEST_MB=<MiB>`: the cap on a run's length the phone runs with
+/// ([`FollowOpts::longest_cap`]); unset, 0 or not a number: none.
+pub(crate) fn longest_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mib = baremetal_core::switches::POOL_RUNS_LONGEST_MB.value().trim().parse::<u64>().ok();
+        mib.filter(|&m| m > 0).map(|m| m << 20)
+    })
 }
 
 /// One follow of every pool: the idle policy is told the frame, first binds and mapping changes,

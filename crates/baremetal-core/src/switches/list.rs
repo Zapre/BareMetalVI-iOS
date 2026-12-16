@@ -450,6 +450,10 @@ super::switches! {
         "With POOL_RUNS_IDLE_LOADING: every page's run is made again for the world's first frame (past the working set at p3977)";
     POOL_RUNS_IDLE_STREAM_ONLY: Bool = "off", Gpu, Experimental, Number,
         "With POOL_RUNS_IDLE=<frames>: only the stream pool's idle runs go (what the GPU only reads), no other pool's";
+    POOL_RUNS_LONGEST_MB: Int = "unset", Gpu, Experimental, Value,
+        "MiB a run of pool pages may be at most, below the pool's own: a used run is wired whole; unset or 0: none";
+    POOL_TRACE: String = "unset", Gpu, Diagnostic, Value,
+        "File the pool runs' policy inputs go to, for a replay on a PC; relative: under Documents (logs/pool)";
     POOL_RUNS_IDLE: String = "off", Gpu, Experimental, Value,
         "With POOL_PAIRS=pages, shaders mark the runs they reach: measure says how much; <frames> lets go runs unmarked that long";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,

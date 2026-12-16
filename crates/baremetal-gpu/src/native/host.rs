@@ -1936,6 +1936,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             c.heap.clone()
         };
+        for buf in &kept {
+            super::pool_trace_sink::released(super::pool_trace_sink::key_of(&**buf));
+        }
         // Immediately overwrite released pair slots with the null view on every heap that already
         // wrote pairs, so an idle heap (or one whose next shader lacks `memory`/`root_views`) does
         // not retain the released pool's buffer in its residency set across `let_go_of_pool`.
@@ -2371,7 +2374,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                     std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                     std::collections::hash_map::Entry::Vacant(e) => e
-                        .insert(Rc::new(self.wrap_pool((base + from) as *mut u8, piece)?))
+                        .insert(self.new_window((base + from) as *mut u8, piece, super::pool_trace::BufferKind::Run)?)
                         .clone(),
                 });
             }
@@ -2397,7 +2400,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                 std::collections::hash_map::Entry::Vacant(e) => e
-                    .insert(Rc::new(self.wrap_pool((base + from) as *mut u8, piece)?))
+                    .insert(self.new_window((base + from) as *mut u8, piece, super::pool_trace::BufferKind::Window)?)
                     .clone(),
             });
         }
@@ -2415,7 +2418,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.wrap_pool(base as *mut u8, len)?))
+                .insert(self.new_window(base as *mut u8, len, super::pool_trace::BufferKind::Pool)?)
                 .clone(),
         })
     }
@@ -5391,15 +5394,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 stream: baremetal_core::pool_runs::stream_pool().map(|s| s.pool),
                 keep_runs: self.keep_runs,
                 recut,
-                longest_cap: None,
+                longest_cap: super::follow::longest_cap(),
             };
-            super::follow::follow_pools(&mut idle, &mut runs, &inputs, &opts)
+            super::pool_trace_sink::follow_pools(&mut idle, &mut runs, inputs, &opts)
         };
         if !gone.is_empty() {
             let mut windows = self.windows.borrow_mut();
             for key in &gone {
                 // `BAREMETAL_POOL_RELEASE_GONE_RUNS`: the buffer is let go in steps (`gone_runs`).
-                if let Some(buf) = windows.remove(key) { self.gone_runs.borrow_mut().hold(key.0, buf); }
+                if let Some(buf) = windows.remove(key) {
+                    super::pool_trace_sink::released(super::pool_trace_sink::key_of(&*buf));
+                    self.gone_runs.borrow_mut().hold(key.0, buf);
+                }
             }
         }
         if recut {
@@ -5451,6 +5457,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn run_for(&self, regions: &RefCell<super::regions::Regions>, id: usize, base: usize, len: u64, at: u64, size: u64, root: bool) -> (u64, u64) {
         if let Some(run) = regions.borrow().held(id, at, size) {
             self.runs_idle.borrow_mut().asked(id, at, crate::frame::current());
+            super::pool_trace_sink::ask(id, at, size, root);
             return run;
         }
         let frame = crate::frame::current();
@@ -5460,6 +5467,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let run = if root { regions.borrow_mut().reach(id, len, at, size, frame) } else { regions.borrow_mut().hold(id, len, at, size, frame) };
         self.runs_idle.borrow_mut().asked(id, at, frame);
+        super::pool_trace_sink::ask(id, at, size, root);
         run
     }
 
@@ -5577,6 +5585,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let state = &mut *m;
         // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: the marks keep pages, and bring back idle ones.
         let mut idle = self.runs_idle.borrow_mut();
+        let mut traced = super::pool_trace_sink::marks();
         for entry in marked {
             let Some(address) = um::address_of(entry, &state.regions) else { continue };
             let Some((pool, ptr)) = self.memory.resolve(address, 1) else {
@@ -5588,8 +5597,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let in_stream = stream.is_some_and(|s| s.pool == pool.id);
             state.seen.note(address, run, in_stream, frame);
             idle.marked(pool.id, at, run.is_some(), frame);
+            if let Some(t) = traced.as_mut() {
+                t.push(super::pool_trace::Mark { pool: pool.id as u64, page: (at / super::regions::PAGE) as u32, held: run.is_some(), wrote: false });
+            }
         }
         idle.swept(frame);
+        super::pool_trace_sink::sweep(frame, traced, || {
+            (self.backend.allocated_bytes(), self.spans.borrow().keys().map(|&(_, size)| size as u64).sum())
+        });
         if um::due(frame, state.last_line, um::LINE_FRAMES, now, state.lined_at, um::LINE_STOOD) {
             idle.say(frame);
             (state.last_line, state.lined_at) = (frame, Some(now));
@@ -5651,7 +5666,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let buffer = if gone && n >= have {
                         null.buf.clone()
                     } else if gone {
-                        Rc::new(self.wrap_pool((key.base + from as usize) as *mut u8, size as usize)?)
+                        self.new_window((key.base + from as usize) as *mut u8, size as usize, super::pool_trace::BufferKind::Pair)?
                     } else {
                         self.pair_buffer(key.pool, key.base, key.len as usize, from as usize, size as usize)?
                     };
@@ -5739,6 +5754,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// A buffer over `len` bytes of a pool's memory at `ptr`, watched: the system layer gives
     /// pool pages back to the system (a hole in the pool's file), and not under a buffer the
     /// GPU may still keep in memory ([`super::give_back`]).
+    /// [`Self::wrap_pool`] as a buffer the host holds (a run's, a window's, a pool's): one a pool
+    /// trace counts (`pool_trace_sink`).
+    fn new_window(&self, ptr: *mut u8, len: usize, kind: super::pool_trace::BufferKind) -> Result<Rc<B::Buffer>, String> {
+        let buf = Rc::new(self.wrap_pool(ptr, len)?);
+        super::pool_trace_sink::made(super::pool_trace_sink::key_of(&*buf), kind, len as u64);
+        Ok(buf)
+    }
+
     fn wrap_pool(&self, ptr: *mut u8, len: usize) -> Result<B::Buffer, String> {
         let gone = super::give_back::watch(vec![(ptr as usize, len)]);
         self.backend.wrap_watched(baremetal_backend::backend::Wrap::Memory(ptr, len), gone).map(|(buffer, _)| buffer)
@@ -5756,7 +5779,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(match self.windows.borrow_mut().entry((id, from, size)) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.wrap_pool((base + from) as *mut u8, size)?))
+                .insert(self.new_window((base + from) as *mut u8, size, super::pool_trace::BufferKind::Run)?)
                 .clone(),
         })
     }
@@ -7431,6 +7454,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
         buffers.extend(slots.iter().filter_map(PrepSlot::extra_buffer));
+        super::pool_trace_sink::named(buffers.iter().map(|b| super::pool_trace_sink::key_of(*b)));
         // `BAREMETAL_POOL_RUNS_IDLE`: what this submission names, for the measure line.
         if super::options::memory_uses() {
             let bytes = super::use_marks::distinct_bytes(&buffers, |b| self.backend.buffer_len(b));
