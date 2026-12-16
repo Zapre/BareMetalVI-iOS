@@ -189,7 +189,12 @@ static QUEUE: crate::prewarm::Queue<Arc<Shader>> = crate::prewarm::Queue::new();
 #[cfg(target_vendor = "apple")]
 pub(crate) fn prewarm_next(shader: &Arc<Shader>) {
     shader.wanted.store(true, std::sync::atomic::Ordering::Relaxed);
-    QUEUE.push(shader.clone(), true);
+    // `BAREMETAL_PREWARM_YIELD`: before all the others, as said; else behind the first binds.
+    if baremetal_metal::title_wait::on() {
+        QUEUE.push_front(shader.clone());
+    } else {
+        QUEUE.push(shader.clone(), true);
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -213,14 +218,28 @@ fn prewarm(shader: &Arc<Shader>) {
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("shader-prewarm-{i}")).spawn(|| {
                 crate::prewarm::lower_priority();
+                let mut utility = false;
                 loop {
-                    let s = QUEUE.pop();
+                    let (s, bound_before) = QUEUE.pop_from();
+                    // `BAREMETAL_PREWARM_YIELD`: the shaders no earlier run bound are translated on
+                    // the efficiency cores (the utility class), the others as before.
+                    if baremetal_metal::title_wait::on() && utility == bound_before {
+                        utility = !bound_before;
+                        if utility {
+                            use baremetal_platform::thread as t;
+                            t::set_qos(t::QOS_CLASS_UTILITY, 0);
+                        } else {
+                            crate::prewarm::lower_priority();
+                        }
+                    }
                     let held = s.warm();
                     let dxil_mb = (DXIL.fetch_add(held, Relaxed) + held) >> 20;
                     let n = DONE.fetch_add(1, Relaxed) + 1;
                     if n.is_power_of_two() {
                         tracing::info!("shaders prewarmed n={n} pending={} dxil_mb={dxil_mb}", QUEUED.load(Relaxed).saturating_sub(n));
                     }
+                    // Not while a title thread waits on a translation or a compile.
+                    baremetal_metal::title_wait::give_way();
                 }
             });
         }

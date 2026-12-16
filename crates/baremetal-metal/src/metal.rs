@@ -915,6 +915,8 @@ pub struct RenderCompileWait {
 
 impl RenderCompileWait {
     pub fn wait(self) {
+        // `BAREMETAL_PREWARM_YIELD`: the background warm-ups give way meanwhile.
+        let _waiting = crate::title_wait::waiting();
         let left = self.budget.saturating_sub(self.started.elapsed());
         let done = self.done.done.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.done.ready.wait_timeout_while(done, left, |done| !*done);
@@ -1029,6 +1031,8 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
             (rx, done, wait)
         }
     };
+    // A lookup that waits for its compile is a title thread's wait (`crate::title_wait`).
+    let _waiting = (!wait.is_zero()).then(crate::title_wait::waiting);
     match rx.recv_timeout(wait) {
         Ok(made) => Ok(Some(made.0)),
         Err(RecvTimeoutError::Timeout) => {

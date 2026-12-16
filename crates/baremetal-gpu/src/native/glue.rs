@@ -4611,7 +4611,10 @@ fn with_compute_dispatch(
         None
     }) {
         match cold {
-            ComputeCold::Translate(shader) => translate(kind, &shader),
+            ComputeCold::Translate(shader) => {
+                let _waiting = baremetal_metal::title_wait::waiting();
+                translate(kind, &shader)
+            }
             ComputeCold::Wait(wait) => {
                 let _timed = Timer::counted(Metric::PipeOfflock, Metric::PipeOfflocks);
                 wait.wait();

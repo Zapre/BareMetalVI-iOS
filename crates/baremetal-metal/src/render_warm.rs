@@ -176,6 +176,8 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
             why = "wired memory";
             break;
         }
+        // `BAREMETAL_PREWARM_YIELD`: not while a title thread waits.
+        crate::title_wait::give_way();
         let Some(&(key, desc)) = records.get(shared.next.fetch_add(1, Relaxed)) else { break };
         match warm_one(compiler, &shared.dxil_dir, &key, desc) {
             Some(made) if !STOPPED.load(Relaxed) => {

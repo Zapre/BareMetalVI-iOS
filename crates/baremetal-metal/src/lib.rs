@@ -50,6 +50,7 @@ mod fill_order;
 mod stalled;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod render_record;
+pub mod title_wait;
 #[cfg(target_vendor = "apple")]
 mod render_warm;
 mod split_trace;

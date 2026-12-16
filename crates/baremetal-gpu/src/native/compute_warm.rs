@@ -35,6 +35,13 @@ pub(crate) fn order(first: &str, kept: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `files` with those `cached` says are translated already first, each part in its order.
+pub(crate) fn cached_first(files: Vec<PathBuf>, cached: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let (mut now, later): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|f| cached(f));
+    now.extend(later);
+    now
+}
+
 /// Starts the warm-up once, on iOS, unless switched off.
 #[cfg(target_vendor = "apple")]
 pub(crate) fn start() {
@@ -74,10 +81,19 @@ fn run() {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
     let files = order(&first, &super::shaders::kept());
+    // `BAREMETAL_PREWARM_YIELD`: the shaders translated already first, the others after, by
+    // when the prewarm pool has translated them too, so that this thread does not translate a
+    // shader the pool is translating as well.
+    let files = if baremetal_metal::title_wait::on() {
+        cached_first(files, |f| super::shaders::read_kept(f).is_some_and(|c| super::shaders::cached(&c)))
+    } else {
+        files
+    };
     let started = std::time::Instant::now();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
     let (mut made, mut failed, mut other) = (0usize, 0usize, 0usize);
     for file in &files {
+        baremetal_metal::title_wait::give_way();
         match warm_one(&warmer, file) {
             Some(Ok(())) => made += 1,
             Some(Err(_)) => failed += 1,
@@ -116,6 +132,13 @@ fn warm_one(warmer: &baremetal_metal::metal::ComputeWarmer, file: &Path) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translated_shaders_are_warmed_first_each_part_in_order() {
+        let files: Vec<PathBuf> = ["a", "b", "c", "d"].iter().map(PathBuf::from).collect();
+        let got = cached_first(files, |p| p == Path::new("b") || p == Path::new("d"));
+        assert_eq!(got, ["b", "d", "a", "c"].iter().map(PathBuf::from).collect::<Vec<_>>());
+    }
 
     #[test]
     fn the_containers_go_in_first_bind_order_once_each() {

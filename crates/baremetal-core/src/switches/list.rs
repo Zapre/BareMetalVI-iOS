@@ -85,6 +85,8 @@ super::switches! {
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
+    PREWARM_YIELD: Bool = "off", Gpu, Experimental, Number,
+        "Background shader warm-ups pause while a title thread waits on a translation or a pipeline compile";
     SETTINGS_BINARY: String = "unset", App, Stable, Value,
         "Set by run-native.sh: the binary the in-game Settings window applies a new name or icon to";
     SETTINGS_HUD_PATH: String = "unset", App, Stable, Value,

@@ -115,12 +115,29 @@ impl<T> Queue<T> {
         self.ready.notify_one();
     }
 
+    /// Puts `item` before every other: a shader a pipeline that was put off waits for.
+    pub(crate) fn push_front(&self, item: T) {
+        let mut l = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        l.0.push_front(item);
+        self.ready.notify_one();
+    }
+
     /// The next shader, waiting for one.
+    #[cfg(test)]
     pub(crate) fn pop(&self) -> T {
+        self.pop_from().0
+    }
+
+    /// The next shader, waiting for one, and whether it is one earlier runs bound (or a pipeline
+    /// waits for).
+    pub(crate) fn pop_from(&self) -> (T, bool) {
         let mut l = self.lists.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(item) = l.0.pop_front().or_else(|| l.1.pop_front()) {
-                return item;
+            if let Some(item) = l.0.pop_front() {
+                return (item, true);
+            }
+            if let Some(item) = l.1.pop_front() {
+                return (item, false);
             }
             l = self.ready.wait(l).unwrap_or_else(|e| e.into_inner());
         }
@@ -287,6 +304,17 @@ mod tests {
                 ("00000000000000cc".to_string(), None),
             ]
         );
+    }
+
+    #[test]
+    fn a_shader_a_pipeline_waits_for_goes_before_all_and_pops_say_their_list() {
+        let q = Queue::new();
+        q.push("a", false);
+        q.push("b", true);
+        q.push_front("waited for");
+        assert_eq!(q.pop_from(), ("waited for", true));
+        assert_eq!(q.pop_from(), ("b", true));
+        assert_eq!(q.pop_from(), ("a", false));
     }
 
     #[test]
