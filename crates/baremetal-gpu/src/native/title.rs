@@ -444,6 +444,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) trimmed: HashSet<usize>,
     pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
+    /// Textures named for the first time so far, and that count when the trimmed textures were
+    /// last gone through (`textures::tops`).
+    pub(super) named_firsts: u64,
+    pub(super) trimmed_named: u64,
     /// Textures heap entries show that the budget made again as their mip tails (`shrink.rs`).
     pub(super) shrunk: HashSet<usize>,
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
@@ -632,6 +636,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
+            named_firsts: 0,
+            trimmed_named: 0,
             shrunk: Default::default(),
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             gpu_epoch: 0,
@@ -1067,6 +1073,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch,
             queue_fences,
             pending_epochs,
+            named_firsts,
             ..
         } = self;
         let memory = host.memory();
@@ -1127,7 +1134,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 },
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            let track_epochs = *cold_heap_evict && budget.limit > 0;
+            let track_epochs = super::textures::tops::epochs_tracked(budget.limit, *cold_heap_evict, super::textures::tops::on());
             let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
             let ours = back.next(host, queue);
             let epoch_sig = if track_epochs {
@@ -1160,6 +1167,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                             let owner = copies_of.get(&key).map_or(key, |&(o, _)| o);
                             if let Some(t) = textures.get_mut(&owner) {
                                 t.used = serial;
+                                *named_firsts += u64::from(t.last_named_epoch == 0);
                                 t.last_named_epoch = epoch;
                             }
                         }

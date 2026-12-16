@@ -3014,7 +3014,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let owner = self.owner_of(key);
             let owner = self.sharing_object(owner).unwrap_or(owner);
             let stamp = self.sync_serial.saturating_add(1);
-            self.heap_read.insert(owner, stamp);
+            self.named_firsts += u64::from(self.heap_read.insert(owner, stamp).is_none());
             self.heap_read.insert(key, stamp);
             // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
             self.restore_shrunk(owner);

@@ -56,6 +56,7 @@ mod pressure;
 pub(super) mod names;
 mod shrink;
 mod pool_pages;
+pub(super) mod tops;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -3601,16 +3602,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let pools = self.host.memory();
         let pool_gen = pools.generation();
         if self.trimmed_queue.is_empty() {
-            if pool_gen == self.trimmed_pool_gen {
+            if !tops::round_due(pool_gen, self.trimmed_pool_gen, self.named_firsts, self.trimmed_named) {
                 return;
             }
             self.trimmed_pool_gen = pool_gen;
+            self.trimmed_named = self.named_firsts;
             self.trimmed_queue = self.trimmed.iter().copied().collect();
         }
+        let tops_when_named = tops::on();
         let keys = self
             .trimmed_queue
             .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
         for key in keys {
+            // `BAREMETAL_TEXTURE_TOPS_WHEN_NAMED=1`: not before work names it (`tops`).
+            if self.textures.get(&key).is_some_and(|t| tops::waits(tops_when_named, t.last_named_epoch, self.heap_read_lately(key), self.is_named(key))) {
+                continue;
+            }
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
                 let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
                 (d < t.dropped)
