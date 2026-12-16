@@ -45,9 +45,9 @@ pub(crate) struct Recorder<W: Write> {
     ids: HashMap<usize, (u64, BufferKind, u64)>,
     /// Buffers the host let go of whose last reference has not gone yet, by the same key.
     released: HashMap<usize, (u64, BufferKind, u64)>,
-    /// Each heap entry's last view written (title address, pool range, length, writable): an
+    /// Each heap entry's last view written (title address, pool range, length, writable, buffer): an
     /// entry mirrored again over the same is not written again.
-    views: HashMap<u64, (u64, usize, u64, u64, bool)>,
+    views: HashMap<u64, SeenView>,
     used: HashSet<usize>,
     next_id: u64,
 }
@@ -201,13 +201,23 @@ impl<W: Write> Recorder<W> {
     }
 
     /// Heap entry `entry` (its descriptor's address) got a view over `[offset, +len)` of `pool`, named
-    /// at `title_at`; `again`: the entry had a view before.
+    /// at `title_at`, over `buffer`; `again`: the entry had a view before.
     #[allow(clippy::too_many_arguments)]
-    pub fn view(&mut self, frame: u64, entry: u64, title_at: u64, (pool, offset): (usize, u64), len: u64, writable: bool, again: bool) {
-        if self.views.insert(entry, (title_at, pool, offset, len, writable)) == Some((title_at, pool, offset, len, writable)) {
+    pub fn view(&mut self, frame: u64, entry: u64, title_at: u64, (pool, offset): (usize, u64), len: u64, writable: bool, again: bool, buffer: ViewBuffer) {
+        let buffer = match buffer {
+            ViewBuffer::Key(key) => self.ids.get(&key).map(|&(id, _, _)| id),
+            ViewBuffer::Id(id) => id,
+        };
+        let seen = (title_at, pool, offset, len, writable, buffer);
+        if self.views.insert(entry, seen) == Some(seen) {
             return;
         }
-        self.put(&Record::View { frame, entry, title_at, pool: pool as u64, offset, len, writable, again, buffer: None });
+        self.put(&Record::View { frame, entry, title_at, pool: pool as u64, offset, len, writable, again, buffer });
+    }
+
+    /// The buffer (its id) heap entry `entry`'s last view written is over, if one was written.
+    pub fn entry_buffer(&self, entry: u64) -> Option<u64> {
+        self.views.get(&entry).and_then(|v| v.5)
     }
 
     /// The host (or the GPU, as the host knows) wrote `[title_at, +len)` through `[offset, +len)` of `pool`.
@@ -255,6 +265,17 @@ impl<W: Write> Recorder<W> {
     }
 }
 
+/// A view as last written for an entry: title address, pool, offset, length, writable, buffer.
+type SeenView = (u64, usize, u64, u64, bool, Option<u64>);
+
+/// The buffer a view is over: the host's key for it (the recorder knows its id while it is made and
+/// not let go), or an id already known (`None`: none, or not one the trace has).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ViewBuffer {
+    Key(usize),
+    Id(Option<u64>),
+}
+
 /// A buffer's id in the trace: its pool in the top 8 bits, the page it starts at in the pool in
 /// the next 24, a count of the buffers made so far in the low 32 (two buffers may start at one
 /// page). With its record's bytes, where it lies: the runs' overlaps are read off the trace.
@@ -300,8 +321,9 @@ mod tests {
         r.named(13, [0xA0]);
         r.ask(13, 3, 2 * PAGE, 4096, true, None);
         r.map(14, 0x78_0000_0000, 4 * PAGE, (Some(3), 2 * PAGE), true);
-        r.view(14, 0x1_0000_0020, 0x78_0000_0100, (3, 2 * PAGE + 0x100), 0x80, true, false);
-        r.view(15, 0x1_0000_0020, 0x78_0000_0100, (3, 2 * PAGE + 0x100), 0x80, true, true);
+        r.view(14, 0x1_0000_0020, 0x78_0000_0100, (3, 2 * PAGE + 0x100), 0x80, true, false, ViewBuffer::Key(0xA0));
+        r.view(15, 0x1_0000_0020, 0x78_0000_0100, (3, 2 * PAGE + 0x100), 0x80, true, true, ViewBuffer::Id(Some(ID)));
+        assert_eq!(r.entry_buffer(0x1_0000_0020), Some(ID));
         r.write(15, 0x78_0000_0200, 64, (3, 2 * PAGE + 0x200), WriteSource::CopyBack);
         r.unmap(15, 0x78_0000_0000, 4 * PAGE);
         r.sweep(16, vec![Mark { pool: 3, page: 2, held: true, wrote: false }]);
@@ -327,7 +349,7 @@ mod tests {
                 Record::Buffer { frame: 12, event: BufferEvent::FirstUsed, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
                 Record::Ask { frame: 13, pool: 3, at: 2 * PAGE, size: 4096, root: true, title_at: None },
                 Record::Map { frame: 14, title_at: 0x78_0000_0000, len: 4 * PAGE, pool: Some(3), offset: 2 * PAGE, gpu: true },
-                Record::View { frame: 14, entry: 0x1_0000_0020, title_at: 0x78_0000_0100, pool: 3, offset: 2 * PAGE + 0x100, len: 0x80, writable: true, again: false, buffer: None },
+                Record::View { frame: 14, entry: 0x1_0000_0020, title_at: 0x78_0000_0100, pool: 3, offset: 2 * PAGE + 0x100, len: 0x80, writable: true, again: false, buffer: Some(ID) },
                 Record::Write { frame: 15, title_at: 0x78_0000_0200, len: 64, pool: 3, offset: 2 * PAGE + 0x200, source: WriteSource::CopyBack },
                 Record::Unmap { frame: 15, title_at: 0x78_0000_0000, len: 4 * PAGE },
                 Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 2, held: true, wrote: false }] },

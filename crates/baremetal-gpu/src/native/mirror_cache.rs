@@ -125,6 +125,8 @@ pub(super) struct CachedMirror<E> {
     pending: (bool, bool),
     span: Option<SpanRef>,
     title: Option<super::super::list::TitleView>,
+    /// The pool trace's buffer for the view (`BAREMETAL_POOL_TRACE`; the descriptor does not say).
+    traced_buffer: Option<u64>,
     image: Option<usize>,
     twin_uav: Option<usize>,
     twin_srv: Option<usize>,
@@ -276,7 +278,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if let Some(title) = c.title {
             let again = heap.title_views.borrow_mut().insert(index, title).is_some();
-            self.trace_view(heap, index, title.0, title.1, again);
+            self.trace_view(heap, index, title.0, title.1, again, crate::native::pool_trace_rec::ViewBuffer::Id(c.traced_buffer));
         } else {
             let mut title = heap.title_views.borrow_mut();
             if !title.is_empty() { title.remove(&index); }
@@ -311,6 +313,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pending: (pending.contains(index), pending.is_explicit(index)),
             span: heap.spanned.borrow().get(&index).copied(),
             title: heap.title_views.borrow().get(&index).copied(),
+            traced_buffer: self.traced_entry_buffer(heap, index),
             image: heap.shown(index),
             twin_uav: heap.twin_uavs.borrow().get(&index).copied(),
             twin_srv: heap.twin_srvs.borrow().get(&index).copied(),

@@ -6,18 +6,30 @@
 
 use super::*;
 use crate::native::pool_trace::WriteSource;
+use crate::native::pool_trace_rec::ViewBuffer;
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    /// Entry `index` of `heap` now shows a view of title memory `[addr, +len)`; `again`: it showed
-    /// one before.
-    pub(super) fn trace_view(&self, heap: &NativeHeap<B>, index: usize, addr: u64, len: u64, again: bool) {
+    /// Entry `index` of `heap` now shows a view of title memory `[addr, +len)` over `buffer`; `again`:
+    /// it showed one before.
+    pub(super) fn trace_view(&self, heap: &NativeHeap<B>, index: usize, addr: u64, len: u64, again: bool, buffer: ViewBuffer) {
         if !crate::native::pool_trace_sink::on() {
             return;
         }
         let Some(at) = self.title_pool_at(addr) else { return };
         let writable = crate::native::stale_views::storable_or_unknown(heap.start, heap.kind, index);
         let entry = heap.start + index as u64 * Self::step(heap.kind);
-        crate::native::pool_trace_sink::view(entry, addr, at, len, writable, again);
+        crate::native::pool_trace_sink::view(entry, addr, at, len, writable, again, buffer);
+    }
+
+    /// The buffer key a view over `buffer` goes by in the trace.
+    pub(super) fn traced_buffer(buffer: &B::Buffer) -> ViewBuffer {
+        ViewBuffer::Key(crate::native::pool_trace_sink::key_of(buffer))
+    }
+
+    /// The trace's buffer for entry `index` of `heap` as its last view written, for a mirror kept to
+    /// be used again (its descriptor does not say).
+    pub(super) fn traced_entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<u64> {
+        crate::native::pool_trace_sink::entry_buffer(heap.start + index as u64 * Self::step(heap.kind))
     }
 
     /// Entry `index` of `heap` now shows title memory `[addr, +len)` through a span buffer of its own
@@ -29,7 +41,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let writable = crate::native::stale_views::storable_or_unknown(heap.start, heap.kind, index);
         let entry = heap.start + index as u64 * Self::step(heap.kind);
-        crate::native::pool_trace_sink::view(entry, addr, (usize::MAX, 0), len, writable, again);
+        crate::native::pool_trace_sink::view(entry, addr, (usize::MAX, 0), len, writable, again, ViewBuffer::Id(None));
     }
 
     /// The host wrote `[addr, +len)` of title memory itself (`source`). With

@@ -3852,7 +3852,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match sig {
                     Some(sig) => {
                         let again = heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig))).is_some();
-                        self.trace_view(heap, index, addr, u64::from(size), again);
+                        self.trace_view(heap, index, addr, u64::from(size), again, Self::traced_buffer(&buf));
                     }
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
@@ -4119,7 +4119,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         });
                         if let Some(sig) = sig {
                             let again = heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig))).is_some();
-                            self.trace_view(heap, index, addr, u64::from(size), again);
+                            self.trace_view(heap, index, addr, u64::from(size), again, Self::traced_buffer(&buf));
                         } else {
                             heap.title_views.borrow_mut().remove(&index);
                         }

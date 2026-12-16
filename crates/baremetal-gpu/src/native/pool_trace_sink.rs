@@ -6,7 +6,7 @@
 
 use super::follow::{self, FollowInputs, FollowOpts};
 use super::pool_trace::{BufferKind, Header, Mark, Sample, WriteSource};
-use super::pool_trace_rec::Recorder;
+use super::pool_trace_rec::{Recorder, ViewBuffer};
 use super::regions::Regions;
 use super::runs_idle::RunsIdle;
 use std::cell::{Cell, RefCell};
@@ -266,11 +266,22 @@ pub(crate) fn unmap(title_at: u64, len: u64) {
 }
 
 /// Heap entry `entry` (its descriptor's address) got a view over `[offset, +len)` of `pool`, named
-/// at `title_at`; `again`: the entry had a view before.
-pub(crate) fn view(entry: u64, title_at: u64, (pool, offset): (usize, u64), len: u64, writable: bool, again: bool) {
+/// at `title_at`, over `buffer`; `again`: the entry had a view before.
+pub(crate) fn view(entry: u64, title_at: u64, (pool, offset): (usize, u64), len: u64, writable: bool, again: bool, buffer: ViewBuffer) {
     if on() {
-        with(|r| r.view(crate::frame::current(), entry, title_at, (pool, offset), len, writable, again));
+        with(|r| r.view(crate::frame::current(), entry, title_at, (pool, offset), len, writable, again, buffer));
     }
+}
+
+/// The buffer (its id) heap entry `entry`'s last view written is over: for a mirror kept to be used
+/// again (`mirror_cache`), whose own descriptor does not say.
+pub(crate) fn entry_buffer(entry: u64) -> Option<u64> {
+    if !on() {
+        return None;
+    }
+    let mut found = None;
+    with(|r| found = r.entry_buffer(entry));
+    found
 }
 
 /// The host wrote `[title_at, +len)` of title memory through `[offset, +len)` of `pool`.
