@@ -24,7 +24,13 @@
 //!   wired memory, the footprint, Metal's allocation, texture copies, spans and the render warm-up's
 //!   pipelines, for the wired estimate's terms.
 //!
-//! Nothing of the title's memory goes in: page numbers, sizes and frames only.
+//! * Version 5, for writes into memory the title has since reused: [`Record::Map`] and
+//!   [`Record::Unmap`] (the title's mappings over pool memory), [`Record::View`] (a heap entry's view
+//!   over a pool range, made or mirrored again), [`Record::Write`] (a write the host or the GPU made
+//!   into title memory: a texture copy back, a fill), and the title address of a command's range on
+//!   [`Record::Ask`].
+//!
+//! Nothing of the title's memory goes in: addresses, page numbers, sizes and frames only.
 
 // The reader and the page-set helpers are for the replay (tests, tools/pool-replay); the phone
 // only writes.
@@ -33,7 +39,7 @@
 use std::io::{self, Read, Write};
 
 pub(crate) const MAGIC: [u8; 4] = *b"BMPT";
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 
 /// A set of pages (or chunks) as runs `(first, count)`, in order.
 pub(crate) type Runs = Vec<(u32, u32)>;
@@ -195,6 +201,46 @@ pub(crate) enum Record {
         at: u64,
         size: u64,
         root: bool,
+        /// The title address the range was named at (version 5).
+        title_at: Option<u64>,
+    },
+    /// The title mapped `[title_at, title_at + len)` over `pool` from byte `offset` (`pool` None: not
+    /// over a pool), for the GPU (`gpu`) or for the CPU only.
+    Map {
+        frame: u64,
+        title_at: u64,
+        len: u64,
+        pool: Option<u64>,
+        offset: u64,
+        gpu: bool,
+    },
+    /// The title unmapped `[title_at, title_at + len)`.
+    Unmap {
+        frame: u64,
+        title_at: u64,
+        len: u64,
+    },
+    /// Heap entry `entry` got a view over `[offset, offset + len)` of `pool`, which the title named at
+    /// `title_at`; `again`: mirrored again over what is there now (release, a change of pages).
+    View {
+        frame: u64,
+        entry: u64,
+        title_at: u64,
+        pool: u64,
+        offset: u64,
+        len: u64,
+        writable: bool,
+        again: bool,
+    },
+    /// The host or the GPU wrote `[title_at, title_at + len)` of title memory, through
+    /// `[offset, offset + len)` of `pool`.
+    Write {
+        frame: u64,
+        title_at: u64,
+        len: u64,
+        pool: u64,
+        offset: u64,
+        source: WriteSource,
     },
     Buffer {
         frame: u64,
@@ -207,6 +253,38 @@ pub(crate) enum Record {
         frame: u64,
         sample: Sample,
     },
+}
+
+/// Who made a [`Record::Write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteSource {
+    /// A texture copied back into title memory.
+    CopyBack,
+    /// A fill or clear the host made.
+    Fill,
+    /// A store of the GPU's the host knows of (a resolve, a copy into a buffer).
+    Gpu,
+    Other,
+}
+
+impl WriteSource {
+    fn code(self) -> u8 {
+        match self {
+            WriteSource::CopyBack => 0,
+            WriteSource::Fill => 1,
+            WriteSource::Gpu => 2,
+            WriteSource::Other => 3,
+        }
+    }
+
+    fn of(code: u8) -> WriteSource {
+        match code {
+            0 => WriteSource::CopyBack,
+            1 => WriteSource::Fill,
+            2 => WriteSource::Gpu,
+            _ => WriteSource::Other,
+        }
+    }
 }
 
 /// A buffer id's pool and first page (the recorder's ids since 422539f6).
@@ -367,13 +445,48 @@ impl<W: Write> Writer<W> {
                 }
                 2
             }
-            Record::Ask { frame, pool, at, size, root } => {
+            Record::Ask { frame, pool, at, size, root, title_at } => {
                 o.u64(*frame);
                 o.u64(*pool);
                 o.u64(*at);
                 o.u64(*size);
                 o.u8(u8::from(*root));
+                o.u64(title_at.unwrap_or(u64::MAX));
                 3
+            }
+            Record::Map { frame, title_at, len, pool, offset, gpu } => {
+                o.u64(*frame);
+                o.u64(*title_at);
+                o.u64(*len);
+                o.u64(pool.unwrap_or(u64::MAX));
+                o.u64(*offset);
+                o.u8(u8::from(*gpu));
+                7
+            }
+            Record::Unmap { frame, title_at, len } => {
+                o.u64(*frame);
+                o.u64(*title_at);
+                o.u64(*len);
+                8
+            }
+            Record::View { frame, entry, title_at, pool, offset, len, writable, again } => {
+                o.u64(*frame);
+                o.u64(*entry);
+                o.u64(*title_at);
+                o.u64(*pool);
+                o.u64(*offset);
+                o.u64(*len);
+                o.u8(u8::from(*writable) | u8::from(*again) << 1);
+                9
+            }
+            Record::Write { frame, title_at, len, pool, offset, source } => {
+                o.u64(*frame);
+                o.u64(*title_at);
+                o.u64(*len);
+                o.u64(*pool);
+                o.u64(*offset);
+                o.u8(source.code());
+                10
             }
             Record::Buffer { frame, event, kind, id, bytes } => {
                 o.u64(*frame);
@@ -426,7 +539,8 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
     }
     let mut i = In { bytes: &bytes, at: 4 };
     let version = i.u32()?;
-    // Version 3 is version 4 with a sample of 8 fields (no release figures).
+    // Version 3 is version 4 with a sample of 8 fields (no release figures); version 4 is version 5
+    // without a title address on Ask.
     if !(3..=VERSION).contains(&version) {
         return Err(bad(&format!("version {version}, this reads 3 to {VERSION}")));
     }
@@ -474,7 +588,26 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
                     .collect::<io::Result<Vec<_>>>()?;
                 Record::Sweep { frame, marks }
             }
-            3 => Record::Ask { frame: b.u64()?, pool: b.u64()?, at: b.u64()?, size: b.u64()?, root: b.u8()? != 0 },
+            3 => {
+                let (frame, pool, at, size, root) = (b.u64()?, b.u64()?, b.u64()?, b.u64()?, b.u8()? != 0);
+                let title_at = if version >= 5 { Some(b.u64()?).filter(|&a| a != u64::MAX) } else { None };
+                Record::Ask { frame, pool, at, size, root, title_at }
+            }
+            7 => {
+                let (frame, title_at, len) = (b.u64()?, b.u64()?, b.u64()?);
+                let pool = Some(b.u64()?).filter(|&p| p != u64::MAX);
+                Record::Map { frame, title_at, len, pool, offset: b.u64()?, gpu: b.u8()? != 0 }
+            }
+            8 => Record::Unmap { frame: b.u64()?, title_at: b.u64()?, len: b.u64()? },
+            9 => {
+                let (frame, entry, title_at, pool, offset, len) = (b.u64()?, b.u64()?, b.u64()?, b.u64()?, b.u64()?, b.u64()?);
+                let flags = b.u8()?;
+                Record::View { frame, entry, title_at, pool, offset, len, writable: flags & 1 != 0, again: flags & 2 != 0 }
+            }
+            10 => {
+                let (frame, title_at, len, pool, offset) = (b.u64()?, b.u64()?, b.u64()?, b.u64()?, b.u64()?);
+                Record::Write { frame, title_at, len, pool, offset, source: WriteSource::of(b.u8()?) }
+            }
             4 => {
                 let frame = b.u64()?;
                 let event = match b.u8()? {
@@ -536,7 +669,13 @@ mod tests {
             Record::Follow { frame: 11, counted: 2, first_bound: 900, generation: 7, mapped: None, pools: vec![] },
             Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 9, held: true, wrote: true }] },
             Record::Sweep { frame: 24, marks: vec![] },
-            Record::Ask { frame: 17, pool: 3, at: 0x1_0008, size: 64, root: false },
+            Record::Ask { frame: 17, pool: 3, at: 0x1_0008, size: 64, root: false, title_at: Some(0x7000_1008) },
+            Record::Ask { frame: 17, pool: 3, at: 0x2_0000, size: 64, root: true, title_at: None },
+            Record::Map { frame: 17, title_at: 0x7000_0000, len: 0x10_0000, pool: Some(3), offset: 0, gpu: true },
+            Record::Map { frame: 17, title_at: 0x7100_0000, len: 0x1_0000, pool: None, offset: 0, gpu: false },
+            Record::Unmap { frame: 18, title_at: 0x7000_0000, len: 0x1_0000 },
+            Record::View { frame: 18, entry: 77, title_at: 0x7000_2000, pool: 3, offset: 0x2000, len: 0x100, writable: true, again: false },
+            Record::Write { frame: 18, title_at: 0x7000_3000, len: 0x400, pool: 3, offset: 0x3000, source: WriteSource::CopyBack },
             Record::Buffer { frame: 18, event: BufferEvent::FirstUsed, kind: BufferKind::Window, id: 5, bytes: 1 << 20 },
             Record::Buffer { frame: 18, event: BufferEvent::Released, kind: BufferKind::Pair, id: 6, bytes: 1 << 16 },
             Record::Buffer { frame: 19, event: BufferEvent::Freed, kind: BufferKind::Pair, id: 6, bytes: 1 << 16 },

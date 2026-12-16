@@ -6,7 +6,7 @@ from the crate's sources with `#[path]`. `baremetal-gpu`'s own tests do not buil
 format is in `crates/baremetal-gpu/src/native/pool_trace.rs`; the replay and what it reports are in
 `pool_replay.rs` beside it.
 
-    cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [--rows] [--calibrate] [--stream <pool id>] [<policy> ...]
+    cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [--rows] [--calibrate] [--stale] [--stream <pool id>] [<policy> ...]
     cargo test --release --manifest-path tools/pool-replay/Cargo.toml
 
 A policy is `name:key=value,...`:
@@ -43,5 +43,9 @@ misses and reports the frame of the first.
 with the sample's other terms (spans, texture copies, the render warm-up's pipelines waiting).
 `--stream <id>` names the stream pool when the recorder opened before the stream pool was known: the
 log line of the open names it.
+
+`--stale` reads a version-5 trace's mappings, views and writes and names the writes into memory the title had
+moved: a write, a command's range or a writable view whose title address no longer lies over the pool range it
+went to (the title unmapped it or mapped it over other memory). It does not depend on the policy.
 
 A trace is game-derived data. Keep it outside the repository.

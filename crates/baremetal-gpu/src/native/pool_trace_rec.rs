@@ -183,7 +183,7 @@ impl<W: Write> Recorder<W> {
 
     /// A range a command named (`run_for`), once its run was found or made.
     pub fn ask(&mut self, frame: u64, pool: usize, at: u64, size: u64, root: bool) {
-        self.put(&Record::Ask { frame, pool: pool as u64, at, size, root });
+        self.put(&Record::Ask { frame, pool: pool as u64, at, size, root, title_at: None });
     }
 
     /// A buffer over pool memory was made at byte `at` of pool `pool`; `key` is the host's for it
@@ -291,7 +291,7 @@ mod tests {
                 Record::Follow { frame: 12, counted: 1, first_bound: 24, generation: 7, mapped: Some(vec![(3, 0, PAGE)]), pools: vec![pool] },
                 Record::Buffer { frame: 12, event: BufferEvent::Made, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
                 Record::Buffer { frame: 12, event: BufferEvent::FirstUsed, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
-                Record::Ask { frame: 13, pool: 3, at: 2 * PAGE, size: 4096, root: true },
+                Record::Ask { frame: 13, pool: 3, at: 2 * PAGE, size: 4096, root: true, title_at: None },
                 Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 2, held: true, wrote: false }] },
                 Record::Frame { frame: 16, sample: Sample::wired(6100) },
                 Record::Buffer { frame: 17, event: BufferEvent::Released, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },

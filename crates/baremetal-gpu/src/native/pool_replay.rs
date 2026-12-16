@@ -35,10 +35,10 @@
 //! never a violation.
 
 use super::follow::{FollowInputs, FollowOpts, PoolIn, follow_pools};
-use super::pool_trace::{BufferEvent, BufferKind, Header, Mark, PoolSeen, Record, Sample, bits_of_runs, id_place};
+use super::pool_trace::{BufferEvent, BufferKind, Header, Mark, PoolSeen, Record, Sample, WriteSource, bits_of_runs, id_place};
 use super::regions::{PAGE, Regions, bit};
 use super::runs_idle::RunsIdle;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Wired memory the phone had besides the pool's buffers, in MiB (see the module's notes).
 pub(crate) const WIRED_BASE_MIB: u64 = 1268;
@@ -304,7 +304,7 @@ impl Replay {
                 }
             }
             Record::Sweep { frame, marks } => self.sweep(*frame, marks),
-            Record::Ask { frame, pool, at, size, root } => self.ask(*frame, *pool as usize, *at, *size, *root),
+            Record::Ask { frame, pool, at, size, root, .. } => self.ask(*frame, *pool as usize, *at, *size, *root),
             // The trace's runs and their pairs are its own policy's; the replay makes its own.
             Record::Buffer { kind: BufferKind::Run | BufferKind::Pair, .. } => {}
             Record::Buffer { frame, event, id, bytes, .. } => {
@@ -326,6 +326,8 @@ impl Replay {
                 self.frame = *frame;
                 self.row(*sample);
             }
+            // What the title maps and writes does not depend on the policy: `stale` reads them.
+            Record::Map { .. } | Record::Unmap { .. } | Record::View { .. } | Record::Write { .. } => {}
         }
     }
 
@@ -720,6 +722,150 @@ pub(crate) fn calibrate(records: &[Record]) -> String {
     out
 }
 
+/// The title's mappings over pool memory, as the trace's [`Record::Map`] and [`Record::Unmap`] say:
+/// by title address, `(end, pool, offset in it)` (`pool` None: not over a pool).
+#[derive(Default)]
+struct TitleMap(BTreeMap<u64, (u64, Option<u64>, u64)>);
+
+impl TitleMap {
+    /// Drops what lies in `[at, end)`, keeping the parts of mappings outside it.
+    fn cut(&mut self, at: u64, end: u64) {
+        let over: Vec<u64> = self.0.range(..end).filter(|(_, (e, _, _))| *e > at).map(|(&s, _)| s).collect();
+        for s in over {
+            let (e, pool, off) = self.0.remove(&s).unwrap();
+            if s < at {
+                self.0.insert(s, (at, pool, off));
+            }
+            if e > end {
+                self.0.insert(end, (e, pool, off + (end - s)));
+            }
+        }
+    }
+
+    fn map(&mut self, at: u64, len: u64, pool: Option<u64>, offset: u64) {
+        self.cut(at, at + len);
+        self.0.insert(at, (at + len, pool, offset));
+    }
+
+    /// The pool and offset title address `at` lies over now; `None`: not mapped.
+    fn resolve(&self, at: u64) -> Option<(Option<u64>, u64)> {
+        let (&s, &(e, pool, off)) = self.0.range(..=at).next_back()?;
+        (at < e).then_some((pool, off + (at - s)))
+    }
+
+    /// Whether `[at, at + len)` still lies over `[offset, offset + len)` of `pool`; else what its
+    /// first byte that does not lies over now.
+    fn check(&self, at: u64, len: u64, pool: u64, offset: u64) -> Result<(), String> {
+        let mut t = at;
+        let end = at + len.max(1);
+        while t < end {
+            let want = offset + (t - at);
+            match self.0.range(..=t).next_back().filter(|(_, (e, _, _))| t < *e) {
+                None => return Err(format!("{t:#x} is not mapped")),
+                Some((&s, &(e, p, off))) => {
+                    let now = off + (t - s);
+                    if p != Some(pool) || now != want {
+                        return Err(match p {
+                            Some(p) => format!("{t:#x} lies over pool {p} {now:#x}, not pool {pool} {want:#x}"),
+                            None => format!("{t:#x} lies over no pool now"),
+                        });
+                    }
+                    t = e;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes into memory the title has since reused, from a trace's version-5 records (`--stale`):
+/// a [`Record::Write`] or a command's range ([`Record::Ask`] with its title address) whose title
+/// address does not lie over the pool range it went to, when it was made (the title unmapped it or
+/// mapped it over other memory); and a writable view ([`Record::View`]) whose title range a mapping
+/// change moved off its pool range while the entry still had it (until the entry's next view). The
+/// first of each kind is named, with the frame. It does not depend on the pool runs' policy.
+pub(crate) fn stale(records: &[Record]) -> String {
+    use std::fmt::Write;
+    let mut map = TitleMap::default();
+    // Writable views by entry: (title address, pool, offset, length, the frame it became stale).
+    let mut views: HashMap<u64, (u64, u64, u64, u64, Option<u64>)> = HashMap::new();
+    let (mut maps, mut writes, mut asks, mut view_count) = (0u64, 0u64, 0u64, 0u64);
+    let mut stale_writes: HashMap<&'static str, u64> = HashMap::new();
+    let (mut stale_asks, mut stale_views) = (0u64, 0u64);
+    let (mut first_write, mut first_ask, mut first_view) = (None, None, None);
+    let source = |s: WriteSource| match s {
+        WriteSource::CopyBack => "texture copy back",
+        WriteSource::Fill => "fill",
+        WriteSource::Gpu => "GPU store",
+        WriteSource::Other => "other",
+    };
+    for r in records {
+        match *r {
+            Record::Map { frame, title_at, len, .. } | Record::Unmap { frame, title_at, len } => {
+                maps += 1;
+                match *r {
+                    Record::Map { pool, offset, .. } => map.map(title_at, len, pool, offset),
+                    _ => map.cut(title_at, title_at + len),
+                }
+                // Writable views over the range changed lose their pool range.
+                for (entry, v) in views.iter_mut() {
+                    if v.4.is_none()
+                        && v.0 < title_at + len
+                        && title_at < v.0 + v.3.max(1)
+                        && let Err(why) = map.check(v.0, v.3, v.1, v.2)
+                    {
+                        v.4 = Some(frame);
+                        stale_views += 1;
+                        first_view.get_or_insert_with(|| {
+                            format!("frame {frame}: entry {entry}'s writable view of title {:#x}+{:#x} (pool {} {:#x}): {why}", v.0, v.3, v.1, v.2)
+                        });
+                    }
+                }
+            }
+            Record::View { frame: _, entry, title_at, pool, offset, len, writable, .. } => {
+                view_count += 1;
+                if writable {
+                    views.insert(entry, (title_at, pool, offset, len, None));
+                } else {
+                    views.remove(&entry);
+                }
+            }
+            Record::Write { frame, title_at, len, pool, offset, source: src } => {
+                writes += 1;
+                if let Err(why) = map.check(title_at, len, pool, offset) {
+                    *stale_writes.entry(source(src)).or_default() += 1;
+                    first_write.get_or_insert_with(|| {
+                        format!("frame {frame}: a {} of title {title_at:#x}+{len:#x} through pool {pool} {offset:#x}: {why}", source(src))
+                    });
+                }
+            }
+            Record::Ask { frame, pool, at, size, title_at: Some(t), .. } => {
+                asks += 1;
+                if let Err(why) = map.check(t, size, pool, at) {
+                    stale_asks += 1;
+                    first_ask.get_or_insert_with(|| format!("frame {frame}: a command's range of title {t:#x}+{size:#x} (pool {pool} {at:#x}): {why}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = format!(
+        "stale writes: {maps} mapping changes, {writes} writes, {asks} command ranges with a title address, {view_count} views\n"
+    );
+    let mut by: Vec<_> = stale_writes.iter().collect();
+    by.sort();
+    let total: u64 = stale_writes.values().sum();
+    let _ = writeln!(out, "  writes into memory the title had moved: {total} {by:?}");
+    let _ = writeln!(out, "  command ranges over memory the title had moved: {stale_asks}");
+    let _ = writeln!(out, "  writable views whose title range moved while held: {stale_views}");
+    for (what, first) in [("write", first_write), ("command range", first_ask), ("view", first_view)] {
+        if let Some(f) = first {
+            let _ = writeln!(out, "  first stale {what}: {f}");
+        }
+    }
+    out
+}
+
 /// Least squares by the normal equations; `None` when they are singular.
 fn least_squares(xs: &[Vec<f64>], ys: &[f64]) -> Option<Vec<f64>> {
     let k = xs.first()?.len();
@@ -893,7 +1039,7 @@ mod tests {
         let (_, unnamed) = replay(&h, &recs, Policy::parse("u:idle=64,release_unnamed").unwrap());
         assert_eq!(unnamed.last().unwrap().working_set_mib, released.last().unwrap().working_set_mib);
         let mut named = recs.clone();
-        named.insert(10, Record::Ask { frame: 64, pool: 2, at: 0, size: 64, root: false });
+        named.insert(10, Record::Ask { frame: 64, pool: 2, at: 0, size: 64, root: false, title_at: None });
         let (_, rows) = replay(&h, &named, Policy::parse("u:idle=64,release_unnamed").unwrap());
         assert_eq!(rows.last().unwrap().working_set_mib, released.last().unwrap().working_set_mib + 32, "pool 2's run was named");
     }
@@ -1013,6 +1159,53 @@ mod tests {
         recs.push(Record::Buffer { frame: 599, event: BufferEvent::Made, kind: BufferKind::Window, id: 2, bytes: 32 * MIB });
         let (s, _) = replay(&h, &recs, Policy::off());
         assert_eq!(s.peak_working_set_mib, 96 + 32);
+    }
+
+    /// The stale-write rule on a made-up run: a title range is mapped over pool 3, written through
+    /// it (fine), unmapped and written again (stale: not mapped), mapped over other pages of pool 3
+    /// and written through the old ones (stale: elsewhere); a command's range and a writable view
+    /// go stale the same way; a view made again over what is there now is fine.
+    #[test]
+    fn writes_into_memory_the_title_moved_are_named() {
+        let t = 0x7000_0000u64;
+        let w = |frame, offset| Record::Write { frame, title_at: t + 0x1000, len: 0x100, pool: 3, offset, source: WriteSource::CopyBack };
+        let recs = vec![
+            Record::Map { frame: 1, title_at: t, len: 0x10_0000, pool: Some(3), offset: 0, gpu: true },
+            Record::View { frame: 1, entry: 9, title_at: t + 0x2000, pool: 3, offset: 0x2000, len: 0x100, writable: true, again: false },
+            Record::View { frame: 1, entry: 10, title_at: t + 0x8_0000, pool: 3, offset: 0x8_0000, len: 0x100, writable: true, again: false },
+            w(2, 0x1000),
+            Record::Ask { frame: 2, pool: 3, at: 0x1000, size: 0x10, root: false, title_at: Some(t + 0x1000) },
+            Record::Unmap { frame: 3, title_at: t, len: 0x1_0000 },
+            w(4, 0x1000),
+            Record::Map { frame: 5, title_at: t, len: 0x1_0000, pool: Some(3), offset: 0x40_0000, gpu: true },
+            w(6, 0x1000),
+            Record::Ask { frame: 6, pool: 3, at: 0x1000, size: 0x10, root: false, title_at: Some(t + 0x1000) },
+            w(7, 0x40_1000),
+            Record::View { frame: 7, entry: 9, title_at: t + 0x2000, pool: 3, offset: 0x40_2000, len: 0x100, writable: true, again: true },
+        ];
+        let text = stale(&recs);
+        println!("{text}");
+        assert!(text.contains("writes into memory the title had moved: 2 [(\"texture copy back\", 2)]"), "{text}");
+        assert!(text.contains("command ranges over memory the title had moved: 1"), "{text}");
+        assert!(text.contains("writable views whose title range moved while held: 1"), "{text}");
+        assert!(text.contains("first stale write: frame 4: a texture copy back of title 0x70001000+0x100 through pool 3 0x1000: 0x70001000 is not mapped"), "{text}");
+        assert!(text.contains("first stale view: frame 3: entry 9's writable view of title 0x70002000+0x100 (pool 3 0x2000): 0x70002000 is not mapped"), "{text}");
+        // Mapped elsewhere: the frame 6 write names where the title range lies now.
+        let late = stale(&recs[7..]);
+        assert!(late.contains("frame 6: a texture copy back of title 0x70001000+0x100 through pool 3 0x1000: 0x70001000 lies over pool 3 0x401000, not pool 3 0x1000"), "{late}");
+    }
+
+    /// The title's map keeps the parts of a mapping another one cuts.
+    #[test]
+    fn a_mapping_cut_in_the_middle_keeps_its_ends() {
+        let mut m = TitleMap::default();
+        m.map(0x1000, 0x3000, Some(1), 0x10_0000);
+        m.map(0x2000, 0x1000, None, 0);
+        assert_eq!(m.resolve(0x1800), Some((Some(1), 0x10_0800)));
+        assert_eq!(m.resolve(0x2800), Some((None, 0x800)));
+        assert_eq!(m.resolve(0x3800), Some((Some(1), 0x10_2800)));
+        m.cut(0x1000, 0x4000);
+        assert_eq!(m.resolve(0x1800), None);
     }
 
     /// `BAREMETAL_POOL_REPLAY=<trace>`: replays a trace from the phone (see the module's notes).
