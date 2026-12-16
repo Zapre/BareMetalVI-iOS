@@ -331,6 +331,23 @@ impl Regions {
         (from, to - from)
     }
 
+    /// An extra run of exactly `[from, to)` of pool `pool` (page multiples), made if there is none:
+    /// a root view's run cut where the title's pages stop following the pool's
+    /// (`BAREMETAL_GPU_WRITE_GUARD`, `write_guard::root_run`). It ages as the extra runs do.
+    pub fn exact(&mut self, pool: usize, len: u64, from: u64, to: u64, frame: u64) -> (u64, u64) {
+        let to = to.max(from + PAGE).min(len.max(from + PAGE));
+        let p = self.pools.entry(pool).or_default();
+        p.len = len;
+        if let Some(e) = p.extra.iter_mut().find(|e| e.0 == from && e.1 == to - from) {
+            e.2 = frame;
+            return (e.0, e.1);
+        }
+        p.extra.push((from, to - from, frame));
+        self.generation += 1;
+        self.made += 1;
+        (from, to - from)
+    }
+
     /// A run for a root view at byte `at` of pool `pool`, which reads on from there no one
     /// knows how far: the pool's run that holds `at` (made, up to the next run, if there is
     /// none) where it also holds the `need` bytes from `at`, or where no run follows it; else
@@ -656,6 +673,26 @@ mod tests {
 
     /// What views of a fixed length would have to show of the same pages.
     /// A run that holds a page only sampled textures lie on is dropped and its other pages are
+    /// A root view's run cut where the title's pages stop following the pool's
+    /// (`BAREMETAL_GPU_WRITE_GUARD`) is an extra run of exactly that range, made once and found
+    /// again, which `reach` hands out no longer than it is; and one for a command page's
+    /// neighbour leaves the command page (no run of the pool's own) alone.
+    #[test]
+    fn an_exact_run_is_made_once_and_kept_as_asked() {
+        let len = 16 * PAGE;
+        let mut r = Regions::new(0, 600);
+        r.cover(1, len, LONGEST, &|p| p != 5);
+        assert_eq!(r.find(1, 2 * PAGE), Some((0, 5 * PAGE)));
+        let g = r.generation();
+        assert_eq!(r.exact(1, len, PAGE, 3 * PAGE, 10), (PAGE, 2 * PAGE));
+        assert_eq!(r.generation(), g + 1);
+        assert_eq!(r.exact(1, len, PAGE, 3 * PAGE, 11), (PAGE, 2 * PAGE), "found again");
+        assert_eq!(r.generation(), g + 1);
+        // At least a page, and not past the pool.
+        assert_eq!(r.exact(1, len, 15 * PAGE, 15 * PAGE, 12), (15 * PAGE, PAGE));
+        assert_eq!(r.find(1, 5 * PAGE), None, "page 5 (a command page) has no run");
+    }
+
     /// covered again without it; one a command asked for lately stays.
     #[test]
     fn a_run_over_a_texture_only_page_is_cut_around_it() {

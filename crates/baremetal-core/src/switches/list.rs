@@ -468,6 +468,8 @@ super::switches! {
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
     QUICK_NULL_EMPTY: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the quick mirror path leaves a slot whose new record is no view showing its earlier buffer view, as before";
+    GPU_WRITE_GUARD: Bool = "off", Gpu, Experimental, Number,
+        "1: command pages and job rings get no GPU run, and a root view's run stops where the title's pages stop following";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,

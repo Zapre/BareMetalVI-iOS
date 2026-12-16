@@ -52,6 +52,7 @@ pub(crate) mod compute_warm;
 pub mod boot_warm;
 pub(crate) mod runs_idle;
 pub(crate) mod use_marks;
+pub(crate) mod write_guard;
 mod fast_trace;
 pub mod descriptors;
 pub(crate) mod dropped_work;

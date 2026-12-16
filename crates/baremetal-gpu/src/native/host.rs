@@ -5374,16 +5374,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // that reads such a page meanwhile reads zeros.
                 let alive = if self.runs_by_mapping { None } else { bits.get(&pool) };
                 let texture = |page: u64| textures.as_ref().is_some_and(|t| t.has(pool, page));
+                // `BAREMETAL_GPU_WRITE_GUARD`: command pages and job rings get no run of their own.
+                let cpu_only = super::write_guard::cpu_only_pages(base, len);
+                let cpu = |page: u64| cpu_only.as_ref().is_some_and(|b| super::regions::bit(b, page));
                 let shown = |page: u64| {
                     let c = page * addr::PAGE / chunk;
                     super::regions::bit(reach, page)
                         && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
                         && !texture(page)
+                        && !cpu(page)
                 };
                 let keeper = idle.pool((pool, base, len), reach, alive.map(Vec::as_slice), &shown, frame);
                 let kept = |page: u64| shown(page) && keeper.keeps(page);
                 if recut {
                     gone.extend(runs.recut(pool, &texture, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
+                }
+                if cpu_only.is_some() {
+                    gone.extend(runs.recut(pool, &cpu, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
                 }
                 let own = runs.runs_in(pool);
                 // `BAREMETAL_POOL_PAGES_KEEP=1`: no run goes, so no pair or buffer of one does.
@@ -5449,6 +5456,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// leave the pages around it to runs of their own.
     #[allow(clippy::too_many_arguments)]
     fn run_for(&self, regions: &RefCell<super::regions::Regions>, id: usize, base: usize, len: u64, at: u64, size: u64, root: bool) -> (u64, u64) {
+        super::write_guard::named(base, at, size, root, crate::frame::current());
         if let Some(run) = regions.borrow().held(id, at, size) {
             self.runs_idle.borrow_mut().asked(id, at, crate::frame::current());
             return run;
@@ -5684,6 +5692,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let pool_at = m.offset + (a - m.at);
             let need = (m.offset + m.len - pool_at).clamp(1, super::regions::REACH);
             let run = self.run_for(regions, m.pool, m.base, m.pool_len, pool_at, need, true);
+            // Past where the title's pages stop following the pool's, the run is cut with
+            // `BAREMETAL_GPU_WRITE_GUARD`, said without (`write_guard::root_run`).
+            let next = |t: u64| self.memory.mapping_at(t).map(|n| (n.pool, n.offset + (t - n.at), n.len - (t - n.at)));
+            let run = match super::write_guard::root_run(m.pool, run, (pool_at, m.offset + m.len, m.at + m.len), &next) {
+                Some(end) => {
+                    let (frame, capped) = (crate::frame::current(), super::write_guard::on());
+                    super::write_guard::said_root(m.base, m.pool, run, end, a, capped, frame);
+                    if capped { regions.borrow_mut().exact(m.pool, m.pool_len, pool_at / addr::PAGE * addr::PAGE, end, frame) } else { run }
+                }
+                None => run,
+            };
             return addr::region_root_view(m, &mut c.pairs, heap.count as u32, pool_at, run);
         }
         let view = addr::mapped_root_view(mapping.as_ref(), &mut c.pairs, heap.count as u32, a);
