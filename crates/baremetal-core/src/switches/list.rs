@@ -443,7 +443,7 @@ super::switches! {
     POOL_PAIRS_IDLE: Int = "0", Gpu, Experimental, Value,
         "With BAREMETAL_POOL_PAIRS=commands, frames a chunk keeps its view after the last command that used it; 0: for good";
     POOL_RELEASE_GONE_RUNS: Bool = "off", Gpu, Experimental, Number,
-        "With POOL_PAIRS=pages, 1: heap entries still naming a gone run are mirrored again over live runs, so its buffer goes";
+        "With POOL_PAIRS=pages, 1: a gone run's buffer goes once no heap entry names it and its work is done";
     POOL_RUNS_CUT_AT_WORLD: Bool = "off", Gpu, Experimental, Number,
         "With POOL_RUNS_IDLE=<frames>: pages the loading left and the world did not mark in its first 8 frames go then";
     POOL_RUNS_IDLE_LOADING: Bool = "off", Gpu, Experimental, Number,

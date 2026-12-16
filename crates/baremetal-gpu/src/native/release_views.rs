@@ -1,13 +1,12 @@
-//! `BAREMETAL_POOL_RELEASE_GONE_RUNS`'s step 2 without the null view (`gone_runs`): an entry that
-//! still names a gone run's buffer is mirrored again over the runs there are now, and a buffer goes
-//! only once no entry of the title's names it. The null view was what a shader that takes an entry
-//! at a heap index it computes (no table the host sees names it) read until something mirrored the
-//! entry again: zeros where the title had a buffer (the reason the switch was off on the phone). The
-//! decisions and the counts here are plain, for a test on any host.
+//! `BAREMETAL_POOL_RELEASE_GONE_RUNS`'s step 2 (`gone_runs`): a gone run's buffer goes only once no
+//! entry of the title's names it; one an entry names waits, round after round, until the title writes
+//! that entry's record again. The host writes no entry for it: the null view had a shader that takes
+//! an entry at a heap index it computes read zeros, and mirroring the entry again over the runs there
+//! were had work committed before the rewrite follow a buffer its pass had not named (a GPU address
+//! fault, build 202612162237). The decision and the counts are plain here, for a test on any host.
 
-/// Of the buffers step 2 had (`items`), those no entry names any more after the mirroring (they
-/// go to step 3) and those an entry still names (its mirror failed, or a path wrote the buffer into
-/// it again: they wait anew). A buffer an entry names never goes.
+/// Of the buffers step 2 had (`items`), those no entry names (they go to step 3) and those an entry
+/// names (they wait anew). A buffer an entry names never goes.
 pub(super) fn split_named<T>(items: Vec<T>, still_named: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
     items.into_iter().partition(|t| !still_named(t))
 }
@@ -51,8 +50,9 @@ impl Tally {
         self.warned = Some(now);
         let (n, bytes, failed) = std::mem::take(&mut self.stuck);
         Some(format!(
-            "release: {n} buffers ({} MiB) still named by an entry after mirroring again wait anew; {failed} mirrors wrote no view; in all {} rounds",
+            "release: {n} buffers ({} MiB) an entry of the title's still names wait on until the title writes it again{}; in all {} rounds",
             bytes >> 20,
+            if failed > 0 { format!("; {failed} mirrors wrote no view") } else { String::new() },
             self.stuck_rounds
         ))
     }
@@ -95,6 +95,43 @@ mod tests {
         assert!(go.is_empty() && wait.is_empty());
     }
 
+    /// Whether any entry of a heap's table names `buf` as the GPU will read it: what each entry's
+    /// descriptor names now (`table`, the backend's: `DescriptorBackend::entries_naming`), whatever the
+    /// title's record there says. An entry whose record the host could not make a view of (a resource
+    /// not registered yet, an unknown kind) keeps the descriptor it had, and so still names its buffer.
+    fn table_names<T: PartialEq>(table: &[Option<T>], buf: &T) -> bool {
+        table.iter().any(|e| e.as_ref() == Some(buf))
+    }
+
+    /// An entry whose title record names nothing the host can make (unregistered, unknown) but whose
+    /// descriptor still names buffer 7 keeps 7 waiting: the GPU reads the descriptor, not the record.
+    #[test]
+    fn a_buffer_a_kept_descriptor_names_waits_whatever_the_record_says() {
+        // The title's records: 0 names 7 no more (unknown), 1 names 9. The table as the GPU reads it:
+        // 0 still shows 7, 1 shows 9.
+        let records: [Option<u32>; 2] = [None, Some(9)];
+        let table: [Option<u32>; 2] = [Some(7), Some(9)];
+        assert!(!records.contains(&Some(7)), "by the records alone 7 would go");
+        let (go, wait) = split_named(vec![7u32, 8], |b| table_names(&table, b));
+        assert_eq!((go, wait), (vec![8], vec![7]));
+    }
+
+    /// A buffer an entry names waits round after round, whatever else goes, and goes in the first
+    /// round after the title wrote that entry again (no entry names it then).
+    #[test]
+    fn a_named_buffer_waits_until_the_title_writes_its_entry_again() {
+        let named = std::cell::Cell::new(true);
+        let mut waiting = vec![7u32];
+        for _ in 0..30 {
+            let (go, wait) = split_named(waiting, |&b| b == 7 && named.get());
+            assert!(go.is_empty(), "never while named");
+            waiting = wait;
+        }
+        named.set(false);
+        let (go, wait) = split_named(waiting, |&b| b == 7 && named.get());
+        assert_eq!((go, wait), (vec![7], vec![]));
+    }
+
     /// The line says what changed since the last one, at most once a second.
     #[test]
     fn the_line_comes_once_a_second_with_what_changed() {
@@ -122,11 +159,11 @@ mod tests {
         t.stuck(2, 8 << 20, 1);
         t.stuck(1, 4 << 20, 0);
         let w = t.warning(t0).expect("at once");
-        assert_eq!(w, "release: 3 buffers (12 MiB) still named by an entry after mirroring again wait anew; 1 mirrors wrote no view; in all 2 rounds");
+        assert_eq!(w, "release: 3 buffers (12 MiB) an entry of the title's still names wait on until the title writes it again; 1 mirrors wrote no view; in all 2 rounds");
         t.stuck(1, 1 << 20, 0);
         assert_eq!(t.warning(t0 + Duration::from_millis(300)), None, "not twice in a second");
         let w = t.warning(t0 + Duration::from_secs(2)).expect("later");
-        assert!(w.starts_with("release: 1 buffers (1 MiB)") && w.ends_with("in all 3 rounds"), "{w}");
+        assert_eq!(w, "release: 1 buffers (1 MiB) an entry of the title's still names wait on until the title writes it again; in all 3 rounds");
         assert_eq!(t.warning(t0 + Duration::from_secs(9)), None, "nothing since");
     }
 }

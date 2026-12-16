@@ -3,29 +3,26 @@
 //! entries the host mirrored over it (raw buffer views, and typed views over them) still name its
 //! buffer, and so keep it alive and resident until the title writes their records again: on the
 //! phone such buffers piled up to about 0.5 GB of Metal's working set. With the switch the host
-//! keeps a handle on each gone run's buffer and lets it go in three steps, each at the start of a
-//! submission, when nothing is being prepared (a work mark taken then comes after the work of
-//! every entry written so far):
+//! keeps a handle on each gone run's buffer and lets it go in steps, each at the start of a
+//! submission, when nothing is being prepared (a work mark taken then comes after the work of every
+//! entry written so far):
 //!
-//! 1. The entries that name it lose their stamps, and what could hand it out again (mirror
-//!    snapshots, kept resolutions of buffer views) forgets it: a draw or dispatch whose table
-//!    holds such an entry mirrors it again, over the runs there are now, before it is encoded.
-//! 2. It waits as the view pair of a gone run waits ([`Idle`]: some frames, then the work
-//!    submitted until then). The entries that still name it were not mirrored since step 1, so no
-//!    work since read them through a table: each is mirrored again now, over the runs there are
-//!    now (a run is made for its view where none holds it), never given the null view
-//!    (`release_views`). An entry stamped again meanwhile (a path that wrote the buffer into it
-//!    again) loses its stamp. A buffer an entry still names after that (its mirror failed, or such
-//!    a path) waits anew; the others go on to step 3.
-//! 3. Once the work submitted before step 2 has finished, the handle goes, and the buffer with
-//!    the last reference Metal keeps (a heap holds a removed allocation until the work before its
-//!    removal is done). Until then a buffer in the queue's residency set also stays there.
+//! 1. It waits as the view pair of a gone run waits ([`Idle`]: some frames, then the work submitted
+//!    until then).
+//! 2. A buffer an entry of the title's still names waits on, round after round, until the title
+//!    writes that entry's record again (its mirror then names a run there is now). One no entry
+//!    names goes on: what could hand it out again (mirror snapshots, kept resolutions of buffer
+//!    views, the args memo) forgets it, and a work mark is taken.
+//! 3. Once the work submitted before that mark has finished, and still no entry names it, the handle
+//!    goes, and the buffer with the last reference Metal keeps; one an entry came to name meanwhile
+//!    waits again.
 //!
-//! The buffers of a pool the title releases meanwhile go with the pool's (`forget_released`).
-//! Step 2 once gave such entries the null view, and a shader that takes an entry from the heap at
-//! an index it computes, which no table names, read zeros there until something mirrored the entry
-//! again: that kept the switch off on the phone. Mirrored again instead, the entry keeps showing the
-//! title's buffer over a run of its own, which costs that run's pages (counted, `Tally`).
+//! The host never writes an entry here. It gave such entries the null view (a shader that takes an
+//! entry at a heap index it computes read zeros), then (e71659d1) mirrored them again over the runs
+//! there were: on the phone a pass names the allocations it may reach as it is encoded, and work
+//! committed before that rewrite which read the entry then followed a buffer it had not named (a
+//! GPU address fault, build 202612162237, right after a round that wrote 1,566 entries). What the
+//! title's own entries keep alive stays (`release_views`).
 use super::super::live::Idle;
 use super::*;
 
@@ -178,20 +175,6 @@ impl<Buf> GoneRuns<Buf> {
     }
 }
 
-/// Of the entries `found` that name buffers step 2 lets go, the title's own (below `count`: the
-/// view pairs after them are `free_idle_pairs`'), as those to null (no stamp: not mirrored since
-/// step 1) and those stamped again since.
-pub(super) fn split_entries(
-    found: Vec<usize>,
-    count: usize,
-    stamped: impl Fn(usize) -> bool,
-) -> (Vec<usize>, Vec<usize>) {
-    found
-        .into_iter()
-        .filter(|&i| i < count)
-        .partition(|&i| !stamped(i))
-}
-
 impl<B: DescriptorBackend> NativeHost<B> {
     /// The steps of [`GoneRuns`], at the start of a submission (`execute`): nothing to do, and
     /// one look, with the switch off.
@@ -208,30 +191,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.gone_runs.borrow().is_empty() {
             return;
         }
-        // Step 3.
+        // Step 3, once more only for a buffer no entry names now: one an entry came to name since
+        // step 2 (a path that wrote it there) waits again rather than go under it.
         let done = self
             .gone_runs
             .borrow_mut()
             .finished(frame, |m| self.backend.work_done(m));
         if !done.is_empty() {
-            drop(done);
-            self.backend.reclaim_completed();
-        }
-        // Step 1.
-        let fresh = self.gone_runs.borrow_mut().unstamp();
-        if !fresh.is_empty() {
-            self.forget_gone(&fresh);
-            for heap in self.gone_heaps() {
-                for index in self
-                    .backend
-                    .entries_naming(&heap.heap, &fresh)
-                    .into_iter()
-                    .filter(|&i| i < heap.count)
-                {
-                    self.unstamp(&heap, index);
-                }
+            let heaps = self.gone_heaps();
+            let named = |buf: &Rc<B::Buffer>| {
+                heaps.iter().any(|heap| self.backend.entries_naming(&heap.heap, std::slice::from_ref(buf)).into_iter().any(|i| i < heap.count))
+            };
+            let (go, back) = crate::native::release_views::split_named(done, |h| named(&h.buf));
+            if !back.is_empty() {
+                self.gone_runs.borrow_mut().wait(back);
+            }
+            if !go.is_empty() {
+                drop(go);
+                self.backend.reclaim_completed();
             }
         }
+        // Step 1: to waiting; no entry is touched.
+        drop(self.gone_runs.borrow_mut().unstamp());
         // Step 2.
         let ready = self.gone_runs.borrow_mut().ready(
             frame,
@@ -241,36 +222,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if ready.is_empty() {
             return;
         }
-        let bufs: Vec<Rc<B::Buffer>> = ready.iter().map(|h| h.buf.clone()).collect();
-        let runs_bytes = || self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
-        let before = runs_bytes();
-        let (mut mirrored, mut again, mut failed) = (0usize, 0usize, 0usize);
-        for heap in self.gone_heaps() {
-            let found = self.backend.entries_naming(&heap.heap, &bufs);
-            let (quiet, stamped) = split_entries(found, heap.count, |i| {
-                heap.mirrored.borrow().contains_key(&i)
-            });
-            let step = Self::step(heap.kind);
-            for &index in &quiet {
-                self.unstamp(&heap, index);
-                // The title's record as it is now, over the runs there are now; a failure leaves
-                // the entry naming the buffer, which then waits anew below.
-                failed += usize::from(!matches!(self.mirror(heap.start + index as u64 * step), Ok(true)));
-            }
-            for &index in &stamped {
-                self.unstamp(&heap, index);
-            }
-            if !quiet.is_empty() {
-                self.backend.flush_heap(&heap.heap);
-            }
-            (mirrored, again) = (mirrored + quiet.len(), again + stamped.len());
-        }
-        let kept = runs_bytes().saturating_sub(before);
-        // Only a buffer no entry of the title's names any more goes (`release_views`).
+        // Step 2: only a buffer no entry of the title's names goes (`release_views`).
         let heaps = self.gone_heaps();
         let names = |bufs: &[Rc<B::Buffer>]| {
             heaps.iter().any(|heap| self.backend.entries_naming(&heap.heap, bufs).into_iter().any(|i| i < heap.count))
         };
+        let bufs: Vec<Rc<B::Buffer>> = ready.iter().map(|h| h.buf.clone()).collect();
         let (go, wait) = if names(&bufs) {
             crate::native::release_views::split_named(ready, |h| names(std::slice::from_ref(&h.buf)))
         } else {
@@ -280,13 +237,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let stuck: u64 = wait.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
         let (buffers, waiting) = (go.len(), wait.len());
         if !wait.is_empty() {
-            let bufs: Vec<Rc<B::Buffer>> = wait.iter().map(|h| h.buf.clone()).collect();
-            self.forget_gone(&bufs);
             self.gone_runs.borrow_mut().wait(wait);
         }
         if !go.is_empty() {
+            // Nothing hands these out again from here, so no work submitted after the mark names them.
+            let gone: Vec<Rc<B::Buffer>> = go.iter().map(|h| h.buf.clone()).collect();
+            self.forget_gone(&gone);
             self.gone_runs.borrow_mut().nulled(go, frame, self.backend.work_mark());
         }
+        let (kept, failed) = (0, 0);
         let (line, warning) = {
             let mut g = self.gone_runs.borrow_mut();
             let now = std::time::Instant::now();
@@ -300,7 +259,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (g.tally.line(now, metal), g.tally.warning(now))
         };
         if let Some(line) = line {
-            tracing::info!(buffers, waiting, mirrored, again, "{line} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");
+            tracing::info!(buffers, waiting, "{line} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");
         }
         if let Some(warning) = warning {
             tracing::warn!("{warning} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");
@@ -322,14 +281,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heaps
     }
 
-    /// Entry `index` of `heap` is mirrored again at its next check: its stamp, a put-off attempt
-    /// and its table's clean mark go.
-    fn unstamp(&self, heap: &NativeHeap<B>, index: usize) {
-        heap.mirrored.borrow_mut().remove(&index);
-        heap.pending_mirror.borrow_mut().remove(&index);
-        self.clean_tables.invalidate(heap.start, index, index + 1);
-    }
-
     /// Nothing hands `bufs` out to an entry or a command again: the mirror snapshots, the kept
     /// resolutions of buffer views, the pools last looked up and the root views' buffers forget
     /// them (each is a cache, made again as it is used).
@@ -348,7 +299,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GoneRuns, Idle, split_entries};
+    use super::{GoneRuns, Idle};
     use std::rc::Rc;
 
     const FRAMES: u64 = Idle::<u64>::FRAMES;
@@ -505,19 +456,5 @@ mod tests {
         );
         assert_eq!(runs.take_pool(2).len(), 3);
         assert!(runs.is_empty());
-    }
-
-    /// Step 2 looks at the title's entries only (the view pairs after them are another's) and
-    /// nulls only those not stamped again since step 1.
-    #[test]
-    fn step_two_nulls_the_title_entries_no_mirror_stamped_again() {
-        let stamped = |i: usize| i == 7 || i == 40;
-        let (quiet, again) = split_entries(vec![3, 7, 9, 31, 32, 40, 1000], 32, stamped);
-        assert_eq!(quiet, [3, 9, 31]);
-        assert_eq!(again, [7]);
-        let (quiet, again) = split_entries(Vec::new(), 32, stamped);
-        assert!(quiet.is_empty() && again.is_empty());
-        let (quiet, again) = split_entries(vec![0, 1], 0, |_| false);
-        assert!(quiet.is_empty() && again.is_empty());
     }
 }
