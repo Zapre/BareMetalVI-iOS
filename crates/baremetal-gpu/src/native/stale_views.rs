@@ -23,6 +23,8 @@
 //! test: only entries that show no texture now (so a buffer goes where a buffer was) and whose
 //! record can be stored through or is unknown. Without it, each such entry that keeps its earlier
 //! view is said, so a run shows whether this is where a store over reused title memory comes from.
+//! A draw's entries (vertex, mesh and pixel stages) are the same with `BAREMETAL_STALE_VIEWS_DRAWS=1`,
+//! and said without it.
 //!
 //! `BAREMETAL_TRACE_UAV_TARGETS=<16-digit hash>,...`: for each draw or dispatch of a pipeline
 //! with one of those shaders, after the mirror, a line per table entry it uses each time what the
@@ -117,8 +119,9 @@ fn record_at(start: u64, kind: baremetal_backend::resources::HeapKind, index: us
 pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<B>>], binding: Option<&Binding>) {
     let Some(binding) = binding else { return };
     let trace = !traced().is_empty() && names_one(&binding.name, traced());
-    // A compute stage that also reads textures: its entries are nulled with the switch, said without.
-    let (guard, watch) = stage_mode(binding.buffer_only, binding.compute, guard_on(), mixed_on());
+    // A compute stage that also reads textures, and a draw: their entries are nulled with their
+    // switch, said without.
+    let (guard, watch) = stage_mode(binding.buffer_only, binding.compute, guard_on(), mixed_on(), draws_on());
     if !trace && !guard && !watch {
         return;
     }
@@ -150,7 +153,7 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
             };
             if watch {
                 for index in nulled {
-                    said_kept(&binding.name, h.start, index, &record_text(host, h.start, h.kind, index));
+                    said_kept(binding.compute, &binding.name, h.start, index, &record_text(host, h.start, h.kind, index));
                 }
             } else {
                 for index in nulled {
@@ -304,11 +307,21 @@ fn said_bytes(pipeline: &str, what: &str, addr: u64, size: u32, dwords: usize) {
 
 /// What the guard does with a stage's put-off entries, as `(null them, say them)`: a buffer-only
 /// compute stage's are nulled (`on`: `BAREMETAL_STALE_VIEWS`); a compute stage that also reads
-/// textures has them nulled with `mixed` (`BAREMETAL_STALE_VIEWS_MIXED`), else said; a draw's are
-/// left alone.
-pub(crate) fn stage_mode(buffer_only: bool, compute: bool, on: bool, mixed: bool) -> (bool, bool) {
+/// textures has them nulled with `mixed` (`BAREMETAL_STALE_VIEWS_MIXED`), else said; a draw has
+/// them nulled with `draws` (`BAREMETAL_STALE_VIEWS_DRAWS`), else said.
+pub(crate) fn stage_mode(buffer_only: bool, compute: bool, on: bool, mixed: bool, draws: bool) -> (bool, bool) {
     let other = compute && !buffer_only;
-    (on && (buffer_only || (other && mixed)), on && other && !mixed)
+    let draw = !compute;
+    (
+        on && ((compute && buffer_only) || (other && mixed) || (draw && draws)),
+        on && ((other && !mixed) || (draw && !draws)),
+    )
+}
+
+/// `BAREMETAL_STALE_VIEWS_DRAWS` (read once).
+fn draws_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::STALE_VIEWS_DRAWS.on())
 }
 
 /// `BAREMETAL_STALE_VIEWS_MIXED` (read once).
@@ -317,21 +330,18 @@ fn mixed_on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::STALE_VIEWS_MIXED.on())
 }
 
-/// A put-off entry of a compute stage that also reads textures kept its earlier view (the switch is
-/// off): the first ones, then at powers of two.
-fn said_kept(pipeline: &str, heap: u64, index: usize, record: &str) {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+/// A put-off entry of a compute stage that also reads textures (`compute`), or of a draw, kept its
+/// earlier view (its switch is off): the first ones, then at powers of two, each kind on its own.
+fn said_kept(compute: bool, pipeline: &str, heap: u64, index: usize, record: &str) {
+    static N: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let n = N[usize::from(compute)].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 16 || n.is_power_of_two() {
-        tracing::warn!(
-            pipeline,
-            heap = format_args!("{heap:#x}"),
-            entry = index,
-            record,
-            kept = n,
-            frame = crate::frame::current(),
+        let what = if compute {
             "a put-off table entry of a compute stage that also reads textures keeps its earlier view (BAREMETAL_STALE_VIEWS_MIXED=1 nulls it)"
-        );
+        } else {
+            "a put-off table entry of a draw keeps its earlier view (BAREMETAL_STALE_VIEWS_DRAWS=1 nulls it)"
+        };
+        tracing::warn!(pipeline, heap = format_args!("{heap:#x}"), entry = index, record, kept = n, frame = crate::frame::current(), "{what}");
     }
 }
 
@@ -428,15 +438,18 @@ mod tests {
 
     #[test]
     fn a_compute_stage_that_reads_textures_has_its_entries_nulled_with_the_switch_and_said_without() {
-        // (buffer_only, compute, STALE_VIEWS, STALE_VIEWS_MIXED) -> (null, say)
-        assert_eq!(stage_mode(true, true, true, false), (true, false));
-        assert_eq!(stage_mode(false, true, true, false), (false, true));
-        assert_eq!(stage_mode(false, true, true, true), (true, false));
-        // A draw is left alone either way.
-        assert_eq!(stage_mode(false, false, true, true), (false, false));
+        // (buffer_only, compute, STALE_VIEWS, STALE_VIEWS_MIXED, STALE_VIEWS_DRAWS) -> (null, say)
+        assert_eq!(stage_mode(true, true, true, false, false), (true, false));
+        assert_eq!(stage_mode(false, true, true, false, false), (false, true));
+        assert_eq!(stage_mode(false, true, true, true, false), (true, false));
+        // A draw: said without its switch, nulled with it; the compute switch does not reach it.
+        assert_eq!(stage_mode(false, false, true, true, false), (false, true));
+        assert_eq!(stage_mode(true, false, true, false, false), (false, true));
+        assert_eq!(stage_mode(false, false, true, false, true), (true, false));
         // STALE_VIEWS=0: nothing, as before.
-        assert_eq!(stage_mode(true, true, false, true), (false, false));
-        assert_eq!(stage_mode(false, true, false, false), (false, false));
+        assert_eq!(stage_mode(true, true, false, true, true), (false, false));
+        assert_eq!(stage_mode(false, true, false, false, false), (false, false));
+        assert_eq!(stage_mode(false, false, false, false, true), (false, false));
     }
 
     #[test]

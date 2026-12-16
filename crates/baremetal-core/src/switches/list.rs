@@ -586,6 +586,8 @@ super::switches! {
         "0: a buffer-only dispatch's table entry the mirror put off keeps its earlier view, as before";
     STALE_VIEWS_MIXED: Bool = "off", Gpu, Experimental, Number,
         "A compute stage that also reads textures gets the null view for put-off store entries too (else each is logged)";
+    STALE_VIEWS_DRAWS: Bool = "off", Gpu, Experimental, Number,
+        "A draw gets the null view for put-off store entries too, as compute does (else each one kept is logged)";
     TRACE_HELD_WRITES: Bool = "off", Gpu, Diagnostic, Set,
         "Once a queue head is held on a value for 3 s: where the writes it waits for are, and the held backlogs";
     TRACE_IC: Int = "unset", Gpu, Diagnostic, Value,
