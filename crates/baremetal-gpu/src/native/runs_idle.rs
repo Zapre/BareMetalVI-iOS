@@ -22,6 +22,10 @@
 //!   their own aging besides (`Regions::collect`).
 //! * The runs are followed again at the latest every `frames / 4` frames, so that drops happen where
 //!   nothing else makes the page table again.
+//! * Frames count only while the GPU draws ([`Clock::Drawn`]): from the first sweep that finds many
+//!   pages marked, and not on loading screens or while the title's frame count stands. What a
+//!   loading screen streams in is not marked until the world's first frame, which reads it all at
+//!   once (launch 1797398109 loaded for hundreds of frames before frame 1807).
 //!
 //! shortcut: a run goes only when all its pages are idle; one page in use keeps the whole run.
 //! shortcut: a page-table store into an idle page is dropped, as its loads read zeros: what the GPU
@@ -150,10 +154,32 @@ struct Counts {
     pages: u64,
 }
 
+/// Pages a sweep must find marked for the frames after it to count ([`Clock::Drawn`]): a loading
+/// screen marks a handful (3 runs, under 1 MiB of pages, in frames 1593-1795 of launch 1797398109;
+/// its world's first frame, 1807, binds 1,144 pipelines).
+const DRAWING: u64 = 64;
+
+/// What a page's frames are counted in ([`RunsIdle::now`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clock {
+    /// The title's frames, as they come.
+    Frames,
+    /// Only frames after a sweep that found the GPU drawing ([`DRAWING`] pages marked or more): `time`
+    /// at frame `at`, going on from there while `running`. It stands at boot, on loading screens and
+    /// while the title's frame count stands, so that what a loading screen streams in is not let go
+    /// before the GPU first draws with it (the world's first frame records all its reads at once,
+    /// and a page let go then reads zeros for the whole of it).
+    Drawn { at: u64, time: u64, running: bool },
+}
+
 /// The pages' marks and grace, and when the runs are to be followed again.
 pub(crate) struct RunsIdle {
     /// Frames a page may go unmarked; 0: off (`off` and `measure` change nothing).
     frames: u64,
+    /// What `frames` counts ([`Self::now`]); every frame below is a frame of this clock.
+    clock: Clock,
+    /// Pages the sweep under way found marked ([`Self::swept`]).
+    swept_pages: u64,
     pools: HashMap<usize, Pool>,
     /// Bumped when the runs are to be followed again ([`Self::stamp`]).
     stamp: u64,
@@ -189,6 +215,8 @@ impl RunsIdle {
     pub fn new(frames: Option<u32>) -> RunsIdle {
         RunsIdle {
             frames: frames.map_or(0, |f| u64::from(f).max(LEAST)),
+            clock: Clock::Frames,
+            swept_pages: 0,
             pools: HashMap::new(),
             stamp: 0,
             looked: 0,
@@ -199,16 +227,34 @@ impl RunsIdle {
         }
     }
 
-    /// From the switch, where views are over runs of pages (`pages`); off elsewhere.
+    /// From the switch, where views are over runs of pages (`pages`); off elsewhere. Its frames are
+    /// those the GPU drew in ([`Clock::Drawn`]).
     pub fn from_switch(pages: bool) -> RunsIdle {
         let frames = baremetal_core::pool_runs::asked()
             .ok()
             .and_then(|r| r.drop_after());
-        RunsIdle::new(frames.filter(|_| pages))
+        RunsIdle::drawn(frames.filter(|_| pages))
+    }
+
+    /// [`Self::new`], counting only frames the GPU drew in ([`Clock::Drawn`]), from a standing start.
+    fn drawn(frames: Option<u32>) -> RunsIdle {
+        RunsIdle {
+            clock: Clock::Drawn { at: 0, time: 0, running: false },
+            ..RunsIdle::new(frames)
+        }
     }
 
     pub fn on(&self) -> bool {
         self.frames != 0
+    }
+
+    /// The idle clock in the title's frame `frame`.
+    fn now(&self, frame: u64) -> u64 {
+        match self.clock {
+            Clock::Frames => frame,
+            Clock::Drawn { at, time, running: true } => time + frame.saturating_sub(at),
+            Clock::Drawn { time, .. } => time,
+        }
     }
 
     /// The part of the runs' stamp (`NativeHost::runs_stamp`) this adds: it only grows, and only
@@ -229,7 +275,7 @@ impl RunsIdle {
         if !self.on() {
             return;
         }
-        self.looked = frame;
+        self.looked = self.now(frame);
         self.counted = counted;
         self.pools.retain(|id, p| {
             pools
@@ -262,6 +308,7 @@ impl RunsIdle {
         else {
             return;
         };
+        let frame = self.now(frame);
         let Some(ranges) = changed(since) else {
             for p in self.pools.values_mut() {
                 p.fresh(0, p.len, frame);
@@ -296,6 +343,7 @@ impl RunsIdle {
                 frames: 0,
             };
         }
+        let frame = self.now(frame);
         let p = self
             .pools
             .entry(pool)
@@ -353,6 +401,7 @@ impl RunsIdle {
         if !self.on() {
             return;
         }
+        let frame = self.now(frame);
         if let Some(last) = self
             .pools
             .get_mut(&pool)
@@ -367,7 +416,10 @@ impl RunsIdle {
     /// ([`TOGETHER`]), are shown again from now, and the runs are to be followed again
     /// ([`Self::swept`]).
     pub fn marked(&mut self, pool: usize, at: u64, held: bool, frame: u64) -> bool {
-        let frames = self.frames;
+        if self.on() {
+            self.swept_pages += 1;
+        }
+        let (frames, frame) = (self.frames, self.now(frame));
         let Some(p) = self.pools.get_mut(&pool) else {
             return false;
         };
@@ -392,19 +444,32 @@ impl RunsIdle {
         back
     }
 
-    /// A sweep in frame `frame` is done: the runs are to be followed again if it asked a page back
+    /// A sweep in frame `frame` is done: with [`Clock::Drawn`], the frames from here on count if it
+    /// found [`DRAWING`] pages marked. The runs are to be followed again if it asked a page back
     /// (until the runs have followed), or if they were not followed for [`Self::look_every`] frames.
     pub fn swept(&mut self, frame: u64) {
-        if self.on() && (!self.back.is_empty() || frame >= self.looked + self.look_every()) {
+        if !self.on() {
+            return;
+        }
+        let drawing = std::mem::take(&mut self.swept_pages) >= DRAWING;
+        if let Clock::Drawn { .. } = self.clock {
+            self.clock = Clock::Drawn { at: frame, time: self.now(frame), running: drawing };
+        }
+        if !self.back.is_empty() || self.now(frame) >= self.looked + self.look_every() {
             self.stamp += 1;
         }
     }
 
-    /// The line, with the measure line (`use_marks`): what went and came back since the last.
+    /// The line, with the measure line (`use_marks`): what went and came back since the last, and
+    /// the idle clock.
     pub fn say(&mut self, frame: u64) {
         if self.on() {
             let counts = std::mem::take(&mut self.counts);
-            tracing::info!(frame, "{}", line(&counts, self.frames));
+            let clock = match self.clock {
+                Clock::Drawn { running: false, .. } => "standing: no drawing seen at the last sweep",
+                _ => "going",
+            };
+            tracing::info!(frame, "{}; frames drawn {} ({clock})", line(&counts, self.frames), self.now(frame));
         }
     }
 }
@@ -424,7 +489,7 @@ fn line(c: &Counts, frames: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::regions::Regions;
-    use super::{Counts, LEAST, NEVER, PAGE, RunsIdle, line};
+    use super::{Counts, DRAWING, LEAST, NEVER, PAGE, RunsIdle, line};
 
     const FRAMES: u32 = 100;
     /// Pool 7, of 16 pages.
@@ -443,6 +508,44 @@ mod tests {
             .pools
             .get(&7)
             .is_some_and(|p| p.idle(page, frame, idle.frames))
+    }
+
+    /// A sweep in frame `frame` that finds `pages` pages marked (page 9 of [`POOL`], which has no
+    /// run).
+    fn sweep(idle: &mut RunsIdle, frame: u64, pages: u64) {
+        for _ in 0..pages {
+            idle.marked(7, 9 * PAGE, false, frame);
+        }
+        idle.swept(frame);
+    }
+
+    /// Counting only frames drawn (the switch's clock): nothing is idle through a loading screen
+    /// whose sweeps find a handful of pages marked; from a sweep that finds the GPU drawing, frames
+    /// count, and a page shown before has its whole grace from there; a frame that stands adds
+    /// nothing, and the next loading screen stops the clock again.
+    #[test]
+    fn frames_count_only_while_the_gpu_draws() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle::drawn(Some(FRAMES));
+        let first_eight = |p: u64| p < 8;
+        looked(&mut idle, 50, 0xff, &first_eight);
+        for frame in (58..5_000).step_by(8) {
+            sweep(&mut idle, frame, 3);
+        }
+        assert_eq!(idle.now(5_000), 0);
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, 5_000).keeps(2));
+        let end = 5_000 + frames;
+        for frame in (5_000..=end).step_by(8) {
+            sweep(&mut idle, frame, DRAWING);
+        }
+        assert_eq!(idle.now(end), frames);
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, end).keeps(2));
+        assert!(!idle.pool(POOL, &[0xff], None, &first_eight, end + 1).keeps(2));
+        sweep(&mut idle, end, DRAWING);
+        sweep(&mut idle, end, DRAWING);
+        assert_eq!(idle.now(end), frames);
+        sweep(&mut idle, end + 8, 2);
+        assert_eq!(idle.now(end + 8_000), frames + 8);
     }
 
     /// Off (and measure), every page is kept, nothing is noted and the stamp stays.
