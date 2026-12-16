@@ -18,13 +18,17 @@
 //! * [`Record::Ask`]: a range a command named (`run_for`).
 //! * [`Record::Buffer`]: a buffer the host wraps over pool memory ([`BufferKind`]: a run's, a
 //!   window's, a pool's, a pair's), made, first named by work, or let go, with its size: what Metal
-//!   wires. Its id is `(pool & 0xFF) << 56 | (first page & 0xFFFFFF) << 32 | sequence` ([`id_place`]),
+//!   wires, and freed by Metal (its last reference gone). Its id is `(pool & 0xFF) << 56 | (first page & 0xFFFFFF) << 32 | sequence` ([`id_place`]),
 //!   so buffers over the same pages can be told.
 //! * [`Record::Frame`]: the title's frame and what was measured then ([`Sample`]): the system's
 //!   wired memory, the footprint, Metal's allocation, texture copies, spans and the render warm-up's
 //!   pipelines, for the wired estimate's terms.
 //!
 //! Nothing of the title's memory goes in: page numbers, sizes and frames only.
+
+// The reader and the page-set helpers are for the replay (tests, tools/pool-replay); the phone
+// only writes.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::io::{self, Read, Write};
 
@@ -156,7 +160,10 @@ pub(crate) enum BufferKind {
 pub(crate) enum BufferEvent {
     Made,
     FirstUsed,
+    /// The host let go of it (it may still be named, by heap entries or pairs).
     Released,
+    /// Metal let go of it: the backend's last reference went.
+    Freed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -371,6 +378,7 @@ impl<W: Write> Writer<W> {
                     BufferEvent::Made => 0,
                     BufferEvent::FirstUsed => 1,
                     BufferEvent::Released => 2,
+                    BufferEvent::Freed => 3,
                 });
                 o.u8(match kind {
                     BufferKind::Run => 0,
@@ -469,6 +477,7 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
                 let event = match b.u8()? {
                     0 => BufferEvent::Made,
                     1 => BufferEvent::FirstUsed,
+                    3 => BufferEvent::Freed,
                     _ => BufferEvent::Released,
                 };
                 let kind = match b.u8()? {
@@ -527,6 +536,7 @@ mod tests {
             Record::Ask { frame: 17, pool: 3, at: 0x1_0008, size: 64, root: false },
             Record::Buffer { frame: 18, event: BufferEvent::FirstUsed, kind: BufferKind::Window, id: 5, bytes: 1 << 20 },
             Record::Buffer { frame: 18, event: BufferEvent::Released, kind: BufferKind::Pair, id: 6, bytes: 1 << 16 },
+            Record::Buffer { frame: 19, event: BufferEvent::Freed, kind: BufferKind::Pair, id: 6, bytes: 1 << 16 },
             Record::FollowSame { frame: 12, first_bound: 950 },
             Record::Frame { frame: 19, sample: Sample::wired(6100) },
             Record::Frame {

@@ -302,7 +302,8 @@ impl Replay {
                     BufferEvent::FirstUsed => {
                         self.other.entry(*id).or_insert(Buf { bytes: *bytes, used: true, named: false }).used = true;
                     }
-                    BufferEvent::Released => {
+                    // Metal's allocation keeps it until Metal lets go: Freed when the trace has it.
+                    BufferEvent::Released | BufferEvent::Freed => {
                         self.other.remove(id);
                     }
                 }
@@ -570,8 +571,12 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
 /// each other term the trace has, with the residuals.
 pub(crate) fn calibrate(records: &[Record]) -> String {
     use std::fmt::Write;
+    // Made and not released by the host, and made and not freed by Metal (once the trace has Freed).
     let mut live: HashMap<u64, u64> = HashMap::new();
-    // (wired, live, spans, texture copies, warm waiting)
+    let mut metal: HashMap<u64, u64> = HashMap::new();
+    let freed = records.iter().any(|r| matches!(r, Record::Buffer { event: BufferEvent::Freed, .. }));
+    // (wired, live, spans, texture copies, warm waiting): `live` is Metal's when the trace has Freed.
+
     let mut rows: Vec<[Option<f64>; 5]> = Vec::new();
     let mut lines = String::new();
     // Ids carry where a buffer lies only from the recorder of 422539f6 on; before, they count up
@@ -584,9 +589,13 @@ pub(crate) fn calibrate(records: &[Record]) -> String {
         match r {
             Record::Buffer { event: BufferEvent::Made, id, bytes, .. } => {
                 live.insert(*id, *bytes);
+                metal.insert(*id, *bytes);
             }
             Record::Buffer { event: BufferEvent::Released, id, .. } => {
                 live.remove(id);
+            }
+            Record::Buffer { event: BufferEvent::Freed, id, .. } => {
+                metal.remove(id);
             }
             Record::Frame { frame, sample } if sample.wired_mib.is_some() => {
                 let wired = sample.wired_mib.unwrap_or(0);
@@ -594,10 +603,12 @@ pub(crate) fn calibrate(records: &[Record]) -> String {
                 if collapsed.is_none() && wired + 1024 < peak {
                     collapsed = Some(*frame);
                 }
-                let all: u64 = live.values().sum();
+                let host: u64 = live.values().sum();
+                let held: u64 = metal.values().sum();
+                let (all, buffers) = if freed { (held, &metal) } else { (host, &live) };
                 // Distinct pages under the live buffers, by pool.
                 let mut spans: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
-                for (&id, &bytes) in &live {
+                for (&id, &bytes) in buffers {
                     let (pool, page) = id_place(id);
                     spans.entry(pool).or_default().push((page, page + bytes.div_ceil(PAGE)));
                 }
@@ -625,10 +636,11 @@ pub(crate) fn calibrate(records: &[Record]) -> String {
                 };
                 let _ = writeln!(
                     lines,
-                    "  frame {frame:6}: wired {} metal {} live {:5} {place} copies {} spans {} warm waiting {} released {} kept by views {}{}",
+                    "  frame {frame:6}: wired {} metal {} live {:5}{} {place} copies {} spans {} warm waiting {} released {} kept by views {}{}",
                     o(sample.wired_mib),
                     o(sample.metal_allocated_mib),
                     all / MIB,
+                    if freed { format!(" (host holds {:5}, released not freed {:5})", host / MIB, held.saturating_sub(host) / MIB) } else { String::new() },
                     o(sample.texture_copies_mib),
                     o(sample.spans_mib),
                     o(sample.warm_waiting),
@@ -908,6 +920,22 @@ mod tests {
         let t = table(&h, &recs, &usual(), false);
         println!("{t}");
         assert_eq!(t.lines().count(), 1 + usual().len());
+    }
+
+    /// With Freed in the trace, live is what Metal holds: a buffer released by the host and not yet
+    /// freed still counts.
+    #[test]
+    fn calibration_counts_buffers_until_metal_frees_them() {
+        let mut recs = Vec::new();
+        for i in 0..8u64 {
+            recs.push(Record::Buffer { frame: i, event: BufferEvent::Made, kind: BufferKind::Run, id: i, bytes: 64 * MIB });
+        }
+        recs.push(Record::Buffer { frame: 8, event: BufferEvent::Released, kind: BufferKind::Run, id: 0, bytes: 64 * MIB });
+        recs.push(Record::Buffer { frame: 8, event: BufferEvent::Released, kind: BufferKind::Run, id: 1, bytes: 64 * MIB });
+        recs.push(Record::Buffer { frame: 9, event: BufferEvent::Freed, kind: BufferKind::Run, id: 0, bytes: 64 * MIB });
+        recs.push(Record::Frame { frame: 10, sample: Sample::wired(2000) });
+        let text = calibrate(&recs);
+        assert!(text.contains("live   448 (host holds   384, released not freed    64)"), "{text}");
     }
 
     /// The fit finds wired's terms in a made-up run: wired = 900 + live + 0.25 * warm waiting, every
