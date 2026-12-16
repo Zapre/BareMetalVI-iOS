@@ -311,6 +311,49 @@ only, its wait for a GPU fence value (f_4fb0ad0), and only that unit compiles di
 `crates/baremetal-recomp/tests/win-compat/README.md`: the same snippets as on the Mac, with the real
 CPU as the oracle instead of Rosetta 2.
 
+### One function of the title against its x86 code: `check/fndiff.py`
+
+The snippet tests check instruction forms. `check/fndiff.py` checks whole functions of a built lift: a function
+and every function it calls directly, as lifted C, against the title's own x86-64 code on this PC's CPU.
+
+    python tools/lift-win/check/fndiff.py D:\port\bmvi-lift\lift-aw D:\port\bmvi-lift\fndiff\aw ^
+        4d9da60 50f6bb0@71bfd00:100 --cases 1000 --timeout 100 ^
+        --define RT_TSO --define RT_LOCK_FENCE --include D:\port\bmvi-lift\p2048-fence\aw\rt_flag.h
+
+How a run is set up:
+- **The image.** It is laid out by RVA and mapped at its preferred base. Every IAT slot points at an address of its
+  own that is not mapped.
+- **The original build.** `check/fndiff_driver.c` calls the x86 code at its address.
+- **The lifted build.** The same driver is built with `-DLIFTED`. It links the function's direct-call closure, taken
+  from the lift's units with the lift's own `rt.h`, a dispatch table of just those functions, and the crate's runtime
+  with the `tests/win-compat` shims. The defines are the build flags the phone build used.
+- **The cases.** Both builds run the same cases. A 4 MiB arena at a fixed address holds random words: pointers
+  into it, small numbers, zero, and words related to one just before them (equal, one more, 0x800 more), so that
+  checks like "a sequence word equals the position plus one" are met. Global ranges given after `@` are filled the
+  same way. The four argument registers get arena pointers. The stack is zeroed.
+- **The output.** One line per case: how the case ended (returned and with what, faulted where, called an address
+  outside the closure or an import, trapped, timed out), and every page of the image and the arena it changed, with a
+  hash of each. A fault is compared by its code and address, not its access kind: an x86 read-modify-write
+  instruction faults as a write, while its lifted C loads first and faults as a read at the same address. A call to
+  a non-canonical address faults on x86 with address -1, and the lifted runtime reports the call: these match.
+- **The environment.** The two builds are two processes, so for the length of a case both read the same TLS array
+  (the arena's start) and fixed process and thread ids, and the function starts with rax 0.
+- **Stability.** Each build runs the cases twice. A case whose two runs of one build differ (it reached memory outside
+  the arena and the image, which the process may or may not have mapped, or it depends on timing) is left out and
+  counted as unstable.
+- **What a difference means.** A line that differs between the builds is a lift bug, with two exceptions, counted
+  apart: a call into image code outside the closure, which the lifted build reports as a call and stops; and a fault
+  at an address outside the arena and the image, where the two programs have different memory mapped (their heaps,
+  their own code). A load through a non-canonical pointer is reported by Windows as a fault at -1 or, for some
+  instructions, with access 3 at 0: these match.
+
+What it does not check:
+- concurrency: there is one thread, and the memory order the phone build gives is not exercised;
+- paths the generated memory does not reach: the report gives the end counts per function;
+- the process's own TEB and TLS: the lifted build gets the same TEB, but a TLS block's contents can differ.
+
+A bug planted in the lifted C (one constant of `f_4d9da60`) shows as differing lines in the cases that reach it.
+
 ## Measured (2026-12-10, this PC, 6 jobs beside other work)
 
 | | |
