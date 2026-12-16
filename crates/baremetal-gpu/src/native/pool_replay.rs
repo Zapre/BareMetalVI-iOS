@@ -202,6 +202,11 @@ pub(crate) struct Summary {
     pub pages: u64,
     pub stream_pages: u64,
     pub first_violation: Option<u64>,
+    /// Root views whose run (`Regions::reach`) ended before their need: they read zeros past it.
+    /// How many, the bytes short in all, and the frame of the first.
+    pub short_roots: u64,
+    pub short_root_bytes: u64,
+    pub first_short_root: Option<u64>,
     /// The longest a page stayed violated, in frames, and the mean: from two sweeps before the one
     /// that found it marked (its lookup came after that) until a run held it.
     pub longest_frames: u64,
@@ -290,7 +295,7 @@ impl Replay {
                 }
             }
             Record::Sweep { frame, marks } => self.sweep(*frame, marks),
-            Record::Ask { frame, pool, at, size, .. } => self.ask(*frame, *pool as usize, *at, *size),
+            Record::Ask { frame, pool, at, size, root } => self.ask(*frame, *pool as usize, *at, *size, *root),
             // The trace's runs and their pairs are its own policy's; the replay makes its own.
             Record::Buffer { kind: BufferKind::Run | BufferKind::Pair, .. } => {}
             Record::Buffer { frame, event, id, bytes, .. } => {
@@ -445,11 +450,25 @@ impl Replay {
         }
     }
 
-    fn ask(&mut self, frame: u64, pool: usize, at: u64, size: u64) {
+    /// A command named `[at, at + size)` of pool `pool`, as `NativeHost::run_for` resolves it: the
+    /// run that holds it, or one made for it ([`Regions::hold`]); for a root view (`root`, `size` its
+    /// need) [`Regions::reach`], whose run may end before the need where the pool's runs stop: the
+    /// view then reads zeros past it ([`Summary::short_roots`]).
+    fn ask(&mut self, frame: u64, pool: usize, at: u64, size: u64, root: bool) {
         self.frame = frame;
         let Some(len) = self.pools.iter().find(|p| p.id == pool).map(|p| p.len) else { return };
         if self.runs.held(pool, at, size).is_none() {
-            self.runs.hold(pool, len, at, size, frame);
+            if root {
+                let (from, n) = self.runs.reach(pool, len, at, size, frame);
+                let wanted = at.saturating_add(size.clamp(1, super::regions::REACH)).min(len.max(at + 1));
+                if from + n < wanted {
+                    self.summary.short_roots += 1;
+                    self.summary.short_root_bytes += wanted - (from + n);
+                    self.summary.first_short_root.get_or_insert(frame);
+                }
+            } else {
+                self.runs.hold(pool, len, at, size, frame);
+            }
             self.sync_bufs();
         }
         self.idle.asked(pool, at, frame);
@@ -468,7 +487,8 @@ impl Replay {
         let runs = self.bufs.iter().map(|(k, (_, b))| (Some(k.0), *b));
         let gone = self.gone.iter().map(|&(_, pool, b)| (Some(pool), b));
         let all = runs.chain(gone).chain(self.other.values().map(|&b| (None, b)));
-        let (mut ws, mut stream_ws) = (0, 0);
+        // Runs made for commands' ranges over the pool's own (`Regions`'s extra runs) are buffers too.
+        let (mut ws, mut stream_ws) = (census.extra_bytes, 0);
         for (pool, b) in all {
             ws += b.bytes;
             if pool.is_some() && pool == stream {
@@ -532,13 +552,13 @@ pub(crate) fn replay(header: &Header, records: &[Record], policy: Policy) -> (Su
 pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], rows: bool) -> String {
     use std::fmt::Write;
     let mut out = String::from(
-        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB  violated pages stream/other (first)  trace's released/kept by views MiB\n",
+        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB  violated pages stream/other (first)  trace's released/kept by views MiB  short root views (MiB short, first)\n",
     );
     for p in policies {
         let (s, rs) = replay(header, records, p.clone());
         let _ = writeln!(
             out,
-            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}  {}/{} ({})  {}/{}",
+            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}  {}/{} ({})  {}/{}  {} ({}, {})",
             p.name, s.peak_runs_mib, s.peak_working_set_mib, s.peak_wired_mib, s.end_runs_mib, s.touches, s.lost_writes, s.pages,
             s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows,
             s.capture_misses, s.first_capture_miss.map_or("-".to_string(), |f| f.to_string()),
@@ -547,7 +567,10 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
             s.pages - s.stream_pages,
             s.first_violation.map_or("-".to_string(), |f| f.to_string()),
             s.trace_released_mib.map_or("-".to_string(), |v| v.to_string()),
-            s.trace_view_kept_mib.map_or("-".to_string(), |v| v.to_string())
+            s.trace_view_kept_mib.map_or("-".to_string(), |v| v.to_string()),
+            s.short_roots,
+            s.short_root_bytes / MIB,
+            s.first_short_root.map_or("-".to_string(), |f| f.to_string())
         );
         if rows {
             for r in rs {
