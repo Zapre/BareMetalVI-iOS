@@ -506,17 +506,24 @@ fn limit_of(raw: Option<&str>, phone: bool) -> Option<u64> {
 
 /// The title's own count of frames (its executable, version 1.0.2.1: the eight bytes at image offset
 /// +0x6cee308, which +0x24844d0 reads at each frame's end); `None` before the image is mapped, for another
-/// build of the title, and off Apple hosts.
+/// build of the title, off Apple hosts, and until the title has counted a frame ([`counted`]).
 pub(crate) fn title_frame() -> Option<u64> {
     #[cfg(target_vendor = "apple")]
     {
         const FRAME_INDEX: usize = 0x6CE_E308;
         let image = crate::modules::stream_budget::image()??;
         // SAFETY: the known build's mapped image; the word lies in its data.
-        Some(unsafe { ((image + FRAME_INDEX) as *const u64).read_volatile() })
+        counted(unsafe { ((image + FRAME_INDEX) as *const u64).read_volatile() })
     }
     #[cfg(not(target_vendor = "apple"))]
     None
+}
+
+/// The frame count's word as a count: `None` while the title has counted none. It holds all ones before
+/// its first frame (the host's own work before the title starts, a stage of shader builds of two minutes,
+/// was reported as a frame count standing at 18446744073709551615) and 0 before the image's data is set.
+fn counted(word: u64) -> Option<u64> {
+    (word != 0 && word != u64::MAX).then_some(word)
 }
 
 /// What the title's main thread waits for at the end of an update phase, for the report (its executable,
@@ -827,7 +834,7 @@ pub fn start() {
                     // has not stalled for the whole of it, but it has not made progress either.
                     let step = last.elapsed().as_secs().max(1);
                     last = Instant::now();
-                    let frame = title_frame().filter(|&frame| frame != 0);
+                    let frame = title_frame();
                     let standing = frame.map_or(Look::Nothing, |frame| frames.look(frame, step, frame_limit(limit)));
                     match watch.look(progress::ticks(), step, limit) {
                         Look::Report(n) => {
@@ -950,6 +957,15 @@ mod tests {
             assert_eq!(w.look(8, 1, 10), Look::Nothing);
         }
         assert_eq!(w.look(8, 1, 10), Look::Report(1));
+    }
+
+    #[test]
+    fn a_frame_count_is_none_until_the_title_has_counted_a_frame() {
+        assert_eq!(counted(u64::MAX), None);
+        assert_eq!(counted(0), None);
+        assert_eq!(counted(1), Some(1));
+        assert_eq!(counted(1874), Some(1874));
+        assert_eq!(counted(u64::MAX - 1), Some(u64::MAX - 1));
     }
 
     #[test]
