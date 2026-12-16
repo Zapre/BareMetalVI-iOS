@@ -208,6 +208,13 @@ impl Drop for Pool {
             .remove(&self.info.id);
         // SAFETY: this drop takes the only owner and never accesses the field again.
         let pool = unsafe { std::mem::ManuallyDrop::take(&mut self.pool) };
+        {
+            let mut view = PAGER_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+            if view.is_some_and(|(info, _, _)| info.id == self.info.id) {
+                *view = None;
+                baremetal_core::pool_runs::set_stream_pool(None);
+            }
+        }
         if let Some(observer) = observer() {
             if observer.holds_released_pools() {
                 // The consumer can acknowledge the release as soon as the callback publishes it.
@@ -738,6 +745,14 @@ fn note_pager_view(physical: &Physical, base: usize, len: usize) {
     }
     let info = slice.pool.info;
     *PAGER_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((info, base, len));
+    // For the GPU side's share of its runs over this pool (`BAREMETAL_POOL_RUNS_IDLE=measure`).
+    baremetal_core::pool_runs::set_stream_pool(Some(baremetal_core::pool_runs::StreamPool {
+        pool: info.id,
+        base: info.base,
+        len: info.len,
+        view: base,
+        view_len: len,
+    }));
     tracing::info!(
         pool = info.id,
         view = format_args!("{base:#x}"),

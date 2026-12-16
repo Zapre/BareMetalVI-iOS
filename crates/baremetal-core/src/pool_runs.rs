@@ -72,9 +72,50 @@ impl RunsIdle {
     }
 }
 
+/// The pool the title's streamed textures and geometry live in, as the system layer found it: the pool
+/// its pager keeps a view of every page of (`xmem_physical`, "title pager" line). For the GPU side's
+/// share of runs over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamPool {
+    /// The pool's number, as the pool observers number pools (`PoolInfo::id` on both sides).
+    pub pool: usize,
+    /// The pool's own mapping in this process, and its bytes (`PoolInfo::base`, `len`).
+    pub base: usize,
+    pub len: usize,
+    /// The title address of the pager's view of every page of it, and the view's bytes. A page is in use
+    /// while another mapping of the title shows it.
+    pub view: usize,
+    pub view_len: usize,
+}
+
+static STREAM_POOL: std::sync::Mutex<Option<StreamPool>> = std::sync::Mutex::new(None);
+
+/// The system layer says which pool is the title's stream pool once the title has made it and mapped its
+/// pager's view, and `None` when that pool is released.
+pub fn set_stream_pool(pool: Option<StreamPool>) {
+    *STREAM_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = pool;
+}
+
+/// The title's stream pool ([`set_stream_pool`]): `None` until the title has made it (and in a title
+/// build or host that has none known). Cheap enough to read at every look.
+pub fn stream_pool() -> Option<StreamPool> {
+    *STREAM_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_pool_is_what_was_said_last() {
+        // The only test that touches the process-wide value.
+        assert_eq!(stream_pool(), None);
+        let pool = StreamPool { pool: 7, base: 0x76_0000_0000, len: 2560 << 20, view: 0x70_0400_0000, view_len: 2560 << 20 };
+        set_stream_pool(Some(pool));
+        assert_eq!(stream_pool(), Some(pool));
+        set_stream_pool(None);
+        assert_eq!(stream_pool(), None);
+    }
 
     #[test]
     fn the_switch_is_off_measure_or_a_number_of_frames() {
