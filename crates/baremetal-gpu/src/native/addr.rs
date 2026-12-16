@@ -395,6 +395,14 @@ pub fn build_live(maps: &[Mapping], pairs: &mut Pairs, first: u32, live: &dyn Fn
 /// is the run `(from, size)` that holds the title page at byte `at` of pool `pool`, if one
 /// does. A page in no run is a null page.
 pub fn build_regions(maps: &[Mapping], pairs: &mut Pairs, first: u32, run: &dyn Fn(usize, u64) -> Option<(u64, u64)>) -> Vec<u32> {
+    build_regions_keeping(maps, pairs, first, false, run)
+}
+
+/// [`build_regions`], where with `keep_blocks` the 256 MiB region of a page in no run has its
+/// level-2 block all the same, as one with a page in a run has (`BAREMETAL_POOL_RUNS_IDLE=<frames>`,
+/// `runs_idle`): a lookup there marks an entry that names the page (`use_marks::address_of`), not
+/// one of the null block, so the page's run can be made again.
+pub fn build_regions_keeping(maps: &[Mapping], pairs: &mut Pairs, first: u32, keep_blocks: bool, run: &dyn Fn(usize, u64) -> Option<(u64, u64)>) -> Vec<u32> {
     let null = pair_index(first, 0);
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
@@ -413,22 +421,28 @@ pub fn build_regions(maps: &[Mapping], pairs: &mut Pairs, first: u32, run: &dyn 
             if pool_at + PAGE > m.pool_len {
                 continue;
             }
-            let (start, pair) = match last {
-                Some((pool, start, size, pair)) if pool == m.pool && pool_at >= start && pool_at + PAGE <= start + size => (start, pair),
-                _ => {
-                    // The whole page must be in the run: a view is as long as its run.
-                    let Some((start, size)) = run(m.pool, pool_at).filter(|&(start, size)| pool_at + PAGE <= start + size) else { continue };
-                    let pair = pairs.pair(Pairs::region_key(m.pool, m.base, m.pool_len, start, size));
-                    last = Some((m.pool, start, size, pair));
-                    (start, pair)
-                }
+            let held = match last {
+                Some((pool, start, size, pair)) if pool == m.pool && pool_at >= start && pool_at + PAGE <= start + size => Some((start, pair)),
+                // The whole page must be in the run: a view is as long as its run.
+                _ => match run(m.pool, pool_at).filter(|&(start, size)| pool_at + PAGE <= start + size) {
+                    Some((start, size)) => {
+                        let pair = pairs.pair(Pairs::region_key(m.pool, m.base, m.pool_len, start, size));
+                        last = Some((m.pool, start, size, pair));
+                        Some((start, pair))
+                    }
+                    None => None,
+                },
             };
-            let Some(pair) = pair else { continue };
+            let entry = held.and_then(|(start, pair)| Some((start, pair?)));
+            if entry.is_none() && !keep_blocks {
+                continue;
+            }
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
                 words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
                 words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
             }
+            let Some((start, pair)) = entry else { continue };
             let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
             words[at] = pair_index(first, pair);
             words[at + 1] = (page as u32).wrapping_sub((pool_at - start) as u32);
@@ -1096,5 +1110,43 @@ mod tests {
         assert!(pairs.changed_since(pairs.epoch + 1).is_none());
         // A chunk's key is not a run's.
         assert_eq!(Pairs::region(&pairs.table_key(&maps[0], 0)), None);
+    }
+
+    /// With idle runs let go (`BAREMETAL_POOL_RUNS_IDLE=<frames>`) a region whose mapped pages
+    /// are in no run keeps its level-2 block: its pages read as null pages all the same, but a
+    /// lookup's mark there names the page. Without, the table is as it was.
+    #[test]
+    fn a_region_without_runs_keeps_its_block_when_asked() {
+        let len = 40 * PAGE;
+        // Pool 1 at one region and pages 8-10 of it again at another; pool 2 at a third, no run.
+        let maps = [
+            map(0x10_0000_0000, len, 1, len, 0),
+            map(0x20_0000_0000, 3 * PAGE, 1, len, 8 * PAGE),
+            map(0x30_0000_0000, 8 * PAGE, 2, 8 * PAGE, 0),
+        ];
+        let run = |pool: usize, at: u64| (pool == 1 && (2 * PAGE..5 * PAGE).contains(&at)).then_some((2 * PAGE, 3 * PAGE));
+        let (mut lean, mut kept) = (Pairs::chunked(SHORT), Pairs::chunked(SHORT));
+        let without = build_regions(&maps, &mut lean, FIRST, &run);
+        assert_eq!(build_regions_keeping(&maps, &mut lean, FIRST, false, &run), without);
+        let with = build_regions_keeping(&maps, &mut kept, FIRST, true, &run);
+        // The regions that have a block, by block (`use_marks::regions_of_blocks`).
+        let blocks = |words: &[u32]| {
+            let mut of: Vec<(u32, usize)> = (0..LEVEL_1).filter(|&l1| words[l1] != 0).map(|l1| (words[l1], l1)).collect();
+            of.sort_unstable();
+            of.into_iter().map(|(_, l1)| l1).collect::<Vec<_>>()
+        };
+        assert_eq!(blocks(&without), [0x100]);
+        assert_eq!(blocks(&with), [0x100, 0x200, 0x300]);
+        // Every address reads the same through either table.
+        for at in [0x10_0000_0000, 0x10_0000_0000 + 3 * PAGE + 9, 0x20_0000_0000 + PAGE, 0x30_0000_0000 + 5 * PAGE, 0x40_0000_0000] {
+            assert_eq!(resolve(&with, &kept, at), resolve(&without, &lean, at), "{at:#x}");
+        }
+        assert_eq!(resolve(&with, &kept, 0x10_0000_0000 + 3 * PAGE + 9), Some((1, 3 * PAGE + 9)));
+        // A mark at a page in no run (`block × 4096 + page`) names it: its block is its region's.
+        for page in [0x20_0000_0000 + PAGE, 0x30_0000_0000 + 5 * PAGE] {
+            let block = with[(page >> 28) as usize] as usize;
+            assert_ne!(block, 0, "{page:#x}");
+            assert_eq!(blocks(&with)[block - 1] as u64, page >> 28);
+        }
     }
 }
