@@ -207,7 +207,7 @@ impl<W: Write> Recorder<W> {
         if self.views.insert(entry, (title_at, pool, offset, len, writable)) == Some((title_at, pool, offset, len, writable)) {
             return;
         }
-        self.put(&Record::View { frame, entry, title_at, pool: pool as u64, offset, len, writable, again });
+        self.put(&Record::View { frame, entry, title_at, pool: pool as u64, offset, len, writable, again, buffer: None });
     }
 
     /// The host (or the GPU, as the host knows) wrote `[title_at, +len)` through `[offset, +len)` of `pool`.
@@ -327,7 +327,7 @@ mod tests {
                 Record::Buffer { frame: 12, event: BufferEvent::FirstUsed, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
                 Record::Ask { frame: 13, pool: 3, at: 2 * PAGE, size: 4096, root: true, title_at: None },
                 Record::Map { frame: 14, title_at: 0x78_0000_0000, len: 4 * PAGE, pool: Some(3), offset: 2 * PAGE, gpu: true },
-                Record::View { frame: 14, entry: 0x1_0000_0020, title_at: 0x78_0000_0100, pool: 3, offset: 2 * PAGE + 0x100, len: 0x80, writable: true, again: false },
+                Record::View { frame: 14, entry: 0x1_0000_0020, title_at: 0x78_0000_0100, pool: 3, offset: 2 * PAGE + 0x100, len: 0x80, writable: true, again: false, buffer: None },
                 Record::Write { frame: 15, title_at: 0x78_0000_0200, len: 64, pool: 3, offset: 2 * PAGE + 0x200, source: WriteSource::CopyBack },
                 Record::Unmap { frame: 15, title_at: 0x78_0000_0000, len: 4 * PAGE },
                 Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 2, held: true, wrote: false }] },

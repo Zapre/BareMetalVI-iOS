@@ -39,7 +39,7 @@
 use std::io::{self, Read, Write};
 
 pub(crate) const MAGIC: [u8; 4] = *b"BMPT";
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 
 /// A set of pages (or chunks) as runs `(first, count)`, in order.
 pub(crate) type Runs = Vec<(u32, u32)>;
@@ -233,6 +233,9 @@ pub(crate) enum Record {
         len: u64,
         writable: bool,
         again: bool,
+        /// The buffer the view is over, by its [`Record::Buffer`] id (version 6); `None`: none, or the
+        /// null view.
+        buffer: Option<u64>,
     },
     /// The host or the GPU wrote `[title_at, title_at + len)` of title memory, through
     /// `[offset, offset + len)` of `pool`; `title_at` u64::MAX where the recorder does not know it
@@ -472,7 +475,7 @@ impl<W: Write> Writer<W> {
                 o.u64(*len);
                 8
             }
-            Record::View { frame, entry, title_at, pool, offset, len, writable, again } => {
+            Record::View { frame, entry, title_at, pool, offset, len, writable, again, buffer } => {
                 o.u64(*frame);
                 o.u64(*entry);
                 o.u64(*title_at);
@@ -480,6 +483,7 @@ impl<W: Write> Writer<W> {
                 o.u64(*offset);
                 o.u64(*len);
                 o.u8(u8::from(*writable) | u8::from(*again) << 1);
+                o.u64(buffer.unwrap_or(u64::MAX));
                 9
             }
             Record::Write { frame, title_at, len, pool, offset, source } => {
@@ -543,7 +547,7 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
     let mut i = In { bytes: &bytes, at: 4 };
     let version = i.u32()?;
     // Version 3 is version 4 with a sample of 8 fields (no release figures); version 4 is version 5
-    // without a title address on Ask.
+    // without a title address on Ask; version 5 is version 6 without the buffer on View.
     if !(3..=VERSION).contains(&version) {
         return Err(bad(&format!("version {version}, this reads 3 to {VERSION}")));
     }
@@ -605,7 +609,8 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
             9 => {
                 let (frame, entry, title_at, pool, offset, len) = (b.u64()?, b.u64()?, b.u64()?, b.u64()?, b.u64()?, b.u64()?);
                 let flags = b.u8()?;
-                Record::View { frame, entry, title_at, pool, offset, len, writable: flags & 1 != 0, again: flags & 2 != 0 }
+                let buffer = if version >= 6 { Some(b.u64()?).filter(|&id| id != u64::MAX) } else { None };
+                Record::View { frame, entry, title_at, pool, offset, len, writable: flags & 1 != 0, again: flags & 2 != 0, buffer }
             }
             10 => {
                 let (frame, title_at, len, pool, offset) = (b.u64()?, b.u64()?, b.u64()?, b.u64()?, b.u64()?);
@@ -677,7 +682,8 @@ mod tests {
             Record::Map { frame: 17, title_at: 0x7000_0000, len: 0x10_0000, pool: Some(3), offset: 0, gpu: true },
             Record::Map { frame: 17, title_at: 0x7100_0000, len: 0x1_0000, pool: None, offset: 0, gpu: false },
             Record::Unmap { frame: 18, title_at: 0x7000_0000, len: 0x1_0000 },
-            Record::View { frame: 18, entry: 77, title_at: 0x7000_2000, pool: 3, offset: 0x2000, len: 0x100, writable: true, again: false },
+            Record::View { frame: 18, entry: 77, title_at: 0x7000_2000, pool: 3, offset: 0x2000, len: 0x100, writable: true, again: false, buffer: Some(5) },
+            Record::View { frame: 18, entry: 78, title_at: 0x7000_2000, pool: 3, offset: 0x2000, len: 0x100, writable: false, again: true, buffer: None },
             Record::Write { frame: 18, title_at: 0x7000_3000, len: 0x400, pool: 3, offset: 0x3000, source: WriteSource::CopyBack },
             Record::Buffer { frame: 18, event: BufferEvent::FirstUsed, kind: BufferKind::Window, id: 5, bytes: 1 << 20 },
             Record::Buffer { frame: 18, event: BufferEvent::Released, kind: BufferKind::Pair, id: 6, bytes: 1 << 16 },

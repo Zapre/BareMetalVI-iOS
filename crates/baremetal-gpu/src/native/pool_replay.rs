@@ -806,6 +806,10 @@ pub(crate) fn stale(records: &[Record]) -> String {
     let mut map = TitleMap::default();
     // Writable views by entry: (title address, pool, offset, length, the frame it became stale).
     let mut views: HashMap<u64, (u64, u64, u64, u64, Option<u64>)> = HashMap::new();
+    // Version 6: the buffer each entry's view is over, and the entries over each buffer.
+    let mut entry_buffer: HashMap<u64, u64> = HashMap::new();
+    let mut buffer_entries: HashMap<u64, HashSet<u64>> = HashMap::new();
+    let (mut freed_named, mut first_freed_named) = (0u64, None);
     let (mut maps, mut writes, mut asks, mut view_count, mut unplaced, mut span_views) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut stale_writes: HashMap<&'static str, u64> = HashMap::new();
     let (mut stale_asks, mut stale_views) = (0u64, 0u64);
@@ -841,17 +845,34 @@ pub(crate) fn stale(records: &[Record]) -> String {
             }
             // A view over a span (pool u64::MAX: its title range crosses mappings; the host follows spans
             // itself): counted, its title range not checked.
-            Record::View { pool: u64::MAX, entry, .. } => {
+            Record::View { pool: u64::MAX, entry, buffer, .. } => {
                 view_count += 1;
                 span_views += 1;
                 views.remove(&entry);
+                name_buffer(&mut entry_buffer, &mut buffer_entries, entry, buffer);
             }
-            Record::View { frame: _, entry, title_at, pool, offset, len, writable, .. } => {
+            Record::View { frame: _, entry, title_at, pool, offset, len, writable, buffer, .. } => {
                 view_count += 1;
+                name_buffer(&mut entry_buffer, &mut buffer_entries, entry, buffer);
                 if writable {
                     views.insert(entry, (title_at, pool, offset, len, None));
                 } else {
                     views.remove(&entry);
+                }
+            }
+            // Metal let go of a buffer: an entry whose latest view is over it names freed memory, and
+            // work that reads the entry after this faults on the GPU.
+            Record::Buffer { frame, event: BufferEvent::Freed, id, .. } => {
+                if let Some(entries) = buffer_entries.remove(&id) {
+                    freed_named += entries.len() as u64;
+                    first_freed_named.get_or_insert_with(|| {
+                        let mut e: Vec<_> = entries.iter().copied().collect();
+                        e.sort_unstable();
+                        format!("frame {frame}: buffer {id:#x} freed while {} entries' views were over it (first {:#x})", e.len(), e[0])
+                    });
+                    for e in entries {
+                        entry_buffer.remove(&e);
+                    }
                 }
             }
             // A write whose title address the recorder did not know (u64::MAX): counted, not checked.
@@ -884,12 +905,29 @@ pub(crate) fn stale(records: &[Record]) -> String {
     let _ = writeln!(out, "  writes into memory the title had moved: {total} {by:?}");
     let _ = writeln!(out, "  command ranges over memory the title had moved: {stale_asks}");
     let _ = writeln!(out, "  writable views whose title range moved while held: {stale_views}");
-    for (what, first) in [("write", first_write), ("command range", first_ask), ("view", first_view)] {
+    let _ = writeln!(out, "  entries whose view was over a buffer when Metal freed it (version 6): {freed_named}");
+    for (what, first) in [("write", first_write), ("command range", first_ask), ("view", first_view), ("freed buffer still named", first_freed_named)] {
         if let Some(f) = first {
             let _ = writeln!(out, "  first stale {what}: {f}");
         }
     }
     out
+}
+
+/// Entry `entry`'s view is now over `buffer` (version 6; `None`: none, or the null view).
+fn name_buffer(entry_buffer: &mut HashMap<u64, u64>, buffer_entries: &mut HashMap<u64, HashSet<u64>>, entry: u64, buffer: Option<u64>) {
+    if let Some(old) = entry_buffer.remove(&entry)
+        && let Some(set) = buffer_entries.get_mut(&old)
+    {
+        set.remove(&entry);
+        if set.is_empty() {
+            buffer_entries.remove(&old);
+        }
+    }
+    if let Some(b) = buffer {
+        entry_buffer.insert(entry, b);
+        buffer_entries.entry(b).or_default().insert(entry);
+    }
 }
 
 /// Least squares by the normal equations; `None` when they are singular.
@@ -1197,8 +1235,8 @@ mod tests {
         let w = |frame, offset| Record::Write { frame, title_at: t + 0x1000, len: 0x100, pool: 3, offset, source: WriteSource::CopyBack };
         let recs = vec![
             Record::Map { frame: 1, title_at: t, len: 0x10_0000, pool: Some(3), offset: 0, gpu: true },
-            Record::View { frame: 1, entry: 9, title_at: t + 0x2000, pool: 3, offset: 0x2000, len: 0x100, writable: true, again: false },
-            Record::View { frame: 1, entry: 10, title_at: t + 0x8_0000, pool: 3, offset: 0x8_0000, len: 0x100, writable: true, again: false },
+            Record::View { frame: 1, entry: 9, title_at: t + 0x2000, pool: 3, offset: 0x2000, len: 0x100, writable: true, again: false, buffer: None },
+            Record::View { frame: 1, entry: 10, title_at: t + 0x8_0000, pool: 3, offset: 0x8_0000, len: 0x100, writable: true, again: false, buffer: None },
             w(2, 0x1000),
             Record::Ask { frame: 2, pool: 3, at: 0x1000, size: 0x10, root: false, title_at: Some(t + 0x1000) },
             Record::Unmap { frame: 3, title_at: t, len: 0x1_0000 },
@@ -1207,7 +1245,7 @@ mod tests {
             w(6, 0x1000),
             Record::Ask { frame: 6, pool: 3, at: 0x1000, size: 0x10, root: false, title_at: Some(t + 0x1000) },
             w(7, 0x40_1000),
-            Record::View { frame: 7, entry: 9, title_at: t + 0x2000, pool: 3, offset: 0x40_2000, len: 0x100, writable: true, again: true },
+            Record::View { frame: 7, entry: 9, title_at: t + 0x2000, pool: 3, offset: 0x40_2000, len: 0x100, writable: true, again: true, buffer: None },
         ];
         let text = stale(&recs);
         println!("{text}");
@@ -1219,6 +1257,18 @@ mod tests {
         // Mapped elsewhere: the frame 6 write names where the title range lies now.
         let late = stale(&recs[7..]);
         assert!(late.contains("frame 6: a texture copy back of title 0x70001000+0x100 through pool 3 0x1000: 0x70001000 lies over pool 3 0x401000, not pool 3 0x1000"), "{late}");
+    }
+
+    /// Version 6: a buffer Metal frees while an entry's latest view is over it is named; one whose
+    /// entries moved to another buffer first is not.
+    #[test]
+    fn a_buffer_freed_while_an_entry_names_it_is_named() {
+        let v = |frame, entry, buffer| Record::View { frame, entry, title_at: 0x7000_0000, pool: 3, offset: 0, len: 0x100, writable: false, again: true, buffer };
+        let free = |frame, id| Record::Buffer { frame, event: BufferEvent::Freed, kind: BufferKind::Run, id, bytes: 0x1_0000 };
+        let recs = vec![v(1, 0x100, Some(7)), v(1, 0x120, Some(7)), v(1, 0x140, Some(8)), v(2, 0x140, Some(9)), free(3, 8), v(3, 0x120, Some(9)), free(4, 7)];
+        let text = stale(&recs);
+        assert!(text.contains("entries whose view was over a buffer when Metal freed it (version 6): 1"), "{text}");
+        assert!(text.contains("first stale freed buffer still named: frame 4: buffer 0x7 freed while 1 entries' views were over it (first 0x100)"), "{text}");
     }
 
     /// The title's map keeps the parts of a mapping another one cuts.
