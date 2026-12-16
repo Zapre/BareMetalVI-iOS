@@ -1563,6 +1563,8 @@ impl Metal {
     /// so no piece starts before what the submission waits for (values already reached cost
     /// nothing), and the piece waits for the one before it (`after`: the submission's piece event
     /// and the value that piece raises it to, by the GPU or, if the GPU fails it, by its recovery).
+    /// On a queue the host does not order the caller passes neither, unless the piece before held
+    /// fills for its completion handler: that queue runs its command buffers in order.
     fn next_piece(
         &self,
         queue: &Queue,
@@ -1583,6 +1585,8 @@ impl Metal {
         }
         if let Some((event, v)) = after {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(event), v);
+            #[cfg(test)]
+            PIECE_WAITS.with(|n| n.set(n.get() + 1));
         }
         Ok(cb)
     }
@@ -2954,7 +2958,14 @@ impl GraphicsBackend for Metal {
                 });
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
                 first = n + 1;
-                cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
+                // A queue the host does not order (the phone) runs its command buffers one after
+                // another: the next piece waits on the GPU only for fills this one held for its
+                // completion handler. Its watchdog fails a command buffer parked on an event wait
+                // behind a long one after about 5 s, where one queued without a wait has its own
+                // ~11 s (launch 1797400734: a signal-only command buffer after a split first world
+                // frame failed with a GPU timeout 5.0 s after its commit).
+                let (waits, after) = if ordered || held { (work.waits, Some((&**event, piece))) } else { (&[][..], None) };
+                cb = match self.next_piece(queue, waits, &mut attached_heaps, after) {
                     Ok(cb) => {
                         if let Some(o) = order {
                             o.reset_piece();
@@ -4410,6 +4421,8 @@ std::thread_local! {
     static FAIL_AFTER_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: this thread's next split submission gets no piece event.
     static FAIL_PIECE_EVENT: Cell<bool> = const { Cell::new(false) };
+    /// Tests: the waits on the piece before that this thread's pieces encoded.
+    static PIECE_WAITS: Cell<u32> = const { Cell::new(0) };
 }
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
@@ -7662,6 +7675,37 @@ mod owed_tests {
                     "split {split} round {round}: the held fill overwrote the next command buffer's value"
                 );
             }
+        }
+    }
+
+    /// On a queue the host does not order, a split submission's pieces wait for nothing on the GPU
+    /// (the phone's watchdog fails a command buffer parked on a wait behind a long one) and still
+    /// run in order, the last one signalling the fence; on an ordered queue each piece after the
+    /// first waits for the one before.
+    #[test]
+    fn pieces_of_an_unordered_queue_wait_for_nothing_and_still_run_in_order() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(4);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        // 12 passes, three pieces of 4: each fills the same 8 bytes with its number, so only the
+        // last one's value stays if they run in order.
+        let passes: Vec<_> = (0..12u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(0)), len: 8, value: n + 1 }]))
+            .collect();
+        for (ordered, waits) in [(false, 0), (true, 2)] {
+            let q = m.create_queue().unwrap();
+            q.1.set(ordered);
+            let fence = m.create_fence(0).unwrap();
+            PIECE_WAITS.with(|n| n.set(0));
+            let signals = [(&fence, 1)];
+            m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals }).unwrap();
+            assert_eq!(PIECE_WAITS.with(|n| n.get()), waits, "ordered {ordered}");
+            assert!(m.wait(&fence, 1, 5000), "ordered {ordered}: the last piece signals");
+            // SAFETY: inside the region; the GPU is done with it.
+            assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [12; 8], "ordered {ordered}");
         }
     }
 
