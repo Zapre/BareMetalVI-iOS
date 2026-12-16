@@ -348,38 +348,57 @@ fn sync() {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(16);
-            let mut barren = 0;
-            let finished = loop {
-                let before = pulled.fetched_bytes;
-                match link.pull(
-                    &crate::data::documents(),
-                    connections,
-                    &mut pulled,
-                    &mut |line| logln!("{line}"),
-                ) {
-                    Ok(()) => break true,
-                    Err(e) => {
-                        logln!("sync: {e}");
-                        barren = if pulled.fetched_bytes > before {
-                            0
-                        } else {
-                            barren + 1
-                        };
-                        if barren >= 12 {
-                            break false;
+            let pull = |link: &mut crate::sync::Link, pulled: &mut crate::sync::Pulled| {
+                let mut barren = 0;
+                loop {
+                    let before = pulled.fetched_bytes;
+                    match link.pull(
+                        &crate::data::documents(),
+                        connections,
+                        pulled,
+                        &mut |line| logln!("{line}"),
+                    ) {
+                        Ok(()) => break true,
+                        Err(e) => {
+                            logln!("sync: {e}");
+                            barren = if pulled.fetched_bytes > before {
+                                0
+                            } else {
+                                barren + 1
+                            };
+                            if barren >= 12 {
+                                break false;
+                            }
+                            logln!(
+                                "sync: trying again in 5 s (keep the app open; Tailscale must stay on)"
+                            );
+                            std::thread::sleep(std::time::Duration::from_secs(5));
                         }
-                        logln!(
-                            "sync: trying again in 5 s (keep the app open; Tailscale must stay on)"
-                        );
-                        std::thread::sleep(std::time::Duration::from_secs(5));
                     }
                 }
             };
+            // Everything but the translation map first (the link names no build of it yet).
+            let mut finished = pull(&mut link, &mut pulled);
             // What arrived may be settings, or folders the settings depend on (a pack folder turns
             // the pack switches on): read them again unless a title is already running.
             if pulled.fetched > 0 && !BOOTED.load(Ordering::SeqCst) {
                 for line in crate::data::reapply_environment() {
                     logln!("{line}");
+                }
+            }
+            // Then this build's folder of the PC's translations (`translations/<build>`). Its name
+            // comes from the translator and the translation switches, and is fixed for the process
+            // the first time it is asked for: so only now, with the settings that arrived applied.
+            if finished {
+                let build = baremetal_gpu::shader_cache::build_folder();
+                logln!(
+                    "sync: the PC's translations for this build, if it has them: translations/{build}"
+                );
+                link.set_translations(Some(&build));
+                let fetched = pulled.fetched;
+                finished = pull(&mut link, &mut pulled);
+                if pulled.fetched > fetched {
+                    logln!("sync: {} translations fetched", pulled.fetched - fetched);
                 }
             }
             let seconds = started.elapsed().as_secs_f64();
