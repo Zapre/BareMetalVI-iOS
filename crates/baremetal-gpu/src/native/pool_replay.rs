@@ -32,7 +32,7 @@
 //! never a violation.
 
 use super::follow::{FollowInputs, FollowOpts, PoolIn, follow_pools};
-use super::pool_trace::{self, BufferEvent, Header, Mark, PoolSeen, Record, Sample, bits_of_runs};
+use super::pool_trace::{BufferEvent, BufferKind, Header, Mark, PoolSeen, Record, Sample, bits_of_runs};
 use super::regions::{PAGE, Regions, bit};
 use super::runs_idle::RunsIdle;
 use std::collections::{HashMap, HashSet};
@@ -262,7 +262,9 @@ impl Replay {
             }
             Record::Sweep { frame, marks } => self.sweep(*frame, marks),
             Record::Ask { frame, pool, at, size, .. } => self.ask(*frame, *pool as usize, *at, *size),
-            Record::Buffer { frame, event, id, bytes } => {
+            // The trace's runs and their pairs are its own policy's; the replay makes its own.
+            Record::Buffer { kind: BufferKind::Run | BufferKind::Pair, .. } => {}
+            Record::Buffer { frame, event, id, bytes, .. } => {
                 self.frame = *frame;
                 match event {
                     BufferEvent::Made => {
@@ -501,6 +503,95 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
     out
 }
 
+/// The wired memory the trace's own run measured, fitted on what it held: at each [`Record::Frame`]
+/// with wired, `used` is the bytes of the buffers over pool memory alive that work had used (every
+/// kind, as the trace has them), with the sample's other terms. A least-squares fit of wired on
+/// `used` alone, and on `used` with each other term the trace has, with the residuals.
+pub(crate) fn calibrate(records: &[Record]) -> String {
+    use std::fmt::Write;
+    let mut live: HashMap<u64, Buf> = HashMap::new();
+    // (wired, used, spans, texture copies, warm waiting)
+    let mut rows: Vec<[Option<f64>; 5]> = Vec::new();
+    for r in records {
+        match r {
+            Record::Buffer { event, id, bytes, .. } => match event {
+                BufferEvent::Made => {
+                    live.insert(*id, Buf { bytes: *bytes, used: false });
+                }
+                BufferEvent::FirstUsed => live.entry(*id).or_insert(Buf { bytes: *bytes, used: true }).used = true,
+                BufferEvent::Released => {
+                    live.remove(id);
+                }
+            },
+            Record::Frame { sample, .. } if sample.wired_mib.is_some() => {
+                let used: u64 = live.values().filter(|b| b.used).map(|b| b.bytes).sum();
+                let f = |v: Option<u32>| v.map(f64::from);
+                rows.push([f(sample.wired_mib), Some((used / MIB) as f64), f(sample.spans_mib), f(sample.texture_copies_mib), f(sample.warm_waiting)]);
+            }
+            _ => {}
+        }
+    }
+    let names = ["used", "spans", "texture copies", "warm waiting"];
+    let mut out = format!("calibration: {} samples with wired\n", rows.len());
+    let base: Vec<f64> = rows.iter().filter_map(|r| Some(r[0]? - r[1]?)).collect();
+    if !base.is_empty() {
+        let mean = base.iter().sum::<f64>() / base.len() as f64;
+        let sd = (base.iter().map(|b| (b - mean).powi(2)).sum::<f64>() / base.len() as f64).sqrt();
+        let _ = writeln!(out, "  wired - used: mean {mean:.0} MiB, sd {sd:.0} (the replay's base is {WIRED_BASE_MIB})");
+    }
+    // Terms the trace has in every row and that change.
+    let have: Vec<usize> = (1..5)
+        .filter(|&c| {
+            let v: Vec<f64> = rows.iter().filter_map(|r| r[c]).collect();
+            v.len() == rows.len() && v.iter().any(|&x| (x - v[0]).abs() > 0.5)
+        })
+        .collect();
+    for cols in [vec![1], have.clone()] {
+        if cols.is_empty() || !cols.contains(&1) || rows.len() <= cols.len() + 1 {
+            continue;
+        }
+        let xs: Vec<Vec<f64>> = rows.iter().map(|r| std::iter::once(1.0).chain(cols.iter().map(|&c| r[c].unwrap_or(0.0))).collect()).collect();
+        let ys: Vec<f64> = rows.iter().map(|r| r[0].unwrap_or(0.0)).collect();
+        let Some(coef) = least_squares(&xs, &ys) else { continue };
+        let res: Vec<f64> = xs.iter().zip(&ys).map(|(x, y)| y - x.iter().zip(&coef).map(|(a, b)| a * b).sum::<f64>()).collect();
+        let sd = (res.iter().map(|e| e * e).sum::<f64>() / res.len() as f64).sqrt();
+        let worst = res.iter().fold(0.0f64, |m, e| m.max(e.abs()));
+        let terms: Vec<String> = cols.iter().zip(&coef[1..]).map(|(&c, b)| format!("{b:.3} * {}", names[c - 1])).collect();
+        let _ = writeln!(out, "  wired = {:.0} + {}; residual sd {sd:.0} MiB, worst {worst:.0}", coef[0], terms.join(" + "));
+    }
+    out
+}
+
+/// Least squares by the normal equations; `None` when they are singular.
+fn least_squares(xs: &[Vec<f64>], ys: &[f64]) -> Option<Vec<f64>> {
+    let k = xs.first()?.len();
+    let mut a = vec![vec![0.0; k + 1]; k];
+    for (x, y) in xs.iter().zip(ys) {
+        for i in 0..k {
+            for j in 0..k {
+                a[i][j] += x[i] * x[j];
+            }
+            a[i][k] += x[i] * y;
+        }
+    }
+    for c in 0..k {
+        let p = (c..k).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if a[p][c].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(c, p);
+        for r in 0..k {
+            if r != c {
+                let f = a[r][c] / a[c][c];
+                for j in c..=k {
+                    a[r][j] -= f * a[c][j];
+                }
+            }
+        }
+    }
+    Some((0..k).map(|i| a[i][k] / a[i][i]).collect())
+}
+
 /// The policies replayed when none are asked for.
 pub(crate) fn usual() -> Vec<Policy> {
     [
@@ -525,7 +616,7 @@ pub(crate) fn usual() -> Vec<Policy> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::pool_trace::{Mark, Writer};
+    use super::super::pool_trace::{self, Mark, Writer};
     use super::*;
 
     const MB64: u64 = 64 << 20;
@@ -691,6 +782,41 @@ mod tests {
         let t = table(&h, &recs, &usual(), false);
         println!("{t}");
         assert_eq!(t.lines().count(), 1 + usual().len());
+    }
+
+    /// The fit finds wired's terms in a made-up run: wired = 900 + used + 0.25 * warm waiting.
+    #[test]
+    fn calibration_finds_the_terms() {
+        let mut recs = Vec::new();
+        for i in 0..40u64 {
+            recs.push(Record::Buffer { frame: i, event: BufferEvent::Made, kind: BufferKind::Window, id: i, bytes: 32 * MIB });
+            if i % 2 == 0 {
+                recs.push(Record::Buffer { frame: i, event: BufferEvent::FirstUsed, kind: BufferKind::Window, id: i, bytes: 32 * MIB });
+            }
+            let used = (i / 2 + 1) * 32;
+            let warm = ((i * 37) % 1024 * 4) as u32;
+            recs.push(Record::Frame {
+                frame: i,
+                sample: Sample {
+                    wired_mib: Some((900 + used + u64::from(warm) / 4) as u32),
+                    warm_waiting: Some(warm),
+                    ..Sample::default()
+                },
+            });
+        }
+        let text = calibrate(&recs);
+        println!("{text}");
+        assert!(text.contains("wired = 900 + 1.000 * used + 0.250 * warm waiting; residual sd 0"), "{text}");
+    }
+
+    /// The trace's runs and pairs are not the replay's: they do not count in its working set.
+    #[test]
+    fn the_traces_runs_are_not_counted_again() {
+        let (h, mut recs) = made_up();
+        recs.push(Record::Buffer { frame: 599, event: BufferEvent::Made, kind: BufferKind::Run, id: 1, bytes: 64 * MIB });
+        recs.push(Record::Buffer { frame: 599, event: BufferEvent::Made, kind: BufferKind::Window, id: 2, bytes: 32 * MIB });
+        let (s, _) = replay(&h, &recs, Policy::off());
+        assert_eq!(s.peak_working_set_mib, 96 + 32);
     }
 
     /// `BAREMETAL_POOL_REPLAY=<trace>`: replays a trace from the phone (see the module's notes).

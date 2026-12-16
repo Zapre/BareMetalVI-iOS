@@ -6,7 +6,7 @@ from the crate's sources with `#[path]`. `baremetal-gpu`'s own tests do not buil
 format is in `crates/baremetal-gpu/src/native/pool_trace.rs`; the replay and what it reports are in
 `pool_replay.rs` beside it.
 
-    cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [--rows] [<policy> ...]
+    cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [--rows] [--calibrate] [--stream <pool id>] [<policy> ...]
     cargo test --release --manifest-path tools/pool-replay/Cargo.toml
 
 A policy is `name:key=value,...`:
@@ -31,7 +31,14 @@ With no policies given, the usual set is replayed (`pool_replay::usual`). Each p
 - violations: pages a lookup or a command reached while the policy had let their run go, with the
   marks that were stores (lost writes) and how long the pages read zeros.
 
-Record the trace with nothing let go (`BAREMETAL_POOL_RUNS_IDLE` off or long). Its marks are then
-every page the GPU used.
+Record with marks on (`BAREMETAL_POOL_RUNS_IDLE=measure`, or with drops). A lookup into a page that
+was let go still marks it, so the stream is every page the GPU used whatever the trace's own policy.
+But what the title did after a miss of the trace's own run may differ: the replay counts those
+misses and reports the frame of the first.
+
+`--calibrate` fits the trace's own wired samples on the buffers it held that work had used, alone and
+with the sample's other terms (spans, texture copies, the render warm-up's pipelines waiting).
+`--stream <id>` names the stream pool when the recorder opened before the stream pool was known: the
+log line of the open names it.
 
 A trace is game-derived data. Keep it outside the repository.

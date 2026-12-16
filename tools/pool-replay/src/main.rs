@@ -1,6 +1,8 @@
 //! `pool_replay <trace> [<policy> ...]`: the pool runs' policy replayed on a pool trace from the phone
 //! (`BAREMETAL_POOL_TRACE`), one line per policy (`Policy::parse`: `name:idle=64,stream_only,...`;
-//! the usual set without any). `--rows` prints each policy's rows too.
+//! the usual set without any). `--rows` prints each policy's rows too; `--calibrate` fits the trace's
+//! own wired samples on what it held (`pool_replay::calibrate`); `--stream <id>` names the stream pool
+//! where the trace's header has none.
 //!
 //! The policy is baremetal-gpu's own code: `regions.rs`, `runs_idle.rs`, `follow.rs`, `pool_trace.rs`
 //! and `pool_replay.rs` are compiled here from the crate's sources, as siblings, as they are in its
@@ -27,9 +29,17 @@ mod use_marks {
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let rows = args.iter().any(|a| a == "--rows");
-    args.retain(|a| a != "--rows");
+    let calibrate = args.iter().any(|a| a == "--calibrate");
+    args.retain(|a| a != "--rows" && a != "--calibrate");
+    // `--stream <id>`: the stream pool, where the trace's header has none (the recorder opened before
+    // the system layer named it; the log line of the open says which it became).
+    let stream = args.iter().position(|a| a == "--stream").map(|i| {
+        let v = args.get(i + 1).and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| panic!("--stream takes a pool id"));
+        args.drain(i..i + 2);
+        v
+    });
     let Some(path) = args.first().cloned() else {
-        eprintln!("usage: pool_replay <trace> [--rows] [<name:key=value,...> ...]");
+        eprintln!("usage: pool_replay <trace> [--rows] [--calibrate] [--stream <pool id>] [<name:key=value,...> ...]");
         std::process::exit(2);
     };
     let policies = if args.len() > 1 {
@@ -38,9 +48,15 @@ fn main() {
         pool_replay::usual()
     };
     let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let (header, records) = pool_trace::read(std::io::BufReader::new(file)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let (mut header, records) = pool_trace::read(std::io::BufReader::new(file)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    if stream.is_some() {
+        header.stream_pool = stream;
+    }
     let t0 = std::time::Instant::now();
     println!("{} records; {:?}", records.len(), header);
+    if calibrate {
+        print!("{}", pool_replay::calibrate(&records));
+    }
     print!("{}", pool_replay::table(&header, &records, &policies, rows));
     println!("{:.1} s for {} policies", t0.elapsed().as_secs_f64(), policies.len());
 }

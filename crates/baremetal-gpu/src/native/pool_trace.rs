@@ -16,8 +16,9 @@
 //!   held it and whether a store or an atomic reached it. A sweep that found nothing is a record
 //!   too: the policy's clock counts sweeps.
 //! * [`Record::Ask`]: a range a command named (`run_for`).
-//! * [`Record::Buffer`]: a run's buffer, or another buffer over pool memory, made, first named by
-//!   work, or let go, with its size: what Metal wires.
+//! * [`Record::Buffer`]: a buffer the host wraps over pool memory ([`BufferKind`]: a run's, a
+//!   window's, a pool's, a pair's), made, first named by work, or let go, with its size: what Metal
+//!   wires.
 //! * [`Record::Frame`]: the title's frame and what was measured then ([`Sample`]): the system's
 //!   wired memory, the footprint, Metal's allocation, texture copies, spans and the render warm-up's
 //!   pipelines, for the wired estimate's terms.
@@ -27,7 +28,7 @@
 use std::io::{self, Read, Write};
 
 pub(crate) const MAGIC: [u8; 4] = *b"BMPT";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// A set of pages (or chunks) as runs `(first, count)`, in order.
 pub(crate) type Runs = Vec<(u32, u32)>;
@@ -110,6 +111,17 @@ impl Sample {
     }
 }
 
+/// What a buffer over pool memory is: the replay makes runs (and their pairs) itself per policy,
+/// and takes the others as the trace has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferKind {
+    Run,
+    Window,
+    Pool,
+    Pair,
+    Other,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BufferEvent {
     Made,
@@ -147,6 +159,7 @@ pub(crate) enum Record {
     Buffer {
         frame: u64,
         event: BufferEvent,
+        kind: BufferKind,
         id: u64,
         bytes: u64,
     },
@@ -317,12 +330,19 @@ impl<W: Write> Writer<W> {
                 o.u8(u8::from(*root));
                 3
             }
-            Record::Buffer { frame, event, id, bytes } => {
+            Record::Buffer { frame, event, kind, id, bytes } => {
                 o.u64(*frame);
                 o.u8(match event {
                     BufferEvent::Made => 0,
                     BufferEvent::FirstUsed => 1,
                     BufferEvent::Released => 2,
+                });
+                o.u8(match kind {
+                    BufferKind::Run => 0,
+                    BufferKind::Window => 1,
+                    BufferKind::Pool => 2,
+                    BufferKind::Pair => 3,
+                    BufferKind::Other => 4,
                 });
                 o.u64(*id);
                 o.u64(*bytes);
@@ -415,7 +435,14 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
                     1 => BufferEvent::FirstUsed,
                     _ => BufferEvent::Released,
                 };
-                Record::Buffer { frame, event, id: b.u64()?, bytes: b.u64()? }
+                let kind = match b.u8()? {
+                    0 => BufferKind::Run,
+                    1 => BufferKind::Window,
+                    2 => BufferKind::Pool,
+                    3 => BufferKind::Pair,
+                    _ => BufferKind::Other,
+                };
+                Record::Buffer { frame, event, kind, id: b.u64()?, bytes: b.u64()? }
             }
             5 => {
                 let frame = b.u64()?;
@@ -461,7 +488,8 @@ mod tests {
             Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 9, held: true, wrote: true }] },
             Record::Sweep { frame: 24, marks: vec![] },
             Record::Ask { frame: 17, pool: 3, at: 0x1_0008, size: 64, root: false },
-            Record::Buffer { frame: 18, event: BufferEvent::FirstUsed, id: 5, bytes: 1 << 20 },
+            Record::Buffer { frame: 18, event: BufferEvent::FirstUsed, kind: BufferKind::Window, id: 5, bytes: 1 << 20 },
+            Record::Buffer { frame: 18, event: BufferEvent::Released, kind: BufferKind::Pair, id: 6, bytes: 1 << 16 },
             Record::FollowSame { frame: 12, first_bound: 950 },
             Record::Frame { frame: 19, sample: Sample::wired(6100) },
             Record::Frame {
