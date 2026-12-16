@@ -1002,6 +1002,20 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
     mesh: bool,
     start: impl FnOnce() -> Result<J, String>,
 ) -> Result<Option<T>, String> {
+    within_until(compiling, key, wait, std::time::Duration::ZERO, mesh, start)
+}
+
+/// As [`within`], for a job whose compile may take as long as a caller waiting `longest` would
+/// let it ([`crate::archive::compile_deadline`]), when that is longer than `wait`: the job is the
+/// one that caller joins later, deadline and all.
+pub(crate) fn within_until<T: 'static, J: FnOnce() -> T + Send + 'static>(
+    compiling: &Compiling<T>,
+    key: [u8; 32],
+    wait: std::time::Duration,
+    longest: std::time::Duration,
+    mesh: bool,
+    start: impl FnOnce() -> Result<J, String>,
+) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
     let started = compiling.borrow_mut().remove(&key);
     let (rx, done, wait) = match started {
@@ -1024,7 +1038,7 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let done = std::sync::Arc::new(CompileDone::new(crate::archive::compile_deadline(wait)));
+            let done = std::sync::Arc::new(CompileDone::new(crate::archive::compile_deadline(wait.max(longest))));
             let finish = Finish(done.clone());
             compile_later(Box::new(move || {
                 let _finish = finish;
@@ -1094,6 +1108,27 @@ fn a_compile_that_panics_answers_and_the_compile_threads_go_on() {
         assert!(made.is_err_and(|e| e.contains("ended without a result")));
     }
     assert_eq!(within(&compiling, [0xff; 32], Duration::from_secs(30), false, || Ok(|| 9u8)), Ok(Some(9)));
+}
+
+/// A compile started with no wait for a later caller that waits 120 s has that caller's deadline,
+/// not the plain 60 s: the caller joins it as it is.
+#[test]
+fn a_compile_started_for_a_longer_wait_keeps_that_deadline() {
+    use std::time::Duration;
+    let compiling = Compiling::<u8>::default();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let job = move || {
+        let _ = rx.recv();
+        4u8
+    };
+    assert_eq!(within_until(&compiling, [2; 32], Duration::ZERO, Duration::from_secs(120), false, || Ok(job)), Ok(None));
+    assert_eq!(compiling.borrow().get(&[2; 32]).map(|(_, d)| d.deadline), Some(Duration::from_secs(120)));
+    drop(tx);
+    let joined = within(&compiling, [2; 32], Duration::from_secs(30), false, || -> Result<fn() -> u8, String> { panic!("joined, not started again") });
+    assert_eq!(joined, Ok(Some(4)));
+    let plain = within(&compiling, [3; 32], Duration::ZERO, false, || Ok(|| 5u8));
+    let deadline = compiling.borrow().get(&[3; 32]).map(|(_, d)| d.deadline);
+    assert!(plain == Ok(Some(5)) || deadline == Some(crate::archive::compile_deadline(Duration::ZERO)));
 }
 
 /// A compile whose answer will not come is given up with an error, not taken as still compiling
@@ -1186,6 +1221,23 @@ impl Metal {
     /// A [`ComputeWarmer`] for this device, its converter and pipeline archive.
     pub fn compute_warmer(&self) -> Result<ComputeWarmer, String> {
         Ok(ComputeWarmer(self.compiler()?))
+    }
+
+    /// The compute pipeline of `dxil`, converted and compiled on a `pipeline-compile` thread if
+    /// it comes within `wait`; its compile may take as long as a wait of `longest` lets it.
+    fn compute_within(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+        wait: std::time::Duration,
+        longest: std::time::Duration,
+    ) -> Result<Option<Pipeline>, String> {
+        let deadline = crate::archive::compile_deadline(wait.max(longest));
+        let made = within_until(&self.compiling, compile_key(dxil, layout), wait, longest, compute_offlock(), || {
+            let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
+            Ok(move || compiler.compute(&dxil, layout.as_ref(), deadline))
+        })?;
+        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
 }
 
@@ -1543,12 +1595,18 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        let deadline = crate::archive::compile_deadline(wait);
-        let made = within(&self.compiling, compile_key(dxil, layout), wait, compute_offlock(), || {
-            let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || compiler.compute(&dxil, layout.as_ref(), deadline))
-        })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
+        self.compute_within(dxil, layout, wait, wait)
+    }
+
+    /// Started with no wait, as a compile whose dispatch will wait `longest` for it may take:
+    /// one cut at the plain deadline was refused for the run when that dispatch joined it.
+    fn start_compute_pipeline(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+        longest: std::time::Duration,
+    ) -> Result<Option<Pipeline>, String> {
+        self.compute_within(dxil, layout, std::time::Duration::ZERO, longest)
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {

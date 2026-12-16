@@ -534,6 +534,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// refuses is left for the title's use to refuse (and count) as before.
     pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
         let (mut made, mut failed) = (0, 0);
+        // A compile still running when the title binds its pipeline is the one that bind joins:
+        // it may take as long as that bind waits (`BAREMETAL_COMPUTE_WAIT_S`). Cut at the plain
+        // 60 s, two cold compiles of 60-71 s were refused for the whole run (launch 1797396464).
+        #[cfg(target_vendor = "apple")]
+        let longest = super::compute_hold::wait().unwrap_or_default();
+        #[cfg(not(target_vendor = "apple"))]
+        let longest = std::time::Duration::ZERO;
         let left = shaders
             .into_iter()
             .filter(|(name, shader)| {
@@ -542,7 +549,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     return false;
                 };
                 let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
-                match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
+                match self.host.backend.start_compute_pipeline(&shader.dxil, binding.layout().as_ref(), longest) {
                     Ok(None) => true,
                     Ok(Some(pso)) => {
                         made += 1;

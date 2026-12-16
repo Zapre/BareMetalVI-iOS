@@ -324,6 +324,16 @@ pub trait ComputeBackend {
         }
         .map(Some)
     }
+    /// As [`Self::create_compute_pipeline_within`] with no wait, for a pipeline made ahead of its
+    /// use: its compile may take as long as the use, which waits up to `longest`, would let it.
+    fn start_compute_pipeline(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+        _longest: std::time::Duration,
+    ) -> Result<Option<Self::Pipeline>, String> {
+        self.create_compute_pipeline_within(dxil, layout, std::time::Duration::ZERO)
+    }
     /// Names a pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_pipeline(&self, _p: &Self::Pipeline, _name: &str) {}
     /// Queue the work and return; never waits for the GPU.
