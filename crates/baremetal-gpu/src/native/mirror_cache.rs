@@ -269,7 +269,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.image_word, c.kind_word);
         }
-        if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
+        if let Some(span) = c.span {
+            // The span's range: the view lies inside it.
+            let again = heap.spanned.borrow_mut().insert(index, span).is_some();
+            self.trace_view(heap, index, span.0.0 as u64, span.0.1 as u64, again);
+        }
         if let Some(title) = c.title {
             let again = heap.title_views.borrow_mut().insert(index, title).is_some();
             self.trace_view(heap, index, title.0, title.1, again);
