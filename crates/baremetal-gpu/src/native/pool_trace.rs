@@ -3,25 +3,31 @@
 //! run: a header, then records `[kind u8][length u32][payload]`, little-endian, in the order the host
 //! made the calls.
 //!
-//! * [`Record::Follow`]: everything `NativeHost::follow_runs` passed to the policy: the frame, the
-//!   title's count of texture pages, the pipelines first bound so far, the pool table's generation
-//!   and the pool ranges a mapping changed over since the last follow (`None`: all), and per pool
-//!   its id, base, length, whether it is paged, the pages the GPU can reach, the chunks that hold
-//!   data (`None`: all) and the pages only sampled textures lie on. Page sets go as runs of pages.
+//! * [`Record::Follow`]: everything `NativeHost::follow_runs` passed to the policy
+//!   (`follow::FollowInputs`): the frame, the title's count of texture pages, the pipelines first
+//!   bound so far, the pool table's generation and the pool ranges a mapping changed over since the
+//!   last follow (`None`: all), and per pool its id, base, length, whether it is paged, the pages
+//!   the GPU can reach, the chunks that hold data (`None`: all) and the pages only sampled textures
+//!   lie on. Page sets go as runs of pages.
+//! * [`Record::FollowSame`]: a follow whose pools, count of texture pages and generation are those
+//!   of the last `Follow` (no mapping changed): only its frame and the pipelines first bound. The
+//!   host follows at least once a frame; a whole `Follow` is tens of KB.
 //! * [`Record::Sweep`]: the pages a sweep of the use marks found marked, each with whether a run
 //!   held it and whether a store or an atomic reached it. A sweep that found nothing is a record
 //!   too: the policy's clock counts sweeps.
 //! * [`Record::Ask`]: a range a command named (`run_for`).
 //! * [`Record::Buffer`]: a run's buffer, or another buffer over pool memory, made, first named by
 //!   work, or let go, with its size: what Metal wires.
-//! * [`Record::Frame`]: the title's frame, and the system's wired memory when it was measured.
+//! * [`Record::Frame`]: the title's frame and what was measured then ([`Sample`]): the system's
+//!   wired memory, the footprint, Metal's allocation, texture copies, spans and the render warm-up's
+//!   pipelines, for the wired estimate's terms.
 //!
 //! Nothing of the title's memory goes in: page numbers, sizes and frames only.
 
 use std::io::{self, Read, Write};
 
 pub(crate) const MAGIC: [u8; 4] = *b"BMPT";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// A set of pages (or chunks) as runs `(first, count)`, in order.
 pub(crate) type Runs = Vec<(u32, u32)>;
@@ -62,6 +68,48 @@ pub(crate) struct Mark {
     pub wrote: bool,
 }
 
+/// What a [`Record::Frame`] measured, each in MiB but the counts (`None`: not measured).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sample {
+    /// The system's wired memory (`host_statistics64`).
+    pub wired_mib: Option<u32>,
+    pub footprint_mib: Option<u32>,
+    /// Metal's `currentAllocatedSize`.
+    pub metal_allocated_mib: Option<u32>,
+    pub texture_copies_mib: Option<u32>,
+    /// What the texture budget counts.
+    pub texture_budget_counted_mib: Option<u32>,
+    pub spans_mib: Option<u32>,
+    /// The render warm-up's pipelines held, waiting and taken (`baremetal_metal::render_warm_held`).
+    pub warm_waiting: Option<u32>,
+    pub warm_taken: Option<u32>,
+}
+
+impl Sample {
+    /// Only wired measured.
+    pub fn wired(mib: u32) -> Sample {
+        Sample { wired_mib: Some(mib), ..Sample::default() }
+    }
+
+    fn fields(&self) -> [Option<u32>; 8] {
+        [
+            self.wired_mib,
+            self.footprint_mib,
+            self.metal_allocated_mib,
+            self.texture_copies_mib,
+            self.texture_budget_counted_mib,
+            self.spans_mib,
+            self.warm_waiting,
+            self.warm_taken,
+        ]
+    }
+
+    fn of(f: [Option<u32>; 8]) -> Sample {
+        let [wired_mib, footprint_mib, metal_allocated_mib, texture_copies_mib, texture_budget_counted_mib, spans_mib, warm_waiting, warm_taken] = f;
+        Sample { wired_mib, footprint_mib, metal_allocated_mib, texture_copies_mib, texture_budget_counted_mib, spans_mib, warm_waiting, warm_taken }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BufferEvent {
     Made,
@@ -80,6 +128,10 @@ pub(crate) enum Record {
         /// `None`: every page (the log did not reach back).
         mapped: Option<Vec<(u64, u64, u64)>>,
         pools: Vec<PoolSeen>,
+    },
+    FollowSame {
+        frame: u64,
+        first_bound: u64,
     },
     Sweep {
         frame: u64,
@@ -100,8 +152,7 @@ pub(crate) enum Record {
     },
     Frame {
         frame: u64,
-        /// The system's wired memory in MiB, when measured.
-        wired_mib: Option<u32>,
+        sample: Sample,
     },
 }
 
@@ -277,10 +328,17 @@ impl<W: Write> Writer<W> {
                 o.u64(*bytes);
                 4
             }
-            Record::Frame { frame, wired_mib } => {
+            Record::Frame { frame, sample } => {
                 o.u64(*frame);
-                o.u32(wired_mib.unwrap_or(u32::MAX));
+                for f in sample.fields() {
+                    o.u32(f.unwrap_or(u32::MAX));
+                }
                 5
+            }
+            Record::FollowSame { frame, first_bound } => {
+                o.u64(*frame);
+                o.u64(*first_bound);
+                6
             }
         };
         self.out.write_all(&[kind])?;
@@ -359,7 +417,15 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
                 };
                 Record::Buffer { frame, event, id: b.u64()?, bytes: b.u64()? }
             }
-            5 => Record::Frame { frame: b.u64()?, wired_mib: Some(b.u32()?).filter(|&w| w != u32::MAX) },
+            5 => {
+                let frame = b.u64()?;
+                let mut f = [None; 8];
+                for v in &mut f {
+                    *v = Some(b.u32()?).filter(|&w| w != u32::MAX);
+                }
+                Record::Frame { frame, sample: Sample::of(f) }
+            }
+            6 => Record::FollowSame { frame: b.u64()?, first_bound: b.u64()? },
             _ => continue,
         };
         records.push(rec);
@@ -396,8 +462,12 @@ mod tests {
             Record::Sweep { frame: 24, marks: vec![] },
             Record::Ask { frame: 17, pool: 3, at: 0x1_0008, size: 64, root: false },
             Record::Buffer { frame: 18, event: BufferEvent::FirstUsed, id: 5, bytes: 1 << 20 },
-            Record::Frame { frame: 19, wired_mib: Some(6100) },
-            Record::Frame { frame: 20, wired_mib: None },
+            Record::FollowSame { frame: 12, first_bound: 950 },
+            Record::Frame { frame: 19, sample: Sample::wired(6100) },
+            Record::Frame {
+                frame: 20,
+                sample: Sample { footprint_mib: Some(2700), warm_waiting: Some(4096), warm_taken: Some(12), ..Sample::default() },
+            },
         ];
         let mut w = Writer::new(Vec::new(), &header).unwrap();
         for r in &records {

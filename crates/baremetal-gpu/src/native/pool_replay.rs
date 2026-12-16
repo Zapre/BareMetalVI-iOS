@@ -13,8 +13,13 @@
 //!   command named, which the replayed policy had let go: its loads read zeros, and its stores are
 //!   lost if the mark says it was written. A page stays violated until a run holds it again.
 //!
-//! The trace should be made with nothing let go (`BAREMETAL_POOL_RUNS_IDLE` off, or long): its
-//! marks then are every page the GPU used, which a policy that lets pages go would not see.
+//! The access stream (marks, commands' ranges) does not depend on the policy the trace was made
+//! under: a lookup into a page no run holds still stores its mark (`runs_idle`), and the host still
+//! asks for a command's range. What does depend on it is what the GPU and the title did after a
+//! miss of the trace's own run (zeros read can change later work), so the replay counts the trace's
+//! own misses (a mark not held on a page the GPU could reach) and the frame of the first: past it, a
+//! comparison is only as good as those misses were harmless. Best made with few drops (`measure`,
+//! or drops kept to the stream pool).
 //!
 //! `BAREMETAL_POOL_REPLAY=<trace> cargo test -p baremetal-gpu --lib pool_replay::replay_a_trace -- --ignored --nocapture`
 //! replays a trace under the policies in `BAREMETAL_POOL_REPLAY_POLICIES` (see [`Policy::parse`];
@@ -27,7 +32,7 @@
 //! never a violation.
 
 use super::follow::{FollowInputs, FollowOpts, PoolIn, follow_pools};
-use super::pool_trace::{self, BufferEvent, Header, Mark, PoolSeen, Record, bits_of_runs};
+use super::pool_trace::{self, BufferEvent, Header, Mark, PoolSeen, Record, Sample, bits_of_runs};
 use super::regions::{PAGE, Regions, bit};
 use super::runs_idle::RunsIdle;
 use std::collections::{HashMap, HashSet};
@@ -151,8 +156,9 @@ pub(crate) struct Row {
     pub runs_mib: u64,
     pub working_set_mib: u64,
     pub wired_mib: u64,
-    /// The wired memory the trace measured here, if it did.
+    /// The wired memory the trace measured here, if it did, and the rest of what it measured.
     pub measured_mib: Option<u32>,
+    pub sample: Sample,
     /// Pages violated now (marked or named while no run held them, not held since).
     pub violated: u64,
 }
@@ -170,7 +176,7 @@ pub(crate) struct Summary {
     pub lost_writes: u64,
     /// Pages that were violated at least once.
     pub pages: u64,
-    /// The longest a page stayed violated, in frames, and the mean: from the sweep before the one
+    /// The longest a page stayed violated, in frames, and the mean: from two sweeps before the one
     /// that found it marked (its lookup came after that) until a run held it.
     pub longest_frames: u64,
     pub mean_frames: u64,
@@ -181,6 +187,10 @@ pub(crate) struct Summary {
     pub made: u64,
     /// Follows the replay made because the policy's stamp moved.
     pub own_follows: u64,
+    /// Marks of the trace's own run on pages no run held there (its own misses), and the frame of
+    /// the first: where the stream may differ from what a run without them would have done.
+    pub capture_misses: u64,
+    pub first_capture_miss: Option<u64>,
 }
 
 /// A replay in progress.
@@ -243,6 +253,13 @@ impl Replay {
                 (self.counted, self.first_bound, self.generation) = (*counted, *first_bound, *generation);
                 self.follow(*frame, mapped.as_deref());
             }
+            Record::FollowSame { frame, first_bound } => {
+                self.frame = *frame;
+                self.first_bound = *first_bound;
+                if !self.pools.is_empty() {
+                    self.follow(*frame, Some(&[]));
+                }
+            }
             Record::Sweep { frame, marks } => self.sweep(*frame, marks),
             Record::Ask { frame, pool, at, size, .. } => self.ask(*frame, *pool as usize, *at, *size),
             Record::Buffer { frame, event, id, bytes } => {
@@ -259,9 +276,9 @@ impl Replay {
                     }
                 }
             }
-            Record::Frame { frame, wired_mib } => {
+            Record::Frame { frame, sample } => {
                 self.frame = *frame;
-                self.row(*wired_mib);
+                self.row(*sample);
             }
         }
     }
@@ -368,13 +385,19 @@ impl Replay {
             let (pool, page) = (m.pool as usize, u64::from(m.page));
             let at = page * PAGE;
             let held = self.runs.find(pool, at).is_some();
+            let reachable = self.pools.iter().any(|p| p.id == pool && p.shown(chunk, page));
+            if !m.held && reachable {
+                self.summary.capture_misses += 1;
+                self.summary.first_capture_miss.get_or_insert(frame);
+            }
             if held {
                 self.use_page(pool, at);
-            } else if self.pools.iter().any(|p| p.id == pool && p.shown(chunk, page)) {
+            } else if reachable {
                 self.summary.touches += 1;
                 self.summary.lost_writes += u64::from(m.wrote);
-                // The lookup happened since the last sweep: zeros were read from up to then.
-                self.open.entry((pool, page)).or_insert(frame.saturating_sub(u64::from(self.header.sweep_frames)));
+                // The lookup happened since the sweep before last (work in flight at a sweep marks
+                // for the next): zeros were read from up to then.
+                self.open.entry((pool, page)).or_insert(frame.saturating_sub(2 * u64::from(self.header.sweep_frames)));
                 self.ever.insert((pool, page));
             }
             self.idle.marked(pool, at, held, frame);
@@ -397,7 +420,7 @@ impl Replay {
         self.use_page(pool, at);
     }
 
-    fn row(&mut self, measured: Option<u32>) {
+    fn row(&mut self, sample: Sample) {
         let mib = |b: u64| b / MIB;
         let census = self.runs.census();
         let all = self.bufs.values().map(|(_, b)| *b).chain(self.gone.iter().map(|(_, b)| *b)).chain(self.other.values().copied());
@@ -414,7 +437,8 @@ impl Replay {
             runs_mib: mib(census.bytes),
             working_set_mib: mib(ws),
             wired_mib: WIRED_BASE_MIB + mib(wired),
-            measured_mib: measured,
+            measured_mib: sample.wired_mib,
+            sample,
             violated: self.open.len() as u64,
         };
         let s = &mut self.summary;
@@ -426,7 +450,7 @@ impl Replay {
     }
 
     pub fn finish(mut self) -> (Summary, Vec<Row>) {
-        self.row(None);
+        self.row(Sample::default());
         let frame = self.frame;
         let mut all = std::mem::take(&mut self.closed_frames);
         all.extend(self.open.values().map(|&since| frame.saturating_sub(since)));
@@ -452,15 +476,16 @@ pub(crate) fn replay(header: &Header, records: &[Record], policy: Policy) -> (Su
 pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], rows: bool) -> String {
     use std::fmt::Write;
     let mut out = String::from(
-        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows\n",
+        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)\n",
     );
     for p in policies {
         let (s, rs) = replay(header, records, p.clone());
         let _ = writeln!(
             out,
-            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}",
+            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})",
             p.name, s.peak_runs_mib, s.peak_working_set_mib, s.peak_wired_mib, s.end_runs_mib, s.touches, s.lost_writes, s.pages,
-            s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows
+            s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows,
+            s.capture_misses, s.first_capture_miss.map_or("-".to_string(), |f| f.to_string())
         );
         if rows {
             for r in rs {
@@ -487,8 +512,11 @@ pub(crate) fn usual() -> Vec<Policy> {
         "idle64-loading-burst:idle=64,loading,burst",
         "idle64-stream:idle=64,stream_only",
         "idle64-release:idle=64,release=16",
-        "cap8m:longest=8m",
-        "idle64-cap8m-release:idle=64,longest=8m,release=16",
+        "cap16m:longest=16m",
+        "cap4m:longest=4m",
+        "cap1m:longest=1m",
+        "idle64-cap4m-release:idle=64,longest=4m,release=16",
+        "idle64-stream-cap4m-release:idle=64,stream_only,longest=4m,release=16",
     ]
         .iter()
         .map(|s| Policy::parse(s).unwrap())
@@ -521,6 +549,9 @@ mod tests {
         };
         let mut recs = Vec::new();
         for frame in 0..600u64 {
+            if frame % 64 != 0 && frame % 8 == 4 {
+                recs.push(Record::FollowSame { frame, first_bound: if frame < 192 { 5 } else { 1200 } });
+            }
             if frame % 64 == 0 {
                 recs.push(Record::Follow {
                     frame,
@@ -537,12 +568,13 @@ mod tests {
                     marks.extend((0..100).map(|page| Mark { pool: 1, page, held: true, wrote: page == 5 }));
                 }
                 if frame == 400 {
-                    marks.extend((600..610).map(|page| Mark { pool: 1, page, held: true, wrote: false }));
+                    // The trace's own run had let these go: its misses.
+                    marks.extend((600..610).map(|page| Mark { pool: 1, page, held: false, wrote: false }));
                 }
                 recs.push(Record::Sweep { frame, marks });
             }
             if frame % 32 == 0 {
-                recs.push(Record::Frame { frame, wired_mib: None });
+                recs.push(Record::Frame { frame, sample: Sample::default() });
             }
         }
         // Through the writer and back, as a trace from the phone comes.
@@ -558,6 +590,7 @@ mod tests {
         let (h, recs) = made_up();
         let (s, rows) = replay(&h, &recs, Policy::off());
         assert_eq!((s.touches, s.lost_writes, s.pages, s.dropped), (0, 0, 0, 0));
+        assert_eq!((s.capture_misses, s.first_capture_miss), (10, Some(400)), "the trace's own misses");
         assert_eq!(s.peak_runs_mib, 96);
         // Wired counts a run once work used it: of pool 1's runs of 1 MiB, those of pages 0-99 (7) from
         // frame 200 and of pages 600-609 (2) from frame 400; pool 2's never.
@@ -648,7 +681,7 @@ mod tests {
             }
         );
         assert!(Policy::parse("x:bogus").is_err());
-        assert_eq!(usual().len(), 10);
+        assert_eq!(usual().len(), 13);
     }
 
     /// The usual policies over the made-up run, a line each (`--nocapture` prints the table).
