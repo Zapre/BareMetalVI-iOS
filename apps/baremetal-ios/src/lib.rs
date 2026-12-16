@@ -12,9 +12,11 @@
 //! - `sync`: the network link to the PC: data in, logs and shader misses out.
 //! - `miss`: reads the sparse pack lacks, fetched from the PC over the same link while the title runs.
 //! - `crash`: last words on a fatal signal or an exit.
+//! - `lastrun`, `verdict`: what became of the previous run (the verdict is plain Rust, tested on the PC).
 //! - `boot`: starting the title (the iOS counterpart of `apps/baremetal/src/native_run.rs`).
 pub mod miss;
 pub mod sync;
+pub mod verdict;
 
 #[cfg(target_os = "ios")]
 mod app;

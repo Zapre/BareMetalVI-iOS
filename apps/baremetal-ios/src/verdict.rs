@@ -1,0 +1,343 @@
+//! The verdict on the previous run, from what it left behind: text in, log lines out, so it is
+//! tested on the PC. `lastrun` reads the files (the end of the log, the last heartbeat, the note of
+//! a GPU stop) and hands them here.
+//!
+//! The order matters, since each later source is weaker than the one before:
+//!
+//! 1. the title's own crash: the loader's "unhandled exception" line (a fault in the title's code
+//!    that no handler of its took), which ends the process by `abort`, so `FATAL:` lines follow;
+//! 2. any other fatal signal (`FATAL:` lines alone);
+//! 3. `exit()` or a close iOS announced;
+//! 4. nothing said: the heartbeat's memory figures decide between a kill for memory and a close.
+//!
+//! A GPU the host had stopped (`baremetal_metal::revoked::stopped_line`) is named whatever ended
+//! the run after it: a run that stands after a stop is the stop's aftermath, and whoever closed it,
+//! by hand or a watchdog, did not cause it.
+
+/// Below this much memory left, a silent end is put down to memory.
+const LOW_MB: u64 = 400;
+/// A memory warning this recently before the last heartbeat counts as "just before".
+const RECENT_S: u64 = 20;
+/// A last-words line is cut to this many characters (a fault line carries registers and memory).
+const WORDS: usize = 200;
+
+/// What the previous run left behind.
+#[derive(Debug, Default)]
+pub struct Previous {
+    fatal: Vec<String>,
+    unhandled: Option<String>,
+    exit: Option<String>,
+    closed: Option<String>,
+    alive: Option<String>,
+    gpu_stopped: Option<String>,
+}
+
+fn field(record: &str, name: &str) -> Option<u64> {
+    record
+        .split_whitespace()
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+}
+
+fn cut(line: &str) -> String {
+    let line = line.trim();
+    if line.chars().count() <= WORDS {
+        line.to_owned()
+    } else {
+        format!("{}...", line.chars().take(WORDS).collect::<String>())
+    }
+}
+
+impl Previous {
+    /// From the end of the log as the previous run left it (`tail`: it may hold earlier runs
+    /// too), its last heartbeat record and the line of the GPU stop it noted, if any.
+    pub fn read(tail: &str, alive: Option<String>, gpu_stopped: Option<String>) -> Previous {
+        // Only what follows the last start line belongs to the previous run.
+        let run = tail
+            .rfind("=== baremetal-ios")
+            .map_or(tail, |at| &tail[at..]);
+        let starting = |prefix: &str| -> Vec<String> {
+            run.lines()
+                .filter(|l| l.starts_with(prefix))
+                .map(str::to_owned)
+                .collect()
+        };
+        Previous {
+            fatal: starting("FATAL:").into_iter().take(8).collect(),
+            // Anywhere in a line: other threads' lines run into it. Not this module's own lines,
+            // which quote the words (a run's log begins with the verdict on the run before it).
+            unhandled: run
+                .lines()
+                .rfind(|l| l.contains("unhandled exception") && !l.starts_with("LAST RUN"))
+                .map(|l| cut(&l[l.find("unhandled exception").unwrap_or(0)..])),
+            exit: starting("EXIT:").pop(),
+            closed: starting("CLOSED:").pop(),
+            alive: alive.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            gpu_stopped: gpu_stopped
+                .map(|s| cut(s.lines().next().unwrap_or("")))
+                .filter(|s| !s.is_empty()),
+        }
+    }
+
+    /// The verdict, as log lines. `unfinished` is the stage the run was in when it ended.
+    pub fn lines(&self, unfinished: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let stage = unfinished.unwrap_or("no stage");
+        if let Some(unhandled) = &self.unhandled {
+            out.push(format!(
+                "LAST RUN: the title crashed (unhandled exception) during '{stage}': a fault in the title's own code that nothing handled. Not a memory kill. Its last words:"
+            ));
+            out.push(format!("LAST RUN:   {unhandled}"));
+            out.extend(self.fatal.iter().map(|l| format!("LAST RUN:   {}", cut(l))));
+        } else if !self.fatal.is_empty() {
+            out.push(format!(
+                "LAST RUN: CRASHED during '{stage}' (a fatal signal). Its last words:"
+            ));
+            out.extend(self.fatal.iter().map(|l| format!("LAST RUN:   {}", cut(l))));
+        } else if let Some(exit) = &self.exit {
+            if unfinished.is_some() {
+                out.push(format!("LAST RUN: ENDED ITSELF during '{stage}' through exit(): not a crash and not a kill."));
+                out.push(format!("LAST RUN:   {exit}"));
+            }
+        } else if let Some(closed) = &self.closed {
+            if unfinished.is_some() {
+                out.push(if self.gpu_stopped.is_some() {
+                    format!("LAST RUN: CLOSED AFTER THE GPU STOPPED during '{stage}': the run was over at the stop; iOS told the app it was being closed.")
+                } else {
+                    format!("LAST RUN: CLOSED during '{stage}': iOS told the app it was being closed (swiped away, or ended by the system).")
+                });
+                out.push(format!("LAST RUN:   {closed}"));
+            }
+        } else if unfinished.is_some() {
+            match &self.alive {
+                Some(record) => {
+                    let get = |name| field(record, name).unwrap_or(0);
+                    let (at, footprint, available) = (get("unix"), get("footprint_mb"), get("available_mb"));
+                    let (warnings, last) = (get("warnings"), get("last_warning"));
+                    let recent = warnings > 0 && at.saturating_sub(last) <= RECENT_S;
+                    let what = if self.gpu_stopped.is_some() {
+                        "ENDED AFTER THE GPU STOPPED (the run was over at the stop; then closed by hand or ended by iOS)"
+                    } else if available < LOW_MB || recent {
+                        "most likely KILLED BY iOS FOR MEMORY"
+                    } else if get("foreground") == 0 {
+                        "ended while in the background (iOS ends background apps freely)"
+                    } else {
+                        "KILLED OR CLOSED WITH MEMORY TO SPARE (closed by hand, a watchdog, or _exit/abort inside a library)"
+                    };
+                    out.push(format!("LAST RUN: {what} during '{stage}': no signal and no exit() were seen."));
+                    out.push(format!(
+                        "LAST RUN:   last heartbeat: footprint {footprint} MB, {available} MB left before the limit (limit about {} MB), {warnings} memory warnings{}",
+                        footprint + available,
+                        if warnings > 0 {
+                            format!(", the last {} s before the heartbeat", at.saturating_sub(last))
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+                None => out.push(if self.gpu_stopped.is_some() {
+                    format!("LAST RUN: ENDED AFTER THE GPU STOPPED during '{stage}', with no last words and no heartbeat.")
+                } else {
+                    format!("LAST RUN: went away during '{stage}' with no last words and no heartbeat (killed by iOS, or closed).")
+                }),
+            }
+        }
+        if out.is_empty() {
+            out.push("last run: ended in order (or this is the first)".to_owned());
+        } else {
+            // The stop, whatever ended the run after it.
+            if let Some(stopped) = &self.gpu_stopped {
+                out.push(format!("LAST RUN:   {stopped}"));
+            }
+            out.push("LAST RUN: nothing starts by itself now. MetricKit lines below, if any, are the system's own account.".to_owned());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: &str =
+        "=== baremetal-ios 0.1.0 (202612170033-B, lift B) started, unix time 1797432000 ===";
+    const ALIVE_SPARE: &str = "unix=1797432300 footprint_mb=4174 available_mb=2481 warnings=0 last_warning=0 foreground=1";
+    const STOP: &str = "GPU stopped at t=103.3 s (a command buffer hung): the run is over";
+
+    /// The end of a log as an unhandled exception in the title leaves it (the shape of the phone's
+    /// logs; the values are made up): the loader's line, fault lines, then the abort's last words.
+    fn unhandled_tail() -> String {
+        [
+            START,
+            "--- stage boot started, unix time 1797432001 ---",
+            " INFO first bind pipeline=0x1 frame=1707 stage=\"compute\" size=2144 hash=0000000000000000",
+            "baremetal: unhandled exception 0xc0000005 at image+0x1234560 [0, 0, 0]",
+            "baremetal: fault on ThreadId(78): code=0xc0000005 at=image+0x1234560 info=[0, 0]",
+            "baremetal: earlier fault on ThreadId(82): code=0xc0000005 at=image+0x2345670 info=[0, 4a]",
+            "guest stack: SIGABRT on thread 'title-thread', innermost first: 28 frames",
+            "FATAL: SIGABRT (abort: a panic, an assertion, or a deliberate stop), code 0, address 0x1, pc 0x1",
+            "FATAL: on thread 'title-thread', memory available 2299 MB",
+            "FATAL: instruction 0x1 in libsystem_kernel.dylib+0xb1fc, at __pthread_kill+0x8",
+            " ",
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn an_unhandled_exception_is_the_titles_crash_not_a_memory_kill() {
+        // The heartbeat says memory to spare, as it did when the verdict called these closes.
+        let p = Previous::read(&unhandled_tail(), Some(ALIVE_SPARE.into()), None);
+        let lines = p.lines(Some("boot"));
+        assert!(
+            lines[0].starts_with("LAST RUN: the title crashed (unhandled exception) during 'boot'"),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            lines[1],
+            "LAST RUN:   unhandled exception 0xc0000005 at image+0x1234560 [0, 0, 0]"
+        );
+        assert!(
+            lines[2].starts_with("LAST RUN:   FATAL: SIGABRT"),
+            "{lines:#?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("MEMORY")), "{lines:#?}");
+        // Also with little memory left and a warning just before: the crash is what was seen.
+        let low = "unix=1797432300 footprint_mb=6400 available_mb=120 warnings=3 last_warning=1797432295 foreground=1";
+        let lines = Previous::read(&unhandled_tail(), Some(low.into()), None).lines(Some("boot"));
+        assert!(
+            lines[0].contains("the title crashed (unhandled exception)"),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn an_unhandled_line_other_output_ran_into_is_still_found() {
+        let tail = format!(
+            "{START}\nmetal: library conversion 93 ms (dxil baremetal: unhandled exception 0xc0000005 at image+0x10 [0]\n"
+        );
+        let lines = Previous::read(&tail, None, None).lines(Some("boot"));
+        assert!(
+            lines[0].contains("the title crashed (unhandled exception)"),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            lines[1],
+            "LAST RUN:   unhandled exception 0xc0000005 at image+0x10 [0]"
+        );
+    }
+
+    #[test]
+    fn the_verdict_a_run_printed_about_the_run_before_is_not_its_own_crash() {
+        // A run that began by reporting the crash before it, then was closed by hand.
+        let tail = format!(
+            "{}\n{START}\nLAST RUN: the title crashed (unhandled exception) during 'boot': a fault\nLAST RUN:   unhandled exception 0xc0000005 at image+0x1234560 [0, 0, 0]\nLAST RUN:   FATAL: SIGABRT\n--- stage boot started, unix time 1797432400 ---\n",
+            unhandled_tail()
+        );
+        let lines = Previous::read(&tail, Some(ALIVE_SPARE.into()), None).lines(Some("boot"));
+        assert!(
+            lines[0].starts_with("LAST RUN: KILLED OR CLOSED WITH MEMORY TO SPARE"),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_fatal_signal_alone_is_a_crash() {
+        let tail = format!(
+            "{START}\nFATAL: SIGSEGV, code 2, address 0x10\nFATAL: on thread 'x', memory available 3000 MB\n"
+        );
+        let lines = Previous::read(&tail, Some(ALIVE_SPARE.into()), None).lines(Some("boot"));
+        assert_eq!(
+            lines[0],
+            "LAST RUN: CRASHED during 'boot' (a fatal signal). Its last words:"
+        );
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn a_run_that_ended_after_a_gpu_stop_says_so() {
+        let tail = format!("{START}\n WARN pending queue work or incomplete fence\n");
+        // Closed by hand with memory to spare: the stop, not "closed".
+        let lines = Previous::read(&tail, Some(ALIVE_SPARE.into()), Some(format!("{STOP}\n")))
+            .lines(Some("boot"));
+        assert!(
+            lines[0].starts_with("LAST RUN: ENDED AFTER THE GPU STOPPED"),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&format!("LAST RUN:   {STOP}")), "{lines:#?}");
+        // iOS announced the close.
+        let closed = format!(
+            "{tail}CLOSED: iOS told the app it is being closed (applicationWillTerminate)\n"
+        );
+        let lines = Previous::read(&closed, Some(ALIVE_SPARE.into()), Some(STOP.into()))
+            .lines(Some("boot"));
+        assert!(
+            lines[0].starts_with("LAST RUN: CLOSED AFTER THE GPU STOPPED during 'boot'"),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&format!("LAST RUN:   {STOP}")), "{lines:#?}");
+        // A crash after the stop: the crash, and the stop named with it.
+        let lines = Previous::read(&unhandled_tail(), None, Some(STOP.into())).lines(Some("boot"));
+        assert!(
+            lines[0].contains("the title crashed (unhandled exception)"),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&format!("LAST RUN:   {STOP}")), "{lines:#?}");
+    }
+
+    #[test]
+    fn the_silent_ends_are_told_apart_by_the_heartbeat_as_before() {
+        let tail = format!("{START}\n INFO something\n");
+        let verdict = |alive: &str| {
+            Previous::read(&tail, Some(alive.into()), None)
+                .lines(Some("boot"))
+                .remove(0)
+        };
+        assert!(
+            verdict(ALIVE_SPARE).starts_with("LAST RUN: KILLED OR CLOSED WITH MEMORY TO SPARE")
+        );
+        assert!(
+            verdict(
+                "unix=100 footprint_mb=6400 available_mb=120 warnings=0 last_warning=0 foreground=1"
+            )
+            .starts_with("LAST RUN: most likely KILLED BY iOS FOR MEMORY")
+        );
+        assert!(
+            verdict("unix=100 footprint_mb=3000 available_mb=3000 warnings=2 last_warning=90 foreground=1")
+                .starts_with("LAST RUN: most likely KILLED BY iOS FOR MEMORY")
+        );
+        assert!(
+            verdict("unix=100 footprint_mb=3000 available_mb=3000 warnings=0 last_warning=0 foreground=0")
+                .starts_with("LAST RUN: ended while in the background")
+        );
+        // No stage was under way: nothing to report, with or without a stop noted.
+        assert_eq!(
+            Previous::read(&tail, Some(ALIVE_SPARE.into()), Some(STOP.into())).lines(None),
+            ["last run: ended in order (or this is the first)"]
+        );
+        assert_eq!(Previous::read("", None, None).lines(None).len(), 1);
+    }
+
+    #[test]
+    fn only_the_last_run_in_the_tail_counts() {
+        // An earlier run's crash, then a run that exited in order.
+        let tail = format!("{}\n{START}\nEXIT: exit() was called\n", unhandled_tail());
+        let lines = Previous::read(&tail, None, None).lines(Some("boot"));
+        assert!(
+            lines[0].starts_with("LAST RUN: ENDED ITSELF during 'boot'"),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_long_fault_line_is_cut() {
+        let tail = format!(
+            "{START}\nbaremetal: unhandled exception 0xc0000005 at image+0x10 {}\n",
+            "0, ".repeat(400)
+        );
+        let lines = Previous::read(&tail, None, None).lines(Some("boot"));
+        assert!(
+            lines[1].chars().count() < 230 && lines[1].ends_with("..."),
+            "{}",
+            lines[1]
+        );
+    }
+}

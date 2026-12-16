@@ -4,8 +4,10 @@
 //! the count of memory warnings and, once there are any, the count of reads the packs lacked that
 //! were fetched from the PC. The second names the lift in this build and says how the link to the
 //! PC is: `PC ok`, or in red what is wrong (not reached, slow, no link at all), then what it
-//! supplied. Updated once a second on the main thread; the same timer
-//! draws the log at its low rate while a title has the screen.
+//! supplied. Once the host has stopped the GPU, a line above the two says so, in red: the picture
+//! stands from then on and the run is over (`baremetal_metal::revoked::stopped_line`). Updated once
+//! a second on the main thread; the same timer draws the log at its low rate while a title has the
+//! screen.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
@@ -52,6 +54,11 @@ pub fn note_memory_warning() {
     WARNINGS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The line of a GPU the host has stopped, for the screen: `None` while it runs.
+fn gpu_stopped() -> Option<String> {
+    baremetal_metal::revoked::stopped_line()
+}
+
 /// The line as text.
 pub fn text() -> String {
     let footprint = baremetal_platform::mem::footprint() as u64 >> 20;
@@ -76,9 +83,12 @@ pub fn text() -> String {
         n => format!("   shaders fetched {n}"),
     };
     // The shader stage before the title, while it runs, leads the second line.
-    let stage = baremetal_gpu::native::boot_warm::progress().map_or(String::new(), |p| format!("{p}   "));
+    let stage =
+        baremetal_gpu::native::boot_warm::progress().map_or(String::new(), |p| format!("{p}   "));
+    // A stopped GPU first: nothing else on the lines matters to the run after it.
+    let stopped = gpu_stopped().map_or(String::new(), |line| format!("{line}\n"));
     format!(
-        "app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}\n{stage}lift {}{link}{misses}{shaders}",
+        "{stopped}app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}\n{stage}lift {}{link}{misses}{shaders}",
         crate::data::lift_name()
     )
 }
@@ -104,7 +114,8 @@ pub unsafe fn make_label() -> *mut AnyObject {
         let _: () = msg_send![label, setTextAlignment: 1isize];
         let _: () = msg_send![label, setAdjustsFontSizeToFitWidth: Bool::YES];
         let _: () = msg_send![label, setMinimumScaleFactor: 0.6f64];
-        let _: () = msg_send![label, setNumberOfLines: 2isize];
+        // Two lines, and a third above them once the GPU is stopped.
+        let _: () = msg_send![label, setNumberOfLines: 3isize];
         let _: () = msg_send![label, setText: &*NSString::from_str(&text())];
         LABEL.store(label, Ordering::Release);
         label
@@ -115,14 +126,16 @@ extern "C-unwind" fn status_tick(_this: &AnyObject, _cmd: Sel, _timer: *mut AnyO
     let label = LABEL.load(Ordering::Acquire);
     if !label.is_null() {
         autoreleasepool(|_| {
-            // SAFETY: a UILabel on the main thread. Red while the link to the PC is in trouble.
+            // SAFETY: a UILabel on the main thread. Red while the link to the PC is in trouble,
+            // and once the GPU is stopped.
             unsafe {
                 let _: () = msg_send![label, setText: &*NSString::from_str(&text())];
-                let color: *mut AnyObject = if crate::miss::trouble().is_some() {
-                    msg_send![objc2::class!(UIColor), systemRedColor]
-                } else {
-                    msg_send![objc2::class!(UIColor), whiteColor]
-                };
+                let color: *mut AnyObject =
+                    if crate::miss::trouble().is_some() || gpu_stopped().is_some() {
+                        msg_send![objc2::class!(UIColor), systemRedColor]
+                    } else {
+                        msg_send![objc2::class!(UIColor), whiteColor]
+                    };
                 let _: () = msg_send![label, setTextColor: color];
             }
         });

@@ -1,4 +1,5 @@
 //! What became of the previous run: a crash, an `exit()`, or a kill by iOS (for memory or not).
+//! This module keeps the records and reads them; the verdict itself is `verdict.rs` (tested on the PC).
 //!
 //! iOS gives an app no direct answer to "why did I end last time" without a Mac, so this module
 //! puts three sources together at the next launch:
@@ -27,11 +28,6 @@ use crate::logln;
 static WARNINGS: AtomicU32 = AtomicU32::new(0);
 static LAST_WARNING: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND: AtomicBool = AtomicBool::new(true);
-
-/// Below this much memory left, a silent end is put down to memory.
-const LOW_MB: u64 = 400;
-/// A memory warning this recently before the last heartbeat counts as "just before".
-const RECENT_S: u64 = 20;
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -65,7 +61,13 @@ pub fn start_heartbeat() {
         else {
             return;
         };
+        let mut stop_noted = false;
         loop {
+            // A GPU stop, once: the next launch's verdict names it (`read_previous`).
+            if !stop_noted && let Some(line) = baremetal_metal::revoked::stopped_line() {
+                stop_noted = true;
+                let _ = std::fs::write(stopped_path(), format!("{line}\n"));
+            }
             let footprint = baremetal_platform::mem::footprint() as u64 >> 20;
             let available = baremetal_platform::mem::available().map_or(0, |b| b as u64 >> 20);
             // One record of fixed length at the start of the file: a kill between two writes
@@ -86,107 +88,34 @@ pub fn start_heartbeat() {
     }
 }
 
-/// What the previous run left behind. Read before the log is opened and the heartbeat starts.
-pub struct Previous {
-    fatal: Vec<String>,
-    exit: Option<String>,
-    closed: Option<String>,
-    alive: Option<String>,
+pub use crate::verdict::Previous;
+
+/// The note of a GPU stop: the stop's line, written once by the heartbeat when the host stops the
+/// GPU, read (and removed) by the next launch. The line is in the log too, but a run can stand for
+/// minutes after a stop and write megabytes of waits before it is closed.
+fn stopped_path() -> PathBuf {
+    crate::log::dir().join("gpu-stopped.txt")
 }
 
-/// Reads the previous run's last words (the end of the log) and its last heartbeat.
+/// Reads the previous run's last words (the end of the log), its last heartbeat and its note of a
+/// GPU stop.
 pub fn read_previous() -> Previous {
     let mut tail = String::new();
-    if let Ok(mut file) = std::fs::File::open(crate::log::path()) {
+    // The file by its name: `log::path()` is empty until the log is opened, which comes after
+    // this (so until 2026-12-17 no last words were ever read, and a title's crash was put down
+    // to memory or a close).
+    if let Ok(mut file) = std::fs::File::open(crate::log::dir().join("baremetal.log")) {
         let size = file.metadata().map_or(0, |m| m.len());
         let _ = file.seek(SeekFrom::Start(size.saturating_sub(256 << 10)));
         let mut bytes = Vec::new();
         let _ = file.read_to_end(&mut bytes);
         tail = String::from_utf8_lossy(&bytes).into_owned();
     }
-    // Only what follows the last start line belongs to the previous run.
-    let run = tail
-        .rfind("=== baremetal-ios")
-        .map_or(tail.as_str(), |at| &tail[at..]);
-    let starting = |prefix: &str| -> Vec<String> {
-        run.lines()
-            .filter(|l| l.starts_with(prefix))
-            .map(str::to_owned)
-            .collect()
-    };
-    Previous {
-        fatal: starting("FATAL:").into_iter().take(8).collect(),
-        exit: starting("EXIT:").pop(),
-        closed: starting("CLOSED:").pop(),
-        alive: std::fs::read_to_string(alive_path())
-            .ok()
-            .map(|s| s.trim().to_owned()),
+    let stopped = std::fs::read_to_string(stopped_path()).ok();
+    if stopped.is_some() {
+        let _ = std::fs::remove_file(stopped_path());
     }
-}
-
-fn field(record: &str, name: &str) -> Option<u64> {
-    record
-        .split_whitespace()
-        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
-}
-
-impl Previous {
-    /// The verdict, as log lines. `unfinished` is the stage the run was in when it ended.
-    pub fn lines(&self, unfinished: Option<&str>) -> Vec<String> {
-        let mut out = Vec::new();
-        let stage = unfinished.unwrap_or("no stage");
-        if !self.fatal.is_empty() {
-            out.push(format!(
-                "LAST RUN: CRASHED during '{stage}' (a fatal signal). Its last words:"
-            ));
-            out.extend(self.fatal.iter().map(|l| format!("LAST RUN:   {l}")));
-        } else if let Some(exit) = &self.exit {
-            if unfinished.is_some() {
-                out.push(format!("LAST RUN: ENDED ITSELF during '{stage}' through exit(): not a crash and not a kill."));
-                out.push(format!("LAST RUN:   {exit}"));
-            }
-        } else if let Some(closed) = &self.closed {
-            if unfinished.is_some() {
-                out.push(format!("LAST RUN: CLOSED during '{stage}': iOS told the app it was being closed (swiped away, or ended by the system)."));
-                out.push(format!("LAST RUN:   {closed}"));
-            }
-        } else if unfinished.is_some() {
-            match &self.alive {
-                Some(record) => {
-                    let get = |name| field(record, name).unwrap_or(0);
-                    let (at, footprint, available) = (get("unix"), get("footprint_mb"), get("available_mb"));
-                    let (warnings, last) = (get("warnings"), get("last_warning"));
-                    let recent = warnings > 0 && at.saturating_sub(last) <= RECENT_S;
-                    let what = if available < LOW_MB || recent {
-                        "most likely KILLED BY iOS FOR MEMORY"
-                    } else if get("foreground") == 0 {
-                        "ended while in the background (iOS ends background apps freely)"
-                    } else {
-                        "KILLED OR CLOSED WITH MEMORY TO SPARE (closed by hand, a watchdog, or _exit/abort inside a library)"
-                    };
-                    out.push(format!("LAST RUN: {what} during '{stage}': no signal and no exit() were seen."));
-                    out.push(format!(
-                        "LAST RUN:   last heartbeat: footprint {footprint} MB, {available} MB left before the limit (limit about {} MB), {warnings} memory warnings{}",
-                        footprint + available,
-                        if warnings > 0 {
-                            format!(", the last {} s before the heartbeat", at.saturating_sub(last))
-                        } else {
-                            String::new()
-                        }
-                    ));
-                }
-                None => out.push(format!(
-                    "LAST RUN: went away during '{stage}' with no last words and no heartbeat (killed by iOS, or closed)."
-                )),
-            }
-        }
-        if out.is_empty() {
-            out.push("last run: ended in order (or this is the first)".to_owned());
-        } else {
-            out.push("LAST RUN: nothing starts by itself now. MetricKit lines below, if any, are the system's own account.".to_owned());
-        }
-        out
-    }
+    Previous::read(&tail, std::fs::read_to_string(alive_path()).ok(), stopped)
 }
 
 /// FNV-1a, to name a payload by its content (the same payload is offered again by `pastPayloads`).
