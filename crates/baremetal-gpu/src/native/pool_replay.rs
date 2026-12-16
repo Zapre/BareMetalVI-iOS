@@ -210,6 +210,11 @@ pub(crate) struct Summary {
     /// Root views whose run (`Regions::reach`) ended before their need: they read zeros past it.
     /// How many, the bytes short in all, and the frame of the first.
     pub short_roots: u64,
+    /// Commands' ranges that started in one of the pool's runs and went past its end (a run cap
+    /// makes more of them): how many, the frame of the first, and how many by 200 frames.
+    pub straddles: u64,
+    pub first_straddle: Option<u64>,
+    pub straddles_by_frame: BTreeMap<u64, u64>,
     pub short_root_bytes: u64,
     pub first_short_root: Option<u64>,
     /// The longest a page stayed violated, in frames, and the mean: from two sweeps before the one
@@ -470,6 +475,13 @@ impl Replay {
         self.frame = frame;
         let Some(len) = self.pools.iter().find(|p| p.id == pool).map(|p| p.len) else { return };
         if self.runs.held(pool, at, size).is_none() {
+            // A range that starts in one of the pool's runs and goes past its end: run_for makes a
+            // run of its own over those pages (a second buffer over them).
+            if self.runs.find(pool, at).is_some() {
+                self.summary.straddles += 1;
+                self.summary.first_straddle.get_or_insert(frame);
+                *self.summary.straddles_by_frame.entry(frame / 200 * 200).or_default() += 1;
+            }
             if root {
                 let (from, n) = self.runs.reach(pool, len, at, size, frame);
                 let wanted = at.saturating_add(size.clamp(1, super::regions::REACH)).min(len.max(at + 1));
@@ -568,13 +580,13 @@ pub(crate) fn replay(header: &Header, records: &[Record], policy: Policy) -> (Su
 pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], rows: bool) -> String {
     use std::fmt::Write;
     let mut out = String::from(
-        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB  violated pages stream/other (first)  trace's released/kept by views MiB  short root views (MiB short, first)\n",
+        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB  violated pages stream/other (first)  trace's released/kept by views MiB  short root views (MiB short, first)  ranges past a run's end (first)\n",
     );
     for p in policies {
         let (s, rs) = replay(header, records, p.clone());
         let _ = writeln!(
             out,
-            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}  {}/{} ({})  {}/{}  {} ({}, {})",
+            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}  {}/{} ({})  {}/{}  {} ({}, {})  {} ({})",
             p.name, s.peak_runs_mib, s.peak_working_set_mib, s.peak_wired_mib, s.end_runs_mib, s.touches, s.lost_writes, s.pages,
             s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows,
             s.capture_misses, s.first_capture_miss.map_or("-".to_string(), |f| f.to_string()),
@@ -586,8 +598,13 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
             s.trace_view_kept_mib.map_or("-".to_string(), |v| v.to_string()),
             s.short_roots,
             s.short_root_bytes / MIB,
-            s.first_short_root.map_or("-".to_string(), |f| f.to_string())
+            s.first_short_root.map_or("-".to_string(), |f| f.to_string()),
+            s.straddles,
+            s.first_straddle.map_or("-".to_string(), |f| f.to_string())
         );
+        if rows {
+            let _ = writeln!(out, "  ranges past a run's end by 200 frames: {:?}", s.straddles_by_frame);
+        }
         if rows {
             for r in rs {
                 let _ = writeln!(
