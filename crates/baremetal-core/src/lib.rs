@@ -22,6 +22,7 @@ pub mod stripe;
 pub mod switch;
 pub mod switches;
 pub mod title_memory;
+pub mod title_pages;
 pub mod trace_counters;
 pub mod warm;
 

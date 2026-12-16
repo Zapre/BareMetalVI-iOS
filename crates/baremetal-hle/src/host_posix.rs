@@ -524,11 +524,11 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             set_error(ERROR_INVALID_ADDRESS);
             return 0;
         };
-        let page = mem::page_size();
-        let start = at & !(page - 1);
-        let end = match size {
-            0 => base + len,
-            _ => at.saturating_add(size).next_multiple_of(page),
+        // The title's own 4 KiB pages (`title_pages`): a host page is larger, and the rest of one the range
+        // covers in part is not the title's to give back.
+        let Some((start, end)) = baremetal_core::title_pages::decommit_range(at, size, base, len) else {
+            set_error(ERROR_INVALID_ADDRESS);
+            return 0;
         };
         if region_of(start, end - start).is_err() {
             set_error(ERROR_INVALID_ADDRESS);
@@ -540,8 +540,17 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         }
         crate::modules::xmem_released::note("VirtualFree decommit", start, end - start);
         baremetal_core::title_memory::gone(start as u64, (end - start) as u64);
-        // Physical-page views there stay, zeroed.
-        xmem_physical::decommit(start, end - start)
+        // Whole host pages go back to the host (physical-page views there stay, zeroed); in a host page the range
+        // covers in part, the title's pages are zeroed and the host page stays committed.
+        let split = baremetal_core::title_pages::host_split(start, end, mem::page_size());
+        let mut ok = true;
+        for (a, b) in split.parts() {
+            ok &= xmem_physical::zero_title_pages(a, b - a);
+        }
+        if let Some((a, b)) = split.whole {
+            ok &= xmem_physical::decommit(a, b - a);
+        }
+        ok
     } else {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;

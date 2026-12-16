@@ -1369,6 +1369,38 @@ pub(crate) fn decommit(base: usize, len: usize) -> bool {
     ok && decommit(done, end - done)
 }
 
+/// Zeroes `[at, at + len)`: the title's own 4 KiB pages in a host page that a decommit covers only in part. The
+/// host page stays committed and keeps its protection, since the rest of it may be live (a heap block next to the
+/// one the title gave back); a decommit used to give the whole host page back and zero it. In a view of physical
+/// pages the bytes are zeroed only if `XMemVirtualAlloc`'s pool backs the page and no other address shows it, as
+/// [`decommit`] does; elsewhere only if the memory is writable now (a page never committed has nothing to zero).
+#[cfg(target_vendor = "apple")]
+pub(crate) fn zero_title_pages(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if refuse_over_stack("a decommit", at, len) {
+        return false;
+    }
+    let physical = physical();
+    let view = physical.views.range(..=at).next_back().filter(|(base, (size, _))| *base + size > at);
+    if let Some((&base, (_, slice))) = view {
+        let alone = |a: &Addresses| a.as_slice().len() == 1;
+        if !(slice.pool.backs && physical.shown.get(&slice.key((at - base) / PAGE)).is_some_and(alone)) {
+            return true;
+        }
+    }
+    let writable = mem::query(at).is_some_and(|r| {
+        r.protect.0 & Protect::READ_WRITE.0 == Protect::READ_WRITE.0 && r.base + r.len >= at + len
+    });
+    if writable {
+        // SAFETY: the title's own pages, mapped read-write, which it gives up.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+        DECOMMIT_ZEROED[2].fetch_add(len as u64, Ordering::Relaxed);
+    }
+    true
+}
+
 /// The pool a physical-page view shows at `at`, if any (its id: a new pool never has an old one's).
 #[cfg(test)]
 pub(crate) fn pool_shown_at(at: usize) -> Option<usize> {
