@@ -221,7 +221,9 @@ pub(crate) enum Record {
         len: u64,
     },
     /// Heap entry `entry` got a view over `[offset, offset + len)` of `pool`, which the title named at
-    /// `title_at`; `again`: mirrored again over what is there now (release, a change of pages).
+    /// `title_at`; `again`: mirrored again over what is there now (release, a change of pages). A view
+    /// over a span (a title range across mappings, its own buffer) has `pool` u64::MAX, `offset` 0 and
+    /// the title range's length.
     View {
         frame: u64,
         entry: u64,
