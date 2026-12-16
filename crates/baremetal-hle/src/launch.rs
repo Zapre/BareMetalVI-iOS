@@ -686,6 +686,8 @@ fn prepare(start: Start) -> Result<Running> {
     baremetal_gpu::shader_cache::use_native_cache(cfg.cache_subdir("native-shaders")?);
     // Pipelines earlier runs made, made again once the GPU side can (`BAREMETAL_PIPELINE_WARM`).
     crate::pipeline_warm::start(crate::pipeline_warm::store_path(&cfg.cache_dir));
+    // A frame that stands while the title refuses its own streaming (`BAREMETAL_STREAM_RELIEF`).
+    crate::modules::stream_budget::start_relief();
     let manifest = match dll::find_file(&title_dir, "MicrosoftGame.config") {
         Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
         None => {

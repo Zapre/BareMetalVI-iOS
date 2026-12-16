@@ -507,7 +507,7 @@ fn limit_of(raw: Option<&str>, phone: bool) -> Option<u64> {
 /// The title's own count of frames (its executable, version 1.0.2.1: the eight bytes at image offset
 /// +0x6cee308, which +0x24844d0 reads at each frame's end); `None` before the image is mapped, for another
 /// build of the title, and off Apple hosts.
-fn title_frame() -> Option<u64> {
+pub(crate) fn title_frame() -> Option<u64> {
     #[cfg(target_vendor = "apple")]
     {
         const FRAME_INDEX: usize = 0x6CE_E308;
