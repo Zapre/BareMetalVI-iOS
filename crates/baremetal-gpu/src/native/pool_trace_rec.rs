@@ -43,6 +43,8 @@ pub(crate) struct Recorder<W: Write> {
     textures: HashMap<usize, (u64, u64, pt::Runs)>,
     /// Buffers made, by the host's key for them (their address): their id, kind and bytes.
     ids: HashMap<usize, (u64, BufferKind, u64)>,
+    /// Buffers the host let go of whose last reference has not gone yet, by the same key.
+    released: HashMap<usize, (u64, BufferKind, u64)>,
     used: HashSet<usize>,
     next_id: u64,
 }
@@ -62,6 +64,7 @@ impl<W: Write> Recorder<W> {
             last: None,
             textures: HashMap::new(),
             ids: HashMap::new(),
+            released: HashMap::new(),
             used: HashSet::new(),
             next_id: 0,
         };
@@ -187,7 +190,7 @@ impl<W: Write> Recorder<W> {
     /// until it is let go. Its id says where it is ([`buffer_id`]).
     pub fn made(&mut self, frame: u64, key: usize, kind: BufferKind, bytes: u64, (pool, at): (usize, u64)) {
         // An address used again before its buffer's end was seen: that one ended first.
-        self.released(frame, key);
+        self.freed(frame, key);
         let id = buffer_id(pool, at, self.next_id);
         self.next_id += 1;
         self.ids.insert(key, (id, kind, bytes));
@@ -208,7 +211,17 @@ impl<W: Write> Recorder<W> {
     pub fn released(&mut self, frame: u64, key: usize) {
         if let Some((id, kind, bytes)) = self.ids.remove(&key) {
             self.used.remove(&key);
+            self.released.insert(key, (id, kind, bytes));
             self.put(&Record::Buffer { frame, event: BufferEvent::Released, kind, id, bytes });
+        }
+    }
+
+    /// The last reference to the buffer at `key` went: Metal let go of it. A buffer the host had not
+    /// let go of yet is let go of first.
+    pub fn freed(&mut self, frame: u64, key: usize) {
+        self.released(frame, key);
+        if let Some((id, kind, bytes)) = self.released.remove(&key) {
+            self.put(&Record::Buffer { frame, event: BufferEvent::Freed, kind, id, bytes });
         }
     }
 }
@@ -261,6 +274,9 @@ mod tests {
         r.frame(16, Sample::wired(6100));
         r.released(17, 0xA0);
         r.released(17, 0xA0);
+        r.freed(19, 0xA0);
+        r.freed(19, 0xA0);
+        r.freed(19, 0xB0);
         let (h, records) = pt::read(&r.into_inner()[..]).unwrap();
         assert_eq!(h, header());
         // Pool 3, page 2, the first buffer made.
@@ -279,6 +295,7 @@ mod tests {
                 Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 2, held: true, wrote: false }] },
                 Record::Frame { frame: 16, sample: Sample::wired(6100) },
                 Record::Buffer { frame: 17, event: BufferEvent::Released, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
+                Record::Buffer { frame: 19, event: BufferEvent::Freed, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
             ]
         );
     }

@@ -55,6 +55,8 @@ pub(super) struct GoneRuns<Buf> {
     nulled: std::collections::VecDeque<Nulled<Buf>>,
     /// What step 2 let go of and what the entries it mirrored again keep.
     pub tally: crate::native::release_views::Tally,
+    /// The frame gone runs' view pairs were last looked at from a submission.
+    pairs_at: u64,
 }
 
 impl<Buf> GoneRuns<Buf> {
@@ -68,6 +70,7 @@ impl<Buf> GoneRuns<Buf> {
             idle: Idle::default(),
             nulled: Default::default(),
             tally: Default::default(),
+            pairs_at: u64::MAX,
         }
     }
 
@@ -81,6 +84,11 @@ impl<Buf> GoneRuns<Buf> {
 
     pub fn is_empty(&self) -> bool {
         self.gone.is_empty() && self.waiting.is_empty() && self.nulled.is_empty()
+    }
+
+    /// Whether gone runs' view pairs are to be looked at in frame `frame` (once a frame).
+    pub fn pairs_due(&mut self, frame: u64) -> bool {
+        std::mem::replace(&mut self.pairs_at, frame) != frame
     }
 
     /// Step 1: the buffers whose entries lose their stamps now. From here they wait for step 2.
@@ -188,10 +196,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The steps of [`GoneRuns`], at the start of a submission (`execute`): nothing to do, and
     /// one look, with the switch off.
     pub(super) fn release_gone_runs(&self) {
+        let frame = crate::frame::current();
+        // Gone runs' view pairs go here too, once a frame, and not only when a page table is made
+        // (`free_idle_pairs`): while the title loads no shader looks pages up, no table is made,
+        // and the pairs held their runs' buffers through the whole climb, with this switch or
+        // without. Nothing is being prepared at the start of a submission, so the mark of the work
+        // submitted that a pair waits for covers all work that may name it.
+        if self.regions.is_some() && self.gone_runs.borrow_mut().pairs_due(frame) {
+            self.free_idle_pairs();
+        }
         if self.gone_runs.borrow().is_empty() {
             return;
         }
-        let frame = crate::frame::current();
         // Step 3.
         let done = self
             .gone_runs
@@ -277,7 +293,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             g.tally.note(freed, kept);
             g.tally.stuck(waiting, stuck, failed);
             super::super::pool_trace_sink::release(g.tally.freed, g.tally.kept);
-            (g.tally.line(now), g.tally.warning(now))
+            #[cfg(target_vendor = "apple")]
+            let metal = baremetal_metal::metal::POOL_BUFFERS_FREED.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(target_vendor = "apple"))]
+            let metal = 0;
+            (g.tally.line(now, metal), g.tally.warning(now))
         };
         if let Some(line) = line {
             tracing::info!(buffers, waiting, mirrored, again, "{line} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");

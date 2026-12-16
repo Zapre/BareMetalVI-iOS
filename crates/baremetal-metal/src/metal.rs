@@ -492,8 +492,21 @@ pub struct Buffer {
     >>,
 }
 
+/// Bytes of the title's pool buffers the host has let go of since launch (each [`Buffer`]'s last
+/// reference), and who is told of each as it goes, with its address and bytes (the GPU host's pool
+/// trace, `BAREMETAL_POOL_TRACE`): what leaves Metal's allocation, against what a policy let go.
+pub static POOL_BUFFERS_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ON_POOL_BUFFER_FREED: std::sync::OnceLock<fn(usize, u64)> = std::sync::OnceLock::new();
+
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if self.pool {
+            let bytes = self.buf.length() as u64;
+            POOL_BUFFERS_FREED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            if let Some(told) = ON_POOL_BUFFER_FREED.get() {
+                told(std::ptr::from_ref(self) as usize, bytes);
+            }
+        }
         self.views.get_mut().clear();
         if let Some(set) = self.resident.get_mut().take() {
             let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };

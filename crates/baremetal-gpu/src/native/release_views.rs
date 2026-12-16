@@ -18,7 +18,7 @@ pub(super) fn split_named<T>(items: Vec<T>, still_named: impl Fn(&T) -> bool) ->
 pub(super) struct Tally {
     pub freed: u64,
     pub kept: u64,
-    said: Option<(std::time::Instant, u64, u64)>,
+    said: Option<(std::time::Instant, u64, u64, u64)>,
     /// Buffers an entry still named after the mirroring, since the last warning: how many, their
     /// bytes, the mirrors that failed, and the rounds with any in all.
     stuck: (usize, u64, usize),
@@ -57,18 +57,21 @@ impl Tally {
         ))
     }
 
-    /// The line to say now, at most once a second and only after a change: what went and what the
-    /// views keep since the last line, and in all.
-    pub fn line(&mut self, now: std::time::Instant) -> Option<String> {
-        let (at, freed, kept) = self.said.unwrap_or((now, 0, 0));
+    /// The line to say now, at most once a second and only after a change: what release let go of
+    /// and what the views keep since the last line, beside what left Metal's allocation meanwhile
+    /// (`metal`: the bytes of title-memory buffers whose last reference went, since launch; a
+    /// buffer something still holds shows as freed here and not there), and in all.
+    pub fn line(&mut self, now: std::time::Instant, metal: u64) -> Option<String> {
+        let (at, freed, kept, gone) = self.said.unwrap_or((now, 0, 0, metal));
         if (freed, kept) == (self.freed, self.kept) || self.said.is_some() && now.duration_since(at).as_millis() < 1000 {
             return None;
         }
-        self.said = Some((now, self.freed, self.kept));
+        self.said = Some((now, self.freed, self.kept, metal));
         let mib = |b: u64| b >> 20;
         Some(format!(
-            "release: freed {} MiB, kept by views {} MiB (in all freed {} MiB, kept by views {} MiB)",
+            "release: freed {} MiB, Metal let go of {} MiB, kept by views {} MiB (in all freed {} MiB, kept by views {} MiB)",
             mib(self.freed - freed),
+            mib(metal.saturating_sub(gone)),
             mib(self.kept - kept),
             mib(self.freed),
             mib(self.kept)
@@ -97,15 +100,16 @@ mod tests {
     fn the_line_comes_once_a_second_with_what_changed() {
         let mut t = Tally::default();
         let t0 = Instant::now();
-        assert_eq!(t.line(t0), None, "nothing yet");
+        assert_eq!(t.line(t0, 0), None, "nothing yet");
         t.note(64 << 20, 4 << 20);
-        let first = t.line(t0).expect("a first line at once");
-        assert!(first.starts_with("release: freed 64 MiB, kept by views 4 MiB"), "{first}");
+        let first = t.line(t0, 10 << 20).expect("a first line at once");
+        assert!(first.starts_with("release: freed 64 MiB, Metal let go of 0 MiB, kept by views 4 MiB"), "{first}");
         t.note(32 << 20, 0);
-        assert_eq!(t.line(t0 + Duration::from_millis(500)), None, "not twice in a second");
-        let second = t.line(t0 + Duration::from_millis(1500)).expect("a second later");
-        assert!(second.contains("freed 32 MiB, kept by views 0 MiB (in all freed 96 MiB, kept by views 4 MiB)"), "{second}");
-        assert_eq!(t.line(t0 + Duration::from_secs(5)), None, "no change, no line");
+        assert_eq!(t.line(t0 + Duration::from_millis(500), 20 << 20), None, "not twice in a second");
+        // Metal let go of 90 MiB since the first line: the 96 released, less what is still held.
+        let second = t.line(t0 + Duration::from_millis(1500), 100 << 20).expect("a second later");
+        assert!(second.contains("freed 32 MiB, Metal let go of 90 MiB, kept by views 0 MiB (in all freed 96 MiB, kept by views 4 MiB)"), "{second}");
+        assert_eq!(t.line(t0 + Duration::from_secs(5), 100 << 20), None, "no change, no line");
     }
 
     /// Buffers that wait anew are warned of, at most once a second, with what waited since.

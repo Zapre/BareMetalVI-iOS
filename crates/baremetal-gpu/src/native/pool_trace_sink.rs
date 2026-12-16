@@ -30,9 +30,24 @@ pub(crate) fn on() -> bool {
     ON.load(Relaxed)
 }
 
+/// Buffers whose last reference went (the backend tells, from whatever thread drops them), for
+/// the recorder at its next call: never taken while the recorder is held.
+static FREED: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+fn freed(key: usize, _bytes: u64) {
+    if ON.load(Relaxed) {
+        FREED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::frame::current(), key));
+    }
+}
+
 fn with(f: impl FnOnce(&mut Recorder<std::fs::File>)) {
     let mut g = REC.lock().unwrap_or_else(|e| e.into_inner());
     let Some(r) = g.as_mut() else { return };
+    let gone = std::mem::take(&mut *FREED.lock().unwrap_or_else(|e| e.into_inner()));
+    for (frame, key) in gone {
+        r.freed(frame, key);
+    }
     f(r);
     if r.stopped() {
         tracing::info!(bytes = r.written(), "pool trace: stopped (BAREMETAL_POOL_TRACE)");
@@ -61,6 +76,9 @@ fn open(chunk: u64) {
         Ok(r) => {
             tracing::info!(path = %path.display(), ?stream_pool, "pool trace: writing (BAREMETAL_POOL_TRACE)");
             *g = Some(r);
+            // Told by the backend as each buffer's last reference goes (`BufferEvent::Freed`).
+            #[cfg(target_vendor = "apple")]
+            let _ = baremetal_metal::metal::ON_POOL_BUFFER_FREED.set(freed);
         }
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pool trace: not written (BAREMETAL_POOL_TRACE)");
@@ -144,13 +162,14 @@ fn sample_due(measure: impl FnOnce() -> (u64, u64)) {
 fn sample(metal_allocated: u64, spans: u64) -> Sample {
     let mib = |b: u64| (b != u64::MAX).then(|| u32::try_from(b >> 20).unwrap_or(u32::MAX));
     #[cfg(target_vendor = "apple")]
-    let (wired, footprint, (waiting, taken)) = (
+    let (wired, footprint, (waiting, taken), metal_freed) = (
         baremetal_metal::memory_trace::wired_mib().map(|w| u32::try_from(w).unwrap_or(u32::MAX)),
         mib(baremetal_platform::mem::footprint() as u64),
         baremetal_metal::render_warm_held(),
+        baremetal_metal::metal::POOL_BUFFERS_FREED.load(Relaxed),
     );
     #[cfg(not(target_vendor = "apple"))]
-    let (wired, footprint, (waiting, taken)) = (None, None, (0usize, 0usize));
+    let (wired, footprint, (waiting, taken), metal_freed) = (None, None, (0usize, 0usize), u64::MAX);
     Sample {
         wired_mib: wired,
         footprint_mib: footprint,
@@ -160,13 +179,15 @@ fn sample(metal_allocated: u64, spans: u64) -> Sample {
         spans_mib: mib(spans),
         warm_waiting: Some(waiting as u32),
         warm_taken: Some(taken as u32),
-        released_mib: mib(RELEASE[0].load(Relaxed)),
+        // What left Metal's allocation: buffers over title memory whose last reference went (with
+        // or without release), not what release decided (`BufferEvent::Freed` has each).
+        released_mib: mib(metal_freed),
         view_kept_mib: mib(RELEASE[1].load(Relaxed)),
     }
 }
 
-/// What release let go of and what the entries it mirrored again keep, in bytes since launch
-/// (`release_views`).
+/// What release decided to let go of and what the entries it mirrored again keep, in bytes since
+/// launch (`release_views`); the first is in the log's release line, the second in the samples.
 static RELEASE: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
 
 pub(crate) fn release(freed: u64, kept: u64) {

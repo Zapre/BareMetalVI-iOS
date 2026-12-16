@@ -585,6 +585,34 @@ mod tests {
         assert_eq!(none(&mut idle, Idle::<u32>::FRAMES + Idle::<u32>::GRACE), [1]);
     }
 
+    /// Stepped at the start of every submission (several a frame) and not only when a table is
+    /// made: a pair is still freed only once the work submitted before its mark has finished. The
+    /// mark is taken once, at the first step after its frames; work submitted after it cannot name
+    /// the pair (a table made since leaves a gone run out), however many steps come meanwhile.
+    #[test]
+    fn a_pair_stepped_at_every_submission_still_waits_for_the_work_before_its_mark() {
+        let mut idle = Idle::<u32>::default();
+        let (submitted, finished) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+        let mut step = |frame: u64| {
+            submitted.set(submitted.get() + 1);
+            idle.step(&[3], frame, || Some(submitted.get()), |m| finished.get() >= m)
+        };
+        for frame in 10..12 {
+            for _ in 0..3 {
+                assert_eq!(step(frame), [], "within its frames");
+            }
+        }
+        assert_eq!(step(12), [], "the mark is taken now");
+        let mark = submitted.get();
+        finished.set(mark - 1);
+        for _ in 0..5 {
+            assert_eq!(step(12), [], "work before the mark still running, later submissions coming");
+        }
+        finished.set(mark);
+        assert_eq!(step(13), [3]);
+        assert_eq!(step(13), [], "freed once");
+    }
+
     #[test]
     fn a_page_holds_data_when_it_is_in_memory_or_compressed_not_when_it_is_only_not_a_files() {
         assert!(holds_data(0x01) && holds_data(0x07) && holds_data(0x20) && holds_data(0x81));
