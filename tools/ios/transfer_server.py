@@ -130,28 +130,49 @@ class Tree:
         self.entries, self.text, self.id = [], "", ""
         self.refresh()
 
+    def scan(self, root: Path):
+        """The files under `root` on offer: (path below root with '/', path, size, modification time).
+
+        One directory listing per folder, whose entries carry the size and time (on Windows without
+        a call per file): a rescan of some 60,000 files took 7 s with a stat per file."""
+        out = []
+        stack = [(str(root), ())]
+        while stack:
+            folder, parts = stack.pop()
+            try:
+                listing = os.scandir(folder)
+            except OSError:
+                continue
+            with listing:
+                for e in listing:
+                    if e.is_dir():
+                        # An excluded folder's files are not served at any depth.
+                        if e.name not in self.exclude_dirs:
+                            stack.append((e.path, parts + (e.name,)))
+                    # Unfinished files and build logs stay here. A pack marker (<pack>.gpk.done) is
+                    # served: the packed-data reader takes a pack only when its marker is beside it.
+                    elif e.is_file() and not e.name.endswith((".part", ".log")) \
+                            and not any(fnmatch.fnmatch(e.name, pattern) for pattern in self.exclude):
+                        st = e.stat()
+                        out.append(("/".join(parts + (e.name,)), Path(e.path), st.st_size, st.st_mtime_ns))
+        return out
+
     def refresh(self):
         found = {}
         for name, root in self.maps:
-            for path in sorted(root.rglob("*")):
-                # Unfinished files and build logs stay here. A pack marker (<pack>.gpk.done) is served:
-                # the packed-data reader takes a pack only when its marker is beside it.
-                inside = path.relative_to(root)
-                if path.is_file() and not path.name.endswith((".part", ".log")) \
-                        and not any(fnmatch.fnmatch(path.name, pattern) for pattern in self.exclude) \
-                        and self.exclude_dirs.isdisjoint(inside.parts[:-1]):
-                    found[f"{name}/{inside.as_posix()}"] = path
+            for inside, path, size, mtime in self.scan(root):
+                found[f"{name}/{inside}"] = (path, size, mtime)
         for name, path in self.files:
             if path.is_file():
-                found[name] = path
+                st = path.stat()
+                found[name] = (path, st.st_size, st.st_mtime_ns)
         entries = []
         for rel in sorted(found):
-            path = found[rel]
+            path, size, mtime = found[rel]
             if not safe_relative(rel):
                 print(f"  skipped (name not allowed): {rel}")
                 continue
-            st = path.stat()
-            key = f"{path}|{st.st_size}|{st.st_mtime_ns}"
+            key = f"{path}|{size}|{mtime}"
             digest = self.cache.get(key)
             if digest is None:
                 h = hashlib.sha256()
@@ -159,7 +180,7 @@ class Tree:
                     for block in iter(lambda: f.read(1 << 20), b""):
                         h.update(block)
                 digest = self.cache[key] = h.hexdigest()
-            entries.append((digest, st.st_size, rel, path))
+            entries.append((digest, size, rel, path))
         body = "".join(f"{d} {s} {r}\n" for d, s, r, _ in entries)
         ident = hashlib.sha256(body.encode()).hexdigest()[:16]
         with self.lock:
