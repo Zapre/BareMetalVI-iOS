@@ -65,6 +65,8 @@ const INDEX: &str = ".sync-index";
 /// The reader's miss list, under the data root (`gpk::miss_list` beside the packs).
 const MISS_LIST: &str = "bootpack/gpk-misses.txt";
 const PUSHED: &str = ".sync-pushed";
+/// The PC's translations, a folder per translator build: only the app's own is fetched.
+const TRANSLATIONS: &str = "translations/";
 
 /// The 32-byte key from its 64 hex digits.
 pub fn key_from_hex(hex: &str) -> Option<[u8; 32]> {
@@ -215,6 +217,9 @@ pub struct Link {
     meter: Option<std::sync::Arc<Meter>>,
     /// How often a pull reports, and how long nothing may arrive before it says so.
     pace: (Duration, Duration),
+    /// The app's own build folder of translations (`translations/<this>/`): the only one under
+    /// [`TRANSLATIONS`] a pull fetches. `None`: none of them.
+    translations: Option<String>,
 }
 
 /// What one connection of a pull has read: the progress line is made from these while requests
@@ -252,6 +257,7 @@ impl Link {
             io_timeout: IO,
             meter: None,
             pace: (PROGRESS, QUIET),
+            translations: None,
         }
     }
 
@@ -267,6 +273,28 @@ impl Link {
             io_timeout: self.io_timeout,
             meter: None,
             pace: self.pace,
+            translations: self.translations.clone(),
+        }
+    }
+
+    /// The build folder of translations this app reads (`baremetal_gpu::shader_cache::
+    /// build_folder`): a pull fetches `translations/<build>/` and no other build's folder.
+    pub fn set_translations(&mut self, build: Option<&str>) {
+        self.translations = build
+            .filter(|b| safe_relative(b) && !b.contains('/'))
+            .map(str::to_owned);
+    }
+
+    /// Whether a pull fetches the server's file `path`: everything but the other builds' folders
+    /// of translations (each some hundreds of megabytes, and the phone reads only its own).
+    fn wanted(&self, path: &str) -> bool {
+        match path.strip_prefix(TRANSLATIONS) {
+            None => true,
+            Some(rest) => self
+                .translations
+                .as_deref()
+                .and_then(|build| rest.strip_prefix(build))
+                .is_some_and(|r| r.starts_with('/')),
         }
     }
 
@@ -600,7 +628,7 @@ impl Link {
         for attempt in 0..3 {
             let text = self.request("GET", "/v1/manifest", None)?;
             let (id, entries) = parse_manifest(&String::from_utf8_lossy(&text));
-            pulled.files = entries.len();
+            pulled.files = entries.iter().filter(|e| self.wanted(&e.path)).count();
             match self.pull_entries(
                 root,
                 &id,
@@ -629,12 +657,18 @@ impl Link {
         report: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let mut index = read_index(&root.join(INDEX));
-        let total: u64 = entries.iter().map(|e| e.size).sum();
+        // The manifest's line numbers name the files in requests: lines not wanted are skipped,
+        // never taken out.
+        let wanted = entries.iter().filter(|e| self.wanted(&e.path));
+        let (listed, total) = wanted.fold((0usize, 0u64), |(n, b), e| (n + 1, b + e.size));
         let mut needed = Vec::new();
         // There with the right size, from another source (the bundle, a zip the owner unpacked,
         // an earlier build): kept if it is the same file, which its hash tells, once.
         let mut unknown = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
+            if !self.wanted(&entry.path) {
+                continue;
+            }
             let target = root.join(&entry.path);
             let on_disk = std::fs::metadata(&target)
                 .ok()
@@ -688,8 +722,7 @@ impl Link {
         write_index(&root.join(INDEX), &index);
         let need_bytes: u64 = needed.iter().map(|&i| entries[i].size).sum();
         report(&format!(
-            "sync: {} files on the PC ({} MB); {} to fetch ({} MB) over {connections} connections",
-            entries.len(),
+            "sync: {listed} files on the PC for this app ({} MB); {} to fetch ({} MB) over {connections} connections",
             total >> 20,
             needed.len(),
             need_bytes >> 20
@@ -2182,6 +2215,74 @@ third
                 3
             )]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pull_fetches_only_this_builds_translations() {
+        let own = "aaaa1111aaaa1111";
+        let files: Vec<(String, Vec<u8>)> = [
+            "bootpack/a.gpk.done",
+            "library-cache/x.metallib",
+            "translations/aaaa1111aaaa1111/ab/0000000000000000000000000000000000000000000000000000000000000",
+            "translations/aaaa1111aaaa1111/cd/1111111111111111111111111111111111111111111111111111111111111",
+            "translations/aaaa1111aaaa1111x/ab/2222",
+            "translations/bbbb2222bbbb2222/ab/3333333333333333333333333333333333333333333333333333333333333",
+            "translations/top-level-file",
+            "zz/last.txt",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.to_string(), data(i as u64 + 50, 1000 + i * 37)))
+        .collect();
+        let pc = pc(files, 0);
+        let fetched = |root: &Path| -> Vec<String> {
+            pc.files
+                .iter()
+                .filter(|(p, _)| root.join(p).is_file())
+                .map(|(p, _)| p.clone())
+                .collect()
+        };
+        // No build set: nothing under translations/.
+        let root = folder("translations-none");
+        let mut pulled = Pulled::default();
+        pc.link().pull(&root, 2, &mut pulled, &mut |_| {}).unwrap();
+        assert_eq!(
+            fetched(&root),
+            [
+                "bootpack/a.gpk.done",
+                "library-cache/x.metallib",
+                "zz/last.txt"
+            ]
+        );
+        assert_eq!((pulled.files, pulled.fetched), (3, 3));
+        // This build's folder only, every file whole (the lines skipped keep the others' numbers).
+        let mut link = pc.link();
+        link.set_translations(Some(own));
+        let mut pulled = Pulled::default();
+        link.pull(&root, 2, &mut pulled, &mut |_| {}).unwrap();
+        assert_eq!(
+            fetched(&root),
+            [
+                "bootpack/a.gpk.done",
+                "library-cache/x.metallib",
+                "translations/aaaa1111aaaa1111/ab/0000000000000000000000000000000000000000000000000000000000000",
+                "translations/aaaa1111aaaa1111/cd/1111111111111111111111111111111111111111111111111111111111111",
+                "zz/last.txt",
+            ]
+        );
+        assert_eq!((pulled.files, pulled.fetched), (5, 2));
+        for (path, data) in &pc.files {
+            if root.join(path).is_file() {
+                assert_eq!(std::fs::read(root.join(path)).unwrap(), *data, "{path}");
+            }
+        }
+        // A name that is not one folder is no build.
+        for bad in ["", "..", "a/b", "/abs"] {
+            let mut link = pc.link();
+            link.set_translations(Some(bad));
+            assert!(!link.wanted("translations/a/b/c"), "{bad:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
