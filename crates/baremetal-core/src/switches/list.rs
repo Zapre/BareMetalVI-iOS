@@ -580,6 +580,8 @@ super::switches! {
         "16-digit shader hashes: each table entry their draws and dispatches use, what it shows and if pending";
     STALE_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a buffer-only dispatch's table entry the mirror put off keeps its earlier view, as before";
+    STALE_VIEWS_MIXED: Bool = "off", Gpu, Experimental, Number,
+        "A compute stage that also reads textures gets the null view for put-off store entries too (else each is logged)";
     TRACE_HELD_WRITES: Bool = "off", Gpu, Diagnostic, Set,
         "Once a queue head is held on a value for 3 s: where the writes it waits for are, and the held backlogs";
     TRACE_IC: Int = "unset", Gpu, Diagnostic, Value,

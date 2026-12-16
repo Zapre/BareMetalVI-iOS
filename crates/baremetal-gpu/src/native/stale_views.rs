@@ -17,6 +17,13 @@
 //! leaves the earlier view, as before). Each such entry is said, the first ones and then at powers
 //! of two.
 //!
+//! A compute stage that also reads textures was left out, and five of the fourteen shaders that
+//! store dispatch arguments in 32-byte records per lane are such stages (eab96ed5d1684967 among
+//! them). `BAREMETAL_STALE_VIEWS_MIXED=1` gives their entries the null view as well, under the same
+//! test: only entries that show no texture now (so a buffer goes where a buffer was) and whose
+//! record can be stored through or is unknown. Without it, each such entry that keeps its earlier
+//! view is said, so a run shows whether this is where a store over reused title memory comes from.
+//!
 //! `BAREMETAL_TRACE_UAV_TARGETS=<16-digit hash>,...`: for each draw or dispatch of a pipeline
 //! with one of those shaders, after the mirror, a line per table entry it uses each time what the
 //! entry holds changes: the heap, the entry, what its record is (a view and of what, released, a
@@ -110,8 +117,9 @@ fn record_at(start: u64, kind: baremetal_backend::resources::HeapKind, index: us
 pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[Option<Root<B>>], binding: Option<&Binding>) {
     let Some(binding) = binding else { return };
     let trace = !traced().is_empty() && names_one(&binding.name, traced());
-    let guard = binding.buffer_only && guard_on();
-    if !trace && !guard {
+    // A compute stage that also reads textures: its entries are nulled with the switch, said without.
+    let (guard, watch) = stage_mode(binding.buffer_only, binding.compute, guard_on(), mixed_on());
+    if !trace && !guard && !watch {
         return;
     }
     if trace {
@@ -134,17 +142,23 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
         let span = NativeHost::table_span(h, slot, *at, Some(binding));
         let span = span.start..span.end.min(at.saturating_add(declared));
         // Nearly always nothing is pending: no walk over the span then.
-        if guard && !h.pending_mirror.borrow().is_empty() {
+        if (guard || watch) && !h.pending_mirror.borrow().is_empty() {
             let nulled = {
                 let pending = h.pending_mirror.borrow();
                 let may = |i: usize| h.shown(i).is_none() && storable_or_unknown(h.start, h.kind, i);
                 to_null(true, span.clone(), |i| pending.contains_key(&i), may)
             };
-            for index in nulled {
-                let Ok(null) = host.null_view() else { break };
-                host.backend.write_buffer(&h.heap, index, &null.buf, null.ptr().cast_const(), 0);
-                h.typed_pending.borrow_mut().set(index, false, false);
-                said_nulled(&binding.name, h.start, index, &record_text(host, h.start, h.kind, index));
+            if watch {
+                for index in nulled {
+                    said_kept(&binding.name, h.start, index, &record_text(host, h.start, h.kind, index));
+                }
+            } else {
+                for index in nulled {
+                    let Ok(null) = host.null_view() else { break };
+                    host.backend.write_buffer(&h.heap, index, &null.buf, null.ptr().cast_const(), 0);
+                    h.typed_pending.borrow_mut().set(index, false, false);
+                    said_nulled(&binding.name, h.start, index, &record_text(host, h.start, h.kind, index));
+                }
             }
         }
         if trace {
@@ -288,6 +302,39 @@ fn said_bytes(pipeline: &str, what: &str, addr: u64, size: u32, dwords: usize) {
     );
 }
 
+/// What the guard does with a stage's put-off entries, as `(null them, say them)`: a buffer-only
+/// compute stage's are nulled (`on`: `BAREMETAL_STALE_VIEWS`); a compute stage that also reads
+/// textures has them nulled with `mixed` (`BAREMETAL_STALE_VIEWS_MIXED`), else said; a draw's are
+/// left alone.
+pub(crate) fn stage_mode(buffer_only: bool, compute: bool, on: bool, mixed: bool) -> (bool, bool) {
+    let other = compute && !buffer_only;
+    (on && (buffer_only || (other && mixed)), on && other && !mixed)
+}
+
+/// `BAREMETAL_STALE_VIEWS_MIXED` (read once).
+fn mixed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::STALE_VIEWS_MIXED.on())
+}
+
+/// A put-off entry of a compute stage that also reads textures kept its earlier view (the switch is
+/// off): the first ones, then at powers of two.
+fn said_kept(pipeline: &str, heap: u64, index: usize, record: &str) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            pipeline,
+            heap = format_args!("{heap:#x}"),
+            entry = index,
+            record,
+            kept = n,
+            frame = crate::frame::current(),
+            "a put-off table entry of a compute stage that also reads textures keeps its earlier view (BAREMETAL_STALE_VIEWS_MIXED=1 nulls it)"
+        );
+    }
+}
+
 fn said_nulled(pipeline: &str, heap: u64, index: usize, record: &str) {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -377,6 +424,19 @@ mod tests {
         // A pending entry past the declared five is not touched.
         let pending = |i: usize| i == 6 || i == 3;
         assert_eq!(to_null(true, 0..5, pending, |_| true), [3]);
+    }
+
+    #[test]
+    fn a_compute_stage_that_reads_textures_has_its_entries_nulled_with_the_switch_and_said_without() {
+        // (buffer_only, compute, STALE_VIEWS, STALE_VIEWS_MIXED) -> (null, say)
+        assert_eq!(stage_mode(true, true, true, false), (true, false));
+        assert_eq!(stage_mode(false, true, true, false), (false, true));
+        assert_eq!(stage_mode(false, true, true, true), (true, false));
+        // A draw is left alone either way.
+        assert_eq!(stage_mode(false, false, true, true), (false, false));
+        // STALE_VIEWS=0: nothing, as before.
+        assert_eq!(stage_mode(true, true, false, true), (false, false));
+        assert_eq!(stage_mode(false, true, false, false), (false, false));
     }
 
     #[test]

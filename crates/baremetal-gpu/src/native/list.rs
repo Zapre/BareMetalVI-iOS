@@ -539,6 +539,8 @@ pub struct Binding {
     pub heap_access: StageHeapAccess,
     /// This compute stage uses only raw/structured buffers, CBVs and samplers.
     pub buffer_only: bool,
+    /// A compute stage (`buffer_only` or not).
+    pub compute: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
     pub texture_indices: Vec<StageTextureIndex>,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
@@ -750,6 +752,7 @@ impl Binding {
             heap: shader.heap,
             heap_access: info.heap_access,
             buffer_only: info.buffer_only,
+            compute: shader.stage == baremetal_shader::HwStage::Cs,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
