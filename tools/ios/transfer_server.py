@@ -25,6 +25,7 @@ Protocol (version 1), all over HTTP/1.1:
           associated data = "req:" or "resp:" + the request's path and query)
   GET  /v1/hello                           -> "ok <unix time> <manifest id>"
   GET  /v1/manifest                        -> "# manifest v1 <id>", then "<sha256> <size> <path>" lines
+       (?since=<id>: if the list's id is still <id>, only "# unchanged <id>"; the phone keeps the list it has)
   GET  /v1/file?i=<line>&o=<offset>&n=<length>&m=<manifest id>   -> the bytes (409 if the manifest changed)
   GET  /v1/pack?i=<line>,<line>,...&m=<manifest id>   -> several small files in one answer: for each, a
                                              4-byte little-endian length, then its bytes (at most 8 MiB in all)
@@ -350,6 +351,9 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
                 return self.reply(200, f"ok {int(time.time())} {tree.id}".encode())
             if url.path == "/v1/manifest":
                 count, size = tree.refresh()
+                if q.get("since") == tree.id:
+                    print(f"{time.strftime('%H:%M:%S')} manifest {tree.id}: unchanged, not sent again")
+                    return self.reply(200, f"# unchanged {tree.id}\n".encode())
                 print(f"{time.strftime('%H:%M:%S')} manifest {tree.id}: {count} files, {size >> 20} MB")
                 return self.reply(200, tree.text.encode())
             if url.path == "/v1/file":

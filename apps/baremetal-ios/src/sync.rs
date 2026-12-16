@@ -67,6 +67,8 @@ const INDEX: &str = ".sync-index";
 /// The reader's miss list, under the data root (`gpk::miss_list` beside the packs).
 const MISS_LIST: &str = "bootpack/gpk-misses.txt";
 const PUSHED: &str = ".sync-pushed";
+/// The PC's list as last fetched (`pull` asks only whether it changed).
+const MANIFEST_KEPT: &str = ".sync-manifest";
 /// A file of `logs/` this large or larger that is not a log (a pool trace, up to 512 MiB) is
 /// resumed after a relaunch, into the folder of the launch that began to send it, and gets a
 /// `<name>.sha256` beside it once it is whole and still.
@@ -171,6 +173,13 @@ pub fn parse_manifest(text: &str) -> (String, Vec<Entry>) {
         }
     }
     (id, entries)
+}
+
+/// The id on a list's first line (`# manifest v1 <id>`).
+fn parse_manifest_id(text: &str) -> Option<String> {
+    let first = text.lines().next()?;
+    let id = first.strip_prefix("# manifest v1 ")?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// What a pull did.
@@ -501,7 +510,7 @@ impl Link {
                 .ok_or("the answer has no length")?;
             // A manifest lists every file on offer, some 150 bytes a file: with the translation
             // map it outgrew the most a piece may be (13 MB for 85,000 files).
-            let most = if path == "/v1/manifest" {
+            let most = if path.starts_with("/v1/manifest") {
                 MANIFEST_MOST
             } else {
                 CHUNK * 2 + 1024
@@ -655,7 +664,42 @@ impl Link {
         report: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         for attempt in 0..3 {
-            let text = self.request("GET", "/v1/manifest", None)?;
+            // The list as last fetched: the PC sends it again only if it changed (`since`; a PC that
+            // does not know `since` sends it whole). A long list on a slow path took minutes, twice
+            // a sync.
+            let kept = root.join(MANIFEST_KEPT);
+            let had = std::fs::read(&kept).unwrap_or_default();
+            let had_id = parse_manifest_id(&String::from_utf8_lossy(&had));
+            let path = match &had_id {
+                Some(id) => format!("/v1/manifest?since={}", percent(id)),
+                None => "/v1/manifest".to_owned(),
+            };
+            let started = Instant::now();
+            let answer = self.request("GET", &path, None)?;
+            let unchanged = String::from_utf8_lossy(&answer)
+                .strip_prefix("# unchanged ")
+                .map(|rest| rest.trim().to_owned());
+            let text = match unchanged {
+                Some(rest) if had_id.as_deref() == Some(rest.as_str()) => {
+                    report(&format!(
+                        "sync: the PC's list is unchanged ({} KB kept here, not fetched again)",
+                        had.len() >> 10
+                    ));
+                    had
+                }
+                _ => {
+                    report(&format!(
+                        "sync: the PC's list: {} KB in {:.1} s",
+                        answer.len() >> 10,
+                        started.elapsed().as_secs_f64()
+                    ));
+                    let tmp = root.join(format!("{MANIFEST_KEPT}.{}.tmp", std::process::id()));
+                    if std::fs::write(&tmp, &answer).is_ok() {
+                        let _ = std::fs::rename(&tmp, &kept);
+                    }
+                    answer
+                }
+            };
             let (id, entries) = parse_manifest(&String::from_utf8_lossy(&text));
             pulled.files = entries.iter().filter(|e| self.wanted(&e.path)).count();
             match self.pull_entries(
@@ -2382,6 +2426,9 @@ third
         most_in_flight: AtomicU64,
         /// This many `.sha256` uploads are refused (409), as the server does on a mismatch.
         refuse_hashes: AtomicU64,
+        /// Manifest requests, and those answered with the whole list.
+        lists: AtomicU64,
+        full_lists: AtomicU64,
     }
 
     fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
@@ -2402,6 +2449,8 @@ third
             in_flight: AtomicU64::new(0),
             most_in_flight: AtomicU64::new(0),
             refuse_hashes: AtomicU64::new(0),
+            lists: AtomicU64::new(0),
+            full_lists: AtomicU64::new(0),
         });
         let served = Arc::clone(&pc);
         std::thread::spawn(move || {
@@ -2480,8 +2529,14 @@ third
                         return;
                     }
                     b"ok 0 test".to_vec()
-                } else if path == "/v1/manifest" {
-                    self.manifest().into_bytes()
+                } else if path.starts_with("/v1/manifest") {
+                    self.lists.fetch_add(1, SeqCst);
+                    if field("since=") == "test" {
+                        b"# unchanged test\n".to_vec()
+                    } else {
+                        self.full_lists.fetch_add(1, SeqCst);
+                        self.manifest().into_bytes()
+                    }
                 } else if path.starts_with("/v1/upload") {
                     // The body is sealed: 12 bytes of nonce and 16 of tag around the bytes.
                     let n = sealed.len() - 28;
@@ -3279,6 +3334,55 @@ third
         assert!(
             notes[0].starts_with("upload: hash mismatch: the PC's copy of logs/pool-5.bmpt"),
             "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unchanged_list_is_not_fetched_again_and_the_files_are_still_checked() {
+        let files: Vec<(String, Vec<u8>)> = (0..6u64)
+            .map(|i| (format!("cache/{i}.lib"), data(i + 70, 3000 + i as usize)))
+            .collect();
+        let pc = pc(files, 0);
+        let root = folder("since");
+        let mut lines = Vec::new();
+        pc.link()
+            .pull(&root, 2, &mut Pulled::default(), &mut |l| {
+                lines.push(l.to_owned())
+            })
+            .unwrap();
+        same(&root, &pc);
+        assert_eq!((pc.lists.load(SeqCst), pc.full_lists.load(SeqCst)), (1, 1));
+        assert!(
+            lines.iter().any(|l| l.contains("the PC's list:")),
+            "{lines:#?}"
+        );
+        // Again: the PC says it is unchanged; a file gone from the phone still comes back.
+        std::fs::remove_file(root.join("cache/3.lib")).unwrap();
+        let mut lines = Vec::new();
+        let mut pulled = Pulled::default();
+        pc.link()
+            .pull(&root, 2, &mut pulled, &mut |l| lines.push(l.to_owned()))
+            .unwrap();
+        assert_eq!((pc.lists.load(SeqCst), pc.full_lists.load(SeqCst)), (2, 1));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("the PC's list is unchanged")),
+            "{lines:#?}"
+        );
+        assert_eq!((pulled.files, pulled.fetched), (6, 1));
+        same(&root, &pc);
+        // A kept list the PC no longer has: the whole list comes, and is kept.
+        std::fs::write(root.join(MANIFEST_KEPT), "# manifest v1 older\n").unwrap();
+        pc.link()
+            .pull(&root, 2, &mut Pulled::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(pc.full_lists.load(SeqCst), 2);
+        assert!(
+            std::fs::read_to_string(root.join(MANIFEST_KEPT))
+                .unwrap()
+                .starts_with("# manifest v1 test")
         );
         let _ = std::fs::remove_dir_all(&root);
     }
