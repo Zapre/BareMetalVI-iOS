@@ -485,7 +485,11 @@ fn start_big_uploader(run: String) {
             if let Some(mut link) = crate::data::link() {
                 // Pieces of up to a megabyte on a slow path: more patience than the log's.
                 link.set_io_timeout(std::time::Duration::from_secs(30));
-                match link.push_big(&crate::data::documents(), crate::data::build_id(), &run, &mut lane) {
+                let pushed = link.push_big(&crate::data::documents(), crate::data::build_id(), &run, &mut lane);
+                for line in lane.notes() {
+                    logln!("{line}");
+                }
+                match pushed {
                     Ok((_, 0)) => pause = 5,
                     Ok((files, bytes)) => {
                         pause = 1;

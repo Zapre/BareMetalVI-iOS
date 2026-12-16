@@ -1282,6 +1282,9 @@ impl Link {
                 if lane.big.get(&name).is_some_and(|b| b.sent == 0) {
                     // The PC's copy did not match: whole again, from 0.
                     lane.ahead.remove(&name);
+                    lane.notes.push(format!(
+                        "upload: hash mismatch: the PC's copy of {name} ({len} bytes) is not this file; it set it aside, and the file goes again from 0"
+                    ));
                 }
                 save_uploads(&uploads_path, root, &lane.big);
             }
@@ -1858,6 +1861,8 @@ pub struct Lane {
     /// Each file's lengths as seen, with when each was first seen ([`Lane::durable`]).
     lengths: HashMap<String, Vec<(u64, Instant)>>,
     settle: Duration,
+    /// Lines for the app's log ([`Lane::notes`]).
+    notes: Vec<String>,
 }
 
 impl Default for Lane {
@@ -1875,6 +1880,7 @@ impl Default for Lane {
             burst: LANE_BURST,
             lengths: HashMap::new(),
             settle: LANE_SETTLE,
+            notes: Vec::new(),
         }
     }
 }
@@ -1893,6 +1899,12 @@ impl Lane {
         self.resume_min = min;
         self.still = still;
         self
+    }
+
+    /// What the lane has to say since the last call, for the app's log: a file whose copy on the PC
+    /// did not match its hash and goes again.
+    pub fn notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// With another time a length must have been seen before its bytes go (tests).
@@ -3262,6 +3274,12 @@ third
             .filter(|u| u.0 == "logs/pool-5.bmpt" && u.1 == 0)
             .count();
         assert_eq!(starts, 2, "sent again from 0 after the PC refused its hash");
+        let notes = lane.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("upload: hash mismatch: the PC's copy of logs/pool-5.bmpt"),
+            "{notes:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
