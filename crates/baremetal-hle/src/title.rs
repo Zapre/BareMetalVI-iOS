@@ -273,13 +273,25 @@ pub mod arm64 {
         u32::from_str_radix(hex, 16).ok()
     }
 
+    /// Whether `address` is in an image of the title and the bytes before it are a call instruction: a return
+    /// address.
+    fn follows_call(address: u64) -> bool {
+        use baremetal_loader::native::seh::{fault_stack, unwind};
+        let at = address as usize;
+        let mut before = [0u8; 8];
+        unwind::image_base_of(at).is_some_and(|base| at - base >= before.len())
+            && baremetal_loader::native::read_into(at - before.len(), &mut before)
+            && fault_stack::ends_in_call(before)
+    }
+
     /// A fault in lifted code (`baremetal_rt::install_fault_hook`): an exception in the faulting function.
     ///
     /// Lifted code keeps its registers in host registers between calls, so what is exact at a fault is the
-    /// last spill: the function's state at entry, or at its latest call (the return address on its stack is
-    /// in the function), or, in a function with landing pads, at the last instruction that could fault
-    /// (the lifter records it in `Cpu::rip`). The context is that state. A function that faults after its
-    /// prologue and before any call unwinds as if at entry.
+    /// last spill: the function's state at entry, at a call it made, after a call of its own returned (the
+    /// return address is then the word below rsp), or, in a function with landing pads, at the last
+    /// instruction that could fault (the lifter records it in `Cpu::rip`). The context is that state
+    /// (`baremetal_core::fault_frame` chooses). A function that faults after its prologue and before any call
+    /// unwinds as if at entry.
     unsafe extern "C" fn on_fault(f: *const baremetal_rt::Fault) {
         // SAFETY: the runtime's record, and the Cpu it names.
         let (fault, run) = unsafe { (&*f, &*(*f).run) };
@@ -301,14 +313,24 @@ pub mod arm64 {
             });
             let rsp = run.r[reg::RSP];
             // SAFETY: the guest stack as of the last spill: the return address (or entry state) is at rsp.
-            let word = unsafe { (rsp as *const u64).read_unaligned() } as usize;
-            if (begin..end).contains(&(run.rip as usize)) {
-                (run.rip, rsp)
-            } else if (begin..end).contains(&word) {
-                (word as u64, rsp + 8)
-            } else {
-                (begin as u64, rsp)
+            let word = unsafe { (rsp as *const u64).read_unaligned() };
+            // Which state the last spill was (`fault_frame`): after a call returned, the return address is the
+            // word below rsp, which is read with a check (rsp may be the stack's lowest mapped word).
+            let spill = baremetal_core::fault_frame::Spill {
+                rip: run.rip,
+                rsp,
+                at_rsp: word,
+                below_rsp: baremetal_loader::native::read_word((rsp as usize).wrapping_sub(8)).map(|w| w as u64),
+            };
+            let (rip, sp, kind) = baremetal_core::fault_frame::frame(begin as u64, end as u64, spill, &follows_call);
+            use baremetal_core::fault_frame::Kind;
+            if !matches!(kind, Kind::Recorded | Kind::Entry) {
+                tracing::warn!(
+                    "fault context: {kind:?}: rip {rip:#x}, rsp {sp:#x} (the function {begin:#x}..{end:#x}; the spill's rsp {rsp:#x}, [rsp] {word:#x}, [rsp-8] {:x?})",
+                    spill.below_rsp,
+                );
             }
+            (rip, sp)
         };
         let mut ctx = context_of(run, rip, sp);
         let (code, write) = match fault.signo {
