@@ -806,7 +806,7 @@ pub(crate) fn stale(records: &[Record]) -> String {
     let mut map = TitleMap::default();
     // Writable views by entry: (title address, pool, offset, length, the frame it became stale).
     let mut views: HashMap<u64, (u64, u64, u64, u64, Option<u64>)> = HashMap::new();
-    let (mut maps, mut writes, mut asks, mut view_count) = (0u64, 0u64, 0u64, 0u64);
+    let (mut maps, mut writes, mut asks, mut view_count, mut unplaced) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut stale_writes: HashMap<&'static str, u64> = HashMap::new();
     let (mut stale_asks, mut stale_views) = (0u64, 0u64);
     let (mut first_write, mut first_ask, mut first_view) = (None, None, None);
@@ -847,6 +847,8 @@ pub(crate) fn stale(records: &[Record]) -> String {
                     views.remove(&entry);
                 }
             }
+            // A write whose title address the recorder did not know (u64::MAX): counted, not checked.
+            Record::Write { title_at: u64::MAX, .. } => unplaced += 1,
             Record::Write { frame, title_at, len, pool, offset, source: src } => {
                 writes += 1;
                 if let Err(why) = map.check(title_at, len, pool, offset) {
@@ -867,7 +869,7 @@ pub(crate) fn stale(records: &[Record]) -> String {
         }
     }
     let mut out = format!(
-        "stale writes: {maps} mapping changes, {writes} writes, {asks} command ranges with a title address, {view_count} views\n"
+        "stale writes: {maps} mapping changes, {writes} writes ({unplaced} more with no title address), {asks} command ranges with a title address, {view_count} views\n"
     );
     let mut by: Vec<_> = stale_writes.iter().collect();
     by.sort();

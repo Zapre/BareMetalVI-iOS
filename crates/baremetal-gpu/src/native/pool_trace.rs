@@ -233,7 +233,8 @@ pub(crate) enum Record {
         again: bool,
     },
     /// The host or the GPU wrote `[title_at, title_at + len)` of title memory, through
-    /// `[offset, offset + len)` of `pool`.
+    /// `[offset, offset + len)` of `pool`; `title_at` u64::MAX where the recorder does not know it
+    /// (a refund paid after a piece, which knows only the buffer).
     Write {
         frame: u64,
         title_at: u64,
