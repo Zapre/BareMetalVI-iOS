@@ -663,6 +663,9 @@ fn prepare(start: Start) -> Result<Running> {
         stubbed_from.extend(report.missing.into_iter().map(|m| m.dll.to_ascii_lowercase()));
     }
     let report = bind(&exe_name, &image, &chain, policy)?;
+    // `BAREMETAL_UI_SIZE`: the graphics init's copy of its configuration goes through the executable's
+    // `memcpy`, which the title's own vcruntime140.dll serves here.
+    crate::modules::ui_size::watch_config_copy(&image);
     stubbed_from.extend(report.missing.iter().map(|m| m.dll.to_ascii_lowercase()));
     stubbed_from.sort();
     stubbed_from.dedup();

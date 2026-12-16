@@ -21,8 +21,15 @@
 //!
 //! Here the size asked for takes the place of the title's when the host's `memcpy` makes that copy: every
 //! reader of the copy comes after it. Only smaller, only 16:9, and only where the title's own is on.
+//!
+//! The graphics init calls `memcpy` through the executable's import of it from `vcruntime140.dll`. Where
+//! the title's own `vcruntime140.dll` is loaded (the phone: the lift has a unit for it), that DLL serves
+//! the import and the host's `memcpy` never sees the copy. Then [`watch_config_copy`] puts a host copy that
+//! watches for it in that one import slot of the executable, and gives the slot back to the title's own
+//! once the copy has been seen.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The graphics init and its first bytes up to the length of the copy (compared before anything is
 /// written: another build of the title is left alone).
@@ -86,32 +93,57 @@ unsafe fn resize(config: *mut u8, asked: (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether the image at `base` is the build this module knows: its graphics init where expected, and the
+/// configuration's copy inside it.
+fn known_build(base: usize) -> bool {
+    let image = baremetal_loader::native::seh::unwind::image_base_of;
+    image(base + GRAPHICS_INIT) == Some(base) && image(base + CONFIG + CONFIG_LEN - 1) == Some(base) && {
+        // SAFETY: inside the mapped image (asked of the loader's tables), whose code bytes are only read.
+        let there = unsafe { std::slice::from_raw_parts((base + GRAPHICS_INIT) as *const u8, GRAPHICS_INIT_BYTES.len()) };
+        there == GRAPHICS_INIT_BYTES
+    }
+}
+
+/// `true` the first time only: for lines said once.
+fn first(once: &AtomicBool) -> bool {
+    !once.swap(true, Ordering::Relaxed)
+}
+
 /// The host's `memcpy` has copied `CONFIG_LEN` bytes to `dst`: if that is the graphics init's copy of the
 /// device configuration, the UI plane's size asked for takes the place of the title's (module docs).
 /// Cheap for any other copy of that length, and once it is settled.
 pub(crate) fn config_copied(dst: *mut u8) {
     static SETTLED: AtomicBool = AtomicBool::new(false);
+    static NO_IMAGE: AtomicBool = AtomicBool::new(false);
+    static ELSEWHERE: AtomicBool = AtomicBool::new(false);
     if SETTLED.load(Ordering::Relaxed) {
         return;
     }
     let Some(asked) = asked() else {
         SETTLED.store(true, Ordering::Relaxed);
+        give_back();
         return;
     };
     let Some(base) = crate::runtime::main_image() else {
+        if first(&NO_IMAGE) {
+            tracing::warn!(
+                "ui size: a copy of {CONFIG_LEN:#x} bytes to {dst:p} came before the title's image was known; waiting for the graphics init's copy of its configuration"
+            );
+        }
         return;
     };
     if dst as usize != base + CONFIG {
+        if first(&ELSEWHERE) {
+            tracing::info!(
+                "ui size: a copy of {CONFIG_LEN:#x} bytes to {dst:p} is not the graphics init's (its configuration is at {:#x}, the image at {base:#x}); waiting for that one (said once)",
+                base + CONFIG
+            );
+        }
         return;
     }
     SETTLED.store(true, Ordering::Relaxed);
-    let image = baremetal_loader::native::seh::unwind::image_base_of;
-    let known = image(base + GRAPHICS_INIT) == Some(base) && image(base + CONFIG + CONFIG_LEN - 1) == Some(base) && {
-        // SAFETY: inside the mapped image (asked of the loader's tables), whose code bytes are only read.
-        let there = unsafe { std::slice::from_raw_parts((base + GRAPHICS_INIT) as *const u8, GRAPHICS_INIT_BYTES.len()) };
-        there == GRAPHICS_INIT_BYTES
-    };
-    if !known {
+    give_back();
+    if !known_build(base) {
         tracing::warn!(
             "ui size: the title's UI plane keeps its size, its code at +{GRAPHICS_INIT:#x} is not the one expected (another build?)"
         );
@@ -132,6 +164,139 @@ pub(crate) fn config_copied(dst: *mut u8) {
             asked.0,
             asked.1
         ),
+    }
+}
+
+/// The RVA of the IAT slot of an image's `memcpy` import from `vcruntime140.dll` (any case), if it has one.
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+fn memcpy_slot<'a>(modules: impl IntoIterator<Item = &'a baremetal_pe::ImportModule>) -> Option<u32> {
+    modules
+        .into_iter()
+        .filter(|m| m.dll.eq_ignore_ascii_case("vcruntime140.dll"))
+        .flat_map(|m| &m.entries)
+        .find(|e| matches!(&e.symbol, baremetal_pe::ImportSymbol::Name { name, .. } if name == "memcpy"))
+        .map(|e| e.iat_slot_rva)
+}
+
+/// What [`watch_config_copy`] does with the executable's `memcpy` slot.
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+#[derive(Debug, PartialEq, Eq)]
+enum Watch {
+    /// No UI size is asked for.
+    NotAsked,
+    /// Another build of the title: its configuration is not where this module looks.
+    OtherBuild,
+    /// The executable imports no `memcpy` from `vcruntime140.dll`.
+    NoImport,
+    /// The host serves the import: its `memcpy` sees the copy already.
+    HostServes,
+    /// The title's own `vcruntime140.dll` serves the slot at this RVA: the host watches it.
+    Route(u32),
+}
+
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+fn watch_plan(asked: bool, known: bool, slot: Option<u32>, served_by_title: impl FnOnce(u32) -> bool) -> Watch {
+    match (asked, known, slot) {
+        (false, ..) => Watch::NotAsked,
+        (true, false, _) => Watch::OtherBuild,
+        (true, true, None) => Watch::NoImport,
+        (true, true, Some(rva)) if served_by_title(rva) => Watch::Route(rva),
+        (true, true, Some(_)) => Watch::HostServes,
+    }
+}
+
+/// The executable's `memcpy` slot while the host watches it: its address and the title's own entry.
+static ROUTED: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+
+/// Puts `watcher` in the import slot at `slot` and keeps what was there, to give back.
+///
+/// # Safety
+/// `slot` is an 8-byte aligned import slot, writable, that callers read with single loads, and nothing
+/// else writes meanwhile.
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+unsafe fn route(slot: *mut u64, watcher: u64) {
+    // SAFETY: the caller's slot, aligned; lifted code reads it whole, so either entry is seen.
+    let slot_atomic = unsafe { AtomicU64::from_ptr(slot) };
+    let own = slot_atomic.load(Ordering::Acquire);
+    *ROUTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((slot as usize, own));
+    slot_atomic.store(watcher, Ordering::Release);
+}
+
+/// Gives the routed slot, if any, back the title's own entry (once).
+fn give_back() {
+    let Some((slot, own)) = ROUTED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    // SAFETY: the slot `route` was given, which stays mapped and writable with the image.
+    unsafe { AtomicU64::from_ptr(slot as *mut u64) }.store(own, Ordering::Release);
+}
+
+/// The title's `memcpy` (Microsoft's moves overlapping buffers as `memmove` does, so this one does too),
+/// then `seen` for a copy of the configuration's length.
+///
+/// # Safety
+/// As `memmove`: `src` readable and `dst` writable for `n` bytes.
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+unsafe fn copy_watching(dst: *mut u8, src: *const u8, n: usize, seen: impl FnOnce(*mut u8)) -> *mut u8 {
+    if n != 0 {
+        // SAFETY: the caller's buffers.
+        unsafe { std::ptr::copy(src, dst, n) };
+    }
+    if n == CONFIG_LEN {
+        seen(dst);
+    }
+    dst
+}
+
+/// The executable's `memcpy` while the host watches it: `rcx`, `rdx`, `r8` as the Windows call passes them.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+unsafe extern "C" fn watched_memcpy(cpu: *mut baremetal_rt::Cpu) {
+    use baremetal_rt::reg::{R8, RAX, RCX, RDX};
+    // SAFETY: the Cpu of the call, handed to us by the runtime.
+    let cpu = unsafe { &mut *cpu };
+    let (dst, src, n) = (cpu.r[RCX] as *mut u8, cpu.r[RDX] as *const u8, cpu.r[R8] as usize);
+    // SAFETY: the title's buffers, as its `memcpy` takes them.
+    cpu.r[RAX] = unsafe { copy_watching(dst, src, n, config_copied) } as u64;
+}
+
+/// Once the main image's imports are bound: if a UI size is asked for and the title's own
+/// `vcruntime140.dll` serves the image's `memcpy`, the host watches that slot until the graphics init has
+/// copied its configuration, then gives it back (module docs). Says what it found.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub(crate) fn watch_config_copy(image: &baremetal_loader::native::NativeImage) {
+    let base = image.base();
+    let slot_of = |rva: u32| base + rva as usize;
+    let plan = watch_plan(
+        asked().is_some(),
+        known_build(base),
+        memcpy_slot(&image.info().imports),
+        // SAFETY: an IAT slot of the mapped image, filled by the bind just done.
+        |rva| slot_of(rva) % 8 == 0 && crate::title::is_title_code(unsafe { (slot_of(rva) as *const u64).read() } as usize),
+    );
+    match plan {
+        Watch::NotAsked => {}
+        Watch::OtherBuild => tracing::warn!(
+            "ui size: the title's UI plane keeps its size, its code at +{GRAPHICS_INIT:#x} is not the one expected (another build?)"
+        ),
+        Watch::NoImport => tracing::warn!(
+            "ui size: the title's UI plane keeps its size: its executable imports no memcpy from vcruntime140.dll, which its graphics init copies the configuration with"
+        ),
+        Watch::HostServes => tracing::info!("ui size: the host's memcpy serves the executable and sees the configuration's copy"),
+        Watch::Route(rva) => {
+            let watcher = match baremetal_rt::import_thunk("vcruntime140.dll!memcpy (ui size)", baremetal_rt::Binding::Raw(watched_memcpy)) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("ui size: the title's UI plane keeps its size: no thunk for the watching memcpy: {e:#}");
+                    return;
+                }
+            };
+            // SAFETY: the executable's IAT slot, 8-byte aligned (checked), writable (images are not made
+            // read-only), read whole by lifted code; the title has not started.
+            unsafe { route(slot_of(rva) as *mut u64, watcher) };
+            tracing::info!(
+                "ui size: the title's own vcruntime140.dll serves its memcpy; the host's watches the executable's import (slot +{rva:#x}) until the graphics init has copied its configuration, then gives it back"
+            );
+        }
     }
 }
 
@@ -180,6 +345,86 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { resize(same.as_mut_ptr(), (2560, 1440)) }, None);
             assert_eq!(same, before);
+        }
+    }
+
+    fn module(dll: &str, names: &[(&str, u32)]) -> baremetal_pe::ImportModule {
+        baremetal_pe::ImportModule {
+            dll: dll.into(),
+            entries: names
+                .iter()
+                .map(|&(name, iat_slot_rva)| baremetal_pe::ImportEntry {
+                    symbol: baremetal_pe::ImportSymbol::Name { hint: 0, name: name.into() },
+                    iat_slot_rva,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_watched_slot_is_the_executables_memcpy_from_vcruntime140() {
+        // As the title's executable imports it (the slot is its, the other entries made up).
+        let imports = [
+            module("api-ms-win-crt-string-l1-1-0.dll", &[("memcpy", 0x100), ("strlen", 0x108)]),
+            module("VCRUNTIME140.dll", &[("memchr", 0x6794348), ("memcmp", 0x6794350), ("memcpy", 0x6794358), ("memmove", 0x6794360)]),
+        ];
+        assert_eq!(memcpy_slot(&imports), Some(0x6794358));
+        assert_eq!(memcpy_slot(&imports[..1]), None);
+        let mut by_ordinal = module("vcruntime140.dll", &[]);
+        by_ordinal.entries.push(baremetal_pe::ImportEntry { symbol: baremetal_pe::ImportSymbol::Ordinal(7), iat_slot_rva: 0x10 });
+        assert_eq!(memcpy_slot([&by_ordinal]), None);
+    }
+
+    #[test]
+    fn the_slot_is_watched_only_where_the_titles_own_runtime_serves_it() {
+        // The phone: the title's vcruntime140.dll is loaded and serves the import.
+        assert_eq!(watch_plan(true, true, Some(0x6794358), |rva| rva == 0x6794358), Watch::Route(0x6794358));
+        // A Mac whose host serves vcruntime140's memory functions: its memcpy sees the copy already.
+        assert_eq!(watch_plan(true, true, Some(0x6794358), |_| false), Watch::HostServes);
+        assert_eq!(watch_plan(false, true, Some(0x6794358), |_| true), Watch::NotAsked);
+        assert_eq!(watch_plan(true, false, Some(0x6794358), |_| true), Watch::OtherBuild);
+        assert_eq!(watch_plan(true, true, None, |_| true), Watch::NoImport);
+    }
+
+    #[test]
+    fn the_watching_copy_copies_as_the_titles_and_sees_only_the_configurations_length() {
+        let src: Vec<u8> = (0..CONFIG_LEN).map(|i| i as u8).collect();
+        let mut dst = vec![0u8; CONFIG_LEN];
+        let mut seen = None;
+        // SAFETY: two buffers of that length.
+        let out = unsafe { copy_watching(dst.as_mut_ptr(), src.as_ptr(), CONFIG_LEN, |d| seen = Some(d as usize)) };
+        assert_eq!(out, dst.as_mut_ptr());
+        assert_eq!(seen, Some(dst.as_ptr() as usize));
+        assert_eq!(dst, src);
+        // Other lengths are copied and not seen; none at all touches nothing.
+        let mut seen = false;
+        // SAFETY: as above, shorter.
+        unsafe { copy_watching(dst.as_mut_ptr(), src.as_ptr(), 16, |_| seen = true) };
+        assert!(!seen);
+        // SAFETY: nothing is read or written for a length of 0.
+        let none = unsafe { copy_watching(std::ptr::dangling_mut(), std::ptr::dangling(), 0, |_| seen = true) };
+        assert!(!seen && none == std::ptr::dangling_mut());
+        // Overlapping buffers move as Microsoft's memcpy moves them.
+        let mut both: Vec<u8> = (0..32).collect();
+        // SAFETY: inside one buffer of 32 bytes.
+        unsafe { copy_watching(both.as_mut_ptr().add(4), both.as_ptr(), 16, |_| ()) };
+        assert_eq!(both[4..20], (0..16).collect::<Vec<u8>>()[..]);
+    }
+
+    #[test]
+    fn the_slot_goes_back_to_the_titles_own_entry_once() {
+        let slot = Box::into_raw(Box::new(0x1_0541_4560u64));
+        // SAFETY: a boxed, aligned slot that only this test touches; freed at the end.
+        unsafe {
+            route(slot, 0xdead_0000);
+            assert_eq!(*slot, 0xdead_0000);
+            give_back();
+            assert_eq!(*slot, 0x1_0541_4560);
+            // Once: a later settle with nothing routed leaves the slot alone.
+            *slot = 7;
+            give_back();
+            assert_eq!(*slot, 7);
+            drop(Box::from_raw(slot));
         }
     }
 }
