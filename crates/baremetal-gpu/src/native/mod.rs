@@ -50,6 +50,7 @@ mod stale_views;
 pub(crate) mod compute_warm;
 #[cfg(any(test, target_vendor = "apple"))]
 pub mod boot_warm;
+pub(crate) mod follow;
 pub(crate) mod runs_idle;
 pub(crate) mod use_marks;
 pub(crate) mod write_guard;

@@ -5347,7 +5347,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let bits = live.views();
         let view = self.page_view(generation, &maps);
         let (chunk, frame) = (live.chunk(), crate::frame::current());
-        let mut gone = Vec::new();
         // `BAREMETAL_POOL_TEXTURE_PAGES=1`: pages only sampled textures lie on get no run, and a
         // run that holds one is cut around it once the title's count of them changed.
         let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().clone());
@@ -5360,44 +5359,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && baremetal_core::switch_on!(baremetal_core::switches::POOL_TEXTURE_PAGES_RECUT)
             && counted != self.texture_pages_cut.get()
             && !self.keep_runs;
-        {
+        let gone = {
+            // The policy itself, in plain data (`follow`), as a capture replays it.
             let mut runs = regions.borrow_mut();
-            // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately are not shown.
             let mut idle = self.runs_idle.borrow_mut();
-            let (stream_only, stream) = (baremetal_core::switch_on!(baremetal_core::switches::POOL_RUNS_IDLE_STREAM_ONLY), baremetal_core::pool_runs::stream_pool());
-            idle.begin(frame, counted, &pools);
-            idle.first_binds(crate::pipeline::first_bound(), frame);
-            idle.mapped_since(generation, frame, &|since| self.memory.changed_since(since), &|at, n| self.memory.pool_ranges(at, n));
-            for &(pool, base, len) in &pools {
-                let reach = view.reach.get(&pool).map_or(&[][..], Vec::as_slice);
-                // By mapping: what the title mapped for the GPU has its view at once. By data: only
-                // in a chunk the scan found written, which it looks for every 200 ms; a shader
-                // that reads such a page meanwhile reads zeros.
-                let alive = if self.runs_by_mapping { None } else { bits.get(&pool) };
-                let texture = |page: u64| textures.as_ref().is_some_and(|t| t.has(pool, page));
-                let shown = |page: u64| {
-                    let c = page * addr::PAGE / chunk;
-                    super::regions::bit(reach, page)
-                        && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
-                        && !texture(page)
-                };
-                let keeper = idle.pool((pool, base, len), reach, alive.map(Vec::as_slice), &shown, frame);
-                // `BAREMETAL_POOL_RUNS_IDLE_STREAM_ONLY=1`: only the stream pool's pages go.
-                let drops = !stream_only || stream.is_some_and(|s| s.pool == pool);
-                let kept = |page: u64| shown(page) && (!drops || keeper.keeps(page));
-                if recut {
-                    gone.extend(runs.recut(pool, &texture, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
-                }
-                let own = runs.runs_in(pool);
-                // `BAREMETAL_POOL_PAGES_KEEP=1`: no run goes, so no pair or buffer of one does.
-                let went = if self.keep_runs { Vec::new() } else { runs.collect(pool, &kept, frame) };
-                let own = own - runs.runs_in(pool);
-                let longest = if view.paged.contains(&pool) { super::regions::LONGEST_PAGED } else { super::regions::LONGEST };
-                runs.cover(pool, len, longest, &kept);
-                idle.followed(pool, &went[..own], &shown, &|at| runs.find(pool, at));
-                gone.extend(went.into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
-            }
-        }
+            let pools = pools
+                .iter()
+                .map(|&(id, base, len)| super::follow::PoolIn {
+                    id,
+                    base,
+                    len,
+                    reach: view.reach.get(&id).map_or(&[][..], Vec::as_slice),
+                    alive: if self.runs_by_mapping { None } else { bits.get(&id).map(Vec::as_slice) },
+                    paged: view.paged.contains(&id),
+                })
+                .collect();
+            let texture = |pool: usize, page: u64| textures.as_ref().is_some_and(|t| t.has(pool, page));
+            let inputs = super::follow::FollowInputs {
+                frame,
+                counted,
+                first_bound: crate::pipeline::first_bound(),
+                generation,
+                chunk,
+                pools,
+                texture: &texture,
+                changed: &|since| self.memory.changed_since(since),
+                pool_ranges: &|at, n| self.memory.pool_ranges(at, n),
+            };
+            let opts = super::follow::FollowOpts {
+                stream_only: baremetal_core::switch_on!(baremetal_core::switches::POOL_RUNS_IDLE_STREAM_ONLY),
+                stream: baremetal_core::pool_runs::stream_pool().map(|s| s.pool),
+                keep_runs: self.keep_runs,
+                recut,
+            };
+            super::follow::follow_pools(&mut idle, &mut runs, &inputs, &opts)
+        };
         if !gone.is_empty() {
             let mut windows = self.windows.borrow_mut();
             for key in &gone {
