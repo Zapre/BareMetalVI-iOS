@@ -3811,7 +3811,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // As the general path does: the slot stops showing its earlier buffer view
                 // (`BAREMETAL_QUICK_NULL_EMPTY`; `show_nothing_for_now`).
-                if quick_run::null_empty() {
+                if quick_run::null_empty() && quick_run::clears(kind) {
                     self.show_nothing_for_now(heap, index);
                 }
                 Self::forget_entry(heap, index);

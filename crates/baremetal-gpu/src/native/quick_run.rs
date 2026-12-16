@@ -22,6 +22,16 @@ pub(super) fn null_empty() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::QUICK_NULL_EMPTY.on())
 }
 
+/// Which records [`null_empty`] clears: those that are no view on the console either (zeroed bytes,
+/// bytes that are no view record, a view of a resource the title released). A view of a resource
+/// the host has not realized yet, or one it does not decode, is the title's own: cleared, a shader
+/// read zeros where the console reads data, and a compute stage that walks a list until an index of
+/// -1 can then loop for good (build 202612161817: a GPU hang in such stages during the loading). It
+/// keeps its earlier view until it is mirrored, as before.
+pub(super) fn clears(kind: Nothing) -> bool {
+    matches!(kind, Nothing::Empty | Nothing::Foreign | Nothing::DeadView)
+}
+
 impl Switch {
     pub(super) fn new(mode: PrepMode) -> Self {
         Self {
@@ -214,7 +224,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         tables(index, kind);
                         // As the general path does (`show_nothing_for_now`): the Metal entry stops
                         // showing the slot's earlier buffer view, unless it shows a texture.
-                        if null_empty() && images.of.get(&index).is_none() {
+                        if null_empty() && clears(reason) && images.of.get(&index).is_none() {
                             title.remove(&index);
                             typed.set(index, false, false);
                             self.backend.clear_entry(&heap.heap, index);
@@ -400,11 +410,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
                 (words, Some(self.quick_stamp(record, memory, epoch, key)))
             }
-            Quick::Nothing { .. }
+            Quick::Nothing { kind, .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>
             {
-                // Cleared, unless it shows a texture (`null_empty`).
-                let words = if null_empty() && heap.shown(index).is_none() {
+                // Cleared, unless it shows a texture (`null_empty`, `clears`).
+                let words = if null_empty() && clears(kind) && heap.shown(index).is_none() {
                     Some([0; 3])
                 } else {
                     self.backend.argument_words(&heap.heap, index)
