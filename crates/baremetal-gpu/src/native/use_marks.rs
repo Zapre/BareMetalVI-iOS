@@ -17,6 +17,17 @@ use std::collections::HashMap;
 pub(crate) const SWEEP_FRAMES: u64 = 8;
 /// Frames between two lines.
 pub(crate) const LINE_FRAMES: u64 = 64;
+/// While the title's frame count stands (its world's first frame held launch 1797398109 at frame
+/// 1807), a sweep comes this long after the last all the same, at the host's next use of a page
+/// table, so a page asked back is made again while it stands (`runs_idle`); and a line this long.
+pub(crate) const SWEEP_STOOD: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const LINE_STOOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a sweep (or a line) is due in frame `frame` at `now`, the last one having been in frame
+/// `last` at `at` (`None`: none yet): `every` frames on, or `stood` later where frames stand.
+pub(crate) fn due(frame: u64, last: u64, every: u64, now: std::time::Instant, at: Option<std::time::Instant>, stood: std::time::Duration) -> bool {
+    frame >= last + every || at.is_some_and(|at| now.saturating_duration_since(at) >= stood)
+}
 
 /// The level-1 index (256 MiB region) of each page-table block, from a table's first 4,096 words
 /// (block 0 is the null block: `None`).
@@ -59,13 +70,16 @@ pub(crate) struct State<B: baremetal_backend::backend::ComputeBackend> {
     pub seen: Seen,
     pub last_sweep: u64,
     pub last_line: u64,
+    /// When the last sweep and the last line were ([`due`]).
+    pub swept_at: Option<std::time::Instant>,
+    pub lined_at: Option<std::time::Instant>,
     /// Bytes of the distinct buffers each submission named since the last line: sum and most.
     pub named: (u64, u64, u64),
 }
 
 impl<B: baremetal_backend::backend::ComputeBackend> Default for State<B> {
     fn default() -> Self {
-        State { buf: None, regions: Vec::new(), seen: Seen::default(), last_sweep: 0, last_line: 0, named: (0, 0, 0) }
+        State { buf: None, regions: Vec::new(), seen: Seen::default(), last_sweep: 0, last_line: 0, swept_at: None, lined_at: None, named: (0, 0, 0) }
     }
 }
 
@@ -180,6 +194,19 @@ pub(crate) fn line(w8: &Window, w64: &Window, all: (usize, u64), stream_all: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sweep comes every 8 frames, or a second after the last where frames stand; none by time
+    /// before the first.
+    #[test]
+    fn a_sweep_is_due_by_frames_or_while_frames_stand_by_time() {
+        let t = std::time::Instant::now();
+        let s = |ms| t + std::time::Duration::from_millis(ms);
+        assert!(!due(5, 0, SWEEP_FRAMES, s(5_000), None, SWEEP_STOOD));
+        assert!(due(8, 0, SWEEP_FRAMES, s(0), None, SWEEP_STOOD));
+        assert!(!due(1807, 1807, SWEEP_FRAMES, s(999), Some(t), SWEEP_STOOD));
+        assert!(due(1807, 1807, SWEEP_FRAMES, s(1_000), Some(t), SWEEP_STOOD));
+        assert!(due(1815, 1807, SWEEP_FRAMES, s(10), Some(t), SWEEP_STOOD));
+    }
 
     #[test]
     fn an_entry_names_its_page_through_the_tables_blocks() {

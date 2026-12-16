@@ -5555,10 +5555,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         use super::use_marks as um;
         let frame = crate::frame::current();
         let mut m = self.use_marks.borrow_mut();
-        if frame < m.last_sweep + um::SWEEP_FRAMES {
+        let now = std::time::Instant::now();
+        if !um::due(frame, m.last_sweep, um::SWEEP_FRAMES, now, m.swept_at, um::SWEEP_STOOD) {
             return;
         }
-        m.last_sweep = frame;
+        (m.last_sweep, m.swept_at) = (frame, Some(now));
         let Some(buf) = m.buf.clone() else { return };
         // SAFETY: the marks buffer's own shared memory, `byte_len` bytes; the GPU's stores of 1
         // race this read harmlessly (a mark missed now is made again at the page's next lookup).
@@ -5583,9 +5584,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             idle.marked(pool.id, at, run.is_some(), frame);
         }
         idle.swept(frame);
-        if frame >= state.last_line + um::LINE_FRAMES {
+        if um::due(frame, state.last_line, um::LINE_FRAMES, now, state.lined_at, um::LINE_STOOD) {
             idle.say(frame);
-            state.last_line = frame;
+            (state.last_line, state.lined_at) = (frame, Some(now));
             let census = runs.as_ref().map(|r| r.census());
             let all = census.map_or((0, 0), |c| (c.runs as usize, c.bytes));
             let (w8, w64) = (state.seen.since(frame.saturating_sub(7)), state.seen.since(frame.saturating_sub(63)));
