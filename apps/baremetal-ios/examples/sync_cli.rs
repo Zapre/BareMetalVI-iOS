@@ -5,6 +5,7 @@
 //!
 //! Pulls the server's files into `<folder>` (as the app does into Documents); with `push`, then
 //! sends `<folder>/logs`, the seeds file and `<folder>/library-cache/missing` back.
+//! `SYNC_TRANSLATIONS=<build16>` fetches that build's folder of translations, as the app does.
 
 use std::path::Path;
 
@@ -25,6 +26,9 @@ fn main() {
     };
     let root = Path::new(&args[2]);
     let mut link = Link::new(&key, &args[1], &[]);
+    // SYNC_TRANSLATIONS=<build16>: the build folder of translations to fetch, as the app's own
+    // build (`baremetal_gpu::shader_cache::build_folder`); unset, none are fetched.
+    link.set_translations(std::env::var("SYNC_TRANSLATIONS").ok().as_deref());
     match link.hello() {
         Ok(id) => println!(
             "hello: manifest {id} from {}",
