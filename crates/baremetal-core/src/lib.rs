@@ -6,6 +6,7 @@
 //! * [`pool_runs`]: what becomes of the GPU's views of title pool pages no shader used lately.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
+//! * [`stripe`]: the GPU side's account of its writes, for the system layer's stripe watch.
 //! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 //! * [`warm`]: pipeline descriptions kept across runs and made again early.
@@ -17,6 +18,7 @@ pub mod policy;
 pub mod pool_runs;
 pub mod progress;
 pub mod sandbox;
+pub mod stripe;
 pub mod switch;
 pub mod switches;
 pub mod trace_counters;

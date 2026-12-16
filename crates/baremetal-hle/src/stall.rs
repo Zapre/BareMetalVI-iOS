@@ -575,20 +575,20 @@ fn title_wait(line: &mut dyn FnMut(&str)) {
 
 /// Slots in a sub-queue of the title's job queues ([`job_queues`]).
 #[cfg(any(test, target_vendor = "apple"))]
-const RING_SLOTS: usize = 0x800;
+pub(crate) const RING_SLOTS: usize = 0x800;
 
 /// What the sequence words of one sub-queue say against the pattern ([`expected_sequence`]).
 #[cfg(any(test, target_vendor = "apple"))]
 #[derive(Debug, Default, PartialEq, Eq)]
-struct SequenceCheck {
+pub(crate) struct SequenceCheck {
     /// Words that are not what the pattern wants.
-    off: usize,
+    pub(crate) off: usize,
     /// Of those, words a push or a take in progress leaves for a moment (one behind what it wants).
-    in_flight: usize,
+    pub(crate) in_flight: usize,
     /// Of those, words that are 0 or 1.
-    zero_or_one: usize,
+    pub(crate) zero_or_one: usize,
     /// The first word off: its slot, its value, what it wants.
-    first: Option<(usize, u32, u32)>,
+    pub(crate) first: Option<(usize, u32, u32)>,
 }
 
 /// The sequence word slot `slot` of a sub-queue holds when the next job goes at position `put` and the next
@@ -605,7 +605,7 @@ fn expected_sequence(slot: usize, put: u32, taken: u32) -> (u32, bool) {
 }
 
 #[cfg(any(test, target_vendor = "apple"))]
-fn check_sequence(words: &[u32], put: u32, taken: u32) -> SequenceCheck {
+pub(crate) fn check_sequence(words: &[u32], put: u32, taken: u32) -> SequenceCheck {
     let mut check = SequenceCheck::default();
     for (slot, &word) in words.iter().enumerate() {
         let (wants, queued) = expected_sequence(slot, put, taken);
@@ -624,6 +624,42 @@ fn check_sequence(words: &[u32], put: u32, taken: u32) -> SequenceCheck {
         check.first.get_or_insert((slot, word, wants));
     }
     check
+}
+
+/// A sub-queue of the title's job queues as read now: its queue, its number, where it is, where the next job is
+/// put and taken, and whether it is above the queue's highest.
+#[cfg(any(test, target_vendor = "apple"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SubQueue {
+    pub(crate) queue: usize,
+    pub(crate) sub: usize,
+    pub(crate) base: usize,
+    pub(crate) put: u32,
+    pub(crate) taken: u32,
+    pub(crate) above: bool,
+}
+
+/// The sub-queues 0 to 15 of every job queue that is made whose put and taken can be read ([`job_rings`]).
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) fn sub_queues(read: &dyn Fn(usize) -> Option<usize>, image: usize) -> Vec<SubQueue> {
+    let word = |at: usize| read(at).map(|v| v as u32);
+    let mut all = Vec::new();
+    for queue in 0..4 {
+        let at = image + 0x71B_FD00 + queue * 0x40;
+        let (Some(subs), Some(top)) = (read(at + 8), word(at + 0x18)) else {
+            continue;
+        };
+        if subs == 0 {
+            continue;
+        }
+        for sub in 0..16 {
+            let base = subs + sub * 0x6008;
+            if let (Some(put), Some(taken)) = (word(base), word(base + 4)) {
+                all.push(SubQueue { queue, sub, base, put, taken, above: sub as i64 > i64::from(top as i32) });
+            }
+        }
+    }
+    all
 }
 
 /// Every sub-queue of the title's job queues for the report, 0 to 15 whatever the queue's highest is (a job

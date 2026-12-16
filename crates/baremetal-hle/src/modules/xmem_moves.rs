@@ -102,9 +102,32 @@ static SPANS: LazyLock<Vec<(usize, usize)>> = LazyLock::new(|| {
     }
 });
 
-/// Whether the trace is on.
+/// Kept on by the stripe watch (`BAREMETAL_STRIPE_WATCH`), which asks for a page's earlier addresses
+/// ([`earlier_text`]) without watched spans: the ring is kept, no line is written.
+static ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps the ring of pages that left an address from now on, with or without watched spans.
+pub(super) fn keep_always() {
+    ALWAYS.store(true, Ordering::Relaxed);
+}
+
+/// Whether the trace is on: spans are watched, or the ring is kept for the stripe watch.
 pub(super) fn on() -> bool {
-    !SPANS.is_empty()
+    !SPANS.is_empty() || ALWAYS.load(Ordering::Relaxed)
+}
+
+/// The addresses that showed `page` before, newest first, with how long ago they let go of it and in which
+/// call: for a line about memory written over.
+pub(super) fn earlier_text(page: &Page, now: Instant) -> String {
+    let earlier = earlier(&RECENT.lock().unwrap_or_else(|e| e.into_inner()), page);
+    if earlier.is_empty() {
+        return format!("{}: no earlier address kept", page_text(page));
+    }
+    let named: Vec<String> = earlier
+        .iter()
+        .map(|l| format!("{:#x} until {:.3} s ago{}", l.at, now.saturating_duration_since(l.when).as_secs_f64(), by(l.call)))
+        .collect();
+    format!("{}: earlier at {}", page_text(page), named.join(", "))
 }
 
 fn watched(spans: &[(usize, usize)], at: usize) -> bool {

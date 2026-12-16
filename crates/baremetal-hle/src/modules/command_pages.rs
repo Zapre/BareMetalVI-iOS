@@ -140,7 +140,7 @@ pub fn parse(raw: Option<&str>) -> Result<Option<Duration>, String> {
 ///
 /// # Safety
 /// `base` is the mapped image of the title.
-unsafe fn pool_in(base: usize) -> Option<Pool> {
+pub(super) unsafe fn pool_in(base: usize) -> Option<Pool> {
     // SAFETY: the caller's promise; the words lie in the image's data.
     unsafe {
         if std::slice::from_raw_parts((base + SETUP) as *const u8, SETUP_BYTES.len()) != SETUP_BYTES {
@@ -157,7 +157,7 @@ unsafe fn pool_in(base: usize) -> Option<Pool> {
 }
 
 /// Whether `[at, at + len)` is mapped and readable.
-fn readable(at: u64, len: u64) -> bool {
+pub(super) fn readable(at: u64, len: u64) -> bool {
     use baremetal_platform::mem::{self, Protect};
     let (mut next, end) = (at as usize, (at + len) as usize);
     while next < end {

@@ -1838,6 +1838,14 @@ fn record(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     physical.views.insert(base, (len, slice));
 }
 
+/// The physical page that shows at title address `at` now, as `BAREMETAL_TRACE_PAGE_MOVES` names it; `None`
+/// where no physical-page view shows it.
+pub(super) fn page_under(at: usize) -> Option<super::xmem_moves::Page> {
+    let physical = physical();
+    let (&base, (size, slice)) = physical.views.range(..=at).next_back()?;
+    (at < base + size).then(|| moved_page(slice, (at - base) / PAGE))
+}
+
 /// Page `k` of the slices from `slice` on, as `BAREMETAL_TRACE_PAGE_MOVES` names it.
 fn moved_page(slice: &Slice, k: usize) -> super::xmem_moves::Page {
     super::xmem_moves::Page {

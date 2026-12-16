@@ -741,6 +741,8 @@ fn prepare(start: Start) -> Result<Running> {
             crate::stall::start();
             // `BAREMETAL_TRACE_COMMAND_PAGES`: a watch on the title's GPU command pages.
             crate::modules::command_pages::start();
+            // `BAREMETAL_STRIPE_WATCH`: memory written over with {x,1,1} words, with its history.
+            crate::modules::stripe_watch::start();
             // `BAREMETAL_WATCH_IMAGE_POINTERS`: pointers into the image whose low half is zeroed.
             crate::modules::image_pointers::start();
             // `BAREMETAL_WATCH_WRITES`, `BAREMETAL_WATCH_WORDS`: stores into chosen title memory, chosen words.
