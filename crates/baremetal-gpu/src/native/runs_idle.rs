@@ -6,8 +6,10 @@
 //! `BAREMETAL_POOL_RELEASE_GONE_RUNS`, through `gone_runs`).
 //!
 //! * Grace: a page is idle only `frames` frames after it was first seen shown (the GPU can reach it
-//!   and it would have a run), so nothing goes at boot or right after the title maps a page; a page
-//!   that stops being shown starts again when it comes back.
+//!   and it would have a run), so nothing goes at boot; a page that stops being shown starts again
+//!   when it comes back, and so does a page a mapping change in the pool table's log went over
+//!   since the runs were last followed (`PoolTable::changed_since`): a page the pager hands out
+//!   again, also between two page tables, is written by the GPU through a run.
 //! * Back: the page table keeps the level-2 block of every 256 MiB region the title mapped for the
 //!   GPU (`addr::build_regions_keeping`), so a lookup into a page no run holds still stores its
 //!   mark at an entry that names the page. A sweep that finds an idle page marked with no run over it
@@ -22,8 +24,9 @@
 //!   nothing else makes the page table again.
 //!
 //! shortcut: a run goes only when all its pages are idle; one page in use keeps the whole run.
-//! shortcut: a page that stops being shown and comes back between two looks (two mapping changes
-//! with no page table made between them) keeps its grace start.
+//! shortcut: a page-table store into an idle page is dropped, as its loads read zeros: what the GPU
+//! writes there after `frames` frames with no lookup, command or mapping change over the page is
+//! lost, not only late.
 //! shortcut: a heap entry the title wrote over a run that went keeps naming the run's buffer, which
 //! then stays (reading the pool as it is) until `BAREMETAL_POOL_RELEASE_GONE_RUNS` nulls the entry;
 //! one a shader reads at an index it computes, which no table names, then reads zeros until it is
@@ -79,6 +82,19 @@ impl Pool {
             alive: None,
             counted: 0,
             looked: false,
+        }
+    }
+
+    /// The pages over bytes `[offset, offset + n)` count as marked in frame `frame`.
+    fn fresh(&mut self, offset: u64, n: u64, frame: u64) {
+        let end = (offset + n).div_ceil(PAGE).min(self.last.len() as u64);
+        for last in self
+            .last
+            .iter_mut()
+            .take(end as usize)
+            .skip((offset / PAGE) as usize)
+        {
+            *last = (*last).max(frame);
         }
     }
 
@@ -147,6 +163,8 @@ pub(crate) struct RunsIdle {
     counted: u64,
     /// Pages a sweep found marked while idle with no run over them, by pool, until the runs follow.
     back: Vec<(usize, u64)>,
+    /// The pool table's generation the runs were last followed at ([`Self::mapped_since`]).
+    generation: Option<u64>,
     counts: Counts,
 }
 
@@ -176,6 +194,7 @@ impl RunsIdle {
             looked: 0,
             counted: 0,
             back: Vec::new(),
+            generation: None,
             counts: Counts::default(),
         }
     }
@@ -219,6 +238,43 @@ impl RunsIdle {
         });
         let known = &self.pools;
         self.back.retain(|(pool, _)| known.contains_key(pool));
+    }
+
+    /// The runs are followed at the pool table's generation `generation`, in frame `frame`: the pool
+    /// pages under the title ranges whose mappings changed since they were last followed (`changed`,
+    /// `PoolTable::changed_since`; `None` where the log does not reach back that far: every page)
+    /// start their grace again (`pages`: the pool ranges `(pool, offset, length)` under a title
+    /// range `(address, length)`, `PoolTable::pool_ranges`).
+    pub fn mapped_since(
+        &mut self,
+        generation: u64,
+        frame: u64,
+        changed: &dyn Fn(u64) -> Option<Vec<(usize, usize)>>,
+        pages: &dyn Fn(u64, u64) -> Vec<(usize, u64, u64)>,
+    ) {
+        if !self.on() {
+            return;
+        }
+        let Some(since) = self
+            .generation
+            .replace(generation)
+            .filter(|&g| g != generation)
+        else {
+            return;
+        };
+        let Some(ranges) = changed(since) else {
+            for p in self.pools.values_mut() {
+                p.fresh(0, p.len, frame);
+            }
+            return;
+        };
+        for (start, end) in ranges {
+            for (pool, offset, n) in pages(start as u64, (end - start) as u64) {
+                if let Some(p) = self.pools.get_mut(&pool) {
+                    p.fresh(offset, n, frame);
+                }
+            }
+        }
     }
 
     /// Pool `(id, base, length)` is followed: its pages are looked at where what decides which are
@@ -515,6 +571,33 @@ mod tests {
             text.contains("let go 1 runs (0 MiB), made again 2 runs (0 MiB) for 2 pages"),
             "{text}"
         );
+    }
+
+    /// A page the title maps again starts its grace again, even when it was shown all along (freed
+    /// and handed out again between two page tables); the first look and the same generation again
+    /// change nothing; with the log gone, every page does.
+    #[test]
+    fn a_page_mapped_again_starts_its_grace_again() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        looked(&mut idle, 0, 0xffff, &|_| true);
+        // Title range 0x5000_0000.. shows pool 7 from page 3; the log has two changes after 10.
+        let changed = |since: u64| {
+            (since >= 10).then(|| vec![(0x5000_0000, 0x5000_0000 + 2 * PAGE as usize)])
+        };
+        let pages = |at: u64, n: u64| {
+            assert_eq!(at, 0x5000_0000);
+            vec![(7, 3 * PAGE, n), (9, 0, n)]
+        };
+        let never = |_: u64| -> Option<Vec<(usize, usize)>> { panic!("not asked") };
+        idle.mapped_since(10, 50, &never, &pages);
+        idle.mapped_since(10, 60, &never, &pages);
+        idle.mapped_since(12, 150, &changed, &pages);
+        assert!(keeps(&idle, 250, 3) && keeps(&idle, 250, 4) && !keeps(&idle, 251, 4));
+        assert!(!keeps(&idle, frames + 1, 5), "not under the range");
+        // The log no longer reaches back: every page.
+        idle.mapped_since(14, 300, &|_| None, &pages);
+        assert!(keeps(&idle, 400, 0) && keeps(&idle, 400, 15) && !keeps(&idle, 401, 15));
     }
 
     /// The runs are followed again at the latest every quarter of the frames (8 at the fewest).
