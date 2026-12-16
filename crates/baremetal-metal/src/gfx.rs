@@ -292,6 +292,13 @@ pub struct Descriptor {
     can_write: bool,
 }
 
+impl Descriptor {
+    /// The allocation the captured entry names, raw or through a typed view (`Buffer::allocation`).
+    pub fn allocation(&self) -> Option<usize> {
+        self.keep.as_ref().map(|r| (&*r.0 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize)
+    }
+}
+
 impl Heap {
     #[inline]
     fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
@@ -310,6 +317,17 @@ impl Heap {
             else if words[2] == 0 { Metric::MirrorNull }
             else { Metric::MirrorBuffer };
         Descriptor { words, keep, kind, can_write: !self.read_only.borrow().contains(&index) }
+    }
+
+    /// The entries that name one of allocations `ids` (`Buffer::allocation`), in index order.
+    fn entries_naming(&self, ids: &[usize]) -> Vec<usize> {
+        if let Some(dense) = &self.dense {
+            return dense.borrow().entries_of(ids);
+        }
+        let mut found = Vec::new();
+        self.each_entry(|index, id| if ids.contains(&id) { found.push(index) });
+        found.sort_unstable();
+        found
     }
 
     /// Reconcile desired membership with the last commit: one add or one remove per allocation
@@ -2248,6 +2266,10 @@ impl ResourceBackend for Metal {
 
     fn heap_typed_views(&self, heap: &Heap) -> usize {
         heap.typed_views.get()
+    }
+
+    fn entries_naming(&self, heap: &Heap, buffers: &[Rc<Buffer>]) -> Vec<usize> {
+        heap.entries_naming(&buffers.iter().map(|b| b.allocation()).collect::<Vec<_>>())
     }
 
     fn heap_allocations(&self, heap: &Heap, last_used: &[u32]) -> Option<Vec<HeapAllocation>> {
@@ -8434,6 +8456,28 @@ mod heap_set_tests {
             }
         }
         assert!(removals > 50, "the sequence must commit removals: {removals}");
+    }
+
+    /// What a host that lets buffers go asks (`entries_naming`, `Descriptor::allocation`): the
+    /// entries over them, raw or through a typed view, under either ownership, and nothing else.
+    #[test]
+    fn entries_naming_finds_raw_and_typed_entries_over_the_buffers_asked_for() {
+        let m = Metal::new().unwrap().with_heap_sets();
+        let ((a, pa), (b, pb)) = (m.host_buffer(65536).unwrap(), m.host_buffer(65536).unwrap());
+        let (a, b) = (Rc::new(a), Rc::new(b));
+        for dense in [true, false] {
+            let heap = m.create_heap_as(HeapKind::Resource, 5000, dense).unwrap();
+            m.write_buffer(&heap, 4097, &a, pa, 64);
+            m.write_typed_buffer(&heap, 3, &a, pa, 256, Format::R32Uint, true);
+            m.write_buffer(&heap, 7, &b, pb, 128);
+            m.clear_entry(&heap, 8);
+            assert_eq!(m.entries_naming(&heap, std::slice::from_ref(&a)), [3, 4097]);
+            assert_eq!(m.entries_naming(&heap, &[b.clone(), a.clone()]), [3, 7, 4097]);
+            assert_eq!(heap.capture_descriptor(3).allocation(), Some(a.allocation()));
+            assert_eq!(heap.capture_descriptor(8).allocation(), None);
+            m.write_buffer(&heap, 7, &a, pa, 64);
+            assert!(m.entries_naming(&heap, std::slice::from_ref(&b)).is_empty());
+        }
     }
 
     /// Coordinator/GPU companion to residency::tests: the same transitions through actual

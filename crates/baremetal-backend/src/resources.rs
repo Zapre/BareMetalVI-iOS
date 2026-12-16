@@ -393,6 +393,12 @@ pub trait ResourceBackend: ComputeBackend {
     fn heap_allocations(&self, _heap: &Self::Heap, _last_used: &[u32]) -> Option<Vec<HeapAllocation>> {
         None
     }
+    /// The entries of `heap` that name the allocation of one of `buffers`, as a raw view or
+    /// through a typed view over it, in increasing order: what a host that lets those buffers go
+    /// writes again first. Empty where the backend keeps no account of what entries name.
+    fn entries_naming(&self, _heap: &Self::Heap, _buffers: &[std::rc::Rc<Self::Buffer>]) -> Vec<usize> {
+        Vec::new()
+    }
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<Self::Texture, String>;
     /// The memory the backend gave `tex` (0 where it cannot tell), for diagnostics.

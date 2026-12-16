@@ -507,6 +507,13 @@ impl Buffer {
     pub(crate) fn is_resident(&self) -> bool {
         self.resident.borrow().is_some()
     }
+
+    /// The allocation heap entries over this buffer name, raw or through a typed view of it (the
+    /// key of a heap's ownership, `gfx::Heap`).
+    pub fn allocation(&self) -> usize {
+        let allocation: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*self.buf);
+        (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize
+    }
 }
 
 /// `MTLResidencySet` exists (macOS 15 and later).

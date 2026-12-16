@@ -131,6 +131,27 @@ impl<R, V> Dense<R, V> {
         })
     }
 
+    /// The entries that name one of allocations `keys`, in index order: none, without a look at
+    /// the slots, where the heap holds none of them; else one compare a slot made.
+    pub fn entries_of(&self, keys: &[usize]) -> Vec<usize> {
+        let ids: Vec<u32> = keys
+            .iter()
+            .filter_map(|key| self.ids.get(key).copied())
+            .filter(|&id| self.allocations[id as usize].as_ref().is_some_and(|a| a.count != 0))
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut wanted = vec![false; self.allocations.len()];
+        ids.iter().for_each(|&id| wanted[id as usize] = true);
+        let mut found = Vec::new();
+        for (p, slots) in self.pages.iter().enumerate() {
+            let Some(slots) = slots else { continue };
+            found.extend(slots.iter().enumerate().filter(|(_, s)| wanted[s.allocation as usize]).map(|(i, _)| p * PAGE + i));
+        }
+        found
+    }
+
     /// The allocations entries name, with how many name each.
     pub fn counts(&self) -> impl Iterator<Item = (usize, usize, &R)> {
         self.allocations.iter().flatten().filter(|a| a.count != 0).map(|a| (a.key, a.count, &a.resource))
@@ -410,6 +431,31 @@ mod tests {
         dense.set(0, Some(8), || Rc::new(8), None);
         assert_eq!(dense.counts().map(|(k, n, _)| (k, n)).collect::<Vec<_>>(), [(8, 1)]);
         assert!(dense.get(8194).is_none());
+    }
+
+    /// What a host letting buffers go asks (`ResourceBackend::entries_naming`): the entries that
+    /// name them, raw or through a view, across pages and in order; none for one no entry names
+    /// any more (a retired allocation waiting for its commit) or one the heap never held.
+    #[test]
+    fn entries_of_finds_raw_and_viewed_entries_of_the_allocations_asked_for() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(3 * PAGE, true);
+        let (a, b, c) = (Rc::new(1), Rc::new(2), Rc::new(3));
+        dense.set(2 * PAGE + 5, Some(1), || a.clone(), None);
+        dense.set(3, Some(1), || unreachable!(), Some(Rc::new(10)));
+        dense.set(4, Some(2), || b.clone(), None);
+        dense.set(PAGE, Some(3), || c.clone(), None);
+        assert_eq!(dense.entries_of(&[1]), [3, 2 * PAGE + 5]);
+        assert_eq!(dense.entries_of(&[3, 1]), [3, PAGE, 2 * PAGE + 5]);
+        assert_eq!(dense.entries_of(&[2]), [4]);
+        assert!(dense.entries_of(&[99]).is_empty());
+        assert!(dense.entries_of(&[]).is_empty());
+        // Entry 4 now names allocation 1: 2 has no entry, though the heap holds it until the commit.
+        dense.set(4, Some(1), || unreachable!(), None);
+        assert_eq!(dense.retired(), 1);
+        assert!(dense.entries_of(&[2]).is_empty());
+        assert_eq!(dense.entries_of(&[2, 1]), [3, 4, 2 * PAGE + 5]);
+        dense.set(3, None, || unreachable!(), None);
+        assert_eq!(dense.entries_of(&[1]), [4, 2 * PAGE + 5]);
     }
 
     #[test]
