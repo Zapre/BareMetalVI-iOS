@@ -104,10 +104,18 @@ impl Pool {
 
     /// Whether page `page`, shown since a frame, has gone `frames` frames unmarked at `frame`.
     fn idle(&self, page: u64, frame: u64, frames: u64) -> bool {
+        self.idle_cut(page, frame, frames, None)
+    }
+
+    /// [`Self::idle`], where with `cut` (the clock's time when the world was first drawn, once the
+    /// cut is due: [`RunsIdle::cut_due`]) a page nothing showed, mapped or marked since is idle at
+    /// once.
+    fn idle_cut(&self, page: u64, frame: u64, frames: u64, cut: Option<u64>) -> bool {
         let i = page as usize;
         match self.first.get(i) {
             Some(&first) if first != NEVER => {
-                frame > first.max(self.last[i]).saturating_add(frames)
+                let since = first.max(self.last[i]);
+                frame > since.saturating_add(frames) || cut.is_some_and(|armed| since < armed)
             }
             _ => false,
         }
@@ -180,6 +188,8 @@ pub(crate) struct RunsIdle {
     clock: Clock,
     /// Pages the sweep under way found marked ([`Self::swept`]).
     swept_pages: u64,
+    /// `BAREMETAL_POOL_RUNS_CUT_AT_WORLD`: the cut of what the loading left ([`Cut`]).
+    cut: Option<Cut>,
     pools: HashMap<usize, Pool>,
     /// Bumped when the runs are to be followed again ([`Self::stamp`]).
     stamp: u64,
@@ -199,14 +209,38 @@ pub(crate) struct Keeper<'a> {
     pages: Option<&'a Pool>,
     frame: u64,
     frames: u64,
+    cut: Option<u64>,
 }
 
 impl Keeper<'_> {
     /// Whether page `page` is not idle (always, with the switch off).
     pub fn keeps(&self, page: u64) -> bool {
         self.pages
-            .is_none_or(|p| !p.idle(page, self.frame, self.frames))
+            .is_none_or(|p| !p.idle_cut(page, self.frame, self.frames, self.cut))
     }
+}
+
+/// Drawn frames and sweeps after the world was first drawn before the cut
+/// (`BAREMETAL_POOL_RUNS_CUT_AT_WORLD`): a page the world uses every frame is marked by then.
+const CUT_FRAMES: u64 = 8;
+const CUT_SWEEPS: u32 = 3;
+
+/// `BAREMETAL_POOL_RUNS_CUT_AT_WORLD`: the world's first frame names every run at once, and in the
+/// measure run (launch 1797399860) its lookups marked about 53 MiB of pages, in runs of 1.6 GB of
+/// 5.6 GB, while the drop's grace kept the rest for `frames` drawn frames, and iOS ended the app in
+/// that window (launch 1797403526). With the cut, a page whose last showing, mapping or mark came
+/// before the world was first drawn (what the loading screens left) is idle once [`CUT_FRAMES`]
+/// drawn frames and [`CUT_SWEEPS`] sweeps have passed since, unless marked in them. One the world
+/// needs later comes back as any idle page does: lookups there read zeros until then.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Cut {
+    /// The clock's time when a sweep first found the GPU drawing (it starts at 1 then, so that
+    /// everything before it is earlier).
+    armed: Option<u64>,
+    /// Sweeps since.
+    sweeps: u32,
+    /// Said, and the runs asked to follow.
+    done: bool,
 }
 
 impl RunsIdle {
@@ -217,6 +251,7 @@ impl RunsIdle {
             frames: frames.map_or(0, |f| u64::from(f).max(LEAST)),
             clock: Clock::Frames,
             swept_pages: 0,
+            cut: None,
             pools: HashMap::new(),
             stamp: 0,
             looked: 0,
@@ -233,7 +268,14 @@ impl RunsIdle {
         let frames = baremetal_core::pool_runs::asked()
             .ok()
             .and_then(|r| r.drop_after());
-        RunsIdle::drawn(frames.filter(|_| pages))
+        let cut = baremetal_core::switches::POOL_RUNS_CUT_AT_WORLD.on().then(Cut::default);
+        RunsIdle { cut, ..RunsIdle::drawn(frames.filter(|_| pages)) }
+    }
+
+    /// The clock's time when the world was first drawn, once the cut is due ([`Cut`]).
+    fn cut_due(&self, now: u64) -> Option<u64> {
+        let cut = self.cut.as_ref()?;
+        cut.armed.filter(|&armed| cut.sweeps >= CUT_SWEEPS && now >= armed + CUT_FRAMES)
     }
 
     /// [`Self::new`], counting only frames the GPU drew in ([`Clock::Drawn`]), from a standing start.
@@ -341,9 +383,11 @@ impl RunsIdle {
                 pages: None,
                 frame,
                 frames: 0,
+                cut: None,
             };
         }
         let frame = self.now(frame);
+        let cut = self.cut_due(frame);
         let p = self
             .pools
             .entry(pool)
@@ -359,6 +403,7 @@ impl RunsIdle {
             pages: Some(p),
             frame,
             frames: self.frames,
+            cut,
         }
     }
 
@@ -420,6 +465,7 @@ impl RunsIdle {
             self.swept_pages += 1;
         }
         let (frames, frame) = (self.frames, self.now(frame));
+        let cut = self.cut_due(frame);
         let Some(p) = self.pools.get_mut(&pool) else {
             return false;
         };
@@ -427,7 +473,7 @@ impl RunsIdle {
         if page as usize >= p.last.len() {
             return false;
         }
-        let back = !held && bit(&p.shown, page) && p.idle(page, frame, frames);
+        let back = !held && bit(&p.shown, page) && p.idle_cut(page, frame, frames, cut);
         let with = if back {
             page / TOGETHER * TOGETHER..(page / TOGETHER + 1) * TOGETHER
         } else {
@@ -453,9 +499,27 @@ impl RunsIdle {
         }
         let drawing = std::mem::take(&mut self.swept_pages) >= DRAWING;
         if let Clock::Drawn { .. } = self.clock {
-            self.clock = Clock::Drawn { at: frame, time: self.now(frame), running: drawing };
+            let mut time = self.now(frame);
+            // The cut: the clock starts at 1 past what the loading left.
+            if let Some(cut) = self.cut.as_mut() {
+                if cut.armed.is_none() && drawing {
+                    time += 1;
+                    cut.armed = Some(time);
+                } else if cut.armed.is_some() {
+                    cut.sweeps = cut.sweeps.saturating_add(1);
+                }
+            }
+            self.clock = Clock::Drawn { at: frame, time, running: drawing };
         }
-        if !self.back.is_empty() || self.now(frame) >= self.looked + self.look_every() {
+        let now = self.now(frame);
+        let cut_now = self.cut_due(now).is_some() && self.cut.is_some_and(|c| !c.done);
+        if cut_now {
+            if let Some(cut) = self.cut.as_mut() {
+                cut.done = true;
+            }
+            tracing::info!(frame, "pool runs: the world is drawn: pages nothing marked since the loading go now (BAREMETAL_POOL_RUNS_CUT_AT_WORLD)");
+        }
+        if cut_now || !self.back.is_empty() || now >= self.looked + self.look_every() {
             self.stamp += 1;
         }
     }
@@ -489,7 +553,7 @@ fn line(c: &Counts, frames: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::regions::Regions;
-    use super::{Counts, DRAWING, LEAST, NEVER, PAGE, RunsIdle, line};
+    use super::{CUT_FRAMES, CUT_SWEEPS, Counts, Cut, DRAWING, LEAST, NEVER, PAGE, RunsIdle, line};
 
     const FRAMES: u32 = 100;
     /// Pool 7, of 16 pages.
@@ -546,6 +610,52 @@ mod tests {
         assert_eq!(idle.now(end), frames);
         sweep(&mut idle, end + 8, 2);
         assert_eq!(idle.now(end + 8_000), frames + 8);
+    }
+
+    /// The cut at the world (`BAREMETAL_POOL_RUNS_CUT_AT_WORLD`): what the loading showed and nothing
+    /// marked since is idle once 8 drawn frames and 3 sweeps have passed since the world was first
+    /// drawn, while a page marked in them keeps the whole grace; the runs are asked to follow then,
+    /// once; a page cut and marked later comes back.
+    #[test]
+    fn the_cut_at_the_world_lets_go_what_the_loading_left() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle { cut: Some(Cut::default()), ..RunsIdle::drawn(Some(FRAMES)) };
+        let first_eight = |p: u64| p < 8;
+        looked(&mut idle, 50, 0xff, &first_eight);
+        for frame in (58..1_000).step_by(8) {
+            sweep(&mut idle, frame, 3);
+        }
+        // The world: the clock starts at 1; page 2 is marked in its first frames, page 3 is not.
+        sweep(&mut idle, 1_000, DRAWING);
+        assert_eq!(idle.cut.map(|c| c.armed), Some(Some(1)));
+        idle.marked(7, 2 * PAGE, true, 1_004);
+        let stamp = idle.stamp();
+        let mut frame = 1_000;
+        for _ in 0..CUT_SWEEPS - 1 {
+            frame += 8;
+            sweep(&mut idle, frame, DRAWING);
+            assert!(idle.pool(POOL, &[0xff], None, &first_eight, frame).keeps(3), "not before {CUT_SWEEPS} sweeps");
+        }
+        frame += 8;
+        sweep(&mut idle, frame, DRAWING);
+        assert!(idle.now(frame) > CUT_FRAMES, "past the cut's frames");
+        assert!(idle.stamp() > stamp, "the runs follow at the cut");
+        assert!(idle.cut.is_some_and(|c| c.done), "said once");
+        assert!(!idle.pool(POOL, &[0xff], None, &first_eight, frame).keeps(3), "left by the loading: cut");
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, frame).keeps(2), "marked in the world: kept");
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, frame).keeps(12), "not shown: nothing to cut");
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, 1_004 + frames).keeps(2));
+        // Page 3, cut and marked with no run over it, comes back.
+        assert!(idle.marked(7, 3 * PAGE, false, frame + 1));
+        assert!(idle.pool(POOL, &[0xff], None, &first_eight, frame + 2).keeps(3));
+        // Without the switch, the same loading page keeps its grace.
+        let mut plain = RunsIdle::drawn(Some(FRAMES));
+        looked(&mut plain, 50, 0xff, &first_eight);
+        sweep(&mut plain, 1_000, DRAWING);
+        for f in (1_008..=frame).step_by(8) {
+            sweep(&mut plain, f, DRAWING);
+        }
+        assert!(plain.pool(POOL, &[0xff], None, &first_eight, frame).keeps(3));
     }
 
     /// Off (and measure), every page is kept, nothing is noted and the stamp stays.

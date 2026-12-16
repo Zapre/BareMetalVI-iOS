@@ -440,6 +440,8 @@ super::switches! {
         "With BAREMETAL_POOL_PAIRS=commands, frames a chunk keeps its view after the last command that used it; 0: for good";
     POOL_RELEASE_GONE_RUNS: Bool = "off", Gpu, Experimental, Number,
         "With POOL_PAIRS=pages, 1: heap entries still naming a gone run get the null view after its work, so its buffer goes";
+    POOL_RUNS_CUT_AT_WORLD: Bool = "off", Gpu, Experimental, Number,
+        "With POOL_RUNS_IDLE=<frames>: pages the loading left and the world did not mark in its first 8 frames go then";
     POOL_RUNS_IDLE: String = "off", Gpu, Experimental, Value,
         "With POOL_PAIRS=pages, shaders mark the runs they reach: measure says how much; <frames> lets go runs unmarked that long";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
