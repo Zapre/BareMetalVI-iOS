@@ -4105,7 +4105,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(span) = span {
                             let again = heap.spanned.borrow_mut().insert(index, span).is_some();
-                            self.trace_view(heap, index, addr, u64::from(size), again);
+                            self.trace_span_view(heap, index, addr, u64::from(size), again);
                         }
                         // A view one pool run holds is followed as a wrap is: the title maps
                         // other pool pages under the same addresses (memory it frees and takes

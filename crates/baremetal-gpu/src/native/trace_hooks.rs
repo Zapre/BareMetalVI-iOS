@@ -20,6 +20,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         crate::native::pool_trace_sink::view(entry, addr, at, len, writable, again);
     }
 
+    /// Entry `index` of `heap` now shows title memory `[addr, +len)` through a span buffer of its own
+    /// (a range across mappings): a `View` with no pool (`u64::MAX`, the format's mark for a span;
+    /// `refresh_spans` follows such views).
+    pub(super) fn trace_span_view(&self, heap: &NativeHeap<B>, index: usize, addr: u64, len: u64, again: bool) {
+        if !crate::native::pool_trace_sink::on() {
+            return;
+        }
+        let writable = crate::native::stale_views::storable_or_unknown(heap.start, heap.kind, index);
+        let entry = heap.start + index as u64 * Self::step(heap.kind);
+        crate::native::pool_trace_sink::view(entry, addr, (usize::MAX, 0), len, writable, again);
+    }
+
     /// The host wrote `[addr, +len)` of title memory itself (`source`). With
     /// `BAREMETAL_GPU_WRITE_CHECK=1`, said where the title made that memory for the CPU only.
     pub(crate) fn trace_write(&self, addr: u64, len: u64, source: WriteSource) {
