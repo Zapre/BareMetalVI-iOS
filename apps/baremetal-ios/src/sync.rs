@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 
 /// Bytes per request, both ways.
 pub const CHUNK: usize = 4 << 20;
+/// The longest manifest taken (other answers: two pieces at most).
+const MANIFEST_MOST: usize = 64 << 20;
 pub const DEFAULT_PORT: u16 = 8765;
 const CONNECT: Duration = Duration::from_secs(5);
 const IO: Duration = Duration::from_secs(60);
@@ -477,7 +479,14 @@ impl Link {
                         .then(|| value.trim().parse().ok())?
                 })
                 .ok_or("the answer has no length")?;
-            if length > CHUNK * 2 + 1024 {
+            // A manifest lists every file on offer, some 150 bytes a file: with the translation
+            // map it outgrew the most a piece may be (13 MB for 85,000 files).
+            let most = if path == "/v1/manifest" {
+                MANIFEST_MOST
+            } else {
+                CHUNK * 2 + 1024
+            };
+            if length > most {
                 return Err("the answer is larger than any this app asks for".to_owned());
             }
             let mut body = answer.split_off(split + 4);
@@ -1751,6 +1760,8 @@ third
         pieces: AtomicU64,
         /// Uploads in the order they came: name, offset, bytes.
         uploads: std::sync::Mutex<Vec<(String, u64, usize)>>,
+        /// Bytes of lines that are not entries added to the manifest.
+        pad: AtomicU64,
     }
 
     fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
@@ -1765,6 +1776,7 @@ third
             sent: AtomicU64::new(0),
             pieces: AtomicU64::new(0),
             uploads: std::sync::Mutex::new(Vec::new()),
+            pad: AtomicU64::new(0),
         });
         let served = Arc::clone(&pc);
         std::thread::spawn(move || {
@@ -1786,6 +1798,10 @@ third
             let mut text = "# manifest v1 test\n".to_owned();
             for (path, data) in &self.files {
                 text += &format!("{} {} {path}\n", hex(&sha256(&[data])), data.len());
+            }
+            let pad = self.pad.load(SeqCst) as usize;
+            while text.len() < pad {
+                text += "# not an entry: a line the app passes over, to make the manifest large\n";
             }
             text
         }
@@ -2283,6 +2299,29 @@ third
             link.set_translations(Some(bad));
             assert!(!link.wanted("translations/a/b/c"), "{bad:?}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_manifest_larger_than_a_piece_is_taken() {
+        let pc = pc(
+            vec![
+                ("a.txt".into(), data(1, 100)),
+                ("zz/b.txt".into(), data(2, 200)),
+            ],
+            0,
+        );
+        // 13 MB, as the PC's list with the translation map was; more than two pieces.
+        pc.pad.store(13 << 20, SeqCst);
+        let root = folder("big-manifest");
+        let mut pulled = Pulled::default();
+        pc.link().pull(&root, 2, &mut pulled, &mut |_| {}).unwrap();
+        same(&root, &pc);
+        assert_eq!((pulled.files, pulled.fetched), (2, 2));
+        // Past the most a manifest may be: refused, as before for every answer.
+        pc.pad.store(MANIFEST_MOST as u64 + (1 << 20), SeqCst);
+        let e = pc.link().request("GET", "/v1/manifest", None).unwrap_err();
+        assert!(e.contains("larger than any"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
