@@ -432,6 +432,8 @@ super::switches! {
         "With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks";
     POOL_PAIRS_IDLE: Int = "0", Gpu, Experimental, Value,
         "With BAREMETAL_POOL_PAIRS=commands, frames a chunk keeps its view after the last command that used it; 0: for good";
+    POOL_RUNS_IDLE: String = "off", Gpu, Experimental, Value,
+        "With POOL_PAIRS=pages, shaders mark the runs they reach: measure says how much; <frames> lets go runs unmarked that long";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
         "MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,

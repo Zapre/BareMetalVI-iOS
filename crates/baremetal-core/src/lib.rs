@@ -3,6 +3,7 @@
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
+//! * [`pool_runs`]: what becomes of the GPU's views of title pool pages no shader used lately.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
 //! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
@@ -13,6 +14,7 @@ pub mod config;
 pub mod fast_hash;
 pub mod logging;
 pub mod policy;
+pub mod pool_runs;
 pub mod progress;
 pub mod sandbox;
 pub mod switch;
