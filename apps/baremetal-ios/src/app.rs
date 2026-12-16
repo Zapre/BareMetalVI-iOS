@@ -395,8 +395,11 @@ fn sync() {
                     "sync: the PC's translations for this build, if it has them: translations/{build}"
                 );
                 link.set_translations(Some(&build));
-                let fetched = pulled.fetched;
+                // The first pass checked everything else: this one checks only the translations.
+                link.set_translations_only(true);
+                let (fetched, files) = (pulled.fetched, pulled.files);
                 finished = pull(&mut link, &mut pulled);
+                pulled.files += files;
                 if pulled.fetched > fetched {
                     logln!("sync: {} translations fetched", pulled.fetched - fetched);
                 }
@@ -427,6 +430,55 @@ fn sync() {
         }
     };
     crate::log::stage_end("sync", &outcome);
+}
+
+/// The settings files from the PC (`baremetal.env`, `phone-defaults.txt`), alone, in a request or
+/// two, before a Boot: a change to them needs no Sync (close the app, open it, Boot). A PC that does
+/// not answer in a few seconds, or a server without `/v1/named`, leaves the settings here as they are.
+fn fetch_settings() {
+    let Some(mut link) = crate::data::link() else {
+        return;
+    };
+    link.set_io_timeout(std::time::Duration::from_secs(5));
+    let docs = crate::data::documents();
+    let started = std::time::Instant::now();
+    let mut changed = Vec::new();
+    for name in [baremetal_core::sandbox::ENV_FILE, "phone-defaults.txt"] {
+        match link.named(name) {
+            Ok(Some(bytes)) => {
+                let path = docs.join(name);
+                if std::fs::read(&path).ok().as_deref() != Some(&bytes[..]) {
+                    let tmp = docs.join(format!("{name}.{}.tmp", std::process::id()));
+                    if std::fs::write(&tmp, &bytes)
+                        .and_then(|()| std::fs::rename(&tmp, &path))
+                        .is_ok()
+                    {
+                        changed.push(format!("{name} ({} bytes)", bytes.len()));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                logln!("settings: not fetched from the PC ({e}); the ones here stay");
+                return;
+            }
+        }
+    }
+    if changed.is_empty() {
+        logln!(
+            "settings: the same as the PC's ({:.1} s)",
+            started.elapsed().as_secs_f64()
+        );
+    } else {
+        logln!(
+            "settings: new from the PC: {} ({:.1} s)",
+            changed.join(", "),
+            started.elapsed().as_secs_f64()
+        );
+        for line in crate::data::reapply_environment() {
+            logln!("{line}");
+        }
+    }
 }
 
 /// Sends the log, the seeds file and new shader misses to the PC every few seconds while the link
@@ -602,6 +654,7 @@ fn boot(layer: *mut AnyObject) {
         );
         return;
     }
+    fetch_settings();
     crate::log::stage_begin("boot");
     audio_session();
     crate::metal::prepare_layer_for_title(layer);

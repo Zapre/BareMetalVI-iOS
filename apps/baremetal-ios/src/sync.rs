@@ -251,6 +251,9 @@ pub struct Link {
     /// The app's own build folder of translations (`translations/<this>/`): the only one under
     /// [`TRANSLATIONS`] a pull fetches. `None`: none of them.
     translations: Option<String>,
+    /// A pull fetches (and checks) only that folder: the sync's second pass, after the first
+    /// checked the rest.
+    translations_only: bool,
 }
 
 /// What one connection of a pull has read: the progress line is made from these while requests
@@ -289,6 +292,7 @@ impl Link {
             meter: None,
             pace: (PROGRESS, QUIET),
             translations: None,
+            translations_only: false,
         }
     }
 
@@ -305,6 +309,7 @@ impl Link {
             meter: None,
             pace: self.pace,
             translations: self.translations.clone(),
+            translations_only: self.translations_only,
         }
     }
 
@@ -316,11 +321,16 @@ impl Link {
             .map(str::to_owned);
     }
 
+    /// A pull fetches only the translations folder set with [`Link::set_translations`].
+    pub fn set_translations_only(&mut self, only: bool) {
+        self.translations_only = only;
+    }
+
     /// Whether a pull fetches the server's file `path`: everything but the other builds' folders
     /// of translations (each some hundreds of megabytes, and the phone reads only its own).
     fn wanted(&self, path: &str) -> bool {
         match path.strip_prefix(TRANSLATIONS) {
-            None => true,
+            None => !self.translations_only,
             Some(rest) => self
                 .translations
                 .as_deref()
@@ -646,6 +656,76 @@ impl Link {
         }
     }
 
+    /// The PC's list `id`, `len` bytes, in pieces on `connections` connections at once. `Err("stale")`
+    /// if it changed meanwhile.
+    fn list_in_parts(&mut self, id: &str, len: u64, connections: usize) -> Result<Vec<u8>, String> {
+        const PIECE: u64 = 256 << 10;
+        let count = len.div_ceil(PIECE) as usize;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let pieces: std::sync::Mutex<Vec<Option<Vec<u8>>>> =
+            std::sync::Mutex::new(vec![None; count]);
+        let failed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..connections.min(count).max(1) {
+                let mut link = self.fork();
+                let (next, pieces, failed) = (&next, &pieces, &failed);
+                s.spawn(move || {
+                    loop {
+                        if failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            return;
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= count {
+                            return;
+                        }
+                        let o = i as u64 * PIECE;
+                        let n = PIECE.min(len - o);
+                        let path = format!("/v1/manifest-part?m={}&o={o}&n={n}", percent(id));
+                        // A piece that fails is asked for again, twice, on this connection.
+                        let mut got = Err(String::new());
+                        for _ in 0..3 {
+                            got = link.request("GET", &path, None);
+                            if got.is_ok() || got.as_ref().is_err_and(|e| e == "stale") {
+                                break;
+                            }
+                        }
+                        match got {
+                            Ok(bytes) if bytes.len() as u64 == n => {
+                                pieces.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(bytes);
+                            }
+                            Ok(bytes) => {
+                                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                                    "a piece of the PC's list: {} bytes where {n} were asked",
+                                    bytes.len()
+                                ));
+                            }
+                            Err(e) => *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e),
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(e);
+        }
+        let mut list = Vec::with_capacity(len as usize);
+        for piece in pieces.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            list.extend(piece.ok_or("a piece of the PC's list is missing")?);
+        }
+        Ok(list)
+    }
+
+    /// The current bytes of one of the PC's settings files (`--file` entries), for a Boot that
+    /// takes changed settings without a Sync. `None`: the PC does not offer it (or is a server
+    /// without `/v1/named`).
+    pub fn named(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.request("GET", &format!("/v1/named?name={}", percent(name)), None) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e == "the PC answered 404" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A request that only keeps this connection open and warm (the server drops one that was
     /// silent for three minutes); it leaves no line on the PC.
     pub fn keep_warm(&mut self) -> Result<(), String> {
@@ -670,15 +750,42 @@ impl Link {
             let kept = root.join(MANIFEST_KEPT);
             let had = std::fs::read(&kept).unwrap_or_default();
             let had_id = parse_manifest_id(&String::from_utf8_lossy(&had));
+            // `parts`: a changed list comes in pieces on several connections (one connection
+            // carried it at some 30 KB/s); a PC that does not know `parts` sends it whole.
             let path = match &had_id {
-                Some(id) => format!("/v1/manifest?since={}", percent(id)),
-                None => "/v1/manifest".to_owned(),
+                Some(id) => format!("/v1/manifest?since={}&parts=1", percent(id)),
+                None => "/v1/manifest?parts=1".to_owned(),
             };
             let started = Instant::now();
             let answer = self.request("GET", &path, None)?;
             let unchanged = String::from_utf8_lossy(&answer)
                 .strip_prefix("# unchanged ")
                 .map(|rest| rest.trim().to_owned());
+            let parts = String::from_utf8_lossy(&answer)
+                .strip_prefix("# parts ")
+                .and_then(|rest| {
+                    let mut f = rest.split_whitespace();
+                    Some((f.next()?.to_owned(), f.next()?.parse::<u64>().ok()?))
+                });
+            let answer = match &parts {
+                None => answer,
+                Some((id, len)) => match self.list_in_parts(id, *len, connections.clamp(1, 64)) {
+                    Ok(list)
+                        if parse_manifest_id(&String::from_utf8_lossy(&list)).as_deref()
+                            == Some(id.as_str()) =>
+                    {
+                        list
+                    }
+                    Ok(_) => {
+                        return Err("the PC's list came in parts that do not make it up".into());
+                    }
+                    Err(e) if e == "stale" && attempt < 2 => {
+                        report("sync: the PC's file list changed, starting over");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
             let text = match unchanged {
                 Some(rest) if had_id.as_deref() == Some(rest.as_str()) => {
                     report(&format!(
@@ -689,10 +796,17 @@ impl Link {
                 }
                 _ => {
                     report(&format!(
-                        "sync: the PC's list: {} KB in {:.1} s",
+                        "sync: the PC's list: {} KB in {:.1} s{}",
                         answer.len() >> 10,
-                        started.elapsed().as_secs_f64()
+                        started.elapsed().as_secs_f64(),
+                        if parts.is_some() {
+                            " (in parts, several at once)"
+                        } else {
+                            ""
+                        }
                     ));
+                    // A first pull into a folder not made yet would keep nothing.
+                    let _ = std::fs::create_dir_all(root);
                     let tmp = root.join(format!("{MANIFEST_KEPT}.{}.tmp", std::process::id()));
                     if std::fs::write(&tmp, &answer).is_ok() {
                         let _ = std::fs::rename(&tmp, &kept);
@@ -729,6 +843,7 @@ impl Link {
         pulled: &mut Pulled,
         report: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
+        let checking = Instant::now();
         let mut index = read_index(&root.join(INDEX));
         // The manifest's line numbers name the files in requests: lines not wanted are skipped,
         // never taken out.
@@ -793,6 +908,10 @@ impl Link {
         }
         needed.sort_unstable();
         write_index(&root.join(INDEX), &index);
+        report(&format!(
+            "sync: checked {listed} files here in {:.1} s",
+            checking.elapsed().as_secs_f64()
+        ));
         let need_bytes: u64 = needed.iter().map(|&i| entries[i].size).sum();
         report(&format!(
             "sync: {listed} files on the PC for this app ({} MB); {} to fetch ({} MB) over {connections} connections",
@@ -2429,6 +2548,9 @@ third
         /// Manifest requests, and those answered with the whole list.
         lists: AtomicU64,
         full_lists: AtomicU64,
+        /// Pieces of the list asked for, and a PC that sends the list whole (no `parts`).
+        list_parts: AtomicU64,
+        no_parts: AtomicBool,
     }
 
     fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
@@ -2451,6 +2573,8 @@ third
             refuse_hashes: AtomicU64::new(0),
             lists: AtomicU64::new(0),
             full_lists: AtomicU64::new(0),
+            list_parts: AtomicU64::new(0),
+            no_parts: AtomicBool::new(false),
         });
         let served = Arc::clone(&pc);
         std::thread::spawn(move || {
@@ -2529,13 +2653,32 @@ third
                         return;
                     }
                     b"ok 0 test".to_vec()
+                } else if path.starts_with("/v1/manifest-part") {
+                    let text = self.manifest().into_bytes();
+                    let number = |name: &str| field(name).parse::<usize>().unwrap();
+                    let (o, n) = (number("o="), number("n="));
+                    self.list_parts.fetch_add(1, SeqCst);
+                    text[o..(o + n).min(text.len())].to_vec()
                 } else if path.starts_with("/v1/manifest") {
                     self.lists.fetch_add(1, SeqCst);
                     if field("since=") == "test" {
                         b"# unchanged test\n".to_vec()
+                    } else if query.split('&').any(|f| f == "parts=1")
+                        && !self.no_parts.load(SeqCst)
+                    {
+                        self.full_lists.fetch_add(1, SeqCst);
+                        format!("# parts test {}\n", self.manifest().len()).into_bytes()
                     } else {
                         self.full_lists.fetch_add(1, SeqCst);
                         self.manifest().into_bytes()
+                    }
+                } else if path.starts_with("/v1/named") {
+                    if field("name=") == "baremetal.env" {
+                        b"BAREMETAL_A=1\n".to_vec()
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        continue;
                     }
                 } else if path.starts_with("/v1/upload") {
                     // The body is sealed: 12 bytes of nonce and 16 of tag around the bytes.
@@ -3385,5 +3528,74 @@ third
                 .starts_with("# manifest v1 test")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_long_list_comes_in_parts_and_an_old_pc_sends_it_whole() {
+        // Some 600 KB of list: three pieces of 256 KiB.
+        let files: Vec<(String, Vec<u8>)> = (0..4000u64)
+            .map(|i| (format!("cache/{i:0>100}.lib"), data(i + 90, 20)))
+            .collect();
+        let pc = pc(files, 0);
+        let root = folder("parts");
+        let mut lines = Vec::new();
+        pc.link()
+            .pull(&root, 4, &mut Pulled::default(), &mut |l| {
+                lines.push(l.to_owned())
+            })
+            .unwrap();
+        same(&root, &pc);
+        assert_eq!(pc.list_parts.load(SeqCst), 3);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("in parts, several at once")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sync: checked 4000 files here in")),
+            "{lines:#?}"
+        );
+        // A PC without parts: the list whole, the same files.
+        pc.no_parts.store(true, SeqCst);
+        std::fs::remove_file(root.join(MANIFEST_KEPT)).unwrap();
+        let mut pulled = Pulled::default();
+        pc.link().pull(&root, 4, &mut pulled, &mut |_| {}).unwrap();
+        assert_eq!(pc.list_parts.load(SeqCst), 3, "no parts asked of an old PC");
+        assert_eq!((pulled.files, pulled.fetched), (4000, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_translations_pass_checks_only_the_translations() {
+        let files: Vec<(String, Vec<u8>)> = vec![
+            ("cache/a.lib".into(), data(1, 100)),
+            ("translations/b1/ab/cd".into(), data(2, 100)),
+            ("translations/b2/ab/cd".into(), data(3, 100)),
+        ];
+        let pc = pc(files, 0);
+        let root = folder("tronly");
+        let mut link = pc.link();
+        link.set_translations(Some("b1"));
+        link.set_translations_only(true);
+        let mut pulled = Pulled::default();
+        link.pull(&root, 2, &mut pulled, &mut |_| {}).unwrap();
+        assert_eq!((pulled.files, pulled.fetched), (1, 1));
+        assert!(root.join("translations/b1/ab/cd").is_file());
+        assert!(!root.join("cache/a.lib").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_settings_file_comes_alone_and_an_unknown_one_is_none() {
+        let pc = pc(Vec::new(), 0);
+        let mut link = pc.link();
+        assert_eq!(
+            link.named("baremetal.env").unwrap().as_deref(),
+            Some(&b"BAREMETAL_A=1\n"[..])
+        );
+        assert_eq!(link.named("nothing.txt").unwrap(), None);
     }
 }

@@ -10,6 +10,8 @@ a set rate, all connections together, as a phone's long path does. The app's cli
     cargo run -p baremetal-ios --example sync_cli -- <test key> 127.0.0.1:8767 <folder>
 
   --rate MB/s     what the answers get in all (the requests are not limited)
+  --conn-rate MB/s  what each connection's answers get at most (a long path's round trips hold one
+                  connection to a trickle while many together go faster)
   --delay-ms N    each request waits this long before it goes on (a round trip's time)
   --stall AT:FOR  from AT seconds after the first connection, for FOR seconds, the connections
                   open by then carry nothing; new ones work (a path that changed under them)
@@ -52,6 +54,7 @@ class Relay:
         host, _, port = a.to.rpartition(":")
         self.to = (host, int(port))
         self.bucket = Bucket(a.rate * 1048576) if a.rate > 0 else None
+        self.conn_rate = a.conn_rate * 1048576
         self.delay = a.delay_ms / 1000
         self.stall = self.window(a.stall)
         self.dead = self.window(a.dead)
@@ -113,13 +116,15 @@ class Relay:
                     pass
 
         threading.Thread(target=up, daemon=True).start()
+        own = Bucket(self.conn_rate) if self.conn_rate > 0 else None
         try:
             while data := server.recv(16384):
                 at = 0
                 while at < len(data):
                     while self.blocked(born):
                         time.sleep(0.05)
-                    n = self.bucket.take(len(data) - at) if self.bucket else len(data) - at
+                    n = own.take(len(data) - at) if own else len(data) - at
+                    n = self.bucket.take(n) if self.bucket else n
                     client.sendall(data[at:at + n])
                     at += n
                     with self.lock:
@@ -151,6 +156,7 @@ def main():
     ap.add_argument("--to", required=True, metavar="HOST:PORT", help="the transfer server")
     ap.add_argument("--port", type=int, required=True, help="the port to listen on (127.0.0.1 only)")
     ap.add_argument("--rate", type=float, default=0.5, metavar="MB/s", help="0: no limit")
+    ap.add_argument("--conn-rate", type=float, default=0, metavar="MB/s", help="0: no limit per connection")
     ap.add_argument("--delay-ms", type=float, default=0)
     ap.add_argument("--stall", metavar="AT:FOR")
     ap.add_argument("--dead", metavar="AT:FOR")

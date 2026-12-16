@@ -26,6 +26,10 @@ Protocol (version 1), all over HTTP/1.1:
   GET  /v1/hello                           -> "ok <unix time> <manifest id>"
   GET  /v1/manifest                        -> "# manifest v1 <id>", then "<sha256> <size> <path>" lines
        (?since=<id>: if the list's id is still <id>, only "# unchanged <id>"; the phone keeps the list it has)
+       (&parts=1: only "# parts <id> <bytes>"; the phone then fetches the list in pieces, several at once:)
+  GET  /v1/manifest-part?m=<id>&o=<offset>&n=<length>   -> those bytes of the list (409 if it changed)
+  GET  /v1/named?name=<name>               -> the bytes of a --file entry (the settings files), for a Boot
+       without a Sync; 404 for any other name
   GET  /v1/file?i=<line>&o=<offset>&n=<length>&m=<manifest id>   -> the bytes (409 if the manifest changed)
   GET  /v1/pack?i=<line>,<line>,...&m=<manifest id>   -> several small files in one answer: for each, a
                                              4-byte little-endian length, then its bytes (at most 8 MiB in all)
@@ -354,8 +358,33 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
                 if q.get("since") == tree.id:
                     print(f"{time.strftime('%H:%M:%S')} manifest {tree.id}: unchanged, not sent again")
                     return self.reply(200, f"# unchanged {tree.id}\n".encode())
+                if q.get("parts") == "1":
+                    with tree.lock:
+                        ident, length = tree.id, len(tree.text.encode())
+                    print(f"{time.strftime('%H:%M:%S')} manifest {ident}: {count} files, {size >> 20} MB, "
+                          f"{length} bytes, sent in parts")
+                    return self.reply(200, f"# parts {ident} {length}\n".encode())
                 print(f"{time.strftime('%H:%M:%S')} manifest {tree.id}: {count} files, {size >> 20} MB")
                 return self.reply(200, tree.text.encode())
+            if url.path == "/v1/manifest-part":
+                with tree.lock:
+                    ident, body = tree.id, tree.text.encode()
+                if q.get("m") != ident:
+                    return self.reply(409)  # the list changed: the phone asks for it again
+                try:
+                    o, n = int(q.get("o", "-1")), int(q.get("n", "-1"))
+                except ValueError:
+                    return self.reply(400)
+                if not (0 <= o <= len(body) and 0 < n <= CHUNK_MAX):
+                    return self.reply(400)
+                return self.reply(200, body[o:o + n])
+            if url.path == "/v1/named":
+                name = q.get("name", "")
+                path = dict(tree.files).get(name)
+                if path is None or not path.is_file() or path.stat().st_size > CHUNK_MAX:
+                    return self.reply(404)
+                print(f"{time.strftime('%H:%M:%S')} named {name} to {self.client_address[0]}")
+                return self.reply(200, path.read_bytes())
             if url.path == "/v1/file":
                 try:
                     index, offset, length = int(q["i"]), int(q["o"]), int(q["n"])

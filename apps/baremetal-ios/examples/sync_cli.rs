@@ -39,16 +39,48 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // SYNC_NAMED=<name>: only that settings file, as a Boot fetches it, timed; then stop.
+    if let Ok(name) = std::env::var("SYNC_NAMED") {
+        let t = std::time::Instant::now();
+        match link.named(&name) {
+            Ok(Some(bytes)) => println!(
+                "named {name}: {} bytes in {:.2} s",
+                bytes.len(),
+                t.elapsed().as_secs_f64()
+            ),
+            Ok(None) => println!(
+                "named {name}: the PC does not offer it ({:.2} s)",
+                t.elapsed().as_secs_f64()
+            ),
+            Err(e) => println!("named {name}: {e}"),
+        }
+        return;
+    }
     let mut pulled = baremetal_ios::sync::Pulled::default();
     let started = std::time::Instant::now();
     let connections = std::env::var("SYNC_CONNECTIONS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
+    // SYNC_TWO_PASSES=1 (with SYNC_TRANSLATIONS): as the app's Sync, everything but the
+    // translations first, then only the translations.
+    let two_passes = std::env::var("SYNC_TWO_PASSES").is_ok_and(|v| v == "1");
+    let build = std::env::var("SYNC_TRANSLATIONS").ok();
+    if two_passes {
+        link.set_translations(None);
+    }
     // Each line with the seconds since the pull began.
-    match link.pull(root, connections, &mut pulled, &mut |line| {
-        println!("[{:6.1} s] {line}", started.elapsed().as_secs_f64())
-    }) {
+    let mut report = |line: &str| println!("[{:6.1} s] {line}", started.elapsed().as_secs_f64());
+    let mut outcome = link.pull(root, connections, &mut pulled, &mut report);
+    if two_passes && outcome.is_ok() {
+        report("(second pass: the translations)");
+        link.set_translations(build.as_deref());
+        link.set_translations_only(true);
+        let files = pulled.files;
+        outcome = link.pull(root, connections, &mut pulled, &mut report);
+        pulled.files += files;
+    }
+    match outcome {
         Ok(()) => println!(
             "pulled: {} files listed, {} fetched ({} bytes) in {:.1} s",
             pulled.files,
