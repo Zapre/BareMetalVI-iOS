@@ -156,6 +156,9 @@ pub(crate) struct Row {
     pub runs_mib: u64,
     pub working_set_mib: u64,
     pub wired_mib: u64,
+    /// Of `wired_mib`, the stream pool's runs (live, and gone but held) that work used: what a
+    /// smaller streaming pool or budget could take off at most.
+    pub stream_mib: u64,
     /// The wired memory the trace measured here, if it did, and the rest of what it measured.
     pub measured_mib: Option<u32>,
     pub sample: Sample,
@@ -169,6 +172,8 @@ pub(crate) struct Summary {
     pub peak_runs_mib: u64,
     pub peak_working_set_mib: u64,
     pub peak_wired_mib: u64,
+    /// The stream pool's part of the wired estimate at its peak ([`Row::stream_mib`]).
+    pub stream_at_peak_mib: u64,
     pub end_runs_mib: u64,
     /// Marks of pages no run held: each a frame's loads that read zeros.
     pub touches: u64,
@@ -207,8 +212,8 @@ pub(crate) struct Replay {
     frame: u64,
     /// Run buffers by `(pool, from)`.
     bufs: HashMap<(usize, u64), (u64, Buf)>,
-    /// Gone runs' buffers still held: the frame each went.
-    gone: Vec<(u64, Buf)>,
+    /// Gone runs' buffers still held: the frame each went, and its pool.
+    gone: Vec<(u64, usize, Buf)>,
     /// The trace's other buffers.
     other: HashMap<u64, Buf>,
     /// Pages violated now: `(pool, page)` and the frame since.
@@ -319,7 +324,7 @@ impl Replay {
             self.summary.dropped += 1;
             self.summary.dropped_bytes += n as u64;
             if let Some((_, b)) = self.bufs.remove(&(pool, from as u64)) {
-                self.gone.push((frame, b));
+                self.gone.push((frame, pool, b));
             }
         }
         self.stamp = self.idle.stamp();
@@ -336,7 +341,7 @@ impl Replay {
         });
         self.closed_frames.extend(closed);
         if let Some(after) = self.policy.release_after {
-            self.gone.retain(|&(went, _)| frame.saturating_sub(went) < after);
+            self.gone.retain(|&(went, _, _)| frame.saturating_sub(went) < after);
         }
     }
 
@@ -361,7 +366,7 @@ impl Replay {
         let gone: Vec<(usize, u64)> = self.bufs.iter().filter(|(k, (n, _))| now.get(k) != Some(n)).map(|(k, _)| *k).collect();
         for k in gone {
             if let Some((_, b)) = self.bufs.remove(&k) {
-                self.gone.push((frame, b));
+                self.gone.push((frame, k.0, b));
             }
         }
         for (k, n) in now {
@@ -425,12 +430,18 @@ impl Replay {
     fn row(&mut self, sample: Sample) {
         let mib = |b: u64| b / MIB;
         let census = self.runs.census();
-        let all = self.bufs.values().map(|(_, b)| *b).chain(self.gone.iter().map(|(_, b)| *b)).chain(self.other.values().copied());
-        let (mut ws, mut wired) = (0, 0);
-        for b in all {
+        let stream = self.header.stream_pool.map(|s| s as usize);
+        let runs = self.bufs.iter().map(|(k, (_, b))| (Some(k.0), *b));
+        let gone = self.gone.iter().map(|&(_, pool, b)| (Some(pool), b));
+        let all = runs.chain(gone).chain(self.other.values().map(|&b| (None, b)));
+        let (mut ws, mut wired, mut stream_wired) = (0, 0, 0);
+        for (pool, b) in all {
             ws += b.bytes;
             if b.used {
                 wired += b.bytes;
+                if pool.is_some() && pool == stream {
+                    stream_wired += b.bytes;
+                }
             }
         }
         let row = Row {
@@ -439,6 +450,7 @@ impl Replay {
             runs_mib: mib(census.bytes),
             working_set_mib: mib(ws),
             wired_mib: WIRED_BASE_MIB + mib(wired),
+            stream_mib: mib(stream_wired),
             measured_mib: sample.wired_mib,
             sample,
             violated: self.open.len() as u64,
@@ -446,7 +458,10 @@ impl Replay {
         let s = &mut self.summary;
         s.peak_runs_mib = s.peak_runs_mib.max(row.runs_mib);
         s.peak_working_set_mib = s.peak_working_set_mib.max(row.working_set_mib);
-        s.peak_wired_mib = s.peak_wired_mib.max(row.wired_mib);
+        if row.wired_mib > s.peak_wired_mib {
+            s.peak_wired_mib = row.wired_mib;
+            s.stream_at_peak_mib = row.stream_mib;
+        }
         s.end_runs_mib = row.runs_mib;
         self.rows.push(row);
     }
@@ -478,16 +493,17 @@ pub(crate) fn replay(header: &Header, records: &[Record], policy: Policy) -> (Su
 pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], rows: bool) -> String {
     use std::fmt::Write;
     let mut out = String::from(
-        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)\n",
+        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows  trace's misses (first)  stream at peak wired MiB\n",
     );
     for p in policies {
         let (s, rs) = replay(header, records, p.clone());
         let _ = writeln!(
             out,
-            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})",
+            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}  {} ({})  {}",
             p.name, s.peak_runs_mib, s.peak_working_set_mib, s.peak_wired_mib, s.end_runs_mib, s.touches, s.lost_writes, s.pages,
             s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows,
-            s.capture_misses, s.first_capture_miss.map_or("-".to_string(), |f| f.to_string())
+            s.capture_misses, s.first_capture_miss.map_or("-".to_string(), |f| f.to_string()),
+            s.stream_at_peak_mib
         );
         if rows {
             for r in rs {
@@ -682,6 +698,8 @@ mod tests {
         let (s, rows) = replay(&h, &recs, Policy::off());
         assert_eq!((s.touches, s.lost_writes, s.pages, s.dropped), (0, 0, 0, 0));
         assert_eq!((s.capture_misses, s.first_capture_miss), (10, Some(400)), "the trace's own misses");
+        // Pool 1 is the stream pool: all 9 MiB of runs work used are its.
+        assert_eq!((s.peak_wired_mib, s.stream_at_peak_mib), (WIRED_BASE_MIB + 9, 9));
         assert_eq!(s.peak_runs_mib, 96);
         // Wired counts a run once work used it: of pool 1's runs of 1 MiB, those of pages 0-99 (7) from
         // frame 200 and of pages 600-609 (2) from frame 400; pool 2's never.

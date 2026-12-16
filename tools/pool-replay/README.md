@@ -30,6 +30,9 @@ With no policies given, the usual set is replayed (`pool_replay::usual`). Each p
   `pool_replay.rs`);
 - violations: pages a lookup or a command reached while the policy had let their run go, with the
   marks that were stores (lost writes) and how long the pages read zeros.
+- the stream pool's part of the wired estimate at its peak: the most a smaller streaming pool or
+  budget could take off. A real A/B of the budget needs a trace made at that budget (the title then
+  streams other things), replayed beside the first.
 
 Record with marks on (`BAREMETAL_POOL_RUNS_IDLE=measure`, or with drops). A lookup into a page that
 was let go still marks it, so the stream is every page the GPU used whatever the trace's own policy.
