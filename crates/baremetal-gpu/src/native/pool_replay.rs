@@ -68,11 +68,19 @@ pub(crate) struct Policy {
     /// `BAREMETAL_POOL_RELEASE_GONE_RUNS`: the frames a gone run's buffer is still held; `None`:
     /// held to the end (the heap entries that name it keep it).
     pub release_after: Option<u64>,
+    /// Without the switch: a gone run's buffer no command ever named is let go
+    /// ([`UNNAMED_GOES_AFTER`] frames on), since only a command's range puts a run in a heap entry;
+    /// one a command named is held to the end (its entries may still name it). Nothing is nulled.
+    pub release_unnamed: bool,
 }
+
+/// Frames a gone run's buffer that no command named stays: the page tables and pairs of the work
+/// in flight that may still name it.
+const UNNAMED_GOES_AFTER: u64 = 16;
 
 impl Policy {
     pub fn off() -> Policy {
-        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None }
+        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None, release_unnamed: false }
     }
 
     /// `name:key=value,key,...` with keys `idle=<frames>`, `loading`, `cut`, `burst`, `stream_only`,
@@ -103,6 +111,7 @@ impl Policy {
                 "longest" => p.longest = Some(size(v)?),
                 "gap" => p.gap = size(v)?,
                 "release" => p.release_after = Some(v.parse().map_err(|e| format!("release: {e}"))?),
+                "release_unnamed" => p.release_unnamed = true,
                 _ => return Err(format!("unknown policy key {k}")),
             }
         }
@@ -146,6 +155,8 @@ impl PoolNow {
 struct Buf {
     bytes: u64,
     used: bool,
+    /// A command named a range of it (`run_for`): heap entries may name it then.
+    named: bool,
 }
 
 /// What the replay saw at one point.
@@ -276,10 +287,10 @@ impl Replay {
                 self.frame = *frame;
                 match event {
                     BufferEvent::Made => {
-                        self.other.insert(*id, Buf { bytes: *bytes, used: false });
+                        self.other.insert(*id, Buf { bytes: *bytes, used: false, named: false });
                     }
                     BufferEvent::FirstUsed => {
-                        self.other.entry(*id).or_insert(Buf { bytes: *bytes, used: true }).used = true;
+                        self.other.entry(*id).or_insert(Buf { bytes: *bytes, used: true, named: false }).used = true;
                     }
                     BufferEvent::Released => {
                         self.other.remove(id);
@@ -346,6 +357,9 @@ impl Replay {
         if let Some(after) = self.policy.release_after {
             self.gone.retain(|&(went, _, _)| frame.saturating_sub(went) < after);
         }
+        if self.policy.release_unnamed {
+            self.gone.retain(|&(went, _, b)| b.named || frame.saturating_sub(went) < UNNAMED_GOES_AFTER);
+        }
     }
 
     /// The run buffers follow the runs there are now.
@@ -375,7 +389,7 @@ impl Replay {
         for (k, n) in now {
             self.bufs.entry(k).or_insert_with(|| {
                 self.summary.made += 1;
-                (n, Buf { bytes: n, used: false })
+                (n, Buf { bytes: n, used: false, named: false })
             });
         }
     }
@@ -429,6 +443,11 @@ impl Replay {
         }
         self.idle.asked(pool, at, frame);
         self.use_page(pool, at);
+        if let Some((from, _)) = self.runs.find(pool, at)
+            && let Some((_, b)) = self.bufs.get_mut(&(pool, from))
+        {
+            b.named = true;
+        }
     }
 
     fn row(&mut self, sample: Sample) {
@@ -541,9 +560,9 @@ pub(crate) fn calibrate(records: &[Record]) -> String {
         match r {
             Record::Buffer { event, id, bytes, .. } => match event {
                 BufferEvent::Made => {
-                    live.insert(*id, Buf { bytes: *bytes, used: false });
+                    live.insert(*id, Buf { bytes: *bytes, used: false, named: false });
                 }
-                BufferEvent::FirstUsed => live.entry(*id).or_insert(Buf { bytes: *bytes, used: true }).used = true,
+                BufferEvent::FirstUsed => live.entry(*id).or_insert(Buf { bytes: *bytes, used: true, named: false }).used = true,
                 BufferEvent::Released => {
                     live.remove(id);
                 }
@@ -752,6 +771,20 @@ mod tests {
         assert_eq!(s.pages, 10, "{s:?}");
     }
 
+    /// Letting go only gone runs no command named: the made-up run names nothing, so all go, as with
+    /// release; once a command names one, it stays.
+    #[test]
+    fn unnamed_gone_runs_go_named_ones_stay() {
+        let (h, recs) = made_up();
+        let (_, released) = replay(&h, &recs, Policy::parse("r:idle=64,release=16").unwrap());
+        let (_, unnamed) = replay(&h, &recs, Policy::parse("u:idle=64,release_unnamed").unwrap());
+        assert_eq!(unnamed.last().unwrap().working_set_mib, released.last().unwrap().working_set_mib);
+        let mut named = recs.clone();
+        named.insert(10, Record::Ask { frame: 64, pool: 2, at: 0, size: 64, root: false });
+        let (_, rows) = replay(&h, &named, Policy::parse("u:idle=64,release_unnamed").unwrap());
+        assert_eq!(rows.last().unwrap().working_set_mib, released.last().unwrap().working_set_mib + 32, "pool 2's run was named");
+    }
+
     #[test]
     fn stream_only_keeps_the_other_pools() {
         let (h, recs) = made_up();
@@ -785,7 +818,7 @@ mod tests {
     #[test]
     fn policies_parse() {
         assert_eq!(
-            Policy::parse("x:idle=64,loading,cut,burst,stream_only,longest=8m,gap=64k,release=16,keep").unwrap(),
+            Policy::parse("x:idle=64,loading,cut,burst,stream_only,longest=8m,gap=64k,release=16,keep,release_unnamed").unwrap(),
             Policy {
                 name: "x".into(),
                 frames: Some(64),
@@ -796,7 +829,8 @@ mod tests {
                 keep_runs: true,
                 longest: Some(8 << 20),
                 gap: 64 << 10,
-                release_after: Some(16)
+                release_after: Some(16),
+                release_unnamed: true
             }
         );
         assert!(Policy::parse("x:bogus").is_err());
