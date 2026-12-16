@@ -2374,7 +2374,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                     std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                     std::collections::hash_map::Entry::Vacant(e) => e
-                        .insert(self.new_window((base + from) as *mut u8, piece, super::pool_trace::BufferKind::Run)?)
+                        .insert(self.new_window(id, from, (base + from) as *mut u8, piece, super::pool_trace::BufferKind::Run)?)
                         .clone(),
                 });
             }
@@ -2400,7 +2400,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(match self.windows.borrow_mut().entry((id, from, piece)) {
                 std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                 std::collections::hash_map::Entry::Vacant(e) => e
-                    .insert(self.new_window((base + from) as *mut u8, piece, super::pool_trace::BufferKind::Window)?)
+                    .insert(self.new_window(id, from, (base + from) as *mut u8, piece, super::pool_trace::BufferKind::Window)?)
                     .clone(),
             });
         }
@@ -2418,7 +2418,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(self.new_window(base as *mut u8, len, super::pool_trace::BufferKind::Pool)?)
+                .insert(self.new_window(id, from, base as *mut u8, len, super::pool_trace::BufferKind::Pool)?)
                 .clone(),
         })
     }
@@ -5666,7 +5666,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let buffer = if gone && n >= have {
                         null.buf.clone()
                     } else if gone {
-                        self.new_window((key.base + from as usize) as *mut u8, size as usize, super::pool_trace::BufferKind::Pair)?
+                        self.new_window(key.pool, from as usize, (key.base + from as usize) as *mut u8, size as usize, super::pool_trace::BufferKind::Pair)?
                     } else {
                         self.pair_buffer(key.pool, key.base, key.len as usize, from as usize, size as usize)?
                     };
@@ -5754,11 +5754,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// A buffer over `len` bytes of a pool's memory at `ptr`, watched: the system layer gives
     /// pool pages back to the system (a hole in the pool's file), and not under a buffer the
     /// GPU may still keep in memory ([`super::give_back`]).
-    /// [`Self::wrap_pool`] as a buffer the host holds (a run's, a window's, a pool's): one a pool
-    /// trace counts (`pool_trace_sink`).
-    fn new_window(&self, ptr: *mut u8, len: usize, kind: super::pool_trace::BufferKind) -> Result<Rc<B::Buffer>, String> {
+    /// [`Self::wrap_pool`] as a buffer the host holds (a run's, a window's, a pool's), at byte `at`
+    /// of pool `pool`: one a pool trace counts (`pool_trace_sink`).
+    fn new_window(&self, pool: usize, at: usize, ptr: *mut u8, len: usize, kind: super::pool_trace::BufferKind) -> Result<Rc<B::Buffer>, String> {
         let buf = Rc::new(self.wrap_pool(ptr, len)?);
-        super::pool_trace_sink::made(super::pool_trace_sink::key_of(&*buf), kind, len as u64);
+        super::pool_trace_sink::made(super::pool_trace_sink::key_of(&*buf), kind, len as u64, (pool, at as u64));
         Ok(buf)
     }
 
@@ -5779,7 +5779,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(match self.windows.borrow_mut().entry((id, from, size)) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(self.new_window((base + from) as *mut u8, size, super::pool_trace::BufferKind::Run)?)
+                .insert(self.new_window(id, from, (base + from) as *mut u8, size, super::pool_trace::BufferKind::Run)?)
                 .clone(),
         })
     }
@@ -7454,7 +7454,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
         buffers.extend(slots.iter().filter_map(PrepSlot::extra_buffer));
-        super::pool_trace_sink::named(buffers.iter().map(|b| super::pool_trace_sink::key_of(*b)));
+        super::pool_trace_sink::named(buffers.iter().map(|b| super::pool_trace_sink::key_of(*b)), || {
+            (self.backend.allocated_bytes(), self.spans.borrow().keys().map(|&(_, size)| size as u64).sum())
+        });
         // `BAREMETAL_POOL_RUNS_IDLE`: what this submission names, for the measure line.
         if super::options::memory_uses() {
             let bytes = super::use_marks::distinct_bytes(&buffers, |b| self.backend.buffer_len(b));

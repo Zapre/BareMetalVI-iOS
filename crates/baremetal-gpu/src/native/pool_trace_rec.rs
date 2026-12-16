@@ -183,11 +183,12 @@ impl<W: Write> Recorder<W> {
         self.put(&Record::Ask { frame, pool: pool as u64, at, size, root });
     }
 
-    /// A buffer over pool memory was made; `key` is the host's for it until it is let go.
-    pub fn made(&mut self, frame: u64, key: usize, kind: BufferKind, bytes: u64) {
+    /// A buffer over pool memory was made at byte `at` of pool `pool`; `key` is the host's for it
+    /// until it is let go. Its id says where it is ([`buffer_id`]).
+    pub fn made(&mut self, frame: u64, key: usize, kind: BufferKind, bytes: u64, (pool, at): (usize, u64)) {
         // An address used again before its buffer's end was seen: that one ended first.
         self.released(frame, key);
-        let id = self.next_id;
+        let id = buffer_id(pool, at, self.next_id);
         self.next_id += 1;
         self.ids.insert(key, (id, kind, bytes));
         self.put(&Record::Buffer { frame, event: BufferEvent::Made, kind, id, bytes });
@@ -210,6 +211,13 @@ impl<W: Write> Recorder<W> {
             self.put(&Record::Buffer { frame, event: BufferEvent::Released, kind, id, bytes });
         }
     }
+}
+
+/// A buffer's id in the trace: its pool in the top 8 bits, the page it starts at in the pool in
+/// the next 24, a count of the buffers made so far in the low 32 (two buffers may start at one
+/// page). With its record's bytes, where it lies: the runs' overlaps are read off the trace.
+pub(crate) fn buffer_id(pool: usize, at: u64, n: u64) -> u64 {
+    ((pool as u64 & 0xFF) << 56) | (((at / PAGE) & 0xFF_FFFF) << 32) | (n & 0xFFFF_FFFF)
 }
 
 #[cfg(test)]
@@ -245,7 +253,7 @@ mod tests {
         r.follow(&inputs(10, 7, &reach, &texture), Some(Vec::new()));
         r.follow(&inputs(11, 7, &reach, &texture), Some(Vec::new()));
         r.follow(&inputs(12, 7, &reach, &texture), Some(vec![(3, 0, PAGE)]));
-        r.made(12, 0xA0, BufferKind::Run, 8 * PAGE);
+        r.made(12, 0xA0, BufferKind::Run, 8 * PAGE, (3, 2 * PAGE));
         r.named(12, [0xA0, 0xB0]);
         r.named(13, [0xA0]);
         r.ask(13, 3, 2 * PAGE, 4096, true);
@@ -255,6 +263,9 @@ mod tests {
         r.released(17, 0xA0);
         let (h, records) = pt::read(&r.into_inner()[..]).unwrap();
         assert_eq!(h, header());
+        // Pool 3, page 2, the first buffer made.
+        const ID: u64 = 3 << 56 | 2 << 32;
+        assert_eq!(buffer_id(3, 2 * PAGE, 0), ID);
         let pool = PoolSeen { id: 3, base: 0x1000_0000, len: 16 * PAGE, paged: false, reach: vec![(0, 8)], alive: None, textures: vec![(4, 2)] };
         assert_eq!(
             records,
@@ -262,12 +273,12 @@ mod tests {
                 Record::Follow { frame: 10, counted: 1, first_bound: 20, generation: 7, mapped: Some(vec![]), pools: vec![pool.clone()] },
                 Record::FollowSame { frame: 11, first_bound: 22 },
                 Record::Follow { frame: 12, counted: 1, first_bound: 24, generation: 7, mapped: Some(vec![(3, 0, PAGE)]), pools: vec![pool] },
-                Record::Buffer { frame: 12, event: BufferEvent::Made, kind: BufferKind::Run, id: 0, bytes: 8 * PAGE },
-                Record::Buffer { frame: 12, event: BufferEvent::FirstUsed, kind: BufferKind::Run, id: 0, bytes: 8 * PAGE },
+                Record::Buffer { frame: 12, event: BufferEvent::Made, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
+                Record::Buffer { frame: 12, event: BufferEvent::FirstUsed, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
                 Record::Ask { frame: 13, pool: 3, at: 2 * PAGE, size: 4096, root: true },
                 Record::Sweep { frame: 16, marks: vec![Mark { pool: 3, page: 2, held: true, wrote: false }] },
                 Record::Frame { frame: 16, sample: Sample::wired(6100) },
-                Record::Buffer { frame: 17, event: BufferEvent::Released, kind: BufferKind::Run, id: 0, bytes: 8 * PAGE },
+                Record::Buffer { frame: 17, event: BufferEvent::Released, kind: BufferKind::Run, id: ID, bytes: 8 * PAGE },
             ]
         );
     }

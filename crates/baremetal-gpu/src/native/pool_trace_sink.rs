@@ -105,9 +105,38 @@ pub(crate) fn sweep(frame: u64, marks: Option<Vec<Mark>>, measure: impl FnOnce()
     let Some(marks) = marks else { return };
     let (metal_allocated, spans) = measure();
     let sample = sample(metal_allocated, spans);
+    sampled_now();
     with(|r| {
         r.sweep(frame, marks);
         r.frame(frame, sample);
+        r.drain();
+    });
+}
+
+/// Milliseconds since the trace's clock started when a frame was last sampled.
+static SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
+
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn sampled_now() {
+    SAMPLED_MS.store(clock_ms(), Relaxed);
+}
+
+/// A frame sample at most once a second besides the sweeps' (the sweeps run only once shaders
+/// look pages up, and the loading climbs before that): written, then the file catches up.
+fn sample_due(measure: impl FnOnce() -> (u64, u64)) {
+    let now = clock_ms();
+    if now.saturating_sub(SAMPLED_MS.load(Relaxed)) < 1000 {
+        return;
+    }
+    SAMPLED_MS.store(now, Relaxed);
+    let (metal_allocated, spans) = measure();
+    let sample = sample(metal_allocated, spans);
+    with(|r| {
+        r.frame(crate::frame::current(), sample);
         r.drain();
     });
 }
@@ -153,17 +182,18 @@ pub(crate) fn key_of<T>(buffer: &T) -> usize {
     std::ptr::from_ref(buffer).cast::<()>() as usize
 }
 
-/// A buffer over pool memory made ([`key_of`]).
-pub(crate) fn made(key: usize, kind: BufferKind, bytes: u64) {
+/// A buffer over pool memory made ([`key_of`]) at byte `at` of pool `pool`.
+pub(crate) fn made(key: usize, kind: BufferKind, bytes: u64, (pool, at): (usize, u64)) {
     if on() {
-        with(|r| r.made(crate::frame::current(), key, kind, bytes));
+        with(|r| r.made(crate::frame::current(), key, kind, bytes, (pool, at)));
     }
 }
 
-/// The buffers a submission names.
-pub(crate) fn named(keys: impl IntoIterator<Item = usize>) {
+/// The buffers a submission names, and a frame sample if one is due (`measure` as for [`sweep`]).
+pub(crate) fn named(keys: impl IntoIterator<Item = usize>, measure: impl FnOnce() -> (u64, u64)) {
     if on() {
         with(|r| r.named(crate::frame::current(), keys));
+        sample_due(measure);
     }
 }
 
