@@ -70,9 +70,13 @@ fn main() {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(default)
         };
+        let lane_on = number("SYNC_BIG_LANE", 0) != 0;
         let mut sent = baremetal_ios::sync::Pushed::default().with_round(
             std::time::Duration::from_millis(number("SYNC_ROUND_MS", 4000)),
         );
+        if lane_on {
+            sent = sent.with_lane();
+        }
         for round in 1..=number("SYNC_PUSH_ROUNDS", 1) {
             match link.push_reports(root, &args[4], &args[5], &mut sent) {
                 Ok((files, bytes)) => {
@@ -81,6 +85,35 @@ fn main() {
                 Err(e) => {
                     eprintln!("push failed: {e}");
                     std::process::exit(1);
+                }
+            }
+        }
+        // SYNC_BIG_LANE=1: then the large files as the app's lane sends them, SYNC_LANE_CALLS
+        // calls at most (until one sends nothing), each SYNC_LANE_SECONDS long on
+        // SYNC_LANE_CONNECTIONS connections.
+        if lane_on {
+            let mut lane = baremetal_ios::sync::Lane::default().with(
+                number("SYNC_LANE_CONNECTIONS", 6) as usize,
+                256 << 10,
+                std::time::Duration::from_secs(number("SYNC_LANE_SECONDS", 20)),
+            );
+            let started = std::time::Instant::now();
+            let mut total = 0u64;
+            for call in 1..=number("SYNC_LANE_CALLS", 1000) {
+                match link.push_big(root, &args[4], &args[5], &mut lane) {
+                    Ok((_, 0)) => break,
+                    Ok((files, bytes)) => {
+                        total += bytes;
+                        let secs = started.elapsed().as_secs_f64();
+                        println!(
+                            "lane (call {call}): {files} files, {bytes} bytes; {total} in {secs:.1} s ({:.1} MB/s)",
+                            total as f64 / 1048576.0 / secs.max(0.001)
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("lane failed: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
         }

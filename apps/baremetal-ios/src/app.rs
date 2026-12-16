@@ -440,8 +440,10 @@ fn start_uploader() {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
         .to_string();
+    start_big_uploader(run.clone());
     let spawned = std::thread::Builder::new().name("uploader".into()).spawn(move || {
-        let mut sent = crate::sync::Pushed::default();
+        // The large files (pool traces) are the lane's: this thread keeps to the logs.
+        let mut sent = crate::sync::Pushed::default().with_lane();
         let mut announced = false;
         loop {
             // A fresh link each round: the address may have been edited.
@@ -466,6 +468,40 @@ fn start_uploader() {
     });
     if let Err(e) = spawned {
         logln!("cannot start the uploader thread: {e}");
+    }
+}
+
+/// Sends the large files of `logs/` (pool traces, up to 512 MiB) on a thread of its own, below the
+/// log uploader, in pieces sized to the link and several at once (`sync::Lane`), so that a trace
+/// does not trickle at one small piece a round and the live log still goes first. A trace a killed
+/// run left goes on at the next launch, into the folder where it began.
+fn start_big_uploader(run: String) {
+    let spawned = std::thread::Builder::new().name("uploader-big".into()).spawn(move || {
+        baremetal_platform::thread::lower_priority();
+        let mut lane = crate::sync::Lane::default();
+        let mut announced = false;
+        loop {
+            let mut pause = 15;
+            if let Some(mut link) = crate::data::link() {
+                // Pieces of up to a megabyte on a slow path: more patience than the log's.
+                link.set_io_timeout(std::time::Duration::from_secs(30));
+                match link.push_big(&crate::data::documents(), crate::data::build_id(), &run, &mut lane) {
+                    Ok((_, 0)) => pause = 5,
+                    Ok((files, bytes)) => {
+                        pause = 1;
+                        if !announced {
+                            announced = true;
+                            logln!("upload: large files (pool traces) go to the PC on several connections: {files} under way, {} KB so far", bytes >> 10);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(pause));
+        }
+    });
+    if let Err(e) = spawned {
+        logln!("cannot start the large-file uploader thread: {e}");
     }
 }
 

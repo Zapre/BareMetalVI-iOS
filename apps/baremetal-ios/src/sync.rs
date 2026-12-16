@@ -75,6 +75,15 @@ const UP_RESUME: u64 = 4 << 20;
 const UP_STILL: Duration = Duration::from_secs(30);
 /// Where the uploads of such files stand, across launches.
 const UPLOADS: &str = ".sync-uploads";
+/// The big-file lane ([`Lane`]): connections at once, the first piece, the least and the most a
+/// piece may be (sized to the link: a piece faster than a quarter of [`LANE_AIM`] doubles the next,
+/// one slower than it halves them), and how long one call sends before it looks again.
+const LANE_CONNECTIONS: usize = 6;
+const LANE_PIECE_FIRST: usize = 256 << 10;
+const LANE_PIECE_MIN: usize = 64 << 10;
+const LANE_PIECE_MAX: usize = 1 << 20;
+const LANE_AIM: Duration = Duration::from_secs(4);
+const LANE_BURST: Duration = Duration::from_secs(20);
 /// The PC's translations, a folder per translator build: only the app's own is fetched.
 const TRANSLATIONS: &str = "translations/";
 
@@ -1180,6 +1189,241 @@ impl Link {
         self.request("POST", &path, Some(&body)).map(|_| ())
     }
 
+    /// The big-file lane's round ([`Lane`]): each large file of `logs/` goes on from where the PC
+    /// has it (into the folder of the launch that began it, as `push_reports` resumes), for up to
+    /// the lane's time per call, then gets its hash once whole and still. Returns files and bytes.
+    pub fn push_big(
+        &mut self,
+        root: &Path,
+        build: &str,
+        run: &str,
+        lane: &mut Lane,
+    ) -> Result<(usize, u64), String> {
+        let uploads_path = root.join(UPLOADS);
+        if !lane.loaded {
+            lane.big = read_uploads(&uploads_path);
+            lane.loaded = true;
+        }
+        let mut found = Vec::new();
+        walk(&root.join("logs"), &mut found);
+        found.sort();
+        let (mut files, mut bytes) = (0usize, 0u64);
+        for path in found {
+            let Some(name) = relative(root, &path) else {
+                continue;
+            };
+            if name.ends_with(".log")
+                || upload_rank(&name) == UpRank::Report
+                || name.ends_with("keys.txt")
+                || name.ends_with("alive.txt")
+            {
+                continue;
+            }
+            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            if len < lane.resume_min && !lane.big.contains_key(&name) {
+                continue;
+            }
+            if lane.seen.insert(name.clone())
+                && lane
+                    .big
+                    .get(&name)
+                    .is_some_and(|b| !(b.sent <= len && tail_check(&path, b.sent) == b.check))
+            {
+                // Not the bytes an earlier launch sent: whole again, in this launch's folder.
+                lane.big.remove(&name);
+                lane.ahead.remove(&name);
+            }
+            let fresh = || Big {
+                run: run.to_owned(),
+                sent: 0,
+                check: String::new(),
+                hashed: 0,
+            };
+            let b = lane.big.entry(name.clone()).or_insert_with(fresh);
+            if len < b.sent {
+                *b = fresh();
+                lane.ahead.remove(&name);
+            }
+            if b.sent < len {
+                let target = b.run.clone();
+                let mut from = b.sent;
+                let mut ahead = lane.ahead.remove(&name).unwrap_or_default();
+                let mut sent =
+                    self.burst(build, &target, &name, &path, from, len, &mut ahead, lane);
+                let lost = from > 0 && matches!(sent, Ok(0));
+                if lost {
+                    // The PC had lost it (its folder was cleared): again from its start, now.
+                    from = 0;
+                    sent = self.burst(build, &target, &name, &path, 0, len, &mut ahead, lane);
+                }
+                lane.ahead.insert(name.clone(), ahead);
+                let to = sent?;
+                let b = lane.big.get_mut(&name).expect("the record made above");
+                if lost {
+                    b.hashed = 0;
+                }
+                if to > from {
+                    files += 1;
+                    bytes += to - from;
+                }
+                b.sent = to;
+                b.check = tail_check(&path, to);
+                save_uploads(&uploads_path, root, &lane.big);
+            }
+            let still = lane.still;
+            if let Some(b) = lane.big.get_mut(&name)
+                && self.send_hash(build, &name, &path, len, b, still)?
+            {
+                save_uploads(&uploads_path, root, &lane.big);
+            }
+        }
+        Ok((files, bytes))
+    }
+
+    /// Sends `[from, len)` of `path` as `name` into `run`'s folder for up to the lane's time per
+    /// call. The piece at `from` goes first, alone and in order: a 409 says the PC has less than
+    /// that (its folder was cleared), and the file goes again from 0. The rest go on several
+    /// connections at once with `gap=1`, skipping the pieces of `ahead`. Returns the new
+    /// contiguous prefix on the PC; pieces past it join `ahead`.
+    #[allow(clippy::too_many_arguments)]
+    fn burst(
+        &mut self,
+        build: &str,
+        run: &str,
+        name: &str,
+        path: &Path,
+        from: u64,
+        len: u64,
+        ahead: &mut Vec<(u64, u64)>,
+        lane: &mut Lane,
+    ) -> Result<u64, String> {
+        let deadline = Instant::now() + lane.burst;
+        let url = |at: u64, gap: bool| {
+            format!(
+                "/v1/upload?build={build}&run={run}&name={}&o={at}{}",
+                percent(name),
+                if gap { "&gap=1" } else { "" }
+            )
+        };
+        let mut prefix = from;
+        // In order: the first piece always, all of them on a PC that takes no gaps.
+        loop {
+            let n = (lane.piece as u64).min(len - prefix);
+            let started = Instant::now();
+            match self.request(
+                "POST",
+                &url(prefix, false),
+                Some(&read_at(path, prefix, n)?),
+            ) {
+                Ok(_) => {}
+                Err(e) if e == "stale" => {
+                    ahead.clear();
+                    return Ok(0);
+                }
+                Err(e) => {
+                    lane.piece = (lane.piece / 2).max(LANE_PIECE_MIN);
+                    return Err(e);
+                }
+            }
+            lane.piece = sized(lane.piece, started.elapsed());
+            prefix = advance(prefix + n, ahead);
+            if lane.gaps || prefix >= len || Instant::now() >= deadline {
+                break;
+            }
+        }
+        if prefix >= len || !lane.gaps || Instant::now() >= deadline {
+            return Ok(prefix);
+        }
+        // The rest: the stretches `ahead` does not cover, in pieces, several at once.
+        let piece = lane.piece as u64;
+        let mut work = std::collections::VecDeque::new();
+        let mut chop = |mut a: u64, b: u64| {
+            while a < b {
+                let n = piece.min(b - a);
+                work.push_back((a, n));
+                a += n;
+            }
+        };
+        let mut cursor = prefix;
+        for &(start, end) in ahead.iter() {
+            if start > cursor {
+                chop(cursor, start);
+            }
+            cursor = cursor.max(end);
+        }
+        chop(cursor, len);
+        struct Shared {
+            work: std::collections::VecDeque<(u64, u64)>,
+            done: Vec<(u64, u64)>,
+            failures: usize,
+            refused: bool,
+            slowest: Duration,
+        }
+        let workers = lane.connections.min(work.len()).max(1);
+        let shared = std::sync::Mutex::new(Shared {
+            work,
+            done: Vec::new(),
+            failures: 0,
+            refused: false,
+            slowest: Duration::ZERO,
+        });
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let mut link = self.fork();
+                let (shared, url) = (&shared, &url);
+                s.spawn(move || {
+                    let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let next = {
+                            let mut g = lock();
+                            if g.refused || g.failures > 2 * workers {
+                                None
+                            } else {
+                                g.work.pop_front()
+                            }
+                        };
+                        let Some((at, n)) = next else {
+                            break;
+                        };
+                        let started = Instant::now();
+                        let sent = read_at(path, at, n)
+                            .and_then(|bytes| link.request("POST", &url(at, true), Some(&bytes)));
+                        let mut g = lock();
+                        match sent {
+                            Ok(_) => {
+                                g.done.push((at, at + n));
+                                g.slowest = g.slowest.max(started.elapsed());
+                            }
+                            Err(e) if e == "stale" => {
+                                // No gaps on this PC.
+                                g.refused = true;
+                                g.work.push_front((at, n));
+                            }
+                            Err(_) => {
+                                g.failures += 1;
+                                g.work.push_back((at, n));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let shared = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+        ahead.extend(shared.done);
+        if shared.refused {
+            lane.gaps = false;
+        }
+        lane.piece = if shared.failures > 0 {
+            (lane.piece / 2).max(LANE_PIECE_MIN)
+        } else {
+            sized(lane.piece, shared.slowest)
+        };
+        Ok(advance(prefix, ahead))
+    }
+
     /// Sends `<name>.sha256` (`sha256 <hex>  size <bytes>`) beside a large file that went whole
     /// and has not changed for a while, into the folder that holds it, once per length. Returns
     /// whether it went.
@@ -1189,12 +1433,9 @@ impl Link {
         name: &str,
         path: &Path,
         len: u64,
-        pushed: &mut Pushed,
+        b: &mut Big,
+        still: Duration,
     ) -> Result<bool, String> {
-        let still = pushed.still;
-        let Some(b) = pushed.big.get_mut(name) else {
-            return Ok(false);
-        };
         if b.hashed == len || b.sent != len {
             return Ok(false);
         }
@@ -1259,6 +1500,7 @@ impl Link {
             pushed.loaded = true;
         }
         let mut big_changed = false;
+        let still = pushed.still;
         let mut found = Vec::new();
         walk(&root.join("logs"), &mut found);
         // The seeds file, and the packed-data reader's list of what the packs lacked (a line per
@@ -1306,6 +1548,10 @@ impl Link {
             let first = !pushed.files.contains_key(&name);
             let big =
                 !is_log && !report && (len >= pushed.resume_min || pushed.big.contains_key(&name));
+            if big && pushed.lane {
+                // The lane sends it (`push_big`).
+                continue;
+            }
             let mut state = pushed.files.get(&name).copied().unwrap_or_else(|| {
                 let base = if is_log && len > UP_KEEP {
                     line_start(&path, len - UP_KEEP)
@@ -1349,7 +1595,10 @@ impl Link {
                 _ => run.to_owned(),
             };
             if len == state.sent {
-                if big && self.send_hash(build, &name, &path, len, pushed)? {
+                if big
+                    && let Some(b) = pushed.big.get_mut(&name)
+                    && self.send_hash(build, &name, &path, len, b, still)?
+                {
                     big_changed = true;
                 }
                 continue;
@@ -1424,7 +1673,7 @@ impl Link {
                 b.check = tail_check(&path, to);
                 big_changed = true;
                 if to >= len {
-                    self.send_hash(build, &name, &path, len, pushed)?;
+                    self.send_hash(build, &name, &path, len, b, still)?;
                 }
             }
             pushed.files.insert(name, state);
@@ -1518,6 +1767,8 @@ pub struct Pushed {
     loaded: bool,
     resume_min: u64,
     still: Duration,
+    /// The big files go by the lane (`Link::push_big`): `push_reports` leaves them alone.
+    lane: bool,
 }
 
 impl Default for Pushed {
@@ -1530,6 +1781,7 @@ impl Default for Pushed {
             loaded: false,
             resume_min: UP_RESUME,
             still: UP_STILL,
+            lane: false,
         }
     }
 }
@@ -1548,6 +1800,107 @@ impl Pushed {
         self.still = still;
         self
     }
+
+    /// The big files are the lane's (`Link::push_big`, on a thread of its own).
+    pub fn with_lane(mut self) -> Self {
+        self.lane = true;
+        self
+    }
+}
+
+/// The big-file lane: the files of `logs/` that are resumed across launches ([`UP_RESUME`]; a
+/// pool trace, up to 512 MiB), sent by `Link::push_big` on a thread of its own, in pieces sized to
+/// the link, several at once (`gap=1`: a piece may land past the PC's end of the file). The log
+/// uploader (`push_reports` with `Pushed::with_lane`) leaves them alone, so the live log still goes
+/// first. A PC that does not take `gap` gets the pieces one at a time, in order.
+pub struct Lane {
+    big: HashMap<String, Big>,
+    loaded: bool,
+    seen: std::collections::HashSet<String>,
+    /// Pieces past a file's contiguous prefix that went in this launch: `[start, end)`.
+    ahead: HashMap<String, Vec<(u64, u64)>>,
+    piece: usize,
+    connections: usize,
+    /// Whether the PC takes `gap`; false once it refused it.
+    gaps: bool,
+    resume_min: u64,
+    still: Duration,
+    burst: Duration,
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self {
+            big: HashMap::new(),
+            loaded: false,
+            seen: std::collections::HashSet::new(),
+            ahead: HashMap::new(),
+            piece: LANE_PIECE_FIRST,
+            connections: LANE_CONNECTIONS,
+            gaps: true,
+            resume_min: UP_RESUME,
+            still: UP_STILL,
+            burst: LANE_BURST,
+        }
+    }
+}
+
+impl Lane {
+    /// With another number of connections, first piece and time per call (tests, `sync_cli`).
+    pub fn with(mut self, connections: usize, piece: usize, burst: Duration) -> Self {
+        self.connections = connections.max(1);
+        self.piece = piece.clamp(1, LANE_PIECE_MAX);
+        self.burst = burst;
+        self
+    }
+
+    /// As [`Pushed::with_resume`].
+    pub fn with_resume(mut self, min: u64, still: Duration) -> Self {
+        self.resume_min = min;
+        self.still = still;
+        self
+    }
+}
+
+/// The new contiguous prefix: `prefix` moved past the pieces of `ahead` that join it; those left
+/// in `ahead` are the ones still past it.
+fn advance(mut prefix: u64, ahead: &mut Vec<(u64, u64)>) -> u64 {
+    ahead.sort_unstable();
+    let mut past = Vec::new();
+    for &(start, end) in ahead.iter() {
+        if start <= prefix {
+            prefix = prefix.max(end);
+        } else {
+            past.push((start, end));
+        }
+    }
+    past.retain(|&(_, end)| end > prefix);
+    *ahead = past;
+    prefix
+}
+
+/// The next piece size after a piece took `took`.
+fn sized(piece: usize, took: Duration) -> usize {
+    if took < LANE_AIM / 4 {
+        (piece * 2).min(LANE_PIECE_MAX)
+    } else if took > LANE_AIM {
+        (piece / 2).max(LANE_PIECE_MIN)
+    } else {
+        piece
+    }
+}
+
+/// `n` bytes of `path` from `at`.
+fn read_at(path: &Path, at: u64, n: u64) -> Result<Vec<u8>, String> {
+    use std::io::Seek;
+    let mut bytes = vec![0u8; n as usize];
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(std::io::SeekFrom::Start(at))?;
+            f.read_exact(&mut bytes)
+        })
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(bytes)
 }
 
 /// Where a large file's upload stands: the launch whose folder on the PC holds it, the bytes sent,
@@ -1946,6 +2299,11 @@ third
         pad: AtomicU64,
         /// What uploads left, by `<run>/<name>`, written as the server writes them.
         stored: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+        /// An old server: `gap=1` is not known, a piece past the end is refused.
+        no_gaps: AtomicBool,
+        /// Uploads under way at once, and the most there were.
+        in_flight: AtomicU64,
+        most_in_flight: AtomicU64,
     }
 
     fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
@@ -1962,6 +2320,9 @@ third
             uploads: std::sync::Mutex::new(Vec::new()),
             pad: AtomicU64::new(0),
             stored: std::sync::Mutex::new(HashMap::new()),
+            no_gaps: AtomicBool::new(false),
+            in_flight: AtomicU64::new(0),
+            most_in_flight: AtomicU64::new(0),
         });
         let served = Arc::clone(&pc);
         std::thread::spawn(move || {
@@ -2056,17 +2417,30 @@ third
                         )
                         .unwrap();
                     let key = format!("{}/{}", field("run="), field("name="));
+                    let gap = query.split('&').any(|f| f == "gap=1") && !self.no_gaps.load(SeqCst);
+                    // Held a moment, so that pieces sent at once overlap here.
+                    let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+                    self.most_in_flight.fetch_max(now, SeqCst);
+                    std::thread::sleep(Duration::from_millis(2));
+                    self.in_flight.fetch_sub(1, SeqCst);
                     let mut stored = self.stored.lock().unwrap();
                     let file = stored.entry(key).or_default();
-                    if offset > file.len() {
+                    if offset > file.len() && !gap {
                         // A gap: as the server, 409, and the app starts the file again.
                         drop(stored);
                         let _ =
                             stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
                         continue;
                     }
-                    file.truncate(offset);
-                    file.extend_from_slice(&plain);
+                    if gap {
+                        if file.len() < offset + plain.len() {
+                            file.resize(offset + plain.len(), 0);
+                        }
+                        file[offset..offset + plain.len()].copy_from_slice(&plain);
+                    } else {
+                        file.truncate(offset);
+                        file.extend_from_slice(&plain);
+                    }
                     drop(stored);
                     self.uploads.lock().unwrap().push((
                         field("name=").to_owned(),
@@ -2596,5 +2970,115 @@ third
         assert_eq!(records.lines().count(), 1, "{records}");
         assert!(records.ends_with("\tlogs/pool-1.bmpt\n"), "{records}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Runs the lane until a call sends nothing more (a test's whole upload).
+    fn lane_until_done(link: &mut Link, root: &Path, run: &str, lane: &mut Lane) {
+        for _ in 0..200 {
+            if link.push_big(root, "b", run, lane).unwrap().1 == 0 {
+                return;
+            }
+        }
+        panic!("the lane did not finish");
+    }
+
+    #[test]
+    fn the_lane_sends_a_big_file_on_several_connections_and_the_log_goes_alone() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("lane");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let trace = logs.join("pool-1.bmpt");
+        std::fs::write(&trace, data(11, (3 << 20) + 123)).unwrap();
+        std::fs::write(logs.join("baremetal.log"), b"a line\n").unwrap();
+        let stored = |key: &str| pc.stored.lock().unwrap().get(key).cloned();
+        // The log uploader in lane mode sends the log and leaves the trace alone.
+        let mut pushed = Pushed::default()
+            .with_round(Duration::ZERO)
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_lane();
+        let mut link = pc.link();
+        link.push_reports(&root, "b", "1", &mut pushed).unwrap();
+        assert_eq!(stored("1/logs/baremetal.log").unwrap(), b"a line\n");
+        assert_eq!(stored("1/logs/pool-1.bmpt"), None);
+        // The lane sends it, pieces several at once, and its hash.
+        let mut lane = Lane::default()
+            .with(4, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO);
+        lane_until_done(&mut link, &root, "1", &mut lane);
+        let whole = std::fs::read(&trace).unwrap();
+        assert_eq!(stored("1/logs/pool-1.bmpt").unwrap(), whole);
+        let sum = format!("sha256 {}  size {}\n", hex(&sha256(&[&whole])), whole.len());
+        assert_eq!(stored("1/logs/pool-1.bmpt.sha256").unwrap(), sum.as_bytes());
+        assert!(
+            pc.most_in_flight.load(SeqCst) > 1,
+            "pieces went one at a time"
+        );
+        // A relaunch with the trace grown: it goes on in launch 1's folder, from where it was.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&trace)
+            .unwrap();
+        f.write_all(&data(12, 700_000)).unwrap();
+        drop(f);
+        let before = pc.uploads.lock().unwrap().len();
+        let mut again = Lane::default()
+            .with(4, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO);
+        lane_until_done(&mut link, &root, "2", &mut again);
+        let whole = std::fs::read(&trace).unwrap();
+        assert_eq!(stored("1/logs/pool-1.bmpt").unwrap(), whole);
+        assert_eq!(stored("2/logs/pool-1.bmpt"), None);
+        let resent = pc.uploads.lock().unwrap()[before..]
+            .iter()
+            .filter(|u| u.0 == "logs/pool-1.bmpt" && u.1 < ((3 << 20) + 123) as u64)
+            .count();
+        assert_eq!(resent, 0, "nothing of what the PC had went again");
+        let sum = format!("sha256 {}  size {}\n", hex(&sha256(&[&whole])), whole.len());
+        assert_eq!(stored("1/logs/pool-1.bmpt.sha256").unwrap(), sum.as_bytes());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_lane_goes_one_piece_at_a_time_to_an_old_server_and_restarts_a_lost_file() {
+        let pc = pc(Vec::new(), 0);
+        pc.no_gaps.store(true, SeqCst);
+        let root = folder("lane-old");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let trace = logs.join("pool-2.bmpt");
+        std::fs::write(&trace, data(13, (2 << 20) + 77)).unwrap();
+        let stored = |key: &str| pc.stored.lock().unwrap().get(key).cloned();
+        let mut link = pc.link();
+        let mut lane = Lane::default()
+            .with(4, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO);
+        lane_until_done(&mut link, &root, "1", &mut lane);
+        let whole = std::fs::read(&trace).unwrap();
+        assert_eq!(stored("1/logs/pool-2.bmpt").unwrap(), whole);
+        // The PC loses its copy (its folder was cleared); the trace grows: whole again, from 0.
+        pc.stored.lock().unwrap().clear();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&trace)
+            .unwrap();
+        f.write_all(&data(14, 300_000)).unwrap();
+        drop(f);
+        lane_until_done(&mut link, &root, "1", &mut lane);
+        let whole = std::fs::read(&trace).unwrap();
+        assert_eq!(stored("1/logs/pool-2.bmpt").unwrap(), whole);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pieces_past_the_prefix_join_it_when_the_gap_fills() {
+        let mut ahead = vec![(300, 400), (100, 200), (500, 600)];
+        assert_eq!(advance(0, &mut ahead), 0);
+        assert_eq!(ahead, [(100, 200), (300, 400), (500, 600)]);
+        assert_eq!(advance(100, &mut ahead), 200);
+        assert_eq!(ahead, [(300, 400), (500, 600)]);
+        assert_eq!(advance(300, &mut ahead), 400);
+        assert_eq!(advance(500, &mut ahead), 600);
+        assert!(ahead.is_empty());
     }
 }

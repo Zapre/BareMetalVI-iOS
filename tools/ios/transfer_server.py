@@ -29,6 +29,8 @@ Protocol (version 1), all over HTTP/1.1:
   GET  /v1/pack?i=<line>,<line>,...&m=<manifest id>   -> several small files in one answer: for each, a
                                              4-byte little-endian length, then its bytes (at most 8 MiB in all)
   POST /v1/upload?build=<id>&run=<id>&name=<path>&o=<offset>     -> "ok <size now>"
+       (&gap=1: the bytes may land past the file's end, which is then filled with zeros, and nothing
+       after them is cut off; the phone sends a large file's pieces so, several at once)
   GET  /v1/range?a=<archive>&o=<offset>&n=<length>   -> those bytes of one of the title's ORIGINAL
                                              files (only with --originals DIR; see below)
   GET  /v1/hello?quiet=1                   -> as hello, without a line here (keeps a connection warm)
@@ -462,16 +464,22 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
                 return self.reply(400)
             if not SAFE_ID.match(build) or not SAFE_ID.match(run) or not safe_relative(name) or offset < 0:
                 return self.reply(400)
+            gap = q.get("gap") == "1"
             target = uploads / build / run / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            with open(target, "r+b" if target.exists() else "w+b") as f:
-                f.seek(0, 2)
-                if offset > f.tell():
+            # Opened without truncating: pieces of one file may arrive on several connections at once.
+            fd = os.open(target, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
+            with os.fdopen(fd, "r+b") as f:
+                end = f.seek(0, 2)
+                if offset > end and not gap:
                     return self.reply(409)  # a gap: the app starts this file again from 0
                 f.seek(offset)
                 f.write(plain)
-                f.truncate()
-                size = f.tell()
+                if gap:
+                    size = f.seek(0, 2)
+                else:
+                    f.truncate()
+                    size = f.tell()
             if offset == 0 and not name.endswith(".tail"):  # a tail file is replaced every few seconds
                 print(f"{time.strftime('%H:%M:%S')} receiving {build}/{run}/{name}")
             self.reply(200, f"ok {size}".encode())
