@@ -415,6 +415,11 @@ impl Regions {
         c
     }
 
+    /// How many runs of its own pool `pool` has (those [`Self::find`] finds).
+    pub fn runs_in(&self, pool: usize) -> usize {
+        self.pools.get(&pool).map_or(0, |p| p.main.len())
+    }
+
     /// Bytes of pool `pool`'s runs (its own, not those made over them for a named range).
     pub fn pool_bytes(&self, pool: usize) -> u64 {
         self.pools.get(&pool).map_or(0, |p| p.main.iter().map(|r| r.1).sum())

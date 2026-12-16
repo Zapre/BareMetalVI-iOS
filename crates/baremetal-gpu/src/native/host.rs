@@ -385,6 +385,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     texture_pages_cut: Cell<u64>,
     /// `BAREMETAL_POOL_RUNS_IDLE`: the marks of the pages shaders reach (`super::use_marks`).
     use_marks: RefCell<super::use_marks::State<B>>,
+    /// `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately get no run (`runs_idle`).
+    runs_idle: RefCell<super::runs_idle::RunsIdle>,
     /// `BAREMETAL_POOL_PAGES_KEEP=1`: runs are never dropped.
     keep_runs: bool,
     /// `BAREMETAL_POOL_PAGES_SHOW=mapped`: a page the GPU can reach has a view whether or not
@@ -995,6 +997,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             live,
             marked: RefCell::default(),
             idling: RefCell::default(),
+            runs_idle: RefCell::new(super::runs_idle::RunsIdle::from_switch(regions.is_some())),
             regions,
             gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on())),
             page_view: RefCell::default(),
@@ -5354,7 +5357,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && !self.keep_runs;
         {
             let mut runs = regions.borrow_mut();
-            for &(pool, _, len) in &pools {
+            // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately are not shown.
+            let mut idle = self.runs_idle.borrow_mut();
+            idle.begin(frame, counted, &pools);
+            for &(pool, base, len) in &pools {
                 let reach = view.reach.get(&pool).map_or(&[][..], Vec::as_slice);
                 // By mapping: what the title mapped for the GPU has its view at once. By data: only
                 // in a chunk the scan found written, which it looks for every 200 ms; a shader
@@ -5367,15 +5373,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))
                         && !texture(page)
                 };
+                let keeper = idle.pool((pool, base, len), reach, alive.map(Vec::as_slice), &shown, frame);
+                let kept = |page: u64| shown(page) && keeper.keeps(page);
                 if recut {
                     gone.extend(runs.recut(pool, &texture, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
                 }
+                let own = runs.runs_in(pool);
                 // `BAREMETAL_POOL_PAGES_KEEP=1`: no run goes, so no pair or buffer of one does.
-                if !self.keep_runs {
-                    gone.extend(runs.collect(pool, &shown, frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
-                }
+                let went = if self.keep_runs { Vec::new() } else { runs.collect(pool, &kept, frame) };
+                let own = own - runs.runs_in(pool);
                 let longest = if view.paged.contains(&pool) { super::regions::LONGEST_PAGED } else { super::regions::LONGEST };
-                runs.cover(pool, len, longest, &shown);
+                runs.cover(pool, len, longest, &kept);
+                idle.followed(pool, &went[..own], &shown, &|at| runs.find(pool, at));
+                gone.extend(went.into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
             }
         }
         if !gone.is_empty() {
@@ -5417,6 +5427,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // with `BAREMETAL_POOL_TEXTURE_PAGES=1`, the title's count of the pages only sampled
         // textures lie on: a new count makes the table again, which cuts the runs first.
         let counted = if super::texture_pages::on() { self.texture_pages_counted.get() << 52 } else { 0 };
+        // With `BAREMETAL_POOL_RUNS_IDLE=<frames>`, a page asked back or the time to look again.
+        let counted = counted.wrapping_add(self.runs_idle.borrow().stamp() << 24);
         self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (super::give_back::pager_views().0 << 40)).wrapping_add(counted).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
     }
 
@@ -5431,6 +5443,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[allow(clippy::too_many_arguments)]
     fn run_for(&self, regions: &RefCell<super::regions::Regions>, id: usize, base: usize, len: u64, at: u64, size: u64, root: bool) -> (u64, u64) {
         if let Some(run) = regions.borrow().held(id, at, size) {
+            self.runs_idle.borrow_mut().asked(id, at, crate::frame::current());
             return run;
         }
         let frame = crate::frame::current();
@@ -5438,8 +5451,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if newly || self.runs_fresh.get() != frame {
             self.follow_runs();
         }
-        let mut runs = regions.borrow_mut();
-        if root { runs.reach(id, len, at, size, frame) } else { runs.hold(id, len, at, size, frame) }
+        let run = if root { regions.borrow_mut().reach(id, len, at, size, frame) } else { regions.borrow_mut().hold(id, len, at, size, frame) };
+        self.runs_idle.borrow_mut().asked(id, at, frame);
+        run
     }
 
     /// [`Self::memory_table`] where a view is over a run of pages: the table of the runs
@@ -5452,7 +5466,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let words = {
             let mut c = self.contract.borrow_mut();
             let runs = self.regions.as_ref().expect("views by page").borrow();
-            addr::build_regions(&view.for_gpu, &mut c.pairs, heap.count as u32, &|pool, at| runs.find(pool, at))
+            // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: a lookup into a page no run holds marks the page.
+            let keep_blocks = self.runs_idle.borrow().on();
+            addr::build_regions_keeping(&view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks, &|pool, at| runs.find(pool, at))
         };
         let stamp = before ^ self.runs_stamp();
         if super::options::memory_uses() {
@@ -5551,6 +5567,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let stream = baremetal_core::pool_runs::stream_pool();
         let runs = self.regions.as_ref().map(|r| r.borrow());
         let state = &mut *m;
+        // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: the marks keep pages, and bring back idle ones.
+        let mut idle = self.runs_idle.borrow_mut();
         for entry in marked {
             let Some(address) = um::address_of(entry, &state.regions) else { continue };
             let Some((pool, ptr)) = self.memory.resolve(address, 1) else {
@@ -5561,8 +5579,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let run = runs.as_ref().and_then(|r| r.find(pool.id, at)).map(|(from, len)| ((pool.id, from), len));
             let in_stream = stream.is_some_and(|s| s.pool == pool.id);
             state.seen.note(address, run, in_stream, frame);
+            idle.marked(pool.id, at, run.is_some(), frame);
         }
+        idle.swept(frame);
         if frame >= state.last_line + um::LINE_FRAMES {
+            idle.say(frame);
             state.last_line = frame;
             let census = runs.as_ref().map(|r| r.census());
             let all = census.map_or((0, 0), |c| (c.runs as usize, c.bytes));

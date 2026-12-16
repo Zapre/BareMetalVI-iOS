@@ -1,0 +1,644 @@
+//! `BAREMETAL_POOL_RUNS_IDLE=<frames>` (phase 2 of the pool views, step 3): with views over runs of
+//! pages (`BAREMETAL_POOL_PAIRS=pages`) a page that no page-table lookup marked (`use_marks`) for
+//! that many frames is not shown, so a run all of whose pages are idle goes as a run whose pages
+//! the GPU can no longer reach goes (`NativeHost::follow_runs`): its pair once the work that may
+//! name it has finished, its buffer with the last thing that names it (with
+//! `BAREMETAL_POOL_RELEASE_GONE_RUNS`, through `gone_runs`).
+//!
+//! * Grace: a page is idle only `frames` frames after it was first seen shown (the GPU can reach it
+//!   and it would have a run), so nothing goes at boot or right after the title maps a page; a page
+//!   that stops being shown starts again when it comes back.
+//! * Back: the page table keeps the level-2 block of every 256 MiB region the title mapped for the
+//!   GPU (`addr::build_regions_keeping`), so a lookup into a page no run holds still stores its
+//!   mark at an entry that names the page. A sweep that finds an idle page marked with no run over it
+//!   makes the runs be followed again ([`RunsIdle::stamp`]); the page, and those of its MiB, are
+//!   shown again and get runs as new pages do (`Regions::cover`, and a buffer through `wrap_pool`,
+//!   never the old one). Until then lookups there read zeros: some frames after a camera cut.
+//! * A range a command names (`NativeHost::run_for`: buffer views mirrored into heap entries,
+//!   vertex, index and indirect buffers, root views) counts as a mark of its first page: those
+//!   accesses are not marked by lookups. Runs made for such a range, and those made over them, keep
+//!   their own aging besides (`Regions::collect`).
+//! * The runs are followed again at the latest every `frames / 4` frames, so that drops happen where
+//!   nothing else makes the page table again.
+//!
+//! shortcut: a run goes only when all its pages are idle; one page in use keeps the whole run.
+//! shortcut: a page that stops being shown and comes back between two looks (two mapping changes
+//! with no page table made between them) keeps its grace start.
+//! shortcut: a heap entry the title wrote over a run that went keeps naming the run's buffer, which
+//! then stays (reading the pool as it is) until `BAREMETAL_POOL_RELEASE_GONE_RUNS` nulls the entry;
+//! one a shader reads at an index it computes, which no table names, then reads zeros until it is
+//! mirrored again (`gone_runs`).
+
+use super::regions::{PAGE, bit};
+use std::collections::HashMap;
+
+/// A page not shown at the last look ([`Pool::first`]).
+const NEVER: u64 = u64::MAX;
+/// The fewest frames a page may go unmarked: a sweep reads the marks every
+/// [`super::use_marks::SWEEP_FRAMES`] frames, a mark stored while it reads is seen at the next, and
+/// work runs a frame or more after it was recorded, so a page used every frame may look unmarked
+/// for about two sweeps.
+pub(crate) const LEAST: u64 = 4 * super::use_marks::SWEEP_FRAMES;
+/// The most frames between two looks at the runs, at the fewest frames.
+const LOOK_EVERY: u64 = 8;
+/// Pages that come back together: those of the page's MiB (as long as a run of a paged pool,
+/// `regions::LONGEST_PAGED`). The pages of a pool a pager hands out are not in the order they are
+/// used, and runs made of single pages would take a view pair each.
+const TOGETHER: u64 = (1 << 20) / PAGE;
+
+/// What is known of the pages of one pool.
+struct Pool {
+    base: usize,
+    len: u64,
+    /// Per page, the frame since which it has been shown ([`NEVER`]: not shown at the last look).
+    first: Vec<u64>,
+    /// Per page, the last frame a sweep found it marked or a command named it (0: never).
+    last: Vec<u64>,
+    /// A bit per page: shown at the last look.
+    shown: Vec<u64>,
+    /// What decided which pages were shown at the last look: the pages the GPU could reach (a bit
+    /// per page), the chunks that held data (`None`: all), the title's count of texture pages; and
+    /// whether there was a look.
+    reach: Vec<u64>,
+    alive: Option<Vec<u64>>,
+    counted: u64,
+    looked: bool,
+}
+
+impl Pool {
+    fn new(base: usize, len: u64) -> Pool {
+        let pages = len.div_ceil(PAGE) as usize;
+        let words = pages.div_ceil(64);
+        Pool {
+            base,
+            len,
+            first: vec![NEVER; pages],
+            last: vec![0; pages],
+            shown: vec![0; words],
+            reach: vec![0; words],
+            alive: None,
+            counted: 0,
+            looked: false,
+        }
+    }
+
+    /// Whether page `page`, shown since a frame, has gone `frames` frames unmarked at `frame`.
+    fn idle(&self, page: u64, frame: u64, frames: u64) -> bool {
+        let i = page as usize;
+        match self.first.get(i) {
+            Some(&first) if first != NEVER => {
+                frame > first.max(self.last[i]).saturating_add(frames)
+            }
+            _ => false,
+        }
+    }
+
+    /// Notes which pages `shown` says are shown in frame `frame` (only pages `reach` has can be): a
+    /// page shown anew starts its grace, one not shown loses it. Unless `whole`, only the pages of
+    /// words of `reach` that changed since the last look are asked about.
+    fn look(&mut self, reach: &[u64], whole: bool, shown: &dyn Fn(u64) -> bool, frame: u64) {
+        let pages = self.first.len() as u64;
+        for w in 0..self.shown.len() {
+            let r = reach.get(w).copied().unwrap_or(0);
+            if !whole && r == self.reach[w] {
+                continue;
+            }
+            self.reach[w] = r;
+            let (mut now, mut of) = (0u64, r);
+            while of != 0 {
+                let b = of.trailing_zeros();
+                of &= of - 1;
+                let page = w as u64 * 64 + u64::from(b);
+                if page < pages && shown(page) {
+                    now |= 1 << b;
+                }
+            }
+            let mut changed = now ^ self.shown[w];
+            while changed != 0 {
+                let b = changed.trailing_zeros();
+                changed &= changed - 1;
+                self.first[w * 64 + b as usize] = if now >> b & 1 != 0 { frame } else { NEVER };
+            }
+            self.shown[w] = now;
+        }
+    }
+}
+
+/// What went and came back since the last line.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Counts {
+    dropped: u64,
+    dropped_bytes: u64,
+    back: u64,
+    back_bytes: u64,
+    pages: u64,
+}
+
+/// The pages' marks and grace, and when the runs are to be followed again.
+pub(crate) struct RunsIdle {
+    /// Frames a page may go unmarked; 0: off (`off` and `measure` change nothing).
+    frames: u64,
+    pools: HashMap<usize, Pool>,
+    /// Bumped when the runs are to be followed again ([`Self::stamp`]).
+    stamp: u64,
+    /// The frame the runs were last followed.
+    looked: u64,
+    /// The title's count of texture pages, as the runs were last followed with.
+    counted: u64,
+    /// Pages a sweep found marked while idle with no run over them, by pool, until the runs follow.
+    back: Vec<(usize, u64)>,
+    counts: Counts,
+}
+
+/// Whether pages of one pool may be shown, for [`super::regions::Regions::collect`] and `cover`.
+pub(crate) struct Keeper<'a> {
+    pages: Option<&'a Pool>,
+    frame: u64,
+    frames: u64,
+}
+
+impl Keeper<'_> {
+    /// Whether page `page` is not idle (always, with the switch off).
+    pub fn keeps(&self, page: u64) -> bool {
+        self.pages
+            .is_none_or(|p| !p.idle(page, self.frame, self.frames))
+    }
+}
+
+impl RunsIdle {
+    /// `frames`: what the switch asked for ([`baremetal_core::pool_runs::RunsIdle::drop_after`]),
+    /// fewer than [`LEAST`] taken as that.
+    pub fn new(frames: Option<u32>) -> RunsIdle {
+        RunsIdle {
+            frames: frames.map_or(0, |f| u64::from(f).max(LEAST)),
+            pools: HashMap::new(),
+            stamp: 0,
+            looked: 0,
+            counted: 0,
+            back: Vec::new(),
+            counts: Counts::default(),
+        }
+    }
+
+    /// From the switch, where views are over runs of pages (`pages`); off elsewhere.
+    pub fn from_switch(pages: bool) -> RunsIdle {
+        let frames = baremetal_core::pool_runs::asked()
+            .ok()
+            .and_then(|r| r.drop_after());
+        RunsIdle::new(frames.filter(|_| pages))
+    }
+
+    pub fn on(&self) -> bool {
+        self.frames != 0
+    }
+
+    /// The part of the runs' stamp (`NativeHost::runs_stamp`) this adds: it only grows, and only
+    /// with the switch on.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// Frames between two looks at the runs at the most.
+    fn look_every(&self) -> u64 {
+        (self.frames / 4).max(LOOK_EVERY)
+    }
+
+    /// The runs are followed in frame `frame`, with the title's count of texture pages at `counted`
+    /// (`BAREMETAL_POOL_TEXTURE_PAGES`), over `pools`, the pools there are, `(id, base, length)`.
+    /// What is known of other pools goes.
+    pub fn begin(&mut self, frame: u64, counted: u64, pools: &[(usize, usize, u64)]) {
+        if !self.on() {
+            return;
+        }
+        self.looked = frame;
+        self.counted = counted;
+        self.pools.retain(|id, p| {
+            pools
+                .iter()
+                .any(|&(i, base, len)| i == *id && base == p.base && len == p.len)
+        });
+        let known = &self.pools;
+        self.back.retain(|(pool, _)| known.contains_key(pool));
+    }
+
+    /// Pool `(id, base, length)` is followed: its pages are looked at where what decides which are
+    /// shown changed (`reach`, a bit per page the GPU can reach; `alive`, a bit per chunk that holds
+    /// data, `None` for all; `shown`, the pages that would have a run, all of that and the texture
+    /// pages taken into account), and the keeper says which may be shown in frame `frame`.
+    pub fn pool(
+        &mut self,
+        (pool, base, len): (usize, usize, u64),
+        reach: &[u64],
+        alive: Option<&[u64]>,
+        shown: &dyn Fn(u64) -> bool,
+        frame: u64,
+    ) -> Keeper<'_> {
+        if !self.on() {
+            return Keeper {
+                pages: None,
+                frame,
+                frames: 0,
+            };
+        }
+        let p = self
+            .pools
+            .entry(pool)
+            .or_insert_with(|| Pool::new(base, len));
+        // A change of the chunks or the texture pages may change any page; else only where the
+        // pages the GPU can reach changed.
+        let whole = !p.looked || p.alive.as_deref() != alive || p.counted != self.counted;
+        if whole {
+            (p.alive, p.counted, p.looked) = (alive.map(<[u64]>::to_vec), self.counted, true);
+        }
+        p.look(reach, whole, shown, frame);
+        Keeper {
+            pages: Some(p),
+            frame,
+            frames: self.frames,
+        }
+    }
+
+    /// After pool `pool`'s runs were followed: of its own runs that went, `went` (`(from, length)`),
+    /// those with a page `shown` says the GPU can reach went for being idle (they would have stayed
+    /// with the switch off); the pages sweeps asked back count with the runs that hold them now
+    /// (`find`, by byte of the pool).
+    pub fn followed(
+        &mut self,
+        pool: usize,
+        went: &[(u64, u64)],
+        shown: &dyn Fn(u64) -> bool,
+        find: &dyn Fn(u64) -> Option<(u64, u64)>,
+    ) {
+        if !self.on() {
+            return;
+        }
+        for &(from, n) in went {
+            if (from / PAGE..(from + n).div_ceil(PAGE)).any(shown) {
+                self.counts.dropped += 1;
+                self.counts.dropped_bytes += n;
+            }
+        }
+        let mut runs = std::collections::HashSet::new();
+        self.back.retain(|&(p, page)| {
+            if p == pool {
+                runs.extend(find(page * PAGE));
+            }
+            p != pool
+        });
+        for (_, n) in runs {
+            self.counts.back += 1;
+            self.counts.back_bytes += n;
+        }
+    }
+
+    /// A command named a range of pool `pool` from byte `at` in frame `frame`: its first page is in
+    /// use.
+    pub fn asked(&mut self, pool: usize, at: u64, frame: u64) {
+        if !self.on() {
+            return;
+        }
+        if let Some(last) = self
+            .pools
+            .get_mut(&pool)
+            .and_then(|p| p.last.get_mut((at / PAGE) as usize))
+        {
+            *last = (*last).max(frame);
+        }
+    }
+
+    /// A sweep in frame `frame` found the page at byte `at` of pool `pool` marked (`held`: a run
+    /// holds it). Returns whether it was idle with no run over it: it, and the pages of its MiB
+    /// ([`TOGETHER`]), are shown again from now, and the runs are to be followed again
+    /// ([`Self::swept`]).
+    pub fn marked(&mut self, pool: usize, at: u64, held: bool, frame: u64) -> bool {
+        let frames = self.frames;
+        let Some(p) = self.pools.get_mut(&pool) else {
+            return false;
+        };
+        let page = at / PAGE;
+        if page as usize >= p.last.len() {
+            return false;
+        }
+        let back = !held && bit(&p.shown, page) && p.idle(page, frame, frames);
+        let with = if back {
+            page / TOGETHER * TOGETHER..(page / TOGETHER + 1) * TOGETHER
+        } else {
+            page..page + 1
+        };
+        let end = p.last.len().min(with.end as usize);
+        for last in &mut p.last[with.start as usize..end] {
+            *last = (*last).max(frame);
+        }
+        if back {
+            self.back.push((pool, page));
+            self.counts.pages += 1;
+        }
+        back
+    }
+
+    /// A sweep in frame `frame` is done: the runs are to be followed again if it asked a page back
+    /// (until the runs have followed), or if they were not followed for [`Self::look_every`] frames.
+    pub fn swept(&mut self, frame: u64) {
+        if self.on() && (!self.back.is_empty() || frame >= self.looked + self.look_every()) {
+            self.stamp += 1;
+        }
+    }
+
+    /// The line, with the measure line (`use_marks`): what went and came back since the last.
+    pub fn say(&mut self, frame: u64) {
+        if self.on() {
+            let counts = std::mem::take(&mut self.counts);
+            tracing::info!(frame, "{}", line(&counts, self.frames));
+        }
+    }
+}
+
+fn line(c: &Counts, frames: u64) -> String {
+    let mib = |b: u64| b >> 20;
+    format!(
+        "pool runs idle {frames} frames: let go {} runs ({} MiB), made again {} runs ({} MiB) for {} pages marked with no run, since the last line (BAREMETAL_POOL_RUNS_IDLE)",
+        c.dropped,
+        mib(c.dropped_bytes),
+        c.back,
+        mib(c.back_bytes),
+        c.pages
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::regions::Regions;
+    use super::{Counts, LEAST, NEVER, PAGE, RunsIdle, line};
+
+    const FRAMES: u32 = 100;
+    /// Pool 7, of 16 pages.
+    const POOL: (usize, usize, u64) = (7, 0x1000_0000, 16 * PAGE);
+
+    /// The runs of [`POOL`] are followed in frame `frame`, the GPU reaching the pages of `reach`, of
+    /// which `shown` would have runs.
+    fn looked(idle: &mut RunsIdle, frame: u64, reach: u64, shown: &dyn Fn(u64) -> bool) {
+        idle.begin(frame, 0, &[POOL]);
+        idle.pool(POOL, &[reach], None, shown, frame);
+    }
+
+    /// Whether page `page` of [`POOL`] is not idle in frame `frame`.
+    fn keeps(idle: &RunsIdle, frame: u64, page: u64) -> bool {
+        !idle
+            .pools
+            .get(&7)
+            .is_some_and(|p| p.idle(page, frame, idle.frames))
+    }
+
+    /// Off (and measure), every page is kept, nothing is noted and the stamp stays.
+    #[test]
+    fn off_changes_nothing() {
+        let mut idle = RunsIdle::new(None);
+        assert!(!idle.on());
+        looked(&mut idle, 10, 0xffff, &|_| true);
+        assert!(
+            idle.pool(POOL, &[0xffff], None, &|_| true, 1_000_000)
+                .keeps(3)
+        );
+        assert!(!idle.marked(7, 3 * PAGE, false, 1_000_000));
+        idle.asked(7, 0, 5);
+        idle.swept(1_000_000);
+        assert_eq!(idle.stamp(), 0);
+        assert!(idle.pools.is_empty());
+    }
+
+    /// A page is idle `frames` frames after its last mark or, never marked, after it was first seen
+    /// shown; a page shown anew starts again; too few frames are taken as the least.
+    #[test]
+    fn a_page_is_idle_only_after_its_grace_and_its_last_mark() {
+        assert_eq!(RunsIdle::new(Some(2)).frames, LEAST);
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        let first_eight = |p: u64| p < 8;
+        looked(&mut idle, 50, 0xff, &first_eight);
+        // Not before 50 + frames: the grace.
+        assert!(keeps(&idle, 50 + frames, 2));
+        assert!(!keeps(&idle, 51 + frames, 2));
+        // A page not shown is never idle: it has no run to lose.
+        assert!(keeps(&idle, 10_000, 12));
+        // Marked at 120 (by a sweep) and named by a command at 130.
+        assert!(!idle.marked(7, 2 * PAGE + 9, true, 120));
+        idle.asked(7, 3 * PAGE + 9, 130);
+        assert!(keeps(&idle, 120 + frames, 2) && !keeps(&idle, 121 + frames, 2));
+        assert!(keeps(&idle, 130 + frames, 3) && !keeps(&idle, 131 + frames, 3));
+        // An older mark does not move the last one back.
+        idle.asked(7, 3 * PAGE, 60);
+        assert!(keeps(&idle, 130 + frames, 3));
+        // Page 4 stops being reachable at 300 and is again at 400: its grace starts again, the
+        // others' stay.
+        looked(&mut idle, 300, 0xef, &first_eight);
+        assert_eq!(idle.pools[&7].first[4], NEVER);
+        looked(&mut idle, 400, 0xff, &first_eight);
+        assert!(keeps(&idle, 400 + frames, 4) && !keeps(&idle, 401 + frames, 4));
+        assert_eq!(idle.pools[&7].first[3], 50);
+        // Where neither the reachable pages, the chunks with data nor the texture pages changed,
+        // no page is asked about: page 5 keeps its start.
+        looked(&mut idle, 500, 0xff, &|p| first_eight(p) && p != 5);
+        assert_eq!(idle.pools[&7].first[5], 50);
+        // Where the chunks with data changed, every page is.
+        idle.begin(600, 0, &[POOL]);
+        idle.pool(
+            POOL,
+            &[0xff],
+            Some(&[1]),
+            &|p| first_eight(p) && p != 5,
+            600,
+        );
+        assert_eq!(idle.pools[&7].first[5], NEVER);
+        // And where the texture pages did.
+        idle.begin(700, 1, &[POOL]);
+        idle.pool(POOL, &[0xff], Some(&[1]), &first_eight, 700);
+        assert_eq!(idle.pools[&7].first[5], 700);
+    }
+
+    /// A page comes back when a sweep finds it marked while idle and in no run: not when a run holds
+    /// it, not when it is not shown, not when it is not idle; the pages of its MiB come back with it.
+    /// Each asks the runs to follow; the runs made then count with the pages.
+    #[test]
+    fn a_marked_idle_page_with_no_run_comes_back() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        // A pool of 4 MiB whose page 12 the GPU cannot reach.
+        let pool = (7, 0x1000_0000, 64 * PAGE);
+        idle.begin(0, 0, &[pool]);
+        idle.pool(pool, &[u64::MAX], None, &|p| p != 12, 0);
+        let late = 1 + frames;
+        assert!(!idle.marked(7, 2 * PAGE, true, late), "a run holds it");
+        assert!(!idle.marked(7, 12 * PAGE, false, late), "not shown");
+        assert!(
+            !idle.marked(7, 2 * PAGE + 5, false, late),
+            "marked just now: not idle"
+        );
+        assert!(!idle.marked(3, 0, false, late), "a pool not followed");
+        assert!(!idle.marked(7, 99 * PAGE, false, late), "past the pool");
+        assert!(idle.marked(7, 5 * PAGE + 1, false, late));
+        assert!(
+            !idle.marked(7, 6 * PAGE, false, late),
+            "back with page 5, of its MiB"
+        );
+        assert!(keeps(&idle, late + frames, 15) && !keeps(&idle, late + frames, 16));
+        assert!(idle.marked(7, 20 * PAGE, false, late), "another MiB");
+        let stamp = idle.stamp();
+        idle.swept(late);
+        assert_eq!(idle.stamp(), stamp + 1);
+        // Until the runs follow, every sweep asks again.
+        idle.swept(late + 8);
+        assert_eq!(idle.stamp(), stamp + 2);
+        // They did: pages 5 and 6 are in a run of two pages, page 20 in one of its own; of the runs
+        // that went, one with a page the GPU reaches was let go, one with none was not.
+        idle.begin(late + 9, 0, &[pool]);
+        let went = [(0, 2 * PAGE), (12 * PAGE, PAGE)];
+        let find = |at: u64| match at / PAGE {
+            5 | 6 => Some((5 * PAGE, 2 * PAGE)),
+            20 => Some((20 * PAGE, PAGE)),
+            _ => None,
+        };
+        idle.followed(7, &went, &|p| p != 12, &find);
+        assert_eq!(
+            idle.counts,
+            Counts {
+                dropped: 1,
+                dropped_bytes: 2 * PAGE,
+                back: 2,
+                back_bytes: 3 * PAGE,
+                pages: 2
+            }
+        );
+        idle.swept(late + 10);
+        assert_eq!(idle.stamp(), stamp + 2, "nothing more to ask");
+        let text = line(&idle.counts, idle.frames);
+        assert!(
+            text.contains("let go 1 runs (0 MiB), made again 2 runs (0 MiB) for 2 pages"),
+            "{text}"
+        );
+    }
+
+    /// The runs are followed again at the latest every quarter of the frames (8 at the fewest).
+    #[test]
+    fn the_stamp_moves_when_the_runs_were_not_followed_for_a_while() {
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        assert_eq!(idle.look_every(), 25);
+        assert_eq!(RunsIdle::new(Some(2)).look_every(), 8);
+        looked(&mut idle, 40, 0xffff, &|_| true);
+        idle.swept(64);
+        assert_eq!(idle.stamp(), 0);
+        idle.swept(65);
+        assert_eq!(idle.stamp(), 1);
+        // Followed meanwhile: not again before its time.
+        looked(&mut idle, 70, 0xffff, &|_| true);
+        idle.swept(80);
+        assert_eq!(idle.stamp(), 1);
+        idle.swept(95);
+        assert_eq!(idle.stamp(), 2);
+    }
+
+    /// What is known of a pool goes with it, and with a pool made anew under its number.
+    #[test]
+    fn a_pool_released_or_made_anew_is_forgotten() {
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        looked(&mut idle, 0, 0xffff, &|_| true);
+        assert!(idle.marked(7, PAGE, false, 1000));
+        let anew = (7, 0x2000_0000, 16 * PAGE);
+        idle.begin(1001, 0, &[anew]);
+        assert!(idle.pools.is_empty() && idle.back.is_empty());
+        idle.pool(anew, &[0xffff], None, &|_| true, 1001);
+        assert!(keeps(&idle, 1001 + u64::from(FRAMES), 1), "a new grace");
+        idle.begin(1002, 0, &[]);
+        assert!(idle.pools.is_empty());
+    }
+
+    /// The runs of [`POOL`] are followed in frame `frame` as `follow_runs` does, with runs of four
+    /// pages at the most, the GPU reaching all pages and `shown` those that would have runs: the
+    /// runs that went.
+    fn follow(
+        idle: &mut RunsIdle,
+        runs: &mut Regions,
+        shown: &dyn Fn(u64) -> bool,
+        frame: u64,
+    ) -> Vec<(u64, u64)> {
+        idle.begin(frame, 0, &[POOL]);
+        let keeper = idle.pool(POOL, &[0xffff], None, shown, frame);
+        let kept = |p: u64| shown(p) && keeper.keeps(p);
+        let went = runs.collect(7, &kept, frame);
+        runs.cover(7, POOL.2, 4 * PAGE, &kept);
+        went
+    }
+
+    /// With the runs: a run whose pages are all idle goes, as one the GPU cannot reach; one with a
+    /// page in use stays whole; an idle page that is marked gets a run again, with the pages of its
+    /// MiB.
+    #[test]
+    fn a_run_goes_when_all_its_pages_are_idle() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        let mut runs = Regions::new(0, 10);
+        let shown = |p: u64| p < 12;
+        assert!(follow(&mut idle, &mut runs, &shown, 0).is_empty());
+        assert_eq!(runs.census().runs, 3);
+        // Page 6 is in use; the others are not.
+        idle.marked(7, 6 * PAGE, true, frames);
+        assert!(
+            follow(&mut idle, &mut runs, &shown, frames).is_empty(),
+            "the grace"
+        );
+        assert_eq!(
+            follow(&mut idle, &mut runs, &shown, frames + 5),
+            [(0, 4 * PAGE), (8 * PAGE, 4 * PAGE)]
+        );
+        assert_eq!(
+            runs.find(7, 6 * PAGE),
+            Some((4 * PAGE, 4 * PAGE)),
+            "whole while a page of it is in use"
+        );
+        assert_eq!(runs.find(7, PAGE), None, "an idle page gets no run");
+        // Page 1 is marked with no run over it: it comes back with the pages of its MiB.
+        assert!(idle.marked(7, PAGE, false, frames + 8));
+        assert!(follow(&mut idle, &mut runs, &shown, frames + 9).is_empty());
+        assert_eq!(
+            (runs.find(7, PAGE), runs.find(7, 9 * PAGE)),
+            (Some((0, 4 * PAGE)), Some((8 * PAGE, 4 * PAGE)))
+        );
+        // All go again once idle.
+        assert!(follow(&mut idle, &mut runs, &shown, 2 * frames + 8).is_empty());
+        assert_eq!(
+            follow(&mut idle, &mut runs, &shown, 2 * frames + 9),
+            [(0, 4 * PAGE), (4 * PAGE, 4 * PAGE), (8 * PAGE, 4 * PAGE)]
+        );
+        assert_eq!(runs.census().runs, 0);
+    }
+
+    /// A run a command names (`run_for`) stays while commands name it: one of the pool's, and one
+    /// made for the command's range, past that one's own aging (10 frames).
+    #[test]
+    fn a_run_a_command_names_stays_while_it_is_named() {
+        let frames = u64::from(FRAMES);
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        let mut runs = Regions::new(0, 10);
+        let shown = |p: u64| p < 4;
+        assert!(follow(&mut idle, &mut runs, &shown, 0).is_empty());
+        assert_eq!(runs.held(7, 2 * PAGE + 8, 64), Some((0, 4 * PAGE)));
+        idle.asked(7, 2 * PAGE + 8, 50);
+        assert!(follow(&mut idle, &mut runs, &shown, 50 + frames).is_empty());
+        assert_eq!(
+            follow(&mut idle, &mut runs, &shown, 51 + frames),
+            [(0, 4 * PAGE)]
+        );
+        // Named again: a run made for the range.
+        let at = 51 + frames;
+        assert_eq!(runs.hold(7, POOL.2, 2 * PAGE + 8, 64, at), (2 * PAGE, PAGE));
+        idle.asked(7, 2 * PAGE + 8, at);
+        assert!(
+            follow(&mut idle, &mut runs, &shown, at + 11).is_empty(),
+            "past its own aging"
+        );
+        assert!(follow(&mut idle, &mut runs, &shown, at + frames).is_empty());
+        assert_eq!(
+            follow(&mut idle, &mut runs, &shown, at + frames + 1),
+            [(2 * PAGE, PAGE)]
+        );
+    }
+}
