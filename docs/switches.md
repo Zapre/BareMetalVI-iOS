@@ -268,7 +268,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_QUICK_BUFFER_CLEANUP` | enum | off | value | experimental | 1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16) |
 | `BAREMETAL_QUICK_RUN` | enum | 1 | value | experimental | 1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16) |
 | `BAREMETAL_QUICK_NULL_EMPTY` | bool | on | unless 0 | kill switch | 0: the quick mirror path leaves a slot whose new record is no view showing its earlier buffer view, as before |
-| `BAREMETAL_GPU_WRITE_GUARD` | bool | off | number | experimental | 1: command pages and job rings get no GPU run, and a root view's run stops where the title's pages stop following |
+| `BAREMETAL_GPU_WRITE_GUARD` | bool | off | number | experimental | 1: a root view's run stops where the title's pages stop following the pool's (past it stores drop, reads give 0) |
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
 | `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |

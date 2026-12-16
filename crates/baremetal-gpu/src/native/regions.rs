@@ -675,8 +675,7 @@ mod tests {
     /// A run that holds a page only sampled textures lie on is dropped and its other pages are
     /// A root view's run cut where the title's pages stop following the pool's
     /// (`BAREMETAL_GPU_WRITE_GUARD`) is an extra run of exactly that range, made once and found
-    /// again, which `reach` hands out no longer than it is; and one for a command page's
-    /// neighbour leaves the command page (no run of the pool's own) alone.
+    /// again, at least a page and not past the pool; it leaves the pool's own runs as they are.
     #[test]
     fn an_exact_run_is_made_once_and_kept_as_asked() {
         let len = 16 * PAGE;
@@ -690,7 +689,7 @@ mod tests {
         assert_eq!(r.generation(), g + 1);
         // At least a page, and not past the pool.
         assert_eq!(r.exact(1, len, 15 * PAGE, 15 * PAGE, 12), (15 * PAGE, PAGE));
-        assert_eq!(r.find(1, 5 * PAGE), None, "page 5 (a command page) has no run");
+        assert_eq!(r.find(1, 5 * PAGE), None, "page 5 still has no run of the pool's own");
     }
 
     /// covered again without it; one a command asked for lately stays.
