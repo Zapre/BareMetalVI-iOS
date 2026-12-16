@@ -301,6 +301,9 @@ pub struct Queue(
     /// order event (`.2`) does this, and more.
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
+    /// `BAREMETAL_ORDER_ENCODERS=2`: the fence that chains the queue's encoders across its command
+    /// buffers (`gfx::order_chain`).
+    pub(crate) crate::gfx::QueueChain,
 );
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
@@ -1277,7 +1280,7 @@ impl ComputeBackend for Metal {
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
         let done = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), done, std::cell::Cell::new(0)))
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), done, std::cell::Cell::new(0), Default::default()))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {

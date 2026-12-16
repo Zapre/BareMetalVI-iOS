@@ -241,7 +241,7 @@ fn with_verify_job(metal: &Metal, test: impl FnOnce(&Heap, &GuestJob<'_, Buffer>
 fn submit_guest(metal: &Metal, heap: &Heap, job: &GuestJob<'_, Buffer>) -> GuestFeedback {
     let queue = metal.create_queue().unwrap();
     let cb = queue.0.commandBuffer().unwrap();
-    let order = Order::new(&metal.dev, false);
+    let order = Order::new(&metal.dev, false, None);
     assert!(metal.translate_guest(heap, job).is_empty());
     metal
         .encode_guest(&cb, Some(&order), metal.guest.pending.take())

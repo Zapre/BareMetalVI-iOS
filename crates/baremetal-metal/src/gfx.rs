@@ -15,6 +15,7 @@ pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod alias_ranges;
 mod buffer_batch;
+mod order_chain;
 mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
@@ -71,15 +72,14 @@ type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
 /// runs gets (many more with `BAREMETAL_POOL_RUNS_LONGEST_MB`), a heap view's buffer and a later run.
 /// A pass that writes through one and a later one that reads the same bytes through the other may
 /// then overlap and read what is not written yet.
-fn order_encoders() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::ORDER_ENCODERS.on())
+fn order_encoders() -> Option<&'static str> {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VALUE.get_or_init(|| baremetal_core::switches::ORDER_ENCODERS.var().ok()).as_deref()
 }
 
-/// Whether a command buffer's encoders are chained: on an ordered queue, or with the switch.
-fn encoders_ordered(queue_ordered: bool, switch: bool) -> bool {
-    queue_ordered || switch
-}
+/// The fence that chains a queue's encoders across its command buffers (`BAREMETAL_ORDER_ENCODERS=2`,
+/// [`order_chain`]), made the first time, and whether an encoder has updated it yet.
+pub(crate) type QueueChain = std::cell::OnceCell<(MtlFence, Cell<bool>)>;
 
 /// Fences ordering the encoders of one command buffer when the queue's buffers are made resident
 /// by a set instead of named: one fence chaining every encoder by default, or two waves when
@@ -87,22 +87,31 @@ fn encoders_ordered(queue_ordered: bool, switch: bool) -> bool {
 pub(crate) struct Order<'a> {
     dev: &'a ProtocolObject<dyn MTLDevice>,
     single: Option<(MtlFence, Cell<bool>)>,
+    /// The queue's fence, kept across its command buffers ([`order_chain::Chain::PerQueue`]).
+    queue: Option<&'a (MtlFence, Cell<bool>)>,
     prev_wave: RefCell<Vec<MtlFence>>,
     curr_wave: RefCell<Vec<MtlFence>>,
 }
 
 impl<'a> Order<'a> {
-    fn new(dev: &'a ProtocolObject<dyn MTLDevice>, fence_on_barrier: bool) -> Self {
+    fn new(dev: &'a ProtocolObject<dyn MTLDevice>, fence_on_barrier: bool, queue: Option<&'a (MtlFence, Cell<bool>)>) -> Self {
+        let queue = queue.filter(|_| !fence_on_barrier);
         Self {
             dev,
-            single: (!fence_on_barrier).then(|| dev.newFence().map(|f| (f, Cell::new(false)))).flatten(),
+            queue,
+            single: (!fence_on_barrier && queue.is_none()).then(|| dev.newFence().map(|f| (f, Cell::new(false)))).flatten(),
             prev_wave: RefCell::new(Vec::new()),
             curr_wave: RefCell::new(Vec::new()),
         }
     }
 
+    /// The one fence every encoder waits on and updates: the queue's, or this command buffer's.
+    fn one(&self) -> Option<(&MtlFence, &Cell<bool>)> {
+        self.queue.map(|(f, s)| (f, s)).or_else(|| self.single.as_ref().map(|(f, s)| (f, s)))
+    }
+
     fn barrier(&self) -> bool {
-        if self.single.is_some() {
+        if self.one().is_some() {
             return false;
         }
         let mut curr = self.curr_wave.borrow_mut();
@@ -116,6 +125,8 @@ impl<'a> Order<'a> {
     }
 
     fn reset_piece(&self) {
+        // The queue's fence goes on into the next command buffer: its first encoder waits for the
+        // last of this one.
         if let Some((_, started)) = &self.single {
             started.set(false);
         }
@@ -124,7 +135,7 @@ impl<'a> Order<'a> {
     }
 
     fn wait_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
-        if let Some((f, started)) = &self.single {
+        if let Some((f, started)) = self.one() {
             if started.get() {
                 e.waitForFence(f);
             }
@@ -136,7 +147,7 @@ impl<'a> Order<'a> {
     }
 
     fn update_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) -> bool {
-        if let Some((f, started)) = &self.single {
+        if let Some((f, started)) = self.one() {
             e.updateFence(f);
             started.set(true);
             return true;
@@ -150,7 +161,7 @@ impl<'a> Order<'a> {
     }
 
     fn wait_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
-        if let Some((f, started)) = &self.single {
+        if let Some((f, started)) = self.one() {
             if started.get() {
                 e.waitForFence(f);
             }
@@ -162,7 +173,7 @@ impl<'a> Order<'a> {
     }
 
     fn update_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
-        if let Some((f, started)) = &self.single {
+        if let Some((f, started)) = self.one() {
             e.updateFence(f);
             started.set(true);
             return;
@@ -175,7 +186,7 @@ impl<'a> Order<'a> {
 
     fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
         let stages = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
-        if let Some((f, started)) = &self.single {
+        if let Some((f, started)) = self.one() {
             if started.get() {
                 e.waitForFence_beforeStages(f, stages);
             }
@@ -187,7 +198,7 @@ impl<'a> Order<'a> {
     }
 
     fn update_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
-        if let Some((f, started)) = &self.single {
+        if let Some((f, started)) = self.one() {
             e.updateFence_afterStages(f, MTLRenderStages::Fragment);
             started.set(true);
             return;
@@ -2817,7 +2828,18 @@ impl GraphicsBackend for Metal {
         });
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = encoders_ordered(ordered, order_encoders()).then(|| Order::new(&self.dev, fence_on_barrier));
+        let chain = order_chain::chain(ordered, order_encoders());
+        let queue_chain = (chain == order_chain::Chain::PerQueue && !fence_on_barrier)
+            .then(|| {
+                if queue.6.get().is_none()
+                    && let Some(f) = self.dev.newFence()
+                {
+                    let _ = queue.6.set((f, Cell::new(false)));
+                }
+                queue.6.get()
+            })
+            .flatten();
+        let order = (chain != order_chain::Chain::Off).then(|| Order::new(&self.dev, fence_on_barrier, queue_chain));
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {

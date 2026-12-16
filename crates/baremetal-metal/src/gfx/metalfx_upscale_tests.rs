@@ -107,7 +107,7 @@ fn metalfx_replaces_fidelityfx_output() {
     for round in 0..4 {
         let mut upscale = Upscale::default();
         let pass = pass(&m, IN);
-        let order = Order::new(&m.dev, round % 2 == 1);
+        let order = Order::new(&m.dev, round % 2 == 1, None);
         let cb = queue.0.commandBuffer().expect("command buffer");
         upscale
             .encode(&m, &cb, &pass, Some(&order))
@@ -150,7 +150,7 @@ fn a_refused_frame_keeps_fidelityfx_output_and_the_order() {
     let queue = m.create_queue().expect("queue");
     let mut upscale = Upscale::default();
     let pass = pass(&m, [640, 360]);
-    let order = Order::new(&m.dev, false);
+    let order = Order::new(&m.dev, false, None);
     let cb = queue.0.commandBuffer().expect("command buffer");
     let error = upscale.encode(&m, &cb, &pass, Some(&order)).unwrap_err();
     assert!(error.contains("depth"), "{error}");

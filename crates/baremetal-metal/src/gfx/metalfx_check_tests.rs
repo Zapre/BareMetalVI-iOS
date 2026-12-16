@@ -211,7 +211,7 @@ fn the_check_takes_part_in_the_encoder_order() {
     let output = truth(&m);
     let mut check = Check::default();
     for (n, waves) in [(0, false), (1, true), (2, false)] {
-        let order = Order::new(&m.dev, waves);
+        let order = Order::new(&m.dev, waves, None);
         let cb = queue.0.commandBuffer().expect("command buffer");
         check
             .encode(&m, &cb, &pass(&m, n, &output), Some(&order))
