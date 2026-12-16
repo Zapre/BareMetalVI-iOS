@@ -228,7 +228,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let bufs: Vec<Rc<B::Buffer>> = ready.iter().map(|h| h.buf.clone()).collect();
         let runs_bytes = || self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
         let before = runs_bytes();
-        let (mut mirrored, mut again) = (0usize, 0usize);
+        let (mut mirrored, mut again, mut failed) = (0usize, 0usize, 0usize);
         for heap in self.gone_heaps() {
             let found = self.backend.entries_naming(&heap.heap, &bufs);
             let (quiet, stamped) = split_entries(found, heap.count, |i| {
@@ -239,7 +239,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.unstamp(&heap, index);
                 // The title's record as it is now, over the runs there are now; a failure leaves
                 // the entry naming the buffer, which then waits anew below.
-                let _ = self.mirror(heap.start + index as u64 * step);
+                failed += usize::from(!matches!(self.mirror(heap.start + index as u64 * step), Ok(true)));
             }
             for &index in &stamped {
                 self.unstamp(&heap, index);
@@ -261,6 +261,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (ready, Vec::new())
         };
         let freed: u64 = go.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
+        let stuck: u64 = wait.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
         let (buffers, waiting) = (go.len(), wait.len());
         if !wait.is_empty() {
             let bufs: Vec<Rc<B::Buffer>> = wait.iter().map(|h| h.buf.clone()).collect();
@@ -270,14 +271,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !go.is_empty() {
             self.gone_runs.borrow_mut().nulled(go, frame, self.backend.work_mark());
         }
-        let line = {
+        let (line, warning) = {
             let mut g = self.gone_runs.borrow_mut();
+            let now = std::time::Instant::now();
             g.tally.note(freed, kept);
+            g.tally.stuck(waiting, stuck, failed);
             super::super::pool_trace_sink::release(g.tally.freed, g.tally.kept);
-            g.tally.line(std::time::Instant::now())
+            (g.tally.line(now), g.tally.warning(now))
         };
         if let Some(line) = line {
             tracing::info!(buffers, waiting, mirrored, again, "{line} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");
+        }
+        if let Some(warning) = warning {
+            tracing::warn!("{warning} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");
         }
     }
 

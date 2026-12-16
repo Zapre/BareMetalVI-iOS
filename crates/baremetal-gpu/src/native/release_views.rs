@@ -19,6 +19,11 @@ pub(super) struct Tally {
     pub freed: u64,
     pub kept: u64,
     said: Option<(std::time::Instant, u64, u64)>,
+    /// Buffers an entry still named after the mirroring, since the last warning: how many, their
+    /// bytes, the mirrors that failed, and the rounds with any in all.
+    stuck: (usize, u64, usize),
+    stuck_rounds: u64,
+    warned: Option<std::time::Instant>,
 }
 
 impl Tally {
@@ -26,6 +31,30 @@ impl Tally {
     pub fn note(&mut self, freed: u64, kept: u64) {
         self.freed += freed;
         self.kept += kept;
+    }
+
+    /// A round of step 2 where `n` buffers of `bytes` an entry still named wait anew, and `failed`
+    /// mirrors wrote no view (an error, or a record that is no view the host makes).
+    pub fn stuck(&mut self, n: usize, bytes: u64, failed: usize) {
+        if n == 0 && failed == 0 {
+            return;
+        }
+        self.stuck = (self.stuck.0 + n, self.stuck.1 + bytes, self.stuck.2 + failed);
+        self.stuck_rounds += 1;
+    }
+
+    /// The warning to give now, at most once a second, about what waited since the last one.
+    pub fn warning(&mut self, now: std::time::Instant) -> Option<String> {
+        if self.stuck == (0, 0, 0) || self.warned.is_some_and(|at| now.duration_since(at).as_millis() < 1000) {
+            return None;
+        }
+        self.warned = Some(now);
+        let (n, bytes, failed) = std::mem::take(&mut self.stuck);
+        Some(format!(
+            "release: {n} buffers ({} MiB) still named by an entry after mirroring again wait anew; {failed} mirrors wrote no view; in all {} rounds",
+            bytes >> 20,
+            self.stuck_rounds
+        ))
     }
 
     /// The line to say now, at most once a second and only after a change: what went and what the
@@ -77,5 +106,23 @@ mod tests {
         let second = t.line(t0 + Duration::from_millis(1500)).expect("a second later");
         assert!(second.contains("freed 32 MiB, kept by views 0 MiB (in all freed 96 MiB, kept by views 4 MiB)"), "{second}");
         assert_eq!(t.line(t0 + Duration::from_secs(5)), None, "no change, no line");
+    }
+
+    /// Buffers that wait anew are warned of, at most once a second, with what waited since.
+    #[test]
+    fn buffers_that_wait_anew_are_warned_of() {
+        let mut t = Tally::default();
+        let t0 = Instant::now();
+        t.stuck(0, 0, 0);
+        assert_eq!(t.warning(t0), None, "nothing waited");
+        t.stuck(2, 8 << 20, 1);
+        t.stuck(1, 4 << 20, 0);
+        let w = t.warning(t0).expect("at once");
+        assert_eq!(w, "release: 3 buffers (12 MiB) still named by an entry after mirroring again wait anew; 1 mirrors wrote no view; in all 2 rounds");
+        t.stuck(1, 1 << 20, 0);
+        assert_eq!(t.warning(t0 + Duration::from_millis(300)), None, "not twice in a second");
+        let w = t.warning(t0 + Duration::from_secs(2)).expect("later");
+        assert!(w.starts_with("release: 1 buffers (1 MiB)") && w.ends_with("in all 3 rounds"), "{w}");
+        assert_eq!(t.warning(t0 + Duration::from_secs(9)), None, "nothing since");
     }
 }
