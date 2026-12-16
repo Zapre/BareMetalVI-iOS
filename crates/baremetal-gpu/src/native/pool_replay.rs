@@ -6,8 +6,9 @@
 //! * the working set: every buffer over pool memory that is alive (runs, buffers of gone runs the
 //!   host still holds, the trace's other buffers), each counted whole, overlaps counted per buffer;
 //! * wired, estimated: [`WIRED_BASE_MIB`] plus Metal's allocation as the replay has it: the working
-//!   set, and the texture copies and spans of the trace's last sample (the policy does not change
-//!   them). On the phone wired was Metal's allocation plus 1,268 MiB (sd 37, the 4 samples of
+//!   set (before the trace's first sweep only the buffers something used: the host wraps a run when
+//!   it is used, and once page tables are in use every run has its buffer), and the texture copies
+//!   and spans of the trace's last sample (the policy does not change them). On the phone wired was Metal's allocation plus 1,268 MiB (sd 37, the 4 samples of
 //!   capture 1 before its memory warning; the logs of 9 launches gave 1,314, sd 516), and Metal's
 //!   allocation was the live runs, the gone runs' buffers still held, the texture copies and the
 //!   spans to within ±0.3 GB: every live buffer whole, used or not, overlaps counted per buffer;
@@ -168,6 +169,10 @@ pub(crate) struct Row {
     pub runs: u64,
     pub runs_mib: u64,
     pub working_set_mib: u64,
+    /// Of the working set, the buffers a command or a lookup reached since they were made: the host
+    /// wraps a run's buffer only when something uses it (capture 2: 24-753 MiB of buffers in loading
+    /// while its runs over reachable pages held over 3 GB).
+    pub used_mib: u64,
     pub wired_mib: u64,
     /// Of `wired_mib`, the stream pool's runs (live, and gone but held): what a smaller streaming
     /// pool or budget could take off at most.
@@ -228,6 +233,9 @@ pub(crate) struct Summary {
 pub(crate) struct Replay {
     /// The texture copies and spans of the trace's last sample, in bytes.
     copies_spans: u64,
+    /// A sweep has run: page tables are in use, and every run has its buffer. Before, the host
+    /// wraps only the runs something used.
+    swept: bool,
     policy: Policy,
     header: Header,
     idle: RunsIdle,
@@ -258,6 +266,7 @@ impl Replay {
         let runs = Regions::new(policy.gap, RUN_IDLE);
         Replay {
             copies_spans: 0,
+            swept: false,
             policy,
             header,
             idle,
@@ -419,6 +428,7 @@ impl Replay {
     }
 
     fn sweep(&mut self, frame: u64, marks: &[Mark]) {
+        self.swept = true;
         self.frame = frame;
         let chunk = self.header.chunk.max(1);
         for m in marks {
@@ -488,9 +498,12 @@ impl Replay {
         let gone = self.gone.iter().map(|&(_, pool, b)| (Some(pool), b));
         let all = runs.chain(gone).chain(self.other.values().map(|&b| (None, b)));
         // Runs made for commands' ranges over the pool's own (`Regions`'s extra runs) are buffers too.
-        let (mut ws, mut stream_ws) = (census.extra_bytes, 0);
+        let (mut ws, mut stream_ws, mut used) = (census.extra_bytes, 0, census.extra_bytes);
         for (pool, b) in all {
             ws += b.bytes;
+            if b.used {
+                used += b.bytes;
+            }
             if pool.is_some() && pool == stream {
                 stream_ws += b.bytes;
             }
@@ -506,7 +519,8 @@ impl Replay {
             runs: census.runs,
             runs_mib: mib(census.bytes),
             working_set_mib: mib(ws),
-            wired_mib: WIRED_BASE_MIB + mib(ws + self.copies_spans),
+            used_mib: mib(used),
+            wired_mib: WIRED_BASE_MIB + mib(if self.swept { ws } else { used } + self.copies_spans),
             stream_mib: mib(stream_ws),
             measured_mib: sample.wired_mib,
             sample,
@@ -576,8 +590,8 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
             for r in rs {
                 let _ = writeln!(
                     out,
-                    "  frame {:>6} runs {:>5} ({:>5} MiB) working set {:>5} MiB wired est {:>5} MiB measured {:>5} violated {}",
-                    r.frame, r.runs, r.runs_mib, r.working_set_mib, r.wired_mib,
+                    "  frame {:>6} runs {:>5} ({:>5} MiB) working set {:>5} MiB used {:>5} MiB wired est {:>5} MiB measured {:>5} violated {}",
+                    r.frame, r.runs, r.runs_mib, r.working_set_mib, r.used_mib, r.wired_mib,
                     r.measured_mib.map_or("-".to_string(), |m| m.to_string()), r.violated
                 );
             }
