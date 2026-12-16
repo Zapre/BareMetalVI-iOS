@@ -5332,7 +5332,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // run that holds one is cut around it once the title's count of them changed.
         let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().clone());
         let counted = self.texture_pages_counted.get();
-        let recut = textures.is_some() && counted != self.texture_pages_cut.get() && !self.keep_runs;
+        // Only new runs leave those pages out unless `BAREMETAL_POOL_TEXTURE_PAGES_RECUT=1`: a run
+        // cut again goes, but its buffer stays while heap entries, pair descriptors and page tables
+        // still name it, and a phone at p2560 so piled up ~2.6 GB of run buffers past Metal's
+        // working set (run 1797392410, out of memory) against ~0.5 GB without the switch.
+        let recut = textures.is_some()
+            && baremetal_core::switch_on!(baremetal_core::switches::POOL_TEXTURE_PAGES_RECUT)
+            && counted != self.texture_pages_cut.get()
+            && !self.keep_runs;
         {
             let mut runs = regions.borrow_mut();
             for &(pool, _, len) in &pools {

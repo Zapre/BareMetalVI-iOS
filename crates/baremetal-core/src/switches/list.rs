@@ -428,6 +428,8 @@ super::switches! {
         "With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none";
     POOL_TEXTURE_PAGES: Bool = "off", Gpu, Experimental, Number,
         "With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (it reads host copies)";
+    POOL_TEXTURE_PAGES_RECUT: Bool = "off", Gpu, Experimental, Number,
+        "With POOL_TEXTURE_PAGES=1, 1: runs already made are cut again when the title's count changes (kept buffers pile up)";
     POOL_PAGES_KEEP: Bool = "off", Gpu, Experimental, Number,
         "With BAREMETAL_POOL_PAIRS=pages, 1: a run of pages keeps its view and buffer for good, also when its pages go";
     POOL_PAGES_SHOW: Enum = "mapped on iOS, else written", Gpu, Experimental, Value,
