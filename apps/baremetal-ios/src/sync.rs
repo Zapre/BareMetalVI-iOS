@@ -1139,6 +1139,12 @@ impl Link {
     /// slow path delays the middle of the log, never its end. A log that is already large when
     /// first seen (earlier runs' lines) is sent from its last megabyte on: that still holds the
     /// last words of the run before.
+    ///
+    /// Each round goes in this order: this run's log, the other logs, the small files that
+    /// change. MetricKit's reports come last, newest first, one piece a round in all: a launch
+    /// with dozens of them (megabytes each) must not hold the live log back. A report is written
+    /// once and named by its contents, so each goes to the PC once, ever: `.sync-pushed` lists
+    /// the ones sent, by name and size.
     pub fn push_reports(
         &mut self,
         root: &Path,
@@ -1147,26 +1153,55 @@ impl Link {
         pushed: &mut Pushed,
     ) -> Result<(usize, u64), String> {
         let (mut files, mut bytes) = (0usize, 0u64);
-        let mut live = Vec::new();
-        walk(&root.join("logs"), &mut live);
+        let pushed_path = root.join(PUSHED);
+        let mut done: std::collections::BTreeSet<String> = std::fs::read_to_string(&pushed_path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let mut found = Vec::new();
+        walk(&root.join("logs"), &mut found);
         // The seeds file, and the packed-data reader's list of what the packs lacked (a line per
         // miss, appended; the next pack build is made from it).
         for name in ["runtime-seeds.txt", MISS_LIST] {
             let path = root.join(name);
             if path.is_file() {
-                live.push(path);
+                found.push(path);
             }
         }
-        // Logs first: their tails are what the PC waits for.
-        live.sort_by_key(|p| (p.extension().is_none_or(|e| e != "log"), p.clone()));
-        for path in live {
-            let Some(name) = relative(root, &path) else {
-                continue;
-            };
+        let mut live: Vec<(
+            u8,
+            std::cmp::Reverse<std::time::SystemTime>,
+            String,
+            PathBuf,
+        )> = found
+            .into_iter()
+            .filter_map(|path| {
+                let name = relative(root, &path)?;
+                let rank = upload_rank(&name);
+                // Reports newest first: the latest crash is the one being looked for.
+                let newest = match rank {
+                    UpRank::Report => std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH),
+                    _ => std::time::UNIX_EPOCH,
+                };
+                Some((rank as u8, std::cmp::Reverse(newest), name, path))
+            })
+            .collect();
+        live.sort();
+        // Whether this round's piece of the reports has gone.
+        let mut report_piece = false;
+        for (rank, _, name, path) in live {
             if name.ends_with("keys.txt") || name.ends_with("alive.txt") {
                 continue;
             }
             let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let report = rank == UpRank::Report as u8;
+            let report_key = format!("{name} {len}");
+            if report && (report_piece || done.contains(&report_key)) {
+                continue;
+            }
             let is_log = name.ends_with(".log");
             let mut state = pushed.files.get(&name).copied().unwrap_or_else(|| {
                 let base = if is_log && len > UP_KEEP {
@@ -1203,7 +1238,12 @@ impl Link {
                 state.tail = true;
                 pushed.files.insert(name.clone(), state);
             }
-            let deadline = Some(Instant::now() + pushed.round);
+            // A report gets one piece (the deadline is already past when it has gone).
+            let deadline =
+                Some(Instant::now() + if report { Duration::ZERO } else { pushed.round });
+            if report {
+                report_piece = true;
+            }
             let from = state.sent;
             let to = match self.push_range(
                 build,
@@ -1249,14 +1289,12 @@ impl Link {
                 files += 1;
                 bytes += to.saturating_sub(from);
             }
+            if report && to >= len {
+                done.insert(report_key);
+                save_pushed(&pushed_path, &done);
+            }
         }
         // Misses are written once and never change: each goes to the PC once, ever.
-        let pushed_path = root.join(PUSHED);
-        let mut done: std::collections::BTreeSet<String> = std::fs::read_to_string(&pushed_path)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect();
         let mut misses = Vec::new();
         walk(&root.join("library-cache").join("missing"), &mut misses);
         misses.sort();
@@ -1272,18 +1310,45 @@ impl Link {
             bytes += to;
             done.insert(name);
             if files % 64 == 0 {
-                let _ = std::fs::write(
-                    &pushed_path,
-                    done.iter().map(|n| format!("{n}\n")).collect::<String>(),
-                );
+                save_pushed(&pushed_path, &done);
             }
         }
-        let _ = std::fs::write(
-            &pushed_path,
-            done.iter().map(|n| format!("{n}\n")).collect::<String>(),
-        );
+        save_pushed(&pushed_path, &done);
         Ok((files, bytes))
     }
+}
+
+/// This run's log: first in every round of uploads.
+const LIVE_LOG: &str = "logs/baremetal.log";
+
+/// Which files of an upload round go first (the lowest).
+#[derive(Clone, Copy, PartialEq)]
+enum UpRank {
+    LiveLog = 0,
+    Log = 1,
+    Small = 2,
+    /// MetricKit's reports (`lastrun.rs`), a piece a round.
+    Report = 3,
+}
+
+fn upload_rank(name: &str) -> UpRank {
+    if name == LIVE_LOG {
+        UpRank::LiveLog
+    } else if name.ends_with(".log") {
+        UpRank::Log
+    } else if name.starts_with("logs/metrickit-") && name.ends_with(".json") {
+        UpRank::Report
+    } else {
+        UpRank::Small
+    }
+}
+
+/// Writes the list of files sent once, ever (`.sync-pushed`).
+fn save_pushed(path: &Path, done: &std::collections::BTreeSet<String>) {
+    let _ = std::fs::write(
+        path,
+        done.iter().map(|n| format!("{n}\n")).collect::<String>(),
+    );
 }
 
 /// How far one file has gone to the PC.
@@ -1651,6 +1716,8 @@ third
         sent: AtomicU64,
         /// Bytes of large files asked for.
         pieces: AtomicU64,
+        /// Uploads in the order they came: name, offset, bytes.
+        uploads: std::sync::Mutex<Vec<(String, u64, usize)>>,
     }
 
     fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
@@ -1664,6 +1731,7 @@ third
             started: Instant::now(),
             sent: AtomicU64::new(0),
             pieces: AtomicU64::new(0),
+            uploads: std::sync::Mutex::new(Vec::new()),
         });
         let served = Arc::clone(&pc);
         std::thread::spawn(move || {
@@ -1709,6 +1777,18 @@ third
                 };
                 let head = String::from_utf8_lossy(&seen[..end]).into_owned();
                 seen.drain(..end);
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while seen.len() < length {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let sealed: Vec<u8> = seen.drain(..length).collect();
                 if !head.contains(&format!("X-BM-Auth: {token}")) {
                     return;
                 }
@@ -1728,6 +1808,15 @@ third
                     b"ok 0 test".to_vec()
                 } else if path == "/v1/manifest" {
                     self.manifest().into_bytes()
+                } else if path.starts_with("/v1/upload") {
+                    // The body is sealed: 12 bytes of nonce and 16 of tag around the bytes.
+                    let n = sealed.len() - 28;
+                    self.uploads.lock().unwrap().push((
+                        field("name=").to_owned(),
+                        field("o=").parse().unwrap(),
+                        n,
+                    ));
+                    format!("ok {n}").into_bytes()
                 } else if path.starts_with("/v1/pack") {
                     let mut out = Vec::new();
                     for i in field("i=").split(',') {
@@ -2007,5 +2096,92 @@ third
             2 * BUDGET_FIRST
         );
         assert_eq!(next_budget(3 << 20, 3 << 20, secs(0.1)), BUDGET_MAX);
+    }
+
+    #[test]
+    fn the_live_log_goes_first_and_reports_trickle_once() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("reports");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let lines = |n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| format!("line {i:08}\n").into_bytes())
+                .collect()
+        };
+        std::fs::write(logs.join("baremetal.log"), lines(20_000)).unwrap();
+        std::fs::write(logs.join("baremetal-previous.log"), lines(500)).unwrap();
+        std::fs::write(logs.join("state.txt"), b"boot 1\n").unwrap();
+        for i in 0..4u64 {
+            let name = format!("metrickit-diagnostics-{i:016x}.json");
+            std::fs::write(logs.join(name), data(i, 150_000)).unwrap();
+        }
+        std::fs::write(logs.join("metrickit-metrics-0000000000000009.json"), b"{}").unwrap();
+        let taken = |pc: &Pc| std::mem::take(&mut *pc.uploads.lock().unwrap());
+        let report = |n: &str| n.starts_with("logs/metrickit-");
+        let mut link = pc.link();
+        let mut sent = Pushed::default().with_round(Duration::ZERO);
+        let mut got: HashMap<String, usize> = HashMap::new();
+        let mut rounds = 0;
+        loop {
+            link.push_reports(&root, "b", "1", &mut sent).unwrap();
+            let round = taken(&pc);
+            if round.is_empty() {
+                break;
+            }
+            rounds += 1;
+            // This run's log (or its tail) opens every round it has something to send in.
+            if got.get("logs/baremetal.log").copied().unwrap_or(0) < 280_000 {
+                assert!(round[0].0.starts_with("logs/baremetal.log"), "{round:?}");
+            }
+            // At most one piece of the reports a round, and after everything else.
+            let at: Vec<usize> = (0..round.len()).filter(|&i| report(&round[i].0)).collect();
+            assert!(at.len() <= 1, "{round:?}");
+            if let Some(&i) = at.first() {
+                assert_eq!(i, round.len() - 1, "{round:?}");
+            }
+            for (name, o, n) in round {
+                if !name.ends_with(".tail") {
+                    let have = got.entry(name).or_default();
+                    assert_eq!(*have as u64, o);
+                    *have += n;
+                }
+            }
+            assert!(rounds < 100);
+        }
+        for i in 0..4u64 {
+            assert_eq!(
+                got[&format!("logs/metrickit-diagnostics-{i:016x}.json")],
+                150_000
+            );
+        }
+        assert_eq!(got["logs/metrickit-metrics-0000000000000009.json"], 2);
+        assert_eq!(got["logs/baremetal.log"], 280_000);
+        // New lines go out at once, before anything else.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(logs.join("baremetal.log"))
+            .unwrap();
+        f.write_all(b"new line\n").unwrap();
+        drop(f);
+        link.push_reports(&root, "b", "1", &mut sent).unwrap();
+        assert_eq!(taken(&pc), [("logs/baremetal.log".to_owned(), 280_000, 9)]);
+        // The next launch sends its logs but no report again, except one that changed.
+        std::fs::write(logs.join("metrickit-metrics-0000000000000009.json"), b"{ }").unwrap();
+        let mut again = Pushed::default().with_round(Duration::ZERO);
+        let mut reports = Vec::new();
+        for _ in 0..4 {
+            link.push_reports(&root, "b", "2", &mut again).unwrap();
+            reports.extend(taken(&pc).into_iter().filter(|u| report(&u.0)));
+        }
+        assert_eq!(
+            reports,
+            [(
+                "logs/metrickit-metrics-0000000000000009.json".to_owned(),
+                0,
+                3
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
