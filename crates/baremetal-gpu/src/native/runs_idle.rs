@@ -283,18 +283,24 @@ impl RunsIdle {
         let frames = baremetal_core::pool_runs::asked()
             .ok()
             .and_then(|r| r.drop_after());
-        let frames = frames.filter(|_| pages);
-        // `BAREMETAL_POOL_RUNS_IDLE_LOADING=1`: every frame counts, the loading screens' too.
-        if baremetal_core::switches::POOL_RUNS_IDLE_LOADING.on() {
-            // `BAREMETAL_POOL_RUNS_IDLE_BURST=1`: every page's run made again for the world's first
-            // frame ([`Self::first_binds`]). Off: that frame reads zeros where its lookups land on
-            // pages the loading let go, and they come back as idle pages do (build 202612161757:
-            // with every run back, its batch passed Metal's working set and failed for memory).
-            let burst_restore = baremetal_core::switches::POOL_RUNS_IDLE_BURST.on();
-            return RunsIdle { burst_restore, ..RunsIdle::new(frames) };
+        use baremetal_core::switches::{POOL_RUNS_CUT_AT_WORLD, POOL_RUNS_IDLE_BURST, POOL_RUNS_IDLE_LOADING};
+        RunsIdle::with(frames.filter(|_| pages), POOL_RUNS_IDLE_LOADING.on(), POOL_RUNS_CUT_AT_WORLD.on(), POOL_RUNS_IDLE_BURST.on())
+    }
+
+    /// A policy of `frames` (`None`: off) as the switches would make it, for the host and for a
+    /// replay of a capture (`pool_replay`): `every_frame` (`BAREMETAL_POOL_RUNS_IDLE_LOADING`) counts
+    /// every frame, the loading screens' too, and then `burst` (`BAREMETAL_POOL_RUNS_IDLE_BURST`)
+    /// makes every page's run again for the world's first frame ([`Self::first_binds`]); else only
+    /// frames the GPU draws in count ([`Clock::Drawn`]), and `cut_at_world`
+    /// (`BAREMETAL_POOL_RUNS_CUT_AT_WORLD`) lets go what the loading left soon after the world is
+    /// drawn ([`Cut`]). Off, `burst` lets the world's first frame read zeros where its lookups land
+    /// on pages the loading let go (build 202612161757: with every run back, its batch passed
+    /// Metal's working set and failed for memory).
+    pub fn with(frames: Option<u32>, every_frame: bool, cut_at_world: bool, burst: bool) -> RunsIdle {
+        if every_frame {
+            return RunsIdle { burst_restore: burst, ..RunsIdle::new(frames) };
         }
-        let cut = baremetal_core::switches::POOL_RUNS_CUT_AT_WORLD.on().then(Cut::default);
-        RunsIdle { cut, ..RunsIdle::drawn(frames) }
+        RunsIdle { cut: cut_at_world.then(Cut::default), ..RunsIdle::drawn(frames) }
     }
 
     /// The clock's time when the world was first drawn, once the cut is due ([`Cut`]).

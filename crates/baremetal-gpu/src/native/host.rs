@@ -5391,6 +5391,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 stream: baremetal_core::pool_runs::stream_pool().map(|s| s.pool),
                 keep_runs: self.keep_runs,
                 recut,
+                longest_cap: None,
             };
             super::follow::follow_pools(&mut idle, &mut runs, &inputs, &opts)
         };

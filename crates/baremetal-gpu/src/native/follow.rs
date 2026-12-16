@@ -54,6 +54,10 @@ pub(crate) struct FollowOpts {
     /// Runs over texture pages are cut again (`BAREMETAL_POOL_TEXTURE_PAGES_RECUT`, the count
     /// changed).
     pub recut: bool,
+    /// The longest a run made may be, below the pool's own ([`regions::LONGEST`],
+    /// [`regions::LONGEST_PAGED`]): a replay's "smaller runs" (Metal wires a buffer whole once work
+    /// uses it). `None` on the phone.
+    pub longest_cap: Option<u64>,
 }
 
 /// One follow of every pool: the idle policy is told the frame, first binds and mapping changes,
@@ -89,6 +93,7 @@ pub(crate) fn follow_pools(idle: &mut RunsIdle, runs: &mut Regions, inp: &Follow
         let went = if opts.keep_runs { Vec::new() } else { runs.collect(pool, &kept, inp.frame) };
         let own = own - runs.runs_in(pool);
         let longest = if p.paged { regions::LONGEST_PAGED } else { regions::LONGEST };
+        let longest = opts.longest_cap.map_or(longest, |cap| longest.min(cap));
         runs.cover(pool, len, longest, &kept);
         idle.followed(pool, &went[..own], &shown, &|at| runs.find(pool, at));
         gone.extend(went.into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
@@ -118,7 +123,7 @@ mod tests {
         follow_pools(idle, runs, &inp, opts)
     }
 
-    const OPTS: FollowOpts = FollowOpts { stream_only: false, stream: None, keep_runs: false, recut: false };
+    const OPTS: FollowOpts = FollowOpts { stream_only: false, stream: None, keep_runs: false, recut: false, longest_cap: None };
 
     /// The reached pages get a run and keep it while nothing goes idle; with drops, the run goes
     /// once its pages are idle; kept to the stream pool, another pool's run stays.
@@ -136,5 +141,15 @@ mod tests {
         assert!(follow(&mut idle, &mut runs, 500, &stream_only).is_empty(), "not the stream pool's: kept");
         assert_eq!(follow(&mut idle, &mut runs, 500, &OPTS), [(7, 0, 8 * PAGE as usize)]);
         assert_eq!(runs.find(7, 3 * PAGE), None);
+    }
+
+    /// A cap on the runs' length makes more, shorter runs over the same pages.
+    #[test]
+    fn a_cap_makes_shorter_runs() {
+        let mut runs = Regions::new(0, 600);
+        let capped = FollowOpts { longest_cap: Some(2 * PAGE), ..OPTS };
+        follow(&mut RunsIdle::new(None), &mut runs, 10, &capped);
+        assert_eq!(runs.find(7, 3 * PAGE), Some((2 * PAGE, 2 * PAGE)));
+        assert_eq!(runs.runs_in(7), 4);
     }
 }
