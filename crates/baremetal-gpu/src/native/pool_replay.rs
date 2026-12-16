@@ -1,0 +1,682 @@
+//! Replays a pool trace (`pool_trace`, `BAREMETAL_POOL_TRACE` on the phone) through the pool runs'
+//! own policy code (`runs_idle::RunsIdle`, `regions::Regions`) under a policy of choice, on any
+//! machine, and says per frame what the phone would hold and what the GPU would have missed:
+//!
+//! * runs: how many, and their bytes;
+//! * the working set: every buffer over pool memory that is alive (runs, buffers of gone runs the
+//!   host still holds, the trace's other buffers), each counted whole, overlaps counted per buffer;
+//! * wired, estimated: [`WIRED_BASE_MIB`] plus the buffers alive that work has used, each whole. On
+//!   the phone, after the GPU first used the pool's buffers, wired was Metal's allocation plus 1,314
+//!   MiB (sd 516 MiB, 80 samples of 9 launches, 2026-12-16); before that use it was ~3 GB lower at
+//!   the same allocation. A buffer costs its whole size once work uses it, whatever pages it touched;
+//! * violations: a page a sweep found marked (a lookup of the GPU's through the page table) or a
+//!   command named, which the replayed policy had let go: its loads read zeros, and its stores are
+//!   lost if the mark says it was written. A page stays violated until a run holds it again.
+//!
+//! The trace should be made with nothing let go (`BAREMETAL_POOL_RUNS_IDLE` off, or long): its
+//! marks then are every page the GPU used, which a policy that lets pages go would not see.
+//!
+//! `BAREMETAL_POOL_REPLAY=<trace> cargo test -p baremetal-gpu --lib pool_replay::replay_a_trace -- --ignored --nocapture`
+//! replays a trace under the policies in `BAREMETAL_POOL_REPLAY_POLICIES` (see [`Policy::parse`];
+//! a set of the usual ones if unset) and prints a line per policy, and with
+//! `BAREMETAL_POOL_REPLAY_ROWS=1` the rows of each.
+//!
+//! shortcut: the follows the trace has happen in the replay at the same frames, and others when the
+//! replayed policy's stamp moves after a sweep (as the host makes the page table again then); a
+//! range a command names gets a run at once ([`Regions::hold`]), as `run_for` makes one, so it is
+//! never a violation.
+
+use super::follow::{FollowInputs, FollowOpts, PoolIn, follow_pools};
+use super::pool_trace::{self, BufferEvent, Header, Mark, PoolSeen, Record, bits_of_runs};
+use super::regions::{PAGE, Regions, bit};
+use super::runs_idle::RunsIdle;
+use std::collections::{HashMap, HashSet};
+
+/// Wired memory the phone had besides the pool's buffers, in MiB (see the module's notes).
+pub(crate) const WIRED_BASE_MIB: u64 = 1314;
+/// What `NativeHost` gives `Regions::new` as the frames a command's run stays (`RUN_IDLE`).
+const RUN_IDLE: u64 = 600;
+const MIB: u64 = 1 << 20;
+
+/// A policy to replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Policy {
+    pub name: String,
+    /// `BAREMETAL_POOL_RUNS_IDLE=<frames>`; `None`: off.
+    pub frames: Option<u32>,
+    /// `BAREMETAL_POOL_RUNS_IDLE_LOADING`: every frame counts, the loading screens' too; else only
+    /// frames the GPU draws in.
+    pub loading: bool,
+    /// `BAREMETAL_POOL_RUNS_CUT_AT_WORLD` (with the drawn clock).
+    pub cut: bool,
+    /// `BAREMETAL_POOL_RUNS_IDLE_BURST` (with `loading`).
+    pub burst: bool,
+    /// `BAREMETAL_POOL_RUNS_IDLE_STREAM_ONLY`: only the stream pool's pages go.
+    pub stream_only: bool,
+    /// `BAREMETAL_POOL_PAGES_KEEP`: no run goes.
+    pub keep_runs: bool,
+    /// A cap on the runs' length, in bytes, under the host's (`LONGEST`, `LONGEST_PAGED` for a paged
+    /// pool); `None`: the host's.
+    pub longest: Option<u64>,
+    /// `BAREMETAL_POOL_PAGES_GAP_KB`, in bytes.
+    pub gap: u64,
+    /// `BAREMETAL_POOL_RELEASE_GONE_RUNS`: the frames a gone run's buffer is still held; `None`:
+    /// held to the end (the heap entries that name it keep it).
+    pub release_after: Option<u64>,
+}
+
+impl Policy {
+    pub fn off() -> Policy {
+        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None }
+    }
+
+    /// `name:key=value,key,...` with keys `idle=<frames>`, `loading`, `cut`, `burst`, `stream_only`,
+    /// `keep`, `longest=<n>[k|m]`, `gap=<n>[k|m]`, `release=<frames>`.
+    pub fn parse(spec: &str) -> Result<Policy, String> {
+        let (name, rest) = spec.split_once(':').unwrap_or((spec, ""));
+        let mut p = Policy { name: name.trim().to_string(), ..Policy::off() };
+        let size = |v: &str| -> Result<u64, String> {
+            let v = v.trim().to_ascii_lowercase();
+            let (n, mul) = match v.strip_suffix('m') {
+                Some(n) => (n.to_string(), MIB),
+                None => match v.strip_suffix('k') {
+                    Some(n) => (n.to_string(), 1 << 10),
+                    None => (v.clone(), 1),
+                },
+            };
+            n.parse::<u64>().map(|n| n * mul).map_err(|e| format!("{v}: {e}"))
+        };
+        for item in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (k, v) = item.split_once('=').unwrap_or((item, ""));
+            match k {
+                "idle" => p.frames = Some(v.parse().map_err(|e| format!("idle: {e}"))?),
+                "loading" => p.loading = true,
+                "cut" => p.cut = true,
+                "burst" => p.burst = true,
+                "stream_only" => p.stream_only = true,
+                "keep" => p.keep_runs = true,
+                "longest" => p.longest = Some(size(v)?),
+                "gap" => p.gap = size(v)?,
+                "release" => p.release_after = Some(v.parse().map_err(|e| format!("release: {e}"))?),
+                _ => return Err(format!("unknown policy key {k}")),
+            }
+        }
+        Ok(p)
+    }
+}
+
+/// One pool's inputs at the last follow, as bitmaps.
+struct PoolNow {
+    id: usize,
+    base: usize,
+    len: u64,
+    paged: bool,
+    reach: Vec<u64>,
+    alive: Option<Vec<u64>>,
+    textures: Vec<u64>,
+}
+
+impl PoolNow {
+    fn of(p: &PoolSeen) -> PoolNow {
+        let pages = p.len.div_ceil(PAGE);
+        PoolNow {
+            id: p.id as usize,
+            base: p.base as usize,
+            len: p.len,
+            paged: p.paged,
+            reach: bits_of_runs(&p.reach, pages),
+            alive: p.alive.as_ref().map(|a| bits_of_runs(a, 1 << 20)),
+            textures: bits_of_runs(&p.textures, pages),
+        }
+    }
+
+    fn shown(&self, chunk: u64, page: u64) -> bool {
+        let c = page * PAGE / chunk;
+        bit(&self.reach, page) && self.alive.as_ref().is_none_or(|a| bit(a, c)) && !bit(&self.textures, page)
+    }
+}
+
+/// A buffer over pool memory: its bytes, and whether work used it.
+#[derive(Clone, Copy)]
+struct Buf {
+    bytes: u64,
+    used: bool,
+}
+
+/// What the replay saw at one point.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub frame: u64,
+    pub runs: u64,
+    pub runs_mib: u64,
+    pub working_set_mib: u64,
+    pub wired_mib: u64,
+    /// The wired memory the trace measured here, if it did.
+    pub measured_mib: Option<u32>,
+    /// Pages violated now (marked or named while no run held them, not held since).
+    pub violated: u64,
+}
+
+/// What the replay saw in all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Summary {
+    pub peak_runs_mib: u64,
+    pub peak_working_set_mib: u64,
+    pub peak_wired_mib: u64,
+    pub end_runs_mib: u64,
+    /// Marks of pages no run held: each a frame's loads that read zeros.
+    pub touches: u64,
+    /// Of them, marks that say the GPU wrote: stores lost.
+    pub lost_writes: u64,
+    /// Pages that were violated at least once.
+    pub pages: u64,
+    /// The longest a page stayed violated, in frames, and the mean: from the sweep before the one
+    /// that found it marked (its lookup came after that) until a run held it.
+    pub longest_frames: u64,
+    pub mean_frames: u64,
+    /// Runs let go, and their bytes; runs made, in all.
+    pub dropped: u64,
+    pub dropped_bytes: u64,
+    pub dropped_mib: u64,
+    pub made: u64,
+    /// Follows the replay made because the policy's stamp moved.
+    pub own_follows: u64,
+}
+
+/// A replay in progress.
+pub(crate) struct Replay {
+    policy: Policy,
+    header: Header,
+    idle: RunsIdle,
+    runs: Regions,
+    pools: Vec<PoolNow>,
+    counted: u64,
+    first_bound: u64,
+    generation: u64,
+    stamp: u64,
+    frame: u64,
+    /// Run buffers by `(pool, from)`.
+    bufs: HashMap<(usize, u64), (u64, Buf)>,
+    /// Gone runs' buffers still held: the frame each went.
+    gone: Vec<(u64, Buf)>,
+    /// The trace's other buffers.
+    other: HashMap<u64, Buf>,
+    /// Pages violated now: `(pool, page)` and the frame since.
+    open: HashMap<(usize, u64), u64>,
+    ever: HashSet<(usize, u64)>,
+    closed_frames: Vec<u64>,
+    summary: Summary,
+    pub rows: Vec<Row>,
+}
+
+impl Replay {
+    pub fn new(header: Header, policy: Policy) -> Replay {
+        let idle = RunsIdle::with(policy.frames, policy.loading, policy.cut, policy.burst);
+        let runs = Regions::new(policy.gap, RUN_IDLE);
+        Replay {
+            policy,
+            header,
+            idle,
+            runs,
+            pools: Vec::new(),
+            counted: 0,
+            first_bound: 0,
+            generation: 0,
+            stamp: 0,
+            frame: 0,
+            bufs: HashMap::new(),
+            gone: Vec::new(),
+            other: HashMap::new(),
+            open: HashMap::new(),
+            ever: HashSet::new(),
+            closed_frames: Vec::new(),
+            summary: Summary::default(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn record(&mut self, r: &Record) {
+        match r {
+            Record::Follow { frame, counted, first_bound, generation, mapped, pools } => {
+                self.frame = *frame;
+                self.pools = pools.iter().map(PoolNow::of).collect();
+                (self.counted, self.first_bound, self.generation) = (*counted, *first_bound, *generation);
+                self.follow(*frame, mapped.as_deref());
+            }
+            Record::Sweep { frame, marks } => self.sweep(*frame, marks),
+            Record::Ask { frame, pool, at, size, .. } => self.ask(*frame, *pool as usize, *at, *size),
+            Record::Buffer { frame, event, id, bytes } => {
+                self.frame = *frame;
+                match event {
+                    BufferEvent::Made => {
+                        self.other.insert(*id, Buf { bytes: *bytes, used: false });
+                    }
+                    BufferEvent::FirstUsed => {
+                        self.other.entry(*id).or_insert(Buf { bytes: *bytes, used: true }).used = true;
+                    }
+                    BufferEvent::Released => {
+                        self.other.remove(id);
+                    }
+                }
+            }
+            Record::Frame { frame, wired_mib } => {
+                self.frame = *frame;
+                self.row(*wired_mib);
+            }
+        }
+    }
+
+    /// The runs are followed with the inputs of the last follow of the trace (`mapped`: the pool
+    /// ranges a mapping changed over, for a follow of the trace), by `follow::follow_pools`, the code
+    /// `NativeHost::follow_runs` runs.
+    fn follow(&mut self, frame: u64, mapped: Option<&[(u64, u64, u64)]>) {
+        let chunk = self.header.chunk.max(1);
+        let ranges: Option<Vec<(usize, u64, u64)>> = mapped.map(|m| m.iter().map(|&(p, o, n)| (p as usize, o, n)).collect());
+        let all = mapped.is_none();
+        let stream = self.header.stream_pool.map(|s| s as usize);
+        let went = {
+            let pools = &self.pools;
+            let texture = |pool: usize, page: u64| pools.iter().any(|p| p.id == pool && bit(&p.textures, page));
+            let changed = |_| if all { None } else { Some((0..ranges.as_ref().map_or(0, Vec::len)).map(|i| (i, i + 1)).collect()) };
+            let pool_ranges = |at: u64, _| ranges.as_ref().and_then(|r| r.get(at as usize)).copied().into_iter().collect();
+            let inp = FollowInputs {
+                frame,
+                counted: self.counted,
+                first_bound: self.first_bound,
+                generation: self.generation,
+                chunk,
+                pools: pools
+                    .iter()
+                    .map(|p| PoolIn { id: p.id, base: p.base, len: p.len, reach: &p.reach, alive: p.alive.as_deref(), paged: p.paged })
+                    .collect(),
+                texture: &texture,
+                changed: &changed,
+                pool_ranges: &pool_ranges,
+            };
+            let opts = FollowOpts { stream_only: self.policy.stream_only, stream, keep_runs: self.policy.keep_runs, recut: false, longest_cap: self.policy.longest };
+            follow_pools(&mut self.idle, &mut self.runs, &inp, &opts)
+        };
+        for (pool, from, n) in went {
+            self.summary.dropped += 1;
+            self.summary.dropped_bytes += n as u64;
+            if let Some((_, b)) = self.bufs.remove(&(pool, from as u64)) {
+                self.gone.push((frame, b));
+            }
+        }
+        self.stamp = self.idle.stamp();
+        self.sync_bufs();
+        // Pages a run holds again are no longer violated.
+        let runs = &self.runs;
+        let mut closed = Vec::new();
+        self.open.retain(|&(pool, page), since| {
+            let held = runs.find(pool, page * PAGE).is_some();
+            if held {
+                closed.push(frame.saturating_sub(*since));
+            }
+            !held
+        });
+        self.closed_frames.extend(closed);
+        if let Some(after) = self.policy.release_after {
+            self.gone.retain(|&(went, _)| frame.saturating_sub(went) < after);
+        }
+    }
+
+    /// The run buffers follow the runs there are now.
+    fn sync_bufs(&mut self) {
+        let mut now: HashMap<(usize, u64), u64> = HashMap::new();
+        for p in &self.pools {
+            let pages = p.len.div_ceil(PAGE);
+            let mut page = 0;
+            while page < pages {
+                match self.runs.find(p.id, page * PAGE) {
+                    Some((from, n)) => {
+                        now.insert((p.id, from), n);
+                        page = (from + n).div_ceil(PAGE).max(page + 1);
+                    }
+                    None => page += 1,
+                }
+            }
+        }
+        // A run that changed under the same start is a new buffer; the old one is gone.
+        let frame = self.frame;
+        let gone: Vec<(usize, u64)> = self.bufs.iter().filter(|(k, (n, _))| now.get(k) != Some(n)).map(|(k, _)| *k).collect();
+        for k in gone {
+            if let Some((_, b)) = self.bufs.remove(&k) {
+                self.gone.push((frame, b));
+            }
+        }
+        for (k, n) in now {
+            self.bufs.entry(k).or_insert_with(|| {
+                self.summary.made += 1;
+                (n, Buf { bytes: n, used: false })
+            });
+        }
+    }
+
+    fn use_page(&mut self, pool: usize, at: u64) {
+        if let Some((from, _)) = self.runs.find(pool, at)
+            && let Some((_, b)) = self.bufs.get_mut(&(pool, from))
+        {
+            b.used = true;
+        }
+    }
+
+    fn sweep(&mut self, frame: u64, marks: &[Mark]) {
+        self.frame = frame;
+        let chunk = self.header.chunk.max(1);
+        for m in marks {
+            let (pool, page) = (m.pool as usize, u64::from(m.page));
+            let at = page * PAGE;
+            let held = self.runs.find(pool, at).is_some();
+            if held {
+                self.use_page(pool, at);
+            } else if self.pools.iter().any(|p| p.id == pool && p.shown(chunk, page)) {
+                self.summary.touches += 1;
+                self.summary.lost_writes += u64::from(m.wrote);
+                // The lookup happened since the last sweep: zeros were read from up to then.
+                self.open.entry((pool, page)).or_insert(frame.saturating_sub(u64::from(self.header.sweep_frames)));
+                self.ever.insert((pool, page));
+            }
+            self.idle.marked(pool, at, held, frame);
+        }
+        self.idle.swept(frame);
+        if self.idle.stamp() != self.stamp && !self.pools.is_empty() {
+            self.summary.own_follows += 1;
+            self.follow(frame, Some(&[]));
+        }
+    }
+
+    fn ask(&mut self, frame: u64, pool: usize, at: u64, size: u64) {
+        self.frame = frame;
+        let Some(len) = self.pools.iter().find(|p| p.id == pool).map(|p| p.len) else { return };
+        if self.runs.held(pool, at, size).is_none() {
+            self.runs.hold(pool, len, at, size, frame);
+            self.sync_bufs();
+        }
+        self.idle.asked(pool, at, frame);
+        self.use_page(pool, at);
+    }
+
+    fn row(&mut self, measured: Option<u32>) {
+        let mib = |b: u64| b / MIB;
+        let census = self.runs.census();
+        let all = self.bufs.values().map(|(_, b)| *b).chain(self.gone.iter().map(|(_, b)| *b)).chain(self.other.values().copied());
+        let (mut ws, mut wired) = (0, 0);
+        for b in all {
+            ws += b.bytes;
+            if b.used {
+                wired += b.bytes;
+            }
+        }
+        let row = Row {
+            frame: self.frame,
+            runs: census.runs,
+            runs_mib: mib(census.bytes),
+            working_set_mib: mib(ws),
+            wired_mib: WIRED_BASE_MIB + mib(wired),
+            measured_mib: measured,
+            violated: self.open.len() as u64,
+        };
+        let s = &mut self.summary;
+        s.peak_runs_mib = s.peak_runs_mib.max(row.runs_mib);
+        s.peak_working_set_mib = s.peak_working_set_mib.max(row.working_set_mib);
+        s.peak_wired_mib = s.peak_wired_mib.max(row.wired_mib);
+        s.end_runs_mib = row.runs_mib;
+        self.rows.push(row);
+    }
+
+    pub fn finish(mut self) -> (Summary, Vec<Row>) {
+        self.row(None);
+        let frame = self.frame;
+        let mut all = std::mem::take(&mut self.closed_frames);
+        all.extend(self.open.values().map(|&since| frame.saturating_sub(since)));
+        let s = &mut self.summary;
+        s.pages = self.ever.len() as u64;
+        s.dropped_mib = s.dropped_bytes / MIB;
+        s.longest_frames = all.iter().copied().max().unwrap_or(0);
+        s.mean_frames = if all.is_empty() { 0 } else { all.iter().sum::<u64>() / all.len() as u64 };
+        (self.summary, self.rows)
+    }
+}
+
+/// Replays a whole trace under a policy.
+pub(crate) fn replay(header: &Header, records: &[Record], policy: Policy) -> (Summary, Vec<Row>) {
+    let mut r = Replay::new(header.clone(), policy);
+    for rec in records {
+        r.record(rec);
+    }
+    r.finish()
+}
+
+/// A line per policy.
+pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], rows: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::from(
+        "policy               peak runs MiB  peak working set MiB  peak wired est MiB  end runs MiB  touches  lost writes  pages  longest/mean frames  dropped (MiB)  made  own follows\n",
+    );
+    for p in policies {
+        let (s, rs) = replay(header, records, p.clone());
+        let _ = writeln!(
+            out,
+            "{:20} {:>13}  {:>20}  {:>18}  {:>12}  {:>7}  {:>11}  {:>5}  {:>9}/{:<9}  {:>6} ({:>5})  {:>5}  {:>11}",
+            p.name, s.peak_runs_mib, s.peak_working_set_mib, s.peak_wired_mib, s.end_runs_mib, s.touches, s.lost_writes, s.pages,
+            s.longest_frames, s.mean_frames, s.dropped, s.dropped_mib, s.made, s.own_follows
+        );
+        if rows {
+            for r in rs {
+                let _ = writeln!(
+                    out,
+                    "  frame {:>6} runs {:>5} ({:>5} MiB) working set {:>5} MiB wired est {:>5} MiB measured {:>5} violated {}",
+                    r.frame, r.runs, r.runs_mib, r.working_set_mib, r.wired_mib,
+                    r.measured_mib.map_or("-".to_string(), |m| m.to_string()), r.violated
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The policies replayed when none are asked for.
+pub(crate) fn usual() -> Vec<Policy> {
+    [
+        "off",
+        "idle64:idle=64",
+        "idle256:idle=256",
+        "idle64-cut:idle=64,cut",
+        "idle64-loading:idle=64,loading",
+        "idle64-loading-burst:idle=64,loading,burst",
+        "idle64-stream:idle=64,stream_only",
+        "idle64-release:idle=64,release=16",
+        "cap8m:longest=8m",
+        "idle64-cap8m-release:idle=64,longest=8m,release=16",
+    ]
+        .iter()
+        .map(|s| Policy::parse(s).unwrap())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pool_trace::{Mark, Writer};
+    use super::*;
+
+    const MB64: u64 = 64 << 20;
+
+    /// A made-up run: two pools of 64 and 32 MiB the GPU reaches whole (pool 1 the stream pool, paged:
+    /// runs of 1 MiB; pool 2 not: one run).
+    /// Frames 0-199 load (sweeps find nothing marked); from 200 the world marks pages 0-99 of pool 1
+    /// every sweep, page 5 written; at frame 400 a camera cut marks pages 600-609 once; pool 2 is
+    /// never marked. The host follows every 64 frames (the one at frame 192 after the world's burst of
+    /// first binds) and measures wired every 32.
+    fn made_up() -> (Header, Vec<Record>) {
+        let header = Header { page: PAGE, chunk: MB64, sweep_frames: 8, stream_pool: Some(1) };
+        let pool = |id: u64, len: u64| PoolSeen {
+            id,
+            base: 0x7000_0000 + id * (1 << 30),
+            len,
+            paged: id == 1,
+            reach: vec![(0, (len / PAGE) as u32)],
+            alive: None,
+            textures: vec![],
+        };
+        let mut recs = Vec::new();
+        for frame in 0..600u64 {
+            if frame % 64 == 0 {
+                recs.push(Record::Follow {
+                    frame,
+                    counted: 0,
+                    first_bound: if frame < 192 { 5 } else { 1200 },
+                    generation: 1,
+                    mapped: if frame == 0 { None } else { Some(vec![]) },
+                    pools: vec![pool(1, MB64), pool(2, MB64 / 2)],
+                });
+            }
+            if frame % 8 == 0 && frame > 0 {
+                let mut marks = Vec::new();
+                if frame >= 200 {
+                    marks.extend((0..100).map(|page| Mark { pool: 1, page, held: true, wrote: page == 5 }));
+                }
+                if frame == 400 {
+                    marks.extend((600..610).map(|page| Mark { pool: 1, page, held: true, wrote: false }));
+                }
+                recs.push(Record::Sweep { frame, marks });
+            }
+            if frame % 32 == 0 {
+                recs.push(Record::Frame { frame, wired_mib: None });
+            }
+        }
+        // Through the writer and back, as a trace from the phone comes.
+        let mut w = Writer::new(Vec::new(), &header).unwrap();
+        for r in &recs {
+            w.record(r).unwrap();
+        }
+        pool_trace::read(&w.into_inner()[..]).unwrap()
+    }
+
+    #[test]
+    fn with_nothing_let_go_nothing_is_missed() {
+        let (h, recs) = made_up();
+        let (s, rows) = replay(&h, &recs, Policy::off());
+        assert_eq!((s.touches, s.lost_writes, s.pages, s.dropped), (0, 0, 0, 0));
+        assert_eq!(s.peak_runs_mib, 96);
+        // Wired counts a run once work used it: of pool 1's runs of 1 MiB, those of pages 0-99 (7) from
+        // frame 200 and of pages 600-609 (2) from frame 400; pool 2's never.
+        assert_eq!(rows.iter().find(|r| r.frame == 192).unwrap().wired_mib, WIRED_BASE_MIB);
+        assert_eq!(rows.iter().find(|r| r.frame == 384).unwrap().wired_mib, WIRED_BASE_MIB + 7);
+        assert_eq!(rows.last().unwrap().wired_mib, WIRED_BASE_MIB + 9);
+        assert_eq!(s.peak_working_set_mib, 96);
+    }
+
+    #[test]
+    fn letting_idle_pages_go_through_loading_misses_the_world_and_the_cut() {
+        let (h, recs) = made_up();
+        let (s, _) = replay(&h, &recs, Policy::parse("idle64:idle=64,loading").unwrap());
+        assert!(s.dropped > 0, "the loading's pages go");
+        // The world's first sweep marks 100 pages no run holds; the cut 10 more.
+        assert_eq!(s.pages, 110, "{s:?}");
+        assert!(s.lost_writes >= 1, "page 5 was written while let go");
+        assert!(s.longest_frames <= 64, "a marked page comes back at the next follow: {s:?}");
+        assert!(s.own_follows > 0);
+        // What the world does not use goes again, so the runs end smaller than with nothing let go.
+        assert!(s.end_runs_mib < 96, "{s:?}");
+    }
+
+    /// Counting only frames drawn, the loading's pages stand until the world draws: the world's
+    /// first sweep misses nothing, the camera cut 200 drawn frames later misses its 10 pages.
+    #[test]
+    fn the_drawn_clock_keeps_what_the_loading_left_until_the_world_draws() {
+        let (h, recs) = made_up();
+        let (s, _) = replay(&h, &recs, Policy::parse("d:idle=64").unwrap());
+        assert_eq!(s.pages, 10, "{s:?}");
+        assert!(s.dropped > 0);
+    }
+
+    /// Every frame counting, with the burst: the world's first binds bring every page back, so the
+    /// world's first sweep misses nothing; the camera cut still misses its pages.
+    #[test]
+    fn the_burst_brings_the_loading_back_for_the_world() {
+        let (h, recs) = made_up();
+        let (s, _) = replay(&h, &recs, Policy::parse("b:idle=64,loading,burst").unwrap());
+        assert_eq!(s.pages, 10, "{s:?}");
+    }
+
+    #[test]
+    fn stream_only_keeps_the_other_pools() {
+        let (h, recs) = made_up();
+        let (all, _) = replay(&h, &recs, Policy::parse("a:idle=64").unwrap());
+        let (stream, _) = replay(&h, &recs, Policy::parse("s:idle=64,stream_only").unwrap());
+        assert_eq!(stream.pages, all.pages, "pool 2 is never marked, so keeping it misses nothing");
+        assert!(stream.end_runs_mib >= all.end_runs_mib + 32, "{stream:?} {all:?}");
+    }
+
+    #[test]
+    fn gone_buffers_count_until_released() {
+        let (h, recs) = made_up();
+        let (_, held) = replay(&h, &recs, Policy::parse("h:idle=64").unwrap());
+        let (_, released) = replay(&h, &recs, Policy::parse("r:idle=64,release=16").unwrap());
+        let (held, released) = (held.last().unwrap(), released.last().unwrap());
+        // Held, every buffer made stays: the 96 MiB, and the cut's two runs of 1 MiB made again.
+        assert_eq!(held.working_set_mib, 98, "gone runs' buffers held");
+        assert!(released.working_set_mib < 32, "{released:?}");
+        assert_eq!(held.runs_mib, released.runs_mib);
+    }
+
+    #[test]
+    fn shorter_runs_are_more_runs() {
+        let (h, recs) = made_up();
+        let (long, _) = replay(&h, &recs, Policy::off());
+        let (short, _) = replay(&h, &recs, Policy::parse("c:longest=8m").unwrap());
+        assert_eq!((long.made, short.made), (64 + 1, 64 + 4), "pool 2's one run of 32 MiB, cut in 8 MiB runs");
+        assert_eq!(short.peak_runs_mib, long.peak_runs_mib);
+    }
+
+    #[test]
+    fn policies_parse() {
+        assert_eq!(
+            Policy::parse("x:idle=64,loading,cut,burst,stream_only,longest=8m,gap=64k,release=16,keep").unwrap(),
+            Policy {
+                name: "x".into(),
+                frames: Some(64),
+                loading: true,
+                cut: true,
+                burst: true,
+                stream_only: true,
+                keep_runs: true,
+                longest: Some(8 << 20),
+                gap: 64 << 10,
+                release_after: Some(16)
+            }
+        );
+        assert!(Policy::parse("x:bogus").is_err());
+        assert_eq!(usual().len(), 10);
+    }
+
+    /// The usual policies over the made-up run, a line each (`--nocapture` prints the table).
+    #[test]
+    fn the_usual_table() {
+        let (h, recs) = made_up();
+        let t = table(&h, &recs, &usual(), false);
+        println!("{t}");
+        assert_eq!(t.lines().count(), 1 + usual().len());
+    }
+
+    /// `BAREMETAL_POOL_REPLAY=<trace>`: replays a trace from the phone (see the module's notes).
+    #[test]
+    #[ignore]
+    fn replay_a_trace() {
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let (h, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let policies = match std::env::var("BAREMETAL_POOL_REPLAY_POLICIES") {
+            Ok(s) => s.split(';').filter(|s| !s.trim().is_empty()).map(|s| Policy::parse(s).unwrap()).collect(),
+            Err(_) => usual(),
+        };
+        let rows = std::env::var("BAREMETAL_POOL_REPLAY_ROWS").is_ok_and(|v| v == "1");
+        let t0 = std::time::Instant::now();
+        println!("{} records, {:?}", recs.len(), h);
+        print!("{}", table(&h, &recs, &policies, rows));
+        println!("{:.1} s", t0.elapsed().as_secs_f64());
+    }
+}

@@ -1,0 +1,21 @@
+# The pool runs' policy (`runs_idle`, `regions`) replayed on a pool trace (`pool_trace`) on any host,
+# Windows included, where baremetal-gpu's own tests do not build. The policy's files are the crate's
+# own, taken with #[path]; see src/main.rs. Not a workspace member:
+#   cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [<policy> ...]
+#   cargo test --release --manifest-path tools/pool-replay/Cargo.toml
+[package]
+name = "pool-replay"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "pool_replay"
+path = "src/main.rs"
+
+[dependencies]
+baremetal-core = { path = "../../crates/baremetal-core" }
+tracing = "0.1.44"
+
+[workspace]

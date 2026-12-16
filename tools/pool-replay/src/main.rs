@@ -1,0 +1,56 @@
+//! `pool_replay <trace> [<policy> ...]`: the pool runs' policy replayed on a pool trace from the phone
+//! (`BAREMETAL_POOL_TRACE`), one line per policy (`Policy::parse`: `name:idle=64,stream_only,...`;
+//! the usual set without any). `--rows` prints each policy's rows too.
+//!
+//! The policy is baremetal-gpu's own code: `regions.rs`, `runs_idle.rs`, `follow.rs`, `pool_trace.rs`
+//! and `pool_replay.rs` are compiled here from the crate's sources, as siblings, as they are in its
+//! `native` module. Only `use_marks::SWEEP_FRAMES` is restated (that module needs the GPU backend);
+//! a test checks it against the crate's.
+#![allow(dead_code)]
+
+#[path = "../../../crates/baremetal-gpu/src/native/regions.rs"]
+mod regions;
+#[path = "../../../crates/baremetal-gpu/src/native/runs_idle.rs"]
+mod runs_idle;
+#[path = "../../../crates/baremetal-gpu/src/native/follow.rs"]
+mod follow;
+#[path = "../../../crates/baremetal-gpu/src/native/pool_trace.rs"]
+mod pool_trace;
+#[path = "../../../crates/baremetal-gpu/src/native/pool_replay.rs"]
+mod pool_replay;
+
+mod use_marks {
+    /// `baremetal-gpu`'s `native::use_marks::SWEEP_FRAMES`.
+    pub(crate) const SWEEP_FRAMES: u64 = 8;
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let rows = args.iter().any(|a| a == "--rows");
+    args.retain(|a| a != "--rows");
+    let Some(path) = args.first().cloned() else {
+        eprintln!("usage: pool_replay <trace> [--rows] [<name:key=value,...> ...]");
+        std::process::exit(2);
+    };
+    let policies = if args.len() > 1 {
+        args[1..].iter().map(|s| pool_replay::Policy::parse(s).unwrap_or_else(|e| panic!("{s}: {e}"))).collect()
+    } else {
+        pool_replay::usual()
+    };
+    let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let (header, records) = pool_trace::read(std::io::BufReader::new(file)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let t0 = std::time::Instant::now();
+    println!("{} records; {:?}", records.len(), header);
+    print!("{}", pool_replay::table(&header, &records, &policies, rows));
+    println!("{:.1} s for {} policies", t0.elapsed().as_secs_f64(), policies.len());
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sweep_frames_is_the_crates() {
+        let src = include_str!("../../../crates/baremetal-gpu/src/native/use_marks.rs");
+        let want = format!("pub(crate) const SWEEP_FRAMES: u64 = {};", super::use_marks::SWEEP_FRAMES);
+        assert!(src.contains(&want), "use_marks.rs no longer says `{want}`");
+    }
+}

@@ -52,6 +52,11 @@ pub(crate) mod compute_warm;
 pub mod boot_warm;
 pub(crate) mod follow;
 pub(crate) mod runs_idle;
+// The pool trace's format and its replay; tools/pool-replay builds them on any host.
+#[cfg(test)]
+pub(crate) mod pool_trace;
+#[cfg(test)]
+mod pool_replay;
 pub(crate) mod use_marks;
 pub(crate) mod write_guard;
 mod fast_trace;

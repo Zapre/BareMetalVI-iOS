@@ -1,0 +1,37 @@
+# pool-replay
+
+Replays a pool trace from the phone (`BAREMETAL_POOL_TRACE`) through the pool runs' policy, the
+code the phone runs: `baremetal-gpu`'s `regions.rs`, `runs_idle.rs` and `follow.rs`, compiled here
+from the crate's sources with `#[path]`. `baremetal-gpu`'s own tests do not build on Windows. The
+format is in `crates/baremetal-gpu/src/native/pool_trace.rs`; the replay and what it reports are in
+`pool_replay.rs` beside it.
+
+    cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [--rows] [<policy> ...]
+    cargo test --release --manifest-path tools/pool-replay/Cargo.toml
+
+A policy is `name:key=value,...`:
+
+| key | the switch it stands for |
+|---|---|
+| `idle=<frames>` | `BAREMETAL_POOL_RUNS_IDLE` |
+| `loading` | `BAREMETAL_POOL_RUNS_IDLE_LOADING` (every frame counts) |
+| `cut` | `BAREMETAL_POOL_RUNS_CUT_AT_WORLD` |
+| `burst` | `BAREMETAL_POOL_RUNS_IDLE_BURST` |
+| `stream_only` | `BAREMETAL_POOL_RUNS_IDLE_STREAM_ONLY` |
+| `keep` | `BAREMETAL_POOL_PAGES_KEEP` |
+| `longest=<n>[k\|m]` | a cap on run length, under the host's |
+| `gap=<n>[k\|m]` | `BAREMETAL_POOL_PAGES_GAP_KB` |
+| `release=<frames>` | `BAREMETAL_POOL_RELEASE_GONE_RUNS`, modelled as a buffer held that many frames |
+
+With no policies given, the usual set is replayed (`pool_replay::usual`). Each policy gets one line:
+- peak runs;
+- peak working set (every live buffer whole, overlaps counted per buffer);
+- peak estimated wired (1,314 MiB plus every live buffer work has used, whole: the phone's fit, see
+  `pool_replay.rs`);
+- violations: pages a lookup or a command reached while the policy had let their run go, with the
+  marks that were stores (lost writes) and how long the pages read zeros.
+
+Record the trace with nothing let go (`BAREMETAL_POOL_RUNS_IDLE` off or long). Its marks are then
+every page the GPU used.
+
+A trace is game-derived data. Keep it outside the repository.
