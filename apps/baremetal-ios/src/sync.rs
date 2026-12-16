@@ -67,6 +67,14 @@ const INDEX: &str = ".sync-index";
 /// The reader's miss list, under the data root (`gpk::miss_list` beside the packs).
 const MISS_LIST: &str = "bootpack/gpk-misses.txt";
 const PUSHED: &str = ".sync-pushed";
+/// A file of `logs/` this large or larger that is not a log (a pool trace, up to 512 MiB) is
+/// resumed after a relaunch, into the folder of the launch that began to send it, and gets a
+/// `<name>.sha256` beside it once it is whole and still.
+const UP_RESUME: u64 = 4 << 20;
+/// How long such a file must be unchanged before its hash is sent.
+const UP_STILL: Duration = Duration::from_secs(30);
+/// Where the uploads of such files stand, across launches.
+const UPLOADS: &str = ".sync-uploads";
 /// The PC's translations, a folder per translator build: only the app's own is fetched.
 const TRANSLATIONS: &str = "translations/";
 
@@ -1172,6 +1180,50 @@ impl Link {
         self.request("POST", &path, Some(&body)).map(|_| ())
     }
 
+    /// Sends `<name>.sha256` (`sha256 <hex>  size <bytes>`) beside a large file that went whole
+    /// and has not changed for a while, into the folder that holds it, once per length. Returns
+    /// whether it went.
+    fn send_hash(
+        &mut self,
+        build: &str,
+        name: &str,
+        path: &Path,
+        len: u64,
+        pushed: &mut Pushed,
+    ) -> Result<bool, String> {
+        let still = pushed.still;
+        let Some(b) = pushed.big.get_mut(name) else {
+            return Ok(false);
+        };
+        if b.hashed == len || b.sent != len {
+            return Ok(false);
+        }
+        let unchanged = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= still);
+        if !unchanged {
+            return Ok(false);
+        }
+        let Ok(digest) = hash_file(path) else {
+            return Ok(false);
+        };
+        // Grown while it was read: the next round says.
+        if std::fs::metadata(path).map_or(0, |m| m.len()) != len {
+            return Ok(false);
+        }
+        let body = format!("sha256 {digest}  size {len}\n");
+        let url = format!(
+            "/v1/upload?build={build}&run={}&name={}&o=0",
+            b.run,
+            percent(&format!("{name}.sha256"))
+        );
+        self.request("POST", &url, Some(body.as_bytes()))?;
+        b.hashed = len;
+        Ok(true)
+    }
+
     /// Sends what a run leaves behind: `logs/` (only what was added since the last push of this
     /// launch), the seeds file, the list of reads the packs lacked, and shader misses not sent
     /// before. Returns files and bytes sent.
@@ -1201,6 +1253,12 @@ impl Link {
             .lines()
             .map(str::to_owned)
             .collect();
+        let uploads_path = root.join(UPLOADS);
+        if !pushed.loaded {
+            pushed.big = read_uploads(&uploads_path);
+            pushed.loaded = true;
+        }
+        let mut big_changed = false;
         let mut found = Vec::new();
         walk(&root.join("logs"), &mut found);
         // The seeds file, and the packed-data reader's list of what the packs lacked (a line per
@@ -1245,6 +1303,9 @@ impl Link {
                 continue;
             }
             let is_log = name.ends_with(".log");
+            let first = !pushed.files.contains_key(&name);
+            let big =
+                !is_log && !report && (len >= pushed.resume_min || pushed.big.contains_key(&name));
             let mut state = pushed.files.get(&name).copied().unwrap_or_else(|| {
                 let base = if is_log && len > UP_KEEP {
                     line_start(&path, len - UP_KEEP)
@@ -1257,6 +1318,21 @@ impl Link {
                     tail: false,
                 }
             });
+            if big && first {
+                // A file an earlier launch began to send (a run killed while it wrote its trace)
+                // goes on where it stopped, into that launch's folder, if its bytes up to there are
+                // still the ones sent; otherwise it goes again, whole, in this launch's.
+                match pushed.big.get(&name) {
+                    Some(b) if b.sent <= len && tail_check(&path, b.sent) == b.check => {
+                        state.sent = b.sent;
+                    }
+                    Some(_) => {
+                        pushed.big.remove(&name);
+                        big_changed = true;
+                    }
+                    None => {}
+                }
+            }
             if len < state.sent {
                 // The file shrank (the log was rotated): it goes again from its start.
                 state = Sent {
@@ -1264,8 +1340,18 @@ impl Link {
                     sent: 0,
                     tail: false,
                 };
+                if pushed.big.remove(&name).is_some() {
+                    big_changed = true;
+                }
             }
+            let target = match pushed.big.get(&name) {
+                Some(b) if big => b.run.clone(),
+                _ => run.to_owned(),
+            };
             if len == state.sent {
+                if big && self.send_hash(build, &name, &path, len, pushed)? {
+                    big_changed = true;
+                }
                 continue;
             }
             if is_log && len - state.sent > UP_TAIL {
@@ -1289,7 +1375,7 @@ impl Link {
             let from = state.sent;
             let to = match self.push_range(
                 build,
-                run,
+                &target,
                 &name,
                 &path,
                 state.base,
@@ -1301,7 +1387,7 @@ impl Link {
                 // restarted into another one): send it again from where its copy starts.
                 Err(e) if e == "stale" => self.push_range(
                     build,
-                    run,
+                    &target,
                     &name,
                     &path,
                     state.base,
@@ -1326,6 +1412,21 @@ impl Link {
                     state.tail = false;
                 }
             }
+            if big {
+                let b = pushed.big.entry(name.clone()).or_insert_with(|| Big {
+                    run: target.clone(),
+                    sent: 0,
+                    check: String::new(),
+                    hashed: 0,
+                });
+                b.run = target.clone();
+                b.sent = to;
+                b.check = tail_check(&path, to);
+                big_changed = true;
+                if to >= len {
+                    self.send_hash(build, &name, &path, len, pushed)?;
+                }
+            }
             pushed.files.insert(name, state);
             if to != from {
                 files += 1;
@@ -1335,6 +1436,9 @@ impl Link {
                 done.insert(report_key);
                 save_pushed(&pushed_path, &done);
             }
+        }
+        if big_changed {
+            save_uploads(&uploads_path, root, &pushed.big);
         }
         // Misses are written once and never change: each goes to the PC once, ever.
         let mut misses = Vec::new();
@@ -1409,6 +1513,11 @@ pub struct Pushed {
     files: HashMap<String, Sent>,
     piece: usize,
     round: Duration,
+    /// Large files' uploads, across launches ([`UPLOADS`]), read at the first push.
+    big: HashMap<String, Big>,
+    loaded: bool,
+    resume_min: u64,
+    still: Duration,
 }
 
 impl Default for Pushed {
@@ -1417,6 +1526,10 @@ impl Default for Pushed {
             files: HashMap::new(),
             piece: UP_PIECE,
             round: UP_ROUND,
+            big: HashMap::new(),
+            loaded: false,
+            resume_min: UP_RESUME,
+            still: UP_STILL,
         }
     }
 }
@@ -1427,6 +1540,75 @@ impl Pushed {
         self.round = round;
         self
     }
+
+    /// With another size from which a file is resumed across launches, and another time it must be
+    /// unchanged before its hash goes (tests).
+    pub fn with_resume(mut self, min: u64, still: Duration) -> Self {
+        self.resume_min = min;
+        self.still = still;
+        self
+    }
+}
+
+/// Where a large file's upload stands: the launch whose folder on the PC holds it, the bytes sent,
+/// a check of the last bytes sent (`tail_check`), and the length its hash was sent for.
+#[derive(Clone, Debug, PartialEq)]
+struct Big {
+    run: String,
+    sent: u64,
+    check: String,
+    hashed: u64,
+}
+
+/// The SHA-256 of the up to 4 KiB of `path` before `at`: a resumed upload goes on only if those
+/// bytes are still the ones that were sent.
+fn tail_check(path: &Path, at: u64) -> String {
+    use std::io::Seek;
+    let from = at.saturating_sub(4096);
+    let mut bytes = vec![0u8; (at - from) as usize];
+    let read = std::fs::File::open(path).and_then(|mut f| {
+        f.seek(std::io::SeekFrom::Start(from))?;
+        f.read_exact(&mut bytes)
+    });
+    match read {
+        Ok(()) => hex(&sha256(&[&bytes])),
+        Err(_) => String::new(),
+    }
+}
+
+/// [`UPLOADS`]: a line per file, `sent hashed run check name`, tab-separated, the name last.
+fn read_uploads(path: &Path) -> HashMap<String, Big> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.splitn(5, '\t');
+            let sent = f.next()?.parse().ok()?;
+            let hashed = f.next()?.parse().ok()?;
+            let run = f.next()?.to_owned();
+            let check = f.next()?.to_owned();
+            let name = f.next()?.to_owned();
+            Some((
+                name,
+                Big {
+                    run,
+                    sent,
+                    check,
+                    hashed,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn save_uploads(path: &Path, root: &Path, big: &HashMap<String, Big>) {
+    let mut lines: Vec<String> = big
+        .iter()
+        .filter(|(name, _)| root.join(name.as_str()).is_file())
+        .map(|(name, b)| format!("{}\t{}\t{}\t{}\t{name}\n", b.sent, b.hashed, b.run, b.check))
+        .collect();
+    lines.sort();
+    let _ = std::fs::write(path, lines.concat());
 }
 
 /// The start of the first whole line of `file` at or after `at`.
@@ -1762,6 +1944,8 @@ third
         uploads: std::sync::Mutex<Vec<(String, u64, usize)>>,
         /// Bytes of lines that are not entries added to the manifest.
         pad: AtomicU64,
+        /// What uploads left, by `<run>/<name>`, written as the server writes them.
+        stored: std::sync::Mutex<HashMap<String, Vec<u8>>>,
     }
 
     fn pc(files: Vec<(String, Vec<u8>)>, rate: u64) -> Arc<Pc> {
@@ -1777,6 +1961,7 @@ third
             pieces: AtomicU64::new(0),
             uploads: std::sync::Mutex::new(Vec::new()),
             pad: AtomicU64::new(0),
+            stored: std::sync::Mutex::new(HashMap::new()),
         });
         let served = Arc::clone(&pc);
         std::thread::spawn(move || {
@@ -1860,9 +2045,32 @@ third
                 } else if path.starts_with("/v1/upload") {
                     // The body is sealed: 12 bytes of nonce and 16 of tag around the bytes.
                     let n = sealed.len() - 28;
+                    let offset: usize = field("o=").parse().unwrap();
+                    let plain = cipher
+                        .decrypt(
+                            Nonce::from_slice(&sealed[..12]),
+                            Payload {
+                                msg: &sealed[12..],
+                                aad: format!("req:{path}").as_bytes(),
+                            },
+                        )
+                        .unwrap();
+                    let key = format!("{}/{}", field("run="), field("name="));
+                    let mut stored = self.stored.lock().unwrap();
+                    let file = stored.entry(key).or_default();
+                    if offset > file.len() {
+                        // A gap: as the server, 409, and the app starts the file again.
+                        drop(stored);
+                        let _ =
+                            stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
+                        continue;
+                    }
+                    file.truncate(offset);
+                    file.extend_from_slice(&plain);
+                    drop(stored);
                     self.uploads.lock().unwrap().push((
                         field("name=").to_owned(),
-                        field("o=").parse().unwrap(),
+                        offset as u64,
                         n,
                     ));
                     format!("ok {n}").into_bytes()
@@ -2322,6 +2530,71 @@ third
         pc.pad.store(MANIFEST_MOST as u64 + (1 << 20), SeqCst);
         let e = pc.link().request("GET", "/v1/manifest", None).unwrap_err();
         assert!(e.contains("larger than any"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_large_file_goes_on_after_a_relaunch_and_gets_its_hash() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("resume-big");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let trace = logs.join("pool-1.bmpt");
+        std::fs::write(&trace, data(7, 300_000)).unwrap();
+        let stored = |key: &str| pc.stored.lock().unwrap().get(key).cloned();
+        let launch = || {
+            Pushed::default()
+                .with_round(Duration::ZERO)
+                .with_resume(100_000, Duration::ZERO)
+        };
+        let mut link = pc.link();
+        // Launch 1 sends two pieces, then the run is killed while the trace grows.
+        let mut first = launch();
+        for _ in 0..2 {
+            link.push_reports(&root, "b", "1", &mut first).unwrap();
+        }
+        assert_eq!(stored("1/logs/pool-1.bmpt").unwrap().len(), 2 * UP_PIECE);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&trace)
+            .unwrap();
+        f.write_all(&data(8, 50_000)).unwrap();
+        drop(f);
+        // Launch 2 goes on in launch 1's folder, from where it stopped, to the end.
+        let mut second = launch();
+        for _ in 0..20 {
+            link.push_reports(&root, "b", "2", &mut second).unwrap();
+        }
+        let whole = std::fs::read(&trace).unwrap();
+        assert_eq!(stored("1/logs/pool-1.bmpt").unwrap(), whole);
+        assert_eq!(
+            stored("2/logs/pool-1.bmpt"),
+            None,
+            "not again in launch 2's folder"
+        );
+        let sum = format!("sha256 {}  size {}\n", hex(&sha256(&[&whole])), whole.len());
+        assert_eq!(stored("1/logs/pool-1.bmpt.sha256").unwrap(), sum.as_bytes());
+        // Launch 2 picked up exactly where launch 1 stopped: no piece of the start went twice.
+        let firsts = pc
+            .uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.0 == "logs/pool-1.bmpt" && u.1 == 0)
+            .count();
+        assert_eq!(firsts, 1);
+        // A file of that name whose bytes differ goes again, whole, in the new launch's folder.
+        std::fs::write(&trace, data(9, 400_000)).unwrap();
+        let mut third = launch();
+        for _ in 0..20 {
+            link.push_reports(&root, "b", "3", &mut third).unwrap();
+        }
+        let whole = std::fs::read(&trace).unwrap();
+        assert_eq!(stored("3/logs/pool-1.bmpt").unwrap(), whole);
+        // A small file is not tracked across launches.
+        let records = std::fs::read_to_string(root.join(UPLOADS)).unwrap();
+        assert_eq!(records.lines().count(), 1, "{records}");
+        assert!(records.ends_with("\tlogs/pool-1.bmpt\n"), "{records}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
