@@ -89,9 +89,12 @@ pub(crate) struct Sample {
     /// The render warm-up's pipelines held, waiting and taken (`baremetal_metal::render_warm_held`).
     pub warm_waiting: Option<u32>,
     pub warm_taken: Option<u32>,
-    /// With `BAREMETAL_POOL_RELEASE_GONE_RUNS`: gone runs' buffers the release let go, and runs made
-    /// again for the heap entries it mirrored again instead (what views keep alive in their place),
-    /// both in MiB since launch.
+    /// Buffers over title memory Metal let go of (their last reference went:
+    /// `metal::POOL_BUFFERS_FREED`), runs, spans and other wraps of title memory alike, whatever let
+    /// them go: release or not. And, with `BAREMETAL_POOL_RELEASE_GONE_RUNS`, runs made again for the
+    /// heap entries release mirrored again instead of letting a gone run's buffer go (what views keep
+    /// alive in its place). Both in MiB since launch. The per-buffer [`BufferEvent::Freed`] covers
+    /// runs only.
     pub released_mib: Option<u32>,
     pub view_kept_mib: Option<u32>,
 }

@@ -187,9 +187,9 @@ pub(crate) struct Summary {
     pub peak_wired_mib: u64,
     /// The stream pool's part of the wired estimate at its peak ([`Row::stream_mib`]).
     pub stream_at_peak_mib: u64,
-    /// What the trace's own run let go by release and what views kept alive in its place (made
-    /// again for entries mirrored again), MiB since launch at its last sample: what the release
-    /// that ran there saved, and what option (b) cost of it. `None` without release.
+    /// What Metal let go of in the trace's own run (buffers over title memory whose last reference
+    /// went, release or not) and what views kept alive in place of released runs (made again for
+    /// entries release mirrored again), MiB since launch at its last sample.
     pub trace_released_mib: Option<u32>,
     pub trace_view_kept_mib: Option<u32>,
     pub end_runs_mib: u64,
