@@ -1,0 +1,41 @@
+# `shader-replay`: one translated compute program run on the PC's D3D12 (WARP first, the GPU
+# only after WARP finished it), each dispatch in a child process killed at a deadline. See
+# README.md. Windows only. Not a workspace member; build with
+# `cargo build --release --manifest-path tools/shader-replay/Cargo.toml` (README.md has the
+# polite form and the target folder).
+[package]
+name = "shader-replay"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "shader-replay"
+path = "src/main.rs"
+
+[dependencies]
+baremetal-core = { path = "../../crates/baremetal-core" }
+# `host`: `emit::host::Host` (device, root signature, compute pipeline) as the translator's own
+# D3D12 checks make them. `diagnostics`: `BAREMETAL_SHADER_LOOP_LIMIT` is read here as on iOS
+# (without it a Windows build ignores the switch and always uses the default).
+baremetal-shader = { path = "../../crates/baremetal-shader", features = ["host", "diagnostics"] }
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[workspace]
