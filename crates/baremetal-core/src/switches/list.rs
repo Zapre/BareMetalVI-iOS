@@ -446,6 +446,8 @@ super::switches! {
         "With POOL_RUNS_IDLE=<frames>: pages the loading left and the world did not mark in its first 8 frames go then";
     POOL_RUNS_IDLE_LOADING: Bool = "off", Gpu, Experimental, Number,
         "With POOL_RUNS_IDLE=<frames>: loading-screen frames count too, so runs go during loading (the world reads zeros first)";
+    POOL_RUNS_IDLE_BURST: Bool = "off", Gpu, Experimental, Number,
+        "With POOL_RUNS_IDLE_LOADING: every page's run is made again for the world's first frame (past the working set at p3977)";
     POOL_RUNS_IDLE: String = "off", Gpu, Experimental, Value,
         "With POOL_PAIRS=pages, shaders mark the runs they reach: measure says how much; <frames> lets go runs unmarked that long";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,

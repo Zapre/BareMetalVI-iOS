@@ -285,7 +285,12 @@ impl RunsIdle {
         let frames = frames.filter(|_| pages);
         // `BAREMETAL_POOL_RUNS_IDLE_LOADING=1`: every frame counts, the loading screens' too.
         if baremetal_core::switches::POOL_RUNS_IDLE_LOADING.on() {
-            return RunsIdle { burst_restore: true, ..RunsIdle::new(frames) };
+            // `BAREMETAL_POOL_RUNS_IDLE_BURST=1`: every page's run made again for the world's first
+            // frame ([`Self::first_binds`]). Off: that frame reads zeros where its lookups land on
+            // pages the loading let go, and they come back as idle pages do (build 202612161757:
+            // with every run back, its batch passed Metal's working set and failed for memory).
+            let burst_restore = baremetal_core::switches::POOL_RUNS_IDLE_BURST.on();
+            return RunsIdle { burst_restore, ..RunsIdle::new(frames) };
         }
         let cut = baremetal_core::switches::POOL_RUNS_CUT_AT_WORLD.on().then(Cut::default);
         RunsIdle { cut, ..RunsIdle::drawn(frames) }
