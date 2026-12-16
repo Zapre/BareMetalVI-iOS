@@ -11,6 +11,17 @@ pub(super) struct Switch {
     differences: Cell<u64>,
 }
 
+/// `BAREMETAL_QUICK_NULL_EMPTY` (read once): an entry whose new record is no view (zeroed, a console
+/// descriptor, a released resource's) is cleared on the quick paths as on the general one
+/// (`NativeHost::show_nothing_for_now`). Left as it was, it kept the buffer view of the slot's
+/// earlier record, and a store through it landed in that buffer's pages, which the title may have
+/// freed and handed out for something else since: dispatch arguments in a CPU-written list
+/// (launch 1797404838), where on the console a zeroed descriptor drops the store.
+pub(super) fn null_empty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::QUICK_NULL_EMPTY.on())
+}
+
 impl Switch {
     pub(super) fn new(mode: PrepMode) -> Self {
         Self {
@@ -201,6 +212,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         });
                     if !already_zeroed {
                         tables(index, kind);
+                        // As the general path does (`show_nothing_for_now`): the Metal entry stops
+                        // showing the slot's earlier buffer view, unless it shows a texture.
+                        if null_empty() && images.of.get(&index).is_none() {
+                            title.remove(&index);
+                            typed.set(index, false, false);
+                            self.backend.clear_entry(&heap.heap, index);
+                        }
                     }
                     self.count_quick(record, Some(reason), false);
                 }
@@ -385,7 +403,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Quick::Nothing { .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>
             {
-                (self.backend.argument_words(&heap.heap, index), None)
+                // Cleared, unless it shows a texture (`null_empty`).
+                let words = if null_empty() && heap.shown(index).is_none() {
+                    Some([0; 3])
+                } else {
+                    self.backend.argument_words(&heap.heap, index)
+                };
+                (words, None)
             }
             _ => return None,
         };
