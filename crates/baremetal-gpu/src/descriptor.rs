@@ -502,11 +502,9 @@ impl ViewRecords {
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
-        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
-        if *current != generation {
-            return Err(RecordError::Stale);
-        }
-        Ok(view)
+        let view = self.0.list.get(i as usize).and_then(|(view, current)| (*current == generation).then_some(view));
+        reclaim::decoded(&self.0.reclaim, i, view);
+        view.ok_or(RecordError::Stale)
     }
 }
 

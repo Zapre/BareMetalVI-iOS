@@ -46,7 +46,7 @@ fn growth<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     static TABLE: PerMinute = PerMinute::new();
     static BUDGET: PerMinute = PerMinute::new();
     let (entries, free, bytes) = crate::descriptor::reclaim::table();
-    let (mode, [sweeps, freed, given_up, last_us, longest_us, outside, would, late]) = crate::descriptor::reclaim::stats();
+    let (mode, [sweeps, freed, given_up, last_us, longest_us, outside, would, late, would_decoded, stale]) = crate::descriptor::reclaim::stats();
     let rate = TABLE.sample(&[entries as u64, mib(bytes), freed, would]);
     let [entries_rate, mib_rate, freed_rate, would_rate] = &rate[..] else { return };
     let mb = mib(bytes);
@@ -57,7 +57,7 @@ fn growth<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
         Mode::Measure => "measure",
         Mode::Free => "on",
     };
-    tracing::info!("memory by kind: view table: {entries} entries ({entries_rate}/min), {free} free, about {mb} MiB ({mib_rate} MiB/min); reclaim {mode}: {sweeps} sweeps, {freed} freed ({freed_rate}/min), {given_up} given up, last {last_ms:.1} ms, longest {longest_ms:.1} ms, {outside} written outside view heaps; measured: {would} a sweep would have freed ({would_rate}/min), {late} of them named in a view heap later");
+    tracing::info!("memory by kind: view table: {entries} entries ({entries_rate}/min), {free} free, about {mb} MiB ({mib_rate} MiB/min); reclaim {mode}: {sweeps} sweeps, {freed} freed ({freed_rate}/min), {given_up} given up, last {last_ms:.1} ms, longest {longest_ms:.1} ms, {outside} written outside view heaps; measured: {would} a sweep would have freed ({would_rate}/min), {late} of them named in a view heap later, {would_decoded} records of them decoded; {stale} stale records decoded");
     let (limit, live) = (mib(title.budget.limit), mib(title.budget.live));
     let rate = &BUDGET.sample(&[live])[0];
     tracing::info!("memory by kind: texture budget: limit {limit} MiB (0: none), copies {live} MiB ({rate} MiB/min)");

@@ -76,8 +76,23 @@ static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 static MADE: AtomicU64 = AtomicU64::new(0);
 /// Trace stats: 0 sweeps, 1 freed, 2 given up, 3 last us, 4 longest us, 5 written outside view
 /// heaps; measuring, 6 entries sweeps would have freed, 7 of those a later sweep found named in a
-/// view heap (freed, their records there would have read as the null view).
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// view heap (freed, their records there would have read as the null view), 8 records decoded for
+/// the host of entries a sweep would have freed; 9 stale records decoded (any mode).
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// A record of entry `i` was decoded: `view` is what it names, `None` if stale (freed by a sweep
+/// or with its resource). Measuring, a record of an entry a sweep would have freed counts, as it
+/// would have read as the null view; the first few are logged. Exact, where the sweeps' late count
+/// only sees records still in a view heap at the next sweep.
+pub(super) fn decoded(marks: &Marks, i: u32, view: Option<&View>) {
+    let Some(view) = view else {
+        STATS[9].fetch_add(1, Relaxed);
+        return;
+    };
+    if get(&marks.2, i as usize) && STATS[8].fetch_add(1, Relaxed) < 4 {
+        tracing::info!(entry = i, ?view, "views reclaim measures: a record of an entry a sweep would have freed was decoded (#53)");
+    }
+}
 
 fn heaps() -> std::sync::MutexGuard<'static, HeapList> {
     HEAPS.lock().unwrap_or_else(|e| e.into_inner())
@@ -319,7 +334,7 @@ pub(crate) fn table() -> (usize, usize, u64) {
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) fn stats() -> (Mode, [u64; 8]) {
+pub(crate) fn stats() -> (Mode, [u64; 10]) {
     (mode(), STATS.each_ref().map(|s| s.load(Relaxed)))
 }
 
@@ -412,6 +427,48 @@ mod tests {
         sweep_with(&mut t, &[], false);
         assert_eq!(sweep_with(&mut t, &[], false), (1, 0));
         assert_eq!(sweep_with(&mut t, &[(0, 1)], false), (0, 0), "a stale record: nothing named");
+    }
+
+    /// Measuring, each decode of a record of an entry a sweep would have freed counts, until the
+    /// entry is made again; a stale record counts as stale.
+    #[test]
+    fn measuring_counts_decodes_of_entries_a_sweep_would_have_freed() {
+        let mut t = table(&[placed(1), placed(2)]);
+        sweep_with(&mut t, &[], true);
+        assert_eq!(sweep_with(&mut t, &[], true), (2, 0));
+        let (view, would, stale) = (t.list[0].0.clone(), STATS[8].load(Relaxed), STATS[9].load(Relaxed));
+        decoded(&t.reclaim, 0, Some(&view));
+        decoded(&t.reclaim, 0, Some(&view));
+        assert_eq!(STATS[8].load(Relaxed), would + 2, "each decode");
+        t.reclaim.touch(0);
+        decoded(&t.reclaim, 0, Some(&view));
+        assert_eq!(STATS[8].load(Relaxed), would + 2, "made again: records name the new entry");
+        decoded(&t.reclaim, 1, None);
+        assert_eq!(STATS[9].load(Relaxed), stale + 1);
+    }
+
+    /// Decodes through the view table reach the counts: a record of an entry a sweep would have
+    /// freed still names its view, and one of another generation is stale.
+    #[test]
+    fn decodes_through_the_view_table_are_counted() {
+        let mut slots = [0u64; 3 * 4];
+        let base = slots.as_mut_ptr() as u64;
+        let at = |n: u64| base + 32 * n;
+        super::super::create_cbv(std::ptr::null(), &[0x5eed_0000, 0x77, 256, 0], at(0));
+        super::super::create_cbv(std::ptr::null(), &[0x5eed_0100, 0x77, 256, 0], at(1));
+        // SAFETY: the slots are in `slots`, 32 bytes each.
+        let entry = |n: u64| unsafe { (at(n) as *const [u32; 3]).read_unaligned() }[1];
+        let views = || super::super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let (would, stale) = (STATS[8].load(Relaxed), STATS[9].load(Relaxed));
+        set(&mut views().reclaim.2, entry(0) as usize);
+        assert_eq!(super::super::view(at(0)), Some(View::Constant(0x77_5eed_0000, 256)));
+        assert!(super::super::view(at(1)).is_some());
+        clear(&mut views().reclaim.2, entry(0) as usize);
+        assert_eq!(STATS[8].load(Relaxed), would + 1, "only the entry a sweep would have freed");
+        // SAFETY: as above.
+        unsafe { (at(2) as *mut [u32; 3]).write_unaligned([VIEW_TAG, entry(1), 0xdead]) };
+        assert_eq!(super::super::view(at(2)), None);
+        assert_eq!(STATS[9].load(Relaxed), stale + 1);
     }
 
     #[test]

@@ -23,4 +23,8 @@ Code: `crates/baremetal-gpu/src/descriptor/reclaim.rs`.
 
 ## Measuring first
 
-With `measure`, the `view table` line of `BAREMETAL_TRACE_MEMORY` adds: the entries a sweep would have freed (and per minute), and how many of those were named in a view heap later. The sweep's time is measured as in a freeing run, less the frees themselves. Turn the switch on only if the late count and the count written outside view heaps stay near zero and the longest sweep is short.
+With `measure`, the `view table` line of `BAREMETAL_TRACE_MEMORY` adds: the entries a sweep would have freed (and per minute), and how many of those were named in a view heap later. The sweep's time is measured as in a freeing run, less the frees themselves.
+
+The late count is seen only at sweeps: a record copied into a view heap and overwritten before the next sweep escapes it. The line also counts every decode of a record of an entry a sweep would have freed (the first few are logged with the view), which is exact. In any mode it counts the stale records decoded: with the switch on, those beyond a measuring run's are the records the sweeps missed.
+
+Turn the switch on only if the count written outside view heaps stays near zero, the late count and the decode count stay at zero, and the longest sweep is short.
