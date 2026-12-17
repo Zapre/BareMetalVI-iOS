@@ -57,12 +57,23 @@
 //! `<pack>.gpk.more`, which is read before a miss is declared and survives restarts. Every miss is also a line
 //! of a list (`gpk-misses.txt` in the pack folder, [`miss_list`]) for the next pack build. Details at [`More`].
 //! Without a source a miss is [`Error::Absent`], as before (ranges an earlier run fetched are still served).
+//!
+//! **A read never fails for the link.** The source is a link that drops (the phone on mobile data, the PC's server
+//! restarting), and a read that fails ends the title. So a fetch that fails is asked again after a pause, for as
+//! long as it takes, and the title's read stays pending meanwhile as it would on a slow disk ([`wait`] has the
+//! pauses). The read fails only when the source ANSWERS that it does not have the bytes (an error of kind
+//! `NotFound`, see [`MissSource`]). A large range is fetched [`MISS_STEP`] at a time and each step is kept in the
+//! overlay when it arrives, so a link that drops in the middle costs one step, not the read. While reads wait,
+//! [`waiting_line`] is one line for the screen (`waiting for the PC: 3 reads, 42 s`) and the log gets a line when
+//! the first read begins to wait, one a minute, and one when none waits any more.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "gpk/textures.rs"]
 mod textures;
+#[path = "gpk/wait.rs"]
+pub mod wait;
 #[path = "gpk/xz.rs"]
 pub mod xz;
 
@@ -120,7 +131,9 @@ pub enum Error {
     NeedsDeflater { offset: u64 },
     /// A read outside the original file.
     OutOfRange { offset: u64 },
-    /// A sparse pack does not hold this range, and the miss source ([`set_miss_source`]) could not give it.
+    /// A sparse pack does not hold this range, and the miss source ([`set_miss_source`]) answered that it does
+    /// not have it either (or gave something else than was asked, or what it gave could not be kept). Never a
+    /// failure of the link to the source: a read waits for that.
     Fetch { offset: u64, why: String },
 }
 
@@ -349,7 +362,15 @@ pub fn set_cache_budget(bytes: usize) {
 pub trait MissSource: Send + Sync {
     /// The bytes `[offset, offset + len)` of the original file `archive`: the title-relative path with forward
     /// slashes as the pack names it (`levels.rpf`, `pack/story000/story000.rpf`, `data/ttdb/ui/ttdb_ui.ttpf`).
-    /// Exactly `len` bytes, or an error; anything else fails the read that asked.
+    /// Exactly `len` bytes, or an error; another number of bytes fails the read that asked. `len` is
+    /// [`MISS_STEP`] at most: a larger range is asked for in steps.
+    ///
+    /// **What the error's kind says.** `std::io::ErrorKind::NotFound`: the source ANSWERED that it does not have
+    /// these bytes and would answer the same again (no such file, a range past its end, a request it refuses).
+    /// That fails the read. Every other kind is the link (not reached, cut off, timed out, busy): the read stays
+    /// pending and `fetch` is called again for the same bytes after a pause ([`wait::pause`]), for as long as it
+    /// takes. So an implementation bounds each call (a time limit of its own) and never needs to give up for
+    /// good; one that cannot tell the two apart returns another kind, and the read waits.
     ///
     /// Called on the thread that reads (a DirectStorage worker, or a title thread inside `ReadFile`), with no
     /// lock of this module held; several threads may call at once, never two for the same bytes of one archive.
@@ -361,11 +382,14 @@ static MISS_SOURCE: std::sync::RwLock<Option<Arc<dyn MissSource>>> = std::sync::
 /// Sets where ranges a sparse pack does not hold are fetched from. Without one a miss is [`Error::Absent`].
 pub fn set_miss_source(src: Box<dyn MissSource>) {
     *MISS_SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(src));
+    WAITS.ask_again();
 }
 
-/// Back to no source: misses are refused again (ranges already in an overlay are still served).
+/// Back to no source: misses are refused again (ranges already in an overlay are still served), and a read that
+/// waits for the source fails ([`Error::Fetch`]).
 pub fn clear_miss_source() {
     *MISS_SOURCE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    WAITS.ask_again();
 }
 
 fn miss_source() -> Option<Arc<dyn MissSource>> {
@@ -416,6 +440,9 @@ fn list_miss(archive: &str, offset: u64, len: usize, outcome: &str, fetched: u64
 static FETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FETCHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FETCH_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FETCH_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A number of its own for every fetch, for [`wait::pause`].
+static FETCH_SALT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FROM_OVERLAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -425,8 +452,11 @@ pub struct MissUse {
     /// Calls of the miss source that gave their bytes, and the bytes.
     pub fetches: u64,
     pub fetched_bytes: u64,
-    /// Reads that failed because the source did (or its bytes could not be kept).
+    /// Reads that failed because the source answered that it does not have the bytes (or what it gave could
+    /// not be kept).
     pub failures: u64,
+    /// Calls of the source that failed on the link and were made again (the read waited).
+    pub retries: u64,
     /// Reads of absent ranges answered from an overlay alone (fetched earlier, in this run or another).
     pub from_overlay: u64,
     /// Reads refused as absent: no source was set.
@@ -435,13 +465,74 @@ pub struct MissUse {
 
 pub fn miss_use() -> MissUse {
     use std::sync::atomic::Ordering::Relaxed;
-    MissUse { fetches: FETCHES.load(Relaxed), fetched_bytes: FETCHED_BYTES.load(Relaxed), failures: FETCH_FAILURES.load(Relaxed), from_overlay: FROM_OVERLAY.load(Relaxed), refused: REFUSED.load(Relaxed) }
+    MissUse { fetches: FETCHES.load(Relaxed), fetched_bytes: FETCHED_BYTES.load(Relaxed), failures: FETCH_FAILURES.load(Relaxed), retries: FETCH_RETRIES.load(Relaxed), from_overlay: FROM_OVERLAY.load(Relaxed), refused: REFUSED.load(Relaxed) }
 }
 
 /// A fetch asks for the read rounded out to whole pages of this size (inside the absent range): the title reads
 /// an archive's 16-byte header and then the table behind it, a stream and then its neighbour; a page more costs
 /// less than a second round trip on a slow link.
 pub const MISS_PAGE: u64 = 4096;
+
+/// A fetch asks the source for this much at most in one call; a larger range is asked for in steps, and each
+/// step is kept in the overlay when it arrives. So a link that drops in the middle of a large read (the recorded
+/// runs' largest is 27 MB) costs one step when the fetch is asked again, not all that had arrived.
+pub const MISS_STEP: u64 = 1 << 20;
+
+/// The reads that wait for the source now.
+static WAITS: wait::Waits = wait::Waits::new();
+
+/// While reads wait for the miss source (its link failed and their fetches are asked again): how many, and for
+/// how long the oldest has.
+pub fn waiting() -> Option<(usize, std::time::Duration)> {
+    WAITS.now(std::time::Instant::now())
+}
+
+/// One line for the screen while reads wait for the miss source: `waiting for the PC: 3 reads, 42 s` (the reads
+/// that wait now, the age of the oldest). `None` while none waits. Cheap: one short lock.
+pub fn waiting_line() -> Option<String> {
+    WAITS.line(std::time::Instant::now())
+}
+
+/// Reads that wait for the source ask again now instead of at the end of their pauses: for a host that learns
+/// that its link is back. (A fetch that arrives does the same for the others on its own.)
+pub fn ask_again() {
+    WAITS.ask_again();
+}
+
+/// The pause before a fetch that failed `tries` times in a row is asked again ([`wait::pause`]; the tests do
+/// not sit through it).
+fn pause_before(tries: u32, salt: u64) -> std::time::Duration {
+    let pause = wait::pause(tries, salt);
+    if cfg!(test) { pause / 40 } else { pause }
+}
+
+/// A read that waits for the source: counted from a fetch of its own that failed on the link (or from finding the
+/// bytes it needs in a fetch that waits) until that fetch arrives or the read returns. `since`: when the read
+/// began, which is what its age on the screen counts from (its fetch may have tried for a while before it failed).
+struct Waited {
+    id: u64,
+    since: std::time::Instant,
+}
+
+impl Waited {
+    fn begin(since: std::time::Instant, archive: &str, offset: u64, len: usize, why: &str) -> Waited {
+        let (id, first) = WAITS.begin(since);
+        if first {
+            tracing::warn!(archive, offset, len, why, "gpk: a fetch failed on the link to the PC: the read stays pending and the fetch is asked again until it arrives (no read fails for the link; one line a minute while reads wait)");
+        } else {
+            tracing::debug!(archive, offset, len, why, "gpk: one more read waits for the PC");
+        }
+        Waited { id, since }
+    }
+}
+
+impl Drop for Waited {
+    fn drop(&mut self) {
+        if let Some(over) = WAITS.end(self.id, std::time::Instant::now()) {
+            tracing::warn!(reads = over.reads, seconds = over.lasted.as_secs(), "gpk: no read waits for the PC any more");
+        }
+    }
+}
 
 const CRC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -502,6 +593,8 @@ struct MoreState {
     pieces: Vec<Piece>,
     /// Ranges being fetched now.
     in_flight: Vec<(u64, u64)>,
+    /// How many of the threads that fetch them wait for the source (their last call failed on the link).
+    stuck: usize,
     said: bool,
     /// Reads already in the miss list in this run: (offset, length, outcome).
     listed: std::collections::HashSet<(u64, usize, &'static str)>,
@@ -567,7 +660,7 @@ fn uncovered(pieces: &[Piece], a: u64, b: u64) -> Vec<(u64, u64)> {
 impl More {
     fn new(archive: String, path: std::path::PathBuf) -> More {
         let add_path = path.with_extension("add");
-        More { archive, path, add_path, state: Mutex::new(MoreState { loaded: false, file: None, added: None, end: MORE_HEAD, pieces: Vec::new(), in_flight: Vec::new(), said: false, listed: std::collections::HashSet::new() }), arrived: std::sync::Condvar::new() }
+        More { archive, path, add_path, state: Mutex::new(MoreState { loaded: false, file: None, added: None, end: MORE_HEAD, pieces: Vec::new(), in_flight: Vec::new(), stuck: 0, said: false, listed: std::collections::HashSet::new() }), arrived: std::sync::Condvar::new() }
     }
 
     /// Walks an overlay file's records by their heads from behind its header and takes them as pieces; returns
@@ -705,7 +798,10 @@ impl More {
     fn read(&self, original_size: u64, lo: u64, hi: u64, pos: u64, dst: &mut [u8]) -> Result<(), Error> {
         use std::sync::atomic::Ordering::Relaxed;
         let end = pos + dst.len() as u64;
+        let entered = std::time::Instant::now();
         let mut fetched = false;
+        // (set once this read waits for the source; declared before the lock, so it ends after the lock is gone)
+        let mut waited: Option<Waited> = None;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.load(&mut st, original_size);
         loop {
@@ -723,54 +819,109 @@ impl More {
                 }
                 continue; // a piece failed its check and is gone: the range has a gap now
             }
-            let source = if st.file.is_some() { miss_source() } else { None };
-            let Some(source) = source else {
+            if st.file.is_none() || miss_source().is_none() {
                 drop(st);
                 REFUSED.fetch_add(1, Relaxed);
                 self.note(pos, dst.len(), "absent", 0, 0);
                 return Err(Error::Absent { offset: gaps[0].0 });
-            };
+            }
             // the read rounded out to pages, inside the absent entry, less what is here already
             let want = uncovered(&st.pieces, (pos / MISS_PAGE * MISS_PAGE).max(lo), (end.div_ceil(MISS_PAGE) * MISS_PAGE).min(hi));
             if want.iter().any(|w| st.in_flight.iter().any(|f| w.0 < f.1 && f.0 < w.1)) {
-                // another thread is fetching some of it: wait for that, then look again
+                // another thread is fetching some of it: wait for that, then look again. (While a fetch of this
+                // pack waits for the source, this read waits for it too and is counted with them; the fetching
+                // threads wake this one when that changes.)
+                if st.stuck == 0 {
+                    waited = None;
+                } else if waited.is_none() {
+                    waited = Some(Waited::begin(entered, &self.archive, pos, dst.len(), "the bytes are in a fetch that waits"));
+                }
                 st = self.arrived.wait(st).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
             st.in_flight.extend(want.iter().copied());
             drop(st);
             let started = std::time::Instant::now();
-            let mut got = Vec::with_capacity(want.len());
+            let salt = FETCH_SALT.fetch_add(0x9E37_79B9, Relaxed);
+            let (mut steps, mut bytes) = (0u64, 0u64);
             let mut failed = None;
-            for &(a, b) in &want {
-                match source.fetch(&self.archive, a, (b - a) as u32) {
-                    Ok(data) if data.len() as u64 == b - a => got.push((a, data)),
-                    Ok(data) => failed = Some((a, format!("{} bytes came for the {} asked", data.len(), b - a))),
-                    Err(error) => failed = Some((a, error.to_string())),
-                }
-                if failed.is_some() {
-                    break;
+            let mut stuck = false;
+            'fetch: for &(from, to) in &want {
+                let mut a = from;
+                while a < to {
+                    let b = to.min(a + MISS_STEP);
+                    let mut tries = 0u32;
+                    let data = loop {
+                        let arrivals = WAITS.arrivals();
+                        // (the source as it is now: a host may set another one, or take it away, while a read waits)
+                        let Some(source) = miss_source() else {
+                            failed = Some((a, "the source of misses was taken away".to_string()));
+                            break 'fetch;
+                        };
+                        match source.fetch(&self.archive, a, (b - a) as u32) {
+                            Ok(data) if data.len() as u64 == b - a => break data,
+                            Ok(data) => failed = Some((a, format!("{} bytes came for the {} asked", data.len(), b - a))),
+                            // the source's answer, which asking again would not change
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => failed = Some((a, error.to_string())),
+                            // the link: the read stays pending, and the same bytes are asked for again
+                            Err(error) => {
+                                let why = error.to_string();
+                                tries += 1;
+                                FETCH_RETRIES.fetch_add(1, Relaxed);
+                                if waited.is_none() {
+                                    waited = Some(Waited::begin(entered, &self.archive, pos, dst.len(), &why));
+                                }
+                                if !std::mem::replace(&mut stuck, true) {
+                                    self.state.lock().unwrap_or_else(|e| e.into_inner()).stuck += 1;
+                                    self.arrived.notify_all();
+                                }
+                                if let Some(line) = WAITS.failed(&why, std::time::Instant::now()) {
+                                    tracing::warn!(archive = self.archive, offset = a, tries, "gpk: {line}");
+                                }
+                                WAITS.pause(arrivals, pause_before(tries, salt));
+                                continue;
+                            }
+                        }
+                        break 'fetch;
+                    };
+                    // the source answers (again): the reads that pause ask now, and this one waits no more
+                    WAITS.arrived();
+                    // (`tries` 0: this read only waited for another's fetch, which has said so)
+                    if let Some(waited) = waited.take()
+                        && tries != 0
+                    {
+                        tracing::info!(archive = self.archive, offset = a, len = b - a, tries, pending_ms = waited.since.elapsed().as_millis() as u64, "gpk: a fetch that failed on the link has arrived: its read goes on");
+                    }
+                    // kept as it arrives: if a later step fails, or the run ends, this one is not asked for again
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if std::mem::replace(&mut stuck, false) {
+                        st.stuck -= 1;
+                        self.arrived.notify_all();
+                    }
+                    if let Err(error) = self.append(&mut st, a, &data) {
+                        failed = Some((a, format!("keeping what was fetched in {}: {error}", self.path.display())));
+                        break 'fetch;
+                    }
+                    drop(st);
+                    steps += 1;
+                    bytes += data.len() as u64;
+                    a = b;
                 }
             }
             let took = started.elapsed().as_millis();
             st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight.retain(|f| !want.contains(f));
-            let mut bytes = 0u64;
-            for (a, data) in &got {
-                // (what arrived is kept even when a later piece of this read failed)
-                match self.append(&mut st, *a, data) {
-                    Ok(()) => bytes += data.len() as u64,
-                    Err(error) => failed = failed.or(Some((*a, format!("keeping what was fetched in {}: {error}", self.path.display())))),
-                }
+            if stuck {
+                st.stuck -= 1;
             }
             self.arrived.notify_all();
-            FETCHES.fetch_add(got.len() as u64, Relaxed);
+            FETCHES.fetch_add(steps, Relaxed);
             FETCHED_BYTES.fetch_add(bytes, Relaxed);
             if let Some((offset, why)) = failed {
                 drop(st);
                 FETCH_FAILURES.fetch_add(1, Relaxed);
                 self.note(pos, dst.len(), "failed", bytes, took);
-                tracing::error!(archive = self.archive, offset, len = dst.len(), why, "gpk: a range the pack does not hold could not be fetched: the read fails");
+                tracing::error!(archive = self.archive, offset, len = dst.len(), why, "gpk: a range the pack does not hold could not be fetched, and not for the link (the source's answer, or what it gave): the read fails");
                 return Err(Error::Fetch { offset, why });
             }
             if !std::mem::replace(&mut st.said, true) {
@@ -1882,11 +2033,16 @@ mod tests {
     }
 
     /// The test's miss source: the original file of every archive is `byte_at` of the offset, unless an image
-    /// was given for the archive. Counts what it was asked, and can be told to fail, to come up short or to be slow.
+    /// was given for the archive. Counts what it was asked, and can be told to come up short or to be slow, to
+    /// answer that it has no such bytes (`gone`), and to fail as a link does: every call (`fail`), the next few
+    /// (`fail_next`), or those for bytes from an offset on (`fail_from`).
     struct Origin {
         asked: Mutex<Vec<(String, u64, u32)>>,
         images: Mutex<HashMap<String, Vec<u8>>>,
         fail: std::sync::atomic::AtomicBool,
+        fail_next: std::sync::atomic::AtomicU64,
+        fail_from: std::sync::atomic::AtomicU64,
+        gone: std::sync::atomic::AtomicBool,
         short: std::sync::atomic::AtomicBool,
         slow_ms: std::sync::atomic::AtomicU64,
     }
@@ -1894,7 +2050,7 @@ mod tests {
     static ORIGIN: OnceLock<Origin> = OnceLock::new();
 
     fn origin() -> &'static Origin {
-        ORIGIN.get_or_init(|| Origin { asked: Mutex::new(Vec::new()), images: Mutex::new(HashMap::new()), fail: false.into(), short: false.into(), slow_ms: 0.into() })
+        ORIGIN.get_or_init(|| Origin { asked: Mutex::new(Vec::new()), images: Mutex::new(HashMap::new()), fail: false.into(), fail_next: 0.into(), fail_from: u64::MAX.into(), gone: false.into(), short: false.into(), slow_ms: 0.into() })
     }
 
     struct FromOrigin;
@@ -1905,7 +2061,10 @@ mod tests {
             let o = origin();
             o.asked.lock().unwrap().push((archive.to_string(), offset, len));
             std::thread::sleep(std::time::Duration::from_millis(o.slow_ms.load(Relaxed)));
-            if o.fail.load(Relaxed) {
+            if o.gone.load(Relaxed) {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the PC has no such file"));
+            }
+            if o.fail.load(Relaxed) || offset >= o.fail_from.load(Relaxed) || o.fail_next.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
                 return Err(std::io::Error::other("the link is down"));
             }
             let len = len as usize - o.short.load(Relaxed) as usize;
@@ -2058,8 +2217,8 @@ mod tests {
     }
 
     /// The overlay survives what can happen to it: a torn last record is cut off, a record whose data went bad is
-    /// fetched again, a record over data the pack holds is never read, a failing source fails the read and
-    /// leaves the overlay as it was, and an overlay of another archive is started over.
+    /// fetched again, a record over data the pack holds is never read, a source that answers that it has no such
+    /// bytes fails the read and leaves the overlay as it was, and an overlay of another archive is started over.
     #[test]
     fn the_overlay_is_not_trusted_blindly() {
         use std::io::Write;
@@ -2116,12 +2275,13 @@ mod tests {
         assert_eq!(asked(name)[3..], [(16_384, 4_096)], "the damaged range is asked for again");
         reads_right(&pack, 20_000, 100);
         assert_eq!(asked(name).len(), 4);
-        // a source that fails, or gives fewer bytes than asked: the read fails and nothing is kept
+        // a source that answers that it has no such bytes, or gives fewer bytes than asked: the read fails and
+        // nothing is kept
         let size = std::fs::metadata(&more).unwrap().len();
         let failures = miss_use().failures;
-        origin().fail.store(true, Relaxed);
-        assert!(matches!(pack.read_plain(70_000, &mut [0u8; 10]), Err(Error::Fetch { offset: 69_632, why }) if why.contains("the link is down")));
-        origin().fail.store(false, Relaxed);
+        origin().gone.store(true, Relaxed);
+        assert!(matches!(pack.read_plain(70_000, &mut [0u8; 10]), Err(Error::Fetch { offset: 69_632, why }) if why.contains("the PC has no such file")));
+        origin().gone.store(false, Relaxed);
         origin().short.store(true, Relaxed);
         assert!(matches!(pack.read_plain(70_000, &mut [0u8; 10]), Err(Error::Fetch { why, .. }) if why.contains("4095 bytes came for the 4096 asked")));
         origin().short.store(false, Relaxed);
@@ -2180,6 +2340,154 @@ mod tests {
         out.fill(0);
         assert_eq!(pack.zlib_request(at as u64, stream.len() as u32, &mut out).unwrap(), plain.len());
         assert_eq!(out, plain);
+        clear_miss_source();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Waits until `n` reads wait for the source (the tests' reads run on threads of their own).
+    fn until_waiting(n: usize) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while waiting().map_or(0, |w| w.0) != n {
+            assert!(std::time::Instant::now() < limit, "{n} reads should wait: {:?}", waiting());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A fetch that fails on the link never fails the read: it is asked again until it arrives, the read is
+    /// counted as waiting meanwhile, and the bytes are right. Only the source's own answer that it has no such
+    /// bytes fails a read, at once; and a source that is taken away ends the wait.
+    #[test]
+    fn a_read_waits_for_the_link_and_fails_only_on_the_sources_answer() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("wait");
+        let (list, name) = (dir.join("misses.txt"), "w.rpf");
+        set_miss_list(list.clone());
+        set_miss_source(Box::new(FromOrigin));
+        let pack = Arc::new(Pack::open(sparse()).unwrap().keep_misses(name, dir.join("w.rpf.gpk.more")));
+        let before = miss_use();
+        // three calls fail on the link and the fourth answers: the read does not fail
+        origin().fail_next.store(3, Relaxed);
+        reads_right(&pack, 20_000, 100);
+        assert_eq!(asked(name), [(16_384, 4_096); 4]);
+        let now = miss_use();
+        assert_eq!((now.retries - before.retries, now.fetches - before.fetches, now.failures), (3, 1, before.failures));
+        assert_eq!((waiting(), waiting_line()), (None, None));
+        // a link that stays down: the reads stay pending for as long as it does. Two of the three need the same
+        // page: one fetches it and the other waits for that fetch, and all three are counted
+        origin().fail.store(true, Relaxed);
+        let readers: Vec<_> = [50_000u64, 50_100, 60_000]
+            .into_iter()
+            .map(|at| {
+                let pack = pack.clone();
+                std::thread::spawn(move || reads_right(&pack, at, 100))
+            })
+            .collect();
+        until_waiting(3);
+        let line = waiting_line().unwrap();
+        assert!(line.starts_with("waiting for the PC: 3 reads, ") && line.ends_with(" s"), "{line}");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(readers.iter().all(|r| !r.is_finished()), "no read ends while the link is down");
+        let asked_down = asked(name).len();
+        assert!(asked_down >= 4 + 2 + 2, "the fetches were asked again: {asked_down}");
+        assert!(asked(name)[4..].iter().all(|a| [(49_152, 4_096), (57_344, 4_096)].contains(a)), "and for nothing else");
+        // the link is back: every read has its bytes (checked on its thread), and nobody waits
+        origin().fail.store(false, Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!((waiting(), waiting_line()), (None, None));
+        // each page arrived once: the bytes are in the overlay and are not asked for again
+        let n = asked(name).len();
+        reads_right(&pack, 50_000, 200);
+        reads_right(&pack, 60_000, 100);
+        assert_eq!(asked(name).len(), n);
+        let now = miss_use();
+        assert_eq!((now.fetches - before.fetches, now.fetched_bytes - before.fetched_bytes, now.failures), (3, 3 * 4_096, before.failures));
+        assert!(now.retries - before.retries >= 3 + 4);
+        // the source's own answer that it has no such bytes: the read fails at once, asked once
+        origin().gone.store(true, Relaxed);
+        let started = std::time::Instant::now();
+        assert!(matches!(pack.read_plain(80_000, &mut [0u8; 10]), Err(Error::Fetch { offset: 77_824, why }) if why.contains("the PC has no such file")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        origin().gone.store(false, Relaxed);
+        assert_eq!((asked(name).len(), miss_use().failures, waiting()), (n + 1, before.failures + 1, None));
+        // a read that waits ends when the source is taken away (a host that shuts down), with an error
+        origin().fail.store(true, Relaxed);
+        let reader = {
+            let pack = pack.clone();
+            std::thread::spawn(move || pack.read_plain(90_000, &mut [0u8; 10]))
+        };
+        until_waiting(1);
+        clear_miss_source();
+        assert!(matches!(reader.join().unwrap(), Err(Error::Fetch { why, .. }) if why.contains("taken away")));
+        origin().fail.store(false, Relaxed);
+        assert_eq!(waiting(), None);
+        // the list: the reads that waited are listed as fetched (or kept, for the one that waited for another's
+        // fetch of its page), and never as failed; the refused one is
+        let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).collect();
+        let of = |offset: &str, len: &str| -> Vec<String> { lines.iter().filter(|l| l[1] == name && l[2] == offset && l[3] == len).map(|l| l[5].clone()).collect() };
+        assert_eq!(of("20000", "100"), ["fetched"]);
+        let mut same_page = [of("50000", "100"), of("50100", "100")].concat();
+        same_page.sort_unstable();
+        assert_eq!(same_page, ["fetched", "kept"]);
+        assert_eq!(of("60000", "100"), ["fetched", "kept"]);
+        assert_eq!(of("80000", "10"), ["failed"]);
+        assert_eq!(of("90000", "10"), ["failed"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A range larger than a step is asked for in steps, and each step is kept when it arrives: when the link
+    /// drops in the middle, the fetch goes on from the step that failed, in this run and in the next one.
+    #[test]
+    fn a_large_read_arrives_in_steps_and_what_arrived_is_kept() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("steps");
+        set_miss_list(dir.join("misses.txt"));
+        set_miss_source(Box::new(FromOrigin));
+        let big = || pack_of(&[], &[(3_500_000, 0, 0, 0, ABSENT, 0)], None);
+        let (first, second, last) = ((0, MISS_STEP as u32), (MISS_STEP, MISS_STEP as u32), (2 * MISS_STEP, 405_504));
+        // the link drops after the first step: the read waits, and the first step is in the overlay already
+        let more = dir.join("big.rpf.gpk.more");
+        let pack = Arc::new(Pack::open(big()).unwrap().keep_misses("big.rpf", more.clone()));
+        origin().fail_from.store(MISS_STEP, Relaxed);
+        let reader = {
+            let pack = pack.clone();
+            std::thread::spawn(move || reads_right(&pack, 100, 2_500_000))
+        };
+        until_waiting(1);
+        assert_eq!(std::fs::metadata(&more).unwrap().len(), 16 + 24 + MISS_STEP);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!reader.is_finished());
+        // the link is back: the read goes on with the step that failed, and its bytes are right
+        origin().fail_from.store(u64::MAX, Relaxed);
+        reader.join().unwrap();
+        let got = asked("big.rpf");
+        assert_eq!((got[0], got[got.len() - 1]), (first, last));
+        assert!(got.len() >= 4 && got[1..got.len() - 1].iter().all(|a| *a == second), "{got:?}");
+        assert_eq!(std::fs::metadata(&more).unwrap().len(), 16 + 3 * 24 + 2 * MISS_STEP + 405_504);
+        assert_eq!(waiting(), None);
+        reads_right(&pack, 0, 2_502_656);
+        assert_eq!(asked("big.rpf").len(), got.len());
+        // the same, and the run ends while the read waits: the next run asks only for what had not arrived
+        let more = dir.join("big2.rpf.gpk.more");
+        let pack = Arc::new(Pack::open(big()).unwrap().keep_misses("big2.rpf", more.clone()));
+        origin().fail_from.store(MISS_STEP, Relaxed);
+        let reader = {
+            let pack = pack.clone();
+            std::thread::spawn(move || pack.read_plain(100, &mut vec![0u8; 2_500_000]).map(|_| ()))
+        };
+        until_waiting(1);
+        clear_miss_source();
+        assert!(matches!(reader.join().unwrap(), Err(Error::Fetch { offset, .. }) if offset == MISS_STEP));
+        drop(pack);
+        let before = asked("big2.rpf").len();
+        origin().fail_from.store(u64::MAX, Relaxed);
+        set_miss_source(Box::new(FromOrigin));
+        let pack = Pack::open(big()).unwrap().keep_misses("big2.rpf", more.clone());
+        reads_right(&pack, 100, 2_500_000);
+        assert_eq!(asked("big2.rpf")[before..], [second, last]);
         clear_miss_source();
         let _ = std::fs::remove_dir_all(dir);
     }
