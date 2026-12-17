@@ -11,30 +11,60 @@ const MIN_GAP: Duration = Duration::from_secs(2);
 const CHUNK: usize = 1 << 20;
 const STEP: usize = 32;
 
-pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = baremetal_core::switches::VIEWS_RECLAIM.on();
-        if on {
-            tracing::info!("views reclaim on (BAREMETAL_VIEWS_RECLAIM, #53)");
+/// What sweeps do: nothing (off), count what they would free and free nothing (`measure`), or free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    Measure,
+    Free,
+}
+
+/// `BAREMETAL_VIEWS_RECLAIM`'s raw value (`None`: unset): unset or `0`, off; `measure`, measure;
+/// anything else, free (as the switch's set-and-not-0 rule always read it).
+pub(super) fn mode_of(raw: Option<&str>) -> Mode {
+    match raw {
+        None | Some("0") => Mode::Off,
+        Some(v) if v.trim().eq_ignore_ascii_case("measure") => Mode::Measure,
+        Some(_) => Mode::Free,
+    }
+}
+
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = baremetal_core::switches::VIEWS_RECLAIM.var_os();
+        let mode = mode_of(raw.as_deref().map(|v| v.to_str().unwrap_or("1")));
+        match mode {
+            Mode::Free => tracing::info!("views reclaim on (BAREMETAL_VIEWS_RECLAIM, #53)"),
+            Mode::Measure => tracing::info!("views reclaim measures: sweeps count what they would free and free nothing (BAREMETAL_VIEWS_RECLAIM=measure, #53)"),
+            Mode::Off => {}
         }
-        on
+        mode
     })
+}
+
+/// Whether sweeps run (to free or to measure): heaps are followed and records counted.
+pub(super) fn on() -> bool {
+    mode() != Mode::Off
 }
 
 pub(super) fn reclaimable(view: &View) -> bool {
     matches!(view, View::Constant(..) | View::Placed(..))
 }
 
-/// Touched entries since the last sweep, and candidates from the last sweep.
-pub(super) struct Marks(Vec<u64>, Vec<u64>);
+/// Touched entries since the last sweep, candidates from the last sweep, and, when measuring, the
+/// entries a sweep would have freed that nothing made again since.
+pub(super) struct Marks(Vec<u64>, Vec<u64>, Vec<u64>);
 
 impl Marks {
     pub(super) const fn new() -> Self {
-        Self(Vec::new(), Vec::new())
+        Self(Vec::new(), Vec::new(), Vec::new())
     }
+    /// Entry `i` was made or made again: freed, it would have been a new entry, which the records
+    /// written from now on name.
     pub(super) fn touch(&mut self, i: u32) {
         set(&mut self.0, i as usize);
+        clear(&mut self.2, i as usize);
     }
 }
 
@@ -44,8 +74,10 @@ type HeapList = (Vec<HeapEntry>, u64);
 static HEAPS: Mutex<HeapList> = Mutex::new((Vec::new(), 0));
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 static MADE: AtomicU64 = AtomicU64::new(0);
-/// Trace stats: 0 sweeps, 1 freed, 2 given up, 3 last us, 4 longest us, 5 written outside view heaps.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Trace stats: 0 sweeps, 1 freed, 2 given up, 3 last us, 4 longest us, 5 written outside view
+/// heaps; measuring, 6 entries sweeps would have freed, 7 of those a later sweep found named in a
+/// view heap (freed, their records there would have read as the null view).
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn heaps() -> std::sync::MutexGuard<'static, HeapList> {
     HEAPS.lock().unwrap_or_else(|e| e.into_inner())
@@ -108,11 +140,13 @@ pub(super) fn sweep() {
         STATS[2].fetch_add(1, Relaxed);
         return;
     }
-    let freed = sweep_table(&mut views, &named);
+    let measure = mode() == Mode::Measure;
+    let (freed, late) = sweep_with(&mut views, &named, measure);
     drop(views);
     let us = started.elapsed().as_micros() as u64;
     STATS[0].fetch_add(1, Relaxed);
-    STATS[1].fetch_add(freed, Relaxed);
+    STATS[if measure { 6 } else { 1 }].fetch_add(freed, Relaxed);
+    STATS[7].fetch_add(late, Relaxed);
     STATS[3].store(us, Relaxed);
     STATS[4].fetch_max(us, Relaxed);
 }
@@ -208,11 +242,26 @@ fn copy(addr: u64, out: &mut [u8]) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
 fn sweep_table(views: &mut Views, named: &[(u32, u32)]) -> u64 {
+    sweep_with(views, named, false).0
+}
+
+/// One sweep over the table with the records `named` found in view heaps: frees the entries two
+/// sweeps in a row found unnamed and nothing made between them, or, `measure`, frees nothing and
+/// keeps them as entries it would have freed. The entries freed or that would have been, and,
+/// measuring, how many entries a sweep would have freed are named in a view heap now: freed,
+/// those records would have read as the null view.
+fn sweep_with(views: &mut Views, named: &[(u32, u32)], measure: bool) -> (u64, u64) {
     let mut marked = std::mem::take(&mut views.reclaim.0);
+    let mut late = 0;
     for &(i, g) in named {
         if views.list.get(i as usize).is_some_and(|x| x.1 == g) {
             set(&mut marked, i as usize);
+            if get(&views.reclaim.2, i as usize) {
+                clear(&mut views.reclaim.2, i as usize);
+                late += 1;
+            }
         }
     }
     let mut free = Vec::new();
@@ -220,7 +269,7 @@ fn sweep_table(views: &mut Views, named: &[(u32, u32)]) -> u64 {
     let previous = std::mem::take(&mut views.reclaim.1);
     let (mut next, mut freed) = (Vec::new(), 0);
     for i in 0..views.list.len() {
-        if get(&marked, i) || get(&free, i) || !reclaimable(&views.list[i].0) {
+        if get(&marked, i) || get(&free, i) || get(&views.reclaim.2, i) || !reclaimable(&views.list[i].0) {
             continue;
         }
         if !get(&previous, i) {
@@ -231,13 +280,17 @@ fn sweep_table(views: &mut Views, named: &[(u32, u32)]) -> u64 {
         if views.index.get(&view) != Some(&(i as u32)) {
             continue;
         }
+        freed += 1;
+        if measure {
+            set(&mut views.reclaim.2, i);
+            continue;
+        }
         views.index.remove(&view);
         views.list[i].1 = generation.wrapping_add(1).max(1);
         views.free.push(i as u32);
-        freed += 1;
     }
     views.reclaim.1 = next;
-    freed
+    (freed, late)
 }
 
 fn set(bits: &mut Vec<u64>, i: usize) {
@@ -251,6 +304,12 @@ fn get(bits: &[u64], i: usize) -> bool {
     bits.get(i / 64).is_some_and(|w| (w & (1 << (i % 64))) != 0)
 }
 
+fn clear(bits: &mut [u64], i: usize) {
+    if let Some(w) = bits.get_mut(i / 64) {
+        *w &= !(1 << (i % 64));
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 pub(crate) fn table() -> (usize, usize, u64) {
     let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,8 +319,8 @@ pub(crate) fn table() -> (usize, usize, u64) {
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) fn stats() -> (bool, [u64; 6]) {
-    (on(), STATS.each_ref().map(|s| s.load(Relaxed)))
+pub(crate) fn stats() -> (Mode, [u64; 8]) {
+    (mode(), STATS.each_ref().map(|s| s.load(Relaxed)))
 }
 
 #[cfg(test)]
@@ -303,6 +362,56 @@ mod tests {
         assert!(!t.index.contains_key(&placed(2)));
         assert_eq!(t.index.get(&placed(1)), Some(&0));
         assert_eq!(t.list[0].1, 1);
+    }
+
+    #[test]
+    fn the_switch_reads_off_measure_or_free() {
+        assert_eq!(mode_of(None), Mode::Off);
+        assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("measure")), Mode::Measure);
+        assert_eq!(mode_of(Some(" Measure ")), Mode::Measure);
+        assert_eq!(mode_of(Some("1")), Mode::Free, "set and not 0, as before");
+        assert_eq!(mode_of(Some("")), Mode::Free, "set and not 0, as before");
+    }
+
+    /// Measuring, a sweep counts what it would free and changes nothing in the table; an entry it
+    /// would have freed counts once, not again at each later sweep.
+    #[test]
+    fn measuring_frees_nothing_and_counts_each_entry_once() {
+        let mut t = table(&[placed(1), placed(2), View::Constant(0x1000, 256)]);
+        assert_eq!(sweep_with(&mut t, &[(0, 1)], true), (0, 0), "the first sweep only marks candidates");
+        assert_eq!(sweep_with(&mut t, &[(0, 1)], true), (2, 0), "would free entries 1 and 2");
+        assert!(t.free.is_empty(), "nothing freed");
+        assert_eq!([t.list[0].1, t.list[1].1, t.list[2].1], [1, 1, 1], "no new generations");
+        assert_eq!(t.index.len(), 3, "every view still found");
+        assert_eq!(sweep_with(&mut t, &[(0, 1)], true), (0, 0), "counted once");
+        assert_eq!(sweep_with(&mut t, &[(0, 1)], true), (0, 0));
+    }
+
+    /// Measuring, an entry a sweep would have freed that a later sweep finds named in a view heap
+    /// counts as late: freed, that record would have read as the null view. One made again in
+    /// between does not: freed, it would have been a new entry, which later records name.
+    #[test]
+    fn measuring_counts_records_that_would_have_named_a_freed_entry() {
+        let mut t = table(&[placed(1), placed(2)]);
+        sweep_with(&mut t, &[], true);
+        assert_eq!(sweep_with(&mut t, &[], true), (2, 0));
+        t.reclaim.touch(1);
+        assert_eq!(sweep_with(&mut t, &[(0, 1), (1, 1)], true), (0, 1), "entry 0 named late; entry 1 was made again");
+        assert_eq!(sweep_with(&mut t, &[(0, 1), (1, 1)], true), (0, 0), "late once");
+        // Unnamed for two sweeps again: would be freed again, and named late again.
+        sweep_with(&mut t, &[], true);
+        assert_eq!(sweep_with(&mut t, &[], true), (2, 0));
+        assert_eq!(sweep_with(&mut t, &[(0, 1)], true), (0, 1));
+    }
+
+    /// Freeing, nothing is counted as late (no entry is kept as one a sweep would have freed).
+    #[test]
+    fn freeing_counts_no_late_records() {
+        let mut t = table(&[placed(1)]);
+        sweep_with(&mut t, &[], false);
+        assert_eq!(sweep_with(&mut t, &[], false), (1, 0));
+        assert_eq!(sweep_with(&mut t, &[(0, 1)], false), (0, 0), "a stale record: nothing named");
     }
 
     #[test]

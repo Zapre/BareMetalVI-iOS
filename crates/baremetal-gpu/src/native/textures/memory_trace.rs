@@ -46,12 +46,18 @@ fn growth<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     static TABLE: PerMinute = PerMinute::new();
     static BUDGET: PerMinute = PerMinute::new();
     let (entries, free, bytes) = crate::descriptor::reclaim::table();
-    let (on, [sweeps, freed, given_up, last_us, longest_us, outside]) = crate::descriptor::reclaim::stats();
-    let rate = TABLE.sample(&[entries as u64, mib(bytes), freed]);
-    let [entries_rate, mib_rate, freed_rate] = &rate[..] else { return };
+    let (mode, [sweeps, freed, given_up, last_us, longest_us, outside, would, late]) = crate::descriptor::reclaim::stats();
+    let rate = TABLE.sample(&[entries as u64, mib(bytes), freed, would]);
+    let [entries_rate, mib_rate, freed_rate, would_rate] = &rate[..] else { return };
     let mb = mib(bytes);
-    let (on, last_ms, longest_ms) = (if on { "on" } else { "off" }, last_us / 1000, longest_us / 1000);
-    tracing::info!("memory by kind: view table: {entries} entries ({entries_rate}/min), {free} free, about {mb} MiB ({mib_rate} MiB/min); reclaim {on}: {sweeps} sweeps, {freed} freed ({freed_rate}/min), {given_up} given up, last {last_ms} ms, longest {longest_ms} ms, {outside} written outside view heaps");
+    let (last_ms, longest_ms) = (last_us as f64 / 1000.0, longest_us as f64 / 1000.0);
+    use crate::descriptor::reclaim::Mode;
+    let mode = match mode {
+        Mode::Off => "off",
+        Mode::Measure => "measure",
+        Mode::Free => "on",
+    };
+    tracing::info!("memory by kind: view table: {entries} entries ({entries_rate}/min), {free} free, about {mb} MiB ({mib_rate} MiB/min); reclaim {mode}: {sweeps} sweeps, {freed} freed ({freed_rate}/min), {given_up} given up, last {last_ms:.1} ms, longest {longest_ms:.1} ms, {outside} written outside view heaps; measured: {would} a sweep would have freed ({would_rate}/min), {late} of them named in a view heap later");
     let (limit, live) = (mib(title.budget.limit), mib(title.budget.live));
     let rate = &BUDGET.sample(&[live])[0];
     tracing::info!("memory by kind: texture budget: limit {limit} MiB (0: none), copies {live} MiB ({rate} MiB/min)");

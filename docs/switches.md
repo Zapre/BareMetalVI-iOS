@@ -380,7 +380,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_UAV_CLEAR_REGIONS` | bool | on | unless 0 | kill switch | 0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge) |
 | `BAREMETAL_UAV_DECLARED_ONLY` | bool | off | number | experimental | A dispatch marks GPU-written only the table entries its shader declares, not at least 16 |
 | `BAREMETAL_UNORDERED_NOW_KB` | int | 1024 | value | experimental | KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16) |
-| [`BAREMETAL_VIEWS_RECLAIM`](#baremetal_views_reclaim) | bool | off | set, not 0 | experimental | Frees view-table entries of memory views and constant buffers that no view heap names (#53, expires 14 days after merge) |
+| [`BAREMETAL_VIEWS_RECLAIM`](#baremetal_views_reclaim) | bool | off | set, not 0 | experimental | Frees memory/constant views no view heap names; measure: counts them, frees none (#53, expires 14 days after merge) |
 | `BAREMETAL_VOLUME_UAV_RANGE` | bool | off | only 1 | experimental | 1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge) |
 | `BAREMETAL_WRITTEN_BEFORE_SYNC` | bool | off | number | experimental | Textures earlier dispatches wrote stop taking title memory before the next sync, not after it |
 
@@ -1152,7 +1152,8 @@ Unset: off. An experiment (#53), expires 14 days after merge.
 
 ## Values
 
-Set and not `0`: on.
+- `measure`: the sweeps run, but free nothing. They count the entries they would have freed, and how many of those a later sweep found named in a view heap (freed, those records would have read as the null view). Use it before a boot with the switch on.
+- Set and not `0` (any other value): on.
 
 ## What it does
 
@@ -1163,3 +1164,7 @@ With the switch on, a sweep runs after each 65,536 new entries of these kinds, a
 Guess (#53): the title keeps the records it binds in view heaps. The `view table` line of `BAREMETAL_TRACE_MEMORY` counts the memory and constant views written outside every view heap. If that count is not near zero, check the picture for missing (null) views.
 
 Code: `crates/baremetal-gpu/src/descriptor/reclaim.rs`.
+
+## Measuring first
+
+With `measure`, the `view table` line of `BAREMETAL_TRACE_MEMORY` adds: the entries a sweep would have freed (and per minute), and how many of those were named in a view heap later. The sweep's time is measured as in a freeing run, less the frees themselves. Turn the switch on only if the late count and the count written outside view heaps stay near zero and the longest sweep is short.

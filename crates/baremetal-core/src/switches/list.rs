@@ -695,7 +695,7 @@ super::switches! {
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
-        "Frees view-table entries of memory views and constant buffers that no view heap names (#53, expires 14 days after merge)";
+        "Frees memory/constant views no view heap names; measure: counts them, frees none (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge)";
     WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,

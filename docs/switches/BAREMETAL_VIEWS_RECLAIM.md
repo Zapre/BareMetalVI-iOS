@@ -8,7 +8,8 @@ Unset: off. An experiment (#53), expires 14 days after merge.
 
 ## Values
 
-Set and not `0`: on.
+- `measure`: the sweeps run, but free nothing. They count the entries they would have freed, and how many of those a later sweep found named in a view heap (freed, those records would have read as the null view). Use it before a boot with the switch on.
+- Set and not `0` (any other value): on.
 
 ## What it does
 
@@ -19,3 +20,7 @@ With the switch on, a sweep runs after each 65,536 new entries of these kinds, a
 Guess (#53): the title keeps the records it binds in view heaps. The `view table` line of `BAREMETAL_TRACE_MEMORY` counts the memory and constant views written outside every view heap. If that count is not near zero, check the picture for missing (null) views.
 
 Code: `crates/baremetal-gpu/src/descriptor/reclaim.rs`.
+
+## Measuring first
+
+With `measure`, the `view table` line of `BAREMETAL_TRACE_MEMORY` adds: the entries a sweep would have freed (and per minute), and how many of those were named in a view heap later. The sweep's time is measured as in a freeing run, less the frees themselves. Turn the switch on only if the late count and the count written outside view heaps stay near zero and the longest sweep is short.
