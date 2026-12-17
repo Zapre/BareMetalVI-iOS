@@ -28,6 +28,7 @@ shader-replay find <hash prefix> [--corpus <file>]
 shader-replay translate <hash|container file> [--out <dir>] [--no-phone-env] [--env <file>]... [--set NAME=VALUE]...
 shader-replay run <spec.toml> [--hardware] [--timeout <s>] [--out <dir>] [--env <file>]... [--set NAME=VALUE]...
 shader-replay mesh [<vertices>,<primitives>]... [--out <dir>] [--timeout <s>] [--env <file>]... [--set NAME=VALUE]...
+shader-replay mesh-pipelines <folder> <list file> [--out <dir>] [--env <file>]... [--set NAME=VALUE]...
 shader-replay diff <run or attempt dir A> <run or attempt dir B>
 shader-replay probe [--debug-layer]
 ```
@@ -38,6 +39,7 @@ shader-replay probe [--debug-layer]
 * `run` writes `<out>` (default `D:\port\ios\bmvi\replay\<hash>\<spec name>\`): `translate/`, one folder per attempt (`result.txt`, `bindings.txt`, `child.log`, `out/*.bin`: every unordered buffer read back) and `report.txt`.
 * `diff` compares the `out/*.bin` of two attempts: per file, the dwords that differ and the first offsets.
 * `mesh` draws the translator's own counted mesh program (`baremetal_shader::native::synthetic::counted_pair`: no title code or data) on the GPU with `BAREMETAL_SHADER_MESH_COUNTS` off and on, and compares the two pictures byte for byte. The program asks for its output counts the way the console's compiler does, so with the switch it sets them itself and writes nothing past them, and without it it declares the maxima and culls every unused primitive. Each pair `<vertices>,<primitives>` is one program (the counts are constants in its code) and two draws. Without a pair it draws `17,1` (one triangle), `77,50`, `128,128` (the most a group has) and the three requests for nothing (`1,1`, `0,9`, `129,5`). It writes `<out>/<vertices>_<primitives>/{off,on}/` (default `D:\port\ios\bmvi\replay\mesh-counts\`) with `mesh.dxil`, `mesh.txt` (its listing), `result.txt` and `target.bin` (the 256 x 256 RGBA32F target), and `report.txt`: per pair whether each translation sets its own counts, its group barriers, the pixels lit and the verdict. It exits 1 unless every pair of pictures is the same. A draw is one `DispatchMesh(1, 1, 1)` of a program without a loop, in a child process under the same job, priority and deadline as a hardware `run`. It says nothing about a title program's picture: those need the title's buffers.
+* `mesh-pipelines` translates each mesh container that `<list file>` names (files of `<folder>`, one name a line) with the settings given, and has the GPU's driver build a mesh pipeline from each with a pixel program that reads nothing. It draws and submits nothing: it shows only that the driver takes the DXIL (say with `--set BAREMETAL_SHADER_MESH_COUNTS=1`). It prints the counts and each refusal, writes them to `<out>/pipelines.txt` (default `D:\port\ios\bmvi\replay\mesh-pipelines\`) and exits 1 if a pipeline was refused.
 
 Switches that matter here (all in the switch registry):
 

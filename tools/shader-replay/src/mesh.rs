@@ -130,6 +130,67 @@ pub fn run(c: Common) {
     }
 }
 
+/// `shader-replay mesh-pipelines <folder> <list file> [--out <dir>]` and the settings options:
+/// translates each mesh container the list names (a file of `<folder>`, one name a line) with
+/// the settings given and has the GPU's driver build a mesh pipeline from it with a pixel
+/// program that reads nothing. Nothing is drawn or submitted. Prints how many were built and
+/// which were not; exits 1 if a pipeline was refused.
+pub fn pipelines(c: Common) {
+    let [folder, list] = &c.rest[..] else {
+        usage("mesh-pipelines needs a folder of containers and a list file")
+    };
+    let out = check_out(
+        &c.out
+            .clone()
+            .unwrap_or_else(|| Path::new(REPLAY_ROOT).join("mesh-pipelines")),
+    );
+    let settings = layered(c.phone_env, &[], &c.settings, &[]);
+    settings.apply().unwrap_or_else(|e| usage(&e));
+    restrict_self(true);
+    let names = std::fs::read_to_string(list).unwrap_or_else(|e| usage(&format!("{list}: {e}")));
+    let options = crate::translate::phone_options();
+    let host = Host::new(false).unwrap_or_else(|e| usage(&e));
+    let pixel = baremetal_shader::emit::host::stub_ps();
+    let (mut built, mut refused, mut failed) = (0usize, Vec::new(), Vec::new());
+    for name in names.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let container = std::fs::read(Path::new(folder).join(name))
+            .unwrap_or_else(|e| usage(&format!("{name}: {e}")));
+        let mesh = match baremetal_shader::emit::translate_with(&container, options) {
+            Ok(mesh) => mesh,
+            Err(e) => {
+                refused.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let stages = [
+            (&mesh, D3D12_SHADER_VISIBILITY_MESH),
+            (&pixel, D3D12_SHADER_VISIBILITY_PIXEL),
+        ];
+        let made = host
+            .root_signature_for(&stages)
+            .and_then(|root| host.mesh_pipeline_with(&root, &mesh.dxil, &pixel.dxil));
+        match made {
+            Ok(_) => built += 1,
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    let mut report = format!(
+        "mesh_counts {}: {built} pipelines built, {} translations refused, {} pipelines refused\n",
+        options.mesh_counts,
+        refused.len(),
+        failed.len()
+    );
+    for line in refused.iter().chain(&failed) {
+        report.push_str(line);
+        report.push('\n');
+    }
+    print!("{report}");
+    let _ = std::fs::write(out.join("pipelines.txt"), &report);
+    if !failed.is_empty() {
+        std::process::exit(1);
+    }
+}
+
 /// The child: `mesh-child --out <dir> --counts V,P [--env f]... [--set N=V]...`.
 pub fn child(args: Vec<String>) {
     let mut it = args.into_iter();
