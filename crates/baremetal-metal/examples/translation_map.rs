@@ -60,7 +60,7 @@ fn main() {
     }
     let locks = options::locks_wanted(std::env::var("BAREMETAL_ATOMIC_LOCKS").ok().as_deref(), true);
     let o = options::native_options(locks);
-    let text = format!("{o:?}");
+    let (base, text) = (o, format!("{o:?}"));
     let containers = read_containers(&input);
     let dir = out.join(native_entry::build_folder());
     let started = Instant::now();
@@ -71,6 +71,10 @@ fn main() {
         for _ in 0..jobs.max(1) {
             s.spawn(|| {
                 while let Some(container) = containers.get(next.fetch_add(1, Relaxed)) {
+                    // Keyed and translated as the run keys it: the mesh counts option for mesh
+                    // programs alone (`options::for_container`).
+                    let o = options::for_container(container, o);
+                    let text = if o == base { text.clone() } else { format!("{o:?}") };
                     // An entry already there is not made again.
                     let file = dir.join(native_entry::map_name(container, &text));
                     if file.is_file() {

@@ -97,6 +97,8 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 /// PC's translation map (`examples/translation_map.rs`).
 fn keyed_options(container: &[u8], o: Options) -> (Options, String) {
     let o = fenced_options(container, super::exposure::configure(container, o));
+    // The mesh counts option keys mesh programs alone, as the map tool keys them too.
+    let o = super::options::for_container(container, o);
     let text = format!("{o:?}");
     (o, text)
 }

@@ -72,13 +72,33 @@ pub fn native_options(atomic_locks: bool) -> Options {
         heap_kind_guard: heap_kind_guard(),
         // `BAREMETAL_SHADER_MESH_COUNTS=1`: a mesh program sets the output counts its allocation
         // request carries and reads uniform first lanes with no exchange between host waves
-        // (`emit`, "Mesh output counts"). Part of the options, so of the shader cache key.
+        // (`emit`, "Mesh output counts"). Part of the options, so of the shader cache key, for
+        // mesh programs alone ([`for_container`]).
         mesh_counts: baremetal_core::switches::SHADER_MESH_COUNTS.on(),
         // `BAREMETAL_POOL_RUNS_IDLE` (`measure` or a frame count): page-table lookups mark the
         // pages they reach (`u0`), for the runs used lately. Part of the options, so of the key.
         memory_uses: memory_uses(),
         ..Options::default()
     }
+}
+
+/// `o` as `container` is keyed and translated by it. The mesh counts option
+/// ([`Options::mesh_counts`]) changes only mesh translations, so it stays only for a container
+/// that holds a mesh program: a run with the option on then finds every other shader's entry
+/// where a run without it left it, in its own cache and in the PC's translation map, and a phone
+/// that tries the option fetches or translates nothing but mesh programs again. A container that
+/// does not parse keeps the option: nothing says it holds no mesh program, and its entry is a
+/// refusal either way. With the option off nothing is parsed.
+pub fn for_container(container: &[u8], o: Options) -> Options {
+    Options { mesh_counts: o.mesh_counts && holds_mesh(container), ..o }
+}
+
+/// Whether `container` holds a mesh program, or cannot be read.
+fn holds_mesh(container: &[u8]) -> bool {
+    use baremetal_shader::{Container, FourCC, HwStage};
+    let Ok(c) = Container::parse(container) else { return true };
+    let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else { return true };
+    baremetal_shader::native_programs(part.data).map_or(true, |programs| programs.iter().any(|p| p.stage == HwStage::Ms))
 }
 
 /// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
@@ -110,3 +130,29 @@ pub fn locks_wanted(switch: Option<&str>, gpu_has_them: bool) -> bool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{Options, for_container};
+    use baremetal_shader::native::synthetic;
+
+    /// The mesh counts option changes only mesh translations, so only a mesh container is keyed
+    /// and translated by it: every other shader of a run with the option on has the entry a run
+    /// without it made.
+    #[test]
+    fn only_a_mesh_container_is_keyed_by_the_mesh_counts_option() {
+        let (mesh, pixel) = synthetic::counted_pair(Some((17, 1)));
+        let on = Options { mesh_counts: true, wave32_host: true, ..Options::default() };
+        let off = Options { mesh_counts: false, ..on };
+        assert_eq!(for_container(&mesh, on), on);
+        assert_eq!(for_container(&pixel, on), off);
+        assert_eq!((for_container(&mesh, off), for_container(&pixel, off)), (off, off));
+        // What cannot be read keeps the option: nothing says it holds no mesh program.
+        assert_eq!(for_container(b"not a container", on), on);
+        // The premise: the pixel program translates the same with the option, the mesh program
+        // does not.
+        let dxil = |c: &[u8], o| baremetal_shader::emit::translate_with(c, o).map(|s| s.dxil).map_err(|e| e.to_string());
+        assert_eq!(dxil(&pixel, on), dxil(&pixel, off));
+        assert!(dxil(&pixel, on).is_ok());
+        assert_ne!(dxil(&mesh, on), dxil(&mesh, off));
+    }
+}
