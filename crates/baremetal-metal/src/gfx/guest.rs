@@ -799,6 +799,12 @@ impl Metal {
             cb.computeCommandEncoder()
                 .ok_or("no guest descriptor encoder")?,
         );
+        // With the queue's fence kept across command buffers (`order_chain::Chain::PerQueue`) this
+        // first encoder follows the last of the command buffer before; a fence begun in this
+        // command buffer has nothing to wait for yet.
+        if let Some(order) = order {
+            order.wait_compute(&e);
+        }
         self.encode_guest_dispatches(cb, &e, pending)?;
         if let Some(order) = order {
             if !order.update_compute(&e) {

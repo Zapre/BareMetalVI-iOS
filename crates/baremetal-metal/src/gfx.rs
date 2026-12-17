@@ -2840,6 +2840,9 @@ impl GraphicsBackend for Metal {
             })
             .flatten();
         let order = (chain != order_chain::Chain::Off).then(|| Order::new(&self.dev, fence_on_barrier, queue_chain));
+        // A set's queue with a fence of its own across command buffers (`BAREMETAL_ORDER_ENCODERS=2`)
+        // waits for no order event: that fence orders it (`order_chain::by_event`).
+        let by_event = order_chain::by_event(ordered, queue_chain.is_some());
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {
@@ -2858,7 +2861,7 @@ impl GraphicsBackend for Metal {
             self.encode_guest(&cb, order, guest).map_err(SubmitFailure::uncommitted)?;
             Vec::new()
         };
-        if ordered { queue.3.set(queue.3.get() + 1); }
+        if by_event { queue.3.set(queue.3.get() + 1); }
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -3004,7 +3007,7 @@ impl GraphicsBackend for Metal {
                 // behind a long one after about 5 s, where one queued without a wait has its own
                 // ~11 s (launch 1797400734: a signal-only command buffer after a split first world
                 // frame failed with a GPU timeout 5.0 s after its commit).
-                let (waits, after) = if ordered || held { (work.waits, Some((&**event, piece))) } else { (&[][..], None) };
+                let (waits, after) = if by_event || held { (work.waits, Some((&**event, piece))) } else { (&[][..], None) };
                 cb = match self.next_piece(queue, waits, &mut attached_heaps, after) {
                     Ok(cb) => {
                         if let Some(o) = order {
@@ -3032,7 +3035,7 @@ impl GraphicsBackend for Metal {
                         // for it) and the submission's fence signals. Lost, the queue waited 30 s
                         // for `recover_lost`, and a fence's waiters until the title's watchdog.
                         let mut events = Vec::with_capacity(work.signals.len() + 1);
-                        if ordered {
+                        if by_event {
                             events.push((queue.2.clone(), queue.3.get()));
                         }
                         let mut error = e;
@@ -3067,7 +3070,7 @@ impl GraphicsBackend for Metal {
         }
         let held =
             !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
-        if ordered && !held {
+        if by_event && !held {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         // An unordered queue, with `BAREMETAL_QUEUE_DONE_WAITS=1` (`fill_order::chained`): the
@@ -3085,10 +3088,10 @@ impl GraphicsBackend for Metal {
             (queue.4.clone(), mine)
         });
         let mut events = Vec::with_capacity(work.signals.len() + 2);
-        if ordered {
+        if by_event {
             events.push((queue.2.clone(), queue.3.get()));
         } else if held {
-            // An unordered queue: its next command buffer waits for this order event, which the
+            // A queue no event orders: its next command buffer waits for this order event, which the
             // handler raises after the fills (see the top, #478).
             let n = queue.3.get() + 1;
             queue.3.set(n);

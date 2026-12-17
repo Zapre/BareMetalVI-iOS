@@ -281,7 +281,9 @@ pub struct Queue(
     pub(crate) std::cell::Cell<bool>,
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
-    /// through this event (and encoders within one through a fence), counted by `.3`.
+    /// through this event (and encoders within one through a fence), counted by `.3`; or, with
+    /// `BAREMETAL_ORDER_ENCODERS=2`, through the queue's fence alone and no event wait
+    /// (`gfx::order_chain::by_event`).
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).

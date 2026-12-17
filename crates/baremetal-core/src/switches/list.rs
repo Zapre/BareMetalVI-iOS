@@ -755,7 +755,7 @@ super::switches! {
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,
         "Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never";
     ORDER_ENCODERS: Bool = "off", Metal, Experimental, Number,
-        "1: a command buffer's encoders are chained by fences without a residency set (aliased runs); 2: across buffers too";
+        "1: a command buffer's encoders are chained by fences; 2: across buffers too, and a set's queue waits on no event";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,

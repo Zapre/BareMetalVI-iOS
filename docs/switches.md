@@ -418,7 +418,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_RENDER_RECORD` | bool | on | unless 0 | kill switch | 0: render and mesh pipeline descriptions are no longer recorded for the warm-up at boot |
 | `BAREMETAL_RENDER_WARM` | int | 0 | value | experimental | Threads, 0 to 4, that make the render and mesh pipelines earlier runs recorded, from the first render pipeline on |
 | `BAREMETAL_RECOVER_LOST_S` | int | 30 | value | experimental | Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never |
-| `BAREMETAL_ORDER_ENCODERS` | bool | off | number | experimental | 1: a command buffer's encoders are chained by fences without a residency set (aliased runs); 2: across buffers too |
+| `BAREMETAL_ORDER_ENCODERS` | bool | off | number | experimental | 1: a command buffer's encoders are chained by fences; 2: across buffers too, and a set's queue waits on no event |
 | `BAREMETAL_PASSES_PER_BUFFER` | int | 0 | value | experimental | Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0 |
 | `BAREMETAL_PASS_TIMING` | bool | off | set, not empty, not 0 | diagnostic | Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds |
 | `BAREMETAL_REQUIRE_GPU` | bool | off | set, not empty, not 0 | diagnostic | Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead |

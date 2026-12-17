@@ -14,6 +14,18 @@
 //! at its first encoder, and the phone's watchdog has failed command buffers parked at the start on
 //! an event behind a long one (`fill_order::chained`): so `2` is asked for, not the default.
 //!
+//! A queue with a residency set (`BAREMETAL_METAL_RESIDENCY_SETS`) is ordered by the host, because
+//! Metal sees none of what its passes reach: each command buffer waits at its start for the queue's
+//! order event, which the one before raises at its end, and its encoders are chained by a fence.
+//! That event wait is the parked kind the phone's watchdog fails after about 5 s behind a long
+//! command buffer (launch 1797400734), and a world's first frames have command buffers of 5 to 13 s.
+//! So with `2` such a queue is ordered by the queue's fence alone ([`by_event`]): the first encoder
+//! of a command buffer waits for the last of the one before, and nothing waits for the event. The
+//! event is then used as on a queue without a set: only after a submission that held its signals
+//! for its completion handler, which a fence cannot follow. A command buffer with no encoder (a
+//! lone signal) waits for nothing either way there, as on the phone today, where Metal runs a
+//! queue's command buffers in the order they were committed.
+//!
 //! Plain data, so a test on any host replays it.
 
 /// How encoders are chained.
@@ -27,15 +39,24 @@ pub(crate) enum Chain {
     PerQueue,
 }
 
-/// The chain for a queue: one the host orders otherwise (a residency set: its command buffers wait
-/// for the one before) chains within a command buffer; else the switch's value says.
+/// The chain for a queue: `2` chains across its command buffers, with a residency set or without;
+/// else a queue with a set (its command buffers wait for the one before through the order event)
+/// chains within a command buffer whatever the switch says, and one without as the switch says.
 pub(crate) fn chain(queue_ordered: bool, value: Option<&str>) -> Chain {
     match value.map(str::trim) {
-        _ if queue_ordered => Chain::PerBuffer,
         Some("2") => Chain::PerQueue,
+        _ if queue_ordered => Chain::PerBuffer,
         Some(v) if v.parse::<u64>().is_ok_and(|n| n != 0) || v.eq_ignore_ascii_case("on") => Chain::PerBuffer,
         _ => Chain::Off,
     }
+}
+
+/// Whether a queue's command buffers wait for its order event, each for the one before: a queue
+/// with a residency set (`queue_ordered`) that has no fence of its own across its command buffers
+/// (`queue_fence`: [`Chain::PerQueue`] was asked for and the fence was made). A queue without a
+/// set never does (its order event only follows submissions that held their signals).
+pub(crate) fn by_event(queue_ordered: bool, queue_fence: bool) -> bool {
+    queue_ordered && !queue_fence
 }
 
 #[cfg(test)]
@@ -72,7 +93,36 @@ mod tests {
         assert_eq!(chain(false, Some("on")), Chain::PerBuffer);
         assert_eq!(chain(false, Some("2")), Chain::PerQueue);
         assert_eq!(chain(true, None), Chain::PerBuffer, "a residency set's queue: as before");
-        assert_eq!(chain(true, Some("2")), Chain::PerBuffer, "its command buffers already wait");
+        assert_eq!(chain(true, Some("1")), Chain::PerBuffer);
+        assert_eq!(chain(true, Some("0")), Chain::PerBuffer, "a set's queue is always ordered");
+        assert_eq!(chain(true, Some("2")), Chain::PerQueue, "by its own fence across command buffers");
+    }
+
+    /// What a command buffer waits for at its start, by the queue and the switch: `(the order
+    /// event, the queue's fence at its first encoder)`. `fence_made`: the device gave the queue its
+    /// fence (`MTLDevice::newFence`).
+    fn start_waits(queue_ordered: bool, value: Option<&str>, fence_made: bool) -> (bool, bool) {
+        let chain = chain(queue_ordered, value);
+        let queue_fence = chain == Chain::PerQueue && fence_made;
+        (by_event(queue_ordered, queue_fence), queue_fence)
+    }
+
+    /// A queue with a residency set is ordered one way or the other, never by neither: by the
+    /// order event (the wait the phone's watchdog fails behind a long command buffer), or with `2`
+    /// by the queue's fence alone. If the fence could not be made, it stays with the event.
+    #[test]
+    fn a_set_queue_is_ordered_by_its_fence_or_by_the_event_never_by_neither() {
+        assert_eq!(start_waits(true, None, true), (true, false), "unset: the event, as before");
+        assert_eq!(start_waits(true, Some("1"), true), (true, false));
+        assert_eq!(start_waits(true, Some("2"), true), (false, true), "the fence alone: no parked event wait");
+        assert_eq!(start_waits(true, Some("2"), false), (true, false), "no fence: the event still orders it");
+        for value in [None, Some("0"), Some("1"), Some("2")] {
+            for fence_made in [false, true] {
+                let (event, fence) = start_waits(true, value, fence_made);
+                assert!(event != fence, "{value:?} {fence_made}: exactly one orders the queue");
+                assert!(!start_waits(false, value, fence_made).0, "{value:?}: a queue without a set never waits for the event");
+            }
+        }
     }
 
     /// The flicker's cut: a submission in two command buffers, the second's first pass reading what
