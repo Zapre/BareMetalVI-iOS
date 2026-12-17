@@ -33,17 +33,23 @@
 //! holds it too), so such a read is the thread's own value and needs no exchange
 //! ([`Same::Wave`] is enough: the console reads within one wave).
 //!
-//! With the counts set at the site, they are clamped to the declared maxima, no vertex means no
-//! primitive (a culled primitive names vertex 0), and right after the call each lane below the
-//! primitive count culls its primitive, so a primitive its lane never exports is defined. The
-//! program's own writes follow as they are: a program that keeps to the counts it asked for
-//! draws what it drew.
+//! With the counts set at the site:
 //!
-//! Not yet, and so with the declared maxima: a pass of a split (it declares fewer vertices), a
-//! program with clip or cull distances (its vertices want their defaults,
-//! [`Lower::mesh_vertex_defaults`]) and a program with a loop (a lane its limit stops may return
-//! before the call, [`Lower::stopped_lanes_pass_barriers`]). A request the first thread does
-//! not reach still sets the counts it would have carried.
+//! * the counts are clamped to the declared maxima; a pass of a split
+//!   ([`MeshSplit`](crate::emit::MeshSplit)) declares the vertices it stores of those the program
+//!   asked for; no vertex means no primitive (a culled primitive names vertex 0);
+//! * right after the call each lane below the primitive count culls its primitive (and a
+//!   program with clip distances gives its vertex the defaults of
+//!   [`Lower::mesh_vertex_defaults`]), so a primitive its lane never exports is defined;
+//! * every later output write runs only in a lane below the count it belongs to, and a corner
+//!   past the vertex count culls its primitive, with or without `mesh_index_bounds`: nothing
+//!   past the counts is written or named.
+//!
+//! The call must be reached on every path to the end, or a lane that left early (a loop stopped
+//! at its limit, [`Lower::stopped_lanes_pass_barriers`]) would leave its primitive unwritten
+//! inside the count: such a program is lowered again with the declared maxima
+//! ([`DECLARED`]). A request the first thread does not reach still sets the counts it would
+//! have carried; the console then allocates nothing, and here nothing past those counts is drawn.
 
 use std::cell::{OnceCell, RefCell};
 
@@ -54,6 +60,10 @@ use crate::io::Input;
 use crate::ir::{EXEC, Inst, M0, Reg, VCC, Value};
 use crate::native::StageIo;
 use crate::structure::{Atom, LaneExit, Map};
+
+/// The refusal that lowers a program again with the declared maxima: its counts were planned
+/// and then not set on every path to the end.
+pub(crate) const DECLARED: Why = "mesh output counts not set on every path to the end";
 
 /// How far a value is shown to be one value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,6 +91,14 @@ struct CountSite {
     m0: Term,
 }
 
+/// The counts set at the site.
+#[derive(Clone, Copy)]
+struct Live {
+    /// The program's vertex count: lane n stores vertex n below it.
+    vertices: V,
+    primitives: V,
+}
+
 /// The program's shape, as the proofs read it.
 struct Shape {
     reached: Vec<bool>,
@@ -96,7 +114,10 @@ struct Shape {
 pub(super) struct MeshCounts {
     /// The option.
     pub on: bool,
+    /// The retry after [`DECLARED`]: the counts stay the declared maxima.
+    pub declared: bool,
     site: Option<CountSite>,
+    live: Option<Live>,
     /// Why the counts stay the declared maxima, where the option is on and they do.
     pub kept: Option<Why>,
     /// First-lane reads lowered as the thread's own value.
@@ -489,16 +510,6 @@ impl Lower<'_> {
     /// Where the program's counts can be set, and its request's `m0` there.
     fn mesh_count_site(&self) -> Result<CountSite, Why> {
         let (p, shape) = (self.x.p, self.mesh_shape());
-        // Not yet (the module's text).
-        if self.mesh_split().is_some() {
-            return Err("a pass of a split");
-        }
-        if self.s.outputs.iter().any(|o| matches!(o.kind, 6 | 7)) {
-            return Err("clip or cull distances");
-        }
-        if (0..p.blocks.len()).any(|b| shape.reached[b] && shape.cycle[b]) {
-            return Err("a loop");
-        }
         let requests: Vec<(usize, usize)> = (0..p.blocks.len())
             .filter(|&b| shape.reached[b])
             .flat_map(|b| {
@@ -557,6 +568,10 @@ impl Lower<'_> {
         if !self.mesh_counts_apply() {
             return;
         }
+        if self.mesh_counts.declared {
+            self.mesh_counts.kept = Some(DECLARED);
+            return;
+        }
         match self.mesh_count_site() {
             Ok(site) => self.mesh_counts.site = Some(site),
             Err(why) => self.mesh_counts.kept = Some(why),
@@ -595,7 +610,7 @@ impl Lower<'_> {
     }
 
     /// Sets the counts where instruction `i` of block `b` is about to be lowered, if that is
-    /// the site: the call, then each lane's culled primitive inside them.
+    /// the site: the call, then each lane's culled primitive and default vertex inside them.
     pub(super) fn mesh_counts_at(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let Some(site) = self
             .mesh_counts
@@ -616,8 +631,23 @@ impl Lower<'_> {
         let primitives = self.s.m.bin(c, Bin::And, primitives, bits);
         let vertices = self.mesh_at_most(vertices, most_vertices);
         let primitives = self.mesh_at_most(primitives, most_primitives);
+        // A pass of a split stores the program's vertices that are outside its block.
+        let stored = match self.mesh_split() {
+            Some(split) => {
+                let first = self
+                    .s
+                    .m
+                    .i32(u32::from(split.pass) * u32::from(split.excluded));
+                let past = self.s.m.bin(c, Bin::Sub, vertices, first);
+                let some = self.s.m.cmp(c, pred::IUGT, vertices, first);
+                let past = self.s.m.select(c, some, past, z);
+                let left_out = self.mesh_at_most(past, u32::from(split.excluded));
+                self.s.m.bin(c, Bin::Sub, vertices, left_out)
+            }
+            None => vertices,
+        };
         // A culled primitive names vertex 0: without a vertex there is no primitive.
-        let none = self.s.m.cmp(c, pred::EQ, vertices, z);
+        let none = self.s.m.cmp(c, pred::EQ, stored, z);
         let primitives = self.s.m.select(c, none, z, primitives);
         let void = self.s.t.void;
         self.s.op(
@@ -626,8 +656,12 @@ impl Lower<'_> {
             Attr::NoUnwind,
             void,
             168,
-            &[vertices, primitives],
+            &[stored, primitives],
         );
+        self.mesh_counts.live = Some(Live {
+            vertices,
+            primitives,
+        });
         let flat = self.mesh_thread();
         let inside = self.s.m.cmp(c, pred::IULT, flat, primitives);
         let at = self.begin_guarded(Some(inside));
@@ -640,6 +674,93 @@ impl Lower<'_> {
             &[flat, z, z, z],
         );
         self.end_guarded(at, &[]);
+        self.mesh_live_vertex_defaults(vertices);
+        Ok(())
+    }
+
+    /// [`Lower::mesh_vertex_defaults`] with the counts set here: for the lanes below the
+    /// program's vertex count.
+    fn mesh_live_vertex_defaults(&mut self, vertices: V) {
+        let stores = self.mesh_default_stores();
+        if stores.is_empty() {
+            return;
+        }
+        let c = self.cur;
+        let flat = self.mesh_thread();
+        let inside = self.s.m.cmp(c, pred::IULT, flat, vertices);
+        let (guard, slot) = match self.split_vertex() {
+            Some((own, slot)) => (self.s.m.bin(c, Bin::And, own, inside), slot),
+            None => (inside, flat),
+        };
+        let values: Vec<V> = stores
+            .iter()
+            .map(|&(_, _, bits)| self.s.m.f32(bits))
+            .collect();
+        let at = self.begin_guarded(Some(guard));
+        let void = self.s.t.void;
+        for (&(id, col, _), x) in stores.iter().zip(values) {
+            let args = [
+                self.s.m.i32(id as u32),
+                self.s.m.i32(0),
+                self.s.m.i8(col),
+                x,
+                slot,
+            ];
+            self.s.op(
+                self.cur,
+                "storeVertexOutput.f32",
+                Attr::NoUnwind,
+                void,
+                171,
+                &args,
+            );
+            self.s.outputs[id].usage |= 1 << col;
+        }
+        self.end_guarded(at, &[]);
+    }
+
+    /// `guard` of an output write, with the lane inside the count it belongs to (the
+    /// primitives', or the vertices'), where the program sets its own counts.
+    pub(super) fn mesh_live_guard(&mut self, guard: Option<V>, primitive: bool) -> Option<V> {
+        let Some(live) = self.mesh_counts.live else {
+            return guard;
+        };
+        let c = self.cur;
+        let flat = self.mesh_thread();
+        let inside = self.s.m.cmp(
+            c,
+            pred::IULT,
+            flat,
+            if primitive {
+                live.primitives
+            } else {
+                live.vertices
+            },
+        );
+        Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+            None => inside,
+        })
+    }
+
+    /// The program's vertex count, where it sets its own counts: a corner at or past it is no
+    /// vertex.
+    pub(super) fn mesh_live_vertices(&self) -> Option<V> {
+        self.mesh_counts.live.map(|live| live.vertices)
+    }
+
+    /// After the lowering: the planned counts were set, by a call on every path to the end.
+    pub(super) fn mesh_counts_placed(&self) -> Result<(), Why> {
+        let planned = self.mesh_counts.site.is_some() || self.mesh_counts.live.is_some();
+        if planned
+            && !(self.mesh_counts.live.is_some()
+                && self
+                    .s
+                    .m
+                    .called_before_every_return("dx.op.setMeshOutputCounts"))
+        {
+            return Err(DECLARED);
+        }
         Ok(())
     }
 }

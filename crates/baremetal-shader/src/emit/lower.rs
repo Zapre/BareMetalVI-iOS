@@ -43,6 +43,7 @@ mod early_depth_tests;
 mod shader_opt;
 mod builder;
 mod mesh_counts;
+pub(crate) use mesh_counts::DECLARED as MESH_COUNTS_DECLARED;
 pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
@@ -398,6 +399,9 @@ fn lower_program_with(
     // Descriptor dwords of a CBV read as data come from the view address table: asked for when
     // the first try is refused for one, so programs that never read them keep their code.
     let mut table_words = false;
+    // A mesh program whose own counts were planned and then not set on every path to the end
+    // (`lower/mesh_counts.rs`) keeps the declared maxima.
+    let mut declared_counts = false;
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
@@ -409,6 +413,7 @@ fn lower_program_with(
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.mesh_index_bounds = options.mesh_index_bounds;
         lower.mesh_counts.on = options.mesh_counts;
+        lower.mesh_counts.declared = declared_counts;
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
@@ -450,6 +455,9 @@ fn lower_program_with(
             {
                 table_words = true;
                 bad.retain(|_, why| !matches!(*why, CBV_DATA | UNKNOWN_KIND_DATA));
+            }
+            Err(Stop::Fail(ShaderError::Unsupported { what: MESH_COUNTS_DECLARED, .. })) if !declared_counts => {
+                declared_counts = true;
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -2796,6 +2804,7 @@ impl<'a> Lower<'a> {
             self.lower_blocks(&order, self.s.entry)?;
             self.each_lane(|l| l.fill_phis())?;
             self.stopped_lanes_pass_barriers();
+            self.mesh_counts_placed().map_err(|w| unsupported(0, w))?;
         }
         if self.x.rect_list && !self.guessed && self.x.native.stage == HwStage::Vs {
             super::rect::expand_vertex(&mut self.s).map_err(Stop::Fail)?;
@@ -7310,17 +7319,7 @@ impl<'a> Lower<'a> {
         if !self.s.outputs.iter().any(|o| matches!(o.kind, 6 | 7)) {
             return;
         }
-        let stores: Vec<(usize, u8, u32)> = self
-            .s
-            .outputs
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| matches!(o.kind, 3 | 6 | 7) && o.comp == 9)
-            .flat_map(|(id, o)| {
-                let position = o.kind == 3;
-                (0..o.cols).map(move |col| (id, col, if position && col == 3 { 1.0f32 } else { 0.0 }.to_bits()))
-            })
-            .collect();
+        let stores = self.mesh_default_stores();
         // Always in a block of their own: Apple's converter gathers the stores of one output in a
         // block into a vector at the first of them, so the program's own stores of the position
         // after these in one block would have their values used before they were made.
@@ -7345,6 +7344,24 @@ impl<'a> Lower<'a> {
             self.s.outputs[id].usage |= 1 << col;
         }
         self.end_guarded(at, &[]);
+    }
+
+    /// The stores of [`Self::mesh_vertex_defaults`], as (output, channel, float bits); none for a
+    /// program without clip or cull distances.
+    fn mesh_default_stores(&self) -> Vec<(usize, u8, u32)> {
+        if !self.s.outputs.iter().any(|o| matches!(o.kind, 6 | 7)) {
+            return Vec::new();
+        }
+        self.s
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| matches!(o.kind, 3 | 6 | 7) && o.comp == 9)
+            .flat_map(|(id, o)| {
+                let position = o.kind == 3;
+                (0..o.cols).map(move |col| (id, col, if position && col == 3 { 1.0f32 } else { 0.0 }.to_bits()))
+            })
+            .collect()
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -18662,6 +18679,7 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
+            let guard = self.mesh_live_guard(guard, true);
             return self.emit_indices(e, guard);
         }
         let param_row = |usage: Usage, row: u8| match usage {
@@ -18885,6 +18903,7 @@ impl<'a> Lower<'a> {
         // (`MeshSplit`) a vertex of the pass's block is not stored, and the ones after it are
         // stored that many places lower.
         let split = self.split_vertex().filter(|_| mesh && !primitive);
+        let guard = if mesh { self.mesh_live_guard(guard, primitive) } else { guard };
         let guard = match (guard, split) {
             (Some(g), Some((own, _))) => Some(self.s.m.bin(self.cur, Bin::And, g, own)),
             (None, Some((own, _))) => Some(own),
@@ -19103,10 +19122,12 @@ impl<'a> Lower<'a> {
         // A corner past the program's vertices culls the primitive too
         // (`Options::mesh_index_bounds`): the program's own count, before a split takes
         // vertices out of a pass.
-        if self.mesh_index_bounds
+        // With the program's own counts (`Options::mesh_counts`), always: its vertex count.
+        let live = self.mesh_live_vertices();
+        if (self.mesh_index_bounds || live.is_some())
             && let StageIo::Ms(ms) = &self.x.native.io
         {
-            let most = self.s.m.i32(ms.max_vertices);
+            let most = live.unwrap_or_else(|| self.s.m.i32(ms.max_vertices));
             for k in 0..3 {
                 let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
                 let i = self.s.m.bin(c, Bin::LShr, x, shift);

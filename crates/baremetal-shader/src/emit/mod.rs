@@ -244,9 +244,9 @@
 //!   primitive culled first. With the option, a mesh program whose allocation
 //!   request carries counts that every thread of the group can be shown to
 //!   hold calls `SetMeshOutputCounts` with those (at most the declared
-//!   maxima) where its request
+//!   maxima; a pass of a split with the vertices it stores) where its request
 //!   is: each lane inside the primitive count culls its primitive right
-//!   after the call. A
+//!   after the call, and nothing is written or named at or past the counts. A
 //!   first-lane read of a value that is the same in every lane of its
 //!   console wave is then the thread's own value, with no exchange between
 //!   the host's two waves and so no group barrier. `lower/mesh_counts.rs`

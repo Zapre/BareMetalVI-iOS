@@ -8,8 +8,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::bitcode::{MeshCall, TestProgram};
-use super::lower::Lowered;
-use super::{MeshFit, MeshSplit, Options};
+use super::lower::{Lowered, MESH_COUNTS_DECLARED};
+use super::{MESH_SPLIT_PASSES, MeshFit, MeshSplit, Options};
 use crate::native::HwStage;
 use crate::native::synthetic::{
     self, COUNTED_MOST, Element, counted_mesh_code, counted_triangle, row_elements,
@@ -354,6 +354,114 @@ fn a_mesh_program_draws_the_same_triangles_with_its_own_counts() {
     }
 }
 
+/// A pass of a split (`MeshSplit`) declares the vertices it stores of those the program asked
+/// for: all of them before its block, none of its block, and those after it moved down. Each
+/// pass draws the same triangles with the option as without, and the four passes together draw
+/// the program's triangles, each once.
+#[test]
+fn a_pass_of_a_split_counts_the_vertices_it_stores() {
+    let container = synthetic::counted_mesh(None, false);
+    let excluded = 8u16;
+    let passes: Vec<(Made, Made)> = (0..MESH_SPLIT_PASSES)
+        .map(|pass| {
+            let fit = MeshFit {
+                reorder: false,
+                split: Some(MeshSplit { pass, excluded }),
+            };
+            (
+                translated(&container, options(false, true), fit),
+                translated(&container, options(true, true), fit),
+            )
+        })
+        .collect();
+    for (vertices, primitives) in COUNTS {
+        let mut all = Vec::new();
+        for (pass, (off, on)) in passes.iter().enumerate() {
+            let was = mesh_of(off, &[vertices, primitives], false);
+            let now = mesh_of(on, &[vertices, primitives], true);
+            assert_eq!(
+                (was.vertices, was.primitives),
+                (128 - u32::from(excluded), 128)
+            );
+            let (asked_vertices, asked_primitives) = asked(vertices, primitives);
+            let first = pass as u32 * u32::from(excluded);
+            let stored = asked_vertices - asked_vertices.saturating_sub(first).min(excluded.into());
+            let counts = (stored, if stored == 0 { 0 } else { asked_primitives });
+            assert_eq!(
+                (now.vertices, now.primitives),
+                counts,
+                "{vertices} {primitives} pass {pass}"
+            );
+            let picture = drawn(&now, 8);
+            assert_eq!(
+                picture,
+                drawn(&was, 8),
+                "{vertices} {primitives} pass {pass}"
+            );
+            all.extend(picture);
+        }
+        let mut whole = expected(vertices, primitives);
+        all.sort();
+        whole.sort();
+        assert_eq!(all, whole, "{vertices} {primitives}");
+    }
+}
+
+/// A program that exports clip distances gives each vertex below its count the default position
+/// and distances right after the counts are set, and no vertex past it anything.
+#[test]
+fn a_mesh_program_with_clip_distances_defines_the_vertices_inside_its_count() {
+    let clip = Element {
+        name: "SV_ClipDistance",
+        index: 0,
+        kind: 6,
+        row: 2,
+        col: 0,
+        cols: 2,
+    };
+    for (vertices, primitives) in [(1u16, 1u16), (40, 30), (128, 128), (0, 7)] {
+        let container = container(
+            &counted_mesh_code(Some((vertices, primitives)), false),
+            std::slice::from_ref(&clip),
+        );
+        let off = translated(&container, options(false, true), MeshFit::default());
+        let on = translated(&container, options(true, true), MeshFit::default());
+        assert_eq!((on.kept, on.barriers, on.own_reads), (None, 0, 3));
+        let (was, now) = (mesh_of(&off, &[], false), mesh_of(&on, &[], false));
+        let (asked_vertices, asked_primitives) = asked(vertices.into(), primitives.into());
+        assert_eq!(
+            (now.vertices, now.primitives),
+            (asked_vertices, asked_primitives)
+        );
+        // The position (output 1) and both distances (output 2) of every vertex inside the count.
+        for vertex in 0..asked_vertices {
+            for (output, channels) in [(1, 4), (2, 2)] {
+                for channel in 0..channels {
+                    assert!(
+                        now.stored.contains_key(&(vertex, output, channel)),
+                        "vertex {vertex}: {output}.{channel}"
+                    );
+                }
+            }
+            assert_eq!(now.stored[&(vertex, 2, 0)], 0, "a distance of 0");
+        }
+        assert_eq!(
+            was.stored.keys().filter(|k| k.1 == 2).count(),
+            2 * 128,
+            "every lane's, without the option"
+        );
+        assert_eq!(
+            now.stored.keys().filter(|k| k.1 == 2).count() as u32,
+            2 * asked_vertices
+        );
+        assert_eq!(drawn(&now, 10), drawn(&was, 10), "{vertices} {primitives}");
+        assert_eq!(
+            drawn(&now, 10).len(),
+            expected(vertices.into(), primitives.into()).len()
+        );
+    }
+}
+
 /// A count that is the first lane of a value each lane makes for itself (the column, here) is a
 /// wave's, not shown to be the group's: that read keeps its exchange and the program its declared
 /// maxima. The flag and the counts selected from it are then the same in every lane of a wave,
@@ -440,53 +548,53 @@ fn a_program_whose_counts_cannot_be_had_keeps_the_declared_maxima() {
     );
 }
 
-/// Not yet with their own counts: a pass of a split, a program with clip distances and a program
-/// with a loop keep the declared maxima, and say why. Their first-lane reads are their own all
-/// the same.
+/// A loop before the request whose stopped lanes return (its exit test is on a branch of its
+/// body, so the loop limit's stop has no exit of the loop to take) would leave the call out of
+/// their path, and their primitives unwritten inside the count: the program keeps the declared
+/// maxima. A loop that ends in its own test sends a stopped lane on through the call.
 #[test]
-fn a_pass_of_a_split_clip_distances_and_a_loop_keep_the_declared_maxima() {
+fn a_loop_whose_stopped_lanes_return_keeps_the_declared_maxima() {
     let code = counted_mesh_code(Some((77, 50)), false);
-    let fit = MeshFit {
-        reorder: false,
-        split: Some(MeshSplit {
-            pass: 1,
-            excluded: 8,
-        }),
-    };
-    let pass = translated(&container(&code, &[]), options(true, true), fit);
-    assert_eq!(
-        (pass.kept, pass.counts[0].1[1..].to_vec()),
-        (Some("a pass of a split"), vec![Some(120), Some(128)])
-    );
-    let clip = Element {
-        name: "SV_ClipDistance",
-        index: 0,
-        kind: 6,
-        row: 2,
-        col: 0,
-        cols: 2,
-    };
-    let clipped = translated(
-        &container(&code, std::slice::from_ref(&clip)),
-        options(true, true),
-        MeshFit::default(),
-    );
-    assert_eq!(clipped.kept, Some("clip or cull distances"));
+    let branchy = [
+        0xB01C_0000, // s_movk_i32 s28, 0
+        0x811C_811C, // loop: s_add_i32 s28, s28, 1
+        0xBF0A_821C, // s_cmp_lt_u32 s28, 2
+        0xBF85_0002, // s_cbranch_scc1 skip
+        0xBF06_841C, // s_cmp_eq_u32 s28, 4
+        0xBF85_0001, // s_cbranch_scc1 out
+        0xBF82_FFFA, // skip: s_branch loop
+    ];
     let tested = [
         0xB01C_0000, // s_movk_i32 s28, 0
         0x811C_811C, // loop: s_add_i32 s28, s28, 1
         0xBF0A_841C, // s_cmp_lt_u32 s28, 4
         0xBF85_FFFD, // s_cbranch_scc1 loop
     ];
-    let looped = translated(
-        &container(&[&tested[..], &code[..]].concat(), &[]),
-        options(true, true),
-        MeshFit::default(),
+    let with = |head: &[u32]| container(&[head, &code[..]].concat(), &[]);
+    let on = translated(&with(&branchy), options(true, true), MeshFit::default());
+    assert_eq!(
+        (on.kept, on.counts[0].1[1..].to_vec()),
+        (Some(MESH_COUNTS_DECLARED), vec![Some(128), Some(128)])
     );
-    assert_eq!(looped.kept, Some("a loop"));
-    for made in [pass, clipped, looped] {
-        assert_eq!((made.own_reads, made.barriers), (3, 0));
-    }
+    assert_eq!(
+        (on.own_reads, on.barriers),
+        (3, 0),
+        "the reads need no exchange either way"
+    );
+    let off = translated(&with(&branchy), options(false, true), MeshFit::default());
+    assert_eq!(
+        drawn(&mesh_of(&on, &[], false), 8),
+        drawn(&mesh_of(&off, &[], false), 8)
+    );
+    let on = translated(&with(&tested), options(true, true), MeshFit::default());
+    assert_eq!(
+        (on.kept, on.counts[0].1[1..].to_vec()),
+        (None, vec![None, None])
+    );
+    let off = translated(&with(&tested), options(false, true), MeshFit::default());
+    let picture = drawn(&mesh_of(&on, &[], false), 8);
+    assert_eq!(picture, drawn(&mesh_of(&off, &[], false), 8));
+    assert_eq!(picture, expected(77, 50));
 }
 
 /// The counted program with its vertex count loaded from a buffer of the table in its first

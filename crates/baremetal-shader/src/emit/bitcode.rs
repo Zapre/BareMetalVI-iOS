@@ -605,6 +605,26 @@ impl Module {
             .count() as u32
     }
 
+    /// Whether the module calls `name` in exactly one place, in a block every path from the
+    /// entry to a return passes (a block that ends in no branch counts as a return).
+    pub fn called_before_every_return(&self, name: &str) -> bool {
+        if (0..self.blocks.len()).map(|b| self.calls_in(b, name)).sum::<u32>() != 1 {
+            return false;
+        }
+        let (mut seen, mut stack) = (vec![false; self.blocks.len()], vec![0]);
+        while let Some(b) = stack.pop() {
+            if std::mem::replace(&mut seen[b], true) || self.calls_in(b, name) > 0 {
+                continue;
+            }
+            let next = self.successors(b);
+            if next.is_empty() {
+                return false;
+            }
+            stack.extend(next);
+        }
+        true
+    }
+
     /// The calls to `name` every path from `from` to a return makes, where that is one number:
     /// back edges are not followed, nor edges into `skip`. `None` where paths make different
     /// numbers, where a block that makes one is on a cycle (a loop runs it any number of
@@ -1714,6 +1734,30 @@ mod tests {
         // Nothing after the loop: 0.
         let m = with_barriers(&[0; 8], &term);
         assert_eq!(m.calls_to_end(0, 3, "dx.op.barrier"), Some(0));
+    }
+
+    /// `called_before_every_return` holds only for one call in a block no path to a return
+    /// goes around: a loop's stop that returns past the call (the lane a mesh program's loop
+    /// limit ends) breaks it, and so does a second call.
+    #[test]
+    fn a_call_before_every_return_is_one_call_no_path_goes_around() {
+        const CALL: &str = "dx.op.barrier";
+        let t = Module::default().bool(true);
+        // 0: header -> 1 (latch) -> 0 or 2 (the stop: return); 0 -> 3 (the call) -> 4: return.
+        let term = [Term::CondBr(t, 1, 3), Term::CondBr(t, 0, 2), Term::Ret, Term::Br(4), Term::Ret];
+        assert!(!with_barriers(&[0, 0, 0, 1, 0], &term).called_before_every_return(CALL), "the stop returns first");
+        // The same with the call before the loop: every path passes it.
+        assert!(with_barriers(&[1, 0, 0, 0, 0], &term).called_before_every_return(CALL));
+        // The stop sent on to the exit instead: every path passes block 3.
+        let on = [Term::CondBr(t, 1, 3), Term::CondBr(t, 0, 2), Term::Br(3), Term::Br(4), Term::Ret];
+        assert!(with_barriers(&[0, 0, 0, 1, 0], &on).called_before_every_return(CALL));
+        // One arm of an if, two calls, or none.
+        let arms = [Term::CondBr(t, 1, 2), Term::Br(3), Term::Br(3), Term::Ret];
+        assert!(!with_barriers(&[0, 1, 0, 0], &arms).called_before_every_return(CALL));
+        assert!(!with_barriers(&[1, 0, 0, 1], &arms).called_before_every_return(CALL));
+        assert!(!with_barriers(&[0, 0, 0, 2], &arms).called_before_every_return(CALL));
+        assert!(!with_barriers(&[0, 0, 0, 0], &arms).called_before_every_return(CALL));
+        assert!(with_barriers(&[0, 0, 0, 1], &arms).called_before_every_return(CALL));
     }
 
     #[test]
