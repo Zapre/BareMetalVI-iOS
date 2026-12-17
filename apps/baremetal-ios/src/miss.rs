@@ -26,6 +26,7 @@
 //! Plain Rust: tested on the PC against a stand-in server (below) and the real one
 //! (`examples/miss_cli.rs`).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -273,6 +274,11 @@ pub struct Fetcher {
     base: Duration,
     hard: Option<Duration>,
     report: Box<dyn Fn(&str) + Send + Sync>,
+    /// How long fetches fail at once after the PC was given up on ([`DOWN`]).
+    down_for: Duration,
+    /// The ranges whose fetch failed and that have not arrived since, with how often each failed:
+    /// the reader asks again for one the link failed, and a failure is logged and counted once.
+    failing: Mutex<HashMap<(String, u64, u32), u32>>,
 }
 
 /// Why a shader library did not arrive ([`Fetcher::convert`]).
@@ -308,12 +314,20 @@ impl Fetcher {
             base: ALLOWANCE,
             hard: None,
             report,
+            down_for: DOWN,
+            failing: Mutex::new(HashMap::new()),
         }
     }
 
     /// Another allowance for a fetch than [`ALLOWANCE`] (the tests use a short one).
     pub fn with_patience(mut self, patience: Duration) -> Fetcher {
         self.base = patience;
+        self
+    }
+
+    /// Another time fetches fail at once after the PC was given up on than [`DOWN`] (tests).
+    pub fn with_down(mut self, down: Duration) -> Fetcher {
+        self.down_for = down;
         self
     }
 
@@ -329,14 +343,21 @@ impl Fetcher {
 
     /// A connection to use: an idle one, else a new one while under the limit, else the first
     /// that comes free before the budget ends. Shader work also waits while it holds its share.
-    fn take(&self, budget: &Budget, lane: Lane) -> Result<Conn, String> {
+    ///
+    /// `patient` (a read of the title): past the budget it goes on waiting for a connection. A
+    /// read that fails for want of one ends the title, and every connection in use comes free when
+    /// its own fetch ends, as each does. A PC given up on still fails it at once (`pool.down`).
+    fn take(&self, budget: &Budget, lane: Lane, patient: bool) -> Result<Conn, String> {
         let mut pool = self.pool();
         loop {
             let now = Instant::now();
             if let Some((until, why)) = &pool.down
                 && now < *until
             {
-                return Err(format!("{why} (not asked again for {} s)", DOWN.as_secs()));
+                return Err(format!(
+                    "{why} (not asked again for {} s)",
+                    self.down_for.as_secs()
+                ));
             }
             if lane == Lane::Data || pool.shader_out < self.shader_max {
                 let conn = match pool.idle.pop() {
@@ -355,12 +376,18 @@ impl Fetcher {
                 }
             }
             let end = budget.end();
-            if now >= end {
+            if now >= end && !patient {
                 return Err("every connection to the PC stayed busy".to_owned());
             }
+            // A patient wait looks again every second: the PC may have been given up on meanwhile.
+            let wait = if now < end {
+                end - now
+            } else {
+                Duration::from_secs(1)
+            };
             pool = self
                 .free
-                .wait_timeout(pool, end - now)
+                .wait_timeout(pool, wait)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -408,7 +435,9 @@ impl Fetcher {
         let mut broken = 0;
         let mut away_since: Option<Instant> = None;
         loop {
-            let mut conn = self.take(budget, lane).map_err(RangeError::Link)?;
+            let mut conn = self
+                .take(budget, lane, lane == Lane::Data)
+                .map_err(RangeError::Link)?;
             let result = request(&mut conn.link);
             let ended = match &result {
                 Ok(_) => Ended::Fine,
@@ -426,7 +455,7 @@ impl Fetcher {
                 let mut pool = self.pool();
                 // Given up on before and still not there: no second wait.
                 if pool.down.is_some() || now >= since + AWAY_LIMIT || budget.over() {
-                    pool.down = Some((now + DOWN, e.clone()));
+                    pool.down = Some((now + self.down_for, e.clone()));
                     return Err(RangeError::Link(e));
                 }
                 drop(pool);
@@ -521,6 +550,11 @@ impl Fetcher {
 
     /// The original file's bytes at `[offset, offset + len)`. `archive` is the file's path in the
     /// title's folder, forward slashes ("levels.rpf", "pack/story000/story000.rpf").
+    ///
+    /// An error's kind says whether asking again can help: `NotFound` when the PC answered and
+    /// has no such bytes (no such file, past its end), any other kind when the link failed (the
+    /// reader asks again for those, so a range's failure is logged and counted at its first, and
+    /// its arrival after failures says how many there were).
     pub fn fetch(&self, archive: &str, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
         let started = Instant::now();
         let _waiting = Waiting::begin();
@@ -541,17 +575,55 @@ impl Fetcher {
             Ok(bytes) => {
                 FETCHED.fetch_add(1, Ordering::Relaxed);
                 FETCHED_BYTES.fetch_add(u64::from(len), Ordering::Relaxed);
+                let failed = self
+                    .failing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(archive.to_owned(), offset, len));
+                let after = match failed {
+                    Some(tries) => {
+                        // It arrived after all: no longer one of the failed.
+                        let _ = FAILED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                            n.checked_sub(1)
+                        });
+                        format!(" (after {tries} failed tries)")
+                    }
+                    None => String::new(),
+                };
                 (self.report)(&format!(
-                    "miss fetched: {archive}, offset {offset:#x}, {len} bytes, {ms} ms"
+                    "miss fetched: {archive}, offset {offset:#x}, {len} bytes, {ms} ms{after}"
                 ));
                 Ok(bytes)
             }
-            Err(RangeError::Refused(e) | RangeError::Link(e)) => {
-                FAILED.fetch_add(1, Ordering::Relaxed);
-                (self.report)(&format!(
-                    "miss NOT fetched: {archive}, offset {offset:#x}, {len} bytes, after {ms} ms: {e}"
-                ));
-                Err(std::io::Error::other(e))
+            Err(e) => {
+                let (refused, e) = match e {
+                    RangeError::Refused(e) => (true, e),
+                    RangeError::Link(e) => (false, e),
+                };
+                let first = {
+                    let mut failing = self.failing.lock().unwrap_or_else(|e| e.into_inner());
+                    let tries = failing
+                        .entry((archive.to_owned(), offset, len))
+                        .or_insert(0);
+                    *tries += 1;
+                    *tries == 1
+                };
+                if first {
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                    (self.report)(&format!(
+                        "miss NOT fetched: {archive}, offset {offset:#x}, {len} bytes, after {ms} ms: {e}{}",
+                        if refused {
+                            " (the PC has no such bytes)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                Err(if refused {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, e)
+                } else {
+                    std::io::Error::other(e)
+                })
             }
         }
     }
@@ -645,7 +717,7 @@ impl Fetcher {
         std::thread::scope(|scope| {
             for _ in 0..lacking {
                 scope.spawn(|| {
-                    let Ok(mut conn) = self.take(&Self::now_or_never(), Lane::Data) else {
+                    let Ok(mut conn) = self.take(&Self::now_or_never(), Lane::Data, false) else {
                         return;
                     };
                     let result = conn.link.keep_warm();
@@ -1263,5 +1335,117 @@ mod tests {
         let (fetcher, _) = fetcher(&pc.addr, 2);
         assert!(fetcher.fetch("levels.rpf", 9, 0).unwrap().is_empty());
         assert_eq!(pc.accepted.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_refusal_is_not_found_and_a_link_failure_is_not_and_each_range_is_logged_once() {
+        // The PC answers and has no such bytes: NotFound, so the reader does not ask again.
+        let pc = pc();
+        let (refusing, lines) = fetcher(&pc.addr, 2);
+        for _ in 0..3 {
+            let e = refusing.fetch("nothing.rpf", 0, 16).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+            assert!(e.to_string().contains("no such original file"), "{e}");
+        }
+        let said = lines.lock().unwrap().clone();
+        assert_eq!(
+            said.len(),
+            1,
+            "one line for the three failures of one range: {said:#?}"
+        );
+        assert!(
+            said[0].starts_with("miss NOT fetched: nothing.rpf, offset 0x0, 16 bytes, after "),
+            "{said:#?}"
+        );
+        assert!(said[0].ends_with("(the PC has no such bytes)"), "{said:#?}");
+
+        // Nobody listens: another kind, so the reader asks again; one line for all its tries, and
+        // when the PC is back the range arrives and says how often it had failed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (fetcher, lines) = fetcher(&addr.to_string(), 2);
+        let fetcher = fetcher
+            .with_patience(Duration::from_millis(300))
+            .with_down(Duration::from_millis(400));
+        for _ in 0..4 {
+            let e = fetcher.fetch("levels.rpf", 7, 40).unwrap_err();
+            assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        }
+        // Another range that fails has a line of its own.
+        assert!(fetcher.fetch("levels.rpf", 900, 8).is_err());
+        let _pc = pc_on(TcpListener::bind(addr).unwrap());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fetcher.fetch("levels.rpf", 7, 40).unwrap(), expected(7, 40));
+        let said = lines.lock().unwrap().clone();
+        let not: Vec<&String> = said
+            .iter()
+            .filter(|l| l.starts_with("miss NOT fetched"))
+            .collect();
+        assert_eq!(not.len(), 2, "{said:#?}");
+        assert!(
+            not[0].contains("levels.rpf, offset 0x7, 40 bytes")
+                && !not[0].contains("no such bytes"),
+            "{said:#?}"
+        );
+        let last = said.last().unwrap();
+        assert!(
+            last.starts_with("miss fetched: levels.rpf, offset 0x7, 40 bytes, ")
+                && last.ends_with("(after 4 failed tries)"),
+            "{said:#?}"
+        );
+        // A range that never failed says nothing of tries.
+        assert_eq!(fetcher.fetch("levels.rpf", 50, 5).unwrap(), expected(50, 5));
+        assert!(
+            !lines
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains("failed tries")
+        );
+    }
+
+    #[test]
+    fn a_read_of_the_title_waits_for_a_connection_and_other_work_does_not() {
+        let pc = pc();
+        let (fetcher, _) = fetcher(&pc.addr, 1);
+        // The only connection is out.
+        let held = fetcher
+            .take(&Fetcher::now_or_never(), Lane::Data, false)
+            .unwrap();
+        // Not patient (keeping connections warm): no connection, at once.
+        let started = Instant::now();
+        let e = fetcher
+            .take(&Fetcher::now_or_never(), Lane::Data, false)
+            .err()
+            .unwrap();
+        assert_eq!(e, "every connection to the PC stayed busy");
+        assert!(started.elapsed() < Duration::from_millis(200));
+        // Patient (a read of the title), its budget long over: it waits until the connection
+        // comes back, however long that takes.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1300));
+                fetcher.give(held, Ended::Fine);
+            });
+            let started = Instant::now();
+            let conn = fetcher
+                .take(&Fetcher::now_or_never(), Lane::Data, true)
+                .unwrap();
+            assert!(
+                started.elapsed() >= Duration::from_millis(1200),
+                "{:?}",
+                started.elapsed()
+            );
+            fetcher.give(conn, Ended::Fine);
+        });
+        // And through a whole fetch: two reads at once over one connection both arrive.
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| fetcher.fetch("levels.rpf", 1, 30));
+            let b = scope.spawn(|| fetcher.fetch("levels.rpf", 2, 30));
+            assert_eq!(a.join().unwrap().unwrap(), expected(1, 30));
+            assert_eq!(b.join().unwrap().unwrap(), expected(2, 30));
+        });
     }
 }
