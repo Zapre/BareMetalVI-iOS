@@ -53,6 +53,12 @@ const AWAY_LIMIT: Duration = Duration::from_secs(10);
 /// After the PC was given up on, fetches fail at once for this long; then each gets one
 /// connection attempt until the PC answers again.
 const DOWN: Duration = Duration::from_secs(10);
+/// The keep-warm thread's round: it looks this often whether the PC is away, and while it is,
+/// tries one connection a round. A server restarted on the PC is found within this, not at the
+/// end of a read's pause (up to 15 s in the reader) or the fetcher's own [`DOWN`].
+const KEEP_ROUND: Duration = Duration::from_secs(3);
+/// How often the keep-warm thread refreshes the idle connections while the PC is there.
+const KEEP_TICK: Duration = Duration::from_secs(30);
 /// How long a fetch waits between connection attempts while the PC is away.
 const AWAY_PAUSE: Duration = Duration::from_millis(500);
 /// Added to a convert request's time limit: conversions ahead of it on the PC.
@@ -114,6 +120,31 @@ fn note_answer(answered: bool) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+/// Whether connection attempts find no PC now.
+fn is_away() -> bool {
+    AWAY.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// What the keep-warm thread does in a round.
+#[derive(Debug, PartialEq)]
+enum Keep {
+    /// The PC is away: one connection attempt.
+    Probe,
+    /// The idle connections are due their refresh.
+    Tick,
+    Nothing,
+}
+
+fn keep_plan(away: bool, since_tick: Duration) -> Keep {
+    if away {
+        Keep::Probe
+    } else if since_tick >= KEEP_TICK {
+        Keep::Tick
+    } else {
+        Keep::Nothing
     }
 }
 
@@ -765,6 +796,55 @@ impl Fetcher {
         self.pool().idle.len()
     }
 
+    /// One connection attempt now, whatever the fail-at-once window says ([`DOWN`] holds reads
+    /// back from a PC that is away, not this one asker). An answer ends that window, puts the
+    /// connection among the idle ones and, if the PC had been away, calls the hook of [`on_back`]:
+    /// the reads that wait ask at once. Returns whether the PC answered.
+    pub fn probe(&self) -> bool {
+        let mut conn = {
+            let mut pool = self.pool();
+            if pool.out >= self.max {
+                return false;
+            }
+            pool.out += 1;
+            Conn {
+                link: pool.template.fork(),
+                used: Instant::now(),
+                lane: Lane::Data,
+            }
+        };
+        let result = conn.link.keep_warm();
+        let answered = result.is_ok();
+        self.give(
+            conn,
+            match &result {
+                Ok(()) => Ended::Fine,
+                Err(e) => Ended::Broken(e),
+            },
+        );
+        answered
+    }
+
+    /// The keep-warm thread's loop body: call it every [`KEEP_ROUND`]. `last_tick` is when the
+    /// idle connections were last refreshed (the caller keeps it).
+    pub fn keep(&self, last_tick: &mut Instant) {
+        match keep_plan(is_away(), last_tick.elapsed()) {
+            Keep::Probe => {
+                self.probe();
+            }
+            Keep::Tick => {
+                self.tick();
+                *last_tick = Instant::now();
+            }
+            Keep::Nothing => {}
+        }
+    }
+
+    /// How often to call [`Fetcher::keep`].
+    pub fn keep_round() -> Duration {
+        KEEP_ROUND
+    }
+
     /// Call every half minute or so: keeps the idle connections from going silent for so long
     /// that the PC drops them, and opens new ones in place of those that broke.
     pub fn tick(&self) {
@@ -857,9 +937,13 @@ pub fn register() {
     let spawned = std::thread::Builder::new()
         .name("miss-keep-warm".to_owned())
         .spawn(move || {
+            // Every few seconds: a PC that is away gets one connection attempt (its first
+            // answer brings the waiting reads back at once); every half minute the idle
+            // connections are refreshed.
+            let mut last_tick = Instant::now();
             loop {
-                std::thread::sleep(Duration::from_secs(30));
-                keeper.tick();
+                std::thread::sleep(Fetcher::keep_round());
+                keeper.keep(&mut last_tick);
             }
         });
     if let Err(e) = spawned {
@@ -880,8 +964,8 @@ pub fn register() {
             })
     }));
     gpk::set_miss_source(Box::new(Source(fetcher)));
-    // When the PC answers again after it was away (the keep-warm thread finds out within
-    // seconds), the reads that wait for it ask at once.
+    // When the PC answers again after it was away (the keep-warm thread tries it every few
+    // seconds while it is), the reads that wait for it ask at once.
     on_back(gpk::ask_again);
     SOURCE.store(2, Ordering::Relaxed);
 }
@@ -1535,5 +1619,38 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(fetcher.fetch("levels.rpf", 3, 20).unwrap(), expected(3, 20));
         assert!(BACK_CALLS.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn a_probe_finds_the_pc_back_inside_the_fail_at_once_window_and_reads_go_again() {
+        assert_eq!(keep_plan(true, Duration::ZERO), Keep::Probe);
+        assert_eq!(keep_plan(true, Duration::from_secs(99)), Keep::Probe);
+        assert_eq!(keep_plan(false, Duration::from_secs(29)), Keep::Nothing);
+        assert_eq!(keep_plan(false, Duration::from_secs(30)), Keep::Tick);
+        assert!(Fetcher::keep_round() <= Duration::from_secs(5));
+
+        // Nobody listens: a read fails, and for the next minute reads fail without an attempt.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (fetcher, _) = fetcher(&addr.to_string(), 2);
+        let fetcher = fetcher
+            .with_patience(Duration::from_millis(300))
+            .with_down(Duration::from_secs(60));
+        assert!(fetcher.fetch("levels.rpf", 3, 20).is_err());
+        // A probe while nobody listens: no answer, and nothing changes.
+        assert!(!fetcher.probe());
+        let pc = pc_on(TcpListener::bind(addr).unwrap());
+        // The PC is there, but reads still fail at once: the window stands, the PC is not asked.
+        let started = Instant::now();
+        let e = fetcher.fetch("levels.rpf", 3, 20).unwrap_err().to_string();
+        assert!(e.contains("not asked again"), "{e}");
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(pc.ranges.load(Ordering::SeqCst), 0);
+        // The probe asks whatever the window says, and its answer ends the window.
+        assert!(fetcher.probe());
+        assert_eq!(fetcher.fetch("levels.rpf", 3, 20).unwrap(), expected(3, 20));
+        // The probe's connection was kept: the read used it.
+        assert_eq!(pc.accepted.load(Ordering::SeqCst), 1);
     }
 }
