@@ -43,6 +43,7 @@ fn main() {
     options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();
     options.native_f16 = baremetal_core::switches::NATIVE_F16.on();
     options.heap_kind_guard = baremetal_core::switches::SHADER_HEAP_KIND_GUARD.on();
+    options.mesh_counts = baremetal_core::switches::SHADER_MESH_COUNTS.on();
     // `BAREMETAL_POOL_RUNS_IDLE` (`measure` or frames): the native host's page marks.
     options.memory_uses = baremetal_core::pool_runs::asked().is_ok_and(|r| r.marks());
     while let Some(a) = args.next() {

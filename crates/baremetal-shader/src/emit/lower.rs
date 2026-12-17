@@ -42,6 +42,7 @@ mod early_depth;
 mod early_depth_tests;
 mod shader_opt;
 mod builder;
+mod mesh_counts;
 pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
@@ -198,6 +199,10 @@ pub(crate) struct Lowered {
     /// The `setMeshOutputCounts` calls, with their constant arguments.
     #[cfg(test)]
     pub mesh_count_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// With `Options::mesh_counts`: how many first-lane reads are the thread's own value
+    /// (`lower/mesh_counts.rs`).
+    #[cfg(test)]
+    pub mesh_own_reads: usize,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -401,6 +406,7 @@ fn lower_program_with(
         lower.lds_first_init = options.lds_first_init;
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.mesh_index_bounds = options.mesh_index_bounds;
+        lower.mesh_counts.on = options.mesh_counts;
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
@@ -823,6 +829,8 @@ struct Lower<'a> {
     shadow_occlusion: bool,
     /// [`Options::mesh_index_bounds`](super::Options).
     mesh_index_bounds: bool,
+    /// [`Options::mesh_counts`](super::Options), and what it found (`lower/mesh_counts.rs`).
+    mesh_counts: mesh_counts::MeshCounts,
     lds_bounds: bool,
     lds_first_init: bool,
     frame_seconds_at: Option<u32>,
@@ -1790,6 +1798,7 @@ impl<'a> Lower<'a> {
             lds_first_init: false,
             shadow_occlusion: false,
             mesh_index_bounds: false,
+            mesh_counts: Default::default(),
             frame_seconds_at: None,
             native_f16: false,
             heap_kind_guard: false,
@@ -2926,6 +2935,8 @@ impl<'a> Lower<'a> {
             stopped_exits: self.stopped_exits,
             #[cfg(test)]
             mesh_count_calls: self.s.m.written_call_args("dx.op.setMeshOutputCounts"),
+            #[cfg(test)]
+            mesh_own_reads: self.mesh_counts.own_reads,
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
@@ -13303,6 +13314,11 @@ impl<'a> Lower<'a> {
                     && self.once.get(self.cur_ir).copied().unwrap_or(false) =>
             {
                 let a = s(self, 0)?;
+                // A value every thread of the console wave holds: the thread's own
+                // (`Options::mesh_counts`, `lower/mesh_counts.rs`).
+                if self.mesh_reads_own(inst) {
+                    return int(self, a);
+                }
                 // The lanes on are EXEC's: `guard` is None for a scalar result (`valu`), so take
                 // the instruction's own (#147).
                 let on = match self.guard(self.cur_ir, self.here)? {

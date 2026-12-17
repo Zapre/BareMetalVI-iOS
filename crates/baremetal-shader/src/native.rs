@@ -1466,7 +1466,7 @@ pub mod synthetic {
     }
 
     /// A mesh program of two 64-lane waves (128 lanes) that asks for its output counts the way
-    /// the console's compiler does.
+    /// the console's compiler does, for [`Options::mesh_counts`](crate::emit::Options).
     ///
     /// The counts are `counts` (vertices, primitives), or with `None` the program's two root
     /// constants. Counts of 0 or above 128 ask for one vertex and one primitive, and the first

@@ -412,6 +412,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         native_f16: false,
         // For hosts where an index past a mesh shader's vertices is undefined (Metal).
         mesh_index_bounds: false,
+        // Measured on the native host only (the phone's mesh draws).
+        mesh_counts: false,
         // The view-kind words are the native host's (Metal leaves null texture reads undefined).
         heap_kind_guard: false,
         // Page marks are the native host's (its zero-copy page table).

@@ -1,6 +1,8 @@
-//! The translator's own counted mesh program (`native::synthetic::counted_mesh_code`), run on
-//! integers by the test executor (`bitcode/execute.rs`): the triangles it leaves, with their
-//! vertices' values, are the ones it says it draws.
+//! `Options::mesh_counts` (`lower/mesh_counts.rs`): a mesh program reads a first lane every lane
+//! of the wave agrees on without an exchange between host waves. Our own program
+//! (`native::synthetic::counted_mesh_code`), run on integers by the test executor
+//! (`bitcode/execute.rs`) with the option off and on: the two must leave the same triangles with
+//! the same vertices.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -9,12 +11,15 @@ use super::bitcode::{MeshCall, TestProgram};
 use super::lower::Lowered;
 use super::{MeshFit, Options};
 use crate::native::HwStage;
-use crate::native::synthetic::{self, COUNTED_MOST, counted_triangle};
+use crate::native::synthetic::{
+    self, COUNTED_MOST, Element, counted_mesh_code, counted_triangle, row_elements,
+};
 
 /// What the last mesh program lowered on this thread says of itself.
 pub(super) struct Made {
     barriers: usize,
     counts: Vec<(String, Vec<Option<i64>>)>,
+    own_reads: usize,
     program: TestProgram,
 }
 
@@ -30,6 +35,7 @@ pub(super) fn made(stage: HwStage, mut l: Lowered) -> Lowered {
         let made = Made {
             barriers: l.barriers,
             counts: l.mesh_count_calls.clone(),
+            own_reads: l.mesh_own_reads,
             program,
         };
         MADE.with(|m| *m.borrow_mut() = Some(made));
@@ -37,11 +43,12 @@ pub(super) fn made(stage: HwStage, mut l: Lowered) -> Lowered {
     l
 }
 
-/// The native host's options.
-fn options(index_bounds: bool) -> Options {
+/// The native host's options, with the option `on` or off.
+fn options(on: bool, index_bounds: bool) -> Options {
     Options {
         wave32_host: true,
         zero_copy_memory: true,
+        mesh_counts: on,
         mesh_index_bounds: index_bounds,
         ..Default::default()
     }
@@ -60,8 +67,8 @@ fn translated(container: &[u8], options: Options, fit: MeshFit) -> Made {
 /// `SetMeshOutputCounts`, dominating every output write) are the module's. The validator checks
 /// the module first and the container's parts only once the module has passed (a call put after
 /// a write is refused as "Non-Dominating SetMeshOutputCounts call", and nothing else is said),
-/// and its own idea of `PSV0` differs from the translator's for a mesh program with parameters:
-/// that mismatch alone means the module passed.
+/// and its own idea of `PSV0` differs from the translator's for a mesh program with parameters,
+/// with the option or without: that mismatch alone means the module passed.
 fn validate(dxil: &[u8]) {
     #[cfg(windows)]
     match super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
@@ -81,6 +88,25 @@ fn validate(dxil: &[u8]) {
         Err(_) => eprintln!("no dxil.dll; validation skipped"),
     }
     let _ = dxil;
+}
+
+/// A container of `code`, a variant of the counted program with its counts in the code: no root
+/// constants, the counted program's outputs and then `more`.
+fn container(code: &[u32], more: &[Element]) -> Vec<u8> {
+    let most = COUNTED_MOST as u16;
+    let mut outputs = row_elements(1, false, true);
+    outputs.extend_from_slice(more);
+    synthetic::mesh(code, 1, most, most, most, &outputs)
+}
+
+/// `code` with `words` put in right after its first run of `after`.
+fn inserted(code: &[u32], after: &[u32], words: &[u32]) -> Vec<u32> {
+    let at = code
+        .windows(after.len())
+        .position(|w| w == after)
+        .expect("the instruction to insert after")
+        + after.len();
+    [&code[..at], words, &code[at..]].concat()
 }
 
 /// The mesh a run leaves behind.
@@ -188,9 +214,9 @@ fn drawn(mesh: &Mesh, channels: usize) -> Vec<[Vertex; 3]> {
         .collect()
 }
 
-/// What [`synthetic::counted_mesh_code`] says it draws for these counts, as [`drawn`] gives it:
-/// the integer program stores parameter 0 (output 0) as (n + 1, column, row, n) and the position
-/// (output 1) as (column, row, n, n).
+/// What [`counted_mesh_code`] says it draws for these counts, as [`drawn`] gives it: the integer
+/// program stores parameter 0 (output 0) as (n + 1, column, row, n) and the position (output 1)
+/// as (column, row, n, n).
 fn expected(vertices: u32, primitives: u32) -> Vec<[Vertex; 3]> {
     let most = COUNTED_MOST;
     if vertices == 0 || primitives == 0 || vertices > most || primitives > most {
@@ -233,38 +259,242 @@ const COUNTS: [(u32, u32); 14] = [
     (4000, 70000),
 ];
 
-/// The program declares the maxima and reads three first lanes across the host's two waves (the
-/// flag and the two counts): two group barriers a read. For every count, with and without the
-/// corner check, whichever host wave arrives first, it leaves the triangles it says it draws.
+/// With the option none of the program's three first-lane reads (the flag and the two counts) is
+/// exchanged between host waves: no group barrier is left. Without it, two barriers a read.
 #[test]
-fn the_counted_program_draws_what_it_says() {
+fn a_mesh_program_exchanges_no_first_lane_its_wave_agrees_on() {
+    let container = synthetic::counted_mesh(None, false);
+    let off = translated(&container, options(false, true), MeshFit::default());
+    assert_eq!(off.counts.len(), 1);
+    assert_eq!(
+        off.counts[0].1[1..],
+        [Some(128), Some(128)],
+        "the declared maxima"
+    );
+    assert_eq!((off.barriers, off.own_reads), (6, 0));
+    let on = translated(&container, options(true, true), MeshFit::default());
+    assert_eq!(on.counts, off.counts);
+    assert_eq!((on.barriers, on.own_reads), (0, 3));
+    // The float program (the one drawn on a GPU) is the same program to the option.
+    let floats = translated(
+        &synthetic::counted_mesh(Some((77, 50)), true),
+        options(true, true),
+        MeshFit::default(),
+    );
+    assert_eq!((floats.barriers, floats.own_reads), (0, 3));
+}
+
+/// The picture is the same with the option off and on, for every count, with and without the
+/// corner check, whichever host wave arrives first: the triangles and their vertices' values.
+/// And it is what the program says it draws.
+#[test]
+fn a_mesh_program_draws_the_same_triangles_without_the_exchanges() {
     let container = synthetic::counted_mesh(None, false);
     for index_bounds in [false, true] {
-        let made = translated(&container, options(index_bounds), MeshFit::default());
-        assert_eq!(made.counts.len(), 1);
-        assert_eq!(
-            made.counts[0].1[1..],
-            [Some(128), Some(128)],
-            "the declared maxima"
-        );
-        assert_eq!(made.barriers, 6);
+        let off = translated(&container, options(false, index_bounds), MeshFit::default());
+        let on = translated(&container, options(true, index_bounds), MeshFit::default());
         for (vertices, primitives) in COUNTS {
             for reverse in [false, true] {
-                let mesh = mesh_of(&made, &[vertices, primitives], reverse);
-                assert_eq!((mesh.vertices, mesh.primitives), (128, 128));
+                let was = mesh_of(&off, &[vertices, primitives], reverse);
+                let now = mesh_of(&on, &[vertices, primitives], reverse);
+                assert_eq!((was.vertices, was.primitives), (128, 128));
+                assert_eq!((now.vertices, now.primitives), (128, 128));
+                let picture = drawn(&now, 8);
                 assert_eq!(
-                    drawn(&mesh, 8),
-                    expected(vertices, primitives),
+                    picture,
+                    drawn(&was, 8),
                     "{vertices} {primitives} {index_bounds} {reverse}"
+                );
+                assert_eq!(
+                    picture,
+                    expected(vertices, primitives),
+                    "{vertices} {primitives}"
                 );
             }
         }
     }
-    // The float program (the one a GPU draws) is the same program to the translator.
-    let floats = translated(
-        &synthetic::counted_mesh(Some((77, 50)), true),
-        options(true),
+}
+
+/// A count that is the first lane of a value each lane makes for itself (the column, here) is
+/// not the same in every lane: that read keeps its exchange. Its result is the wave's, so the
+/// flag and the counts selected from it are the same in every lane of a wave, and their reads
+/// need no exchange.
+#[test]
+fn a_count_read_from_a_lane_of_its_own_keeps_its_exchange() {
+    let code = counted_mesh_code(Some((77, 50)), false);
+    // v_lshrrev_b32 v2, 4, v0; then v_readfirstlane_b32 s0, v1
+    let code = inserted(&code, &[0x2C04_0084], &[0x7E00_0501]);
+    let container = container(&code, &[]);
+    let off = translated(&container, options(false, true), MeshFit::default());
+    let on = translated(&container, options(true, true), MeshFit::default());
+    assert_eq!((off.barriers, off.own_reads), (8, 0));
+    assert_eq!((on.barriers, on.own_reads), (2, 3));
+    assert_eq!(
+        drawn(&mesh_of(&on, &[], false), 8),
+        drawn(&mesh_of(&off, &[], true), 8)
+    );
+}
+
+/// The wave's index is one value in a console wave: a count made of it needs no exchange to
+/// read.
+#[test]
+fn a_count_made_of_the_wave_index_needs_no_exchange() {
+    let code = counted_mesh_code(Some((77, 50)), false);
+    // s_bfe_u32 s2, s3, 0x40018; then s_mov_b32 s0, s2
+    let code = inserted(&code, &[0x9382_FF03, 0x0004_0018], &[0xBE80_0302]);
+    let container = container(&code, &[]);
+    let on = translated(&container, options(true, true), MeshFit::default());
+    assert_eq!((on.barriers, on.own_reads), (0, 3));
+    let off = translated(&container, options(false, true), MeshFit::default());
+    assert_eq!(
+        drawn(&mesh_of(&on, &[], false), 8),
+        drawn(&mesh_of(&off, &[], true), 8)
+    );
+}
+
+/// A count the lanes select under a mask of their own is each lane's: its read is exchanged.
+#[test]
+fn a_count_selected_under_a_mask_of_the_lanes_own_keeps_its_exchange() {
+    let code = counted_mesh_code(Some((77, 50)), false);
+    // The vertex count selected under a compare of the lane: v_cndmask_b32 v21, s0, 1, vcc after
+    // v_cmp_gt_u32 vcc, 5, v0 (in place of the select under the all-or-nothing mask).
+    let select = [0xD501_0015, 0x0011_0200];
+    let own = [0x7D88_0085, 0xD501_0015, 0x01A9_0200];
+    let at = code
+        .windows(2)
+        .position(|w| w == select)
+        .expect("the vertex count's select");
+    let per_lane = [&code[..at], &own[..], &code[at + 2..]].concat();
+    let on = translated(
+        &container(&per_lane, &[]),
+        options(true, true),
         MeshFit::default(),
     );
-    assert_eq!(floats.barriers, 6);
+    assert_eq!((on.own_reads, on.barriers), (2, 2));
+}
+
+/// The counted program with its vertex count loaded from a buffer of the table in its first
+/// user SGPR (`s8`), by every lane, then read from the first: `load` is the load's first word.
+fn lowered_with_a_loaded_count(load: u32, on: bool) -> Lowered {
+    use super::container::SigElement;
+    use crate::native::{
+        MeshIo, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource,
+        VsOutput,
+    };
+    use crate::{io, ir, resource, structure};
+    let fetch = [
+        0xBE84_0308, // s_mov_b32 s4, s8
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0302,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], null
+        load,
+        0x8003_0900, // buffer_load_dword v9, v0, s[12:15], 0 offset:20
+        0x7E00_0509, // v_readfirstlane_b32 s0, v9
+    ];
+    // After v_lshrrev_b32 v2, 4, v0: the lane is in v0.
+    let code = inserted(
+        &counted_mesh_code(Some((77, 50)), false),
+        &[0x2C04_0084],
+        &fetch,
+    );
+    let most = COUNTED_MOST;
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![VsOutput {
+                usage: Usage::Generic,
+                row: 0,
+                param: 0,
+                fp16: false,
+                pack2: false,
+            }],
+            clip_cntl: 0,
+            threads: most,
+            max_vertices: most,
+            max_primitives: most,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let element = |name: &str, kind: u8, row: u32| SigElement {
+        name: name.into(),
+        index: 0,
+        kind,
+        comp: 9,
+        interp: 0,
+        row: Some(row),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = super::lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)],
+        prims: vec![],
+        mesh_stride: most,
+        mesh_fit: Default::default(),
+        atomic_locks: false,
+        bvh_no_hit: false,
+        builder_fenced: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: true,
+        zero_copy_memory: true,
+        volume_uav_range: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+    };
+    super::lower::lower_graphics_pruned(&parts, false, None, options(on, true)).unwrap()
+}
+
+/// A count every lane loads from one place in a buffer is the same in every lane: a buffer load
+/// that enables neither its index nor its offset register reads the same address in every lane,
+/// whatever the register it names holds (the lane, here). With the offset register enabled
+/// each lane loads at its own address, and the read of the first keeps its exchange.
+#[test]
+fn a_count_every_lane_loads_from_one_address_needs_no_exchange() {
+    // buffer_load_dword v9, v0, s[12:15], 0 offset:20, then the same with `offen`.
+    let (fixed, own_offset) = (0xE030_0014, 0xE030_1014);
+    let off = lowered_with_a_loaded_count(fixed, false);
+    assert_eq!(
+        (off.barriers, off.mesh_own_reads),
+        (8, 0),
+        "four reads, each exchanged"
+    );
+    let on = lowered_with_a_loaded_count(fixed, true);
+    assert_eq!((on.barriers, on.mesh_own_reads), (0, 4));
+    let on = lowered_with_a_loaded_count(own_offset, true);
+    assert_eq!((on.barriers, on.mesh_own_reads), (2, 3));
 }

@@ -682,6 +682,11 @@ pub struct Options {
     /// (a phone's GPU faulted in such draws). Off by default; the native host sets it from
     /// `BAREMETAL_SHADER_MESH_INDEX_BOUNDS=1`. Part of the cache key.
     pub mesh_index_bounds: bool,
+    /// A mesh program's first-lane read of a value that is the same in every lane of its
+    /// console wave is the thread's own value, with no exchange between host waves
+    /// (`lower/mesh_counts.rs`). Off by default; the native host sets it from
+    /// `BAREMETAL_SHADER_MESH_COUNTS=1`. Part of the cache key.
+    pub mesh_counts: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console
