@@ -439,9 +439,16 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
 /// view, a buffer, a sampler), else 1 plus its dimension (1: the texture's own; then 2D, 2D array,
 /// 3D, cube, cube array). A guarded shader samples a heap slot it computed only where this is not
 /// 0, and reads zeros elsewhere, as the console does from an empty descriptor.
+///
+/// A texture view of an object the host does not know as a texture (one it has not made yet, or
+/// one the title released) is no texture view in the slot either: the mirror puts such an entry
+/// off and the slot keeps what it held, or nothing. Its word was the view's all the same (the
+/// record alone decided), so a guarded shader sampled an empty slot: what the guard is for.
 pub(super) fn kind_word<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> u32 {
     match decode(view, resources) {
-        Some(Decoded::Image { dim, .. }) => 1 + dim.map_or(0, |d| 1 + d as u32),
+        Some(Decoded::Image { resource, dim, .. }) if matches!(resources.get(&resource), Some(Res::Texture(_))) => {
+            1 + dim.map_or(0, |d| 1 + d as u32)
+        }
         _ => 0,
     }
 }
