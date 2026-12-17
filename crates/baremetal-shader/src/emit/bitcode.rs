@@ -575,6 +575,21 @@ impl Module {
         (0..n).filter(|&b| back[b]).collect()
     }
 
+    /// Whether every path from `from` to `to` passes `through` (also where none reaches `to`).
+    pub fn passes(&self, from: usize, to: usize, through: usize) -> bool {
+        let (mut seen, mut stack) = (vec![false; self.blocks.len()], vec![from]);
+        while let Some(b) = stack.pop() {
+            if b == through || std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            if b == to {
+                return false;
+            }
+            stack.extend(self.successors(b));
+        }
+        true
+    }
+
     /// Calls in `block`'s body to the function named `name`.
     /// Whether the module calls `name` anywhere (has declared it).
     pub fn declares(&self, name: &str) -> bool {

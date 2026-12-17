@@ -19379,10 +19379,21 @@ impl<'a> Lower<'a> {
     ///
     /// The loop's own exit: the latch's one predecessor ends the loop on its other edge (the
     /// test the console's exit is), and that edge leaves the loop; the exit's phis take from the
-    /// latch what they take from that predecessor, which dominates the latch. Where that does
-    /// not hold, the barrier pass of before: only where every path from the loop to the end
-    /// passes the same number of barriers and no loop on the way holds one
-    /// ([`super::bitcode::Module::calls_to_end`]); elsewhere the lane returns.
+    /// latch what they take from that predecessor, which dominates the latch. Where the latch
+    /// has no such predecessor (the loop tests at its head and something in its body made
+    /// blocks of its own, or the body ends in a join), the exit of another test of the loop
+    /// that every path from the header to the latch passes, the last of them: its values reach
+    /// the latch as that predecessor's do. Where there is none (every exit is on a branch of
+    /// the body), in a mesh program the barrier pass of before: only where every path from the
+    /// loop to the end passes the same number of barriers and no loop on the way holds one
+    /// ([`super::bitcode::Module::calls_to_end`]); elsewhere, and in compute, the lane returns.
+    ///
+    /// Only where lanes branch each for itself can one leave its group so. In console flow
+    /// (lowered here too) every thread of the group takes the wave's branches, the limit's
+    /// among them, so all return in the same turn; a synchronized schedule's limit edge sets the
+    /// wave's place to the end and its threads go on through every rendezvous to the schedule's
+    /// one return (with title barriers the group votes to stop together); a predicated program
+    /// has no loop.
     fn stopped_lanes_pass_barriers(&mut self) {
         let Some(abort) = self.abort else { return };
         const BARRIER: &str = "dx.op.barrier";
@@ -19392,23 +19403,35 @@ impl<'a> Lower<'a> {
         }
         for latch in self.s.m.branching_to(abort) {
             let Some(&header) = self.s.m.successors(latch).iter().find(|&&s| s != abort) else { continue };
-            if let [test] = self.s.m.branching_to(latch)[..]
-                && test != latch
+            let inside = self.s.m.loop_blocks(header, latch, abort);
+            // The one edge `test` leaves the loop by, if it has one.
+            let exit_of = |m: &super::bitcode::Module, test: usize| match m
+                .successors(test)
+                .into_iter()
+                .filter(|&x| x != latch && x != abort && !inside.contains(&x))
+                .collect::<Vec<_>>()[..]
             {
-                let inside = self.s.m.loop_blocks(header, latch, abort);
-                let exits: Vec<usize> = self
-                    .s
-                    .m
-                    .successors(test)
-                    .into_iter()
-                    .filter(|&x| x != latch && x != abort && !inside.contains(&x))
-                    .collect();
-                if let [exit] = exits[..] {
-                    self.s.m.retarget(latch, abort, exit);
-                    self.s.m.copy_incoming(exit, test, latch);
-                    self.stopped_exits += 1;
-                    continue;
-                }
+                [exit] => Some(exit),
+                _ => None,
+            };
+            let mut own = match self.s.m.branching_to(latch)[..] {
+                [test] if test != latch => exit_of(&self.s.m, test).map(|exit| (test, exit)),
+                _ => None,
+            };
+            if own.is_none() {
+                // Any other exit test of the loop that every path from the header to the latch
+                // passes (the header's own, a loop that tests first): the last of them on the way.
+                let mut tests: Vec<usize> = inside.iter().copied().filter(|&b| b != latch).collect();
+                tests.sort_unstable();
+                tests.retain(|&b| exit_of(&self.s.m, b).is_some() && self.s.m.passes(header, latch, b));
+                let last = tests.iter().copied().find(|&b| tests.iter().all(|&other| self.s.m.passes(header, b, other)));
+                own = last.and_then(|test| exit_of(&self.s.m, test).map(|exit| (test, exit)));
+            }
+            if let Some((test, exit)) = own {
+                self.s.m.retarget(latch, abort, exit);
+                self.s.m.copy_incoming(exit, test, latch);
+                self.stopped_exits += 1;
+                continue;
             }
             // The barrier pass writes mesh first-lane exchange slots: mesh programs only.
             if !mesh {
