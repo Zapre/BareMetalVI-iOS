@@ -28,6 +28,18 @@ pub(crate) struct Execution {
     pub lds_writes: Vec<(usize, usize)>,
     pub lds_atomics: Vec<(usize, usize, u32, u32)>,
     pub memory: HashMap<usize, u32>,
+    /// A mesh program's output calls, each with the thread that made it, in the order made.
+    pub mesh: Vec<(usize, MeshCall)>,
+}
+
+/// A mesh output call, its arguments as numbers (a float as its bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshCall {
+    Counts { vertices: u32, primitives: u32 },
+    Indices { primitive: u32, corners: [u32; 3] },
+    /// `storeVertexOutput` (or with `primitive`, `storePrimitiveOutput`) of `bits` to channel
+    /// `col` of output `element` of vertex (primitive) `at`.
+    Store { primitive: bool, element: u32, col: u32, bits: u32, at: u32 },
 }
 
 struct Lane {
@@ -232,6 +244,7 @@ impl TestProgram {
             lds_writes: Vec::new(),
             lds_atomics: Vec::new(),
             memory: HashMap::new(),
+            mesh: Vec::new(),
         };
         for _ in 0..200_000 {
             let mut waiting = vec![None; threads];
@@ -451,6 +464,21 @@ impl TestProgram {
                                         }
                                         _ => panic!("unary opcode {}", a[0]),
                                     } as u64]
+                                }
+                                "dx.op.setMeshOutputCounts" => {
+                                    out.mesh.push((id, MeshCall::Counts { vertices: a[1] as u32, primitives: a[2] as u32 }));
+                                    vec![0]
+                                }
+                                "dx.op.emitIndices" => {
+                                    let corners = [a[2] as u32, a[3] as u32, a[4] as u32];
+                                    out.mesh.push((id, MeshCall::Indices { primitive: a[1] as u32, corners }));
+                                    vec![0]
+                                }
+                                _ if name.starts_with("dx.op.storeVertexOutput.") || name.starts_with("dx.op.storePrimitiveOutput.") => {
+                                    let primitive = name.starts_with("dx.op.storePrimitiveOutput.");
+                                    let (element, col, bits, at) = (a[1] as u32, a[3] as u32, a[4] as u32, a[5] as u32);
+                                    out.mesh.push((id, MeshCall::Store { primitive, element, col, bits, at }));
+                                    vec![0]
                                 }
                                 _ => panic!("unimplemented value-test call {name}: {a:?}"),
                             }

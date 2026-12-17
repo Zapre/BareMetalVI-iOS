@@ -15,7 +15,7 @@ mod exchanges;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]
-pub(crate) use execute::TestProgram;
+pub(crate) use execute::{MeshCall, TestProgram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

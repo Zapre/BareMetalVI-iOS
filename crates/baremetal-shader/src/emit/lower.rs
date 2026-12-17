@@ -195,6 +195,9 @@ pub(crate) struct Lowered {
     /// Loops (mesh, and compute with group barriers) whose stopped lanes leave through the loop's own exit instead.
     #[cfg(test)]
     pub stopped_exits: u32,
+    /// The `setMeshOutputCounts` calls, with their constant arguments.
+    #[cfg(test)]
+    pub mesh_count_calls: Vec<(String, Vec<Option<i64>>)>,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
@@ -2922,6 +2925,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             stopped_exits: self.stopped_exits,
             #[cfg(test)]
+            mesh_count_calls: self.s.m.written_call_args("dx.op.setMeshOutputCounts"),
+            #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
             output_stores: [
@@ -2931,7 +2936,8 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: (self.synchronized || self.paired || self.lds_first_init).then(|| self.s.m.test_program()),
+            values: (self.synchronized || self.paired || self.lds_first_init || self.s.mesh.is_some())
+                .then(|| self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,

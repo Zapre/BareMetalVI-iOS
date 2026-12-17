@@ -1268,7 +1268,18 @@ pub mod synthetic {
     /// (`exp param<n>` is row n), the thread-group size and output maxima, and `outputs` as its
     /// output signature.
     pub fn mesh(code: &[u32], params: u8, threads: u16, max_vertices: u16, max_primitives: u16, outputs: &[Element]) -> Vec<u8> {
+        mesh_with(code, 0, params, threads, max_vertices, max_primitives, outputs)
+    }
+
+    /// [`mesh`] of a program with `sgprs` root constants (root slot 0) in its user SGPRs, `s8`
+    /// and up.
+    fn mesh_with(
+        code: &[u32], sgprs: u32, params: u8, threads: u16, max_vertices: u16, max_primitives: u16, outputs: &[Element],
+    ) -> Vec<u8> {
         let mut blob = fssm(&[(HwStage::Ms, &words(code))]);
+        if sgprs > 0 {
+            root_constants(&mut blob, HwStage::Ms, sgprs);
+        }
         let at = stage_data_at(&blob, HwStage::Ms);
         for n in 0..params {
             // Usage 6 (a generic parameter), its row, its `exp param` number.
@@ -1441,6 +1452,194 @@ pub mod synthetic {
             mesh(&grid_mesh_code(rows), rows, 64, max_vertices, 64, &row_elements(rows, split, true)),
             pixel(&weighted_pixel_code(rows), rows, &row_elements(rows, split, false)),
         )
+    }
+
+    /// The vertices of [`counted_mesh_code`]'s grid in a row, and the most a group has.
+    pub const COUNTED_COLUMNS: u32 = 16;
+    pub const COUNTED_MOST: u32 = 128;
+
+    /// The corners of primitive `n` of [`counted_mesh_code`] when the program asks for `vertices`
+    /// vertices; `None` for a primitive it culls.
+    pub fn counted_triangle(n: u32, vertices: u32) -> Option<[u32; 3]> {
+        let corners = [n, n + 1, n + COUNTED_COLUMNS];
+        (n % COUNTED_COLUMNS != COUNTED_COLUMNS - 1 && corners[1] < vertices && corners[2] < vertices).then_some(corners)
+    }
+
+    /// A mesh program of two 64-lane waves (128 lanes) that asks for its output counts the way
+    /// the console's compiler does.
+    ///
+    /// The counts are `counts` (vertices, primitives), or with `None` the program's two root
+    /// constants. Counts of 0 or above 128 ask for one vertex and one primitive, and the first
+    /// lane exports a culled primitive and nothing else. Otherwise lane n below the vertex count
+    /// exports vertex n, a point of a grid 16 wide ([`COUNTED_COLUMNS`]), and lane n below the
+    /// primitive count exports primitive n ([`counted_triangle`]): the corner triangle of the
+    /// grid cell at vertex n, culled where a corner is no vertex. The triangles overlap nowhere.
+    ///
+    /// One lane sends the request: every lane selects the counts (or 1 and 1) by a mask that is
+    /// all of EXEC or nothing, reads the selection's first lane, and lane 0 of the group sends
+    /// `m0 = vertices | primitives << 12`. With `floats` the position is the grid point in clip
+    /// space and parameter 0 a colour that changes over the grid; without, both are the lane's
+    /// plain numbers (column, row, lane), for tests that run the translation on integers.
+    pub fn counted_mesh_code(counts: Option<(u16, u16)>, floats: bool) -> Vec<u32> {
+        const EXEC: u32 = 126;
+        const VCC: u32 = 106;
+        const M0: u32 = 124;
+        const LIT: u32 = 255;
+        const ALL: u32 = 193;
+        let sop1 = |op: u32, dst: u32, src: u32| 0xBE80_0000 | dst << 16 | op << 8 | src;
+        let sop2 = |op: u32, dst: u32, a: u32, b: u32| 0x8000_0000 | op << 23 | dst << 16 | b << 8 | a;
+        let sopc = |op: u32, a: u32, b: u32| 0xBF00_0000 | op << 16 | b << 8 | a;
+        let sopp = |op: u32, imm: u32| 0xBF80_0000 | op << 16 | imm;
+        let vop1 = |op: u32, dst: u32, src: u32| 0x7E00_0000 | dst << 17 | op << 9 | src;
+        let vopc = |op: u32, a: u32, b: u32| 0x7C00_0000 | op << 17 | b << 9 | a;
+        let vop3 = |op: u32, dst: u32, a: u32, b: u32, c: u32| [0xD400_0000 | op << 16 | dst, a | b << 9 | c << 18];
+        let cselect = |dst: u32| sop2(0x0b, dst, EXEC, k(0)); // s_cselect_b64 s[dst:dst+1], exec, 0
+        let or64 = |dst: u32, a: u32, b: u32| sop2(0x11, dst, a, b);
+        let (cvt_f32_u32, mov, mov_lit) = (0x06, 0x01, |dst: u32| 0x7E00_02FF | dst << 17);
+
+        let mut code = match counts {
+            // s_movk_i32 s0, vertices; s_movk_i32 s1, primitives
+            Some((vertices, primitives)) => vec![0xB000_0000 | u32::from(vertices), 0xB001_0000 | u32::from(primitives)],
+            // s_mov_b32 s0, s8; s_mov_b32 s1, s9: the root constants
+            None => vec![sop1(3, 0, 8), sop1(3, 1, 9)],
+        };
+        code.extend([
+            sop1(4, EXEC, ALL), // s_mov_b64 exec, -1
+            0xD765_0000, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            sop2(0x27, 2, 3, LIT), 0x0004_0018, // s_bfe_u32 s2, s3, 0x40018: the wave's index
+            0xD766_0000, 0x0202_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+        ]);
+        code.extend(vop3(0x346, 0, 2, k(6), v(0))); // v_lshl_add_u32 v0, s2, 6, v0: the lane, n
+        code.extend([
+            vop2(V_AND, 1, k(15), 0), // v_and_b32 v1, 15, v0: the column
+            vop2(V_LSHRREV, 2, k(4), 0), // v_lshrrev_b32 v2, 4, v0: the row
+        ]);
+        if floats {
+            code.extend([
+                vop1(cvt_f32_u32, 9, v(0)),
+                vop1(cvt_f32_u32, 1, v(1)),
+                vop1(cvt_f32_u32, 2, v(2)),
+                mov_lit(10), (-0.9f32).to_bits(), // v_mov_b32 v10, -0.9
+                mov_lit(11), 0.03f32.to_bits(), // v_mov_b32 v11, 0.03
+                // The colour: v5 = column / 16 + 0.03, v6 = row / 8 + 0.03, v7 = n / 128 + 0.03, v8 = 1.
+                vop2(V_MADMK_F32, 5, v(1), 11), (1.0f32 / 16.0).to_bits(),
+                vop2(V_MADMK_F32, 6, v(2), 11), (1.0f32 / 8.0).to_bits(),
+                vop2(V_MADMK_F32, 7, v(9), 11), (1.0f32 / 128.0).to_bits(),
+                vop1(mov, 8, 242), // v_mov_b32 v8, 1.0
+                // The position: x = column * 1.8 / 15 - 0.9, y = row * 1.8 / 7 - 0.9, z = 0, w = 1.
+                vop2(V_MADMK_F32, 1, v(1), 10), (1.8f32 / 15.0).to_bits(),
+                vop2(V_MADMK_F32, 2, v(2), 10), (1.8f32 / 7.0).to_bits(),
+                vop1(mov, 3, k(0)),
+                vop1(mov, 4, 242),
+            ]);
+        } else {
+            code.extend([
+                vop2(V_ADD_U32, 5, k(1), 0), // v_add_nc_u32 v5, 1, v0
+                vop1(mov, 6, v(1)),
+                vop1(mov, 7, v(2)),
+                vop1(mov, 8, v(0)),
+                vop1(mov, 3, v(0)),
+                vop1(mov, 4, v(0)),
+            ]);
+        }
+        // Counts of 0, or past the most a group has, ask for one vertex and one primitive.
+        code.extend([
+            sopc(6, 0, k(0)), // s_cmp_eq_u32 s0, 0
+            cselect(4),
+            sopc(6, 1, k(0)), // s_cmp_eq_u32 s1, 0
+            cselect(6),
+            0xB018_0000 | COUNTED_MOST, // s_movk_i32 s24, 128
+            sopc(0x0a, 24, 0), // s_cmp_lt_u32 s24, s0
+            cselect(10),
+            sopc(0x0a, 24, 1), // s_cmp_lt_u32 s24, s1
+            cselect(12),
+            or64(4, 4, 6),
+            or64(10, 10, 12),
+            or64(4, 10, 4),
+        ]);
+        code.extend(vop3(0x101, 20, k(0), k(1), 4)); // v_cndmask_b32 v20, 0, 1, s[4:5]
+        code.extend([
+            vop1(2, 25, v(20)), // v_readfirstlane_b32 s25, v20
+            sopc(6, 25, k(1)), // s_cmp_eq_u32 s25, 1
+            sop1(4, 14, EXEC), // s_mov_b64 s[14:15], exec
+            cselect(4), // s[4:5]: every lane where nothing is drawn
+        ]);
+        code.extend(vop3(0x101, 21, 0, k(1), 4)); // v_cndmask_b32 v21, s0, 1, s[4:5]
+        code.extend(vop3(0x101, 22, 1, k(1), 4)); // v_cndmask_b32 v22, s1, 1, s[4:5]
+        let nothing = [
+            mov_lit(20), 0x8000_0000, // v_mov_b32 v20, 0x80000000: culled
+            0xF800_08C0, 0, // exp pos0 off, off, off, off done
+            0xF800_0941, 20, // exp prim v20, off, off, off done
+        ];
+        let request = [
+            sop2(0x1e, 27, 27, k(12)), // s_lshl_b32 s27, s27, 12
+            sop2(0x15, VCC, EXEC, 4), // s_andn2_b64 vcc, exec, s[4:5]
+            sop2(0x10, 26, 27, 26), // s_or_b32 s26, s27, s26
+            sop1(3, M0, 26), // s_mov_b32 m0, s26
+            sopp(0x10, 9), // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+            sopp(7, nothing.len() as u32), // s_cbranch_vccnz past the culled primitive
+        ];
+        code.extend([
+            sop2(0x13, 6, 4, ALL), // s_xor_b64 s[6:7], s[4:5], -1: every lane where something is
+            vop1(2, 26, v(21)), // v_readfirstlane_b32 s26, v21
+            vop1(2, 27, v(22)), // v_readfirstlane_b32 s27, v22
+            vopc(0xD2, k(0), 0), // v_cmpx_eq_u32 exec, 0, v0: the group's first lane
+            sopp(8, (request.len() + nothing.len()) as u32), // s_cbranch_execz past the request
+        ]);
+        code.extend(request);
+        code.extend(nothing);
+        let mut primitive = vec![
+            vop2(V_ADD_U32, 23, k(1), 0), // v_add_nc_u32 v23, 1, v0
+            vop2(V_ADD_U32, 24, k(COUNTED_COLUMNS), 0), // v_add_nc_u32 v24, 16, v0
+            vop2(V_AND, 25, k(15), 0), // v_and_b32 v25, 15, v0
+            vopc(0xC2, k(15), 25), // v_cmp_eq_u32 vcc, 15, v25: the last of a row has no cell
+            0xD4C3_0014, v(23) << 9, // v_cmp_le_u32 s[20:21], s0, v23
+            0xD4C3_0016, v(24) << 9, // v_cmp_le_u32 s[22:23], s0, v24
+            or64(20, 20, 22),
+            or64(20, VCC, 20),
+            vop2(V_LSHLREV, 23, k(10), 23),
+            vop2(V_LSHLREV, 24, k(20), 24),
+            vop2(V_OR, 23, v(23), 24),
+            vop2(V_OR, 23, v(0), 23),
+        ];
+        primitive.extend(vop3(0x101, 23, v(23), LIT, 20)); // v_cndmask_b32 v23, v23, 0x80000000, s[20:21]
+        primitive.extend([0x8000_0000, 0xF800_0941, 23]); // exp prim v23, off, off, off done
+        let vertex = [
+            0xF800_08CF, 1 | 2 << 8 | 3 << 16 | 4 << 24, // exp pos0 v1, v2, v3, v4 done
+            0xF800_020F, 5 | 6 << 8 | 7 << 16 | 8 << 24, // exp param0 v5, v6, v7, v8
+        ];
+        code.extend([
+            sop1(4, EXEC, 14), // s_mov_b64 exec, s[14:15]
+            vopc(0xC4, 1, 0), // v_cmp_gt_u32 vcc, s1, v0: a lane below the primitive count
+            sop2(0x0f, 16, VCC, 6), // s_and_b64 s[16:17], vcc, s[6:7]
+            sop1(0x24, 18, 16), // s_and_saveexec_b64 s[18:19], s[16:17]
+            sopp(8, primitive.len() as u32), // s_cbranch_execz past the primitive
+        ]);
+        code.extend(primitive);
+        code.extend([
+            sop1(4, EXEC, 18), // s_mov_b64 exec, s[18:19]
+            vopc(0xC4, 0, 0), // v_cmp_gt_u32 vcc, s0, v0: a lane below the vertex count
+            sop2(0x0f, 16, VCC, 6), // s_and_b64 s[16:17], vcc, s[6:7]
+            sop1(0x24, 16, 16), // s_and_saveexec_b64 s[16:17], s[16:17]
+            sopp(8, vertex.len() as u32), // s_cbranch_execz past the vertex
+        ]);
+        code.extend(vertex);
+        code.push(S_ENDPGM);
+        code
+    }
+
+    /// [`counted_mesh_code`] as a container of groups of 128 lanes that declare 128 vertices and
+    /// 128 primitives, with one parameter row and the position as its outputs.
+    pub fn counted_mesh(counts: Option<(u16, u16)>, floats: bool) -> Vec<u8> {
+        let sgprs = if counts.is_some() { 0 } else { 2 };
+        let most = COUNTED_MOST as u16;
+        mesh_with(&counted_mesh_code(counts, floats), sgprs, 1, most, most, most, &row_elements(1, false, true))
+    }
+
+    /// [`counted_mesh`] with float outputs and a pixel program that writes parameter 0 as the
+    /// colour.
+    pub fn counted_pair(counts: Option<(u16, u16)>) -> (Vec<u8>, Vec<u8>) {
+        (counted_mesh(counts, true), pixel(&weighted_pixel_code(1), 1, &row_elements(1, false, false)))
     }
 
     /// A pixel program's container: `code`, the stage data naming input rows `0..params`

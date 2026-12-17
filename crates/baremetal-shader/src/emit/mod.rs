@@ -316,6 +316,8 @@ mod synchronized_tests;
 mod communicating_tests;
 #[cfg(test)]
 mod predicate_tests;
+#[cfg(test)]
+mod mesh_counts_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -1343,6 +1345,8 @@ fn emit_fast(
         l => l?,
     };
     MADE_BARRIERS.set(Some(l.barriers));
+    #[cfg(test)]
+    let l = mesh_counts_tests::made(native.stage, l);
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,
