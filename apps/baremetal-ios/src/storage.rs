@@ -18,7 +18,9 @@
 //!   line of their own, since these are the only removals of something the PC does not have;
 //! - the title's temp drive (`Documents/baremetal/data/<title>/temp`, where its crash reporter
 //!   writes a log and, from some builds on, a dump of tens of megabytes per crash) but for the
-//!   newest crash log: the app's own fault report says what is needed, and nothing uploads these;
+//!   newest crash log. The crash logs (some kilobytes each) go to the PC with the run's log, and an
+//!   older one is removed only after that; the dump is never sent: the app's own fault report says
+//!   what is needed, and tens of megabytes a crash are not worth the link;
 //! - leftovers: partial downloads nothing will finish, temporary files, the report zip, and what
 //!   a process that is gone left in `tmp/` (`baremetal-pool-<pid>-<n>.bin`, `baremetal-tmp-<pid>-<n>`,
 //!   `baremetal-metal-<pid>-<n>.metallib`: each is unlinked or removed by its process, so one is
@@ -146,7 +148,10 @@ fn in_title_temp(path: &str) -> bool {
 /// is gone: removing it at each launch would gain nothing): what 'Clean' removes there, and what
 /// the app removes at launch. That is the older crash logs (one of some kilobytes a crash) and the
 /// title's crash dump (one file of a fixed name, tens of megabytes, written over at each crash).
-pub fn title_temp_over_cap(entries: &[Entry]) -> Vec<String> {
+///
+/// An older crash log goes only once it went to the PC (`pushed`, as [`Context::pushed`]: the
+/// uploader sends each once, with the run's log). The dump is never sent and goes at once.
+pub fn title_temp_over_cap(entries: &[Entry], pushed: &HashSet<String>) -> Vec<String> {
     let drive = |path: &str| {
         path["Documents/baremetal/data/".len()..]
             .split('/')
@@ -169,6 +174,8 @@ pub fn title_temp_over_cap(entries: &[Entry]) -> Vec<String> {
         .filter(|e| {
             in_title_temp(&e.path)
                 && file_name(&e.path) != "telemetrycache.dat"
+                && (!e.path.ends_with(".crash.log")
+                    || pushed.contains(&format!("{} {}", &e.path["Documents/".len()..], e.bytes)))
                 && newest.get(&drive(&e.path)).is_none_or(|n| n.path != e.path)
         })
         .map(|e| e.path.clone())
@@ -283,7 +290,9 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
         .map(|e| e.path.as_str())
         .collect();
 
-    let title_temp: HashSet<String> = title_temp_over_cap(entries).into_iter().collect();
+    let title_temp: HashSet<String> = title_temp_over_cap(entries, ctx.pushed)
+        .into_iter()
+        .collect();
 
     for e in entries {
         let why = if title_temp.contains(&e.path) {
@@ -1037,10 +1046,27 @@ mod tests {
             format!("{t}/game-20261216-224537-742.crash.log"),
             format!("{t}/sub/other.bin"),
         ];
-        let mut over = title_temp_over_cap(&entries);
+        // The older crash log went to the PC: it goes. The newest stays whatever its state.
+        let mut s = set(&[]);
+        s.pushed
+            .insert("baremetal/data/7952987A/temp/game-20261216-224537-742.crash.log 2659".into());
+        s.pushed
+            .insert("baremetal/data/7952987A/temp/game-20261217-094501-118.crash.log 2700".into());
+        let mut over = title_temp_over_cap(&entries, &s.pushed);
         over.sort();
         assert_eq!(over, expected);
-        let p = set(&[]).plan(&entries);
+        // Not sent yet (or sent at another length): the older crash log waits; the dump does not.
+        let mut unsent = title_temp_over_cap(&entries, &HashSet::new());
+        unsent.sort();
+        assert_eq!(
+            unsent,
+            [
+                expected[0].clone(),
+                expected[1].clone(),
+                expected[3].clone()
+            ]
+        );
+        let p = s.plan(&entries);
         assert_eq!(
             removed(&p),
             expected

@@ -898,10 +898,14 @@ fn storage_report() {
     let mut entries = crate::data::storage_entries();
     // The title's temp drive is kept to its newest crash log (no title runs now: this is called at
     // launch and after 'Clean'): its crash reporter adds a log, and in some builds a dump of tens
-    // of megabytes, at every crash, and nothing reads or uploads them.
-    let over: std::collections::HashSet<String> = crate::storage::title_temp_over_cap(&entries)
-        .into_iter()
-        .collect();
+    // of megabytes, at every crash. The logs go to the PC with the run's log, and an older one is
+    // removed only once the uploader has sent it (`.sync-pushed`); the dump is never sent and goes
+    // at once.
+    let pushed = crate::sync::pushed_once(&crate::data::documents());
+    let over: std::collections::HashSet<String> =
+        crate::storage::title_temp_over_cap(&entries, &pushed)
+            .into_iter()
+            .collect();
     let (mut gone, mut bytes) = (0usize, 0u64);
     entries.retain(|e| {
         let removed = over.contains(&e.path)

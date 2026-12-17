@@ -1928,9 +1928,55 @@ impl Link {
                 save_pushed(&pushed_path, &done);
             }
         }
+        // The title's own account of each crash: `<title>-<date>-<time>-<pid>.crash.log` in its
+        // temp drive, some kilobytes of text, written once. Each goes to the PC once, by name and
+        // length, into this run's folder; the app removes the older ones only after that
+        // (`storage::title_temp_over_cap`). Never the title's crash dump beside them.
+        for path in title_crash_logs(root) {
+            let Some(name) = relative(root, &path) else {
+                continue;
+            };
+            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let key = format!("{name} {len}");
+            if len > CRASH_LOG_MOST || done.contains(&key) {
+                continue;
+            }
+            if len > 0 {
+                let to =
+                    self.push_range(build, run, &name, &path, 0, 0, None, &mut pushed.piece)?;
+                files += 1;
+                bytes += to;
+            }
+            done.insert(key);
+        }
         save_pushed(&pushed_path, &done);
         Ok((files, bytes))
     }
+}
+
+/// A crash log of the title larger than this is not one (they are under 3 KB).
+const CRASH_LOG_MOST: u64 = 1 << 20;
+
+/// The crash logs in the titles' temp drives under the data root: `baremetal/data/<title>/temp/
+/// *.crash.log`, the files of that folder itself.
+fn title_crash_logs(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(titles) = std::fs::read_dir(root.join("baremetal").join("data")) else {
+        return out;
+    };
+    for title in titles.flatten() {
+        let Ok(files) = std::fs::read_dir(title.path().join("temp")) else {
+            continue;
+        };
+        out.extend(
+            files
+                .flatten()
+                .map(|f| f.path())
+                .filter(|p| p.is_file() && p.to_string_lossy().ends_with(".crash.log")),
+        );
+    }
+    out.sort();
+    out
 }
 
 /// This run's log: first in every round of uploads.
@@ -3798,6 +3844,95 @@ third
         assert!(
             paths.contains("cache/a.lib") && paths.contains("translations/b1/ab/cd"),
             "{paths:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_titles_crash_logs_go_once_each_and_its_dump_never() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("crash-logs");
+        let temp = root.join("baremetal/data/7952987A/temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::create_dir_all(root.join("baremetal/data/7952987A/storage")).unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/baremetal.log"), b"a line\n").unwrap();
+        std::fs::write(
+            temp.join("game-20261216-224537-742.crash.log"),
+            data(31, 2659),
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("game-20261217-094501-118.crash.log"),
+            data(32, 2700),
+        )
+        .unwrap();
+        std::fs::write(temp.join("game-20261217-100000-119.crash.log"), b"").unwrap();
+        std::fs::write(
+            temp.join("00000000-0000-0000-0000-000000000000.dmp"),
+            data(33, 300_000),
+        )
+        .unwrap();
+        std::fs::write(temp.join("telemetrycache.dat"), data(34, 4096)).unwrap();
+        std::fs::write(
+            root.join("baremetal/data/7952987A/storage/save.crash.log"),
+            b"not one",
+        )
+        .unwrap();
+        let mut link = pc.link();
+        let mut pushed = Pushed::default().with_round(Duration::ZERO);
+        for _ in 0..4 {
+            link.push_reports(&root, "b", "1", &mut pushed).unwrap();
+        }
+        let stored = pc.stored.lock().unwrap().clone();
+        let prefix = "1/baremetal/data/7952987A/temp/";
+        assert_eq!(
+            stored[&format!("{prefix}game-20261216-224537-742.crash.log")],
+            data(31, 2659)
+        );
+        assert_eq!(
+            stored[&format!("{prefix}game-20261217-094501-118.crash.log")],
+            data(32, 2700)
+        );
+        let of_temp: Vec<&String> = stored
+            .keys()
+            .filter(|k| k.contains("baremetal/data"))
+            .collect();
+        assert_eq!(
+            of_temp.len(),
+            2,
+            "the two crash logs and nothing else of the title's: {of_temp:?}"
+        );
+        // Sent once, ever: the list says so by name and length (the empty one too, with nothing sent).
+        let done = pushed_once(&root);
+        assert!(
+            done.contains("baremetal/data/7952987A/temp/game-20261216-224537-742.crash.log 2659"),
+            "{done:?}"
+        );
+        assert!(
+            done.contains("baremetal/data/7952987A/temp/game-20261217-100000-119.crash.log 0"),
+            "{done:?}"
+        );
+        let sent = pc
+            .uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.0.contains("crash.log"))
+            .count();
+        // The next launch sends none of them again.
+        let mut pushed = Pushed::default().with_round(Duration::ZERO);
+        pc.link()
+            .push_reports(&root, "b", "2", &mut pushed)
+            .unwrap();
+        assert_eq!(
+            pc.uploads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| u.0.contains("crash.log"))
+                .count(),
+            sent
         );
         let _ = std::fs::remove_dir_all(&root);
     }
