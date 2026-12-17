@@ -255,6 +255,19 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         logln!(
             "Tap 'Sync', 'Checks' or 'Boot' to go on. The last run's log goes to the PC by itself if the link is up; 'Zip' shares it by hand."
         );
+        // The storage report all the same: it starts nothing of the title's. As a stage of its
+        // own (some seconds): a button tapped meanwhile says that a stage is running.
+        if !STARTED.swap(true, Ordering::SeqCst) {
+            let spawned = std::thread::Builder::new()
+                .name("storage".into())
+                .spawn(|| {
+                    storage_report();
+                    STARTED.store(false, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                STARTED.store(false, Ordering::SeqCst);
+            }
+        }
     } else {
         start_stage(Stage::Launch);
     }
@@ -882,7 +895,30 @@ fn unix_now() -> u64 {
 /// launch (`storage::report`).
 fn storage_report() {
     let started = std::time::Instant::now();
-    let entries = crate::data::storage_entries();
+    let mut entries = crate::data::storage_entries();
+    // The title's temp drive is kept to its newest crash log (no title runs now: this is called at
+    // launch and after 'Clean'): its crash reporter adds a log, and in some builds a dump of tens
+    // of megabytes, at every crash, and nothing reads or uploads them.
+    let over: std::collections::HashSet<String> = crate::storage::title_temp_over_cap(&entries)
+        .into_iter()
+        .collect();
+    let (mut gone, mut bytes) = (0usize, 0u64);
+    entries.retain(|e| {
+        let removed = over.contains(&e.path)
+            && !crate::storage::never(&e.path)
+            && crate::data::storage_path(&e.path).is_some_and(|p| std::fs::remove_file(p).is_ok());
+        if removed {
+            gone += 1;
+            bytes += e.bytes;
+        }
+        !removed
+    });
+    if gone > 0 {
+        logln!(
+            "storage: the title's temp drive: {gone} old crash logs and dumps removed ({:.1} MB); its newest crash log stays",
+            bytes as f64 / 1048576.0
+        );
+    }
     for line in crate::storage::report(&entries, crate::data::free_bytes()) {
         logln!("{line}");
     }

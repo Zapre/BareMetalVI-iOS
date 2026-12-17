@@ -13,6 +13,12 @@
 //!   libraries here: a PC that serves a part of its cache lists few, and the rest are still read;
 //! - traces and dumps in `logs/` that are on the PC and verified there by their hash, and MetricKit
 //!   reports that went to the PC, but for the newest few;
+//! - traces and dumps more than two days old that never got to the PC whole (an upload cut short
+//!   that nothing finished): the space is worth more than an old part of a trace. Listed on a
+//!   line of their own, since these are the only removals of something the PC does not have;
+//! - the title's temp drive (`Documents/baremetal/data/<title>/temp`, where its crash reporter
+//!   writes a log and, from some builds on, a dump of tens of megabytes per crash) but for the
+//!   newest crash log: the app's own fault report says what is needed, and nothing uploads these;
 //! - leftovers: partial downloads nothing will finish, temporary files, the report zip, and what
 //!   a process that is gone left in `tmp/` (`baremetal-pool-<pid>-<n>.bin`, `baremetal-tmp-<pid>-<n>`,
 //!   `baremetal-metal-<pid>-<n>.metallib`: each is unlinked or removed by its process, so one is
@@ -24,7 +30,8 @@
 //! and not in the free space either; a figure read in the phone's Settings while the app is open
 //! (or suspended) does include it.
 //!
-//! Never: the packs and their overlays (`.gpk.add`, `.gpk.more`, the miss list), the title's saves,
+//! Never: the packs and their overlays (`.gpk.add`, `.gpk.more`, the miss list), the title's saves
+//! (everything under `Documents/baremetal` but that temp folder),
 //! anything under `Caches/` (the Metal pipeline archive and the phone's own translations), the logs
 //! themselves, the settings and the sync's records. [`never`] says so for every path and [`plan`]
 //! checks each removal against it.
@@ -78,6 +85,8 @@ pub const WHY_PARTIAL: &str = "partial downloads nothing will finish";
 pub const WHY_TEMP: &str = "temporary files";
 pub const WHY_ZIP: &str = "the report zip";
 pub const WHY_DEAD: &str = "temporary files an earlier run left";
+pub const WHY_UNSENT: &str = "traces and dumps NOT on the PC, more than two days old";
+pub const WHY_TITLE_TEMP: &str = "the title's old crash logs and dumps";
 
 /// The PC's list must name at least this share of the libraries here for the others to count as
 /// stale (percent).
@@ -87,6 +96,8 @@ const TEMP_AGE: u64 = 3600;
 const PARTIAL_AGE: u64 = 3 * 86400;
 /// A trace or dump is left alone this long after its last write.
 const TRACE_AGE: u64 = 120;
+/// A trace or dump that is not on the PC whole is kept this long: its upload may still finish.
+const UNSENT_AGE: u64 = 2 * 86400;
 
 fn is_build_folder(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
@@ -118,6 +129,48 @@ fn temp_owner(path: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
+/// Whether `path` is a file of a title's temp drive: `Documents/baremetal/data/<title>/temp/...`,
+/// and no other folder that happens to be called `temp` (none under its `storage`).
+fn in_title_temp(path: &str) -> bool {
+    let Some(inner) = path.strip_prefix("Documents/baremetal/data/") else {
+        return false;
+    };
+    let mut parts = inner.split('/');
+    parts.next().is_some_and(|title| !title.is_empty())
+        && parts.next() == Some("temp")
+        && parts.next().is_some()
+}
+
+/// The files of the titles' temp drives but for each drive's newest crash log (`*.crash.log`):
+/// what 'Clean' removes there, and what the app removes at launch so the folder does not grow by
+/// a dump a crash.
+pub fn title_temp_over_cap(entries: &[Entry]) -> Vec<String> {
+    let drive = |path: &str| {
+        path["Documents/baremetal/data/".len()..]
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mut newest: HashMap<String, &Entry> = HashMap::new();
+    for e in entries
+        .iter()
+        .filter(|e| in_title_temp(&e.path) && e.path.ends_with(".crash.log"))
+    {
+        let slot = newest.entry(drive(&e.path)).or_insert(e);
+        if (e.modified, &e.path) > (slot.modified, &slot.path) {
+            *slot = e;
+        }
+    }
+    entries
+        .iter()
+        .filter(|e| {
+            in_title_temp(&e.path) && newest.get(&drive(&e.path)).is_none_or(|n| n.path != e.path)
+        })
+        .map(|e| e.path.clone())
+        .collect()
+}
+
 /// A pool trace or a present dump, by its name in `logs/`.
 pub fn is_trace_or_dump(name: &str) -> bool {
     let file = file_name(name);
@@ -142,9 +195,9 @@ pub fn never(path: &str) -> bool {
     if rest.starts_with("bootpack/") {
         return !(file.ends_with(".part") || file.ends_with(".part.chunks"));
     }
-    // The title's saves and the title's loose files.
+    // The title's saves and the title's loose files. Its temp drive is not its saves.
     if rest.starts_with("baremetal/") || rest.starts_with("game/") {
-        return true;
+        return !in_title_temp(path);
     }
     // The logs themselves, and the small records beside them.
     if rest.starts_with("logs/") {
@@ -226,8 +279,12 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
         .map(|e| e.path.as_str())
         .collect();
 
+    let title_temp: HashSet<String> = title_temp_over_cap(entries).into_iter().collect();
+
     for e in entries {
-        let why = if e.path == "tmp/baremetal-report.zip" {
+        let why = if title_temp.contains(&e.path) {
+            Some(WHY_TITLE_TEMP)
+        } else if e.path == "tmp/baremetal-report.zip" {
             Some(WHY_ZIP)
         } else if let Some(owner) = temp_owner(&e.path) {
             // Its process unlinks or removes it: one that is here and not ours was left by a
@@ -262,8 +319,13 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
                 (library_list_whole && ctx.listed.is_some_and(|l| !l.contains(&rest)))
                     .then_some(WHY_LIBRARY)
             } else if rest.starts_with("logs/") && is_trace_or_dump(&rest) {
-                (ctx.verified.get(&rest) == Some(&e.bytes) && e.bytes > 0 && age(e) >= TRACE_AGE)
-                    .then_some(WHY_TRACE)
+                if ctx.verified.get(&rest) == Some(&e.bytes) && e.bytes > 0 {
+                    (age(e) >= TRACE_AGE).then_some(WHY_TRACE)
+                } else {
+                    // Not on the PC whole. Its upload goes on at each launch; after two days
+                    // nothing is waiting for it.
+                    (age(e) >= UNSENT_AGE).then_some(WHY_UNSENT)
+                }
             } else if old_reports.contains(e.path.as_str()) {
                 Some(WHY_REPORT)
             } else {
@@ -636,6 +698,10 @@ mod tests {
             e("Documents/logs/pool-2.bmpt", 6000, 9000), // sent, not verified
             e("Documents/logs/pool-3.bmpt", 7000, 9000), // verified at another length (it grew)
             e("Documents/logs/pool-4.bmpt", 8000, 10),   // verified, written a moment ago
+            e("Documents/logs/pool-5.bmpt", 9000, 3 * 86400), // never whole on the PC, three days old
+            e("Documents/logs/present_900.ppm", 2500, 49 * 3600), // the same, a dump
+            e("Documents/logs/present_901.ppm", 2500, 47 * 3600), // under two days: it may still go
+            e("Documents/logs/pool-6.bmpt", 9500, 5 * 86400), // verified at another length, old
             e("Documents/logs/present_1200.ppm", 2000, 9000),
             e("Documents/logs/present_1620_plane1_alpha.pgm", 3000, 9000),
             e("Documents/logs/baremetal.log", 4000, 5),
@@ -652,6 +718,7 @@ mod tests {
             ("logs/pool-1.bmpt", 5000),
             ("logs/pool-3.bmpt", 6999),
             ("logs/pool-4.bmpt", 8000),
+            ("logs/pool-6.bmpt", 100),
             ("logs/present_1200.ppm", 2000),
             ("logs/present_1620_plane1_alpha.pgm", 3000),
         ] {
@@ -672,8 +739,11 @@ mod tests {
                 ("Documents/logs/metrickit-diagnostics-a.json", WHY_REPORT),
                 ("Documents/logs/metrickit-diagnostics-b.json", WHY_REPORT),
                 ("Documents/logs/pool-1.bmpt", WHY_TRACE),
+                ("Documents/logs/pool-5.bmpt", WHY_UNSENT),
+                ("Documents/logs/pool-6.bmpt", WHY_UNSENT),
                 ("Documents/logs/present_1200.ppm", WHY_TRACE),
                 ("Documents/logs/present_1620_plane1_alpha.pgm", WHY_TRACE),
+                ("Documents/logs/present_900.ppm", WHY_UNSENT),
             ]
         );
         assert_eq!(
@@ -765,7 +835,9 @@ mod tests {
             "Caches/baremetal/cache/native-shaders/metal/x.tmp",
             &format!("Caches/baremetal/cache/native-shaders/{BUILD}/translated/aa"),
             &format!("Caches/baremetal/cache/native-shaders/{OLD_BUILD}/translated/aa"),
-            "Documents/baremetal/data/7952987A/temp/crash.log",
+            "Documents/baremetal/data/7952987A/storage/temp/kept.bin",
+            "Documents/baremetal/data/temp/x",
+            "Documents/baremetal/temp/x",
             "Caches/com.example.app/com.apple.metal/functions.data",
             "tmp/anything-else",
         ];
@@ -919,5 +991,55 @@ mod tests {
                 .ends_with("tmp 642 MB; 18.0 GB free on the phone"),
             "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn the_titles_temp_drive_keeps_its_newest_crash_log_and_its_saves_are_not_it() {
+        let t = "Documents/baremetal/data/7952987A/temp";
+        let entries = [
+            e(
+                &format!("{t}/game-20261216-224537-742.crash.log"),
+                2659,
+                9000,
+            ),
+            e(
+                &format!("{t}/game-20261217-094501-118.crash.log"),
+                2700,
+                600,
+            ), // the newest
+            e(&format!("{t}/game-20261217-094501-118.dmp"), 69 << 20, 600),
+            e(&format!("{t}/sub/other.bin"), 10, 5),
+            e(
+                "Documents/baremetal/data/7952987A/storage/save.bin",
+                500,
+                9000,
+            ),
+            e(
+                "Documents/baremetal/data/7952987A/storage/temp/kept.bin",
+                500,
+                9000,
+            ),
+            // Another title's drive: a dump and no crash log.
+            e("Documents/baremetal/data/00000001/temp/a.dmp", 100, 9000),
+        ];
+        let expected = [
+            "Documents/baremetal/data/00000001/temp/a.dmp".to_owned(),
+            format!("{t}/game-20261216-224537-742.crash.log"),
+            format!("{t}/game-20261217-094501-118.dmp"),
+            format!("{t}/sub/other.bin"),
+        ];
+        let mut over = title_temp_over_cap(&entries);
+        over.sort();
+        assert_eq!(over, expected);
+        let p = set(&[]).plan(&entries);
+        assert_eq!(
+            removed(&p),
+            expected
+                .iter()
+                .map(|p| (p.as_str(), WHY_TITLE_TEMP))
+                .collect::<Vec<_>>()
+        );
+        assert!(never("Documents/baremetal/data/7952987A/storage/save.bin"));
+        assert!(!never(&format!("{t}/a.dmp")));
     }
 }
