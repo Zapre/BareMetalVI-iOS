@@ -60,6 +60,8 @@ pub(crate) mod runs_idle;
 pub(crate) mod pool_trace;
 #[cfg(test)]
 mod pool_replay;
+#[cfg(test)]
+mod present_tests;
 pub(crate) mod pool_trace_rec;
 pub(crate) mod pool_trace_sink;
 pub(crate) mod use_marks;

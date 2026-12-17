@@ -35,6 +35,10 @@ pub(in crate::native) struct Recording {
     uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     /// The buffer (its address) each entry names, by heap and index (`entries_naming`).
     named: RefCell<HashMap<(usize, usize), usize>>,
+    /// What reached the GPU, in order: submissions with passes, and presents (`take_shown`).
+    shown: RefCell<Vec<Shown>>,
+    /// A one-texel picture of each texture: the colour its last whole clear gave it.
+    colours: RefCell<HashMap<usize, [f64; 4]>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -46,6 +50,32 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) complete_on_submit: Cell<bool>,
     pub(in crate::native) passes_submitted: Cell<usize>,
 }
+/// One thing the recording backend was handed that the owner can see the result of.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::native) enum Shown {
+    /// A submission with this many passes.
+    Work(usize),
+    /// A present of these textures, first under the others, and the screen it gives where every
+    /// one of them has a colour: the first as it is, each later one blended over by its alpha
+    /// (straight), as `PresentBackend::present` promises.
+    Present(Vec<usize>, Option<[f64; 4]>),
+}
+
+impl Recording {
+    /// What reached the GPU since the last call, in order.
+    pub(in crate::native) fn take_shown(&self) -> Vec<Shown> {
+        self.shown.take()
+    }
+
+    /// The texture a view was made of, or the texture itself.
+    fn whole(&self, t: usize) -> usize {
+        match t & (1usize << 63) {
+            0 => t,
+            _ => self.views.borrow().get((t & !(1usize << 63)) - 1).map_or(t, |v| v.0),
+        }
+    }
+}
+
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {
     fn drop(&mut self) {
@@ -349,6 +379,19 @@ impl GraphicsBackend for Recording {
         if self.complete_on_submit.get() && !work.passes.is_empty() {
             self.passes_submitted.set(self.passes_submitted.get() + 1);
         }
+        // The one-texel pictures: a whole clear gives its target the colour.
+        for pass in work.passes {
+            if let Pass::Render(pass) = pass {
+                for target in &pass.color {
+                    if let Some(colour) = target.clear {
+                        self.colours.borrow_mut().insert(self.whole(*target.texture), colour);
+                    }
+                }
+            }
+        }
+        if !work.passes.is_empty() {
+            self.shown.borrow_mut().push(Shown::Work(work.passes.len()));
+        }
         Ok(())
     }
 }
@@ -356,7 +399,27 @@ impl GraphicsBackend for Recording {
 impl PresentBackend for Recording {
     type Surface = ();
     fn create_surface(&self, _: *mut std::ffi::c_void) -> Result<(), String> { Ok(()) }
-    fn present(&self, _: &(), _: &(), _: &[&usize]) -> Result<(), String> { Ok(()) }
+    fn present(&self, _: &(), _: &(), sources: &[&usize]) -> Result<(), String> {
+        let sources: Vec<usize> = sources.iter().map(|t| self.whole(**t)).collect();
+        let colours = self.colours.borrow();
+        let mut screen: Option<[f64; 4]> = None;
+        for (n, source) in sources.iter().enumerate() {
+            let Some(&top) = colours.get(source) else {
+                screen = None;
+                break;
+            };
+            screen = Some(match screen {
+                Some(under) if n > 0 => {
+                    let a = top[3];
+                    [0, 1, 2, 3].map(|c| if c < 3 { top[c] * a + under[c] * (1.0 - a) } else { 1.0 })
+                }
+                // The first source is drawn as it is: its alpha hides nothing.
+                _ => [top[0], top[1], top[2], 1.0],
+            });
+        }
+        self.shown.borrow_mut().push(Shown::Present(sources, screen));
+        Ok(())
+    }
 }
 
 /// Fresh descriptor slots, repeated view identities: the world's ring-heap workload.
