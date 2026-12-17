@@ -41,6 +41,7 @@ usage:\n  \
 shader-replay find <hash prefix> [--corpus <file>]\n  \
 shader-replay translate <hash|container file> [--out <dir>] [--no-phone-env] [--env <file>]... [--set NAME=VALUE]... [--corpus <file>]\n  \
 shader-replay run <spec.toml> [--out <dir>] [--hardware] [--timeout <s>] [--set NAME=VALUE]... [--env <file>]...\n  \
+shader-replay mesh [<vertices>,<primitives>]... [--out <dir>] [--timeout <s>] [--set NAME=VALUE]... [--env <file>]...\n  \
 shader-replay diff <run dir A> <run dir B>"
     );
     std::process::exit(2);
@@ -172,6 +173,9 @@ fn main() {
         "run" => parent::run(parse_common(args)),
         #[cfg(windows)]
         "child" => child::main(args.collect()),
+        // The translator's own counted mesh program drawn with the mesh counts option off and on.
+        #[cfg(windows)]
+        "mesh" => mesh::run(parse_common(args)),
         #[cfg(windows)]
         "mesh-child" => mesh::child(args.collect()),
         // Creates each device (no work is submitted) and says whether it runs SM 6.6.

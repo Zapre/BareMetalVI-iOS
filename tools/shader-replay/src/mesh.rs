@@ -1,9 +1,13 @@
-//! `shader-replay mesh-child`: one draw of the translator's own counted mesh program
+//! `shader-replay mesh`: draws the translator's own counted mesh program
 //! (`baremetal_shader::native::synthetic::counted_pair`, no title code or data) on this PC's
-//! GPU, translated with the settings it is given. The draw is one `DispatchMesh(1, 1, 1)` of a
-//! program without a loop into a 256 x 256 float target, whose texels it writes out. It is a
-//! process of its own, for a parent that holds it to the job, the priority and the deadline of
-//! the compute runs (`child.rs`).
+//! GPU with `BAREMETAL_SHADER_MESH_COUNTS` off and on, and compares the two pictures byte for
+//! byte. With the option the program sets the output counts its allocation request carries and
+//! writes nothing past them; without it, the declared maxima with every unused primitive culled:
+//! the same triangles must come out.
+//!
+//! Each draw is one `DispatchMesh(1, 1, 1)` of a program without a loop into a 256 x 256 float
+//! target, in a child process of its own under the job, the priority and the deadline of the
+//! compute runs (`child.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -15,13 +19,115 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::child::restrict_self;
+use crate::child::{restrict_self, run_child};
+use crate::{Common, REPLAY_ROOT, check_out, layered, usage};
 
+const SWITCH: &str = "BAREMETAL_SHADER_MESH_COUNTS";
 /// The target's width and height.
 const SIZE: u32 = 256;
+/// Seconds a child may take before it submits (device, translation, pipeline).
+const SETUP_S: f64 = 120.0;
+/// (vertices, primitives) drawn when none are given: one triangle's worth, a middle, the most a
+/// group has, and the three requests for nothing (one vertex, none, too many).
+const COUNTS: [(u16, u16); 6] = [(17, 1), (77, 50), (128, 128), (1, 1), (0, 9), (129, 5)];
 
 fn err(e: windows::core::Error) -> String {
     e.message().to_string()
+}
+
+/// The parent: `shader-replay mesh [V,P]... [--out <dir>] [--timeout <s>]` and the settings
+/// options. Exits 1 unless every pair of pictures is the same.
+pub fn run(c: Common) {
+    let out = check_out(
+        &c.out
+            .clone()
+            .unwrap_or_else(|| Path::new(REPLAY_ROOT).join("mesh-counts")),
+    );
+    let counts: Vec<(u16, u16)> = if c.rest.is_empty() {
+        COUNTS.to_vec()
+    } else {
+        let number = |x: &str| x.trim().parse::<u16>().ok();
+        let pair = |a: &String| {
+            a.split_once(',')
+                .and_then(|(v, p)| Some((number(v)?, number(p)?)))
+        };
+        c.rest
+            .iter()
+            .map(|a| pair(a).unwrap_or_else(|| usage(&format!("{a}: not vertices,primitives"))))
+            .collect()
+    };
+    let settings = layered(c.phone_env, &[], &c.settings, &[]);
+    let exe = std::env::current_exe().expect("this program's path");
+    let timeout = c.timeout.unwrap_or(10.0);
+    let mut report = String::new();
+    let mut failed = false;
+    for (vertices, primitives) in counts {
+        let mut pictures: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut line = format!("{vertices:>4} vertices {primitives:>4} primitives:");
+        for on in [false, true] {
+            let dir =
+                out.join(format!("{vertices}_{primitives}"))
+                    .join(if on { "on" } else { "off" });
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::remove_file(dir.join("result.txt"));
+            let _ = std::fs::remove_file(dir.join("target.bin"));
+            let mut args: Vec<String> = [
+                "mesh-child",
+                "--out",
+                &dir.display().to_string(),
+                "--counts",
+            ]
+            .map(String::from)
+            .into();
+            args.push(format!("{vertices},{primitives}"));
+            args.extend(settings.args());
+            args.extend(["--set".to_string(), format!("{SWITCH}={}", u8::from(on))]);
+            let o = run_child(&exe, &args, true, SETUP_S, timeout, &dir);
+            let get = |k: &str| o.get(k).unwrap_or("-").to_string();
+            line.push_str(&format!(
+                "  {} {} (counts {}, {} barriers, dxil {}, {} pixels lit{})",
+                if on { "on" } else { "off" },
+                o.status,
+                get("counts"),
+                get("barriers"),
+                get("dxil"),
+                get("lit"),
+                o.get("error")
+                    .map(|e| format!(", error: {e}"))
+                    .unwrap_or_default(),
+            ));
+            pictures.push(
+                (o.status == "completed")
+                    .then(|| std::fs::read(dir.join("target.bin")).ok())
+                    .flatten(),
+            );
+        }
+        let verdict = match (&pictures[0], &pictures[1]) {
+            (Some(off), Some(on)) if off == on => "the same picture".to_string(),
+            (Some(off), Some(on)) => {
+                failed = true;
+                let differ = off
+                    .chunks(16)
+                    .zip(on.chunks(16))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                format!("DIFFERENT: {differ} pixels")
+            }
+            _ => {
+                failed = true;
+                "NOT DRAWN".to_string()
+            }
+        };
+        line.push_str(&format!("  => {verdict}"));
+        println!("{line}");
+        report.push_str(&line);
+        report.push('\n');
+    }
+    let _ = std::fs::write(out.join("report.txt"), &report);
+    println!("written to {}", out.display());
+    if failed {
+        std::process::exit(1);
+    }
 }
 
 /// The child: `mesh-child --out <dir> --counts V,P [--env f]... [--set N=V]...`.
