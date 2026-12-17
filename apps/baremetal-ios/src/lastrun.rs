@@ -161,10 +161,15 @@ unsafe fn take_payloads(kind: &str, payloads: *mut AnyObject) {
             let bytes = std::slice::from_raw_parts(bytes, length);
             let name = format!("metrickit-{kind}-{:016x}.json", fnv(bytes));
             let path = crate::log::dir().join(&name);
-            if path.exists() {
+            // Offered again at every launch (`pastPayloads`): not saved again once it has been,
+            // also after its file went (the cap below, 'Clean').
+            if path.exists() || seen_reports().contains(&name) {
                 continue;
             }
             let saved = std::fs::write(&path, bytes).is_ok();
+            if saved {
+                note_report(&name);
+            }
             logln!(
                 "metrickit: {kind} payload, {length} bytes, {} logs/{name}",
                 if saved { "saved as" } else { "NOT saved as" }
@@ -236,5 +241,82 @@ pub fn start_metrics() {
         );
         take_payloads("diagnostics", msg_send![manager, pastDiagnosticPayloads]);
         take_payloads("metrics", msg_send![manager, pastPayloads]);
+    }
+    cap_reports();
+}
+
+/// The names of the MetricKit reports saved so far (`Documents/.metrickit-seen`, a name a line).
+fn seen_path() -> PathBuf {
+    crate::data::documents().join(".metrickit-seen")
+}
+
+fn seen_reports() -> std::collections::HashSet<String> {
+    std::fs::read_to_string(seen_path())
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn note_report(name: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(seen_path())
+    {
+        let _ = writeln!(file, "{name}");
+    }
+}
+
+/// Keeps `logs/` from growing by a report a launch: of the MetricKit reports that went to the PC,
+/// all but the newest few are removed (`storage::reports_over_cap`). Their names stay in the seen
+/// list, so the system offering them again does not bring them back.
+fn cap_reports() {
+    let docs = crate::data::documents();
+    let entries: Vec<crate::storage::Entry> = std::fs::read_dir(crate::log::dir())
+        .map(|dir| {
+            dir.flatten()
+                .filter_map(|e| {
+                    let meta = e.metadata().ok()?;
+                    Some(crate::storage::Entry {
+                        path: format!("Documents/logs/{}", e.file_name().to_string_lossy()),
+                        bytes: meta.len(),
+                        modified: meta
+                            .modified()
+                            .ok()?
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()?
+                            .as_secs(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let seen = seen_reports();
+    let over = crate::storage::reports_over_cap(
+        &entries,
+        &crate::sync::pushed_once(&docs),
+        crate::app::KEEP_REPORTS,
+    );
+    let (mut removed, mut bytes) = (0usize, 0u64);
+    for path in &over {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if !seen.contains(name) {
+            note_report(name);
+        }
+        let file = crate::log::dir().join(name);
+        let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+        if std::fs::remove_file(&file).is_ok() {
+            removed += 1;
+            bytes += size;
+        }
+    }
+    if removed > 0 {
+        logln!(
+            "metrickit: {removed} reports that are on the PC removed here ({} KB); the newest {} stay",
+            bytes >> 10,
+            crate::app::KEEP_REPORTS
+        );
     }
 }

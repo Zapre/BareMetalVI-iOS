@@ -1386,7 +1386,7 @@ impl Link {
                 continue;
             }
             let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-            if len < lane.resume_min && !lane.big.contains_key(&name) {
+            if len < lane.resume_min && !lane.big.contains_key(&name) && !is_dump(&name) {
                 continue;
             }
             if lane.seen.insert(name.clone())
@@ -1449,6 +1449,30 @@ impl Link {
                         "upload: hash mismatch: the PC's copy of {name} ({len} bytes) is not this file; it set it aside, and the file goes again from 0"
                     ));
                 }
+                save_uploads(&uploads_path, root, &lane.big);
+            }
+            // On the PC whole, and the PC checked it against its hash: a trace or dump no run
+            // of this launch can still be writing is removed here (`Lane::remove_verified`).
+            if let Some(before) = lane.remove_before
+                && crate::storage::is_trace_or_dump(&name)
+                && len > 0
+                && lane
+                    .big
+                    .get(&name)
+                    .is_some_and(|b| b.sent == len && b.hashed == len)
+                && std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at < before)
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() == len)
+                && std::fs::remove_file(&path).is_ok()
+            {
+                lane.big.remove(&name);
+                lane.ahead.remove(&name);
+                lane.lengths.remove(&name);
+                lane.notes.push(format!(
+                    "upload: {name} ({:.1} MB) is on the PC and checked there by its hash: removed from the phone",
+                    len as f64 / 1048576.0
+                ));
                 save_uploads(&uploads_path, root, &lane.big);
             }
         }
@@ -1733,8 +1757,9 @@ impl Link {
             }
             let is_log = name.ends_with(".log");
             let first = !pushed.files.contains_key(&name);
-            let big =
-                !is_log && !report && (len >= pushed.resume_min || pushed.big.contains_key(&name));
+            let big = !is_log
+                && !report
+                && (len >= pushed.resume_min || pushed.big.contains_key(&name) || is_dump(&name));
             if big && pushed.lane {
                 // The lane sends it (`push_big`).
                 continue;
@@ -2026,6 +2051,9 @@ pub struct Lane {
     settle: Duration,
     /// Lines for the app's log ([`Lane::notes`]).
     notes: Vec<String>,
+    /// A trace or dump the PC has verified is removed if it was last written before this
+    /// ([`Lane::remove_verified`]); `None`: nothing is removed.
+    remove_before: Option<std::time::SystemTime>,
 }
 
 impl Default for Lane {
@@ -2044,6 +2072,7 @@ impl Default for Lane {
             lengths: HashMap::new(),
             settle: LANE_SETTLE,
             notes: Vec::new(),
+            remove_before: None,
         }
     }
 }
@@ -2064,8 +2093,17 @@ impl Lane {
         self
     }
 
+    /// Traces and dumps (`storage::is_trace_or_dump`) are removed from the phone once the PC has
+    /// them whole and has checked them against their hash, if they were last written before
+    /// `before`: the app gives the time it started, so a file a run of this launch may still be
+    /// writing stays until the next launch. Without this, `logs/` only grows.
+    pub fn remove_verified(mut self, before: std::time::SystemTime) -> Self {
+        self.remove_before = Some(before);
+        self
+    }
+
     /// What the lane has to say since the last call, for the app's log: a file whose copy on the PC
-    /// did not match its hash and goes again.
+    /// did not match its hash and goes again, a file removed here once the PC verified it.
     pub fn notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
     }
@@ -2150,6 +2188,48 @@ struct Big {
     sent: u64,
     check: String,
     hashed: u64,
+}
+
+/// A present dump (`present_<frame>...ppm`, `.pgm`): the lane's whatever its size, so it is checked
+/// by hash on the PC and sent once, not at every launch.
+fn is_dump(name: &str) -> bool {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    file.starts_with("present_") && crate::storage::is_trace_or_dump(name)
+}
+
+/// The paths on the PC's list as last fetched (relative to `root`, the data folder), for the
+/// app's 'Clean': `None` if no list is kept.
+pub fn kept_paths(root: &Path) -> Option<std::collections::HashSet<String>> {
+    let text = std::fs::read(root.join(MANIFEST_KEPT)).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    parse_manifest_id(&text)?;
+    Some(
+        parse_manifest(&text)
+            .1
+            .into_iter()
+            .map(|e| e.path)
+            .collect(),
+    )
+}
+
+/// The large files of `logs/` the PC has whole and has checked by hash: name relative to `root`
+/// and the length checked.
+pub fn verified_uploads(root: &Path) -> HashMap<String, u64> {
+    read_uploads(&root.join(UPLOADS))
+        .into_iter()
+        .filter(|(_, b)| b.hashed > 0 && b.hashed == b.sent)
+        .map(|(name, b)| (name, b.hashed))
+        .collect()
+}
+
+/// The files sent to the PC once, ever (`.sync-pushed`): `<name> <length>` for a MetricKit report,
+/// the name for a shader miss note.
+pub fn pushed_once(root: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(root.join(PUSHED))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The SHA-256 of the up to 4 KiB of `path` before `at`: a resumed upload goes on only if those
@@ -3597,5 +3677,128 @@ third
             Some(&b"BAREMETAL_A=1\n"[..])
         );
         assert_eq!(link.named("nothing.txt").unwrap(), None);
+    }
+
+    #[test]
+    fn a_trace_and_a_dump_the_pc_verified_are_removed_and_one_still_written_stays() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("lane-remove");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let (trace, dump, live) = (
+            logs.join("pool-7.bmpt"),
+            logs.join("present_1200.ppm"),
+            logs.join("pool-8.bmpt"),
+        );
+        std::fs::write(&trace, data(21, (2 << 20) + 9)).unwrap();
+        // A dump is small: it goes by the lane all the same, and is checked by hash.
+        std::fs::write(&dump, data(22, 70_000)).unwrap();
+        std::fs::write(logs.join("baremetal.log"), b"a line\n").unwrap();
+        let (whole, whole_dump) = (
+            std::fs::read(&trace).unwrap(),
+            std::fs::read(&dump).unwrap(),
+        );
+        // "Before this launch": the two files above. The third is written after that time.
+        std::thread::sleep(Duration::from_millis(1100));
+        let started = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(&live, data(23, (1 << 20) + 1)).unwrap();
+        let mut link = pc.link();
+        let mut lane = Lane::default()
+            .with(4, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO)
+            .remove_verified(started);
+        lane_until_done(&mut link, &root, "1", &mut lane);
+        let stored = pc.stored.lock().unwrap().clone();
+        assert_eq!(stored["1/logs/pool-7.bmpt"], whole);
+        assert_eq!(stored["1/logs/present_1200.ppm"], whole_dump);
+        assert!(
+            stored.contains_key("1/logs/pool-7.bmpt.sha256")
+                && stored.contains_key("1/logs/present_1200.ppm.sha256")
+        );
+        assert!(
+            !trace.exists() && !dump.exists(),
+            "verified on the PC: removed here"
+        );
+        // Written in this launch: on the PC and verified, and still here.
+        assert!(stored.contains_key("1/logs/pool-8.bmpt.sha256"));
+        assert!(live.is_file());
+        assert!(logs.join("baremetal.log").is_file());
+        let notes = lane.notes();
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| n.contains("removed from the phone"))
+                .count(),
+            2,
+            "{notes:#?}"
+        );
+        // The records: the removed files' are gone, the kept file's says verified.
+        let verified = verified_uploads(&root);
+        assert_eq!(verified.len(), 1, "{verified:?}");
+        assert_eq!(verified["logs/pool-8.bmpt"], (1 << 20) + 1);
+        // The next launch (a later start time) removes it without sending it again.
+        let uploads = pc.uploads.lock().unwrap().len();
+        let mut lane = Lane::default()
+            .with(4, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO)
+            .remove_verified(std::time::SystemTime::now() + Duration::from_secs(5));
+        lane_until_done(&mut pc.link(), &root, "2", &mut lane);
+        assert!(!live.exists());
+        assert_eq!(
+            pc.uploads.lock().unwrap().len(),
+            uploads,
+            "nothing was sent again"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_the_pc_refused_by_its_hash_is_not_removed() {
+        let pc = pc(Vec::new(), 0);
+        // Every hash is refused: the PC's copy never matches.
+        pc.refuse_hashes.store(1000, SeqCst);
+        let root = folder("lane-keep");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let trace = logs.join("pool-9.bmpt");
+        std::fs::write(&trace, data(24, (1 << 20) + 3)).unwrap();
+        let mut lane = Lane::default()
+            .with(2, 256 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO)
+            .remove_verified(std::time::SystemTime::now() + Duration::from_secs(60));
+        let mut link = pc.link();
+        for _ in 0..6 {
+            let _ = link.push_big(&root, "b", "1", &mut lane);
+        }
+        assert!(trace.is_file(), "never verified: never removed");
+        assert!(verified_uploads(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_kept_list_gives_its_paths() {
+        let pc = pc(
+            vec![
+                ("cache/a.lib".into(), data(1, 10)),
+                ("translations/b1/ab/cd".into(), data(2, 10)),
+            ],
+            0,
+        );
+        let root = folder("kept-paths");
+        assert_eq!(kept_paths(&root), None);
+        let mut link = pc.link();
+        link.set_translations(Some("b1"));
+        link.pull(&root, 2, &mut Pulled::default(), &mut |_| {})
+            .unwrap();
+        let paths = kept_paths(&root).unwrap();
+        assert!(
+            paths.contains("cache/a.lib") && paths.contains("translations/b1/ab/cd"),
+            "{paths:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

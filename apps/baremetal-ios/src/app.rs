@@ -174,6 +174,7 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
             button("Boot", target, sel!(boot:)),
             button("Log", target, sel!(shareLog:)),
             button("Zip", target, sel!(shareZip:)),
+            button("Clean", target, sel!(clean:)),
         ]);
         // The PC's address on the private network; Return saves it and syncs.
         let server: *mut AnyObject = msg_send![class!(UITextField), new];
@@ -300,6 +301,7 @@ fn start_stage(stage: Stage) {
             let boot_next = match stage {
                 Stage::Launch => {
                     sync();
+                    storage_report();
                     launch_checks(layer)
                 }
                 Stage::Sync => {
@@ -531,7 +533,9 @@ fn start_uploader() {
 fn start_big_uploader(run: String) {
     let spawned = std::thread::Builder::new().name("uploader-big".into()).spawn(move || {
         baremetal_platform::thread::lower_priority();
-        let mut lane = crate::sync::Lane::default();
+        // A trace or dump the PC has whole and has checked by its hash is removed here, if no run
+        // of this launch can still be writing it: `logs/` no longer only grows.
+        let mut lane = crate::sync::Lane::default().remove_verified(std::time::SystemTime::now());
         let mut announced = false;
         loop {
             let mut pause = 15;
@@ -861,6 +865,155 @@ extern "C-unwind" fn key_press_action(_this: &AnyObject, _cmd: Sel, sender: *mut
     }
 }
 
+/// When 'Clean' last listed what it would remove (unix time): a second tap within
+/// [`CLEAN_CONFIRM_S`] removes it.
+static CLEAN_LISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const CLEAN_CONFIRM_S: u64 = 120;
+/// MetricKit reports kept on the phone whatever went to the PC: the newest this many.
+pub(crate) const KEEP_REPORTS: usize = 6;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What the app keeps on the phone, by kind, and the free space: a few lines in the log at every
+/// launch (`storage::report`).
+fn storage_report() {
+    let started = std::time::Instant::now();
+    let entries = crate::data::storage_entries();
+    for line in crate::storage::report(&entries, crate::data::free_bytes()) {
+        logln!("{line}");
+    }
+    logln!(
+        "storage: {} files looked at in {:.1} s; 'Clean' lists what of this is stale",
+        entries.len(),
+        started.elapsed().as_secs_f64()
+    );
+}
+
+/// 'Clean': the first tap lists what would be removed, with sizes; a second tap within two minutes
+/// removes it. Only stale data of ours (`storage::plan` says which, and what it never touches).
+/// Not while a title runs or a stage is under way: both write the folders this looks at.
+extern "C-unwind" fn clean_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    if BOOTED.load(Ordering::SeqCst) {
+        logln!(
+            "clean: a title was started in this process; close the app, open it again and tap 'Clean' before 'Boot'"
+        );
+        return;
+    }
+    if STARTED.swap(true, Ordering::SeqCst) {
+        logln!("(a stage is already running)");
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("clean".into()).spawn(|| {
+        clean();
+        STARTED.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        STARTED.store(false, Ordering::SeqCst);
+        logln!("clean: the thread could not be started");
+    }
+}
+
+fn clean() {
+    let docs = crate::data::documents();
+    let entries = crate::data::storage_entries();
+    let listed = crate::sync::kept_paths(&docs);
+    let (verified, pushed) = (
+        crate::sync::verified_uploads(&docs),
+        crate::sync::pushed_once(&docs),
+    );
+    let build = baremetal_gpu::shader_cache::build_folder();
+    let now = unix_now();
+    let (removals, notes) = crate::storage::plan(
+        &entries,
+        &crate::storage::Context {
+            build: &build,
+            listed: listed.as_ref(),
+            verified: &verified,
+            pushed: &pushed,
+            now,
+            keep_reports: KEEP_REPORTS,
+        },
+    );
+    let confirmed = now.saturating_sub(CLEAN_LISTED.load(Ordering::SeqCst)) <= CLEAN_CONFIRM_S;
+    if removals.is_empty() {
+        CLEAN_LISTED.store(0, Ordering::SeqCst);
+        logln!("clean: nothing stale to remove");
+        for note in &notes {
+            logln!("{note}");
+        }
+        return;
+    }
+    if !confirmed {
+        CLEAN_LISTED.store(now, Ordering::SeqCst);
+        logln!("clean: this would be removed (nothing is removed yet):");
+        for line in crate::storage::plan_lines(&removals) {
+            logln!("{line}");
+        }
+        for note in &notes {
+            logln!("{note}");
+        }
+        logln!(
+            "clean: never the packs and their overlays, the saves, the pipeline archive, the logs or the settings. Tap 'Clean' again within two minutes to remove what is listed."
+        );
+        return;
+    }
+    CLEAN_LISTED.store(0, Ordering::SeqCst);
+    crate::log::stage_begin("clean");
+    let (mut files, mut bytes, mut failed) = (0usize, 0u64, 0usize);
+    let mut by: std::collections::BTreeMap<&str, (usize, u64)> = std::collections::BTreeMap::new();
+    let mut folders = std::collections::BTreeSet::new();
+    for removal in &removals {
+        // Checked again here, at the last step before a file goes.
+        let Some(path) = crate::data::storage_path(&removal.path)
+            .filter(|_| !crate::storage::never(&removal.path))
+        else {
+            failed += 1;
+            continue;
+        };
+        if std::fs::remove_file(&path).is_ok() {
+            files += 1;
+            bytes += removal.bytes;
+            let slot = by.entry(removal.why).or_default();
+            slot.0 += 1;
+            slot.1 += removal.bytes;
+            if removal.path.starts_with("Documents/translations/") {
+                folders.extend(
+                    path.ancestors()
+                        .skip(1)
+                        .take(2)
+                        .map(std::path::Path::to_path_buf),
+                );
+            }
+        } else {
+            failed += 1;
+        }
+    }
+    // The folders the translations left empty, deepest first (a folder with a file in it stays).
+    for folder in folders.iter().rev() {
+        let _ = std::fs::remove_dir(folder);
+    }
+    for (why, (n, b)) in &by {
+        logln!("clean: removed {why}: {n} files, {} MB", b >> 20);
+    }
+    crate::log::stage_end(
+        "clean",
+        &format!(
+            "{files} files removed, {} MB freed{}",
+            bytes >> 20,
+            if failed > 0 {
+                format!("; {failed} could not be removed")
+            } else {
+                String::new()
+            }
+        ),
+    );
+    storage_report();
+}
+
 extern "C-unwind" fn share_zip_action(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
     match crate::data::report_zip() {
         Ok((path, files, bytes)) => {
@@ -950,6 +1103,7 @@ unsafe fn add_actions(class: &mut ClassBuilder) {
             sel!(shareZip:),
             share_zip_action as extern "C-unwind" fn(_, _, _),
         );
+        class.add_method(sel!(clean:), clean_action as extern "C-unwind" fn(_, _, _));
         class.add_method(
             sel!(keyPress:),
             key_press_action as extern "C-unwind" fn(_, _, _),

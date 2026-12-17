@@ -317,17 +317,71 @@ pub fn inventory() {
             logln!("data: {label}: absent");
         }
     }
+    if let Some(free) = free_bytes() {
+        logln!("data: {} GB free on the phone", free >> 30);
+    }
+}
+
+/// Bytes free on the phone for the app's files.
+pub fn free_bytes() -> Option<u64> {
+    let path = std::ffi::CString::new(documents().to_string_lossy().as_bytes()).ok()?;
+    let mut buf = [0u8; 4096];
     // SAFETY: `statfs` fills the buffer it is given; 4 KiB is larger than the structure.
-    unsafe {
-        let mut buf = [0u8; 4096];
-        if let Ok(path) = std::ffi::CString::new(documents().to_string_lossy().as_bytes()) {
-            if libc::statfs(path.as_ptr(), buf.as_mut_ptr().cast()) == 0 {
-                let block = u32::from_ne_bytes(buf[0..4].try_into().unwrap_or_default()) as u64;
-                let free = u64::from_ne_bytes(buf[24..32].try_into().unwrap_or_default());
-                logln!("data: {} GB free on the phone", (block * free) >> 30);
-            }
+    if unsafe { libc::statfs(path.as_ptr(), buf.as_mut_ptr().cast()) } != 0 {
+        return None;
+    }
+    let block = u32::from_ne_bytes(buf[0..4].try_into().unwrap_or_default()) as u64;
+    let free = u64::from_ne_bytes(buf[24..32].try_into().unwrap_or_default());
+    Some(block * free)
+}
+
+/// The folders the storage report and 'Clean' look at, each with the name its files go by in
+/// `storage.rs`: `Documents`, all of `Library/Caches`, and the temporary folder.
+fn storage_roots() -> Vec<(&'static str, PathBuf)> {
+    let mut roots = vec![("Documents", documents())];
+    if let Some(caches) = baremetal_core::sandbox::caches() {
+        roots.push(("Caches", caches));
+    }
+    roots.push(("tmp", std::env::temp_dir()));
+    roots
+}
+
+/// Every file under [`storage_roots`], for `storage::report` and `storage::plan`.
+pub fn storage_entries() -> Vec<crate::storage::Entry> {
+    let mut out = Vec::new();
+    for (name, root) in storage_roots() {
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        for file in files {
+            let (Ok(relative), Ok(meta)) = (file.strip_prefix(&root), std::fs::metadata(&file))
+            else {
+                continue;
+            };
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            out.push(crate::storage::Entry {
+                path: format!("{name}/{}", relative.to_string_lossy()),
+                bytes: meta.len(),
+                modified,
+            });
         }
     }
+    out
+}
+
+/// The file a path of [`storage_entries`] names.
+pub fn storage_path(entry: &str) -> Option<PathBuf> {
+    let (name, rest) = entry.split_once('/')?;
+    if rest.split('/').any(|part| part.is_empty() || part == "..") {
+        return None;
+    }
+    storage_roots()
+        .into_iter()
+        .find(|(root, _)| *root == name)
+        .map(|(_, dir)| dir.join(rest))
 }
 
 // ---- the report zip: logs and shader misses, for when no cable is at hand ----

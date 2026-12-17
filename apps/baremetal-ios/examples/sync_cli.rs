@@ -129,13 +129,22 @@ fn main() {
                 256 << 10,
                 std::time::Duration::from_secs(number("SYNC_LANE_SECONDS", 20)),
             );
+            // SYNC_LANE_REMOVE=1: as the app, a trace or dump the PC has verified is removed here
+            // (those last written before this moment).
+            if number("SYNC_LANE_REMOVE", 0) != 0 {
+                lane = lane.remove_verified(std::time::SystemTime::now());
+            }
             let started = std::time::Instant::now();
             let mut total = 0u64;
             // A length goes only once it has stood 2 s: a call that sends nothing waits that long
             // once before the lane counts as done.
             let mut idle = 0;
             for call in 1..=number("SYNC_LANE_CALLS", 1000) {
-                match link.push_big(root, &args[4], &args[5], &mut lane) {
+                let pushed = link.push_big(root, &args[4], &args[5], &mut lane);
+                for note in lane.notes() {
+                    println!("{note}");
+                }
+                match pushed {
                     Ok((_, 0)) => {
                         idle += 1;
                         if idle >= 2 {
