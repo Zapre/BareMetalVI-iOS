@@ -99,6 +99,7 @@ says so and starts nothing by itself. Each stage also has a button.
 | **Boot** | `baremetal_hle::launch::start` with the app's `CAMetalLayer`, `Documents` as the data root, `Documents/game` as the title folder and the bundle's `Frameworks` as the lift folder; waits for the title and logs how it ended |
 | **Log** | the share sheet for `Documents/logs/baremetal.log` |
 | **Zip** | `Documents/logs/*`, `Documents/library-cache/missing/*` and the settings files in one zip, in the share sheet: the way back by hand when the link is down |
+| **Clean** | the first tap lists the stale data of the app with sizes, a second tap within two minutes removes it (`src/storage.rs` says what counts, and what is never touched: the packs and their overlays, saves, the pipeline archive, the logs, the settings). Not while a title or a stage runs |
 | **Up Down Left Right Enter Esc** | one live key each for the running title (`BAREMETAL_KEYS_FILE`), until controllers are wired |
 
 The text field under the buttons is the PC's address on the private network (default `port-pc`;
@@ -223,9 +224,15 @@ them from the PC, and the reader keeps them beside the pack (`<pack>.gpk.more`) 
   is tried again on a new connection. A PC that is away (its server restarted) is waited for 10 s
   at most; then it is given up on: reads fail at once for 10 s, and after that each read gets one
   connection attempt until the PC answers again.
-- Shader libraries hold at most half of the connections, so title reads never wait for all.
+- Shader libraries hold at most half of the connections, so title reads never wait for all. A
+  title read that finds every connection in use waits for one; it does not fail for that.
+- What a failed fetch says to the reader (`Fetcher::fetch`): `NotFound` when the PC answered and
+  has no such bytes (no such file, past its end): asking again will not help. Any other kind when
+  the link failed, or the PC runs with another key than the build's: asking again may.
 - Log: `miss fetched: <archive>, offset 0x..., N bytes, M ms` or `miss NOT fetched: ..., after
-  M ms: <why>`, one line each. The memory line on screen shows `misses fetched N` (and `NOT M`).
+  M ms: <why>`. A range that fails is logged at its first failure only; when it arrives later its
+  line ends `(after N failed tries)`. The memory line on screen shows `misses fetched N` (and
+  `NOT M`: the ranges that failed and have not arrived).
 - Test from the PC, with the phone's own client code:
   `cargo run -p baremetal-ios --example miss_cli -- <key file> <host> levels.rpf 0x1000 4096`
   (`MISS_CHECK=<original file>` compares the bytes; it prints a hash, never the bytes).

@@ -194,6 +194,11 @@ pub struct Pulled {
     pub per_connection: Vec<u64>,
 }
 
+/// How the error of a request the PC refused for its key begins: the PC as it runs now has another
+/// key than this build. Not the absence of what was asked for: a PC started with the right key
+/// answers the same request.
+pub const KEY_REFUSED: &str = "the PC refused the app's key";
+
 /// Why a range of an original file did not arrive.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RangeError {
@@ -223,7 +228,7 @@ fn convert_error(e: String) -> RangeError {
         "the PC answered 400" | "the PC answered 413" | "the PC answered 416" => {
             RangeError::Refused("the PC refused the request as malformed".into())
         }
-        _ if e.starts_with("the PC refused the app's key") => RangeError::Refused(e),
+        _ if e.starts_with(KEY_REFUSED) => RangeError::Refused(e),
         _ => RangeError::Link(e),
     }
 }
@@ -437,10 +442,9 @@ impl Link {
         match status {
             200 => {}
             401 => {
-                return Err(
-                    "the PC refused the app's key (this build and the server have different keys)"
-                        .into(),
-                );
+                return Err(format!(
+                    "{KEY_REFUSED} (this build and the server have different keys)"
+                ));
             }
             409 => return Err("stale".into()),
             other => return Err(format!("the PC answered {other}")),
@@ -593,7 +597,7 @@ impl Link {
                 "the PC answered 400" => RangeError::Refused(
                     "the PC refused the request (a length of 0 or above 8 MiB)".into(),
                 ),
-                _ if e.starts_with("the PC refused the app's key") => RangeError::Refused(e),
+                _ if e.starts_with(KEY_REFUSED) => RangeError::Refused(e),
                 _ => RangeError::Link(e),
             }),
         }

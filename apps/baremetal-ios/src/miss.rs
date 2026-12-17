@@ -552,7 +552,8 @@ impl Fetcher {
     /// title's folder, forward slashes ("levels.rpf", "pack/story000/story000.rpf").
     ///
     /// An error's kind says whether asking again can help: `NotFound` when the PC answered and
-    /// has no such bytes (no such file, past its end), any other kind when the link failed (the
+    /// has no such bytes (no such file, past its end), any other kind when the link failed or the
+    /// PC refused the app's key (a server started with another key: it may be started again) (the
     /// reader asks again for those, so a range's failure is logged and counted at its first, and
     /// its arrival after failures says how many there were).
     pub fn fetch(&self, archive: &str, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
@@ -597,6 +598,10 @@ impl Fetcher {
             }
             Err(e) => {
                 let (refused, e) = match e {
+                    // The PC as it runs now has another key: its state, not the bytes' absence.
+                    // A PC started with the right key answers the same read, so the reader may
+                    // ask again, as for the link.
+                    RangeError::Refused(e) if e.starts_with(crate::sync::KEY_REFUSED) => (false, e),
                     RangeError::Refused(e) => (true, e),
                     RangeError::Link(e) => (false, e),
                 };
@@ -630,6 +635,10 @@ impl Fetcher {
 
     fn library(&self, key: &str, record: &str, dxil: &[u8]) -> Result<Vec<u8>, ConvertError> {
         let unreached = |e| match e {
+            // The PC's key now, not this library's fault: asking again may work (as in `fetch`).
+            RangeError::Refused(e) if e.starts_with(crate::sync::KEY_REFUSED) => {
+                ConvertError::Unreached(e)
+            }
             RangeError::Refused(e) => ConvertError::Refused(e),
             RangeError::Link(e) => ConvertError::Unreached(e),
         };
@@ -1447,5 +1456,32 @@ mod tests {
             assert_eq!(a.join().unwrap().unwrap(), expected(1, 30));
             assert_eq!(b.join().unwrap().unwrap(), expected(2, 30));
         });
+    }
+
+    #[test]
+    fn a_key_the_pc_refuses_is_waited_for_like_the_link_not_taken_for_missing_bytes() {
+        let pc = pc();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        // A build with another key than the server's.
+        let other = Fetcher::new(
+            Link::new(&[8; 32], &pc.addr, &[]),
+            2,
+            Box::new(move |line| sink.lock().unwrap().push(line.to_owned())),
+        );
+        for _ in 0..2 {
+            let e = other.fetch("levels.rpf", 0, 16).unwrap_err();
+            assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+            assert!(e.to_string().starts_with(crate::sync::KEY_REFUSED), "{e}");
+        }
+        let said = lines.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains("the PC refused the app's key") && !said[0].contains("no such bytes"),
+            "{said:#?}"
+        );
+        // The right key against the same PC: the same read arrives.
+        let (right, _) = fetcher(&pc.addr, 2);
+        assert_eq!(right.fetch("levels.rpf", 0, 16).unwrap(), expected(0, 16));
     }
 }
