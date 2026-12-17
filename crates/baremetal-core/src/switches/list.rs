@@ -41,8 +41,8 @@ super::switches! {
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     STREAM_RELIEF: String = "off", Host, Experimental, Value,
         "<s>[,<MiB>]: a frame standing <s> s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512";
-    STRIPE_WATCH: Enum = "on on iOS, else off", Host, Diagnostic, Value,
-        "Reads command pages and job rings for {x,1,1} words; logs the page's history and the GPU's writes; 0 or off: none";
+    STRIPE_WATCH: Enum = "off", Host, Diagnostic, Value,
+        "on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     THREAD_CLASSES: Enum = "on on iOS, else off", Host, Experimental, Value,

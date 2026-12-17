@@ -42,16 +42,14 @@ const LINES_PER_MINUTE: u32 = 20;
 /// A title page, as the physical-page views count them.
 const PAGE: usize = 0x1_0000;
 
-/// `BAREMETAL_STRIPE_WATCH`: `on`/`1` or `off`/`0`; unset or empty is on on iOS, off elsewhere.
-pub fn parse(raw: Option<&str>, ios: bool) -> Result<bool, String> {
+/// `BAREMETAL_STRIPE_WATCH`: `on`/`1` or `off`/`0`; unset or empty is off. It was on on iOS while the stripes
+/// were hunted (12 to 17 Dec 2026): its thread reads the command pages every 10 ms, 3 to 18 % of a core for as
+/// long as the title runs, which a build meant to play does not pay unasked.
+pub fn parse(raw: Option<&str>) -> Result<bool, String> {
     match raw.map(str::trim) {
-        None | Some("") => Ok(ios),
+        None | Some("") | Some("off" | "0") => Ok(false),
         Some("on" | "1") => Ok(true),
-        Some("off" | "0") => Ok(false),
-        Some(other) => Err(format!(
-            "BAREMETAL_STRIPE_WATCH={other}: expected on or off; {}",
-            if ios { "on" } else { "off" }
-        )),
+        Some(other) => Err(format!("BAREMETAL_STRIPE_WATCH={other}: expected on or off; off")),
     }
 }
 
@@ -280,7 +278,7 @@ pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let raw = baremetal_core::switches::STRIPE_WATCH.var().ok();
-        let on = parse(raw.as_deref(), cfg!(target_os = "ios")).unwrap_or_else(|why| {
+        let on = parse(raw.as_deref()).unwrap_or_else(|why| {
             tracing::warn!("{why}");
             false
         });
@@ -555,13 +553,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_on_on_a_phone_unless_turned_off() {
-        assert_eq!(parse(None, true), Ok(true));
-        assert_eq!(parse(Some(" "), false), Ok(false));
-        assert_eq!(parse(Some("off"), true), Ok(false));
-        assert_eq!(parse(Some("0"), true), Ok(false));
-        assert_eq!(parse(Some("on"), false), Ok(true));
-        assert!(parse(Some("yes"), true).is_err());
+    fn the_switch_is_off_unless_asked_for() {
+        assert_eq!(parse(None), Ok(false));
+        assert_eq!(parse(Some(" ")), Ok(false));
+        assert_eq!(parse(Some("off")), Ok(false));
+        assert_eq!(parse(Some("0")), Ok(false));
+        assert_eq!(parse(Some("on")), Ok(true));
+        assert_eq!(parse(Some(" 1 ")), Ok(true));
+        assert!(parse(Some("yes")).is_err());
     }
 
     #[test]
