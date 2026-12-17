@@ -17,14 +17,32 @@
 //!    goes, and the buffer with the last reference Metal keeps; one an entry came to name meanwhile
 //!    waits again.
 //!
-//! The host never writes an entry here. It gave such entries the null view (a shader that takes an
-//! entry at a heap index it computes read zeros), then (e71659d1) mirrored them again over the runs
-//! there were: on the phone a pass names the allocations it may reach as it is encoded, and work
-//! committed before that rewrite which read the entry then followed a buffer it had not named (a
-//! GPU address fault, build 202612162237, right after a round that wrote 1,566 entries). What the
-//! title's own entries keep alive stays (`release_views`).
+//! The host writes no entry under work in flight. It gave such entries the null view (a shader that
+//! takes an entry at a heap index it computes read zeros), then (e71659d1) mirrored them again over
+//! the runs there were: on the phone a pass names the allocations it may reach as it is encoded, and
+//! work committed before that rewrite which read the entry then followed a buffer it had not named
+//! (a GPU address fault, build 202612162237, right after a round that wrote 1,566 entries). What the
+//! title's own entries keep alive stays (`release_views`), unless `BAREMETAL_POOL_RELEASE_REWRITE`
+//! is on: then, in a round of step 2 that finds every command buffer made so far finished, the
+//! entries that name waiting buffers are mirrored again over the runs there are now, a bounded
+//! number a round ([`NativeHost::mirror_named_again`]). A round runs at the start of a submission,
+//! on the thread that makes and commits every command buffer, so with all of them finished nothing
+//! encoded can read the old entry, and the passes encoded from here on name the new runs.
 use super::super::live::Idle;
 use super::*;
+
+/// Most entries one round of step 2 mirrors again: the round runs at the start of a submission.
+const REWRITE_BATCH: usize = 2048;
+
+/// From this many bytes held for this long with work in flight at every look, a round would wait
+/// for the GPU first (`release_views::Rewrite::WaitFirst`; counted, not done yet).
+const REWRITE_WAIT: (u64, std::time::Duration) = (512 << 20, std::time::Duration::from_secs(5));
+
+#[cfg(test)]
+thread_local! {
+    /// What each round of step 2 that had buffers decided: whether no work was in flight, and so.
+    pub(super) static REWRITE_LOOKS: RefCell<Vec<(bool, crate::native::release_views::Rewrite)>> = const { RefCell::new(Vec::new()) };
+}
 
 /// A gone run's buffer, and its pool.
 pub(super) struct Held<Buf> {
@@ -54,6 +72,11 @@ pub(super) struct GoneRuns<Buf> {
     pub tally: crate::native::release_views::Tally,
     /// The frame gone runs' view pairs were last looked at from a submission.
     pairs_at: u64,
+    /// `BAREMETAL_POOL_RELEASE_REWRITE`: step 2 mirrors again the entries that name waiting
+    /// buffers, where no work is in flight.
+    rewrite: bool,
+    /// Since when a rewrite has found work in flight at every look.
+    rewrite_since: Option<std::time::Instant>,
 }
 
 impl<Buf> GoneRuns<Buf> {
@@ -68,7 +91,30 @@ impl<Buf> GoneRuns<Buf> {
             nulled: Default::default(),
             tally: Default::default(),
             pairs_at: u64::MAX,
+            rewrite: false,
+            rewrite_since: None,
         }
+    }
+
+    /// With `rewrite` (`BAREMETAL_POOL_RELEASE_REWRITE`), and the switch itself on.
+    pub fn rewriting(mut self, rewrite: bool) -> Self {
+        self.rewrite = rewrite && self.on;
+        self
+    }
+
+    /// What a round of step 2 with `held` bytes of buffers entries name does about those entries
+    /// at `now` (`release_views::rewrite_when`); `idle`: all work made so far finished.
+    pub fn rewrite(&mut self, idle: bool, held: u64, now: std::time::Instant) -> crate::native::release_views::Rewrite {
+        use crate::native::release_views::{rewrite_when, Rewrite};
+        if !self.rewrite {
+            return Rewrite::Later;
+        }
+        let since = *self.rewrite_since.get_or_insert(now);
+        let what = rewrite_when(idle, held, now.saturating_duration_since(since), REWRITE_WAIT);
+        if what == Rewrite::Now {
+            self.rewrite_since = None;
+        }
+        what
     }
 
     /// A run of pool `pool` went, and with it the host's handle `buf` on its buffer: held for
@@ -179,7 +225,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The steps of [`GoneRuns`], at the start of a submission (`execute`): nothing to do, and
     /// one look, with the switch off.
     pub(super) fn release_gone_runs(&self) {
-        let frame = crate::frame::current();
+        self.release_gone_runs_at(crate::frame::current());
+    }
+
+    /// [`Self::release_gone_runs`] in frame `frame`.
+    pub(super) fn release_gone_runs_at(&self, frame: u64) {
         // Gone runs' view pairs go here too, once a frame, and not only when a page table is made
         // (`free_idle_pairs`): while the title loads no shader looks pages up, no table is made,
         // and the pairs held their runs' buffers through the whole climb, with this switch or
@@ -228,11 +278,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heaps.iter().any(|heap| self.backend.entries_naming(&heap.heap, bufs).into_iter().any(|i| i < heap.count))
         };
         let bufs: Vec<Rc<B::Buffer>> = ready.iter().map(|h| h.buf.clone()).collect();
-        let (go, wait) = if names(&bufs) {
+        let (mut go, mut wait) = if names(&bufs) {
             crate::native::release_views::split_named(ready, |h| names(std::slice::from_ref(&h.buf)))
         } else {
             (ready, Vec::new())
         };
+        // `BAREMETAL_POOL_RELEASE_REWRITE`: with nothing in flight, the entries that name the
+        // waiting buffers are mirrored again, and the buffers no entry names after that go on.
+        let (mut kept, mut failed) = (0, 0);
+        let held: u64 = wait.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
+        let idle = self.backend.work_mark().is_some_and(|m| self.backend.work_done(m));
+        let rewrite = if wait.is_empty() {
+            crate::native::release_views::Rewrite::Later
+        } else {
+            self.gone_runs.borrow_mut().rewrite(idle, held, std::time::Instant::now())
+        };
+        #[cfg(test)]
+        REWRITE_LOOKS.with(|l| l.borrow_mut().push((idle, rewrite)));
+        match rewrite {
+            crate::native::release_views::Rewrite::Now => {
+                let named: Vec<Rc<B::Buffer>> = wait.iter().map(|h| h.buf.clone()).collect();
+                let (mirrored, wrote_none, runs) = self.mirror_named_again(&named, REWRITE_BATCH);
+                (kept, failed) = (runs, wrote_none);
+                let (free, still) = crate::native::release_views::split_named(wait, |h| names(std::slice::from_ref(&h.buf)));
+                self.gone_runs.borrow_mut().tally.rewrote(mirrored, free.len());
+                go.extend(free);
+                wait = still;
+            }
+            crate::native::release_views::Rewrite::WaitFirst => self.gone_runs.borrow_mut().tally.would_wait(),
+            crate::native::release_views::Rewrite::Later => {}
+        }
         let freed: u64 = go.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
         let stuck: u64 = wait.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
         let (buffers, waiting) = (go.len(), wait.len());
@@ -245,7 +320,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.forget_gone(&gone);
             self.gone_runs.borrow_mut().nulled(go, frame, self.backend.work_mark());
         }
-        let (kept, failed) = (0, 0);
         let (line, warning) = {
             let mut g = self.gone_runs.borrow_mut();
             let now = std::time::Instant::now();
@@ -279,6 +353,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heaps.extend(self.contract.borrow().heap.clone());
         heaps.retain(|h| h.count != 0);
         heaps
+    }
+
+    /// Entry `index` of `heap` is mirrored again at its next check: its stamp, a put-off attempt
+    /// and its table's clean mark go.
+    fn unstamp(&self, heap: &NativeHeap<B>, index: usize) {
+        heap.mirrored.borrow_mut().remove(&index);
+        heap.pending_mirror.borrow_mut().remove(&index);
+        self.clean_tables.invalidate(heap.start, index, index + 1);
+    }
+
+    /// Mirrors again, over the runs there are now, up to `most` of the title's entries that name
+    /// `bufs` (gone runs' buffers): the caller found no work in flight. What could hand the
+    /// buffers out again forgets them first, so each view is resolved anew (a run is made for it
+    /// where none holds it). Returns the entries mirrored, those whose mirror wrote no view (they
+    /// still name the buffer, which then waits on), and the bytes of runs made for them.
+    fn mirror_named_again(&self, bufs: &[Rc<B::Buffer>], most: usize) -> (usize, usize, u64) {
+        self.forget_gone(bufs);
+        let runs_bytes = || self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
+        let before = runs_bytes();
+        let (mut mirrored, mut failed) = (0, 0);
+        for heap in self.gone_heaps() {
+            let left = most - mirrored;
+            if left == 0 {
+                break;
+            }
+            let found: Vec<usize> =
+                self.backend.entries_naming(&heap.heap, bufs).into_iter().filter(|&i| i < heap.count).take(left).collect();
+            let step = Self::step(heap.kind);
+            for &index in &found {
+                self.unstamp(&heap, index);
+                // The title's record as it is now; a failure leaves the entry naming the buffer.
+                failed += usize::from(!matches!(self.mirror(heap.start + index as u64 * step), Ok(true)));
+            }
+            if !found.is_empty() {
+                self.backend.flush_heap(&heap.heap);
+            }
+            mirrored += found.len();
+        }
+        (mirrored, failed, runs_bytes().saturating_sub(before))
     }
 
     /// Nothing hands `bufs` out to an entry or a command again: the mirror snapshots, the kept

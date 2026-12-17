@@ -33,6 +33,8 @@ pub(in crate::native) struct Recording {
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
     uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    /// The buffer (its address) each entry names, by heap and index (`entries_naming`).
+    named: RefCell<HashMap<(usize, usize), usize>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -232,7 +234,15 @@ impl ResourceBackend for Recording {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (p as usize, n));
         self.replace_slot_buf(h, i, b.release.clone());
+        self.named.borrow_mut().insert((h as *const Heap as usize, i), b as *const RecordedBuffer as usize);
         self.detail(h, i, EntryDetail::Buffer(None));
+    }
+    fn entries_naming(&self, h: &Heap, buffers: &[Rc<RecordedBuffer>]) -> Vec<usize> {
+        let (heap, ids) = (h as *const Heap as usize, buffers.iter().map(|b| Rc::as_ptr(b) as usize).collect::<Vec<_>>());
+        let mut found: Vec<usize> =
+            self.named.borrow().iter().filter(|(at, b)| at.0 == heap && ids.contains(b)).map(|(at, _)| at.1).collect();
+        found.sort_unstable();
+        found
     }
     fn buffer_words(&self, _: &RecordedBuffer, p: *const u8, n: u32) -> Option<[u64; 3]> {
         Some([p as u64, 0, u64::from(n)])
@@ -265,6 +275,7 @@ impl ResourceBackend for Recording {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, 0));
         self.replace_slot_buf(h, i, None);
+        self.named.borrow_mut().remove(&(h as *const Heap as usize, i));
         self.detail(h, i, EntryDetail::Clear);
     }
     fn flush_heap(&self, h: &Heap) {
@@ -1652,6 +1663,75 @@ fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
     }
     assert!(mirrored > 300, "{mirrored} views mirrored again");
     assert!(visits * 4 < walk, "the index tested {visits} views, a full walk {walk}");
+}
+
+/// `BAREMETAL_POOL_RELEASE_REWRITE`: an entry of the title's that names a gone run's buffer is
+/// mirrored again, over the runs there are now, only in a round that finds no work in flight; the
+/// buffer then goes. With work in flight the host writes no entry (build 202612162237 did, and
+/// work committed before the rewrite followed a buffer its pass had not named), and the buffer
+/// waits. Without the switch it waits whatever the GPU does, as before.
+#[test]
+fn an_entry_naming_a_gone_run_is_mirrored_again_only_with_no_work_in_flight() {
+    use crate::native::release_views::Rewrite;
+    const MIB: usize = 1 << 20;
+    for rewriting in [true, false] {
+        let mut h = NativeHost::new(Recording::default());
+        h.window = 4 * MIB;
+        *h.gone_runs.borrow_mut() = gone_runs::GoneRuns::new(true).rewriting(rewriting);
+        gone_runs::REWRITE_LOOKS.with(|l| l.borrow_mut().clear());
+        // Work is tracked: mark 10 is the next command buffer's, and 5 of them have finished.
+        h.backend.work.set(Some((10, 5)));
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 16 * MIB, memory_entry: None };
+        h.memory.mapped(0x7000_0000, 16 * MIB, &pool, 0);
+        h.forget_released();
+        let records = [0u32; 64];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x7000_0100, 0x100));
+        assert!(h.mirror(start + 32).unwrap());
+        let (run, _) = h.resolve_pool_cached(0x7000_0100, 0x100).unwrap().unwrap();
+        assert_eq!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)), [1], "the entry names the run's buffer");
+
+        // The run goes as `follow_runs` lets one go: out of the map of buffers, held for the steps.
+        let key = h.windows.borrow().iter().find(|(_, b)| Rc::ptr_eq(b, &run)).map(|(k, _)| *k).expect("the run's buffer");
+        let gone = h.windows.borrow_mut().remove(&key).unwrap();
+        h.gone_runs.borrow_mut().hold(key.0, gone);
+        let writes = h.backend.writes.get();
+        let held = Rc::strong_count(&run);
+
+        // It waits its frames, then for the work made until then (mark 10).
+        for frame in 0..=2 {
+            h.release_gone_runs_at(frame);
+        }
+        // That work finishes while later work (below mark 20) is in flight: the round finds the
+        // buffer named and writes nothing.
+        h.backend.work.set(Some((20, 10)));
+        h.release_gone_runs_at(3);
+        assert_eq!(h.backend.writes.get(), writes, "no entry is written under work in flight");
+        assert_eq!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)), [1]);
+        let looks = gone_runs::REWRITE_LOOKS.with(|l| l.borrow().clone());
+        assert_eq!(looks, [(false, Rewrite::Later)]);
+
+        // Everything made so far has finished by the round the buffer comes up in again.
+        h.backend.work.set(Some((20, 20)));
+        for frame in 4..=8 {
+            h.release_gone_runs_at(frame);
+        }
+        let looks = gone_runs::REWRITE_LOOKS.with(|l| l.borrow().clone());
+        if rewriting {
+            assert_eq!(looks.last(), Some(&(true, Rewrite::Now)));
+            assert_eq!(h.backend.writes.get(), writes + 1, "the entry is mirrored again, once");
+            assert!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)).is_empty(), "over another buffer");
+            // The view still shows the same title memory.
+            assert_eq!(heap.heap.borrow()[&1].1, 0x100);
+            assert!(Rc::strong_count(&run) < held, "and the host has let the gone run's buffer go");
+        } else {
+            assert!(looks.iter().all(|l| l.1 == Rewrite::Later));
+            assert_eq!(h.backend.writes.get(), writes, "without the switch no entry is ever written");
+            assert_eq!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)), [1]);
+            assert_eq!(Rc::strong_count(&run), held, "and the buffer an entry names stays");
+        }
+    }
 }
 
 /// A replaced span buffer is let go once the work submitted before it was replaced has finished,

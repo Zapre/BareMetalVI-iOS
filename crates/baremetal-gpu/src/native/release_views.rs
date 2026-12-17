@@ -11,6 +11,35 @@ pub(super) fn split_named<T>(items: Vec<T>, still_named: impl Fn(&T) -> bool) ->
     items.into_iter().partition(|t| !still_named(t))
 }
 
+/// When entries that name buffers release holds may be mirrored again over the runs there are now
+/// (the safe form of e71659d1's step 2): only where no committed work can read them. On the phone a
+/// pass makes resident the allocations its entries name as it is encoded, so work in flight that
+/// read a rewritten entry would follow a buffer it never named (build 202612162237's address
+/// fault).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rewrite {
+    /// All work submitted so far has finished: rewrite now, before this submission is prepared.
+    Now,
+    /// Work is in flight: not now.
+    Later,
+    /// Work has been in flight at every look for `held_for` while release holds much: wait here, at
+    /// the start of a submission, for the GPU to finish what it has, then rewrite.
+    WaitFirst,
+}
+
+/// The rule, at the start of a submission: `idle`, all work submitted so far has finished; `held`,
+/// the bytes release holds for entries that name them; `held_for`, how long rewrites have waited;
+/// past `most` bytes held for `patience`, the GPU is waited for once.
+pub(crate) fn rewrite_when(idle: bool, held: u64, held_for: std::time::Duration, (most, patience): (u64, std::time::Duration)) -> Rewrite {
+    if idle {
+        Rewrite::Now
+    } else if held >= most && held_for >= patience {
+        Rewrite::WaitFirst
+    } else {
+        Rewrite::Later
+    }
+}
+
 /// What release let go of, and what the entries it mirrored again keep, in bytes since launch; and
 /// when that was last said.
 #[derive(Default)]
@@ -23,6 +52,9 @@ pub(super) struct Tally {
     stuck: (usize, u64, usize),
     stuck_rounds: u64,
     warned: Option<std::time::Instant>,
+    /// `BAREMETAL_POOL_RELEASE_REWRITE`, since launch: the entries mirrored again with no work in
+    /// flight, the buffers that freed, and the rounds that would have waited for the GPU first.
+    pub rewrites: (u64, u64, u64),
 }
 
 impl Tally {
@@ -30,6 +62,17 @@ impl Tally {
     pub fn note(&mut self, freed: u64, kept: u64) {
         self.freed += freed;
         self.kept += kept;
+    }
+
+    /// A round mirrored `entries` entries again and `buffers` buffers no entry names any more go on.
+    pub fn rewrote(&mut self, entries: usize, buffers: usize) {
+        self.rewrites.0 += entries as u64;
+        self.rewrites.1 += buffers as u64;
+    }
+
+    /// A round found work in flight for long enough, with enough held, to wait for the GPU first.
+    pub fn would_wait(&mut self) {
+        self.rewrites.2 += 1;
     }
 
     /// A round of step 2 where `n` buffers of `bytes` an entry still named wait anew, and `failed`
@@ -68,8 +111,12 @@ impl Tally {
         }
         self.said = Some((now, self.freed, self.kept, metal));
         let mib = |b: u64| b >> 20;
+        let rewrites = match self.rewrites {
+            (0, 0, 0) => String::new(),
+            (entries, buffers, waits) => format!("; {entries} entries mirrored again with no work in flight freed {buffers} buffers, {waits} rounds found work in flight too long"),
+        };
         Some(format!(
-            "release: freed {} MiB, Metal let go of {} MiB, kept by views {} MiB (in all freed {} MiB, kept by views {} MiB)",
+            "release: freed {} MiB, Metal let go of {} MiB, kept by views {} MiB (in all freed {} MiB, kept by views {} MiB{rewrites})",
             mib(self.freed - freed),
             mib(metal.saturating_sub(gone)),
             mib(self.kept - kept),
@@ -114,6 +161,20 @@ mod tests {
         assert!(!records.contains(&Some(7)), "by the records alone 7 would go");
         let (go, wait) = split_named(vec![7u32, 8], |b| table_names(&table, b));
         assert_eq!((go, wait), (vec![8], vec![7]));
+    }
+
+    /// Entries are written again only where no committed work can read them: at once when the GPU has
+    /// finished all it was given; with work always in flight, only after waiting for it, and only once
+    /// enough is held for long enough.
+    #[test]
+    fn entries_are_rewritten_only_with_no_work_in_flight() {
+        use std::time::Duration;
+        let limit = (512 << 20, Duration::from_secs(5));
+        assert_eq!(rewrite_when(true, 0, Duration::ZERO, limit), Rewrite::Now);
+        assert_eq!(rewrite_when(true, 4 << 30, Duration::from_secs(60), limit), Rewrite::Now);
+        assert_eq!(rewrite_when(false, 4 << 30, Duration::from_secs(1), limit), Rewrite::Later, "not yet waited long");
+        assert_eq!(rewrite_when(false, 100 << 20, Duration::from_secs(60), limit), Rewrite::Later, "too little held to stall for");
+        assert_eq!(rewrite_when(false, 4 << 30, Duration::from_secs(6), limit), Rewrite::WaitFirst);
     }
 
     /// A buffer an entry names waits round after round, whatever else goes, and goes in the first
