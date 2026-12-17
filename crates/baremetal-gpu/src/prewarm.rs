@@ -21,57 +21,8 @@ const WRITE_EVERY: usize = 64;
 
 pub(crate) use baremetal_platform::thread::pool_size;
 
-/// How long a frame may run, from its first new host pipeline, before pipelines whose shaders
-/// are not translated yet are put off ([`FrameBudget`]): well under the title's 30 s watchdog.
-pub(crate) const FIRST_BIND_BUDGET: Duration = Duration::from_secs(10);
-
-/// When the current frame made its first new host pipeline. Wall time, not time spent making
-/// pipelines: the frame's thread also translates inline elsewhere (rectangle lists, extra
-/// parameters, thread counts), and the watchdog counts all of it.
-pub(crate) struct FrameBudget {
-    frame: u64,
-    started: Option<Instant>,
-    /// [`FrameBudget::spend`] was called for this frame: none of its budget is left, whatever
-    /// time has passed, and a compile crashed Metal's compiler to take it.
-    crashed: bool,
-}
-
-impl FrameBudget {
-    pub(crate) const fn new() -> Self {
-        FrameBudget { frame: 0, started: None, crashed: false }
-    }
-
-    /// What frame `frame`, making a new pipeline at `now`, has left of `budget` since its first
-    /// (zero: spent).
-    pub(crate) fn left(&mut self, frame: u64, now: Instant, budget: Duration) -> Duration {
-        if frame != self.frame || self.started.is_none() {
-            *self = FrameBudget { frame, started: Some(now), crashed: false };
-        }
-        if self.crashed {
-            return Duration::ZERO;
-        }
-        self.started.map_or(budget, |t| budget.saturating_sub(now.saturating_duration_since(t)))
-    }
-
-    /// Spends what frame `frame` has left of its budget: [`Self::left`] is zero for it from `now`
-    /// on, and the next frame starts with the full budget again, as one that never spends. A
-    /// compile that crashed Metal's compiler spends its frame: the frame's other new pipelines
-    /// are put off rather than each paying a crash of its own (issue #181).
-    pub(crate) fn spend(&mut self, frame: u64, now: Instant) {
-        if frame != self.frame || self.started.is_none() {
-            *self = FrameBudget { frame, started: Some(now), crashed: false };
-        }
-        self.crashed = true;
-    }
-
-    /// Whether a compile that crashed Metal's compiler spent this frame, rather than the frame
-    /// running out of time. The compiler service may be down for the rest of such a frame, so it
-    /// gets no new pipeline at all; a frame merely past its time still gets the short wait a
-    /// pipeline the archive holds takes. False for the next frame.
-    pub(crate) fn spent_by_crash(&self) -> bool {
-        self.crashed
-    }
-}
+/// A frame's budget for new pipelines, kept with the switch that sets its length.
+pub(crate) use crate::native::draw_wait::FrameBudget;
 
 /// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
 #[cfg(target_vendor = "apple")]

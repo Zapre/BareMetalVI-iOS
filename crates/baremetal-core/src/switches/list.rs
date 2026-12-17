@@ -490,6 +490,8 @@ super::switches! {
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     COMPUTE_WAIT_S: Int = "120 on iOS, else off", Gpu, Experimental, Value,
         "Seconds a compute pipeline may hold its frame to be made, so its dispatch is not dropped; 0 = the frame's budget";
+    DRAW_WAIT_S: Int = "10", Gpu, Experimental, Value,
+        "Seconds a frame may hold for its draws' new pipelines before the rest are put off and their draws dropped; 1 to 120";
     COMPUTE_WARM: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: on iOS, compute pipelines earlier runs bound are no longer made in the background at boot";
     COMPILE_THREADS: Int = "3 on iOS, else the performance cores but two", Metal, Experimental, Value,

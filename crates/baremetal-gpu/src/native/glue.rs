@@ -3296,7 +3296,7 @@ fn defer_translations<'a>(shaders: impl IntoIterator<Item = &'a Arc<crate::pipel
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
 fn frame_left() -> std::time::Duration {
-    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), crate::prewarm::FIRST_BIND_BUDGET)
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), super::draw_wait::budget())
 }
 
 /// [`frame_left`] for tests, which read it to see whether a compile spent its frame.

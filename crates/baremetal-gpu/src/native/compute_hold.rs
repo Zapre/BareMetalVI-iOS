@@ -1,7 +1,7 @@
 //! `BAREMETAL_COMPUTE_WAIT_S`: a compute dispatch is not dropped because its pipeline is not
 //! ready.
 //!
-//! A frame has a budget for new pipelines (`prewarm::FIRST_BIND_BUDGET`); past it, a pipeline
+//! A frame has a budget for new pipelines (`draw_wait::FIRST_BIND_BUDGET`); past it, a pipeline
 //! whose shaders are not translated, whose library the PC is still converting or which Metal is
 //! still compiling is put off, and the work that uses it is dropped for that frame. For a draw
 //! that is pixels missing from one frame. A dispatch writes what later work reads: lists, counts,
