@@ -207,6 +207,16 @@ Boot is tapped, the app becomes the packed-data reader's miss source (`src/miss.
 them from the PC, and the reader keeps them beside the pack (`<pack>.gpk.more`) and lists the miss
 (`bootpack/gpk-misses.txt`, uploaded with the logs).
 
+A link that fails mid-run does not fail a read (it ended build 0947 on mobile data). The read
+stays pending and the reader asks for the same bytes again after a pause of 1 s doubling to 15 s,
+without limit, until they arrive; a fetch that arrives makes the other waiting reads ask at once,
+and so does the PC answering again after it was away (`miss::on_back`, `gpk::ask_again`). Ranges
+over 1 MiB are asked for in steps of 1 MiB, each kept in `<pack>.gpk.more` as it arrives, so a
+long read is never started over. A read fails only with no source at all (the PC was not there
+when Boot was tapped) or when the PC answers that it has no such bytes. While reads wait, the
+second status line begins `waiting for the PC: N reads, M s`, in red, and the log has a warning
+when the first read begins to wait, one a minute, and one when none waits any more.
+
 - PC: start the server with `--originals DIR`, the folder of the title's original files
   (`serve.cmd` does). `GET /v1/range?a=<archive>&o=<offset>&n=<length>` answers with those bytes
   over the same key and encryption as everything else. It only reads, and only inside DIR: a name
@@ -214,7 +224,7 @@ them from the PC, and the reader keeps them beside the pack (`<pack>.gpk.more`) 
   outside DIR (a link or junction). Every request is a line of `<uploads>\miss-requests.log`
   (time, phone, archive, offset, length, outcome): the PC has the list even if the phone dies.
 - App: `miss source: the PC answers (N ms); ...` before the title starts, or `miss source: none,
-  ...` and a miss fails as before. Four connections are opened ahead and kept warm, at most eight
+  ...` and a miss fails (there is nobody to ask again). Four connections are opened ahead and kept warm, at most eight
   are used (`BAREMETAL_MISS_CONNECTIONS`), so a small miss is one round trip; a read above 64 KiB
   travels in pieces side by side.
 - Time limits (the title's own watchdog is 30 s): a fetch may take 10 s plus a second per 100 KB,

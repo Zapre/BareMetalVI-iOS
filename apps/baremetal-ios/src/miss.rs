@@ -101,13 +101,30 @@ impl Drop for Waiting {
     }
 }
 
-fn note_answer(answered: bool) {
+/// Notes whether the PC answered. Returns whether it is back: it answered now and had not before.
+fn note_answer(answered: bool) -> bool {
     let mut away = AWAY.lock().unwrap_or_else(|e| e.into_inner());
     match (answered, away.is_some()) {
-        (true, true) => *away = None,
-        (false, false) => *away = Some(Instant::now()),
-        _ => {}
+        (true, true) => {
+            *away = None;
+            true
+        }
+        (false, false) => {
+            *away = Some(Instant::now());
+            false
+        }
+        _ => false,
     }
+}
+
+/// Called when the PC answers after it had not ([`on_back`]).
+static BACK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `hook` is called each time the PC answers again after it had been away, once the fetcher takes
+/// requests again: the app gives the reader's `gpk::ask_again`, so reads that wait for the PC ask
+/// at that moment and not at the end of their pauses (up to 15 s). Set once.
+pub fn on_back(hook: fn()) {
+    let _ = BACK.set(hook);
 }
 
 /// What is wrong with the link to the PC right now, in a few words for the screen; `None` while
@@ -396,11 +413,11 @@ impl Fetcher {
     /// Returns a connection after use. Only one whose request was answered as asked is kept.
     fn give(&self, mut conn: Conn, ended: Ended<'_>) {
         // For the screen: whether the PC is there.
-        match ended {
+        let back = match ended {
             Ended::Fine | Ended::Refused => note_answer(true),
             Ended::Broken(why) if why.starts_with(NO_ANSWER) => note_answer(false),
-            Ended::Broken(_) => {}
-        }
+            Ended::Broken(_) => false,
+        };
         let mut pool = self.pool();
         pool.out = pool.out.saturating_sub(1);
         if conn.lane == Lane::Shader {
@@ -420,6 +437,11 @@ impl Fetcher {
         drop(pool);
         // All who wait: a connection freed by a read may be one shader work cannot take.
         self.free.notify_all();
+        // The PC is back, and requests are taken again (`pool.down` was cleared above): the
+        // reads that wait for it need not sit out their pauses.
+        if back && let Some(hook) = BACK.get() {
+            hook();
+        }
     }
 
     /// One request on a connection of the pool, asked again on a failed link while the budget
@@ -781,6 +803,8 @@ impl Fetcher {
 /// Makes the link to the PC the packed-data reader's miss source and the Metal backend's source
 /// of shader libraries, if the PC answers now. Called before the title starts. Without a PC both
 /// are left as they are: a read the pack lacks fails, a shader without a library is refused.
+/// With it, a read whose fetch fails for the link does not fail: the reader asks again until it
+/// arrives (`gpk`: only `NotFound` from [`Fetcher::fetch`] fails a read).
 #[cfg(target_os = "ios")]
 pub fn register() {
     use baremetal_hle::modules::gpk;
@@ -856,6 +880,9 @@ pub fn register() {
             })
     }));
     gpk::set_miss_source(Box::new(Source(fetcher)));
+    // When the PC answers again after it was away (the keep-warm thread finds out within
+    // seconds), the reads that wait for it ask at once.
+    on_back(gpk::ask_again);
     SOURCE.store(2, Ordering::Relaxed);
 }
 
@@ -1483,5 +1510,30 @@ mod tests {
         // The right key against the same PC: the same read arrives.
         let (right, _) = fetcher(&pc.addr, 2);
         assert_eq!(right.fetch("levels.rpf", 0, 16).unwrap(), expected(0, 16));
+    }
+
+    static BACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn the_hook_is_called_when_the_pc_answers_again_after_it_was_away() {
+        on_back(|| {
+            BACK_CALLS.fetch_add(1, Ordering::SeqCst);
+        });
+        // Counted from here: the app has one record of the PC being away, which other tests'
+        // fetchers share, so the call may come from one of theirs answering after this one failed.
+        let before = BACK_CALLS.load(Ordering::SeqCst);
+        // Nobody listens, a read fails; then the PC is there and a read arrives.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (fetcher, _) = fetcher(&addr.to_string(), 2);
+        let fetcher = fetcher
+            .with_patience(Duration::from_millis(300))
+            .with_down(Duration::from_millis(300));
+        assert!(fetcher.fetch("levels.rpf", 3, 20).is_err());
+        let _pc = pc_on(TcpListener::bind(addr).unwrap());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(fetcher.fetch("levels.rpf", 3, 20).unwrap(), expected(3, 20));
+        assert!(BACK_CALLS.load(Ordering::SeqCst) > before);
     }
 }
