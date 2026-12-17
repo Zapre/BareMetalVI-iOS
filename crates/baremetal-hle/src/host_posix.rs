@@ -753,6 +753,7 @@ pub(crate) fn current_thread_object() -> Arc<ThreadObject> {
                 running: true,
                 port: Some(native::threadctl::ThreadPort::current()),
                 exit_code: STILL_ACTIVE,
+                stopped_pc: None,
             }),
             tid: std::sync::atomic::AtomicU32::new(id),
             start: 0,
@@ -771,6 +772,8 @@ struct ThreadState {
     running: bool,
     port: Option<native::threadctl::ThreadPort>,
     exit_code: u32,
+    /// Where Mach stopped the thread for `SuspendThread` (its host pc), said when it is resumed.
+    stopped_pc: Option<u64>,
 }
 
 static HANDLES: LazyLock<std::sync::RwLock<HashMap<usize, Object>>> = LazyLock::new(Default::default);
@@ -1211,6 +1214,7 @@ pub extern "system" fn CreateThread(
             running: false,
             port: None,
             exit_code: STILL_ACTIVE,
+            stopped_pc: None,
         }),
         tid: std::sync::atomic::AtomicU32::new(0),
         start,
@@ -1331,14 +1335,48 @@ pub extern "system" fn SuspendThread(handle: *mut c_void) -> u32 {
     };
     let mut state = lock(&t.state);
     let previous = state.suspend_count;
+    // Said before the thread is stopped: a thread stopped in host code may hold the log's lock.
+    suspend_said("SuspendThread", handle, &t, previous, state.running, None);
     state.suspend_count += 1;
     if previous == 0
         && state.running
         && let Some(port) = &state.port
     {
         suspend_port(port);
+        state.stopped_pc = port.host_pc();
     }
     previous
+}
+
+/// `SuspendThread` and `ResumeThread` of a thread that runs, in the log (the first 32, then each time the count
+/// doubles): who asked, and at the resume where Mach had stopped the thread. [`suspend_port`] cannot ask for the
+/// title's `rip` (`ThreadPort::rip` has none to give), so it stops the thread wherever it is: in host code it may
+/// hold a host lock, and whoever suspended it then waits for that lock for as long as the thread stays stopped.
+fn suspend_said(what: &str, handle: *mut c_void, t: &ThreadObject, count: u32, running: bool, stopped: Option<u64>) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() {
+        return;
+    }
+    let was = match stopped {
+        None => String::new(),
+        Some(pc) if baremetal_rt::image_of_pc(pc).is_some() => "; Mach had stopped it in title code".to_string(),
+        Some(pc) => format!("; Mach had stopped it in HOST code (host pc {pc:#x}): it may have held a host lock meanwhile"),
+    };
+    tracing::warn!(
+        "{what}({handle:p}): thread id {} (routine {}), suspend count {count} before the call, {}{was}; called from {} (said {n})",
+        t.tid.load(Ordering::Relaxed),
+        thread_routine(t),
+        if running { "running" } else { "not started yet" },
+        crate::modules::command_pages::callers(),
+    );
+}
+
+/// The title's own routine of a thread, as `image+<rva>`: its threads all start at one trampoline whose
+/// parameter block holds the routine first.
+pub(crate) fn thread_routine(t: &ThreadObject) -> String {
+    let routine = native::read_word(t.param).filter(|&r| seh::unwind::image_base_of(r).is_some()).unwrap_or(t.start);
+    seh::fault_stack::location(routine)
 }
 
 pub extern "system" fn ResumeThread(handle: *mut c_void) -> u32 {
@@ -1348,6 +1386,7 @@ pub extern "system" fn ResumeThread(handle: *mut c_void) -> u32 {
     };
     let mut state = lock(&t.state);
     let previous = state.suspend_count;
+    let mut resumed = None;
     if previous > 0 {
         state.suspend_count -= 1;
         if state.suspend_count == 0 {
@@ -1355,8 +1394,14 @@ pub extern "system" fn ResumeThread(handle: *mut c_void) -> u32 {
                 t.gate.set();
             } else if let Some(port) = &state.port {
                 port.resume();
+                resumed = Some(state.stopped_pc.take());
             }
         }
+    }
+    // A thread created suspended is resumed once to start it (every title thread): not said. A running one's
+    // resume is, after it runs again.
+    if let Some(stopped) = resumed {
+        suspend_said("ResumeThread", handle, &t, previous, true, stopped);
     }
     previous
 }

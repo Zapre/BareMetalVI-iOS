@@ -1001,18 +1001,46 @@ pub extern "system" fn GetThreadGroupAffinity(_thread: *mut c_void, out: *mut u8
 }
 
 pub extern "system" fn SetThreadGroupAffinity(
-    _thread: *mut c_void,
-    _affinity: *const u8,
+    thread: *mut c_void,
+    affinity: *const u8,
     previous: *mut u8,
 ) -> i32 {
+    if !affinity.is_null() {
+        // SAFETY: the title's GROUP_AFFINITY: Mask u64, Group u16.
+        let (mask, group) = unsafe { (affinity.cast::<u64>().read_unaligned(), affinity.add(8).cast::<u16>().read_unaligned()) };
+        affinity_said("SetThreadGroupAffinity", thread, mask, group);
+    }
     if !previous.is_null() {
-        GetThreadGroupAffinity(_thread, previous);
+        GetThreadGroupAffinity(thread, previous);
     }
     1
 }
 
-pub extern "system" fn SetThreadAffinityMask(_thread: *mut c_void, _mask: usize) -> usize {
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    affinity_said("SetThreadAffinityMask", thread, mask as u64, 0);
     usize::MAX >> (64 - cpus().min(64))
+}
+
+/// The processors a title thread asks to run on, in the log (the first 128 calls, then each time the count
+/// doubles). The host has no thread affinity to give (iOS and macOS on Apple silicon have none), so the mask is
+/// dropped: a title that puts one thread on each core, or two on one core so that they never run at once, runs
+/// here on whatever cores the system picks, more threads than cores. The log says what the title's layout is.
+fn affinity_said(what: &str, thread: *mut c_void, mask: u64, group: u16) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 128 && !n.is_power_of_two() {
+        return;
+    }
+    let who = match super::thread_of(thread) {
+        Some(t) => format!("thread id {} (routine {})", t.tid.load(Ordering::Relaxed), super::thread_routine(&t)),
+        None if thread as isize == -2 => format!("the calling thread (id {})", baremetal_platform::thread::current_id()),
+        None => "no thread of ours".to_string(),
+    };
+    tracing::info!(
+        "{what}({thread:p}): {who} asks for processors {mask:#x} ({} of them) in group {group}; dropped: the host has {} and cannot pin a thread (said {n})",
+        mask.count_ones(),
+        cpus(),
+    );
 }
 
 pub extern "system" fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) {
