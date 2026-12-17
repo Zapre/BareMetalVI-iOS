@@ -61,6 +61,7 @@ fn main() {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
             keep_reports: 6,
+            pid: std::process::id(),
         },
     );
     for line in plan_lines(&removals).into_iter().chain(notes) {

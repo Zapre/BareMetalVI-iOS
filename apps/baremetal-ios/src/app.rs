@@ -936,6 +936,7 @@ fn clean() {
             pushed: &pushed,
             now,
             keep_reports: KEEP_REPORTS,
+            pid: std::process::id(),
         },
     );
     let confirmed = now.saturating_sub(CLEAN_LISTED.load(Ordering::SeqCst)) <= CLEAN_CONFIRM_S;

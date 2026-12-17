@@ -13,7 +13,16 @@
 //!   libraries here: a PC that serves a part of its cache lists few, and the rest are still read;
 //! - traces and dumps in `logs/` that are on the PC and verified there by their hash, and MetricKit
 //!   reports that went to the PC, but for the newest few;
-//! - leftovers: partial downloads nothing will finish, temporary files, the report zip.
+//! - leftovers: partial downloads nothing will finish, temporary files, the report zip, and what
+//!   a process that is gone left in `tmp/` (`baremetal-pool-<pid>-<n>.bin`, `baremetal-tmp-<pid>-<n>`,
+//!   `baremetal-metal-<pid>-<n>.metallib`: each is unlinked or removed by its process, so one is
+//!   there only if that process died in between).
+//!
+//! What a walk cannot see: while a title runs with `BAREMETAL_POOL_BACKING=file`, its page pools
+//! are unlinked files in `tmp/` that hold up to some 7.7 GB of the phone's space under no name.
+//! The report is taken at launch and after 'Clean', when no title runs, so it is not in the figures
+//! and not in the free space either; a figure read in the phone's Settings while the app is open
+//! (or suspended) does include it.
 //!
 //! Never: the packs and their overlays (`.gpk.add`, `.gpk.more`, the miss list), the title's saves,
 //! anything under `Caches/` (the Metal pipeline archive and the phone's own translations), the logs
@@ -48,6 +57,8 @@ pub struct Context<'a> {
     pub now: u64,
     /// MetricKit reports kept whatever their state: the newest this many.
     pub keep_reports: usize,
+    /// This process: its own temporary files stay.
+    pub pid: u32,
 }
 
 /// A file 'Clean' removes, and why (the reasons group the listing).
@@ -66,6 +77,7 @@ pub const WHY_REPORT: &str = "MetricKit reports already on the PC";
 pub const WHY_PARTIAL: &str = "partial downloads nothing will finish";
 pub const WHY_TEMP: &str = "temporary files";
 pub const WHY_ZIP: &str = "the report zip";
+pub const WHY_DEAD: &str = "temporary files an earlier run left";
 
 /// The PC's list must name at least this share of the libraries here for the others to count as
 /// stale (percent).
@@ -88,6 +100,24 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The process a temporary file of the runtime is of: `tmp/baremetal-pool-<pid>-<n>.bin` (a page
+/// pool's backing file), `tmp/baremetal-tmp-<pid>-<n>` (the title's `tmpfile()`),
+/// `tmp/baremetal-metal-<pid>-<n>.metallib` (a library on its way into Metal).
+fn temp_owner(path: &str) -> Option<u32> {
+    let file = path.strip_prefix("tmp/")?;
+    if file.contains('/') {
+        return None;
+    }
+    let rest = ["baremetal-pool-", "baremetal-tmp-", "baremetal-metal-"]
+        .iter()
+        .find_map(|prefix| file.strip_prefix(prefix))?;
+    let (pid, n) = rest.split_once('-')?;
+    if n.is_empty() {
+        return None;
+    }
+    pid.parse().ok()
+}
+
 /// A pool trace or a present dump, by its name in `logs/`.
 pub fn is_trace_or_dump(name: &str) -> bool {
     let file = file_name(name);
@@ -103,8 +133,9 @@ fn is_report(path: &str) -> bool {
 /// Whether `path` is something 'Clean' never removes, whatever [`plan`]'s rules say.
 pub fn never(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("Documents/") else {
-        // Caches: the pipeline archive and the phone's own translations. tmp: only the zip.
-        return path != "tmp/baremetal-report.zip";
+        // Caches: the pipeline archive and the phone's own translations. tmp: only the zip and
+        // the runtime's own temporary files (`plan` leaves this process's alone).
+        return !(path == "tmp/baremetal-report.zip" || temp_owner(path).is_some());
     };
     let file = file_name(rest);
     // The packs, their overlays and the miss list: only the sync's own partial downloads go.
@@ -198,6 +229,10 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
     for e in entries {
         let why = if e.path == "tmp/baremetal-report.zip" {
             Some(WHY_ZIP)
+        } else if let Some(owner) = temp_owner(&e.path) {
+            // Its process unlinks or removes it: one that is here and not ours was left by a
+            // process that died in between.
+            (owner != ctx.pid).then_some(WHY_DEAD)
         } else if let Some(rest) = documents(e) {
             let file = file_name(&rest);
             if file.ends_with(".part") || file.ends_with(".part.chunks") {
@@ -300,17 +335,22 @@ fn kind(path: &str) -> (u8, String) {
                 ),
             );
         };
-        let mut parts = ours.split('/');
-        return match (parts.next(), parts.next()) {
-            (Some("cache"), Some("metal")) => (
+        // `cache/native-shaders/`: `metal/` (libraries and the pipeline archive, shared by the
+        // builds), `<build16>/translated`, `linked/<build>`, containers.
+        let parts: Vec<&str> = ours.split('/').collect();
+        let folders = &parts[..parts.len().saturating_sub(1)];
+        return if folders.contains(&"metal") {
+            (
                 40,
                 "Caches: Metal libraries and the pipeline archive".into(),
-            ),
-            (Some("cache"), Some(b)) if is_build_folder(b) => (
+            )
+        } else if let Some(b) = folders.iter().find(|f| is_build_folder(f)) {
+            (
                 41,
                 format!("Caches: this phone's own translations, build {b}"),
-            ),
-            _ => (42, "Caches: other of ours".into()),
+            )
+        } else {
+            (42, "Caches: other of ours".into())
         };
     }
     if path.starts_with("tmp/") {
@@ -357,8 +397,16 @@ fn kind(path: &str) -> (u8, String) {
             (33, "logs: the logs and the rest".into())
         };
     }
-    if rest.starts_with("baremetal/") {
-        return (15, "the title's saves and data (baremetal)".into());
+    if let Some(inner) = rest.strip_prefix("baremetal/") {
+        // `data/<title id>/temp`: the title's T: drive, where its crash reporter writes.
+        return if inner.split('/').nth(2) == Some("temp") && inner.starts_with("data/") {
+            (
+                16,
+                "the title's temp drive (its crash logs and dumps)".into(),
+            )
+        } else {
+            (15, "the title's saves and data (baremetal)".into())
+        };
     }
     let known = rest.starts_with(".sync-")
         || rest.starts_with(".checked-")
@@ -467,6 +515,7 @@ mod tests {
                     pushed: &self.pushed,
                     now: NOW,
                     keep_reports: 2,
+                    pid: 4242,
                 },
             )
         }
@@ -649,6 +698,14 @@ mod tests {
             e("Documents/.sync-manifest.123.tmp", 60, 7200),
             e("tmp/baremetal-report.zip", 5000, 10),
             e("tmp/pool-backing-1", 9000, 99999),
+            // What processes that are gone left, and this process's own (4242).
+            e("tmp/baremetal-pool-311-0.bin", 0, 99999),
+            e("tmp/baremetal-tmp-311-4", 100, 99999),
+            e("tmp/baremetal-metal-977-12.metallib", 30000, 99999),
+            e("tmp/baremetal-pool-4242-0.bin", 0, 5),
+            e("tmp/baremetal-metal-4242-3.metallib", 30000, 1),
+            e("tmp/baremetal-pool-x-0.bin", 1, 99999),
+            e("tmp/sub/baremetal-tmp-311-4", 1, 99999),
         ];
         assert_eq!(
             removed(&set(&listed).plan(&entries)),
@@ -657,7 +714,10 @@ mod tests {
                 ("Documents/bootpack/old.rpf.gpk.part", WHY_PARTIAL),
                 ("Documents/bootpack/old.rpf.gpk.part.chunks", WHY_PARTIAL),
                 ("Documents/library-cache/0000.1234-5.tmp", WHY_TEMP),
+                ("tmp/baremetal-metal-977-12.metallib", WHY_DEAD),
+                ("tmp/baremetal-pool-311-0.bin", WHY_DEAD),
                 ("tmp/baremetal-report.zip", WHY_ZIP),
+                ("tmp/baremetal-tmp-311-4", WHY_DEAD),
             ]
         );
         // Without a list a partial download goes only when it is days old.
@@ -701,10 +761,11 @@ mod tests {
             "Documents/autoboot",
             "Documents/library-cache/PREBUILT",
             "Documents/library-cache/missing/a.dxil",
-            "Caches/baremetal/cache/metal/pipelines.archive",
-            "Caches/baremetal/cache/metal/x.tmp",
-            &format!("Caches/baremetal/cache/{BUILD}/translated/aa"),
-            &format!("Caches/baremetal/cache/{OLD_BUILD}/translated/aa"),
+            "Caches/baremetal/cache/native-shaders/metal/pipelines.archive",
+            "Caches/baremetal/cache/native-shaders/metal/x.tmp",
+            &format!("Caches/baremetal/cache/native-shaders/{BUILD}/translated/aa"),
+            &format!("Caches/baremetal/cache/native-shaders/{OLD_BUILD}/translated/aa"),
+            "Documents/baremetal/data/7952987A/temp/crash.log",
             "Caches/com.example.app/com.apple.metal/functions.data",
             "tmp/anything-else",
         ];
@@ -794,9 +855,28 @@ mod tests {
             e("Documents/baremetal.env", 18030, 1),
             e("Documents/storypack.zip", 16500 << 20, 1),
             e("Documents/stuff/a", 5 << 20, 1),
-            e("Caches/baremetal/cache/metal/archive", 700 << 20, 1),
             e(
-                &format!("Caches/baremetal/cache/{BUILD}/translated/aa"),
+                "Caches/baremetal/cache/native-shaders/metal/archive",
+                700 << 20,
+                1,
+            ),
+            e(
+                "Caches/baremetal/cache/native-shaders/first-binds.txt",
+                40 << 20,
+                1,
+            ),
+            e(
+                "Documents/baremetal/data/7952987A/temp/crash.dmp",
+                60 << 20,
+                1,
+            ),
+            e(
+                "Documents/baremetal/data/7952987A/storage/save.bin",
+                2 << 20,
+                1,
+            ),
+            e(
+                &format!("Caches/baremetal/cache/native-shaders/{BUILD}/translated/aa"),
                 200 << 20,
                 1,
             ),
@@ -826,6 +906,9 @@ mod tests {
             "storage: Caches: this phone's own translations, build {BUILD}: 200 MB in 1 files"
         ));
         has("storage: Caches: the system's: com.example.app: 300 MB in 1 files");
+        has("storage: Caches: other of ours: 40 MB in 1 files");
+        has("storage: the title's temp drive (its crash logs and dumps): 60 MB in 1 files");
+        has("storage: the title's saves and data (baremetal): 3.0 MB in 2 files");
         has("storage: settings and the sync's records: 0.0 MB in 1 files");
         has("storage: other: Documents/storypack.zip: 16500 MB in 1 files");
         has("storage: other: Documents/stuff: 5.0 MB in 1 files");
