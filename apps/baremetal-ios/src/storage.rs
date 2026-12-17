@@ -141,9 +141,11 @@ fn in_title_temp(path: &str) -> bool {
         && parts.next().is_some()
 }
 
-/// The files of the titles' temp drives but for each drive's newest crash log (`*.crash.log`):
-/// what 'Clean' removes there, and what the app removes at launch so the folder does not grow by
-/// a dump a crash.
+/// The files of the titles' temp drives but for each drive's newest crash log (`*.crash.log`) and
+/// the title's own cache (`telemetrycache.dat`, 2 MiB, there after every run and made again if it
+/// is gone: removing it at each launch would gain nothing): what 'Clean' removes there, and what
+/// the app removes at launch. That is the older crash logs (one of some kilobytes a crash) and the
+/// title's crash dump (one file of a fixed name, tens of megabytes, written over at each crash).
 pub fn title_temp_over_cap(entries: &[Entry]) -> Vec<String> {
     let drive = |path: &str| {
         path["Documents/baremetal/data/".len()..]
@@ -165,7 +167,9 @@ pub fn title_temp_over_cap(entries: &[Entry]) -> Vec<String> {
     entries
         .iter()
         .filter(|e| {
-            in_title_temp(&e.path) && newest.get(&drive(&e.path)).is_none_or(|n| n.path != e.path)
+            in_title_temp(&e.path)
+                && file_name(&e.path) != "telemetrycache.dat"
+                && newest.get(&drive(&e.path)).is_none_or(|n| n.path != e.path)
         })
         .map(|e| e.path.clone())
         .collect()
@@ -1007,8 +1011,13 @@ mod tests {
                 2700,
                 600,
             ), // the newest
-            e(&format!("{t}/game-20261217-094501-118.dmp"), 69 << 20, 600),
+            e(
+                &format!("{t}/00000000-0000-0000-0000-000000000000.dmp"),
+                69 << 20,
+                600,
+            ),
             e(&format!("{t}/sub/other.bin"), 10, 5),
+            e(&format!("{t}/telemetrycache.dat"), 2 << 20, 600), // the title's own cache: stays
             e(
                 "Documents/baremetal/data/7952987A/storage/save.bin",
                 500,
@@ -1024,8 +1033,8 @@ mod tests {
         ];
         let expected = [
             "Documents/baremetal/data/00000001/temp/a.dmp".to_owned(),
+            format!("{t}/00000000-0000-0000-0000-000000000000.dmp"),
             format!("{t}/game-20261216-224537-742.crash.log"),
-            format!("{t}/game-20261217-094501-118.dmp"),
             format!("{t}/sub/other.bin"),
         ];
         let mut over = title_temp_over_cap(&entries);
