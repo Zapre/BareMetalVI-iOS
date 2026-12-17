@@ -2925,7 +2925,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    #[cfg(all(test, target_vendor = "apple"))]
+    #[cfg(test)]
     pub(super) fn texture_watched(&self, key: usize) -> bool {
         watch(|w| w.entries.contains_key(&key))
     }
@@ -3016,7 +3016,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// A placed descriptor created by the title (`placement`), or an existing record copied
     /// to another heap slot. Only creation changes which placement owns overlapping memory.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(super) fn placed_view(
         &mut self,
         address: u64,
@@ -3053,7 +3053,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// (`CopyDescriptors`). A copy another placement covers that is still resident stays: the
     /// title uses the view, so both are live and the pair is exempt from now on. `false` (nothing
     /// done) for any other key. (One already given up is made again by [`Self::placed_view`].)
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(super) fn copied_while_covered(&mut self, key: usize) -> bool {
         if !self.covered_clear {
             return false;
@@ -4803,7 +4803,7 @@ impl CoveredHistory {
     }
 
     /// As [`Self::exempt`], for a copy already given up: every recent placement that cleared it.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     fn revived(&mut self, old: usize) {
         let pairs: Vec<(usize, usize)> = self.released.iter().filter(|p| p.1 == old).copied().collect();
         for (new, old) in pairs {
@@ -5232,8 +5232,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// or via the active per-frame cached set while `frame_names.in_flight` is set).
     #[inline]
     pub(super) fn is_named(&self, key: usize) -> bool {
+        #[cfg(target_vendor = "apple")]
+        if self.budget.frame_names.in_flight && self.budget.frame_names.keys.contains(&key) {
+            return true;
+        }
         self.budget.named.contains_key(&key)
-            || (self.budget.frame_names.in_flight && self.budget.frame_names.keys.contains(&key))
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only

@@ -42,8 +42,14 @@ static LINKED: OnceLock<Option<Cache>> = OnceLock::new();
 fn active_cache() -> Option<&'static Cache> {
     LINKED
         .get_or_init(|| {
-            let root = crate::shader_cache::first_binds_file()?.parent()?.join("linked");
-            open_under(&root, build())
+            // Beside the shader cache, which only an Apple host keeps.
+            #[cfg(target_vendor = "apple")]
+            {
+                let root = crate::shader_cache::first_binds_file()?.parent()?.join("linked");
+                open_under(&root, build())
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            None
         })
         .as_ref()
 }

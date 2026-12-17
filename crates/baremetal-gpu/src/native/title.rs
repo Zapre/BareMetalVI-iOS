@@ -397,6 +397,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) bake_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     #[cfg(target_vendor = "apple")]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
+    #[cfg(target_vendor = "apple")]
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
     #[cfg(target_vendor = "apple")]
     pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
@@ -606,6 +607,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             bake_scan_scratch: None,
             #[cfg(target_vendor = "apple")]
             held_scan_scratch: None,
+            #[cfg(target_vendor = "apple")]
             held_reval_scratch: Default::default(),
             #[cfg(target_vendor = "apple")]
             held_scanned: Default::default(),

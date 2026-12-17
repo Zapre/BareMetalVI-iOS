@@ -491,7 +491,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 mod tests {
     use crate::native::memory::{PoolInfo, PoolObserver};
     use super::mirror_tests::Recording;

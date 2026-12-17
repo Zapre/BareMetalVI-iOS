@@ -897,7 +897,7 @@ impl Nothing {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    #[cfg(all(test, target_vendor = "apple"))]
+    #[cfg(test)]
     pub(super) fn enable_descriptor_batch_for_test(&mut self) {
         self.descriptor_batch = descriptor_batch::Mode::On;
     }
@@ -1167,7 +1167,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The title texture the table bound at root `slot` shows at `entry` (debugging).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(crate) fn table_texture(&self, root: &[Option<Root<B>>], slot: usize, entry: usize) -> Option<usize> {
         let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
         if h.kind != HeapKind::Resource || at + entry >= h.count {
@@ -3328,7 +3328,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resources.borrow().contains_key(&key)
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(super) fn texture_at(&self, key: usize) -> Option<Rc<B::Texture>> {
         match self.resources.borrow().get(&key) {
             Some(Res::Texture(t)) => Some(t.clone()),
@@ -4307,7 +4307,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The textures dispatches prepared since the last call bound for unordered access, copy-back
     /// or not ([`Self::note_written`]).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(super) fn take_gpu_written(&self) -> Vec<usize> {
         self.note_written_epoch.set(self.note_written_epoch.get().wrapping_add(1).max(1));
         self.gpu_written.borrow_mut().drain().collect()
@@ -6118,7 +6118,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The textures the first 32 entries from each of `root`'s tables name as unordered-access
     /// views (for traces of work whose program is not known: a table may be shorter).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(super) fn table_uav_textures(&self, root: &[Option<Root<B>>]) -> Vec<usize> {
         let tables = root.iter().flatten().filter_map(|r| match r {
             Root::Table(h, at) if h.kind == HeapKind::Resource => Some((h, *at)),
@@ -6368,7 +6368,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// viewed as shader resources, and the textures viewed for unordered access. A table may be
     /// shorter, so a neighbour's views can be counted in; views of memory without a resource
     /// object are left out.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     #[allow(clippy::type_complexity)]
     pub(super) fn table_views(&self, root: &[Option<Root<B>>]) -> (Vec<(u64, u64)>, Vec<usize>, Vec<usize>) {
         use crate::descriptor::View;
@@ -8488,7 +8488,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
 

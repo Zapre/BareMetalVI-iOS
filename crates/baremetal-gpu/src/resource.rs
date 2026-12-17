@@ -995,7 +995,6 @@ enum ResourceRegistryMode {
     Verify,
 }
 
-#[cfg(target_vendor = "apple")]
 fn resource_registry_mode() -> ResourceRegistryMode {
     static MODE: std::sync::OnceLock<ResourceRegistryMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match baremetal_core::switches::RESOURCE_REGISTRY.var().as_deref() {
@@ -1031,7 +1030,6 @@ pub(crate) fn object_epoch() -> u64 {
     RESOURCE_OBJECT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
-#[cfg(target_vendor = "apple")]
 #[inline]
 fn is_resource_legacy(p: This) -> bool {
     let mut word = [0u8; 8];
@@ -1040,7 +1038,6 @@ fn is_resource_legacy(p: This) -> bool {
         && crate::object::is_table(usize::from_le_bytes(word), RESOURCE_FUNCTIONS.f.as_ptr())
 }
 
-#[cfg(any(target_vendor = "apple", test))]
 fn is_resource_in_mode(p: This, mode: ResourceRegistryMode) -> bool {
     if p.is_null() {
         return false;
@@ -1084,7 +1081,6 @@ fn is_resource_in_mode(p: This, mode: ResourceRegistryMode) -> bool {
 
 /// Whether `p` points at one of our resource objects: checked via the live registry when
 /// `BAREMETAL_RESOURCE_REGISTRY=1`, else by reading its method table without faulting.
-#[cfg(target_vendor = "apple")]
 pub(crate) fn is_resource(p: This) -> bool {
     is_resource_in_mode(p, resource_registry_mode())
 }
@@ -1675,12 +1671,12 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 };
 
 /// A 2D texture in the title memory at `address`, in the console layout `swizzle`.
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 pub(crate) fn test_texture_at(address: u64, size: (u64, u32), mips: u16, format: u32, swizzle: u32, flags: u32) -> This {
     test_texture_array_at(address, size, mips, 1, format, swizzle, flags)
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 pub(crate) fn test_texture_array_at(address: u64, (width, height): (u64, u32), mips: u16, layers: u16, format: u32, swizzle: u32, flags: u32) -> This {
     let desc = ResourceDesc {
         dimension: 3,
@@ -1716,7 +1712,7 @@ pub(crate) fn test_volume_at(address: u64, [width, height, depth]: [u32; 3], mip
     })
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 fn test_texture_desc_at(address: u64, desc: &ResourceDesc) -> This {
     test_texture_desc_at_layout(address, desc, 0)
 }
@@ -1740,7 +1736,7 @@ pub(crate) fn test_texture_at_layout(address: u64, (width, height): (u64, u32), 
     test_texture_desc_at_layout(address, &desc, layout)
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 fn test_texture_desc_at_layout(address: u64, desc: &ResourceDesc, layout: u32) -> This {
     let mut out = std::ptr::null();
     let hr = create_at_address(

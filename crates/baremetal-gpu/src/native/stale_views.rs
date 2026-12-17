@@ -493,7 +493,7 @@ mod tests {
         bytes.extend([7u8, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             bytes_text(&bytes, 2),
-            "1=0x3f800000 0.5=0x3f000000 | 4 dwords: sum 2181038087, 3 not 0",
+            "1=0x3f800000 0.5=0x3f000000 | 4 dwords: sum 2122317831, 3 not 0",
             "a histogram's total and how many bins hold anything"
         );
         let histogram: Vec<u8> = (0..256u32).flat_map(|i| u32::from(i >= 240).to_le_bytes()).collect();

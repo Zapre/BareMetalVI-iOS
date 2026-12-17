@@ -64,7 +64,10 @@ fn open(chunk: u64) {
     }
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let asked = baremetal_core::switches::POOL_TRACE.value();
+    #[cfg(target_vendor = "apple")]
     let path = super::present_dump::dump_dir(&format!("{asked}-{secs}.bmpt"));
+    #[cfg(not(target_vendor = "apple"))]
+    let path = std::path::PathBuf::from(format!("{asked}-{secs}.bmpt"));
     let stream_pool = baremetal_core::pool_runs::stream_pool().map(|s| s.pool as u64);
     let header = Header { page: super::regions::PAGE, chunk, sweep_frames: super::use_marks::SWEEP_FRAMES as u32, stream_pool };
     let made = path

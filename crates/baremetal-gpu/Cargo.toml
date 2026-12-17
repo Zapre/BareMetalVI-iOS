@@ -17,6 +17,10 @@ baremetal-formats.workspace = true
 baremetal-backend.workspace = true
 baremetal-pipeline.workspace = true
 baremetal-shader = { workspace = true, features = ["host"] }
+# The Metal implementation of the backend traits (the native host is generic over them) on Apple
+# targets; elsewhere only what of it is plain data (its traces' records), so that the crate and its
+# tests over a recording backend build on any host.
+baremetal-metal = { path = "../baremetal-metal" }
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -28,7 +32,5 @@ diagnostics = []
 [lints]
 workspace = true
 
-# The Metal implementation of the backend traits; the native host is generic over them.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-baremetal-metal = { path = "../baremetal-metal" }
 baremetal-platform.workspace = true

@@ -174,11 +174,29 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
         count(Metric::KernelReads, 1);
         kernel_read(at, out)
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(windows)]
+    {
+        windows_read(at, out)
+    }
+    #[cfg(not(any(target_vendor = "apple", windows)))]
     {
         let _ = (at, out);
         false
     }
+}
+
+/// [`safe_read`] on Windows, where the host's tests run over a recording backend: the kernel checks
+/// the source range (`ReadProcessMemory` of this process), nothing faults.
+#[cfg(windows)]
+fn windows_read(at: *const u8, out: &mut [u8]) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn ReadProcessMemory(process: *mut core::ffi::c_void, base: *const core::ffi::c_void, buffer: *mut core::ffi::c_void, size: usize, read: *mut usize) -> i32;
+    }
+    let mut read = 0usize;
+    // SAFETY: `out` is writable for its length; the kernel validates the source range.
+    unsafe { ReadProcessMemory(GetCurrentProcess(), at.cast(), out.as_mut_ptr().cast(), out.len(), &mut read) != 0 && read == out.len() }
 }
 
 /// [`safe_read`] by the kernel: `mach_vm_read_overwrite` checks the source range, nothing faults.

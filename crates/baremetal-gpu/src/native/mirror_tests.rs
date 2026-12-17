@@ -630,6 +630,7 @@ fn dense_table_workloads_benchmark() {
 /// `BAREMETAL_DENSE_ENTRIES`: a host with the dense state, the quick mirrors, the pool list and
 /// plain record loads against the reference host, over the same title records: after every
 /// step the same backend entries and writes, stamps, pending retries and per-entry notes.
+#[cfg(target_vendor = "apple")] // reads the heap's records where the kernel says its pages are readable
 #[test]
 fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
     use crate::descriptor::View;
@@ -814,6 +815,7 @@ fn overlapping_tables_in_a_preparation_match_whole_table_reads() {
 
 /// Descriptor reads for tables and traces go through the safe record read (#19): an entry past
 /// the heap's end, or in memory the title can no longer read, names no view and does not fault.
+#[cfg(unix)] // maps and protects pages with mmap and mprotect
 #[test]
 fn entry_views_past_the_heap_or_in_unreadable_memory_are_none() {
     use crate::descriptor::View;
@@ -851,6 +853,7 @@ fn entry_views_past_the_heap_or_in_unreadable_memory_are_none() {
 
 /// Plain record loads only while the heap's memory is known readable: asked of the kernel once
 /// a preparation for title memory, never after the title released the heap.
+#[cfg(unix)] // maps and protects pages with mmap and mprotect
 #[test]
 fn record_loads_follow_the_heaps_memory() {
     use super::super::list::Records;
@@ -961,6 +964,7 @@ fn written_views_are_the_same_with_plain_loads_and_kernel_reads() {
 
 /// An unreadable record leaves its entry compared with the zeros the check saw: once the page is
 /// readable again, with nothing written meanwhile, the next check is not taken for new bytes (#15).
+#[cfg(unix)] // maps and protects pages with mmap and mprotect
 #[test]
 fn the_check_after_an_unreadable_record_is_not_taken_for_new_bytes() {
     use super::super::descriptor_trace::{Why, capture};
@@ -1895,6 +1899,7 @@ fn view_addresses_never_dereference_native_resource_keys() {
 
 /// Exercise upstream's covered-placement and byte-budget ownership on the CPU. The heap
 /// protects a sampled copy until its entry is replaced; eviction drops the last host Rc.
+#[cfg(target_vendor = "apple")]
 #[test]
 fn covered_and_budget_eviction_drop_unshown_copies() {
     use crate::native::title::Title;
@@ -2082,6 +2087,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
 /// into the heap its shaders index): the view is in use, so its copy is made again, its entries
 /// show it again, and the placement that covered it never clears it again. (Left null, every
 /// material that samples such a view drew black: the walls' and the clothes' colour.)
+#[cfg(target_vendor = "apple")]
 #[test]
 fn covered_clear_makes_a_copy_again_when_the_title_copies_its_record() {
     let mut f = CoveredCopies::new();
@@ -3063,6 +3069,7 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
     crate::descriptor::forget(key);
 }
 
+#[cfg(target_vendor = "apple")] // reads the heap's records where the kernel says its pages are readable
 #[test]
 fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     use crate::descriptor::{View, record};
@@ -3106,6 +3113,7 @@ fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     crate::descriptor::forget(image);
 }
 
+#[cfg(target_vendor = "apple")] // reads the heap's records where the kernel says its pages are readable
 #[test]
 fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
     use crate::descriptor::{View, record};
@@ -3137,6 +3145,7 @@ fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
     assert_eq!(heap.heap.borrow()[&12].1, 16, "legacy words remain live");
 }
 
+#[cfg(target_vendor = "apple")] // reads the heap's records where the kernel says its pages are readable
 #[test]
 fn batch_sync_keeps_a_materialized_typed_slot_ordered() {
     use crate::descriptor::{View, record};
@@ -3413,6 +3422,7 @@ fn plain_root_updates_detect_the_only_shared_reference_case() {
     }
 }
 
+#[cfg(target_vendor = "apple")]
 #[test]
 fn cache_miss_reasons_distinguish_capacity_dependency_and_disabled_paths() {
     use mirror_cache::Miss;
@@ -4247,6 +4257,7 @@ fn releasing_an_own_buffer_clears_its_heap_entries_and_bypasses_mirror_cache() {
     }
 }
 
+#[cfg(target_vendor = "apple")]
 #[test]
 fn own_buffer_backing_memory_waits_for_in_flight_work_and_idle_heap_flush() {
     let h = NativeHost::new(Recording::default());
@@ -4321,6 +4332,7 @@ fn own_buffer_backing_memory_waits_for_in_flight_work_and_idle_heap_flush() {
     assert!(!has_live_own_wraps(), "all tracked wrap guards must be reclaimed");
 }
 
+#[cfg(target_vendor = "apple")]
 #[test]
 fn heap_memory_backing_multiple_placed_own_buffers_waits_for_every_wrap() {
     let h = NativeHost::new(Recording::default());
@@ -4437,6 +4449,7 @@ fn a_dispatch_notes_a_neighbour_view_its_shader_does_not_declare() {
     drop(slots);
 }
 
+#[cfg(target_vendor = "apple")] // reads the heap's records where the kernel says its pages are readable
 #[test]
 fn written_memo_matches_ordered_clone_keys_and_follows_clean_dependencies() {
     use crate::descriptor::{VIEW_LOCKS, View, record};
@@ -4585,6 +4598,7 @@ fn note_written_memo_command_benchmark() {
     black_box(slots);
 }
 
+#[cfg(target_vendor = "apple")] // reads the heap's records where the kernel says its pages are readable
 #[test]
 fn note_written_fast_skips_duplicate_clean_inserts_and_tracks_epoch() {
     use crate::descriptor::{View, record};

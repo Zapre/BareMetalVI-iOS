@@ -297,7 +297,6 @@ impl Written {
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of this process's memory, false if they cannot be read.
-#[cfg(target_vendor = "apple")]
 pub(crate) fn read_bytes(at: usize, out: &mut [u8]) -> bool {
     crate::native::safe_read(at as *const u8, out)
 }
