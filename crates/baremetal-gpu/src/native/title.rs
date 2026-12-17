@@ -454,6 +454,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
     /// memory-only textures still shown by descriptor heap entries once idle and retired.
     pub(super) cold_heap_evict: bool,
+    /// `BAREMETAL_TEXTURE_SHRINK_FAR_OVER=<percent>` (0: off): past this far over the budget, a
+    /// check shrinks shown textures without the usual idle wait (`textures/shrink.rs`).
+    pub(super) shrink_far_over: u64,
     /// Monotonic GPU submission epoch advanced on each executed piece, and the highest epoch whose
     /// in-flight work has completed across all queues.
     pub(super) gpu_epoch: u64,
@@ -642,6 +645,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed_named: 0,
             shrunk: Default::default(),
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            shrink_far_over: baremetal_core::switches::TEXTURE_SHRINK_FAR_OVER.var().ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: Default::default(),

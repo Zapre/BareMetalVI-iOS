@@ -5282,7 +5282,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let limit = self.budget_limit();
         let counted = self.budget_counted();
         let over = counted.saturating_sub(limit);
-        let check = limit > 0 && over > 0 && serial >= self.budget.next_check;
+        let (shrink_idle, due) = self.shrink_pace(COLD_HEAP_IDLE, limit, counted);
+        let check = limit > 0 && over > 0 && due;
         if over == 0 {
             self.restore_with_room();
         }
@@ -5308,7 +5309,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 // A shown texture's `used` moves only when a draw the scan sees or a submission's
                 // tables name it: the order in which shown textures are shrunk.
                 shown += t.host_bytes;
-                if self.shrinkable(key, COLD_HEAP_IDLE) {
+                if self.shrinkable(key, shrink_idle) {
                     shrinkable.push((key, t.host_bytes, t.used));
                 }
                 if self.cold_heap_evict
@@ -5577,6 +5578,6 @@ mod offlock_probe_tests;
 #[path = "textures_barrier_ownership_tests.rs"]
 mod barrier_ownership_tests;
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 #[path = "textures_shrink_tests.rs"]
 mod shrink_tests;

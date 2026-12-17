@@ -141,6 +141,7 @@ fn shrunk_textures_come_back_whole_when_the_budget_has_room() {
 /// The budget is for the copies it can give up or shrink: a render target's bytes do not count, so
 /// a budget the sampled copies fit leaves them alone however large the targets are.
 #[test]
+#[cfg_attr(not(target_vendor = "apple"), ignore = "its setup expects the target's copy to be larger than it is off Apple")]
 fn targets_and_depth_do_not_count_against_the_budget() {
     let (mut t, _mem) = shown_texture(1024, 11);
     let layout = Layout::new(&Desc {
@@ -180,4 +181,104 @@ fn targets_and_depth_do_not_count_against_the_budget() {
     assert_eq!(t.budget.fixed, t.textures[&2].host_bytes, "the target is what the budget cannot touch");
     assert!(!t.shrunk.contains(&1), "the sampled copy fits its budget: not shrunk");
     assert_eq!(t.textures[&1].dropped, 0);
+}
+
+/// `BAREMETAL_TEXTURE_SHRINK_FAR_OVER`: far over the budget, a shown texture no submission named
+/// for `FAR_IDLE` submissions becomes its mip tail at once, not after 128; its entry still shows a
+/// texture. Off, or only a little over, the 128-submission wait stands.
+#[test]
+fn far_over_the_budget_a_shown_texture_unnamed_lately_is_shrunk_without_the_long_wait() {
+    // Off: named 20 submissions ago, kept whole however far over.
+    let (mut t, _mem) = shown_texture(1024, 11);
+    t.set_texture_budget(1);
+    t.budget.serial = 200;
+    t.textures.get_mut(&1).unwrap().used = 181;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert!(!t.shrunk.contains(&1), "off: the 128-submission wait");
+    assert_eq!(t.textures[&1].dropped, 0);
+
+    // On, 50% over: the same texture is made again as its tail, and stays a texture for its views.
+    let (mut t, _mem) = shown_texture(1024, 11);
+    let whole = t.textures[&1].host_bytes;
+    t.shrink_far_over = 50;
+    t.set_texture_budget(1);
+    t.budget.serial = 200;
+    t.textures.get_mut(&1).unwrap().used = 181;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert!(t.shrunk.contains(&1), "far over: shrunk after 20 unnamed submissions");
+    assert_eq!(t.textures[&1].dropped, 2);
+    assert!(t.textures[&1].host_bytes * 15 < whole);
+    assert!(!t.host.is_evicted(1), "not given up");
+    let registered = t.host.texture_at(1).expect("still a texture for its views");
+    assert!(std::rc::Rc::ptr_eq(&registered, &t.textures[&1].texture), "its entry shows the tail, never nothing");
+
+    // On, but named within FAR_IDLE submissions: kept whole.
+    let (mut t, _mem) = shown_texture(1024, 11);
+    t.shrink_far_over = 50;
+    t.set_texture_budget(1);
+    t.budget.serial = 200;
+    t.textures.get_mut(&1).unwrap().used = 201 - (super::shrink::FAR_IDLE - 1);
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert!(!t.shrunk.contains(&1), "named in the last FAR_IDLE submissions");
+
+    // On, but only a third over a 50% mark: the long wait stands.
+    let (mut t, _mem) = shown_texture(1024, 11);
+    t.shrink_far_over = 50;
+    let whole = t.textures[&1].host_bytes;
+    t.set_texture_budget(whole / 4 * 3);
+    t.budget.serial = 200;
+    t.textures.get_mut(&1).unwrap().used = 181;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert!(!t.shrunk.contains(&1), "over, not far over");
+}
+
+/// Far over the budget, what a draw or the submission being made names is never shrunk early.
+#[test]
+fn far_over_the_budget_textures_a_draw_or_the_submission_names_stay_whole() {
+    let (mut t, _mem) = shown_texture(1024, 11);
+    t.shrink_far_over = 50;
+    t.heap_read.insert(1, t.sync_serial);
+    t.set_texture_budget(1);
+    t.budget.serial = 200;
+    t.textures.get_mut(&1).unwrap().used = 181;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert!(!t.shrunk.contains(&1), "a draw the scan saw read it lately");
+
+    let (mut t, _mem) = shown_texture(1024, 11);
+    t.shrink_far_over = 50;
+    t.budget.named.insert(1, 1);
+    t.set_texture_budget(1);
+    t.budget.serial = 200;
+    t.textures.get_mut(&1).unwrap().used = 181;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert!(!t.shrunk.contains(&1), "the submission being made names it");
+    assert_eq!(t.textures[&1].dropped, 0);
+}
+
+/// Far over the budget, checks come every `FAR_RECHECK` submissions, not every `RECHECK`.
+#[test]
+fn far_over_the_budget_checks_come_sooner() {
+    for (percent, due) in [(50, true), (0, false)] {
+        let (mut t, _mem) = shown_texture(1024, 11);
+        t.shrink_far_over = percent;
+        t.set_texture_budget(1);
+        t.budget.serial = 200;
+        t.budget.next_check = 0;
+        t.textures.get_mut(&1).unwrap().used = 200;
+        t.keep_to_budget();
+        assert!(!t.shrunk.contains(&1), "named a submission ago: kept at this check");
+        assert_eq!(t.budget.next_check, 201 + RECHECK);
+        // FAR_IDLE submissions later, unnamed meanwhile: a far check is due again, a usual one is not.
+        let later = 201 + super::shrink::FAR_IDLE.max(super::shrink::FAR_RECHECK);
+        t.budget.serial = later - 1;
+        t.keep_to_budget();
+        assert_eq!(t.shrunk.contains(&1), due, "{percent}% far mark");
+        assert_eq!(t.budget.next_check, if due { later + RECHECK } else { 201 + RECHECK }, "checked again only far over");
+    }
 }

@@ -121,11 +121,41 @@ fn wired_excess() -> u64 {
     0
 }
 
+/// guess: with `BAREMETAL_TEXTURE_SHRINK_FAR_OVER`, the submissions a shown texture goes unnamed
+/// before a check far over the budget shrinks it (a frame or two at the phone's pace, against 128
+/// otherwise), and the most submissions between such checks. Build 1534 went from 837 to 1,648
+/// MiB of these copies in 12 s at about 8 submissions a second, a new scene's materials, and iOS
+/// warned before 128 had passed; of the 4,687 the warning shrank, about 75 were named in 20 s.
+pub(super) const FAR_IDLE: u64 = 16;
+pub(super) const FAR_RECHECK: u64 = 8;
+
+/// Whether copies of `counted` bytes are more than `percent` over a budget of `limit` (0 for
+/// either: never).
+pub(super) fn far_over(limit: u64, counted: u64, percent: u64) -> bool {
+    percent != 0 && limit != 0 && u128::from(counted) * 100 > u128::from(limit).saturating_mul(100 + u128::from(percent))
+}
+
 /// What the budget did with shown textures since the last line: shrunk (count, bytes freed),
-/// made whole again, and given up whole with their entries cleared (count, bytes).
-static SHRINK_TRACE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// made whole again, given up whole with their entries cleared (count, bytes), and the checks
+/// made far over the budget (`BAREMETAL_TEXTURE_SHRINK_FAR_OVER`).
+static SHRINK_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// The idle submissions a check asks of a shown texture it shrinks, and whether a check over
+    /// the budget is due at this submission: far over it (`shrink_far_over`), [`FAR_IDLE`] and at
+    /// most every [`FAR_RECHECK`] submissions; else `idle` and every `RECHECK`.
+    pub(super) fn shrink_pace(&self, idle: u64, limit: u64, counted: u64) -> (u64, bool) {
+        let serial = self.budget.serial;
+        if !far_over(limit, counted, self.shrink_far_over) {
+            return (idle, serial >= self.budget.next_check);
+        }
+        let due = serial + (super::RECHECK - FAR_RECHECK) >= self.budget.next_check;
+        if due {
+            SHRINK_TRACE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        (idle.min(FAR_IDLE), due)
+    }
+
     /// The budget this check keeps to ([`effective_limit`]), for [`Self::budget_counted`].
     pub(super) fn budget_limit(&self) -> u64 {
         effective_limit(self.budget.limit, self.budget_counted(), wired_excess())
@@ -283,6 +313,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             restored = take(2),
             cleared = take(3),
             cleared_mib = take(4) >> 20,
+            far_checks = take(5),
             shrunk_now = self.shrunk.len(),
             live_mib = self.budget.live >> 20,
             limit_mib = self.budget_limit() >> 20,
@@ -305,6 +336,16 @@ mod tests {
         assert_eq!(tail_levels(9, 256), 0, "already a tail");
         assert_eq!(tail_levels(1, 4096), 0, "one level: nothing to leave off");
         assert_eq!(tail_levels(3, 4096), 2, "the last level stays");
+    }
+
+    #[test]
+    fn far_over_is_past_the_percent_over_a_set_budget() {
+        assert!(!far_over(1024 * MIB, 1536 * MIB, 50), "exactly 50% over: not past it");
+        assert!(far_over(1024 * MIB, 1536 * MIB + 1, 50));
+        assert!(far_over(1024 * MIB, 1648 * MIB, 50), "build 1534 at its third warning");
+        assert!(!far_over(1024 * MIB, 1648 * MIB, 0), "0: off");
+        assert!(!far_over(0, 1648 * MIB, 50), "no budget: never");
+        assert!(!far_over(u64::MAX, u64::MAX, u64::MAX), "no overflow");
     }
 
     #[test]

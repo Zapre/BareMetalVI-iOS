@@ -376,6 +376,8 @@ super::switches! {
         "MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none";
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
+    TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,
+        "Percent over the texture budget past which shown textures unnamed for 16 submissions become mip tails at once; 0: off";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
