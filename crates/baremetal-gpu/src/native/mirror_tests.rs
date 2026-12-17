@@ -4979,3 +4979,44 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
     let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };
     assert_eq!(addr_words, &[0; 8]);
 }
+
+/// With the heap kind guard a resource heap shows the host's null textures just below its null
+/// buffer views (`emit`, "Heap kind guard"): a zeroed texture of one texel of each kind a shader
+/// reads (2D, 2D array, 3D, and a cube view of six slices), each with its kind in the view-kind
+/// words. They are made once: a second heap names the same textures.
+#[test]
+fn a_resource_heap_shows_a_null_texture_of_each_kind_below_its_null_buffers() {
+    use baremetal_shader::emit::{NULL_BUFFER_VIEW, NULL_TEXTURE_VIEWS, VIEW_KINDS, null_texture_view};
+    let h = NativeHost::new(Recording::default());
+    h.backend.capture_details.set(true);
+    let records = [[0u32; 8]; 6];
+    let heap = h.heap(HeapKind::Resource, records.as_ptr() as u64, 3).unwrap();
+    let pages = Pages::new(&h.backend, table_bytes(true)).unwrap();
+    h.write_null_textures(&heap, &pages).unwrap();
+    let detail = |heap: &NativeHeap<Recording>, index: usize| h.backend.details.borrow()[&(&heap.heap as *const Heap as usize, index)];
+    for (n, kind) in null_textures::KINDS.into_iter().enumerate() {
+        let index = null_texture_view(kind) as usize;
+        assert_eq!(index, NULL_TEXTURE_VIEWS as usize + n, "in the kinds' order, from the first");
+        assert!(matches!(detail(&heap, index), EntryDetail::Image(..)), "kind {kind}: a texture");
+        // SAFETY: the table has a view-kind word for every index a shader computes; no GPU reads it.
+        let word = unsafe { pages.ptr().cast::<u32>().add(VIEW_KINDS as usize + index).read() };
+        assert_eq!(word, kind, "the entry's own kind word");
+    }
+    // The cube is a cube view of six slices; the others are whole textures.
+    let cube = null_texture_view(baremetal_shader::emit::VIEW_KIND_CUBE) as usize;
+    assert!(matches!(detail(&heap, cube), EntryDetail::Image(Some(v), _) if v.dim == Some(ViewDim::Cube) && v.slices == (0, 6)));
+    assert!(matches!(detail(&heap, NULL_TEXTURE_VIEWS as usize), EntryDetail::Image(None, _)));
+    // Every texel written, with zeros: six faces and the three others.
+    let uploads = h.backend.take_texture_uploads();
+    assert_eq!(uploads.len(), 9);
+    assert!(uploads.iter().all(|&(_, level, _, zeros)| level == 0 && zeros));
+    // Below the null buffer views (the unordered one is the entry before the shader view's).
+    assert!(heap.heap.borrow().keys().all(|&index| (NULL_TEXTURE_VIEWS as usize..NULL_BUFFER_VIEW as usize - 1).contains(&index)));
+    // Another heap: the same four, none made again.
+    let (made, other_records) = (h.backend.textures.get(), [[0u32; 8]; 6]);
+    let other = h.heap(HeapKind::Resource, other_records.as_ptr() as u64, 3).unwrap();
+    h.write_null_textures(&other, &pages).unwrap();
+    assert_eq!(h.backend.textures.get(), made);
+    assert_eq!(*other.heap.borrow(), *heap.heap.borrow());
+    assert!(h.backend.take_texture_uploads().is_empty());
+}

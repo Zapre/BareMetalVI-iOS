@@ -270,6 +270,8 @@ mod gone_runs;
 mod mirror_cache;
 #[path = "note_written.rs"]
 mod note_written;
+#[path = "null_textures.rs"]
+mod null_textures;
 #[path = "quick_run.rs"]
 mod quick_run;
 #[path = "span_pruning.rs"]
@@ -389,6 +391,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     texture_pages_cut: Cell<u64>,
     /// `BAREMETAL_POOL_RUNS_IDLE`: the marks of the pages shaders reach (`super::use_marks`).
     use_marks: RefCell<super::use_marks::State<B>>,
+    /// `BAREMETAL_SHADER_HEAP_KIND_GUARD`: the null textures every resource heap shows (`null_textures`).
+    null_textures: RefCell<Option<null_textures::NullTextures<B::Texture>>>,
     /// `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately get no run (`runs_idle`).
     runs_idle: RefCell<super::runs_idle::RunsIdle>,
     /// `BAREMETAL_POOL_PAGES_KEEP=1`: runs are never dropped.
@@ -1010,6 +1014,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             texture_pages_counted: Cell::new(0),
             texture_pages_cut: Cell::new(0),
             use_marks: RefCell::default(),
+            null_textures: RefCell::default(),
             keep_runs: baremetal_core::switches::POOL_PAGES_KEEP.on(),
             runs_by_mapping: super::regions::by_mapping(
                 baremetal_core::switches::POOL_PAGES_SHOW.var().ok().as_deref(),
@@ -5069,7 +5074,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !super::shaders::heap_kind_guard() {
             return 0;
         }
-        super::descriptors::kind_word(view, &self.resources.borrow())
+        let own = |key| texture_info_of(key).and_then(|i| i.desc()).map(|d| d.dim);
+        super::descriptors::kind_word(view, &self.resources.borrow(), own)
     }
 
     fn image_word(&self, view: &crate::descriptor::View) -> u32 {
@@ -5107,6 +5113,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A stride, then image metadata (then with the heap kind guard the view kind), for every
         // index a shader can compute.
         let pages = Rc::new(Pages::new(&self.backend, table_bytes(super::shaders::heap_kind_guard()))?);
+        if super::shaders::heap_kind_guard() {
+            self.write_null_textures(heap, &pages)?;
+        }
         // Read in place, a chunk of the heap per lock of the view table (#13).
         self.each_view(heap, |index, view| self.write_strides(&pages, index, Some(view)));
         *heap.strides.borrow_mut() = Some(pages.clone());

@@ -905,6 +905,34 @@ impl Module {
             .count()
     }
 
+    /// How many blocks [`Module::write_with_plan`] writes.
+    #[cfg(all(test, windows))]
+    pub fn written_blocks(&self) -> usize {
+        self.plan().layout.len()
+    }
+
+    /// The selects [`Module::write_with_plan`] writes, in order: the integer
+    /// constant each picks where its condition holds and where it does not,
+    /// if that is one.
+    #[cfg(all(test, windows))]
+    pub fn written_select_constants(&self) -> Vec<(Option<i64>, Option<i64>)> {
+        let constant = |v: V| match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        };
+        let plan = self.plan();
+        plan.layout.iter().flat_map(|&b| &self.blocks[b].body)
+            .filter(|&&i| plan.live[i as usize])
+            .filter_map(|&i| match self.insts[i as usize].op {
+                Op::Select(_, t, f) => Some((constant(t), constant(f))),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The calls [`Module::write_with_plan`] writes of functions whose name starts
     /// with `prefix`, in order: the name and each argument's constant value
     /// (a float's bits, through bitcasts), if it is one.

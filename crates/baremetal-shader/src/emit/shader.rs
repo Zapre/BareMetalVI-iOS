@@ -38,14 +38,59 @@ pub const MEMORY_SPACE: u32 = 2;
 pub const HEAP_VIEWS: u32 = 1 << 21;
 /// Where the view-kind words start in the view-stride table, in dwords
 /// (`emit`, "Heap kind guard"): after the strides and the image metadata,
-/// one per index below [`HEAP_VIEWS`]; 0 where the slot holds no texture view.
+/// one per index below [`HEAP_VIEWS`]; 0 where the slot holds no texture view,
+/// else what kind of texture the host's view there is ([`VIEW_KIND_OTHER`] and
+/// the kinds after it).
 pub const VIEW_KINDS: u32 = 2 * HEAP_VIEWS;
+/// The view-kind word of a texture view whose kind the host cannot tell (a
+/// view with no dimension of its own, of a texture it has no description of).
+pub const VIEW_KIND_OTHER: u32 = 1;
+/// The view-kind words of texture views by what the host's view is to its
+/// GPU: a 2D texture (1D ones too: the host makes them one texel high), a 2D
+/// array, a 3D texture, a cube, a cube array. The host keeps a null texture
+/// view of each kind a translated shader reads, the first four
+/// ([`null_texture_view`]).
+pub const VIEW_KIND_2D: u32 = 2;
+pub const VIEW_KIND_2D_ARRAY: u32 = 3;
+pub const VIEW_KIND_3D: u32 = 4;
+pub const VIEW_KIND_CUBE: u32 = 5;
+pub const VIEW_KIND_CUBE_ARRAY: u32 = 6;
 pub const HEAP_SAMPLERS: u32 = 2048;
 /// The heap index of the host's null raw buffer view (the null raw
 /// unordered access view at the index below), read instead of a slot that
 /// holds no buffer view where a shader reads one at an index it computes
 /// (`emit`, "Buffer views at computed heap indices").
 pub const NULL_BUFFER_VIEW: u32 = HEAP_VIEWS - 2;
+/// The first heap index of the host's null texture views, just below the
+/// null buffer views: with the heap kind guard the host keeps a small zeroed
+/// texture of each kind from [`VIEW_KIND_2D`] to [`VIEW_KIND_CUBE`] there, in
+/// that order ([`null_texture_view`]), read instead of a slot that holds no
+/// texture view of the kind a shader reads, where the shader cannot branch
+/// around the read (`emit`, "Heap kind guard"). The title's entries and the
+/// host's view pairs stay below it.
+pub const NULL_TEXTURE_VIEWS: u32 = NULL_BUFFER_VIEW - 1 - (VIEW_KIND_CUBE - VIEW_KIND_2D + 1);
+
+/// The heap index of the host's null texture view of view kind `kind`
+/// ([`VIEW_KIND_2D`] to [`VIEW_KIND_CUBE`]).
+pub const fn null_texture_view(kind: u32) -> u32 {
+    NULL_TEXTURE_VIEWS + (kind - VIEW_KIND_2D)
+}
+
+/// The view kind ([`VIEW_KIND_2D`] to [`VIEW_KIND_CUBE`]) of the host's
+/// texture view that a resource declared with DXIL resource kind `kind`
+/// reads: 1D and 2D textures a 2D one (the host's 1D textures are 2D ones a
+/// texel high, as the shader converter lowers them), their arrays a 2D
+/// array, then 3D and cube. `None` for kinds the translator declares no
+/// texture of (multisampled ones, cube arrays) and for what is no texture.
+pub const fn texture_view_kind(kind: u32) -> Option<u32> {
+    match kind {
+        1 | 2 => Some(VIEW_KIND_2D),
+        6 | 7 => Some(VIEW_KIND_2D_ARRAY),
+        4 => Some(VIEW_KIND_3D),
+        5 => Some(VIEW_KIND_CUBE),
+        _ => None,
+    }
+}
 /// The view-mark table's register: `t2` (a raw root SRV) in
 /// [`MEMORY_SPACE`] (`emit`, "Write marks").
 pub const VIEW_MARKS: u32 = 2;

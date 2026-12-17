@@ -1269,6 +1269,135 @@ fn the_heap_kind_guard_reads_the_kind_table_only_when_on() {
     }
 }
 
+/// The heap kind guard where each lane reads at a heap index of its own (the console compiler's
+/// waterfall loop, over the resource heap itself): no block around the sample, whose derivatives
+/// a branch on a lane's own index would leave undefined, but a choice of index. A lane whose
+/// slot's view-kind word is not the kind the sample reads (a 2D texture here) reads the host's
+/// null texture of that kind instead. Without the guard the program is as before, with no table.
+#[test]
+fn the_heap_kind_guard_gives_a_lane_whose_slot_holds_no_such_texture_the_null_one() {
+    let mut w = vec![
+        s_mov_b32(4, 0),      // s[4:5]: the resource heap at s0
+        s_mov_b32(5, ZERO as u8),
+        s_mov_b32(6, 1),      // s[6:7]: the sampler table at s1
+        s_mov_b32(7, ZERO as u8),
+        s_mov_b32(24, 2),     // s[24:25]: the result's table at s2
+        s_mov_b32(25, ZERO as u8),
+    ];
+    w.extend(s_load(2, 8, 6, 0)); // s[8:11]: the sampler
+    w.extend(s_load(2, 40, 24, 0)); // s[40:43]: the result UAV
+    w.extend([
+        0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+        0x7E06_0302, // v_mov_b32 v3, v2
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0x360E_0081, // v_and_b32 v7, 1, v0
+        0x340E_0E85, // v_lshlrev_b32 v7, 5, v7: each lane's entry, as a byte offset in the heap
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBE97_037E, // s_mov_b32 s23, exec_lo
+        0xBE95_037E, // s_mov_b32 s21, exec_lo
+        0x7E28_0507, // loop: v_readfirstlane_b32 s20, v7
+        0x7DA4_0E14, // v_cmpx_eq_u32 exec_lo, s20, v7
+        0xF40C_0302,
+        0x2800_0000, // s_load_dwordx8 s[12:19], s[4:5], s20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11] dmask:0xf dim:2D
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBE95_4715, // s_andn2_wrexec_b32 s21, s21
+        0xBF89_FFF6, // s_cbranch_execnz loop
+        0xBEFE_0317, // s_mov_b32 exec_lo, s23
+        0xE070_1000,
+        0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+        S_ENDPGM,
+    ]);
+    let param = |root, user_data: u8| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot: user_data };
+    let range = |kind, user_data: u8| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data,
+        slot: user_data,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![param(RootType::ResourceHeap, 0), param(RootType::Table, 1), param(RootType::Table, 2)],
+        used: vec![range(ResourceType::Sampler, 1), range(ResourceType::Uav, 2)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1] }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    assert_eq!(res.waterfall.loads.len(), 1, "the sampled descriptor is each lane's own");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lower_with = |guard: bool| {
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            view_marks: false,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            zero_copy_memory: false,
+            volume_uav_range: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            builder_fenced: false,
+        };
+        let options = super::Options { heap_kind_guard: guard, ..Default::default() };
+        lower::lower_graphics_pruned(&parts, false, None, options).expect("lower")
+    };
+    let off = lower_with(false);
+    let on = lower_with(true);
+    assert!(off.heap && on.heap, "a heap-direct read");
+    assert_eq!((off.nonuniform_handles, on.nonuniform_handles), (1, 1), "at each lane's own index");
+    // The table is bound either way (a sample at a level reads the view's minimum level there);
+    // the guard reads one more of its dwords, the slot's view-kind word.
+    assert_eq!((&off.root_srvs[..], &on.root_srvs[..]), (&[super::VIEW_STRIDES][..], &[super::VIEW_STRIDES][..]));
+    assert_eq!(on.raw_loads.len(), off.raw_loads.len() + 1, "the view-kind word");
+    // The index is the lane's own where its kind word says a 2D texture, else the null 2D one's.
+    let null = Some(i64::from(super::null_texture_view(super::VIEW_KIND_2D)));
+    let to_null = |l: &lower::Lowered| l.select_constants.iter().filter(|&&(held, other)| held.is_none() && other == null).count();
+    assert_eq!((to_null(&off), to_null(&on)), (0, 1));
+    // One sample still, in the loop's own block: the guard adds no block of its own.
+    assert_eq!(on.texture_calls.len(), 1);
+    assert_eq!(on.blocks, off.blocks, "no block around a lane's own read");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut on.dxil.clone()).expect("DXIL validation failed");
+    }
+}
+
+/// The host's null texture views (`emit`, "Heap kind guard") sit just below its null buffer
+/// views, one for each view kind a declared texture reads, and every texture kind the
+/// translator declares (1D, 2D, 3D, cube, and the arrays of the first two) has its own.
+#[test]
+fn every_declared_texture_kind_has_a_null_texture_view_below_the_null_buffers() {
+    use super::{NULL_BUFFER_VIEW, NULL_TEXTURE_VIEWS, null_texture_view, texture_view_kind};
+    let kinds = [super::VIEW_KIND_2D, super::VIEW_KIND_2D_ARRAY, super::VIEW_KIND_3D, super::VIEW_KIND_CUBE];
+    let at: Vec<u32> = kinds.iter().map(|&k| null_texture_view(k)).collect();
+    assert_eq!(at, (NULL_TEXTURE_VIEWS..NULL_BUFFER_VIEW - 1).collect::<Vec<_>>(), "below the null unordered view");
+    // DXIL resource kinds: 1 Texture1D, 2 Texture2D, 4 Texture3D, 5 TextureCube, 6 Texture1DArray,
+    // 7 Texture2DArray; the multisampled ones (3, 8), cube arrays (9) and buffers (10 on) have none.
+    let of: Vec<Option<u32>> = (0..=12).map(texture_view_kind).collect();
+    let (d2, array, d3, cube) = (Some(kinds[0]), Some(kinds[1]), Some(kinds[2]), Some(kinds[3]));
+    assert_eq!(of, [None, d2, d2, None, d3, cube, array, array, None, None, None, None, None]);
+}
+
 /// `Options::memory_uses` (phase 2 of the pool views): in zero-copy mode a page-table lookup also
 /// stores 1 into its entry's dwords of `u0` (a load's first, a store's second), so the host binds
 /// it (`memory_writes`); off, the program is as before, with no `u0`. Both lookups validate.

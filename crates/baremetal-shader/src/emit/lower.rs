@@ -181,6 +181,13 @@ pub(crate) struct Lowered {
     /// The size queries (`getDimensions`), with their constant arguments.
     #[cfg(test)]
     pub dimension_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// The selects, with the constants they pick between (for the tests of `memory_tests.rs`,
+    /// which are Windows').
+    #[cfg(all(test, windows))]
+    pub select_constants: Vec<(Option<i64>, Option<i64>)>,
+    /// How many blocks the DXIL has.
+    #[cfg(all(test, windows))]
+    pub blocks: usize,
     /// How many barriers each mesh lane stopped by the loop limit passes before it returns
     /// (`Lower::stopped_lanes_pass_barriers`).
     #[cfg(test)]
@@ -2906,6 +2913,10 @@ impl<'a> Lower<'a> {
             quad_calls: self.s.m.written_call_args("dx.op.quad"),
             #[cfg(test)]
             dimension_calls: self.s.m.written_call_args("dx.op.getDimensions"),
+            #[cfg(all(test, windows))]
+            select_constants: self.s.m.written_select_constants(),
+            #[cfg(all(test, windows))]
+            blocks: self.s.m.written_blocks(),
             #[cfg(test)]
             stopped_passes: self.stopped_passes.iter().map(|p| p.1).collect(),
             #[cfg(test)]
@@ -11472,6 +11483,10 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.waterfall_loads.contains(load);
+                let index = match per_lane {
+                    true => self.texture_lane_guard(src, index, sampler, props),
+                    false => index,
+                };
                 let h = self
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
@@ -11625,9 +11640,55 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let index = self.buffer_guard(src, index, sampler, props);
+                let index = self.texture_lane_guard(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
         }
+    }
+
+    /// The heap index to read a texture shader view at, for a descriptor
+    /// `src` each lane has its own of, from the resource heap itself (module
+    /// notes, "Heap kind guard"): `index`, or the host's null texture view of
+    /// the kind the resource is read as ([`super::null_texture_view`]) where
+    /// the slot's view-kind word says it holds no texture view of that kind.
+    /// A choice of index, not a block around the read as where every lane
+    /// shares the index: a branch on a lane's own index would leave the
+    /// read's derivatives undefined. `index` itself without
+    /// [`Options::heap_kind_guard`](super::Options).
+    fn texture_lane_guard(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
+        // Texture shader views only (DXIL resource kinds 1-9, not unordered
+        // access: the host keeps no null texture a shader may store to).
+        let kind = match super::texture_view_kind(props.0 & 0xFF) {
+            Some(kind) if self.heap_kind_guard && !sampler && props.0 & 0x1000 == 0 => kind,
+            _ => return index,
+        };
+        if !self.is_heap_direct(src) {
+            return index;
+        }
+        let c = self.cur;
+        // Clamped as the handle's index is (`Shader::heap_handle`).
+        let last = self.s.m.i32(super::HEAP_VIEWS - 1);
+        let over = self.s.m.cmp(c, pred::IUGT, index, last);
+        let index = self.s.m.select(c, over, last, index);
+        let kinds = self.s.m.i32(super::VIEW_KINDS);
+        let at = self.s.m.bin(c, Bin::Add, index, kinds);
+        let word = self.view_word(at);
+        // The kind itself; a texture view the host cannot tell the kind of
+        // (read as before the guard); and for a cube a cube array, which the
+        // console reads with the same instructions and so the same resource.
+        let is = |l: &mut Self, kind: u32| {
+            let kind = l.s.m.i32(kind);
+            l.s.m.cmp(c, pred::EQ, word, kind)
+        };
+        let mut held = is(self, kind);
+        let other = is(self, super::VIEW_KIND_OTHER);
+        held = self.s.m.bin(c, Bin::Or, held, other);
+        if kind == super::VIEW_KIND_CUBE {
+            let array = is(self, super::VIEW_KIND_CUBE_ARRAY);
+            held = self.s.m.bin(c, Bin::Or, held, array);
+        }
+        let null = self.s.m.i32(super::null_texture_view(kind));
+        self.s.m.select(c, held, index, null)
     }
 
     /// The heap index to read a buffer view at, for a descriptor `src` from

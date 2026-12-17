@@ -63,12 +63,18 @@ pub fn reserve(pairs: usize) {
     RESERVE.store(2 * pairs.max(PAIRS), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The first entry of a resource heap that is the host's own up to the translator's clamp of heap
+/// indices: its null texture views, then its null buffer views (`baremetal_shader::emit`, "Heap
+/// kind guard" and "Buffer views at computed heap indices"). The title's entries and the view
+/// pairs stay below it.
+const NULL_VIEWS: usize = baremetal_shader::emit::NULL_TEXTURE_VIEWS as usize;
+
 /// A resource heap of `count` title entries is about to be made: where the pairs asked for
-/// ([`reserve`]) would not fit below the translator's clamp with it, as many as do fit (and
+/// ([`reserve`]) would not fit below the host's null views with it, as many as do fit (and
 /// [`PAIRS`] at the least) are what heaps get from now on. Pairs are numbered the same in every
 /// heap, so the heap with the least room says how many there can be.
 pub fn reserve_beside(count: usize) {
-    let room = (baremetal_shader::emit::NULL_BUFFER_VIEW as usize).saturating_sub(count + 1) & !1;
+    let room = NULL_VIEWS.saturating_sub(count) & !1;
     let now = reserved();
     if room < now {
         RESERVE.store(room.max(RESERVED), std::sync::atomic::Ordering::Relaxed);
@@ -76,9 +82,9 @@ pub fn reserve_beside(count: usize) {
 }
 
 /// Whether a resource heap of `count` entries has its pairs below the translator's clamp of heap
-/// indices (and its own null view).
+/// indices (and the host's own null views).
 pub fn fits(count: usize) -> bool {
-    count + reserved() < baremetal_shader::emit::NULL_BUFFER_VIEW as usize
+    count + reserved() <= NULL_VIEWS
 }
 
 /// Level 1 of the table: 4096 dwords (address bits 28-39), a level-2 block number.
@@ -898,6 +904,9 @@ mod tests {
         assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + (PAIRS as u64 * 2 - 1) * PAGE), None);
         // The pairs and the translator's own null views fit below the clamp.
         assert!(fits(1_000_000) && !fits(baremetal_shader::emit::NULL_BUFFER_VIEW as usize));
+        // The last pair's entry may be the one just below the host's null texture views, no further.
+        let most = baremetal_shader::emit::NULL_TEXTURE_VIEWS as usize - reserved();
+        assert!(fits(most) && !fits(most + 1));
     }
 
     #[test]

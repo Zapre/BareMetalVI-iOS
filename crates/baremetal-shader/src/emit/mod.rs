@@ -109,6 +109,17 @@
 //!   descriptor. Metal leaves a texture read through a null or non-texture
 //!   heap entry undefined, and Apple GPUs were seen to hang on draws that
 //!   sample textures at indices from data.
+//!   Where each lane has an index of its own (a waterfall loop's
+//!   descriptor) a branch on it would leave the read's derivatives
+//!   undefined, so the read stays where it is and its index is a choice
+//!   (added 2026-12-17): the lane's own where the slot's word is the kind of
+//!   texture view the read is declared for ([`texture_view_kind`]; also
+//!   where it is [`VIEW_KIND_OTHER`], and for a cube a cube array, which
+//!   the console reads with a cube's instructions), else the index of the
+//!   host's null texture view of that kind ([`null_texture_view`]), which
+//!   reads zeros. Shader views only: a texture read through an unordered
+//!   access view at a lane's own index is not guarded, nor is a descriptor
+//!   chosen by control flow or a condition among indices every lane shares.
 //! * **Heap access** ([`HostShader::heap`], [`HostShader::heap_writes`],
 //!   added 2026-11-24): whether the shader takes descriptors from the
 //!   resource heap itself, and unordered access views among them; the
@@ -315,6 +326,10 @@ pub use shader::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
     VIEW_WRITES_BYTES,
+};
+pub use shader::{
+    NULL_TEXTURE_VIEWS, VIEW_KIND_2D, VIEW_KIND_2D_ARRAY, VIEW_KIND_3D, VIEW_KIND_CUBE, VIEW_KIND_CUBE_ARRAY,
+    VIEW_KIND_OTHER, null_texture_view, texture_view_kind,
 };
 
 /// The loop limit without an override: 2^14.

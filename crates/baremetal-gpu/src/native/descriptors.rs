@@ -11,7 +11,7 @@ use crate::descriptor::View;
 use baremetal_backend::guest_descriptor::{CONSTANT_DWORD3, buffer_dword3};
 use std::collections::HashMap;
 use baremetal_backend::resources::{
-    Address, BorderColor, Compare, Filter, Format, SamplerDesc, SamplerReduction, ViewDesc, ViewDim,
+    Address, BorderColor, Compare, Filter, Format, SamplerDesc, SamplerReduction, TexDim, ViewDesc, ViewDim,
 };
 
 /// A registered resource: title address and size for buffers, the native texture for images.
@@ -436,19 +436,38 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
 
 /// The view-kind word at `VIEW_KINDS + i` (`baremetal_shader::emit`, "Heap kind guard",
 /// `BAREMETAL_SHADER_HEAP_KIND_GUARD`): 0 where the slot holds no texture view (nothing, a null
-/// view, a buffer, a sampler), else 1 plus its dimension (1: the texture's own; then 2D, 2D array,
-/// 3D, cube, cube array). A guarded shader samples a heap slot it computed only where this is not
-/// 0, and reads zeros elsewhere, as the console does from an empty descriptor.
+/// view, a buffer, a sampler), else what kind of texture the host's view is to its GPU (`emit`'s
+/// `VIEW_KIND_2D` and the kinds after it): the view's dimension, or for a view with none the
+/// texture's own, which `own` gives for a resource's key (`VIEW_KIND_OTHER` where it has none).
+/// A guarded shader samples a heap slot it computed, at an index every lane shares, only where
+/// this is not 0, and reads zeros elsewhere, as the console does from an empty descriptor; where
+/// each lane has its own index it reads the slot only where this is the kind it reads (or
+/// `VIEW_KIND_OTHER`), and the host's null texture of that kind elsewhere (`host`'s `null_textures`).
 ///
 /// A texture view of an object the host does not know as a texture (one it has not made yet, or
 /// one the title released) is no texture view in the slot either: the mirror puts such an entry
 /// off and the slot keeps what it held, or nothing. Its word was the view's all the same (the
 /// record alone decided), so a guarded shader sampled an empty slot: what the guard is for.
-pub(super) fn kind_word<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> u32 {
+pub(super) fn kind_word<T, S: std::hash::BuildHasher>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>, S>,
+    own: impl FnOnce(usize) -> Option<TexDim>,
+) -> u32 {
+    use baremetal_shader::emit::{VIEW_KIND_2D, VIEW_KIND_2D_ARRAY, VIEW_KIND_3D, VIEW_KIND_CUBE, VIEW_KIND_CUBE_ARRAY, VIEW_KIND_OTHER};
     match decode(view, resources) {
-        Some(Decoded::Image { resource, dim, .. }) if matches!(resources.get(&resource), Some(Res::Texture(_))) => {
-            1 + dim.map_or(0, |d| 1 + d as u32)
-        }
+        Some(Decoded::Image { resource, dim, .. }) if matches!(resources.get(&resource), Some(Res::Texture(_))) => match dim {
+            Some(ViewDim::D2) => VIEW_KIND_2D,
+            Some(ViewDim::D2Array) => VIEW_KIND_2D_ARRAY,
+            Some(ViewDim::D3) => VIEW_KIND_3D,
+            Some(ViewDim::Cube) => VIEW_KIND_CUBE,
+            Some(ViewDim::CubeArray) => VIEW_KIND_CUBE_ARRAY,
+            None => match own(resource) {
+                Some(TexDim::D2) => VIEW_KIND_2D,
+                Some(TexDim::D2Array) => VIEW_KIND_2D_ARRAY,
+                Some(TexDim::D3) => VIEW_KIND_3D,
+                None => VIEW_KIND_OTHER,
+            },
+        },
         _ => 0,
     }
 }
@@ -960,7 +979,7 @@ mod tests {
         use super::{BUFFER, Res, TEXTURE_2D, kind_word};
         use crate::descriptor::View;
         let resources: std::collections::HashMap<usize, Res<()>> = [(7, Res::Buffer(0x1000, 0x1000)), (9, Res::Texture(()))].into();
-        let word = |view: View| kind_word(&view, &resources);
+        let word = |view: View| kind_word(&view, &resources, |_| None);
         let srv = |format: u32, dimension: u32| {
             let mut d = [0u32; 10];
             (d[0], d[1], d[6]) = (format, dimension, 16);
@@ -972,6 +991,39 @@ mod tests {
         assert_eq!(word(View::Shader(7, None)), 0, "a whole buffer");
         assert_eq!(word(View::Constant(0x1000, 256)), 0, "a constant buffer");
         assert_eq!(word(View::Shader(8, Some(srv(28, TEXTURE_2D)))), 0, "an object the host does not know");
+    }
+
+    /// A texture view's kind word is what the host's view is to its GPU, which a shader that reads
+    /// at each lane's own index compares with the kind it reads: the view's dimension (a 1D view
+    /// is a 2D one a texel high), or for a view with none the texture's own, where the host has
+    /// its description; a texture of no known kind is still a texture.
+    #[test]
+    fn kind_words_say_what_kind_of_texture_the_view_is() {
+        use super::{Res, TEXTURE_1D, TEXTURE_1D_ARRAY, TEXTURE_2D, TEXTURE_2D_ARRAY, TEXTURE_3D, TEXTURE_CUBE, TEXTURE_CUBE_ARRAY, kind_word};
+        use crate::descriptor::View;
+        use baremetal_backend::resources::TexDim;
+        use baremetal_shader::emit::{VIEW_KIND_2D, VIEW_KIND_2D_ARRAY, VIEW_KIND_3D, VIEW_KIND_CUBE, VIEW_KIND_CUBE_ARRAY, VIEW_KIND_OTHER};
+        let resources: std::collections::HashMap<usize, Res<()>> = [(9, Res::Texture(()))].into();
+        // An R8G8B8A8_UNORM view of one mip, and for arrays of six slices or one cube.
+        let srv = |dimension: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[5], d[7]) = (28, dimension, 1, if dimension == TEXTURE_CUBE_ARRAY { 1 } else { 6 });
+            View::Shader(9, Some(d))
+        };
+        let of_view = |dimension: u32| kind_word(&srv(dimension), &resources, |_| panic!("the view has a dimension"));
+        assert_eq!(of_view(TEXTURE_1D), VIEW_KIND_2D);
+        assert_eq!(of_view(TEXTURE_1D_ARRAY), VIEW_KIND_2D_ARRAY);
+        assert_eq!(of_view(TEXTURE_2D), VIEW_KIND_2D);
+        assert_eq!(of_view(TEXTURE_2D_ARRAY), VIEW_KIND_2D_ARRAY);
+        assert_eq!(of_view(TEXTURE_3D), VIEW_KIND_3D);
+        assert_eq!(of_view(TEXTURE_CUBE), VIEW_KIND_CUBE);
+        assert_eq!(of_view(TEXTURE_CUBE_ARRAY), VIEW_KIND_CUBE_ARRAY);
+        // The whole texture: its own kind, asked for by its key.
+        let whole = |own: Option<TexDim>| kind_word(&View::Shader(9, None), &resources, |key| (key == 9).then_some(own).flatten());
+        assert_eq!(whole(Some(TexDim::D2)), VIEW_KIND_2D);
+        assert_eq!(whole(Some(TexDim::D2Array)), VIEW_KIND_2D_ARRAY);
+        assert_eq!(whole(Some(TexDim::D3)), VIEW_KIND_3D);
+        assert_eq!(whole(None), VIEW_KIND_OTHER);
     }
 
     #[test]
