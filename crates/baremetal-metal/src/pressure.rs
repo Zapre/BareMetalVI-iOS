@@ -1,8 +1,9 @@
 //! Memory pressure: raised by whoever learns of it, taken by the host at its next submission.
 //!
-//! Two sources. The system's memory warning, which the app passes on with [`system_warning`]
-//! (any thread; it only sets a flag). And a command buffer the GPU failed for want of memory
-//! (`MTLCommandBufferErrorOutOfMemory`), raised from its completion handler. The native host
+//! Three sources. The system's memory warning, which the app passes on with [`system_warning`]
+//! (any thread; it only sets a flag). A command buffer the GPU failed for want of memory
+//! (`MTLCommandBufferErrorOutOfMemory`), raised from its completion handler. And a host
+//! allocation the allocator refused, where the host can put its work off ([`allocation_refused`]). The native host
 //! takes the flag where it keeps its texture copies to their budget, and gives up what it may.
 //! A phone ends an app whose GPU memory the system cannot find room for, well under the app's own
 //! memory limit: what is held idle here is what it has to give.
@@ -13,6 +14,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 const WARNING: u32 = 1;
 /// The GPU failed a command buffer for want of memory.
 const GPU: u32 = 2;
+/// The allocator refused a host allocation.
+const ALLOCATION: u32 = 4;
 /// The least time between two releases: warnings and failures come in bursts.
 const APART_MS: u64 = 1_000;
 
@@ -20,7 +23,7 @@ static RAISED: AtomicU32 = AtomicU32::new(0);
 /// When [`take`] last gave a pressure out, in ms since the first call, plus one (0: never).
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 /// How often each source raised it, for the release's log line.
-static COUNTS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static COUNTS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
 /// What was raised since the last release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,8 @@ pub struct Pressure {
     pub warnings: u32,
     /// Command buffers the GPU failed for want of memory.
     pub gpu_failures: u32,
+    /// Host allocations the allocator refused.
+    pub refused_allocations: u32,
 }
 
 /// The app's entry: call it when the system sends a memory warning. Safe on any thread.
@@ -37,11 +42,11 @@ pub fn system_warning() {
     RAISED.fetch_or(WARNING, Relaxed);
 }
 
-/// Memory warnings and GPU out-of-memory failures so far, whoever took them: for a reader that
-/// must not take the pressure from the host (`render_warm` stops at the first).
+/// Memory warnings, GPU out-of-memory failures and refused allocations so far, whoever took them:
+/// for a reader that must not take the pressure from the host (`render_warm` stops at the first).
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn raised_so_far() -> u32 {
-    COUNTS[0].load(Relaxed) + COUNTS[1].load(Relaxed)
+    COUNTS.iter().map(|c| c.load(Relaxed)).sum()
 }
 
 /// A command buffer failed with `MTLCommandBufferErrorOutOfMemory`.
@@ -49,6 +54,13 @@ pub(crate) fn raised_so_far() -> u32 {
 pub(crate) fn gpu_out_of_memory() {
     COUNTS[1].fetch_add(1, Relaxed);
     RAISED.fetch_or(GPU, Relaxed);
+}
+
+/// The allocator refused a host allocation that its caller puts off instead of ending the app.
+/// Safe on any thread.
+pub fn allocation_refused() {
+    COUNTS[2].fetch_add(1, Relaxed);
+    RAISED.fetch_or(ALLOCATION, Relaxed);
 }
 
 /// The pressure raised since the last release, if any and if the last release is a second old.
@@ -59,7 +71,7 @@ pub fn take() -> Option<Pressure> {
     take_at(&RAISED, &TAKEN, &COUNTS, now)
 }
 
-fn take_at(raised: &AtomicU32, taken: &AtomicU64, counts: &[AtomicU32; 2], now_ms: u64) -> Option<Pressure> {
+fn take_at(raised: &AtomicU32, taken: &AtomicU64, counts: &[AtomicU32; 3], now_ms: u64) -> Option<Pressure> {
     if raised.load(Relaxed) == 0 {
         return None;
     }
@@ -69,7 +81,11 @@ fn take_at(raised: &AtomicU32, taken: &AtomicU64, counts: &[AtomicU32; 2], now_m
     }
     taken.store(now_ms + 1, Relaxed);
     raised.store(0, Relaxed);
-    Some(Pressure { warnings: counts[0].swap(0, Relaxed), gpu_failures: counts[1].swap(0, Relaxed) })
+    Some(Pressure {
+        warnings: counts[0].swap(0, Relaxed),
+        gpu_failures: counts[1].swap(0, Relaxed),
+        refused_allocations: counts[2].swap(0, Relaxed),
+    })
 }
 
 #[cfg(test)]
@@ -78,11 +94,11 @@ mod tests {
 
     #[test]
     fn pressure_is_given_out_once_and_not_twice_within_a_second() {
-        let (raised, taken, counts) = (AtomicU32::new(0), AtomicU64::new(0), [AtomicU32::new(0), AtomicU32::new(0)]);
+        let (raised, taken, counts) = (AtomicU32::new(0), AtomicU64::new(0), [const { AtomicU32::new(0) }; 3]);
         assert_eq!(take_at(&raised, &taken, &counts, 0), None, "nothing raised");
         raised.fetch_or(WARNING, Relaxed);
         counts[0].fetch_add(1, Relaxed);
-        assert_eq!(take_at(&raised, &taken, &counts, 5), Some(Pressure { warnings: 1, gpu_failures: 0 }));
+        assert_eq!(take_at(&raised, &taken, &counts, 5), Some(Pressure { warnings: 1, gpu_failures: 0, refused_allocations: 0 }));
         assert_eq!(take_at(&raised, &taken, &counts, 6), None, "taken");
         // A burst of failures right after: held until a second has passed, then given as one.
         for _ in 0..20 {
@@ -91,7 +107,11 @@ mod tests {
         }
         assert_eq!(take_at(&raised, &taken, &counts, 400), None);
         assert_eq!(take_at(&raised, &taken, &counts, 1_004), None);
-        assert_eq!(take_at(&raised, &taken, &counts, 1_005), Some(Pressure { warnings: 0, gpu_failures: 20 }));
+        assert_eq!(take_at(&raised, &taken, &counts, 1_005), Some(Pressure { warnings: 0, gpu_failures: 20, refused_allocations: 0 }));
         assert_eq!(take_at(&raised, &taken, &counts, 5_000), None);
+        // A refused allocation is pressure too, counted apart.
+        raised.fetch_or(ALLOCATION, Relaxed);
+        counts[2].fetch_add(1, Relaxed);
+        assert_eq!(take_at(&raised, &taken, &counts, 6_100), Some(Pressure { warnings: 0, gpu_failures: 0, refused_allocations: 1 }));
     }
 }

@@ -4660,7 +4660,12 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
         loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(job) = jobs.get(i) else { break };
-            let ready = job.read(&mut tiled);
+            let Some(ready) = job.read(&mut tiled) else {
+                // The allocator refused it room: this thread's buffer goes, the read waits.
+                tiled = Vec::new();
+                staging::refused(job.key, job.size);
+                continue;
+            };
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
         }
     };

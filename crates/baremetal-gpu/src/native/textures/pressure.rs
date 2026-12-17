@@ -44,9 +44,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let shrunk = self.shrunk.len().saturating_sub(before);
         let (wraps, wrap_bytes) = self.host.trim_under_pressure();
         tracing::warn!(
-            "memory pressure ({} warnings from the system, {} command buffers the GPU had no memory for): gave up {copies} texture copies ({} MiB), shrank {shrunk} shown textures to their mip tails ({} MiB) and gave up {wraps} wraps of title pages ({} MiB); {} MiB of copies stay (targets, depth, GPU-written, shown or named)",
+            "memory pressure ({} warnings from the system, {} command buffers the GPU had no memory for, {} host allocations refused): gave up {copies} texture copies ({} MiB), shrank {shrunk} shown textures to their mip tails ({} MiB) and gave up {wraps} wraps of title pages ({} MiB); {} MiB of copies stay (targets, depth, GPU-written, shown or named)",
             pressure.warnings,
             pressure.gpu_failures,
+            pressure.refused_allocations,
             bytes >> 20,
             shrunk_bytes >> 20,
             wrap_bytes >> 20,
