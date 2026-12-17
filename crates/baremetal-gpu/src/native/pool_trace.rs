@@ -538,7 +538,13 @@ impl<W: Write> Writer<W> {
 }
 
 /// Reads a whole trace: its header and records. A record of an unknown kind is skipped.
-pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
+pub(crate) fn read(r: impl Read) -> io::Result<(Header, Vec<Record>)> {
+    read_cut(r, false).map(|(h, recs, _)| (h, recs))
+}
+
+/// [`read`], and with `cut_ok` a trace that ends inside a record (one still being written, an upload
+/// in progress) gives its whole records; the flag says it was cut.
+pub(crate) fn read_cut(mut r: impl Read, cut_ok: bool) -> io::Result<(Header, Vec<Record>, bool)> {
     let mut bytes = Vec::new();
     r.read_to_end(&mut bytes)?;
     if bytes.get(..4) != Some(&MAGIC[..]) {
@@ -558,7 +564,13 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
         stream_pool: Some(i.u64()?).filter(|&p| p != u64::MAX),
     };
     let mut records = Vec::new();
+    let mut cut = false;
     while i.at < bytes.len() {
+        let left = bytes.len() - i.at;
+        if cut_ok && (left < 5 || left - 5 < u32::from_le_bytes([bytes[i.at + 1], bytes[i.at + 2], bytes[i.at + 3], bytes[i.at + 4]]) as usize) {
+            cut = true;
+            break;
+        }
         let kind = i.u8()?;
         let len = i.u32()? as usize;
         let body = i.take(len)?;
@@ -647,7 +659,7 @@ pub(crate) fn read(mut r: impl Read) -> io::Result<(Header, Vec<Record>)> {
         };
         records.push(rec);
     }
-    Ok((header, records))
+    Ok((header, records, cut))
 }
 
 #[cfg(test)]
@@ -707,8 +719,13 @@ mod tests {
             w.record(r).unwrap();
         }
         let bytes = w.into_inner();
-        assert_eq!(read(&bytes[..]).unwrap(), (header, records));
+        assert_eq!(read(&bytes[..]).unwrap(), (header.clone(), records.clone()));
         assert!(read(&bytes[..bytes.len() - 1]).is_err(), "a cut record is an error");
+        // Unless a cut trace is asked for: then its whole records, however little of the last is there.
+        let whole = &records[..records.len() - 1];
+        assert_eq!(read_cut(&bytes[..bytes.len() - 1], true).unwrap(), (header.clone(), whole.to_vec(), true));
+        assert_eq!(read_cut(&bytes[..bytes.len() - 44], true).unwrap(), (header.clone(), whole.to_vec(), true));
+        assert_eq!(read_cut(&bytes[..], true).unwrap(), (header, records, false));
     }
 
     #[test]

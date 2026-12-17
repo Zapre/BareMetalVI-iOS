@@ -930,6 +930,290 @@ fn name_buffer(entry_buffer: &mut HashMap<u64, u64>, buffer_entries: &mut HashMa
     }
 }
 
+/// Page ranges `[from, to)` by pool, made disjoint and sorted.
+#[derive(Default)]
+struct Pages(HashMap<u64, Vec<(u64, u64)>>);
+
+impl Pages {
+    fn add(&mut self, pool: u64, at: u64, bytes: u64) {
+        self.0.entry(pool).or_default().push((at / PAGE, (at + bytes.max(1)).div_ceil(PAGE)));
+    }
+
+    fn of_buffer(&mut self, id: u64, bytes: u64) {
+        let (pool, page) = id_place(id);
+        self.add(pool, page * PAGE, bytes);
+    }
+
+    fn merged(mut self) -> Pages {
+        for v in self.0.values_mut() {
+            v.sort_unstable();
+            let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+            for &(a, b) in v.iter() {
+                match out.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+            *v = out;
+        }
+        self
+    }
+
+    /// Bytes of a merged set.
+    fn bytes(&self) -> u64 {
+        self.0.values().flatten().map(|&(a, b)| b - a).sum::<u64>() * PAGE
+    }
+
+    /// Bytes of this merged set that `other` (merged) does not cover; with `block` > 1, each piece
+    /// left is first widened to whole blocks of that many pages (a run made for it), still less
+    /// what `other` covers.
+    fn bytes_outside(&self, other: &Pages, block: u64) -> u64 {
+        let mut left = Pages::default();
+        for (pool, mine) in &self.0 {
+            let theirs = other.0.get(pool).map_or(&[][..], Vec::as_slice);
+            let mut i = 0;
+            for &(a, b) in mine {
+                let mut at = a;
+                while i < theirs.len() && theirs[i].1 <= at {
+                    i += 1;
+                }
+                let mut j = i;
+                while at < b {
+                    match theirs.get(j) {
+                        Some(&(ta, tb)) if ta < b => {
+                            if ta > at {
+                                left.0.entry(*pool).or_default().push((at, ta));
+                            }
+                            at = at.max(tb);
+                            j += 1;
+                        }
+                        _ => {
+                            left.0.entry(*pool).or_default().push((at, b));
+                            at = b;
+                        }
+                    }
+                }
+            }
+        }
+        if block <= 1 {
+            return left.bytes();
+        }
+        // Widened pieces may meet one another and what `other` covers: merge, then take that off.
+        for v in left.0.values_mut() {
+            for p in v.iter_mut() {
+                *p = (p.0 / block * block, p.1.div_ceil(block) * block);
+            }
+        }
+        left.merged().bytes_outside(other, 1)
+    }
+}
+
+/// One sample of [`views`], in bytes but the counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewsRow {
+    pub frame: u64,
+    /// Heap entries whose latest view is over a buffer the trace has, over a span (its own buffer),
+    /// and over none the trace knows.
+    pub entries: u64,
+    pub span_entries: u64,
+    pub unplaced: u64,
+    /// The distinct buffers those views name and their bytes, each whole: what a residency set over
+    /// the heaps pins of pool memory, and what a pass that names its heaps names today. Of them, the
+    /// ones the host has let go of, which only the views (and work in flight) keep.
+    pub named: u64,
+    pub named_bytes: u64,
+    pub named_gone: u64,
+    pub named_gone_bytes: u64,
+    /// Of the gone ones' bytes, the pages no buffer the host holds covers.
+    pub named_gone_alone: u64,
+    /// The pages the views themselves lie on, and of them those under no buffer the host holds:
+    /// what runs made for the views alone would have to cover; and that with each piece widened to
+    /// whole blocks of [`VIEW_RUN`].
+    pub view_pages: u64,
+    pub view_pages_unheld: u64,
+    pub view_runs_unheld: u64,
+    /// Every buffer over pool memory Metal holds (made, not freed): how many and their bytes; the
+    /// host's part; and the part let go of that no view names (work in flight, pairs).
+    pub held: u64,
+    pub held_bytes: u64,
+    pub host_bytes: u64,
+    pub gone_unnamed_bytes: u64,
+    pub sample: Sample,
+}
+
+impl ViewsRow {
+    /// What Metal would hold less with entries mirrored again off gone runs' buffers whenever no work
+    /// is in flight: the gone buffers views name go, and runs are made for the views no live run
+    /// covers, of their pages alone as `Regions::hold` makes them (capture 4, which mirrored so, had
+    /// made 643 MiB of such runs by its end).
+    pub fn rewrite_saves(&self) -> u64 {
+        self.named_gone_bytes.saturating_sub(self.view_pages_unheld)
+    }
+
+    /// [`ViewsRow::rewrite_saves`] if those runs were whole blocks of [`VIEW_RUN`] (the pool's runs
+    /// cut at the cap, should the follow make them): the least it saves.
+    pub fn rewrite_saves_in_blocks(&self) -> u64 {
+        self.named_gone_bytes.saturating_sub(self.view_runs_unheld)
+    }
+
+    /// What Metal would hold less had the idle policy kept the runs views name: no run is made a
+    /// second time over their pages, so of the gone buffers views name only the pages no live buffer
+    /// covers stay.
+    pub fn keep_saves(&self) -> u64 {
+        self.named_gone_bytes.saturating_sub(self.named_gone_alone)
+    }
+}
+
+/// The pages of a block a run made for a view alone may be widened to (the phone's cap on a run: 4 MiB).
+const VIEW_RUN: u64 = (4 << 20) / PAGE;
+
+/// What live views name, per sample of the trace (`--views`): each heap entry's latest
+/// [`Record::View`] says the buffer it is over (version 6; for older traces the newest buffer the
+/// host held over the view's range then). A view ends when Metal frees its buffer: the title wrote
+/// the entry over with something the trace does not record. Does not depend on the policy.
+pub(crate) fn views(records: &[Record]) -> Vec<ViewsRow> {
+    let has_ids = records.iter().any(|r| matches!(r, Record::View { buffer: Some(_), .. }));
+    let has_freed = records.iter().any(|r| matches!(r, Record::Buffer { event: BufferEvent::Freed, .. }));
+    // Buffers Metal holds: bytes, and whether the host let go.
+    let mut bufs: HashMap<u64, (u64, bool)> = HashMap::new();
+    // Entries: the buffer (None: a span, or none known), and the view's pool range.
+    let mut entries: HashMap<u64, (Option<u64>, u64, u64, u64)> = HashMap::new();
+    let mut names: HashMap<u64, HashSet<u64>> = HashMap::new();
+    let mut rows = Vec::new();
+    let unname = |names: &mut HashMap<u64, HashSet<u64>>, entry: u64, old: Option<u64>| {
+        if let Some(old) = old
+            && let Some(set) = names.get_mut(&old)
+        {
+            set.remove(&entry);
+            if set.is_empty() {
+                names.remove(&old);
+            }
+        }
+    };
+    for r in records {
+        match *r {
+            Record::Buffer { event: BufferEvent::Made, id, bytes, .. } => {
+                bufs.insert(id, (bytes, false));
+            }
+            Record::Buffer { event: BufferEvent::Released, id, .. } => {
+                if has_freed {
+                    if let Some(b) = bufs.get_mut(&id) {
+                        b.1 = true;
+                    }
+                } else {
+                    bufs.remove(&id);
+                }
+            }
+            Record::Buffer { event: BufferEvent::Freed, id, .. } => {
+                bufs.remove(&id);
+                for e in names.remove(&id).unwrap_or_default() {
+                    entries.remove(&e);
+                }
+            }
+            Record::View { entry, pool, offset, len, buffer, .. } => {
+                let buffer = match buffer {
+                    Some(b) => Some(b),
+                    None if has_ids || pool == u64::MAX => None,
+                    // The newest buffer the host holds that covers the view.
+                    None => bufs
+                        .iter()
+                        .filter(|&(&id, &(bytes, gone))| {
+                            let (p, page) = id_place(id);
+                            !gone && p == pool & 0xFF && page * PAGE <= offset && offset + len <= page * PAGE + bytes
+                        })
+                        .map(|(&id, _)| id)
+                        .max_by_key(|id| id & 0xFFFF_FFFF),
+                };
+                let old = entries.insert(entry, (buffer, pool, offset, len)).and_then(|o| o.0);
+                unname(&mut names, entry, old);
+                if let Some(b) = buffer {
+                    names.entry(b).or_default().insert(entry);
+                }
+            }
+            Record::Frame { frame, sample } if sample.wired_mib.is_some() || sample.metal_allocated_mib.is_some() => {
+                let mut row = ViewsRow { frame, sample, ..ViewsRow::default() };
+                let (mut host, mut gone_named, mut view) = (Pages::default(), Pages::default(), Pages::default());
+                for (&id, &(bytes, gone)) in &bufs {
+                    row.held += 1;
+                    row.held_bytes += bytes;
+                    let named = names.contains_key(&id);
+                    if named {
+                        row.named += 1;
+                        row.named_bytes += bytes;
+                    }
+                    match (gone, named) {
+                        (false, _) => {
+                            row.host_bytes += bytes;
+                            host.of_buffer(id, bytes);
+                        }
+                        (true, true) => {
+                            row.named_gone += 1;
+                            row.named_gone_bytes += bytes;
+                            gone_named.of_buffer(id, bytes);
+                        }
+                        (true, false) => row.gone_unnamed_bytes += bytes,
+                    }
+                }
+                for &(buffer, pool, offset, len) in entries.values() {
+                    match buffer {
+                        Some(b) if bufs.contains_key(&b) => {
+                            row.entries += 1;
+                            view.add(pool & 0xFF, offset, len);
+                        }
+                        _ if pool == u64::MAX => row.span_entries += 1,
+                        _ => row.unplaced += 1,
+                    }
+                }
+                let (host, gone_named, view) = (host.merged(), gone_named.merged(), view.merged());
+                row.named_gone_alone = gone_named.bytes_outside(&host, 1);
+                row.view_pages = view.bytes();
+                row.view_pages_unheld = view.bytes_outside(&host, 1);
+                row.view_runs_unheld = view.bytes_outside(&host, VIEW_RUN);
+                rows.push(row);
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+/// [`views`] as text: a line per sample (every `every`th, and the last), and the peaks.
+pub(crate) fn views_table(records: &[Record], every: usize) -> String {
+    use std::fmt::Write;
+    let rows = views(records);
+    let mib = |b: u64| b / MIB;
+    let o = |v: Option<u32>| v.map_or("-".to_string(), |v| v.to_string());
+    let mut out = format!(
+        "views: {} samples. Per sample: the entries with a view (over a span; over no buffer the trace knows), the buffers they name (each whole), of them the ones the host let go of (and the part of those no live buffer covers), the views' own pages (under no live buffer; in 4 MiB runs), what Metal holds over pool memory (the host's; let go and unnamed), and what Metal would hold less with entries mirrored off gone buffers when quiet (with runs of the views' pages; of 4 MiB blocks), or with named runs kept. MiB.\n",
+        rows.len()
+    );
+    let line = |r: &ViewsRow| {
+        format!(
+            "  frame {:>6}: entries {:>6} (span {:>4}, none {:>5}) name {:>5} buffers {:>5} MiB, gone {:>5} {:>5} MiB (alone {:>5}); views' pages {:>5} (unheld {:>4}, runs {:>4}); Metal holds {:>5} {:>5} MiB (host {:>5}, gone unnamed {:>5}); rewrite -{:<5} (-{:<5}) keep -{:<5} wired {:>5} metal {:>5} copies {:>5} spans {:>4} footprint {:>5}",
+            r.frame, r.entries, r.span_entries, r.unplaced, r.named, mib(r.named_bytes), r.named_gone, mib(r.named_gone_bytes), mib(r.named_gone_alone),
+            mib(r.view_pages), mib(r.view_pages_unheld), mib(r.view_runs_unheld), r.held, mib(r.held_bytes), mib(r.host_bytes), mib(r.gone_unnamed_bytes),
+            mib(r.rewrite_saves()), mib(r.rewrite_saves_in_blocks()), mib(r.keep_saves()), o(r.sample.wired_mib), o(r.sample.metal_allocated_mib), o(r.sample.texture_copies_mib), o(r.sample.spans_mib), o(r.sample.footprint_mib)
+        )
+    };
+    for (i, r) in rows.iter().enumerate() {
+        if i % every.max(1) == 0 || i + 1 == rows.len() {
+            let _ = writeln!(out, "{}", line(r));
+        }
+    }
+    for (what, pick) in [
+        ("most named", rows.iter().max_by_key(|r| r.named_bytes)),
+        ("most buffers named", rows.iter().max_by_key(|r| r.named)),
+        ("most wired", rows.iter().max_by_key(|r| r.sample.wired_mib)),
+        ("most Metal holds", rows.iter().max_by_key(|r| r.held_bytes)),
+        ("most kept by views alone", rows.iter().max_by_key(|r| r.named_gone_bytes)),
+    ] {
+        if let Some(r) = pick {
+            let _ = writeln!(out, " {what}:\n{}", line(r));
+        }
+    }
+    out
+}
+
 /// Least squares by the normal equations; `None` when they are singular.
 fn least_squares(xs: &[Vec<f64>], ys: &[f64]) -> Option<Vec<f64>> {
     let k = xs.first()?.len();
@@ -1269,6 +1553,64 @@ mod tests {
         let text = stale(&recs);
         assert!(text.contains("entries whose view was over a buffer when Metal freed it (version 6): 1"), "{text}");
         assert!(text.contains("first stale freed buffer still named: frame 4: buffer 0x7 freed while 1 entries' views were over it (first 0x100)"), "{text}");
+    }
+
+    /// `views`: three runs of 1 MiB at pages 0, 16 and 32 of pool 3. Entries name the first two; the
+    /// host lets the first go and makes a run of 2 MiB over pages 0-31, which no view is over yet. The
+    /// gone run is kept by its view alone, all of it under the new run; mirrored again it would go
+    /// and no run would be made. Once Metal frees it, its entry's view has ended.
+    #[test]
+    fn views_name_buffers_the_host_let_go_of() {
+        const M: u64 = 1 << 20;
+        let id = |page: u64, n: u64| (3 << 56) | (page << 32) | n;
+        let buf = |frame, event, id, bytes| Record::Buffer { frame, event, kind: BufferKind::Run, id, bytes };
+        let view = |frame, entry, offset, buffer| Record::View { frame, entry, title_at: 0x7000_0000 + offset, pool: 3, offset, len: 0x100, writable: false, again: false, buffer: Some(buffer) };
+        let at = |frame| Record::Frame { frame, sample: Sample::wired(1000) };
+        let recs = vec![
+            buf(1, BufferEvent::Made, id(0, 1), M),
+            buf(1, BufferEvent::Made, id(16, 2), M),
+            buf(1, BufferEvent::Made, id(32, 3), M),
+            view(2, 0x100, 0x80, id(0, 1)),
+            view(2, 0x120, 16 * PAGE + 0x80, id(16, 2)),
+            at(3),
+            buf(4, BufferEvent::Released, id(0, 1), M),
+            buf(4, BufferEvent::Released, id(32, 3), M),
+            buf(4, BufferEvent::Made, id(0, 4), 2 * M),
+            at(5),
+            buf(6, BufferEvent::Freed, id(0, 1), M),
+            buf(6, BufferEvent::Freed, id(32, 3), M),
+            at(7),
+        ];
+        let rows = views(&recs);
+        assert_eq!(rows.len(), 3);
+        let r = &rows[0];
+        assert_eq!((r.entries, r.named, r.named_bytes, r.named_gone, r.held, r.held_bytes, r.host_bytes), (2, 2, 2 * M, 0, 3, 3 * M, 3 * M));
+        assert_eq!((r.view_pages, r.view_pages_unheld, r.rewrite_saves(), r.keep_saves()), (2 * PAGE, 0, 0, 0));
+        let r = &rows[1];
+        assert_eq!((r.named, r.named_bytes, r.named_gone, r.named_gone_bytes, r.named_gone_alone), (2, 2 * M, 1, M, 0));
+        assert_eq!((r.held, r.held_bytes, r.host_bytes, r.gone_unnamed_bytes), (4, 5 * M, 3 * M, M));
+        assert_eq!((r.view_pages_unheld, r.rewrite_saves(), r.rewrite_saves_in_blocks(), r.keep_saves()), (0, M, M, M));
+        let r = &rows[2];
+        assert_eq!((r.entries, r.named, r.named_gone, r.held, r.held_bytes), (1, 1, 0, 2, 3 * M));
+        assert!(views_table(&recs, 1).contains("most kept by views alone:\n  frame      5:"), "{}", views_table(&recs, 1));
+    }
+
+    /// Pages outside another set, plain and with each piece widened to whole blocks.
+    #[test]
+    fn pages_outside_are_what_the_other_set_leaves() {
+        let mut a = Pages::default();
+        a.add(1, 10 * PAGE, 30 * PAGE);
+        a.add(1, 100 * PAGE, PAGE);
+        a.add(2, 0, 5 * PAGE);
+        let mut b = Pages::default();
+        b.add(1, 0, 15 * PAGE);
+        b.add(1, 20 * PAGE, 5 * PAGE);
+        let (a, b) = (a.merged(), b.merged());
+        assert_eq!(a.bytes(), 36 * PAGE);
+        // Pool 1: 15-19 and 25-39 and 100; pool 2: 0-4.
+        assert_eq!(a.bytes_outside(&b, 1), (5 + 15 + 1 + 5) * PAGE);
+        // Blocks of 64 pages: pool 1 0-63 less b's 20, 64-127; pool 2 0-63.
+        assert_eq!(a.bytes_outside(&b, 64), (44 + 64 + 64) * PAGE);
     }
 
     /// The title's map keeps the parts of a mapping another one cuts.

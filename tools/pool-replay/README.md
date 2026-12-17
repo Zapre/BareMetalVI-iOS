@@ -6,7 +6,7 @@ from the crate's sources with `#[path]`. `baremetal-gpu`'s own tests do not buil
 format is in `crates/baremetal-gpu/src/native/pool_trace.rs`; the replay and what it reports are in
 `pool_replay.rs` beside it.
 
-    cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [--rows] [--calibrate] [--stale] [--stream <pool id>] [<policy> ...]
+    cargo run --release --manifest-path tools/pool-replay/Cargo.toml -- <trace> [--rows] [--calibrate] [--stale] [--views [<every>]] [--partial] [--stream <pool id>] [<policy> ...]
     cargo test --release --manifest-path tools/pool-replay/Cargo.toml
 
 A policy is `name:key=value,...`:
@@ -47,5 +47,19 @@ log line of the open names it.
 `--stale` reads a version-5 trace's mappings, views and writes and names the writes into memory the title had
 moved: a write, a command's range or a writable view whose title address no longer lies over the pool range it
 went to (the title unmapped it or mapped it over other memory). It does not depend on the policy.
+
+`--views [<every>]` says per sample of the trace what live heap views name: the entries with a view, the
+distinct buffers they are over (count and MiB, each buffer whole: what a residency set over the heaps would pin
+of pool memory, and what a pass names when it names its heaps), how many of those the host had let go of (kept by
+the views alone), the pages the views themselves lie on, and what Metal holds over pool memory in all. Two
+estimates ride along: what Metal would hold less if entries were mirrored again off gone runs' buffers whenever
+no work is in flight (those buffers go; runs are made for the views no live run covers, of their pages alone or,
+in brackets, of whole 4 MiB blocks), and if the idle
+policy kept the runs views name (no run is made a second time over their pages). Version 6 traces name each
+view's buffer; for older ones the newest buffer the host held over the view's range stands in. Traces from before
+1eb415d2 lack the quick descriptor path's views. With `--views` no policy is replayed unless one is given.
+
+`--partial` reads a trace that ends inside a record (a copy of one still being written or uploaded) up to its
+last whole record, and says so.
 
 A trace is game-derived data. Keep it outside the repository.
