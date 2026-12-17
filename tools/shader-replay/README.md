@@ -41,6 +41,7 @@ Switches that matter here (all in the switch registry):
 
 * `BAREMETAL_SHADER_LOOP_LIMIT`: a translated loop is left after this many turns, per lane and per entry into the loop. The default is 16384 (`baremetal_shader::emit::DEFAULT_LOOP_LIMIT`, 2^14). It applies to every program. `BAREMETAL_SHADER_GEOMETRY_LOOP_LIMIT` lowers it for vertex and mesh programs only. The value is part of the translation, so each limit gives different DXIL (shown in each attempt's `dxil=`).
 * `BAREMETAL_SHADER_HEAP_KIND_GUARD` (0/1) and `BAREMETAL_POOL_RUNS_IDLE` (`measure` or a frame count turns use marks on; `off`/`0` leaves them off). Compare `summary.txt` or the DXIL hash to see whether they change a program at all.
+* `BAREMETAL_SHADER_MESH_COUNTS` (0/1): a mesh program sets its own output counts and reads uniform first lanes with no exchange. `translate --set BAREMETAL_SHADER_MESH_COUNTS=1` shows a title program's translation with it (`dxil.txt`: the `setMeshOutputCounts` call and the `dx.op.barrier` calls left).
 
 ## Run spec (TOML)
 

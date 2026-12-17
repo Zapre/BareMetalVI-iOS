@@ -269,8 +269,13 @@ pub fn summary(
     let o = phone_options();
     let _ = writeln!(
         t,
-        "  heap_kind_guard {}  memory_uses {}  zero_copy_memory {}  wave32_host {}  paired_waves {}",
-        o.heap_kind_guard, o.memory_uses, o.zero_copy_memory, o.wave32_host, o.paired_waves
+        "  heap_kind_guard {}  memory_uses {}  mesh_counts {}  zero_copy_memory {}  wave32_host {}  paired_waves {}",
+        o.heap_kind_guard,
+        o.memory_uses,
+        o.mesh_counts,
+        o.zero_copy_memory,
+        o.wave32_host,
+        o.paired_waves
     );
     let _ = writeln!(t, "  options     {o:?}");
     let sw = baremetal_shader::emit::translation_switches();
@@ -287,6 +292,7 @@ pub fn summary(
     let _ = writeln!(t, "  settings applied: {} (later wins)", settings.len());
     for name in [
         "BAREMETAL_SHADER_HEAP_KIND_GUARD",
+        "BAREMETAL_SHADER_MESH_COUNTS",
         "BAREMETAL_POOL_RUNS_IDLE",
         "BAREMETAL_SHADER_LOOP_LIMIT",
     ] {

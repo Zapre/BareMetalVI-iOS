@@ -70,7 +70,7 @@ fn err(e: windows::core::Error) -> String {
 }
 
 /// Copied verbatim from crates/baremetal-shader/src/emit/host.rs, lines 1240-1259 (test-only there).
-fn transition(
+pub fn transition(
     r: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,

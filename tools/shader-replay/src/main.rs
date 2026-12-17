@@ -23,6 +23,8 @@ mod child;
 #[cfg(windows)]
 mod d3d;
 #[cfg(windows)]
+mod mesh;
+#[cfg(windows)]
 mod parent;
 mod spec;
 
@@ -170,6 +172,8 @@ fn main() {
         "run" => parent::run(parse_common(args)),
         #[cfg(windows)]
         "child" => child::main(args.collect()),
+        #[cfg(windows)]
+        "mesh-child" => mesh::child(args.collect()),
         // Creates each device (no work is submitted) and says whether it runs SM 6.6.
         #[cfg(windows)]
         "probe" => {
