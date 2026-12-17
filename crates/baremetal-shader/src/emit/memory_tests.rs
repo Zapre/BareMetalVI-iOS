@@ -1382,6 +1382,94 @@ fn the_heap_kind_guard_gives_a_lane_whose_slot_holds_no_such_texture_the_null_on
     }
 }
 
+/// The heap kind guard where a condition chooses between two descriptors the program loads from
+/// the resource heap itself (`s_cselect_b64` of their dwords, on a root constant): the chosen
+/// index is guarded as a lane's own is, by a choice of the null texture's index where the slot
+/// holds no texture of the kind read, with no block of its own. Without the guard, as before.
+#[test]
+fn the_heap_kind_guard_gives_a_chosen_descriptor_the_null_texture_where_its_slot_holds_none() {
+    let mut w = vec![s_mov_b32(5, ZERO as u8), s_mov_b32(3, ZERO as u8)]; // s[4:5]: the resource heap at s4
+    w.extend(s_load(2, 32, 2, 0)); // s[32:35]: the result UAV, from the table at s2
+    w.extend(s_load(3, 8, 4, 0)); // s[8:15]: one image descriptor
+    w.extend(s_load(3, 16, 4, 32)); // s[16:23]: the next
+    w.push(S_WAITCNT_ALL);
+    w.extend([
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0x8598_1008, // s_cselect_b64 s[24:25], s[8:9], s[16:17]
+        0x859A_120A, // s_cselect_b64 s[26:27], s[10:11], s[18:19]
+        0x859C_140C, // s_cselect_b64 s[28:29], s[12:13], s[20:21]
+        0x859E_160E, // s_cselect_b64 s[30:31], s[14:15], s[22:23]
+    ]);
+    w.extend((0..2).map(|v| v_mov_b32(v, ZERO)));
+    // image_load v[2:5], v[0:1], s[24:31] dmask:0xf dim:2D unorm
+    w.extend([0xF000_1F08, 0x0006_0200]);
+    w.push(S_WAITCNT_ALL);
+    w.extend(buffer_store_dword(2, 32, 0)); // the texel's red, so the read is kept
+    w.push(S_ENDPGM);
+    let param = |root, user_data: u8| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot: user_data };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![param(RootType::Constants, 1), param(RootType::Table, 2), param(RootType::ResourceHeap, 4)],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot: 2,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lower_with = |guard: bool| {
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            view_marks: false,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            zero_copy_memory: false,
+            volume_uav_range: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            builder_fenced: false,
+        };
+        let options = super::Options { heap_kind_guard: guard, ..Default::default() };
+        lower::lower_graphics_pruned(&parts, false, None, options).expect("lower")
+    };
+    let off = lower_with(false);
+    let on = lower_with(true);
+    assert!(off.heap && on.heap, "a heap-direct read");
+    assert!(off.root_srvs.is_empty(), "without the guard no table is bound");
+    assert_eq!(on.root_srvs, [super::VIEW_STRIDES], "the guard reads the view-kind words");
+    let null = Some(i64::from(super::null_texture_view(super::VIEW_KIND_2D)));
+    let to_null = |l: &lower::Lowered| l.select_constants.iter().filter(|&&(held, other)| held.is_none() && other == null).count();
+    assert_eq!((to_null(&off), to_null(&on)), (0, 1));
+    assert_eq!(on.blocks, off.blocks, "a choice of index, no block around the read");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut on.dxil.clone()).expect("DXIL validation failed");
+    }
+}
+
 /// The host's null texture views (`emit`, "Heap kind guard") sit just below its null buffer
 /// views, one for each view kind a declared texture reads, and every texture kind the
 /// translator declares (1D, 2D, 3D, cube, and the arrays of the first two) has its own.

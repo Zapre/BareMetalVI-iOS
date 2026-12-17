@@ -117,9 +117,10 @@
 //!   where it is [`VIEW_KIND_OTHER`], and for a cube a cube array, which
 //!   the console reads with a cube's instructions), else the index of the
 //!   host's null texture view of that kind ([`null_texture_view`]), which
-//!   reads zeros. Shader views only: a texture read through an unordered
-//!   access view at a lane's own index is not guarded, nor is a descriptor
-//!   chosen by control flow or a condition among indices every lane shares.
+//!   reads zeros. So is the index of a descriptor a branch or a condition
+//!   chose among indices every lane shares (one handle, made at the join,
+//!   serves every read of it). Shader views only: a texture read through
+//!   an unordered access view at such an index is not guarded.
 //! * **Heap access** ([`HostShader::heap`], [`HostShader::heap_writes`],
 //!   added 2026-11-24): whether the shader takes descriptors from the
 //!   resource heap itself, and unordered access views among them; the

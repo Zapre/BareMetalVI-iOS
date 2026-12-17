@@ -11484,7 +11484,7 @@ impl<'a> Lower<'a> {
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.waterfall_loads.contains(load);
                 let index = match per_lane {
-                    true => self.texture_lane_guard(src, index, sampler, props),
+                    true => self.texture_index_guard(src, index, sampler, props),
                     false => index,
                 };
                 let h = self
@@ -11608,6 +11608,7 @@ impl<'a> Lower<'a> {
                 let index = self.uniform_heap_index(src, sampler);
                 let h = index.map(|index| {
                     let index = self.buffer_guard(src, index, sampler, props);
+                    let index = self.texture_index_guard(src, index, sampler, props);
                     self.s.heap_handle(self.cur, index, sampler, false, props)
                 });
                 self.cur = here;
@@ -11632,6 +11633,7 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let index = self.buffer_guard(src, index, sampler, props);
+                let index = self.texture_index_guard(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -11640,22 +11642,25 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let index = self.buffer_guard(src, index, sampler, props);
-                let index = self.texture_lane_guard(src, index, sampler, props);
+                let index = self.texture_index_guard(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
         }
     }
 
     /// The heap index to read a texture shader view at, for a descriptor
-    /// `src` each lane has its own of, from the resource heap itself (module
-    /// notes, "Heap kind guard"): `index`, or the host's null texture view of
-    /// the kind the resource is read as ([`super::null_texture_view`]) where
-    /// the slot's view-kind word says it holds no texture view of that kind.
-    /// A choice of index, not a block around the read as where every lane
-    /// shares the index: a branch on a lane's own index would leave the
-    /// read's derivatives undefined. `index` itself without
+    /// `src` from the resource heap itself that each lane has its own of, or
+    /// that a branch or a condition chose among indices every lane shares
+    /// (module notes, "Heap kind guard"): `index`, or the host's null texture
+    /// view of the kind the resource is read as
+    /// ([`super::null_texture_view`]) where the slot's view-kind word says
+    /// it holds no texture view of that kind. A choice of index, not a block
+    /// around the read as for one descriptor every lane loads: a branch on
+    /// a lane's own index would leave the read's derivatives undefined (and
+    /// a chosen descriptor's handle is made once, at its join, for every
+    /// read). `index` itself without
     /// [`Options::heap_kind_guard`](super::Options).
-    fn texture_lane_guard(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
+    fn texture_index_guard(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
         // Texture shader views only (DXIL resource kinds 1-9, not unordered
         // access: the host keeps no null texture a shader may store to).
         let kind = match super::texture_view_kind(props.0 & 0xFF) {
