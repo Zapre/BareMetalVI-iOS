@@ -70,9 +70,9 @@ pub fn native_options(atomic_locks: bool) -> Options {
         // only where the slot holds one (the view-kind table, [`heap_kind_guard`]). Part of the
         // options, so of the shader cache key.
         heap_kind_guard: heap_kind_guard(),
-        // `BAREMETAL_SHADER_MESH_COUNTS=1`: a mesh program reads a first lane its whole wave
-        // agrees on with no exchange between host waves (the translator's
-        // `lower/mesh_counts.rs`). Part of the options, so of the shader cache key.
+        // `BAREMETAL_SHADER_MESH_COUNTS=1`: a mesh program sets the output counts its allocation
+        // request carries and reads uniform first lanes with no exchange between host waves
+        // (`emit`, "Mesh output counts"). Part of the options, so of the shader cache key.
         mesh_counts: baremetal_core::switches::SHADER_MESH_COUNTS.on(),
         // `BAREMETAL_POOL_RUNS_IDLE` (`measure` or a frame count): page-table lookups mark the
         // pages they reach (`u0`), for the runs used lately. Part of the options, so of the key.

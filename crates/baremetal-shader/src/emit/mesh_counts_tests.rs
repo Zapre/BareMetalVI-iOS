@@ -1,15 +1,15 @@
-//! `Options::mesh_counts` (`lower/mesh_counts.rs`): a mesh program reads a first lane every lane
-//! of the wave agrees on without an exchange between host waves. Our own program
-//! (`native::synthetic::counted_mesh_code`), run on integers by the test executor
-//! (`bitcode/execute.rs`) with the option off and on: the two must leave the same triangles with
-//! the same vertices.
+//! `Options::mesh_counts` (`lower/mesh_counts.rs`): a mesh program sets the output counts its
+//! allocation request carries, and reads a first lane every lane of the wave agrees on without
+//! an exchange between host waves. Our own program (`native::synthetic::counted_mesh_code`), run
+//! on integers by the test executor (`bitcode/execute.rs`) with the option off and on: the two
+//! must leave the same triangles with the same vertices.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::bitcode::{MeshCall, TestProgram};
 use super::lower::Lowered;
-use super::{MeshFit, Options};
+use super::{MeshFit, MeshSplit, Options};
 use crate::native::HwStage;
 use crate::native::synthetic::{
     self, COUNTED_MOST, Element, counted_mesh_code, counted_triangle, row_elements,
@@ -19,6 +19,7 @@ use crate::native::synthetic::{
 pub(super) struct Made {
     barriers: usize,
     counts: Vec<(String, Vec<Option<i64>>)>,
+    kept: Option<&'static str>,
     own_reads: usize,
     program: TestProgram,
 }
@@ -35,6 +36,7 @@ pub(super) fn made(stage: HwStage, mut l: Lowered) -> Lowered {
         let made = Made {
             barriers: l.barriers,
             counts: l.mesh_count_calls.clone(),
+            kept: l.mesh_counts_kept,
             own_reads: l.mesh_own_reads,
             program,
         };
@@ -42,6 +44,8 @@ pub(super) fn made(stage: HwStage, mut l: Lowered) -> Lowered {
     }
     l
 }
+
+const NOT_SHOWN: &str = "counts not shown to be the same in every thread of the group";
 
 /// The native host's options, with the option `on` or off.
 fn options(on: bool, index_bounds: bool) -> Options {
@@ -241,6 +245,17 @@ fn expected(vertices: u32, primitives: u32) -> Vec<[Vertex; 3]> {
         .collect()
 }
 
+/// The counts the program asks for: its own, or one vertex and one primitive when either is 0 or
+/// past the most a group has.
+fn asked(vertices: u32, primitives: u32) -> (u32, u32) {
+    let inside = |n: u32| (1..=COUNTED_MOST).contains(&n);
+    if inside(vertices) && inside(primitives) {
+        (vertices, primitives)
+    } else {
+        (1, 1)
+    }
+}
+
 /// Counts at and around every edge: none, one, a row, a middle, the most, and past it.
 const COUNTS: [(u32, u32); 14] = [
     (0, 0),
@@ -259,10 +274,11 @@ const COUNTS: [(u32, u32); 14] = [
     (4000, 70000),
 ];
 
-/// With the option none of the program's three first-lane reads (the flag and the two counts) is
-/// exchanged between host waves: no group barrier is left. Without it, two barriers a read.
+/// With the option the program sets the counts its request carries, in one call, and none of its
+/// three first-lane reads (the flag and the two counts) is exchanged between host waves: no group
+/// barrier is left. Without it, the declared maxima and two barriers a read.
 #[test]
-fn a_mesh_program_exchanges_no_first_lane_its_wave_agrees_on() {
+fn a_mesh_program_sets_the_counts_its_request_carries_and_exchanges_nothing() {
     let container = synthetic::counted_mesh(None, false);
     let off = translated(&container, options(false, true), MeshFit::default());
     assert_eq!(off.counts.len(), 1);
@@ -271,24 +287,37 @@ fn a_mesh_program_exchanges_no_first_lane_its_wave_agrees_on() {
         [Some(128), Some(128)],
         "the declared maxima"
     );
-    assert_eq!((off.barriers, off.own_reads), (6, 0));
+    assert_eq!((off.barriers, off.own_reads, off.kept), (6, 0, None));
     let on = translated(&container, options(true, true), MeshFit::default());
-    assert_eq!(on.counts, off.counts);
-    assert_eq!((on.barriers, on.own_reads), (0, 3));
+    assert_eq!(on.counts.len(), 1, "one call");
+    assert_eq!(
+        on.counts[0].1[1..],
+        [None, None],
+        "the counts are the program's values, not constants"
+    );
+    assert_eq!((on.barriers, on.own_reads, on.kept), (0, 3, None));
     // The float program (the one drawn on a GPU) is the same program to the option.
     let floats = translated(
         &synthetic::counted_mesh(Some((77, 50)), true),
         options(true, true),
         MeshFit::default(),
     );
-    assert_eq!((floats.barriers, floats.own_reads), (0, 3));
+    assert_eq!(
+        (
+            floats.counts[0].1[1..].to_vec(),
+            floats.barriers,
+            floats.own_reads,
+            floats.kept
+        ),
+        (vec![None, None], 0, 3, None)
+    );
 }
 
 /// The picture is the same with the option off and on, for every count, with and without the
 /// corner check, whichever host wave arrives first: the triangles and their vertices' values.
 /// And it is what the program says it draws.
 #[test]
-fn a_mesh_program_draws_the_same_triangles_without_the_exchanges() {
+fn a_mesh_program_draws_the_same_triangles_with_its_own_counts() {
     let container = synthetic::counted_mesh(None, false);
     for index_bounds in [false, true] {
         let off = translated(&container, options(false, index_bounds), MeshFit::default());
@@ -298,7 +327,11 @@ fn a_mesh_program_draws_the_same_triangles_without_the_exchanges() {
                 let was = mesh_of(&off, &[vertices, primitives], reverse);
                 let now = mesh_of(&on, &[vertices, primitives], reverse);
                 assert_eq!((was.vertices, was.primitives), (128, 128));
-                assert_eq!((now.vertices, now.primitives), (128, 128));
+                assert_eq!(
+                    (now.vertices, now.primitives),
+                    asked(vertices, primitives),
+                    "{vertices} {primitives}"
+                );
                 let picture = drawn(&now, 8);
                 assert_eq!(
                     picture,
@@ -310,41 +343,55 @@ fn a_mesh_program_draws_the_same_triangles_without_the_exchanges() {
                     expected(vertices, primitives),
                     "{vertices} {primitives}"
                 );
+                // Every primitive inside the count is its lane's, culled or not; none past it is.
+                assert_eq!(
+                    now.corners.len() as u32,
+                    now.primitives,
+                    "{vertices} {primitives}"
+                );
             }
         }
     }
 }
 
-/// A count that is the first lane of a value each lane makes for itself (the column, here) is
-/// not the same in every lane: that read keeps its exchange. Its result is the wave's, so the
-/// flag and the counts selected from it are the same in every lane of a wave, and their reads
-/// need no exchange.
+/// A count that is the first lane of a value each lane makes for itself (the column, here) is a
+/// wave's, not shown to be the group's: that read keeps its exchange and the program its declared
+/// maxima. The flag and the counts selected from it are then the same in every lane of a wave,
+/// so their reads still need no exchange.
 #[test]
-fn a_count_read_from_a_lane_of_its_own_keeps_its_exchange() {
+fn a_count_read_from_a_lane_of_its_own_keeps_its_exchange_and_the_declared_maxima() {
     let code = counted_mesh_code(Some((77, 50)), false);
     // v_lshrrev_b32 v2, 4, v0; then v_readfirstlane_b32 s0, v1
     let code = inserted(&code, &[0x2C04_0084], &[0x7E00_0501]);
     let container = container(&code, &[]);
     let off = translated(&container, options(false, true), MeshFit::default());
     let on = translated(&container, options(true, true), MeshFit::default());
-    assert_eq!((off.barriers, off.own_reads), (8, 0));
-    assert_eq!((on.barriers, on.own_reads), (2, 3));
+    assert_eq!((off.barriers, off.own_reads, off.kept), (8, 0, None));
+    assert_eq!(
+        (on.barriers, on.own_reads, on.kept),
+        (2, 3, Some(NOT_SHOWN))
+    );
+    assert_eq!(on.counts[0].1[1..], [Some(128), Some(128)]);
     assert_eq!(
         drawn(&mesh_of(&on, &[], false), 8),
         drawn(&mesh_of(&off, &[], true), 8)
     );
 }
 
-/// The wave's index is one value in a console wave: a count made of it needs no exchange to
-/// read.
+/// The wave's index is one value in a console wave and another in the next: a count made of it
+/// needs no exchange to read, and is not the group's.
 #[test]
-fn a_count_made_of_the_wave_index_needs_no_exchange() {
+fn a_count_made_of_the_wave_index_is_a_waves_and_not_the_groups() {
     let code = counted_mesh_code(Some((77, 50)), false);
     // s_bfe_u32 s2, s3, 0x40018; then s_mov_b32 s0, s2
     let code = inserted(&code, &[0x9382_FF03, 0x0004_0018], &[0xBE80_0302]);
     let container = container(&code, &[]);
     let on = translated(&container, options(true, true), MeshFit::default());
-    assert_eq!((on.barriers, on.own_reads), (0, 3));
+    assert_eq!(
+        (on.barriers, on.own_reads, on.kept),
+        (0, 3, Some(NOT_SHOWN))
+    );
+    assert_eq!(on.counts[0].1[1..], [Some(128), Some(128)]);
     let off = translated(&container, options(false, true), MeshFit::default());
     assert_eq!(
         drawn(&mesh_of(&on, &[], false), 8),
@@ -352,10 +399,26 @@ fn a_count_made_of_the_wave_index_needs_no_exchange() {
     );
 }
 
-/// A count the lanes select under a mask of their own is each lane's: its read is exchanged.
+/// A program without a request, or whose counts the lanes select under a mask of their own, keeps
+/// the declared maxima, and says why.
 #[test]
-fn a_count_selected_under_a_mask_of_the_lanes_own_keeps_its_exchange() {
+fn a_program_whose_counts_cannot_be_had_keeps_the_declared_maxima() {
     let code = counted_mesh_code(Some((77, 50)), false);
+    // The request made a no-op: s_sendmsg of another message (MSG_INTERRUPT, 1).
+    let silent: Vec<u32> = code
+        .iter()
+        .map(|&w| if w == 0xBF90_0009 { 0xBF90_0001 } else { w })
+        .collect();
+    let on = translated(
+        &container(&silent, &[]),
+        options(true, true),
+        MeshFit::default(),
+    );
+    assert_eq!(
+        (on.kept, on.counts[0].1[1..].to_vec()),
+        (Some("no allocation request"), vec![Some(128), Some(128)])
+    );
+    assert_eq!(on.own_reads, 3, "the reads are still the lanes' own");
     // The vertex count selected under a compare of the lane: v_cndmask_b32 v21, s0, 1, vcc after
     // v_cmp_gt_u32 vcc, 5, v0 (in place of the select under the all-or-nothing mask).
     let select = [0xD501_0015, 0x0011_0200];
@@ -370,7 +433,60 @@ fn a_count_selected_under_a_mask_of_the_lanes_own_keeps_its_exchange() {
         options(true, true),
         MeshFit::default(),
     );
-    assert_eq!((on.own_reads, on.barriers), (2, 2));
+    assert_eq!(
+        (on.kept, on.own_reads, on.barriers),
+        (Some(NOT_SHOWN), 2, 2),
+        "that count's read is exchanged"
+    );
+}
+
+/// Not yet with their own counts: a pass of a split, a program with clip distances and a program
+/// with a loop keep the declared maxima, and say why. Their first-lane reads are their own all
+/// the same.
+#[test]
+fn a_pass_of_a_split_clip_distances_and_a_loop_keep_the_declared_maxima() {
+    let code = counted_mesh_code(Some((77, 50)), false);
+    let fit = MeshFit {
+        reorder: false,
+        split: Some(MeshSplit {
+            pass: 1,
+            excluded: 8,
+        }),
+    };
+    let pass = translated(&container(&code, &[]), options(true, true), fit);
+    assert_eq!(
+        (pass.kept, pass.counts[0].1[1..].to_vec()),
+        (Some("a pass of a split"), vec![Some(120), Some(128)])
+    );
+    let clip = Element {
+        name: "SV_ClipDistance",
+        index: 0,
+        kind: 6,
+        row: 2,
+        col: 0,
+        cols: 2,
+    };
+    let clipped = translated(
+        &container(&code, std::slice::from_ref(&clip)),
+        options(true, true),
+        MeshFit::default(),
+    );
+    assert_eq!(clipped.kept, Some("clip or cull distances"));
+    let tested = [
+        0xB01C_0000, // s_movk_i32 s28, 0
+        0x811C_811C, // loop: s_add_i32 s28, s28, 1
+        0xBF0A_841C, // s_cmp_lt_u32 s28, 4
+        0xBF85_FFFD, // s_cbranch_scc1 loop
+    ];
+    let looped = translated(
+        &container(&[&tested[..], &code[..]].concat(), &[]),
+        options(true, true),
+        MeshFit::default(),
+    );
+    assert_eq!(looped.kept, Some("a loop"));
+    for made in [pass, clipped, looped] {
+        assert_eq!((made.own_reads, made.barriers), (3, 0));
+    }
 }
 
 /// The counted program with its vertex count loaded from a buffer of the table in its first
@@ -479,12 +595,12 @@ fn lowered_with_a_loaded_count(load: u32, on: bool) -> Lowered {
     super::lower::lower_graphics_pruned(&parts, false, None, options(on, true)).unwrap()
 }
 
-/// A count every lane loads from one place in a buffer is the same in every lane: a buffer load
-/// that enables neither its index nor its offset register reads the same address in every lane,
+/// A count every lane loads from one place in a buffer is the group's: a buffer load that
+/// enables neither its index nor its offset register reads the same address in every lane,
 /// whatever the register it names holds (the lane, here). With the offset register enabled
 /// each lane loads at its own address, and the read of the first keeps its exchange.
 #[test]
-fn a_count_every_lane_loads_from_one_address_needs_no_exchange() {
+fn a_count_every_lane_loads_from_one_address_is_the_groups() {
     // buffer_load_dword v9, v0, s[12:15], 0 offset:20, then the same with `offen`.
     let (fixed, own_offset) = (0xE030_0014, 0xE030_1014);
     let off = lowered_with_a_loaded_count(fixed, false);
@@ -494,7 +610,15 @@ fn a_count_every_lane_loads_from_one_address_needs_no_exchange() {
         "four reads, each exchanged"
     );
     let on = lowered_with_a_loaded_count(fixed, true);
-    assert_eq!((on.barriers, on.mesh_own_reads), (0, 4));
+    assert_eq!(
+        (on.barriers, on.mesh_own_reads, on.mesh_counts_kept),
+        (0, 4, None)
+    );
+    assert_eq!(on.mesh_count_calls[0].1[1..], [None, None]);
     let on = lowered_with_a_loaded_count(own_offset, true);
-    assert_eq!((on.barriers, on.mesh_own_reads), (2, 3));
+    assert_eq!(
+        (on.barriers, on.mesh_own_reads, on.mesh_counts_kept),
+        (2, 3, Some(NOT_SHOWN))
+    );
+    assert_eq!(on.mesh_count_calls[0].1[1..], [Some(128), Some(128)]);
 }

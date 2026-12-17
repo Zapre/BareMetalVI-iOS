@@ -458,7 +458,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SHADER_GEOMETRY_LOOP_LIMIT` | int | unset | value | experimental | Turns before a vertex or mesh program's loop stops, if below SHADER_LOOP_LIMIT: caps draws whose loop counts are wrong |
 | [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 1024 | value | experimental | 64 raw loads, 128 quad swaps, 512 LDS wave lockstep first, 1024 declared early depth (#23, #627, #745, review 12-15) |
 | `BAREMETAL_SHADER_HEAP_KIND_GUARD` | bool | off | number | experimental | 1: a texture at a heap slot a shader computes is read only where the slot holds one, else zeros (needs a prebake) |
-| `BAREMETAL_SHADER_MESH_COUNTS` | bool | off | number | experimental | 1: a mesh shader reads a first lane its whole wave agrees on with no exchange between host waves (needs a prebake) |
+| `BAREMETAL_SHADER_MESH_COUNTS` | bool | off | number | experimental | 1: a mesh shader sets its own output counts and reads uniform first lanes with no exchange (needs a prebake) |
 | `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
 | `BAREMETAL_TRACE_CONSOLE_FLOW` | bool | off | set | diagnostic | Prints one stderr line per program lowered with console flow and why, plus flow details |
 | `BAREMETAL_WARP` | bool | off | number | deprecated | Uses the D3D12 WARP software adapter instead of hardware (Windows host only) |

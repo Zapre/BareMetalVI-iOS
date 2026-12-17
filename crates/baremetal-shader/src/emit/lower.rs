@@ -199,8 +199,10 @@ pub(crate) struct Lowered {
     /// The `setMeshOutputCounts` calls, with their constant arguments.
     #[cfg(test)]
     pub mesh_count_calls: Vec<(String, Vec<Option<i64>>)>,
-    /// With `Options::mesh_counts`: how many first-lane reads are the thread's own value
-    /// (`lower/mesh_counts.rs`).
+    /// With `Options::mesh_counts`: why a mesh program keeps the declared maxima, if it does,
+    /// and how many first-lane reads are the thread's own value (`lower/mesh_counts.rs`).
+    #[cfg(test)]
+    pub mesh_counts_kept: Option<Why>,
     #[cfg(test)]
     pub mesh_own_reads: usize,
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
@@ -2936,6 +2938,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             mesh_count_calls: self.s.m.written_call_args("dx.op.setMeshOutputCounts"),
             #[cfg(test)]
+            mesh_counts_kept: self.mesh_counts.kept,
+            #[cfg(test)]
             mesh_own_reads: self.mesh_counts.own_reads,
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
@@ -2989,6 +2993,7 @@ impl<'a> Lower<'a> {
             Ok(())
         })?;
         if let Some(mesh) = self.s.mesh {
+            self.mesh_counts_plan();
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
@@ -3030,6 +3035,7 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                self.mesh_counts_at(b, i).map_err(|w| unsupported(p.blocks[b].insts[i].machine.offset, w))?;
                 if self.synchronized && p.blocks[b].insts[i].name() == "s_barrier" {
                     self.schedule_regions.push((region_head, self.cur, region_on));
                     let next = self.schedule_barrier();
@@ -3079,6 +3085,7 @@ impl<'a> Lower<'a> {
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
                 self.split_barrier();
             }
+            self.mesh_counts_at(b, p.blocks[b].insts.len()).map_err(|w| unsupported(p.blocks[b].offset, w))?;
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
             if self.synchronized {
@@ -7257,6 +7264,11 @@ impl<'a> Lower<'a> {
         }
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
+        }
+        // The program's own counts, set where its request is (`lower/mesh_counts.rs`): nothing
+        // is written before them.
+        if self.mesh_counts_planned() {
+            return Ok(());
         }
         let e = self.s.entry;
         let void = self.s.t.void;

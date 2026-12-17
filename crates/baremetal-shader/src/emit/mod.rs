@@ -239,6 +239,18 @@
 //!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
+//! * **Mesh output counts** ([`Options::mesh_counts`], added 2026-12-17): the
+//!   output counts are the declared maxima, set at entry, with each lane's
+//!   primitive culled first. With the option, a mesh program whose allocation
+//!   request carries counts that every thread of the group can be shown to
+//!   hold calls `SetMeshOutputCounts` with those (at most the declared
+//!   maxima) where its request
+//!   is: each lane inside the primitive count culls its primitive right
+//!   after the call. A
+//!   first-lane read of a value that is the same in every lane of its
+//!   console wave is then the thread's own value, with no exchange between
+//!   the host's two waves and so no group barrier. `lower/mesh_counts.rs`
+//!   has the rules of the proof and what keeps the declared maxima.
 
 mod bitcode;
 #[cfg(all(test, windows))]
@@ -682,10 +694,11 @@ pub struct Options {
     /// (a phone's GPU faulted in such draws). Off by default; the native host sets it from
     /// `BAREMETAL_SHADER_MESH_INDEX_BOUNDS=1`. Part of the cache key.
     pub mesh_index_bounds: bool,
-    /// A mesh program's first-lane read of a value that is the same in every lane of its
-    /// console wave is the thread's own value, with no exchange between host waves
-    /// (`lower/mesh_counts.rs`). Off by default; the native host sets it from
-    /// `BAREMETAL_SHADER_MESH_COUNTS=1`. Part of the cache key.
+    /// A mesh program passes `SetMeshOutputCounts` the counts its allocation request carries,
+    /// where every thread of the group can be shown to hold them, and a first-lane read of a
+    /// value the same in every lane of its console wave is the thread's own value, with no
+    /// exchange between host waves (module notes, "Mesh output counts"). Off by default; the
+    /// native host sets it from `BAREMETAL_SHADER_MESH_COUNTS=1`. Part of the cache key.
     pub mesh_counts: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a

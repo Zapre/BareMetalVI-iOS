@@ -827,7 +827,7 @@ super::switches! {
     SHADER_HEAP_KIND_GUARD: Bool = "off", Shader, Experimental, Number,
         "1: a texture at a heap slot a shader computes is read only where the slot holds one, else zeros (needs a prebake)";
     SHADER_MESH_COUNTS: Bool = "off", Shader, Experimental, Number,
-        "1: a mesh shader reads a first lane its whole wave agrees on with no exchange between host waves (needs a prebake)";
+        "1: a mesh shader sets its own output counts and reads uniform first lanes with no exchange (needs a prebake)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

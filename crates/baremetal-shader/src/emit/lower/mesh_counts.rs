@@ -1,16 +1,20 @@
-//! A mesh program's first-lane reads that need no exchange
+//! A mesh program's own output counts, and first-lane reads that need no exchange
 //! ([`Options::mesh_counts`](crate::emit::Options)).
 //!
-//! A wave64 mesh program's `v_readfirstlane_b32` reads the first lane of its console wave, which
-//! the host's two waves exchange through group-shared memory between two group barriers
-//! ([`Lower::mesh_first_lane`]). Where every thread of the wave is shown to hold the same value
-//! there is nothing to exchange.
+//! The console program sends its counts once, from one lane: `s_sendmsg` with
+//! `MSG_GS_ALLOC_REQ` and `m0 = vertices | primitives << 12`. DXIL wants one
+//! `SetMeshOutputCounts` call that dominates every output write, and every thread of the group
+//! to make it with the same values. So the request's `m0` is made again, as a scalar expression,
+//! at the end of the last block before the request that every thread runs once (the site), and
+//! only where it can be shown that every thread of the group holds the same value there
+//! ([`Same::Group`]). Otherwise the program keeps the declared maxima, as without the option.
 //!
 //! What is proven, by structural induction over the SSA form: any two threads of the scope that
 //! both run a value's definition get the same value. A use is dominated by its definition, so
 //! all the threads at a use hold one value. The rules ([`Lower::mesh_same`]):
 //!
-//! * user data, the group input (`v5`, the host's group id) and the wave's index (`s3`);
+//! * user data, and the group input (`v5`, the host's group id); for a console wave also the
+//!   wave's index (`s3`);
 //! * a scalar instruction of the pure list, or a scalar load, of such values, reading no lane
 //!   mask; loads only in a program that writes no memory;
 //! * a vector instruction of the pure list with no guard (every thread that reaches it writes
@@ -18,8 +22,8 @@
 //!   is a function of uniform conditions alone (all of the lanes or none); a buffer load through
 //!   such a descriptor at such an address (the index and offset registers it enables: with
 //!   neither, every lane loads from one place);
-//! * a first-lane read of such a value (any lane holds it), or one the translation exchanges
-//!   between the two host waves, whatever it reads;
+//! * a first-lane read of such a value (any lane holds it); for a console wave also a read the
+//!   translation exchanges between the two host waves, whatever it reads;
 //! * a join where one value arrives on every edge; or, outside any loop, a join every thread
 //!   enters by the same edge (every branch on every path to it tests such a condition) of such
 //!   values.
@@ -28,13 +32,27 @@
 //! holds the first lane's value whatever EXEC is (with no lane on the console reads lane 0, which
 //! holds it too), so such a read is the thread's own value and needs no exchange
 //! ([`Same::Wave`] is enough: the console reads within one wave).
+//!
+//! With the counts set at the site, they are clamped to the declared maxima, no vertex means no
+//! primitive (a culled primitive names vertex 0), and right after the call each lane below the
+//! primitive count culls its primitive, so a primitive its lane never exports is defined. The
+//! program's own writes follow as they are: a program that keeps to the counts it asked for
+//! draws what it drew.
+//!
+//! Not yet, and so with the declared maxima: a pass of a split (it declares fewer vertices), a
+//! program with clip or cull distances (its vertices want their defaults,
+//! [`Lower::mesh_vertex_defaults`]) and a program with a loop (a lane its limit stops may return
+//! before the call, [`Lower::stopped_lanes_pass_barriers`]). A request the first thread does
+//! not reach still sets the counts it would have carried.
 
 use std::cell::{OnceCell, RefCell};
 
-use super::Lower;
+use super::{Lower, Why};
+use crate::emit::bitcode::{Attr, Bin, V, pred};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::io::Input;
-use crate::ir::{EXEC, Inst, Reg, VCC, Value};
+use crate::ir::{EXEC, Inst, M0, Reg, VCC, Value};
+use crate::native::StageIo;
 use crate::structure::{Atom, LaneExit, Map};
 
 /// How far a value is shown to be one value.
@@ -42,12 +60,33 @@ use crate::structure::{Atom, LaneExit, Map};
 pub(super) enum Same {
     /// In every thread of a console wave (both host halves of it).
     Wave,
+    /// In every thread of the group.
+    Group,
+}
+
+/// The request's `m0` over values the site holds.
+#[derive(Debug)]
+enum Term {
+    Value(Value),
+    Const(u32),
+    Op(Bin, Box<Term>, Box<Term>),
+}
+
+/// Where a program's counts are set: before instruction `index` of IR block `block` (its end
+/// when `index` is its instruction count).
+#[derive(Debug)]
+struct CountSite {
+    block: usize,
+    index: usize,
+    m0: Term,
 }
 
 /// The program's shape, as the proofs read it.
 struct Shape {
     reached: Vec<bool>,
     cycle: Vec<bool>,
+    once: Vec<bool>,
+    idom: Vec<usize>,
     /// Whether the program stores to memory, so that two loads of one address may differ.
     writes_memory: bool,
 }
@@ -57,6 +96,9 @@ struct Shape {
 pub(super) struct MeshCounts {
     /// The option.
     pub on: bool,
+    site: Option<CountSite>,
+    /// Why the counts stay the declared maxima, where the option is on and they do.
+    pub kept: Option<Why>,
     /// First-lane reads lowered as the thread's own value.
     pub own_reads: usize,
     same: RefCell<Map<(Value, Same), bool>>,
@@ -114,15 +156,32 @@ impl Lower<'_> {
             for (k, &b) in order.iter().enumerate() {
                 index[b] = k;
             }
+            let cycle = super::cycle_blocks(p);
             Shape {
                 reached: index.iter().map(|&k| k != usize::MAX).collect(),
-                cycle: super::cycle_blocks(p),
+                once: super::once_blocks_after(p, &cycle),
+                cycle,
+                idom: crate::ir::idoms(&p.blocks, &order, &index),
                 writes_memory: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                     let name = i.name();
                     (name.contains("store") || name.contains("atomic")) && !name.starts_with("ds_")
                 }),
             }
         })
+    }
+
+    /// Whether block `a` dominates block `b`.
+    fn mesh_dominates(&self, a: usize, mut b: usize) -> bool {
+        let idom = &self.mesh_shape().idom;
+        loop {
+            if a == b {
+                return true;
+            }
+            if idom[b] == b || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        }
     }
 
     /// Whether the translation reads `inst`, a `v_readfirstlane_b32` of block `b`, across the two
@@ -137,9 +196,21 @@ impl Lower<'_> {
                 .any(|w| self.waterfall_reads.contains(&w.1))
     }
 
+    /// Whether the group is one console wave, so that the wave's value is the group's.
+    fn mesh_one_wave(&self) -> bool {
+        self.s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() <= self.wave())
+    }
+
     /// Whether `v`, a value of `reg`, is shown to be one value in every thread of `same` that
     /// runs its definition (the module's text has the rules). What is not shown is not so.
     pub(super) fn mesh_same(&self, same: Same, reg: Reg, v: Value) -> bool {
+        let same = if self.mesh_one_wave() {
+            Same::Wave
+        } else {
+            same
+        };
         if let Some(&known) = self.mesh_counts.same.borrow().get(&(v, same)) {
             return known;
         }
@@ -346,5 +417,229 @@ impl Lower<'_> {
             self.mesh_counts_apply() && self.mesh_same_operand(Same::Wave, inst, f.src.first());
         self.mesh_counts.own_reads += usize::from(own);
         own
+    }
+
+    /// Whether `v` holds its value where the site's code runs.
+    fn mesh_site_holds(&self, site: (usize, usize), v: Value) -> bool {
+        match self.def_block.get(&v) {
+            None => true,
+            Some(&b) if b != site.0 => self.mesh_dominates(b, site.0),
+            Some(_) => {
+                self.phi_at.contains_key(&v) || self.def_site(v).is_some_and(|(_, i)| i < site.1)
+            }
+        }
+    }
+
+    /// `v` of scalar register `reg`, on the way to the request's `m0`, over values the site
+    /// holds, each the group's; through the scalar instructions between the site and the request.
+    fn mesh_count_term(
+        &self,
+        site: (usize, usize),
+        reg: Reg,
+        v: Value,
+        depth: u32,
+    ) -> Result<Term, Why> {
+        const MOVED: Why = "an allocation request the count site cannot compute";
+        if self.mesh_site_holds(site, v) {
+            if !self.mesh_same(Same::Group, reg, v) {
+                return Err("counts not shown to be the same in every thread of the group");
+            }
+            return Ok(Term::Value(v));
+        }
+        let (b, i) = self.def_site(v).ok_or(MOVED)?;
+        let inst = &self.x.p.blocks[b].insts[i];
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            src,
+            ..
+        } = &inst.fields
+        else {
+            return Err(MOVED);
+        };
+        if depth > 16 || Reg::S(*code) != reg || lane_mask(reg) {
+            return Err(MOVED);
+        }
+        let operand = |k: usize| -> Result<Term, Why> {
+            match src.get(k) {
+                Some(&Operand::Scalar { code, .. }) if code != NULL && !lane_mask(Reg::S(code)) => {
+                    let x = inst.read(Reg::S(code)).ok_or(MOVED)?;
+                    self.mesh_count_term(site, Reg::S(code), x, depth + 1)
+                }
+                Some(&Operand::Const(k)) => {
+                    crate::resource::inline(k).map(Term::Const).ok_or(MOVED)
+                }
+                Some(&Operand::Literal(x)) => Ok(Term::Const(x)),
+                _ => Err(MOVED),
+            }
+        };
+        let op = match inst.name() {
+            "s_mov_b32" => return operand(0),
+            "s_or_b32" => Bin::Or,
+            "s_and_b32" => Bin::And,
+            "s_xor_b32" => Bin::Xor,
+            "s_add_i32" | "s_add_u32" => Bin::Add,
+            "s_sub_i32" | "s_sub_u32" => Bin::Sub,
+            "s_lshl_b32" => Bin::Shl,
+            "s_lshr_b32" => Bin::LShr,
+            _ => return Err(MOVED),
+        };
+        Ok(Term::Op(op, Box::new(operand(0)?), Box::new(operand(1)?)))
+    }
+
+    /// Where the program's counts can be set, and its request's `m0` there.
+    fn mesh_count_site(&self) -> Result<CountSite, Why> {
+        let (p, shape) = (self.x.p, self.mesh_shape());
+        // Not yet (the module's text).
+        if self.mesh_split().is_some() {
+            return Err("a pass of a split");
+        }
+        if self.s.outputs.iter().any(|o| matches!(o.kind, 6 | 7)) {
+            return Err("clip or cull distances");
+        }
+        if (0..p.blocks.len()).any(|b| shape.reached[b] && shape.cycle[b]) {
+            return Err("a loop");
+        }
+        let requests: Vec<(usize, usize)> = (0..p.blocks.len())
+            .filter(|&b| shape.reached[b])
+            .flat_map(|b| {
+                p.blocks[b].insts.iter().enumerate().filter_map(move |(i, inst)| {
+                    let request = inst.name() == "s_sendmsg"
+                        && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == super::GS_ALLOC_REQ);
+                    request.then_some((b, i))
+                })
+            })
+            .collect();
+        let &[(at, i)] = &requests[..] else {
+            return Err(if requests.is_empty() {
+                "no allocation request"
+            } else {
+                "several allocation requests"
+            });
+        };
+        // The last block before the request that every thread runs, once.
+        let mut block = at;
+        while !shape.once[block] {
+            let up = shape.idom[block];
+            if up == block || up == usize::MAX {
+                return Err("an allocation request no block every thread runs comes before");
+            }
+            block = up;
+        }
+        let index = if block == at {
+            i
+        } else {
+            p.blocks[block].insts.len()
+        };
+        let before = |&(b, e): &(usize, usize)| {
+            shape.reached[b]
+                && if b == block {
+                    e < index
+                } else {
+                    !self.mesh_dominates(block, b)
+                }
+        };
+        if self.exports.keys().any(before) {
+            return Err("an export the allocation request does not come before");
+        }
+        let m0 = p.blocks[at].insts[i]
+            .read(Reg::S(M0))
+            .ok_or("an allocation request without m0")?;
+        Ok(CountSite {
+            block,
+            index,
+            m0: self.mesh_count_term((block, index), Reg::S(M0), m0, 0)?,
+        })
+    }
+
+    /// Plans the counts before anything is lowered: [`Self::mesh_counts_planned`] says whether
+    /// the program sets its own.
+    pub(super) fn mesh_counts_plan(&mut self) {
+        if !self.mesh_counts_apply() {
+            return;
+        }
+        match self.mesh_count_site() {
+            Ok(site) => self.mesh_counts.site = Some(site),
+            Err(why) => self.mesh_counts.kept = Some(why),
+        }
+    }
+
+    pub(super) fn mesh_counts_planned(&self) -> bool {
+        self.mesh_counts.site.is_some()
+    }
+
+    fn mesh_term(&mut self, term: &Term) -> Result<V, Why> {
+        Ok(match term {
+            Term::Value(v) => self.i32_of(*v)?,
+            Term::Const(k) => self.s.m.i32(*k),
+            Term::Op(op, a, b) => {
+                let (a, b) = (self.mesh_term(a)?, self.mesh_term(b)?);
+                let c = self.cur;
+                let b = if matches!(op, Bin::Shl | Bin::LShr) {
+                    // A scalar shift takes five bits of its count.
+                    let k31 = self.s.m.i32(31);
+                    self.s.m.bin(c, Bin::And, b, k31)
+                } else {
+                    b
+                };
+                self.s.m.bin(c, *op, a, b)
+            }
+        })
+    }
+
+    /// The smaller of `x` and the constant `most`.
+    fn mesh_at_most(&mut self, x: V, most: u32) -> V {
+        let c = self.cur;
+        let k = self.s.m.i32(most);
+        let over = self.s.m.cmp(c, pred::IUGT, x, k);
+        self.s.m.select(c, over, k, x)
+    }
+
+    /// Sets the counts where instruction `i` of block `b` is about to be lowered, if that is
+    /// the site: the call, then each lane's culled primitive inside them.
+    pub(super) fn mesh_counts_at(&mut self, b: usize, i: usize) -> Result<(), Why> {
+        let Some(site) = self
+            .mesh_counts
+            .site
+            .take_if(|s| s.block == b && s.index == i)
+        else {
+            return Ok(());
+        };
+        let StageIo::Ms(ms) = &self.x.native.io else {
+            return Err("mesh counts outside a mesh program");
+        };
+        let (most_vertices, most_primitives) = (ms.max_vertices, ms.max_primitives);
+        let m0 = self.mesh_term(&site.m0)?;
+        let c = self.cur;
+        let (k12, bits, z) = (self.s.m.i32(12), self.s.m.i32(0xFFF), self.s.m.i32(0));
+        let vertices = self.s.m.bin(c, Bin::And, m0, bits);
+        let primitives = self.s.m.bin(c, Bin::LShr, m0, k12);
+        let primitives = self.s.m.bin(c, Bin::And, primitives, bits);
+        let vertices = self.mesh_at_most(vertices, most_vertices);
+        let primitives = self.mesh_at_most(primitives, most_primitives);
+        // A culled primitive names vertex 0: without a vertex there is no primitive.
+        let none = self.s.m.cmp(c, pred::EQ, vertices, z);
+        let primitives = self.s.m.select(c, none, z, primitives);
+        let void = self.s.t.void;
+        self.s.op(
+            c,
+            "setMeshOutputCounts",
+            Attr::NoUnwind,
+            void,
+            168,
+            &[vertices, primitives],
+        );
+        let flat = self.mesh_thread();
+        let inside = self.s.m.cmp(c, pred::IULT, flat, primitives);
+        let at = self.begin_guarded(Some(inside));
+        self.s.op(
+            self.cur,
+            "emitIndices",
+            Attr::NoUnwind,
+            void,
+            169,
+            &[flat, z, z, z],
+        );
+        self.end_guarded(at, &[]);
+        Ok(())
     }
 }
