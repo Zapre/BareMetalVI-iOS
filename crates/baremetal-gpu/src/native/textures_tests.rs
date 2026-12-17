@@ -301,45 +301,6 @@ fn water_readback_selects_the_four_windows_texture_kinds() {
     assert!(BackMode::All.includes(&info));
 }
 
-#[test]
-fn water_height_readback_alignment_applies_only_to_render_xor() {
-    use baremetal_formats::texture::{Desc, Swizzle};
-
-    let desc = Desc {
-        dimension: Dimension::Tex2d,
-        width: 256,
-        height: 256,
-        depth: 1,
-        mips: 1,
-        element_bytes: 4,
-        block: 1,
-        samples: 1,
-        swizzle: Swizzle::SW_64KB_R_X,
-    };
-    let mut info = TextureInfo {
-        dimension: Dimension::Tex2d,
-        format: 41,
-        width: 256,
-        height: 256,
-        depth_or_layers: 1,
-        flags: UNORDERED_ACCESS,
-        layout: Layout::new(&desc).unwrap(),
-        memory: std::ptr::without_provenance(0x10000),
-        size: 256 * 256 * 4,
-    };
-    assert!(BackMode::Water.includes(&info));
-    assert!(BackMode::accepts_layout(&info, true));
-    info.memory = std::ptr::without_provenance(0x10100);
-    assert!(!BackMode::accepts_layout(&info, true));
-    assert!(BackMode::accepts_layout(&info, false));
-    info.layout = Layout::new(&Desc {
-        swizzle: Swizzle::LINEAR,
-        ..desc
-    })
-    .unwrap();
-    assert!(BackMode::accepts_layout(&info, true));
-}
-
 /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,
 /// element sizes 1 to 8, the shapes a world run names (#46).
 #[test]

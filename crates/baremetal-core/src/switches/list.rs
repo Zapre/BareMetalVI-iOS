@@ -377,7 +377,7 @@ super::switches! {
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
     TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,
-        "Percent over the texture budget past which shown textures unnamed for 16 submissions become mip tails at once; 0: off";
+        "% over the texture budget past which shown textures idle 16 submissions shrink at once (expires 14 days after merge)";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -544,8 +544,6 @@ super::switches! {
         "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
-    TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
-        "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,

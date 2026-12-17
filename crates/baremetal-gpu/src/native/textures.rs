@@ -912,18 +912,6 @@ impl BackMode {
             }
         }
     }
-
-    fn accepts_layout(info: &TextureInfo, require_water_alignment: bool) -> bool {
-        let desc = &info.layout.desc;
-        // The aligned-height restriction is ported from readmet3xt-lab/foxhound (GPL-3.0), commit 467a5b5.
-        // TextureInfo already carries the console-specific XOR equations.
-        !require_water_alignment
-            || info.dimension != Dimension::Tex2d
-            || (info.width, info.height, info.depth_or_layers, info.format) != (256, 256, 1, 41)
-            || desc.swizzle != baremetal_formats::texture::Swizzle::SW_64KB_R_X
-            || (desc.mips, desc.samples) != (1, 1)
-            || (info.memory as usize).is_multiple_of(65536)
-    }
 }
 
 /// The texture and the specific title mapping named when the work went to the GPU.
@@ -1004,11 +992,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         let written = host.take_written();
         let Some((fence, value)) = signal else { return };
         let pools = host.memory();
-        let require_water_alignment = baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_BACK_WATER_ALIGNED);
         let targets: Vec<_> = written.into_iter().filter_map(|key| {
             let t = textures.get(&key)?;
             let info = &t.info;
-            if !self.mode.includes(info) || !BackMode::accepts_layout(info, require_water_alignment) {
+            if !self.mode.includes(info) {
                 return None;
             }
             if info.size > BACK_LIMIT {
