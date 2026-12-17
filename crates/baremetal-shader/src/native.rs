@@ -1276,6 +1276,15 @@ pub mod synthetic {
     fn mesh_with(
         code: &[u32], sgprs: u32, params: u8, threads: u16, max_vertices: u16, max_primitives: u16, outputs: &[Element],
     ) -> Vec<u8> {
+        mesh_with_lds(code, sgprs, params, threads, max_vertices, max_primitives, outputs, 0)
+    }
+
+    /// [`mesh_with`] of a program that declares `lds_bytes` of LDS.
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_with_lds(
+        code: &[u32], sgprs: u32, params: u8, threads: u16, max_vertices: u16, max_primitives: u16, outputs: &[Element],
+        lds_bytes: u32,
+    ) -> Vec<u8> {
         let mut blob = fssm(&[(HwStage::Ms, &words(code))]);
         if sgprs > 0 {
             root_constants(&mut blob, HwStage::Ms, sgprs);
@@ -1292,6 +1301,8 @@ pub mod synthetic {
         info[4..6].copy_from_slice(&max_primitives.to_le_bytes());
         // Triangles.
         info[7] = 2;
+        let record = at - RECORD_SIZE as usize;
+        blob[record + RECORD_LDS..][..4].copy_from_slice(&lds_bytes.to_le_bytes());
         dxbc::build(&[
             (FourCC::DXIL, &part(&[(KIND_NATIVE, &xbch(&blob))])),
             (FourCC::OSG1, &signature(outputs, false)),
@@ -1631,9 +1642,15 @@ pub mod synthetic {
     /// [`counted_mesh_code`] as a container of groups of 128 lanes that declare 128 vertices and
     /// 128 primitives, with one parameter row and the position as its outputs.
     pub fn counted_mesh(counts: Option<(u16, u16)>, floats: bool) -> Vec<u8> {
+        counted_mesh_lds(counts, floats, 0)
+    }
+
+    /// [`counted_mesh`] that declares `lds_bytes` of LDS (which it does not use).
+    pub fn counted_mesh_lds(counts: Option<(u16, u16)>, floats: bool, lds_bytes: u32) -> Vec<u8> {
         let sgprs = if counts.is_some() { 0 } else { 2 };
         let most = COUNTED_MOST as u16;
-        mesh_with(&counted_mesh_code(counts, floats), sgprs, 1, most, most, most, &row_elements(1, false, true))
+        let code = counted_mesh_code(counts, floats);
+        mesh_with_lds(&code, sgprs, 1, most, most, most, &row_elements(1, false, true), lds_bytes)
     }
 
     /// [`counted_mesh`] with float outputs and a pixel program that writes parameter 0 as the

@@ -313,6 +313,29 @@ fn a_mesh_program_sets_the_counts_its_request_carries_and_exchanges_nothing() {
     );
 }
 
+/// An exchange's group barriers also order a program's LDS between the two host waves of a
+/// console wave, and nothing else does in a mesh program: a program that declares LDS keeps its
+/// exchanges with the option, and with them its barriers. Its counts are still its own, and it
+/// draws what it draws without the option.
+#[test]
+fn a_mesh_program_with_lds_keeps_its_exchanges() {
+    let container = synthetic::counted_mesh_lds(None, false, 256);
+    let off = translated(&container, options(false, true), MeshFit::default());
+    let on = translated(&container, options(true, true), MeshFit::default());
+    assert_eq!((off.barriers, off.own_reads, off.kept), (6, 0, None));
+    assert_eq!((on.barriers, on.own_reads, on.kept), (6, 0, None));
+    assert_eq!(on.counts.len(), 1, "one call");
+    assert_eq!(on.counts[0].1[1..], [None, None], "the program's own counts");
+    for (vertices, primitives) in COUNTS {
+        for reverse in [false, true] {
+            let was = mesh_of(&off, &[vertices, primitives], reverse);
+            let now = mesh_of(&on, &[vertices, primitives], reverse);
+            assert_eq!((now.vertices, now.primitives), asked(vertices, primitives));
+            assert_eq!(drawn(&now, 8), drawn(&was, 8), "{vertices} {primitives} {reverse}");
+        }
+    }
+}
+
 /// The picture is the same with the option off and on, for every count, with and without the
 /// corner check, whichever host wave arrives first: the triangles and their vertices' values.
 /// And it is what the program says it draws.

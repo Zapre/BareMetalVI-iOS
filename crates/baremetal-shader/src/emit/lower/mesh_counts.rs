@@ -11,7 +11,9 @@
 //!
 //! What is proven, by structural induction over the SSA form: any two threads of the scope that
 //! both run a value's definition get the same value. A use is dominated by its definition, so
-//! all the threads at a use hold one value. The rules ([`Lower::mesh_same`]):
+//! all the threads at a use hold one value. This assumes that nothing writes the memory the
+//! program loads while the draw runs (the program itself writes none: see the loads below). The
+//! rules ([`Lower::mesh_same`]):
 //!
 //! * user data, and the group input (`v5`, the host's group id); for a console wave also the
 //!   wave's index (`s3`);
@@ -31,7 +33,16 @@
 //! Nothing made in a loop qualifies. A thread whose value is the same as every other thread's
 //! holds the first lane's value whatever EXEC is (with no lane on the console reads lane 0, which
 //! holds it too), so such a read is the thread's own value and needs no exchange
-//! ([`Same::Wave`] is enough: the console reads within one wave).
+//! ([`Same::Wave`] is enough: the console reads within one wave). Where the exchange is defined it
+//! gives that value too; it is not where no lane is on and the slot it then reads was never
+//! written (a group that is not a whole number of console waves).
+//!
+//! An exchange's two group barriers also order the program's LDS between the two host waves of a
+//! console wave, which nothing else does in a mesh program: the console's compiler leaves out
+//! `s_barrier` inside one wave, and a mesh program gets no analysis of that, unlike compute. So a
+//! program that declares LDS keeps its exchanges (and with them those barriers); its counts can
+//! still be its own. Five corpus programs declare LDS, each with its own barrier between its
+//! writes and its reads.
 //!
 //! With the counts set at the site:
 //!
@@ -62,7 +73,7 @@ use crate::native::StageIo;
 use crate::structure::{Atom, LaneExit, Map};
 
 /// The refusal that lowers a program again with the declared maxima: its counts were planned
-/// and then not set on every path to the end.
+/// and then not set on every path to the end, or not made where they were planned.
 pub(crate) const DECLARED: Why = "mesh output counts not set on every path to the end";
 
 /// How far a value is shown to be one value.
@@ -434,8 +445,10 @@ impl Lower<'_> {
         let Fields::Valu(f) = &inst.fields else {
             return false;
         };
-        let own =
-            self.mesh_counts_apply() && self.mesh_same_operand(Same::Wave, inst, f.src.first());
+        // A program with LDS keeps its exchanges: their barriers order its LDS (module notes).
+        let own = self.mesh_counts_apply()
+            && self.s.lds_dwords == 0
+            && self.mesh_same_operand(Same::Wave, inst, f.src.first());
         self.mesh_counts.own_reads += usize::from(own);
         own
     }
@@ -623,7 +636,8 @@ impl Lower<'_> {
             return Err("mesh counts outside a mesh program");
         };
         let (most_vertices, most_primitives) = (ms.max_vertices, ms.max_primitives);
-        let m0 = self.mesh_term(&site.m0)?;
+        // A term the lowering cannot make keeps the declared maxima, as without the option.
+        let m0 = self.mesh_term(&site.m0).map_err(|_| DECLARED)?;
         let c = self.cur;
         let (k12, bits, z) = (self.s.m.i32(12), self.s.m.i32(0xFFF), self.s.m.i32(0));
         let vertices = self.s.m.bin(c, Bin::And, m0, bits);
