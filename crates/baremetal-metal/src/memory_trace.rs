@@ -51,17 +51,67 @@ pub fn report() {
     let capped = if cap == 0 {
         String::new()
     } else {
-        let [n, bytes, buffers, buffer_bytes, textures, texture_bytes] = crate::gfx::LEFT_OUT.each_ref().map(|a| a.load(relaxed));
+        let [n, bytes, buffers, buffer_bytes, textures, texture_bytes, title, title_bytes] =
+            crate::gfx::LEFT_OUT.each_ref().map(|a| a.load(relaxed));
         let held = crate::gfx::HELD_LOW.load(relaxed);
         format!(
-            "; a heap's set holds at most {cap} MiB, its last commit left {n} allocations ({} MiB) to the passes: {buffers} buffers ({} MiB), {textures} textures ({} MiB); commits that added nothing for low free memory so far {held}",
+            "; a heap's set holds at most {cap} MiB, its last commit left {n} allocations ({} MiB) to the passes: {buffers} buffers ({} MiB), {textures} textures ({} MiB); of them over title memory {title} ({} MiB), Metal's own {} ({} MiB); commits that added nothing for low free memory so far {held}",
             bytes >> 20,
             buffer_bytes >> 20,
-            texture_bytes >> 20
+            texture_bytes >> 20,
+            title_bytes >> 20,
+            n.saturating_sub(title),
+            bytes.saturating_sub(title_bytes) >> 20
         )
     };
     tracing::info!("memory by kind: residency sets: {sets} live, largest {largest} MiB ({largest_rate} MiB/min), all {sum} MiB ({sum_rate} MiB/min; an allocation in several sets counts in each){capped}");
     tracing::info!("memory by kind: footprint {footprint} MiB ({footprint_rate} MiB/min)");
+}
+
+/// The kind of a heap's allocation for the residency line (`crate::dense::Reconciled::outside_kinds`):
+/// bit 0 a texture; bit 1, with `BAREMETAL_TRACE_MEMORY`, over title memory: a no-copy buffer over
+/// the title's pages, or a texture made over one (`create_texture_over_memory`, texture-buffer
+/// views). Every pass that names such an allocation has the kernel make those pages resident, from
+/// the title's pools: file-backed with `BAREMETAL_POOL_BACKING=file`, so read back from storage
+/// when the system wrote them out. Launch 1797605634 stood at world entry with Metal's submit
+/// thread in that kernel call and 13,686 allocations (7,421 MiB) named by every pass.
+pub(crate) fn allocation_kind(r: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLResource>) -> usize {
+    use objc2_foundation::NSObjectProtocol;
+    static TRACED: OnceLock<bool> = OnceLock::new();
+    let texture = r.respondsToSelector(objc2::sel!(textureType));
+    let title = *TRACED.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok()) && over_title(r, texture);
+    usize::from(texture) | usize::from(title) << 1
+}
+
+/// Whether `r`'s memory is the title's: a buffer's contents, or a texture's buffer (its parent's,
+/// for a view), lie in a range the title made (`baremetal_core::title_memory`).
+fn over_title(r: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLResource>, texture: bool) -> bool {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    let start = |buffer: &AnyObject| {
+        // SAFETY: `contents` of an MTLBuffer (null for private storage).
+        let p: *mut std::ffi::c_void = unsafe { objc2::msg_send![buffer, contents] };
+        p as u64
+    };
+    let at = if texture {
+        // SAFETY: `buffer` and `parentTexture` are MTLTexture properties (nil when there is none).
+        let buffer: Option<Retained<AnyObject>> = unsafe { objc2::msg_send![r, buffer] };
+        let buffer = buffer.or_else(|| {
+            // SAFETY: as above, `parentTexture` of a texture (nil for one that is not a view).
+            let parent: Option<Retained<AnyObject>> = unsafe { objc2::msg_send![r, parentTexture] };
+            // SAFETY: the parent is an MTLTexture: its `buffer`, nil when it has none.
+            parent.and_then(|p| unsafe { objc2::msg_send![&*p, buffer] })
+        });
+        match buffer {
+            Some(b) => start(&b),
+            None => return false,
+        }
+    } else {
+        // SAFETY: `r` is an MTLBuffer here (it does not answer `textureType`): its `contents`.
+        let p: *mut std::ffi::c_void = unsafe { objc2::msg_send![r, contents] };
+        p as u64
+    };
+    at != 0 && baremetal_core::title_memory::title_protection(at, 1).is_some()
 }
 
 /// The live residency sets (each descriptor heap's and the pool's): how many, the bytes of the

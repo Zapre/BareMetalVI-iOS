@@ -284,9 +284,9 @@ pub struct Heap {
 }
 
 /// What the last heap-set commit left out of its set for the passes to name: allocations and
-/// bytes in all, of buffers, of textures; and the set's limit in MiB (0: none). For the
-/// `memory by kind: residency sets` line.
-pub(crate) static LEFT_OUT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// bytes in all, of buffers, of textures, over title memory; and the set's limit in MiB (0:
+/// none). For the `memory by kind: residency sets` line.
+pub(crate) static LEFT_OUT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 pub(crate) static SET_CAP_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Commits that added nothing to a heap's set for low free memory (`SetLimit::admitting`).
 pub(crate) static HELD_LOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -295,8 +295,21 @@ pub(crate) static HELD_LOW: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 const STEP_GAP: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn note_left_out(r: &crate::dense::Reconciled) {
-    let [(buffers, buffer_bytes), (textures, texture_bytes)] = r.outside_kinds;
-    let values = [r.outside as u64, r.outside_bytes, buffers as u64, buffer_bytes, textures as u64, texture_bytes];
+    // Kinds: bit 0 a texture, bit 1 over title memory (`crate::memory_trace::allocation_kind`).
+    let k = r.outside_kinds;
+    let (buffers, buffer_bytes) = (k[0].0 + k[2].0, k[0].1 + k[2].1);
+    let (textures, texture_bytes) = (k[1].0 + k[3].0, k[1].1 + k[3].1);
+    let (title, title_bytes) = (k[2].0 + k[3].0, k[2].1 + k[3].1);
+    let values = [
+        r.outside as u64,
+        r.outside_bytes,
+        buffers as u64,
+        buffer_bytes,
+        textures as u64,
+        texture_bytes,
+        title as u64,
+        title_bytes,
+    ];
     for (at, value) in LEFT_OUT.iter().zip(values) {
         at.store(value, std::sync::atomic::Ordering::Relaxed);
     }
@@ -415,15 +428,14 @@ impl Heap {
             let mut waits = false;
             let (more_adds, more_removes) = match &mut dense {
                 Some(dense) => {
-                    use objc2_foundation::NSObjectProtocol;
                     // Room is measured from what Metal counts the set holds (shared memory once).
                     let held = Some(set.allocatedSize());
                     let size = |a: &Res| MTLResource::allocatedSize(&**a) as u64;
-                    let texture = |a: &Res| usize::from(a.respondsToSelector(objc2::sel!(textureType)));
+                    let kind = |a: &Res| crate::memory_trace::allocation_kind(a);
                     // Nothing is added while the device is low on free memory (`SetLimit::admitting`).
                     let free = (self.limit != crate::dense::SetLimit::NONE).then(crate::memory_trace::free_mib).flatten();
                     let limit = self.limit.admitting(free.map(|mib| mib << 20));
-                    let r = dense.reconcile_within(limit, held, size, texture, add, remove);
+                    let r = dense.reconcile_within(limit, held, size, kind, add, remove);
                     if limit.step == 0 && r.outside != 0 {
                         HELD_LOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }

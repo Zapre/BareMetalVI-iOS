@@ -99,8 +99,9 @@ pub struct Reconciled {
     /// Allocations entries name that the set does not hold, and their bytes.
     pub outside: usize,
     pub outside_bytes: u64,
-    /// The same by the kind the caller tells (`kind`: 0 or 1; Metal's heaps: buffers, textures).
-    pub outside_kinds: [(usize, u64); 2],
+    /// The same by the kind the caller tells (`kind`: 0 to 3, asked once an allocation; Metal's
+    /// heaps: bit 0 a texture, bit 1 over title memory, `crate::memory_trace::allocation_kind`).
+    pub outside_kinds: [(usize, u64); 4],
     /// Commit again soon: an allocation left out had room but not this commit's step, or this
     /// commit added some by their own sizes while Metal's count of the set may leave more room.
     pub again: bool,
@@ -119,6 +120,8 @@ struct Allocation<R> {
     count: usize,
     /// Whether the residency set holds it as of the last reconciliation.
     committed: bool,
+    /// Its kind for [`Reconciled::outside_kinds`], once asked.
+    kind: Option<u8>,
 }
 
 /// What one entry write changed, for the heap's dirty flag and typed-view count.
@@ -305,7 +308,7 @@ impl<R, V> Dense<R, V> {
         let id = match self.ids.get(&key) {
             Some(id) => *id,
             None => {
-                let a = Some(Allocation { key, resource: make(), count: 0, committed: false });
+                let a = Some(Allocation { key, resource: make(), count: 0, committed: false, kind: None });
                 let id = match self.free.pop() {
                     Some(id) => {
                         self.allocations[id as usize] = a;
@@ -459,7 +462,8 @@ impl<R, V> Dense<R, V> {
             } else {
                 r.outside += 1;
                 r.outside_bytes += bytes;
-                let k = &mut r.outside_kinds[kind(&a.resource).min(1)];
+                let at = *a.kind.get_or_insert_with(|| kind(&a.resource).min(3) as u8);
+                let k = &mut r.outside_kinds[usize::from(at)];
                 k.0 += 1;
                 k.1 += bytes;
                 r.again |= room;
@@ -616,9 +620,38 @@ mod tests {
             assert!(held <= r.bytes, "removals only lower what the set holds");
             assert!(held <= limit.bytes, "round {round}: {held} over the limit");
             assert_eq!(outside.len(), r.outside);
-            assert_eq!(r.outside_kinds[0].0 + r.outside_kinds[1].0, r.outside);
-            assert_eq!(r.outside_kinds[0].1 + r.outside_kinds[1].1, r.outside_bytes);
+            assert_eq!(r.outside_kinds.iter().map(|k| k.0).sum::<usize>(), r.outside);
+            assert_eq!(r.outside_kinds.iter().map(|k| k.1).sum::<u64>(), r.outside_bytes);
         }
+    }
+
+    /// What a set leaves out, by the four kinds the caller tells (Metal's heaps: buffer or
+    /// texture, over title memory or not). Each allocation's kind is asked once: heaps leave out
+    /// some 13,000 allocations a commit at world entry (launch 1797605634).
+    #[test]
+    fn what_a_set_leaves_out_is_counted_by_four_kinds_each_asked_once() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(64, true);
+        for index in 0..40 {
+            let size = 10 + index;
+            dense.set(index, Some(size), || Rc::new(size), None);
+        }
+        let asked = std::cell::Cell::new(0);
+        let kind = |r: &Rc<usize>| {
+            asked.set(asked.get() + 1);
+            **r % 5
+        };
+        let none = SetLimit { bytes: 0, step: 0, floor: 0 };
+        for _ in 0..3 {
+            let r = dense.reconcile_within(none, None, |r| **r as u64, kind, |_| {}, |_| {});
+            dense.finish_commit();
+            assert_eq!(r.outside, 40);
+            let want = |k: usize| {
+                let sizes: Vec<u64> = (10..50u64).filter(|s| (*s as usize % 5).min(3) == k).collect();
+                (sizes.len(), sizes.iter().sum::<u64>())
+            };
+            assert_eq!(r.outside_kinds, [want(0), want(1), want(2), want(3)], "kind 4 counts as 3");
+        }
+        assert_eq!(asked.get(), 40, "each allocation's kind is asked once over three commits");
     }
 
     /// Under the free-memory floor a commit adds nothing, removes what goes and asks to commit
