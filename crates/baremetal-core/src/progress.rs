@@ -34,7 +34,7 @@ pub fn ticks() -> u64 {
 }
 
 /// Milliseconds since the first call of anything here that needs the time; never 0.
-pub(crate) fn now_ms() -> u64 {
+fn now_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }

@@ -43,8 +43,11 @@ const REPEAT: u64 = 60;
 /// Host frames named on a title thread's `host:` line and on a host thread's line.
 const HOST_FRAMES: usize = 10;
 const HOST_THREAD_FRAMES: usize = 5;
-/// Host frames named on the line of a host thread whose place is the point ([`host_thread_frames`]).
-const DEEP_HOST_THREAD_FRAMES: usize = 16;
+/// Host frames named on the line of a host thread whose place is the point ([`host_thread_frames`]): enough to
+/// reach, below a kernel wait's IOGPU and Metal frames, the backend call and the host's own frames under the
+/// title lock (the timer's refresh, pump and execute, or the submit thread's job), which say whether that
+/// thread is the lock's holder.
+const DEEP_HOST_THREAD_FRAMES: usize = 32;
 /// How long a report waits for the reporters' lines (`progress::run_reporters`).
 const REPORTERS_WAIT: Duration = Duration::from_secs(5);
 /// Guest frames listed for a thread.
@@ -328,15 +331,17 @@ fn report(what: &str, number: u32, line: &mut dyn FnMut(&str)) {
             .take_while(|&a| guest_frame(a).is_none())
             .collect();
         if !above.is_empty() {
+            // A title call the kernel holds (a D3D call stuck in Metal under the title lock): all the way down.
+            let named = host_thread_frames(&t.name, t.state).max(HOST_FRAMES);
             let mut text = String::from("stall:   host: ");
-            for (i, &a) in above.iter().take(HOST_FRAMES).enumerate() {
+            for (i, &a) in above.iter().take(named).enumerate() {
                 if i > 0 {
                     text.push_str(" < ");
                 }
                 host_frame(&mut text, a);
             }
-            if above.len() > HOST_FRAMES {
-                let _ = write!(text, " < ... {} more", above.len() - HOST_FRAMES);
+            if above.len() > named {
+                let _ = write!(text, " < ... {} more", above.len() - named);
             }
             line(&text);
         }
@@ -1126,6 +1131,9 @@ mod tests {
         assert_eq!(host_thread_frames("", "waiting (uninterruptible)"), DEEP_HOST_THREAD_FRAMES);
         assert_eq!(host_thread_frames("dstorage 0", "waiting"), HOST_THREAD_FRAMES);
         const { assert!(DEEP_HOST_THREAD_FRAMES > HOST_THREAD_FRAMES) };
+        // Below a kernel trap, some 4 IOGPU and Metal frames, the backend's and the host's down to the timer's
+        // refresh or the submit thread's job: 16 stopped short of them.
+        const { assert!(DEEP_HOST_THREAD_FRAMES >= 24) };
     }
 
     #[test]
