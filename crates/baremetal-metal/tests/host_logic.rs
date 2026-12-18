@@ -19,6 +19,8 @@ mod dispatch_input;
 mod compute_hold;
 #[path = "../../baremetal-gpu/src/native/split_draws.rs"]
 mod split_draws;
+#[path = "../../baremetal-gpu/src/native/release_views.rs"]
+mod release_views;
 #[path = "../src/gfx/order_chain.rs"]
 mod order_chain;
 

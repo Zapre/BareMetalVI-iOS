@@ -399,6 +399,15 @@ pub trait ResourceBackend: ComputeBackend {
     fn entries_naming(&self, _heap: &Self::Heap, _buffers: &[std::rc::Rc<Self::Buffer>]) -> Vec<usize> {
         Vec::new()
     }
+    /// For each of `buffers`, whether an entry of `heap` below `below` names its allocation (as
+    /// [`Self::entries_naming`] says, buffer by buffer). A backend that keeps the account answers
+    /// for all of them in one look.
+    fn buffers_named_below(&self, heap: &Self::Heap, buffers: &[std::rc::Rc<Self::Buffer>], below: usize) -> Vec<bool> {
+        buffers
+            .iter()
+            .map(|b| self.entries_naming(heap, std::slice::from_ref(b)).into_iter().any(|i| i < below))
+            .collect()
+    }
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<Self::Texture, String>;
     /// The memory the backend gave `tex` (0 where it cannot tell), for diagnostics.

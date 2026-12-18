@@ -359,6 +359,16 @@ impl Heap {
         found
     }
 
+    /// For each of allocations `ids`, whether an entry below `below` names it, in one look.
+    fn named_below(&self, ids: &[usize], below: usize) -> Vec<bool> {
+        if let Some(dense) = &self.dense {
+            return dense.borrow().named_below(ids, below);
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.each_entry(|index, id| if index < below { seen.insert(id); });
+        ids.iter().map(|id| seen.contains(id)).collect()
+    }
+
     /// Reconcile desired membership with the last commit: one add or one remove per allocation
     /// per commit. Deferred entry-level adds/removes preceded an IOGPUGroupMemory kernel panic.
     fn commit_set(&self, metal: &Metal) {
@@ -2303,6 +2313,10 @@ impl ResourceBackend for Metal {
 
     fn entries_naming(&self, heap: &Heap, buffers: &[Rc<Buffer>]) -> Vec<usize> {
         heap.entries_naming(&buffers.iter().map(|b| b.allocation()).collect::<Vec<_>>())
+    }
+
+    fn buffers_named_below(&self, heap: &Heap, buffers: &[Rc<Buffer>], below: usize) -> Vec<bool> {
+        heap.named_below(&buffers.iter().map(|b| b.allocation()).collect::<Vec<_>>(), below)
     }
 
     fn heap_allocations(&self, heap: &Heap, last_used: &[u32]) -> Option<Vec<HeapAllocation>> {

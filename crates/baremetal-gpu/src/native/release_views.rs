@@ -6,9 +6,15 @@
 //! fault, build 202612162237). The decision and the counts are plain here, for a test on any host.
 
 /// Of the buffers step 2 had (`items`), those no entry names (they go to step 3) and those an entry
-/// names (they wait anew). A buffer an entry names never goes.
-pub(super) fn split_named<T>(items: Vec<T>, still_named: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
-    items.into_iter().partition(|t| !still_named(t))
+/// names (they wait anew), as `named` says of each in turn (`gone_runs`'s one look at every heap for
+/// all of them). A buffer an entry names never goes.
+pub(super) fn split_named<T>(items: Vec<T>, named: &[bool]) -> (Vec<T>, Vec<T>) {
+    assert_eq!(items.len(), named.len(), "one answer a buffer");
+    let (mut go, mut wait) = (Vec::new(), Vec::new());
+    for (item, &n) in items.into_iter().zip(named) {
+        if n { wait.push(item) } else { go.push(item) }
+    }
+    (go, wait)
 }
 
 /// When entries that name buffers release holds may be mirrored again over the runs there are now
@@ -131,14 +137,20 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// [`split_named`] with each buffer's answer from `still_named`.
+    fn split<T>(items: Vec<T>, still_named: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
+        let named: Vec<bool> = items.iter().map(still_named).collect();
+        split_named(items, &named)
+    }
+
     /// A buffer an entry still names after the mirroring waits; the others go.
     #[test]
     fn a_buffer_an_entry_still_names_never_goes() {
-        let (go, wait) = split_named(vec![1, 2, 3, 4], |&b| b == 2 || b == 4);
+        let (go, wait) = split(vec![1, 2, 3, 4], |&b| b == 2 || b == 4);
         assert_eq!((go, wait), (vec![1, 3], vec![2, 4]));
-        let (go, wait) = split_named(vec![1, 2], |_| true);
+        let (go, wait) = split(vec![1, 2], |_| true);
         assert!(go.is_empty() && wait == [1, 2], "a mirror that failed everywhere lets nothing go");
-        let (go, wait) = split_named(Vec::<u32>::new(), |_| false);
+        let (go, wait) = split(Vec::<u32>::new(), |_| false);
         assert!(go.is_empty() && wait.is_empty());
     }
 
@@ -159,7 +171,7 @@ mod tests {
         let records: [Option<u32>; 2] = [None, Some(9)];
         let table: [Option<u32>; 2] = [Some(7), Some(9)];
         assert!(!records.contains(&Some(7)), "by the records alone 7 would go");
-        let (go, wait) = split_named(vec![7u32, 8], |b| table_names(&table, b));
+        let (go, wait) = split(vec![7u32, 8], |b| table_names(&table, b));
         assert_eq!((go, wait), (vec![8], vec![7]));
     }
 
@@ -184,12 +196,12 @@ mod tests {
         let named = std::cell::Cell::new(true);
         let mut waiting = vec![7u32];
         for _ in 0..30 {
-            let (go, wait) = split_named(waiting, |&b| b == 7 && named.get());
+            let (go, wait) = split(waiting, |&b| b == 7 && named.get());
             assert!(go.is_empty(), "never while named");
             waiting = wait;
         }
         named.set(false);
-        let (go, wait) = split_named(waiting, |&b| b == 7 && named.get());
+        let (go, wait) = split(waiting, |&b| b == 7 && named.get());
         assert_eq!((go, wait), (vec![7], vec![]));
     }
 

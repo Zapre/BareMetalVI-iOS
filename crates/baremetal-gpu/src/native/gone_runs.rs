@@ -248,11 +248,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .borrow_mut()
             .finished(frame, |m| self.backend.work_done(m));
         if !done.is_empty() {
-            let heaps = self.gone_heaps();
-            let named = |buf: &Rc<B::Buffer>| {
-                heaps.iter().any(|heap| self.backend.entries_naming(&heap.heap, std::slice::from_ref(buf)).into_iter().any(|i| i < heap.count))
-            };
-            let (go, back) = crate::native::release_views::split_named(done, |h| named(&h.buf));
+            let named = self.named_now(done.iter().map(|h| h.buf.clone()).collect());
+            let (go, back) = crate::native::release_views::split_named(done, &named);
             if !back.is_empty() {
                 self.gone_runs.borrow_mut().wait(back);
             }
@@ -273,16 +270,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         // Step 2: only a buffer no entry of the title's names goes (`release_views`).
-        let heaps = self.gone_heaps();
-        let names = |bufs: &[Rc<B::Buffer>]| {
-            heaps.iter().any(|heap| self.backend.entries_naming(&heap.heap, bufs).into_iter().any(|i| i < heap.count))
-        };
-        let bufs: Vec<Rc<B::Buffer>> = ready.iter().map(|h| h.buf.clone()).collect();
-        let (mut go, mut wait) = if names(&bufs) {
-            crate::native::release_views::split_named(ready, |h| names(std::slice::from_ref(&h.buf)))
-        } else {
-            (ready, Vec::new())
-        };
+        let named = self.named_now(ready.iter().map(|h| h.buf.clone()).collect());
+        let (mut go, mut wait) = crate::native::release_views::split_named(ready, &named);
         // `BAREMETAL_POOL_RELEASE_REWRITE`: with nothing in flight, the entries that name the
         // waiting buffers are mirrored again, and the buffers no entry names after that go on.
         let (mut kept, mut failed) = (0, 0);
@@ -300,7 +289,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let named: Vec<Rc<B::Buffer>> = wait.iter().map(|h| h.buf.clone()).collect();
                 let (mirrored, wrote_none, runs) = self.mirror_named_again(&named, REWRITE_BATCH);
                 (kept, failed) = (runs, wrote_none);
-                let (free, still) = crate::native::release_views::split_named(wait, |h| names(std::slice::from_ref(&h.buf)));
+                let named = self.named_now(wait.iter().map(|h| h.buf.clone()).collect());
+                let (free, still) = crate::native::release_views::split_named(wait, &named);
                 self.gone_runs.borrow_mut().tally.rewrote(mirrored, free.len());
                 go.extend(free);
                 wait = still;
@@ -338,6 +328,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(warning) = warning {
             tracing::warn!("{warning} (BAREMETAL_POOL_RELEASE_GONE_RUNS)");
         }
+    }
+
+    /// For each of `bufs`, whether an entry of the title's names it now, in any heap that may: one
+    /// look at each heap for all of them (`buffers_named_below`). Asked buffer by buffer, a round
+    /// looked at every entry once per buffer: on the phone 600 to 1,000 buffers over 824,000
+    /// entries, about one round a second; on a PC 800 such looks take 840 ms, one look 0.7 ms
+    /// (`dense::tests::named_below_timing`).
+    fn named_now(&self, bufs: Vec<Rc<B::Buffer>>) -> Vec<bool> {
+        let mut named = vec![false; bufs.len()];
+        for heap in self.gone_heaps() {
+            let found = self.backend.buffers_named_below(&heap.heap, &bufs, heap.count);
+            named.iter_mut().zip(found).for_each(|(n, f)| *n |= f);
+        }
+        named
     }
 
     /// The resource heaps whose entries may name a run's buffer: the title's, and the host's own

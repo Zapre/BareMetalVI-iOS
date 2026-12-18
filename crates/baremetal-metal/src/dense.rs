@@ -152,6 +152,44 @@ impl<R, V> Dense<R, V> {
         found
     }
 
+    /// For each of allocations `keys`, whether an entry below `below` names it: one look at the
+    /// slots for all of them, where asking [`Self::entries_of`] key by key looks at every slot once
+    /// per key (a release round of the phone asked for 600 to 1,000 buffers over 824,000 entries).
+    pub fn named_below(&self, keys: &[usize], below: usize) -> Vec<bool> {
+        let mut named = vec![false; keys.len()];
+        // Allocation id to the keys that ask for it; an id no entry names is not looked for.
+        let mut asked: HashMap<u32, Vec<usize>> = HashMap::default();
+        for (k, key) in keys.iter().enumerate() {
+            if let Some(&id) = self.ids.get(key)
+                && self.allocations[id as usize].as_ref().is_some_and(|a| a.count != 0)
+            {
+                asked.entry(id).or_default().push(k);
+            }
+        }
+        if asked.is_empty() {
+            return named;
+        }
+        let mut wanted = vec![false; self.allocations.len()];
+        asked.keys().for_each(|&id| wanted[id as usize] = true);
+        let mut left = asked.len();
+        let end = below.min(self.len);
+        'pages: for (p, slots) in self.pages.iter().enumerate().take(end.div_ceil(PAGE)) {
+            let Some(slots) = slots else { continue };
+            for slot in slots.iter().take(end - p * PAGE) {
+                let id = slot.allocation as usize;
+                if wanted[id] {
+                    wanted[id] = false;
+                    asked[&(id as u32)].iter().for_each(|&k| named[k] = true);
+                    left -= 1;
+                    if left == 0 {
+                        break 'pages;
+                    }
+                }
+            }
+        }
+        named
+    }
+
     /// The allocations entries name, with how many name each.
     pub fn counts(&self) -> impl Iterator<Item = (usize, usize, &R)> {
         self.allocations.iter().flatten().filter(|a| a.count != 0).map(|a| (a.key, a.count, &a.resource))
@@ -333,6 +371,71 @@ mod tests {
 
     /// The old maps and the dense state under the same random writes: counts after every write,
     /// the adds and removes of every commit, and the committed membership.
+    /// A heap of `entries` entries over `allocations` allocations (keys 1..), some entries empty,
+    /// some with views: the shape a release round looks through.
+    fn heap(entries: usize, allocations: usize, seed: u64) -> Dense<Rc<usize>, Rc<usize>> {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(entries, true);
+        let mut x = seed;
+        for index in 0..entries {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let roll = (x >> 33) as usize;
+            if roll.is_multiple_of(7) {
+                continue;
+            }
+            let key = 1 + roll % allocations;
+            let view = roll.is_multiple_of(5).then(|| Rc::new(index));
+            dense.set(index, Some(key), || Rc::new(key), view);
+        }
+        dense
+    }
+
+    /// `named_below` answers what asking `entries_of` key by key answers, below any bound, for
+    /// keys named, not named, unknown and asked twice.
+    #[test]
+    fn named_below_answers_as_entries_of_key_by_key() {
+        for (entries, allocations, seed) in [(3 * PAGE + 17, 500, 1), (PAGE, 4000, 2), (10, 3, 3)] {
+            let mut dense = heap(entries, allocations, seed);
+            // Some allocations lose every entry; one key is asked for that the heap never held.
+            for index in (0..entries).step_by(11) {
+                dense.set(index, None, || unreachable!(), None);
+            }
+            let keys: Vec<usize> = (1..=allocations + 2).chain([5, 5, 1]).collect();
+            for below in [0, 1, entries / 3, entries - 1, entries, entries + 100] {
+                let one_by_one: Vec<bool> = keys.iter().map(|&k| dense.entries_of(&[k]).iter().any(|&i| i < below)).collect();
+                assert_eq!(dense.named_below(&keys, below), one_by_one, "entries {entries}, below {below}");
+            }
+        }
+    }
+
+    /// The phone's release round, timed: about 800 buffers asked for over 824,000 entries naming
+    /// 34,000 allocations, key by key as the round asked, then in one look. Run with
+    /// `cargo test --release -p baremetal-metal --lib named_below_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn named_below_timing() {
+        let (entries, allocations) = (824_000, 34_000);
+        let dense = heap(entries, allocations, 9);
+        let keys: Vec<usize> = (0..800).map(|k| 1 + (k * 41) % allocations).collect();
+        let started = std::time::Instant::now();
+        let one_by_one: Vec<bool> = keys.iter().map(|&k| dense.entries_of(&[k]).iter().any(|&i| i < entries)).collect();
+        let by_key = started.elapsed();
+        let started = std::time::Instant::now();
+        let once = dense.named_below(&keys, entries);
+        let one_look = started.elapsed();
+        assert_eq!(once, one_by_one);
+        let started = std::time::Instant::now();
+        let scan = dense.entries_of(&keys[..1]);
+        let one_scan = started.elapsed();
+        eprintln!(
+            "named_below_timing: {} keys over {entries} entries: key by key {:.1} ms ({:.3} ms a scan, {} found for the first), one look {:.3} ms",
+            keys.len(),
+            by_key.as_secs_f64() * 1e3,
+            one_scan.as_secs_f64() * 1e3,
+            scan.len(),
+            one_look.as_secs_f64() * 1e3
+        );
+    }
+
     #[test]
     fn pages_made_counts_pages_with_an_entry() {
         let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(10 * PAGE, false);
