@@ -174,7 +174,8 @@ D:\port\ios\transfer\serve.cmd                            (the server, as it is 
   archive per folder) would add nothing to this: the pieces and packs already are that, without a
   second copy of the data on the PC.
 - **Up:** `D:\port\ios\device-logs\<build>\<launch time>\` gets `logs/`, `runtime-seeds.txt` and
-  `library-cache/missing/` (`prebake --misses` reads that folder's parent as a cache).
+  `library-cache/missing/` (`prebake --misses` reads that folder's parent as a cache). The phone
+  removes a note once the PC has it and the note's library is in the phone's library cache.
 - **Test without a phone:** `cargo run -p baremetal-ios --example sync_cli -- <key file> <host> <folder>
   [push <build> <run>]` is the app's client on the PC. Run on 2026-12-10 against the server on the
   tailnet address: pull by name and by address, a second pull that fetches nothing, a resume from a

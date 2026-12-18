@@ -1913,23 +1913,31 @@ impl Link {
         if big_changed {
             save_uploads(&uploads_path, root, &pushed.big);
         }
-        // Misses are written once and never change: each goes to the PC once, ever.
+        // Misses are written once and never change: each goes to the PC once, ever. A note the PC
+        // has taken (now, or at an earlier sync) is of no more use here once its library is in the
+        // library cache: it is removed (before 2026-12-19 they were kept, 124 MB in 3,200 files).
+        let library_cache = root.join("library-cache");
         let mut misses = Vec::new();
-        walk(&root.join("library-cache").join("missing"), &mut misses);
+        walk(&library_cache.join("missing"), &mut misses);
         misses.sort();
         for path in misses {
             let Some(name) = relative(root, &path) else {
                 continue;
             };
-            if done.contains(&name) {
-                continue;
+            if !done.contains(&name) {
+                let to =
+                    self.push_range(build, run, &name, &path, 0, 0, None, &mut pushed.piece)?;
+                files += 1;
+                bytes += to;
+                done.insert(name);
+                if files % 64 == 0 {
+                    save_pushed(&pushed_path, &done);
+                }
             }
-            let to = self.push_range(build, run, &name, &path, 0, 0, None, &mut pushed.piece)?;
-            files += 1;
-            bytes += to;
-            done.insert(name);
-            if files % 64 == 0 {
-                save_pushed(&pushed_path, &done);
+            if let Some(key) = path.file_stem().and_then(|s| s.to_str())
+                && library_cache.join(key).is_file()
+            {
+                let _ = std::fs::remove_file(&path);
             }
         }
         // The title's own account of each crash: `<title>-<date>-<time>-<pid>.crash.log` in its
@@ -3230,6 +3238,53 @@ third
                 3
             )]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_miss_note_the_pc_has_goes_once_its_library_is_here() {
+        let pc = pc(Vec::new(), 0);
+        let root = folder("miss-notes");
+        let missing = root.join("library-cache").join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        let (fetched, waiting) = ("a".repeat(64), "b".repeat(64));
+        for key in [&fetched, &waiting] {
+            std::fs::write(missing.join(format!("{key}.txt")), b"v1 dual=0 mesh=0\n").unwrap();
+            std::fs::write(missing.join(format!("{key}.dxil")), b"DXBC").unwrap();
+        }
+        std::fs::write(root.join("library-cache").join(&fetched), b"library").unwrap();
+        let notes = || {
+            let mut names: Vec<String> = std::fs::read_dir(&missing)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let mut link = pc.link();
+        let mut sent = Pushed::default().with_round(Duration::ZERO);
+        link.push_reports(&root, "b", "1", &mut sent).unwrap();
+        // All four go to the PC; the fetched key's notes then go, the waiting key's stay.
+        let mut up: Vec<String> = std::mem::take(&mut *pc.uploads.lock().unwrap())
+            .into_iter()
+            .map(|u| u.0)
+            .filter(|n| n.starts_with("library-cache/"))
+            .collect();
+        up.sort();
+        assert_eq!(up.len(), 4, "{up:?}");
+        assert_eq!(
+            notes(),
+            [format!("{waiting}.dxil"), format!("{waiting}.txt")]
+        );
+        // Its library arrives: the next round sends nothing again and removes its notes too.
+        std::fs::write(root.join("library-cache").join(&waiting), b"library").unwrap();
+        link.push_reports(&root, "b", "1", &mut sent).unwrap();
+        let again = std::mem::take(&mut *pc.uploads.lock().unwrap());
+        assert!(
+            again.iter().all(|u| !u.0.starts_with("library-cache/")),
+            "{again:?}"
+        );
+        assert!(notes().is_empty(), "{:?}", notes());
         let _ = std::fs::remove_dir_all(&root);
     }
 
