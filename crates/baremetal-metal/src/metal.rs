@@ -720,6 +720,12 @@ impl Metal {
         Ok(Compiler { dev: self.dev.clone(), msc: self.msc.clone()?, archive: self.archive().cloned() })
     }
 
+    /// Opens the pipeline archive now (it is otherwise opened at the first pipeline), loading its
+    /// files: whether there is one.
+    pub fn open_archive(&self) -> bool {
+        self.archive().is_some()
+    }
+
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()

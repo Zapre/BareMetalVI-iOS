@@ -32,7 +32,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -176,6 +176,24 @@ fn keep_files(files: &[(std::path::PathBuf, u64)], prefix: &str, max_bytes: u64,
 /// run queues pipelines faster than one round a [`SAVE_EVERY`] adds them, and the queue grew
 /// (#217). Long enough for lookups to take the archive between rounds.
 const BACKLOG_PAUSE: Duration = Duration::from_millis(50);
+
+/// While on, the archives opened from then on write the compile-once stage's files (`crate::once`).
+static ONCE_WRITES: AtomicBool = AtomicBool::new(false);
+/// The compile-once stage's files the last archive opened loaded: their count above bit 48, then
+/// their bytes.
+static ONCE_LOADED: AtomicU64 = AtomicU64::new(0);
+
+/// Archives opened while `on` write the compile-once stage's files: for the stage
+/// (`baremetal_gpu::native::compile_once`), which runs alone, before any title.
+pub fn write_compile_once(on: bool) {
+    ONCE_WRITES.store(on, Ordering::Relaxed);
+}
+
+/// The compile-once stage's files the last archive opened loaded: `(files, bytes)`.
+pub fn once_loaded() -> (u64, u64) {
+    let v = ONCE_LOADED.load(Ordering::Relaxed);
+    (v >> 48, v & ((1 << 48) - 1))
+}
 
 /// Every archive this process opened, for [`save_pipeline_archives`] at exit.
 static OPEN: Mutex<Vec<std::sync::Weak<Archive>>> = Mutex::new(Vec::new());
@@ -347,12 +365,38 @@ impl Archive {
                 let _ = std::fs::remove_file(&file);
             }
         }
+        // The compile-once stage's files (`crate::once`): outside the caps above, newest first
+        // while they fit its budget. A file Metal refuses is deleted, as above.
+        let once_prefix = format!("{}{}", crate::once::PREFIX, &gpu[..8]);
+        let (mut once_files, mut once_bytes) = (0u64, 0u64);
+        if crate::once::loads(dir) {
+            let files = crate::once::files(dir);
+            let sizes: Vec<u64> = files.iter().map(|f| f.1).collect();
+            let load = crate::once::to_load(&sizes, crate::once::Limits::of(dir).archive_bytes);
+            for ((file, len), _) in files.into_iter().zip(load).filter(|(_, load)| *load) {
+                let d = MTLBinaryArchiveDescriptor::new();
+                d.setUrl(Some(&url(&file)));
+                match dev.newBinaryArchiveWithDescriptor_error(&d) {
+                    Ok(a) => {
+                        loaded.push(a);
+                        (once_files, once_bytes) = (once_files + 1, once_bytes + len);
+                    }
+                    Err(_) => {
+                        eprintln!("metal: deleting pipeline archive {}: Metal refuses it (another OS or GPU)", file.display());
+                        let _ = std::fs::remove_file(&file);
+                    }
+                }
+            }
+        }
+        ONCE_LOADED.store(once_files << 48 | once_bytes.min((1 << 48) - 1), Ordering::Relaxed);
         sweep_scratch(now);
         let adding = empty(dev).ok()?;
         let secs = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         static OPENED: AtomicU32 = AtomicU32::new(0);
         let n = OPENED.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("{prefix}-{secs}-{}-{n}.metalarchive", std::process::id()));
+        // While the compile-once stage runs, what is added goes to files of its own.
+        let write = if ONCE_WRITES.load(Ordering::Relaxed) { &once_prefix } else { &prefix };
+        let path = dir.join(format!("{write}-{secs}-{}-{n}.metalarchive", std::process::id()));
         let list = NSArray::from_retained_slice(&[std::slice::from_ref(&adding), &loaded].concat());
         let loaded = NSArray::from_retained_slice(&loaded);
         let own = Own { adding, added: Vec::new(), since: None, timed: 0, list };
