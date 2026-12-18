@@ -17,7 +17,8 @@
 //! names no targets takes them from its draw, so it is left out, as are creations with other
 //! stages. The stage runs at the start of the shader stage before the title (`boot_warm`), before
 //! any title code, on a host of its own that is dropped at the end: when the list is new
-//! ([`DONE`] holds the BLAKE3 of the list it finished).
+//! ([`DONE`] holds the BLAKE3 of the last list it started: one try per list, so that a stage iOS
+//! ends, or one that crashes, cannot hold every launch after it).
 
 use super::compile_list::{self as list, Kind, Listed};
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::time::Duration;
 
 /// The folder of the list in the library cache folder.
 pub(crate) const FOLDER: &str = "compile-once";
-/// The BLAKE3 of the last list the stage went through, in [`FOLDER`].
+/// The BLAKE3 of the last list the stage started, in [`FOLDER`].
 pub(crate) const DONE: &str = "done";
 /// The most pipelines the stage makes (the measured slice).
 pub(crate) const MOST: usize = 500;
@@ -210,6 +211,9 @@ pub(crate) fn run() {
         archive_mb = files0.values().sum::<u64>() >> 20,
         "compile once: the listed compute and mesh pipelines, made through the archive before the title"
     );
+    // Written before anything is made: a stage that iOS ends, or that crashes, is not tried again at
+    // every launch. The log says how far it got.
+    let _ = std::fs::write(folder.join(DONE), format!("{stamp}\n"));
     super::boot_warm::begin(3, picked.len());
     // Translation and make times by kind (compute, mesh); outcomes made, put off, refused, skipped.
     let (mut translate, mut make) = (<[Tally; 2]>::default(), <[Tally; 2]>::default());
@@ -317,8 +321,6 @@ pub(crate) fn run() {
     for (k, what) in ["compute", "mesh"].iter().enumerate() {
         tracing::info!("compile once: {}; {}", translate[k].line(&format!("{what} translations")), make[k].line(&format!("{what} pipelines")));
     }
-    // Written however it ended: a launch does not go through the same list twice.
-    let _ = std::fs::write(folder.join(DONE), format!("{stamp}\n"));
 }
 
 #[cfg(test)]
