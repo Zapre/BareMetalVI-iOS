@@ -45,7 +45,16 @@ pub fn report() {
     let rate = GROWTH.sample(&[dense, largest, sum, footprint]);
     let [dense_rate, largest_rate, sum_rate, footprint_rate] = &rate[..] else { return };
     tracing::info!("memory by kind: dense pages {pages} ({dense} MiB, {dense_rate} MiB/min)");
-    tracing::info!("memory by kind: residency sets: {sets} live, largest {largest} MiB ({largest_rate} MiB/min), all {sum} MiB ({sum_rate} MiB/min; an allocation in several sets counts in each)");
+    // A heap's set held to a limit (`crate::dense::SetLimit`): what its last commit left to the passes.
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let cap = crate::gfx::SET_CAP_MB.load(relaxed);
+    let capped = if cap == 0 {
+        String::new()
+    } else {
+        let (n, bytes) = (crate::gfx::LEFT_OUT[0].load(relaxed), crate::gfx::LEFT_OUT[1].load(relaxed));
+        format!("; a heap's set holds at most {cap} MiB, its last commit left {n} allocations ({} MiB) to the passes", bytes >> 20)
+    };
+    tracing::info!("memory by kind: residency sets: {sets} live, largest {largest} MiB ({largest_rate} MiB/min), all {sum} MiB ({sum_rate} MiB/min; an allocation in several sets counts in each){capped}");
     tracing::info!("memory by kind: footprint {footprint} MiB ({footprint_rate} MiB/min)");
 }
 

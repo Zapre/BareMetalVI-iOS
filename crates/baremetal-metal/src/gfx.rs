@@ -270,9 +270,29 @@ pub struct Heap {
     dense: Option<RefCell<crate::dense::Dense<Res, TextureObject>>>,
     /// Per-heap commits, including creation, for residency lifetime regression tests.
     set_commits: Cell<u64>,
+    /// What the set may hold (`crate::dense::SetLimit`; dense entries only), and what the last
+    /// commit left out of it: allocations, bytes. The passes that reach those name them.
+    limit: crate::dense::SetLimit,
+    outside: Cell<(usize, u64)>,
+    /// When a commit left allocations out for its step alone: the set is committed again
+    /// [`STEP_GAP`] later (not at every pass), so the step spreads wiring over time.
+    step_wait: Cell<Option<std::time::Instant>>,
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
+}
+
+/// What the last heap-set commit left out of its set for the passes to name, allocations and
+/// bytes, and the set's limit in MiB (0: none): the `memory by kind: residency sets` line.
+pub(crate) static LEFT_OUT: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+pub(crate) static SET_CAP_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The least time between two commits of a heap's set that add allocations its step left out.
+const STEP_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn note_left_out(allocations: usize, bytes: u64) {
+    LEFT_OUT[0].store(allocations as u64, std::sync::atomic::Ordering::Relaxed);
+    LEFT_OUT[1].store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) struct KeptEntry {
@@ -385,12 +405,23 @@ impl Heap {
             }
             let add = |allocation: &Res| set.addAllocation(ProtocolObject::from_ref(&**allocation));
             let remove = |allocation: &Res| set.removeAllocation(ProtocolObject::from_ref(&**allocation));
+            let mut waits = false;
             let (more_adds, more_removes) = match &mut dense {
-                Some(dense) => dense.reconcile(add, remove),
+                Some(dense) => {
+                    let r = dense.reconcile_within(self.limit, |a| MTLResource::allocatedSize(&**a) as u64, add, remove);
+                    self.outside.set((r.outside, r.outside_bytes));
+                    note_left_out(r.outside, r.outside_bytes);
+                    waits = r.waits_for_step;
+                    (r.adds, r.removes)
+                }
                 None => crate::residency::reconcile(&counts, &mut in_set, &retired, add, remove),
             };
             adds += more_adds;
             removes += more_removes;
+            // Who names what changed: the passes' lists of what the set does not hold are made again.
+            if more_adds != 0 || more_removes != 0 {
+                self.slices_dirty.set(true);
+            }
             metal.count(|c| {
                 c.set_adds += adds;
                 c.set_removes += removes;
@@ -412,6 +443,8 @@ impl Heap {
             views.append(&mut self.retired_views.borrow_mut());
             gone.extend(retired.drain().map(|(_, r)| r));
             metal.keep_until_done(gone, views);
+            // Left out for this commit's step alone: committed again a little later.
+            self.step_wait.set(waits.then(std::time::Instant::now));
             self.dirty.set(false);
             self.views_dirty.set(false);
         }
@@ -481,6 +514,28 @@ impl Heap {
         }
     }
 
+    /// Whether the set holds allocation `id` as of its last commit.
+    fn held(&self, id: usize) -> bool {
+        match &self.dense {
+            Some(dense) => dense.borrow().committed(id),
+            None => self.in_set.borrow().contains(&id),
+        }
+    }
+
+    /// The allocation entry `index` names, if a pass that reaches it must name it: any, without a
+    /// set; with one, only an allocation the set does not hold (left out by its limit).
+    fn entry_to_name(&self, index: usize) -> Option<RawRes> {
+        let raw = self.entry_resource(index)?;
+        let key = raw.as_ptr().cast::<()>() as usize;
+        (self.set.is_none() || !self.held(key)).then_some(raw)
+    }
+
+    /// Whether a pass that reaches this heap names anything itself: always without a set; with
+    /// one, only while it leaves allocations out (or has entries not committed yet).
+    fn passes_name(&self) -> bool {
+        self.set.is_none() || self.dirty.get() || self.outside.get().0 != 0
+    }
+
     /// After entry `index` was written: whether it now names something shaders cannot write, and
     /// whether the allocations the heap names changed, for [`Self::with_slices`].
     fn note_entry(&self, index: usize, read_only: bool, allocations_changed: bool) {
@@ -548,7 +603,12 @@ impl Heap {
             let (ro, rw) = &mut *slices;
             ro.clear();
             rw.clear();
+            // With a set, only what it does not hold: the rest is resident through it.
+            let held = |id: usize| self.set.is_some() && self.held(id);
             self.each_allocation(|id, r| {
+                if held(id) {
+                    return;
+                }
                 let ptr = NonNull::from(ProtocolObject::from_ref(&**r));
                 if writable.contains(&id) { rw.push(ptr) } else { ro.push(ptr) }
             });
@@ -1575,6 +1635,9 @@ impl Metal {
             retired: RefCell::default(),
             retired_views: RefCell::default(),
             set_commits: Cell::new(0),
+            limit: self.set_limit,
+            outside: Cell::new((0, 0)),
+            step_wait: Cell::new(None),
             kept: Rc::downgrade(&self.kept_until_done),
         };
         heap.commit_set(self);
@@ -1656,17 +1719,7 @@ impl Metal {
     ) {
         let _heap_sets = Timer::new(Metric::HeapSets);
         if let Some(set) = &heap.set {
-            if heap.dirty.get() {
-                heap.commit_set(self);
-                self.request(set);
-                self.count(|c| {
-                    c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
-                    c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
-                    c.heap_set_bytes = c.heap_set_bytes.max(set.allocatedSize());
-                });
-            } else if heap.views_dirty.get() {
-                heap.flush_retired_views(self);
-            }
+            self.commit_heap(heap);
             if !attached_heaps.contains(&std::ptr::from_ref(heap)) {
                 attached_heaps.push(heap);
                 attach(set);
@@ -1674,8 +1727,27 @@ impl Metal {
         }
     }
 
+    /// A heap's set brought up to date with its entries (within its limit), if they changed.
+    fn commit_heap(&self, heap: &Heap) {
+        let Some(set) = &heap.set else { return };
+        let step_due = heap.step_wait.get().is_some_and(|at| at.elapsed() >= STEP_GAP);
+        if heap.dirty.get() || step_due {
+            heap.commit_set(self);
+            self.request(set);
+            self.count(|c| {
+                c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
+                c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
+                c.heap_set_bytes = c.heap_set_bytes.max(set.allocatedSize());
+            });
+        } else if heap.views_dirty.get() {
+            heap.flush_retired_views(self);
+        }
+    }
+
     /// Residency without sets: the heap buffer and the allocations the pass may reach, once per
-    /// encoder (`cmds` says which entries each stage does; residency lasts the encoder). Naming
+    /// encoder (`cmds` says which entries each stage does; residency lasts the encoder). With a
+    /// set held to a limit, the allocations it leaves out, the same way: the set is committed
+    /// first, so what is left out is settled before the pass names it. Naming
     /// every entry at every draw cost a `useResource` per entry per draw, and the title fills more
     /// entries as the world streams in, so frame time grew with play time.
     fn use_heaps_encoder<'a>(
@@ -1710,8 +1782,11 @@ impl Metal {
                     None => samplers.push((sh, st)),
                 }
             }
+            if let Some(rh) = heaps.resource {
+                self.commit_heap(rh);
+            }
             if let Some(rh) = heaps.resource
-                && rh.set.is_none()
+                && rh.passes_name()
             {
                 let plan = match resources
                     .iter_mut()
@@ -1776,12 +1851,15 @@ impl Metal {
             let refs_len = rh.named_entries() as u64;
             let allocs_len = rh.named_allocations() as u64;
 
+            let in_set = rh.set.is_some();
             if plan.full_stages != 0 {
-                use_batch(
-                    std::slice::from_ref(&buf_ptr),
-                    MTLResourceUsage::Read,
-                    buf_stages,
-                );
+                if !in_set {
+                    use_batch(
+                        std::slice::from_ref(&buf_ptr),
+                        MTLResourceUsage::Read,
+                        buf_stages,
+                    );
+                }
                 rh.with_slices(|ro, rw| {
                     if !ro.is_empty() {
                         use_batch(ro, MTLResourceUsage::Read, plan.full_stages);
@@ -1803,8 +1881,10 @@ impl Metal {
                 if !overrides.is_empty() {
                     emit_scoped_ranges(rh, overrides, None, &mut use_batch);
                 }
+                // With a set, what it leaves out; without, the heap buffer and every allocation.
+                let named = if in_set { rh.outside.get().0 as u64 } else { 1 + allocs_len };
                 self.count(|c| {
-                    c.heap_resources += 1 + allocs_len;
+                    c.heap_resources += named;
                     c.heap_entries = c.heap_entries.max(refs_len);
                     c.heap_allocations = c.heap_allocations.max(allocs_len);
                 });
@@ -1812,7 +1892,7 @@ impl Metal {
                 let distinct = emit_scoped_ranges(
                     rh,
                     plan.ranges,
-                    Some((buf_ptr, false, buf_stages)),
+                    (!in_set).then_some((buf_ptr, false, buf_stages)),
                     &mut use_batch,
                 );
                 self.count(|c| {
@@ -2022,7 +2102,7 @@ fn emit_scoped_ranges(
     let mut items: Vec<(usize, RawRes, bool, u8)> = Vec::new();
     for &(start, end, writes, st) in &merged {
         for idx in start..end {
-            if let Some(raw) = rh.entry_resource(idx) {
+            if let Some(raw) = rh.entry_to_name(idx) {
                 items.push((raw.as_ptr() as usize, raw, writes && !read_only.contains(&idx), st));
             }
         }

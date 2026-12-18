@@ -22,6 +22,8 @@ pub struct Metal {
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
+    /// What a heap's residency set may hold ([`crate::dense::SetLimit`], from the device's memory).
+    pub(crate) set_limit: crate::dense::SetLimit,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
@@ -613,6 +615,9 @@ impl Metal {
         let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
+        let set_limit = crate::dense::SetLimit::for_memory(memory);
+        let cap_mb = if residency_sets && set_limit.bytes != u64::MAX { set_limit.bytes >> 20 } else { 0 };
+        crate::gfx::SET_CAP_MB.store(cap_mb, std::sync::atomic::Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let mode = match (residency_sets, pool_sets) {
@@ -620,9 +625,12 @@ impl Metal {
                 (true, false) => "a set per heap",
                 (true, true) => "a set per heap and the pool's on the queues",
             };
+            let cap_mb = |b: u64| if b == u64::MAX { -1 } else { (b >> 20) as i64 };
             tracing::info!(
                 mode,
                 memory_gb = memory >> 30,
+                set_cap_mb = cap_mb(set_limit.bytes),
+                set_step_mb = cap_mb(set_limit.step),
                 switch = asked.as_deref().unwrap_or("unset"),
                 request_residency = baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
                 "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap or 1)"
@@ -651,6 +659,7 @@ impl Metal {
             msc,
             residency_sets,
             pool_sets,
+            set_limit,
             pool_set: Default::default(),
             counts: Default::default(),
             archive: Default::default(),

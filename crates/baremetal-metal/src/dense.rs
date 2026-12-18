@@ -28,6 +28,44 @@ pub(crate) fn pages_live() -> (usize, usize) {
 /// Allocations remembered without hashing: the pools a ring heap's fresh entries alternate over.
 const RECENT: usize = 4;
 
+/// How much a heap's residency set may hold ([`Dense::reconcile_within`]): bytes in all, and
+/// bytes added at one commit. On the phone a set that held nearly all of the GPU's memory (6.3
+/// GB of 11, file-backed pool windows included) hung in the kernel while a commit at world entry
+/// wired gigabytes with 170 MB free (Boot C, launch 1797575482).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetLimit {
+    pub bytes: u64,
+    pub step: u64,
+}
+
+impl SetLimit {
+    /// No limit: every allocation entries name is in the set.
+    pub const NONE: SetLimit = SetLimit { bytes: u64::MAX, step: u64::MAX };
+
+    /// The limit for a device of `memory` bytes: none from 32 GiB (the Macs that have sets by
+    /// default), else three eighths of the memory, and 256 MiB added a commit.
+    pub fn for_memory(memory: u64) -> SetLimit {
+        if memory == 0 || memory >= 32 << 30 {
+            return SetLimit::NONE;
+        }
+        SetLimit { bytes: memory / 8 * 3, step: 256 << 20 }
+    }
+}
+
+/// What a reconciliation did, and what it left out of the set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    pub adds: u64,
+    pub removes: u64,
+    /// The bytes the set holds after it.
+    pub bytes: u64,
+    /// Allocations entries name that the set does not hold, and their bytes.
+    pub outside: usize,
+    pub outside_bytes: u64,
+    /// An allocation left out had room but not this commit's step: commit again soon.
+    pub waits_for_step: bool,
+}
+
 struct Slot<V> {
     /// Index into `allocations`; 0 names nothing.
     allocation: u32,
@@ -321,23 +359,70 @@ impl<R, V> Dense<R, V> {
     /// Brings Metal's membership to the desired one: one `add` for each allocation with entries
     /// the set does not hold, one `remove` for each it holds that has none. The caller publishes
     /// the set (if either count is not 0) and only then calls [`Self::finish_commit`].
-    pub fn reconcile(&mut self, mut add: impl FnMut(&R), mut remove: impl FnMut(&R)) -> (u64, u64) {
-        let (mut adds, mut removes) = (0, 0);
-        for a in self.allocations.iter_mut().flatten() {
+    #[cfg(test)]
+    pub fn reconcile(&mut self, add: impl FnMut(&R), remove: impl FnMut(&R)) -> (u64, u64) {
+        let r = self.reconcile_within(SetLimit::NONE, |_| 0, add, remove);
+        (r.adds, r.removes)
+    }
+
+    /// [`Self::reconcile`] with the set held to `limit` (`size`: an allocation's bytes): one
+    /// `remove` for each member no entry names, then one `add` for each named allocation the set
+    /// does not hold, the smallest first, while the set stays within `limit.bytes` and this commit
+    /// adds no more than `limit.step` (one at least). An allocation left out is not in the set:
+    /// the passes that reach it name it themselves ([`Self::each_outside`]); it is added at a later
+    /// commit once there is room. A member stays until no entry names it.
+    pub fn reconcile_within(
+        &mut self,
+        limit: SetLimit,
+        size: impl Fn(&R) -> u64,
+        mut add: impl FnMut(&R),
+        mut remove: impl FnMut(&R),
+    ) -> Reconciled {
+        let mut r = Reconciled::default();
+        let mut wanted: Vec<(u64, u32)> = Vec::new();
+        for (id, a) in self.allocations.iter_mut().enumerate() {
+            let Some(a) = a else { continue };
             match (a.committed, a.count != 0) {
-                (false, true) => {
-                    add(&a.resource);
-                    adds += 1;
-                }
                 (true, false) => {
                     remove(&a.resource);
-                    removes += 1;
+                    r.removes += 1;
+                    a.committed = false;
                 }
-                _ => {}
+                (true, true) => r.bytes += size(&a.resource),
+                (false, true) => wanted.push((size(&a.resource), id as u32)),
+                (false, false) => {}
             }
-            a.committed = a.count != 0;
         }
-        (adds, removes)
+        wanted.sort_unstable();
+        let mut added = 0u64;
+        for (bytes, id) in wanted {
+            let a = self.allocations[id as usize].as_mut().expect("a wanted allocation");
+            let room = r.bytes.saturating_add(bytes) <= limit.bytes;
+            if room && (r.adds == 0 || added.saturating_add(bytes) <= limit.step) {
+                add(&a.resource);
+                a.committed = true;
+                r.adds += 1;
+                r.bytes += bytes;
+                added += bytes;
+            } else {
+                r.outside += 1;
+                r.outside_bytes += bytes;
+                r.waits_for_step |= room;
+            }
+        }
+        r
+    }
+
+    /// Whether allocation `key` is in the set as of the last reconciliation.
+    pub fn committed(&self, key: usize) -> bool {
+        self.ids.get(&key).is_some_and(|&id| self.allocations[id as usize].as_ref().is_some_and(|a| a.committed))
+    }
+
+    /// Each allocation entries name that the set does not hold (left out by the limit, or named
+    /// since the last reconciliation): what a pass that reaches it names itself.
+    #[cfg(test)]
+    pub fn each_outside(&self, mut f: impl FnMut(usize, &R)) {
+        self.allocations.iter().flatten().filter(|a| a.count != 0 && !a.committed).for_each(|a| f(a.key, &a.resource));
     }
 
     /// The reconciled membership is published (or had no difference): the heap lets its retired
@@ -387,6 +472,92 @@ mod tests {
             dense.set(index, Some(key), || Rc::new(key), view);
         }
         dense
+    }
+
+    /// No limit from 32 GiB, as before; below it three eighths of the memory, 256 MiB a commit.
+    #[test]
+    fn the_set_limit_follows_the_memory() {
+        assert_eq!(SetLimit::for_memory(48 << 30), SetLimit::NONE);
+        assert_eq!(SetLimit::for_memory(0), SetLimit::NONE);
+        let phone = SetLimit::for_memory(11_700 << 20);
+        assert_eq!(phone.bytes, (11_700u64 << 20) / 8 * 3);
+        assert_eq!(phone.step, 256 << 20);
+    }
+
+    /// A set held to a limit takes the smallest allocations first and leaves the largest to the
+    /// passes; with room again (a member's last entry goes) one left out is added.
+    #[test]
+    fn a_capped_set_takes_the_smallest_and_leaves_the_largest_to_the_passes() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(PAGE, true);
+        for (index, size) in [100usize, 5, 40, 60, 1].into_iter().enumerate() {
+            dense.set(index, Some(size), || Rc::new(size), None);
+        }
+        let limit = SetLimit { bytes: 110, step: u64::MAX };
+        let r = dense.reconcile_within(limit, |r| **r as u64, |_| {}, |_| {});
+        assert_eq!((r.adds, r.bytes, r.outside, r.outside_bytes), (4, 106, 1, 100));
+        let mut outside = Vec::new();
+        dense.each_outside(|key, _| outside.push(key));
+        assert_eq!(outside, [100]);
+        assert!(dense.committed(5) && dense.committed(60) && !dense.committed(100));
+        // The 60 goes: still no room for the 100 (46 + 100 > 110).
+        dense.set(3, None, || unreachable!(), None);
+        let r = dense.reconcile_within(limit, |r| **r as u64, |_| {}, |_| {});
+        assert_eq!((r.adds, r.removes, r.outside), (0, 1, 1));
+        dense.finish_commit();
+        // A larger limit: the 100 comes in, once.
+        let r = dense.reconcile_within(SetLimit { bytes: 200, step: u64::MAX }, |r| **r as u64, |_| {}, |_| {});
+        assert_eq!((r.adds, r.outside, r.bytes), (1, 0, 146));
+    }
+
+    /// Under random writes and commits with a limit: each commit adds or removes an allocation at
+    /// most once; the set Metal was told about is the committed one, within the limit and the
+    /// step; and every allocation entries name is either in it or left to the passes, never both,
+    /// never neither, which together are what a set with no limit holds.
+    #[test]
+    fn a_capped_set_and_the_passes_cover_every_named_allocation_once() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(2 * PAGE, true);
+        let limit = SetLimit { bytes: 3_000, step: 700 };
+        let metal = std::cell::RefCell::new(HashSet::<usize>::new());
+        let mut x = 5u64;
+        for round in 0..400 {
+            for _ in 0..40 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let roll = (x >> 33) as usize;
+                let index = roll % (2 * PAGE);
+                if roll.is_multiple_of(3) {
+                    dense.set(index, None, || unreachable!(), None);
+                } else {
+                    let size = 1 + roll % 400;
+                    dense.set(index, Some(size), || Rc::new(size), None);
+                }
+            }
+            let calls = std::cell::RefCell::new(HashMap::<usize, u32>::new());
+            let added = std::cell::Cell::new(0u64);
+            let r = dense.reconcile_within(
+                limit,
+                |r| **r as u64,
+                |a| {
+                    *calls.borrow_mut().entry(**a).or_default() += 1;
+                    added.set(added.get() + **a as u64);
+                    assert!(metal.borrow_mut().insert(**a), "added twice");
+                },
+                |a| { *calls.borrow_mut().entry(**a).or_default() += 1; assert!(metal.borrow_mut().remove(&**a), "removed a non-member"); },
+            );
+            assert!(calls.borrow().values().all(|&n| n == 1), "round {round}: one add or one remove an allocation a commit");
+            assert!(r.adds <= 1 || added.get() <= limit.step, "round {round}: {} added past the step", added.get());
+            dense.finish_commit();
+            let metal = metal.borrow();
+            let named: HashSet<usize> = dense.iter().map(|(_, key, ..)| key).collect();
+            let mut outside = HashSet::new();
+            dense.each_outside(|key, _| assert!(outside.insert(key)));
+            assert!(metal.is_disjoint(&outside), "round {round}: named twice");
+            assert_eq!(metal.union(&outside).copied().collect::<HashSet<_>>(), named, "round {round}: one missed");
+            assert!(metal.iter().all(|&k| dense.committed(k)) && outside.iter().all(|&k| !dense.committed(k)));
+            let held: u64 = metal.iter().map(|&k| k as u64).sum();
+            assert_eq!(held, r.bytes);
+            assert!(held <= limit.bytes, "round {round}: {held} over the limit");
+            assert_eq!(outside.len(), r.outside);
+        }
     }
 
     /// `named_below` answers what asking `entries_of` key by key answers, below any bound, for
