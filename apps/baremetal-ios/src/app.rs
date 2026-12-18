@@ -191,7 +191,8 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         // Event 1 << 19: editing ended by Return.
         let _: () = msg_send![server, addTarget: target, action: sel!(serverChanged:), forControlEvents: 1usize << 19];
         SERVER_FIELD.store(server, Ordering::Release);
-        // Live keys for the title until controllers are wired (the pad's A is Enter, B is Esc).
+        // Live keys for the title (the pad's A is Enter, B is Esc), each pressed for a moment, and
+        // 'Pad', which shows or hides the on-screen controller (`vpad`) that can be held.
         let keys = stack(&[
             button("Up", target, sel!(keyPress:)),
             button("Down", target, sel!(keyPress:)),
@@ -199,6 +200,7 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
             button("Right", target, sel!(keyPress:)),
             button("Enter", target, sel!(keyPress:)),
             button("Esc", target, sel!(keyPress:)),
+            button("Pad", target, sel!(padToggle:)),
         ]);
         let metal: *mut AnyObject = msg_send![metal_view_class(), new];
         let _: () = msg_send![metal, setTranslatesAutoresizingMaskIntoConstraints: Bool::NO];
@@ -731,6 +733,7 @@ fn boot(layer: *mut AnyObject) {
     }
     fetch_settings();
     crate::log::stage_begin("boot");
+    crate::vpad::show_at_boot();
     audio_session();
     crate::metal::prepare_layer_for_title(layer);
     // Before the title reads anything: what the packs lack comes from the PC, if it is there.
@@ -876,6 +879,11 @@ extern "C-unwind" fn key_press_action(_this: &AnyObject, _cmd: Sel, sender: *mut
         // SAFETY: a live NSString.
         crate::data::press_key(&unsafe { (*title).to_string() });
     }
+}
+
+/// 'Pad': shows or hides the on-screen controller.
+extern "C-unwind" fn pad_toggle_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    crate::vpad::toggle();
 }
 
 /// When 'Clean' last listed what it would remove (unix time): a second tap within
@@ -1148,6 +1156,10 @@ unsafe fn add_actions(class: &mut ClassBuilder) {
         class.add_method(
             sel!(keyPress:),
             key_press_action as extern "C-unwind" fn(_, _, _),
+        );
+        class.add_method(
+            sel!(padToggle:),
+            pad_toggle_action as extern "C-unwind" fn(_, _, _),
         );
         crate::pad::add_method(class);
         crate::status::add_method(class);

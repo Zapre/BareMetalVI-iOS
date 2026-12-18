@@ -19,7 +19,7 @@ use crate::logln;
 static ACTIVE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-fn controller_class() -> Option<&'static AnyClass> {
+pub(crate) fn controller_class() -> Option<&'static AnyClass> {
     static LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     LOADED.get_or_init(|| {
         let path = c"/System/Library/Frameworks/GameController.framework/GameController";
