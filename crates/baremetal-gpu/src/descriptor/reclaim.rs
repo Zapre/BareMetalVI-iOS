@@ -3,13 +3,18 @@
 
 use super::{VIEW_TAG, View, Views};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SWEEP_EVERY: u64 = 1 << 16;
 const MIN_GAP: Duration = Duration::from_secs(2);
 const CHUNK: usize = 1 << 20;
 const STEP: usize = 32;
+/// A sweep holds the view table's lock this long at most (and [`LOOK`] items more), lets go,
+/// waits [`GAP`] for the threads that wait for the table, and comes back.
+const HOLD: Duration = Duration::from_millis(1);
+const LOOK: usize = 256;
+const GAP: Duration = Duration::from_micros(200);
 
 /// What sweeps do: nothing (off), count what they would free and free nothing (`measure`), or free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,19 +57,23 @@ pub(super) fn reclaimable(view: &View) -> bool {
     matches!(view, View::Constant(..) | View::Placed(..))
 }
 
-/// Touched entries since the last sweep, candidates from the last sweep, and, when measuring, the
-/// entries a sweep would have freed that nothing made again since.
-pub(super) struct Marks(Vec<u64>, Vec<u64>, Vec<u64>);
+/// Touched entries since the last sweep, candidates from the last sweep, when measuring the
+/// entries a sweep would have freed that nothing made again since, and the entries that hold a
+/// memory or constant view (set as one is made, cleared as a sweep frees it), so that a sweep
+/// reads these bits and not the entries.
+#[derive(Clone)]
+pub(super) struct Marks(Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>);
 
 impl Marks {
     pub(super) const fn new() -> Self {
-        Self(Vec::new(), Vec::new(), Vec::new())
+        Self(Vec::new(), Vec::new(), Vec::new(), Vec::new())
     }
-    /// Entry `i` was made or made again: freed, it would have been a new entry, which the records
-    /// written from now on name.
+    /// Entry `i`, of a memory or constant view, was made or made again: freed, it would have been
+    /// a new entry, which the records written from now on name.
     pub(super) fn touch(&mut self, i: u32) {
         set(&mut self.0, i as usize);
         clear(&mut self.2, i as usize);
+        set(&mut self.3, i as usize);
     }
 }
 
@@ -74,11 +83,15 @@ type HeapList = (Vec<HeapEntry>, u64);
 static HEAPS: Mutex<HeapList> = Mutex::new((Vec::new(), 0));
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 static MADE: AtomicU64 = AtomicU64::new(0);
+/// A sweep asked of the sweeping thread.
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 /// Trace stats: 0 sweeps, 1 freed, 2 given up, 3 last us, 4 longest us, 5 written outside view
 /// heaps; measuring, 6 entries sweeps would have freed, 7 of those a later sweep found named in a
 /// view heap (freed, their records there would have read as the null view), 8 records decoded for
-/// the host of entries a sweep would have freed; 9 stale records decoded (any mode).
-static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// the host of entries a sweep would have freed; 9 stale records decoded (any mode); 10 the
+/// longest hold of the view table's lock by a sweep, us, 11 the last sweep's read of the view
+/// heaps, us, and 12 its holds.
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// A record of entry `i` was decoded: `view` is what it names, `None` if stale (freed by a sweep
 /// or with its resource). Measuring, a record of an entry a sweep would have freed counts, as it
@@ -132,10 +145,34 @@ pub(super) fn made() -> bool {
     n >= SWEEP_EVERY && n.is_multiple_of(1024)
 }
 
+/// Asks the sweeping thread for a sweep. The thread that made the view goes on: it neither reads
+/// the view heaps nor waits for the table while a sweep runs.
 pub(super) fn sweep() {
-    let Ok(mut last) = LAST.try_lock() else {
-        return;
-    };
+    static SWEEPER: OnceLock<bool> = OnceLock::new();
+    let spawn = || std::thread::Builder::new().name("baremetal views reclaim".into()).spawn(sweeper).is_ok();
+    if *SWEEPER.get_or_init(spawn) {
+        *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        WAKE.1.notify_one();
+    }
+}
+
+fn sweeper() {
+    loop {
+        let mut due = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*due {
+            due = WAKE.1.wait(due).unwrap_or_else(|e| e.into_inner());
+        }
+        *due = false;
+        drop(due);
+        sweep_now();
+    }
+}
+
+/// One sweep, on the sweeping thread: the view heaps are read without a lock, then the table is
+/// held for [`HOLD`] at a time ([`hold`]) to mark what the records name, to decide what goes, and
+/// to free it.
+fn sweep_now() {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_some_and(|t| t.elapsed() < MIN_GAP) {
         return;
     }
@@ -150,20 +187,35 @@ pub(super) fn sweep() {
         STATS[2].fetch_add(1, Relaxed);
         return;
     };
-    let mut views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    if heaps().1 != changes {
+    STATS[11].store(started.elapsed().as_micros() as u64, Relaxed);
+    let measure = mode() == Mode::Measure;
+    let mut holds = 0;
+    let Some(mut sweep) = hold(&mut holds, |views| (heaps().1 == changes).then(|| Sweep::begin(views, measure))) else {
         STATS[2].fetch_add(1, Relaxed);
         return;
-    }
-    let measure = mode() == Mode::Measure;
-    let (freed, late) = sweep_with(&mut views, &named, measure);
-    drop(views);
+    };
+    sweep.steps(&named, |step| hold(&mut holds, step));
     let us = started.elapsed().as_micros() as u64;
     STATS[0].fetch_add(1, Relaxed);
-    STATS[if measure { 6 } else { 1 }].fetch_add(freed, Relaxed);
-    STATS[7].fetch_add(late, Relaxed);
+    STATS[if measure { 6 } else { 1 }].fetch_add(sweep.freed, Relaxed);
+    STATS[7].fetch_add(sweep.late, Relaxed);
     STATS[3].store(us, Relaxed);
     STATS[4].fetch_max(us, Relaxed);
+    STATS[12].store(holds, Relaxed);
+}
+
+/// `f` with the view table, held; the hold is timed (without the wait for the lock) and counted
+/// in `holds`, and the threads waiting for the table get it before the sweep comes back.
+fn hold<R>(holds: &mut u64, f: impl FnOnce(&mut Views) -> R) -> R {
+    let mut views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let held = Instant::now();
+    let r = f(&mut views);
+    let us = held.elapsed().as_micros() as u64;
+    drop(views);
+    STATS[10].fetch_max(us, Relaxed);
+    *holds += 1;
+    std::thread::sleep(GAP);
+    r
 }
 
 fn read_records(heaps: &[HeapEntry]) -> Option<Vec<(u32, u32)>> {
@@ -262,50 +314,160 @@ fn sweep_table(views: &mut Views, named: &[(u32, u32)]) -> u64 {
     sweep_with(views, named, false).0
 }
 
-/// One sweep over the table with the records `named` found in view heaps: frees the entries two
-/// sweeps in a row found unnamed and nothing made between them, or, `measure`, frees nothing and
-/// keeps them as entries it would have freed. The entries freed or that would have been, and,
-/// measuring, how many entries a sweep would have freed are named in a view heap now: freed,
-/// those records would have read as the null view.
+/// One sweep in one hold, with the records `named` found in view heaps: the entries freed or
+/// that would have been, and, measuring, the entries a sweep would have freed that are named in a
+/// view heap now ([`Sweep`]).
+#[cfg(test)]
 fn sweep_with(views: &mut Views, named: &[(u32, u32)], measure: bool) -> (u64, u64) {
-    let mut marked = std::mem::take(&mut views.reclaim.0);
-    let mut late = 0;
-    for &(i, g) in named {
-        if views.list.get(i as usize).is_some_and(|x| x.1 == g) {
-            set(&mut marked, i as usize);
-            if get(&views.reclaim.2, i as usize) {
-                clear(&mut views.reclaim.2, i as usize);
-                late += 1;
+    let mut sweep = Sweep::begin(views, measure);
+    sweep.mark(views, named);
+    assert!(sweep.decide(views, || false));
+    assert!(sweep.free(views, || false));
+    (sweep.freed, sweep.late)
+}
+
+/// One sweep, kept between its holds of the table. It frees the entries of memory and constant
+/// views two sweeps in a row found unnamed with nothing made between them, or, measuring, frees
+/// nothing and keeps them as entries it would have freed, and counts those a later sweep finds
+/// named in a view heap (freed, those records would have read as the null view). An entry made
+/// while the sweep runs stays.
+struct Sweep {
+    measure: bool,
+    /// The entries made since the last sweep (taken as this one began), and those records name.
+    marked: Vec<u64>,
+    /// [`Self::decide`]'s: the last sweep's unnamed (taken as it starts), the next sweep's, and
+    /// the word it goes on from.
+    previous: Option<Vec<u64>>,
+    next: Vec<u64>,
+    word: usize,
+    /// The entries to free, from [`Self::decide`], and how many [`Self::free`] looked at.
+    freeing: Vec<u32>,
+    at: usize,
+    freed: u64,
+    late: u64,
+}
+
+impl Sweep {
+    fn begin(views: &mut Views, measure: bool) -> Self {
+        let marked = std::mem::take(&mut views.reclaim.0);
+        Sweep { measure, marked, previous: None, next: Vec::new(), word: 0, freeing: Vec::new(), at: 0, freed: 0, late: 0 }
+    }
+
+    /// The steps after [`Self::begin`], each run by `hold` with the table held until it says it is
+    /// done, for about [`HOLD`] at a time: mark what `named` names, decide, free.
+    fn steps(&mut self, named: &[(u32, u32)], mut hold: impl FnMut(&mut dyn FnMut(&mut Views) -> bool) -> bool) {
+        let mut rest = named;
+        while !hold(&mut |views| {
+            let held = Instant::now();
+            while !rest.is_empty() && held.elapsed() < HOLD {
+                let (now, after) = rest.split_at(rest.len().min(LOOK));
+                self.mark(views, now);
+                rest = after;
+            }
+            rest.is_empty()
+        }) {}
+        while !hold(&mut |views| {
+            let (held, mut n) = (Instant::now(), 0);
+            self.decide(views, || {
+                n += 1;
+                n % LOOK == 0 && held.elapsed() >= HOLD
+            })
+        }) {}
+        while !hold(&mut |views| {
+            let (held, mut n) = (Instant::now(), 0);
+            self.free(views, || {
+                n += 1;
+                n % LOOK == 0 && held.elapsed() >= HOLD
+            })
+        }) {}
+    }
+
+    /// Marks the entries `named` (records found in view heaps) name at their generation.
+    fn mark(&mut self, views: &mut Views, named: &[(u32, u32)]) {
+        for &(i, g) in named {
+            if views.list.get(i as usize).is_some_and(|x| x.1 == g) {
+                set(&mut self.marked, i as usize);
+                if get(&views.reclaim.2, i as usize) {
+                    clear(&mut views.reclaim.2, i as usize);
+                    self.late += 1;
+                }
             }
         }
     }
-    let mut free = Vec::new();
-    views.free.iter().for_each(|&i| set(&mut free, i as usize));
-    let previous = std::mem::take(&mut views.reclaim.1);
-    let (mut next, mut freed) = (Vec::new(), 0);
-    for i in 0..views.list.len() {
-        if get(&marked, i) || get(&free, i) || get(&views.reclaim.2, i) || !reclaimable(&views.list[i].0) {
-            continue;
+
+    /// Over the bits, a word at a time, from where the last hold stopped until `stop` (asked
+    /// before each word); whether all were looked at. The memory and constant views neither
+    /// marked, nor made since the sweep began, nor already counted (measuring) are unnamed. Those
+    /// the last sweep found unnamed too go; the others are the next sweep's.
+    fn decide(&mut self, views: &mut Views, mut stop: impl FnMut() -> bool) -> bool {
+        let r = &mut views.reclaim;
+        let previous: &[u64] = self.previous.get_or_insert_with(|| {
+            self.next = vec![0; r.3.len()];
+            // At most these go: the list is made once, not grown (and copied) within a hold.
+            let most = r.1.iter().zip(&r.3).map(|(p, k)| (p & k).count_ones() as usize).sum();
+            self.freeing.reserve_exact(most);
+            std::mem::take(&mut r.1)
+        });
+        let word = |bits: &[u64], w: usize| bits.get(w).copied().unwrap_or(0);
+        while let Some(next) = self.next.get_mut(self.word) {
+            if stop() {
+                return false;
+            }
+            let w = self.word;
+            self.word += 1;
+            let unnamed = r.3[w] & !word(&self.marked, w) & !word(&r.0, w) & !word(&r.2, w);
+            *next = unnamed & !word(previous, w);
+            let mut go = unnamed & word(previous, w);
+            while go != 0 {
+                self.freeing.push((w * 64) as u32 + go.trailing_zeros());
+                go &= go - 1;
+            }
         }
-        if !get(&previous, i) {
-            set(&mut next, i);
-            continue;
+        r.1 = std::mem::take(&mut self.next);
+        if !self.measure {
+            views.free.reserve(self.freeing.len());
         }
-        let (view, generation) = views.list[i].clone();
-        if views.index.get(&view) != Some(&(i as u32)) {
-            continue;
-        }
-        freed += 1;
-        if measure {
-            set(&mut views.reclaim.2, i);
-            continue;
-        }
-        views.index.remove(&view);
-        views.list[i].1 = generation.wrapping_add(1).max(1);
-        views.free.push(i as u32);
+        true
     }
-    views.reclaim.1 = next;
-    (freed, late)
+
+    /// Frees (measuring, counts) the entries [`Self::decide`] chose, from where the last hold
+    /// stopped, until `stop` (asked before each); whether all were looked at. One made since the
+    /// sweep began stays.
+    fn free(&mut self, views: &mut Views, mut stop: impl FnMut() -> bool) -> bool {
+        let Views { list, index, free, reclaim, .. } = views;
+        while let Some(&i) = self.freeing.get(self.at) {
+            if stop() {
+                return false;
+            }
+            self.at += 1;
+            let i = i as usize;
+            if get(&reclaim.0, i) || !get(&reclaim.3, i) || !reclaimable(&list[i].0) {
+                continue;
+            }
+            let (view, generation) = &mut list[i];
+            let view = &*view;
+            if self.measure {
+                if index.get(view) == Some(&(i as u32)) {
+                    set(&mut reclaim.2, i);
+                    self.freed += 1;
+                }
+                continue;
+            }
+            match index.remove(view) {
+                Some(j) if j == i as u32 => {}
+                Some(j) => {
+                    index.insert(view.clone(), j);
+                    continue;
+                }
+                None => continue,
+            }
+            *generation = generation.wrapping_add(1).max(1);
+            free.push(i as u32);
+            clear(&mut reclaim.3, i);
+            self.freed += 1;
+        }
+        true
+    }
 }
 
 fn set(bits: &mut Vec<u64>, i: usize) {
@@ -334,7 +496,7 @@ pub(crate) fn table() -> (usize, usize, u64) {
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) fn stats() -> (Mode, [u64; 10]) {
+pub(crate) fn stats() -> (Mode, [u64; 13]) {
     (mode(), STATS.each_ref().map(|s| s.load(Relaxed)))
 }
 
@@ -353,6 +515,9 @@ mod tests {
         for (i, v) in views.iter().enumerate() {
             t.list.push((v.clone(), 1));
             t.index.insert(v.clone(), i as u32);
+            if reclaimable(v) {
+                set(&mut t.reclaim.3, i);
+            }
         }
         t
     }
@@ -573,5 +738,361 @@ mod tests {
         assert_eq!(list, vec![(0x1000, 64, true)]);
         remove_heap(&mut list, 0x1000, 128);
         assert_eq!(list.len(), 1);
+    }
+
+    /// The sweep as one pass over the entries under one hold (before it ran in steps): the
+    /// reference the steps are held to.
+    fn sweep_reference(views: &mut Views, named: &[(u32, u32)], measure: bool) -> (u64, u64) {
+        let mut marked = std::mem::take(&mut views.reclaim.0);
+        let mut late = 0;
+        for &(i, g) in named {
+            if views.list.get(i as usize).is_some_and(|x| x.1 == g) {
+                set(&mut marked, i as usize);
+                if get(&views.reclaim.2, i as usize) {
+                    clear(&mut views.reclaim.2, i as usize);
+                    late += 1;
+                }
+            }
+        }
+        let mut free = Vec::new();
+        views.free.iter().for_each(|&i| set(&mut free, i as usize));
+        let previous = std::mem::take(&mut views.reclaim.1);
+        let (mut next, mut freed) = (Vec::new(), 0);
+        for i in 0..views.list.len() {
+            if get(&marked, i) || get(&free, i) || get(&views.reclaim.2, i) || !reclaimable(&views.list[i].0) {
+                continue;
+            }
+            if !get(&previous, i) {
+                set(&mut next, i);
+                continue;
+            }
+            let (view, generation) = views.list[i].clone();
+            if views.index.get(&view) != Some(&(i as u32)) {
+                continue;
+            }
+            freed += 1;
+            if measure {
+                set(&mut views.reclaim.2, i);
+                continue;
+            }
+            views.index.remove(&view);
+            views.list[i].1 = generation.wrapping_add(1).max(1);
+            views.free.push(i as u32);
+        }
+        views.reclaim.1 = next;
+        (freed, late)
+    }
+
+    /// xorshift: tests that repeat.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x % n
+        }
+    }
+
+    /// What `record_with_guest` does to the table for `view`.
+    fn make(t: &mut Views, view: View) -> u32 {
+        let i = match t.index.get(&view) {
+            Some(&i) => i,
+            None => {
+                let i = match t.free.pop() {
+                    Some(i) => {
+                        t.list[i as usize].0 = view.clone();
+                        i
+                    }
+                    None => {
+                        t.list.push((view.clone(), 1));
+                        t.list.len() as u32 - 1
+                    }
+                };
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    t.by_resource.entry(r).or_default().push(i);
+                }
+                t.index.insert(view.clone(), i);
+                i
+            }
+        };
+        if reclaimable(&view) {
+            t.reclaim.touch(i);
+        }
+        i
+    }
+
+    /// What `forget` does to the table.
+    fn forget_in(t: &mut Views, resource: usize) {
+        for i in t.by_resource.remove(&resource).unwrap_or_default() {
+            let (view, generation) = t.list[i as usize].clone();
+            if t.index.get(&view) == Some(&i) && view.resources().contains(&resource) {
+                t.index.remove(&view);
+                t.list[i as usize].1 = generation.wrapping_add(1).max(1);
+                t.free.push(i);
+            }
+        }
+    }
+
+    /// Memory and constant views at a few addresses (so that some are made again), and views of
+    /// a few resources.
+    fn some_view(rng: &mut Rng) -> View {
+        match rng.below(5) {
+            0 => View::Shader(0x100 + rng.below(4) as usize, None),
+            1 | 2 => View::Constant(0x1000 + rng.below(64) * 256, 256),
+            _ => placed(rng.below(64) as u32),
+        }
+    }
+
+    /// Records in view heaps: some entries at their generation, some stale, one out of range.
+    fn records_of(t: &Views, rng: &mut Rng) -> Vec<(u32, u32)> {
+        let mut named: Vec<(u32, u32)> = (0..t.list.len() as u32)
+            .filter_map(|i| match rng.below(6) {
+                0 | 1 => Some((i, t.list[i as usize].1)),
+                2 => Some((i, t.list[i as usize].1.wrapping_sub(1))),
+                _ => None,
+            })
+            .collect();
+        named.push((t.list.len() as u32 + 3, 1));
+        named
+    }
+
+    fn copy(t: &Views) -> Views {
+        Views {
+            list: t.list.clone(),
+            index: t.index.clone(),
+            by_resource: t.by_resource.clone(),
+            free: t.free.clone(),
+            reclaim: t.reclaim.clone(),
+        }
+    }
+
+    fn bits(b: &[u64], n: usize) -> Vec<bool> {
+        (0..n).map(|i| get(b, i)).collect()
+    }
+
+    /// The sweep in steps frees and counts what the one pass did, entry for entry, freeing and
+    /// measuring, over rounds of views made, resources released and sweeps.
+    #[test]
+    fn the_sweep_in_steps_does_what_the_one_pass_did() {
+        for measure in [false, true] {
+            let mut counted = (0, 0);
+            for seed in 1..=24u64 {
+                let (mut a, mut b) = (table(&[]), table(&[]));
+                let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                for round in 0..16 {
+                    for _ in 0..rng.below(80) {
+                        let view = some_view(&mut rng);
+                        assert_eq!(make(&mut a, view.clone()), make(&mut b, view));
+                    }
+                    if rng.below(3) == 0 {
+                        let resource = 0x100 + rng.below(4) as usize;
+                        forget_in(&mut a, resource);
+                        forget_in(&mut b, resource);
+                    }
+                    let named = records_of(&a, &mut rng);
+                    let at = format!("seed {seed} round {round} measure {measure}");
+                    let (freed, late) = sweep_with(&mut b, &named, measure);
+                    assert_eq!(sweep_reference(&mut a, &named, measure), (freed, late), "{at}");
+                    counted = (counted.0 + freed, counted.1 + late);
+                    assert_eq!(a.list, b.list, "{at}");
+                    assert_eq!(a.free, b.free, "{at}");
+                    assert!(a.index.iter().eq(b.index.iter()), "{at}");
+                    let n = a.list.len();
+                    assert_eq!(bits(&a.reclaim.1, n), bits(&b.reclaim.1, n), "{at}: the next sweep's candidates");
+                    assert_eq!(bits(&a.reclaim.2, n), bits(&b.reclaim.2, n), "{at}: would have freed");
+                }
+            }
+            assert!(counted.0 > 500 && (!measure || counted.1 > 50), "the rounds free and count: {counted:?}");
+        }
+    }
+
+    /// Views made (or made again) between the holds of a sweep stay: the sweep frees only what the
+    /// one pass would have freed at its start, less those.
+    #[test]
+    fn an_entry_made_while_a_sweep_runs_stays() {
+        for seed in 1..=24u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+            let mut t = table(&[]);
+            for _ in 0..400 {
+                make(&mut t, some_view(&mut rng));
+            }
+            // The first sweep takes the marks of the views made, the second finds all unnamed.
+            sweep_with(&mut t, &[], false);
+            sweep_with(&mut t, &[], false);
+            let named = records_of(&t, &mut rng);
+            let mut reference = copy(&t);
+            sweep_reference(&mut reference, &named, false);
+            let before = t.list.clone();
+            let mut sweep = Sweep::begin(&mut t, false);
+            let mut made = Vec::new();
+            let mut meanwhile = |t: &mut Views, rng: &mut Rng| {
+                for _ in 0..rng.below(20) {
+                    let i = if rng.below(2) == 0 {
+                        make(t, some_view(rng))
+                    } else {
+                        let i = rng.below(t.list.len() as u64) as u32;
+                        let view = t.list[i as usize].0.clone();
+                        make(t, view)
+                    };
+                    made.push((i, t.list[i as usize].clone()));
+                }
+            };
+            let (first, second) = named.split_at(named.len() / 2);
+            sweep.mark(&mut t, first);
+            meanwhile(&mut t, &mut rng);
+            sweep.mark(&mut t, second);
+            meanwhile(&mut t, &mut rng);
+            let mut n = 0;
+            while !sweep.decide(&mut t, || {
+                n += 1;
+                n % 2 == 0
+            }) {
+                meanwhile(&mut t, &mut rng);
+            }
+            meanwhile(&mut t, &mut rng);
+            while !sweep.free(&mut t, || {
+                n += 1;
+                n % 7 == 0
+            }) {
+                meanwhile(&mut t, &mut rng);
+            }
+            assert!(sweep.freed > 20, "seed {seed}: the sweep frees ({})", sweep.freed);
+            for (i, entry) in made {
+                if reclaimable(&entry.0) {
+                    assert_eq!(t.list[i as usize].1, entry.1, "seed {seed}: entry {i} made during the sweep keeps its generation");
+                    assert_eq!(t.index.get(&entry.0), Some(&i), "seed {seed}: and its view");
+                }
+            }
+            for (i, (old, new)) in before.iter().zip(&t.list).enumerate() {
+                if old.1 != new.1 && reclaimable(&old.0) {
+                    assert_ne!(reference.list[i].1, old.1, "seed {seed}: entry {i} freed, which the one pass kept");
+                }
+            }
+        }
+    }
+
+    /// The view heaps are read while the title writes them, so a record can be read torn: words of
+    /// the record before and of the one after, or garbage. Read as a record, a torn one names an
+    /// entry or nothing: it can only keep an entry, never make one go. (A record being written
+    /// that the read misses is one being made, whose entry was made again and is checked before
+    /// it is freed, or a copy of one the read finds where it was copied from; one that moves
+    /// between heaps during both reads of two sweeps 2 s apart is the guess #53 measures.)
+    #[test]
+    fn a_torn_record_can_only_keep_an_entry() {
+        for measure in [false, true] {
+            for seed in 1..=24u64 {
+                let mut rng = Rng(seed.wrapping_mul(0xd1b5_4a32_d192_ed03));
+                let mut whole = table(&[]);
+                for _ in 0..300 {
+                    make(&mut whole, some_view(&mut rng));
+                }
+                let mut torn = copy(&whole);
+                let freed = |t: &mut Views, named: &[(u32, u32)]| {
+                    let before: Vec<u32> = t.list.iter().map(|e| e.1).collect();
+                    for _ in 0..3 {
+                        sweep_with(t, named, measure);
+                    }
+                    let would = |i: usize| get(&t.reclaim.2, i);
+                    (0..before.len()).filter(|&i| t.list[i].1 != before[i] || would(i)).collect::<Vec<_>>()
+                };
+                let named = records_of(&whole, &mut rng);
+                let mut mixed = named.clone();
+                for _ in 0..40 {
+                    let (a, b) = (rng.below(named.len() as u64) as usize, rng.below(named.len() as u64) as usize);
+                    mixed.push((named[a].0, named[b].1));
+                    mixed.push((rng.below(1 << 12) as u32, rng.below(4) as u32));
+                }
+                let (kept, with_torn) = (freed(&mut whole, &named), freed(&mut torn, &mixed));
+                assert!(!kept.is_empty(), "seed {seed}: the sweeps free");
+                assert!(with_torn.iter().all(|i| kept.contains(i)), "seed {seed}: torn records made {with_torn:?} go, whole ones {kept:?}");
+            }
+        }
+    }
+
+    /// A sweep stopped between holds goes on where it stopped and ends as one that ran through.
+    #[test]
+    fn freeing_in_holds_ends_as_freeing_at_once() {
+        let views: Vec<View> = (0..3000).map(|n| View::Constant(0x1_0000 + n * 256, 256)).collect();
+        let (mut a, mut b) = (table(&views), table(&views));
+        let named: Vec<(u32, u32)> = (0..3000).step_by(3).map(|i| (i, 1)).collect();
+        for t in [&mut a, &mut b] {
+            sweep_with(t, &named, false);
+        }
+        assert_eq!(sweep_with(&mut a, &named, false), (2000, 0));
+        let mut sweep = Sweep::begin(&mut b, false);
+        sweep.mark(&mut b, &named);
+        assert!(sweep.decide(&mut b, || false));
+        let (mut holds, mut n) = (1, 0);
+        while !sweep.free(&mut b, || {
+            n += 1;
+            n % 100 == 0
+        }) {
+            holds += 1;
+        }
+        assert_eq!((sweep.freed, holds), (2000, 21));
+        assert_eq!(a.list, b.list);
+        assert_eq!(a.free, b.free);
+    }
+
+    /// Timing only, in release: a sweep in holds over tables the phone reaches, against the one
+    /// pass. `cargo test --release -p baremetal-gpu --lib reclaim::tests::time -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing on tables of millions of entries, run by hand"]
+    fn time_a_sweep_in_holds_on_large_tables() {
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let live = env("RECLAIM_LIVE", 300_000);
+        for n in [2_000_000usize, 4_000_000] {
+            let build = || {
+                let mut t = table(&[]);
+                t.list.reserve(n);
+                for i in 0..n {
+                    let view = placed(0x4000_0000 + (i as u32) * 64);
+                    t.list.push((view.clone(), 1));
+                    t.index.insert(view, i as u32);
+                    set(&mut t.reclaim.3, i);
+                }
+                t
+            };
+            let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+            let named: Vec<(u32, u32)> = (0..live).map(|_| (rng.below(n as u64) as u32, 1)).collect();
+            let fresh = |t: &mut Views, from: usize| {
+                for k in 0..65_536 {
+                    make(t, placed(0x1000 + ((from + k) as u32) * 64));
+                }
+            };
+            for (label, reference) in [("one pass", true), ("in holds", false)] {
+                let mut t = build();
+                let timed = |t: &mut Views, what: &str| {
+                    let started = Instant::now();
+                    let (mut holds, mut longest) = (0, Duration::ZERO);
+                    let freed = if reference {
+                        sweep_reference(t, &named, false).0
+                    } else {
+                        let mut sweep = Sweep::begin(t, false);
+                        sweep.steps(&named, |step| {
+                            let held = Instant::now();
+                            let done = step(t);
+                            longest = longest.max(held.elapsed());
+                            holds += 1;
+                            done
+                        });
+                        sweep.freed
+                    };
+                    let ms = started.elapsed().as_secs_f64() * 1e3;
+                    let per = ms * 1e3 / freed.max(1) as f64;
+                    let hold = longest.as_secs_f64() * 1e3;
+                    eprintln!("{n} entries, {label}, {what}: {ms:.1} ms, {freed} freed ({per:.2} us each), {holds} holds, longest {hold:.2} ms");
+                };
+                timed(&mut t, "sweep 1 (marks)");
+                timed(&mut t, "sweep 2 (frees all but the live)");
+                fresh(&mut t, 0);
+                timed(&mut t, "sweep 3 (65,536 made)");
+                timed(&mut t, "sweep 4 (marks them)");
+                timed(&mut t, "sweep 5 (frees them)");
+            }
+        }
     }
 }

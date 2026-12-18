@@ -23,7 +23,7 @@ On macOS it also writes:
 - `blank textures`: the texture copies whose last upload was blank.
 - `views`: the descriptor view table: entries by kind and free ones; for views of memory, the distinct addresses and the distinct descriptions without the address, and which words of the descriptions take more than one value.
 - `shader containers held`: vertex, mesh, pixel (graphics) and compute shader containers still in memory (count, MiB), and how many times a container was read again since the start of the run, from the kept-containers folder, from title memory, or not at all (failed).
-- `view table`: its entries and free ones, about how many bytes it holds (its list, index and free list), and the sweeps of `BAREMETAL_VIEWS_RECLAIM`: on or off, sweeps run, entries freed, sweeps given up, the last and longest sweep, and memory and constant views written outside every view heap (#53).
+- `view table`: its entries and free ones, about how many bytes it holds (its list, index and free list), and the sweeps of `BAREMETAL_VIEWS_RECLAIM`: on or off, sweeps run, entries freed, sweeps given up, the last sweep (with its read of the view heaps and its holds of the table), the longest sweep, the longest hold of the table, and memory and constant views written outside every view heap (#53).
 - `texture budget`: the budget (0: none) and the bytes of the texture copies it counts.
 - `dense pages`: the pages (and MiB) the dense descriptor heaps have made.
 - `residency sets`: the live residency sets (each descriptor heap's and the pool's), the bytes of the largest and of all of them, as Metal counts them at each set's last commit (an allocation in several sets counts in each).
