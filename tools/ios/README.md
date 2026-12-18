@@ -100,6 +100,7 @@ says so and starts nothing by itself. Each stage also has a button.
 | **Log** | the share sheet for `Documents/logs/baremetal.log` |
 | **Zip** | `Documents/logs/*`, `Documents/library-cache/missing/*` and the settings files in one zip, in the share sheet: the way back by hand when the link is down |
 | **Clean** | the first tap lists the stale data of the app with sizes, a second tap within two minutes removes it (`src/storage.rs` says what counts, and what is never touched: the packs and their overlays, saves, the pipeline archive, the logs, the settings). Not while a title or a stage runs |
+| **Compile** | the compile-once stage (`baremetal_gpu::native::compile_once`): the title's pipelines from the synced list (`Documents/library-cache/compile-once/`) made ahead into archive files beside the libraries, at most 4 GB and never below 6 GB free; a second tap stops it after its current pipeline, and the next goes on where it stopped. It also runs by itself after a Sync while the list is not gone through, and never once a title has booted |
 | **Up Down Left Right Enter Esc** | one live key each for the running title (`BAREMETAL_KEYS_FILE`), until controllers are wired |
 
 The text field under the buttons is the PC's address on the private network (default `port-pc`;

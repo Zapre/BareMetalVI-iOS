@@ -330,6 +330,14 @@ pub fn free_bytes() -> Option<u64> {
     important_free().or_else(file_system_free)
 }
 
+/// Both free-space figures, for the compile-once stage (which guards on the first and logs both).
+pub fn free_both() -> baremetal_gpu::native::compile_once::Free {
+    baremetal_gpu::native::compile_once::Free {
+        important: important_free(),
+        file_system: file_system_free(),
+    }
+}
+
 /// `NSURL`'s `NSURLVolumeAvailableCapacityForImportantUsageKey` of the Documents folder.
 fn important_free() -> Option<u64> {
     use objc2::msg_send;

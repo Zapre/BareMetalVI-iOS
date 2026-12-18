@@ -36,6 +36,9 @@ static SERVER_FIELD: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut())
 static LINK_UP: AtomicBool = AtomicBool::new(false);
 /// A title was started in this process (it can be started once).
 static BOOTED: AtomicBool = AtomicBool::new(false);
+/// `UIDevice.systemVersion`: part of the compile-once stage's key (another iOS cannot load its
+/// archive files).
+static OS_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The app's entry point (the static library is linked as the executable by tools/ios).
 ///
@@ -176,6 +179,9 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
             button("Log", target, sel!(shareLog:)),
             button("Zip", target, sel!(shareZip:)),
             button("Clean", target, sel!(clean:)),
+            // The compile-once stage: starts it, or stops a running one after its current
+            // pipeline (its progress is kept).
+            button("Compile", target, sel!(compile:)),
         ]);
         // The PC's address on the private network; Return saves it and syncs.
         let server: *mut AnyObject = msg_send![class!(UITextField), new];
@@ -248,7 +254,9 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
         let version: *mut NSString = msg_send![device, systemVersion];
         if !version.is_null() {
-            logln!("iOS {}", (*version).to_string());
+            let version = (*version).to_string();
+            logln!("iOS {version}");
+            let _ = OS_VERSION.set(version);
         }
     }
     show_log(&crate::log::screen_text());
@@ -301,6 +309,10 @@ enum Stage {
     Sync,
     Checks,
     Boot,
+    /// The compile-once stage (`baremetal_gpu::native::compile_once`): the title's pipelines made
+    /// ahead into archive files, never while a title runs. Also after a sync, while the synced
+    /// list is not gone through.
+    Compile,
 }
 
 /// Runs a stage on a thread of its own; one at a time.
@@ -317,15 +329,21 @@ fn start_stage(stage: Stage) {
             let boot_next = match stage {
                 Stage::Launch => {
                     sync();
+                    compile_once_if_pending();
                     storage_report();
                     launch_checks(layer)
                 }
                 Stage::Sync => {
                     sync();
+                    compile_once_if_pending();
                     false
                 }
                 Stage::Checks => checks(layer, true),
                 Stage::Boot => true,
+                Stage::Compile => {
+                    compile_once_stage();
+                    false
+                }
             };
             if boot_next {
                 boot(layer);
@@ -834,6 +852,44 @@ extern "C-unwind" fn scene_will_resign_active(
     }
 }
 
+/// The compile-once stage, on the stage thread. It reads the translator's build folder, fixed at
+/// its first use: it runs after the settings are applied (at start, and again by a sync that
+/// brought new ones). Never once a title has booted (one title a process, and the stage must not
+/// run beside it).
+fn compile_once_stage() {
+    if BOOTED.load(Ordering::SeqCst) {
+        logln!("compile once: not while a title runs (it runs before 'Boot')");
+        return;
+    }
+    crate::log::stage_begin("compile once");
+    let os = OS_VERSION.get().map_or("", String::as_str);
+    let line = baremetal_gpu::native::compile_once::run(
+        &crate::data::library_cache(),
+        os,
+        &crate::data::free_both,
+    );
+    logln!("{line}");
+}
+
+/// After a sync: the stage, when the synced list is not gone through yet (cheap, reads no setting).
+fn compile_once_if_pending() {
+    if !BOOTED.load(Ordering::SeqCst)
+        && baremetal_gpu::native::compile_once::pending(&crate::data::library_cache())
+    {
+        compile_once_stage();
+    }
+}
+
+/// 'Compile': starts the stage, or asks a running one to stop after its current pipeline.
+extern "C-unwind" fn compile_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    if STARTED.load(Ordering::SeqCst) {
+        baremetal_gpu::native::compile_once::stop();
+        logln!("compile once: asked to stop after the pipeline it is making ('Compile' goes on)");
+        return;
+    }
+    start_stage(Stage::Compile);
+}
+
 extern "C-unwind" fn run_checks_action(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
     start_stage(Stage::Checks);
 }
@@ -1154,6 +1210,10 @@ unsafe fn add_actions(class: &mut ClassBuilder) {
             share_zip_action as extern "C-unwind" fn(_, _, _),
         );
         class.add_method(sel!(clean:), clean_action as extern "C-unwind" fn(_, _, _));
+        class.add_method(
+            sel!(compile:),
+            compile_action as extern "C-unwind" fn(_, _, _),
+        );
         class.add_method(
             sel!(keyPress:),
             key_press_action as extern "C-unwind" fn(_, _, _),
