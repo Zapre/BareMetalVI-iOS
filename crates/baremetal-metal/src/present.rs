@@ -463,7 +463,7 @@ impl PresentBackend for Metal {
                 let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                     // SAFETY: Metal passes the command buffer that completed.
                     let done = unsafe { done.as_ref() };
-                    timing.execution(done.GPUStartTime(), done.GPUEndTime());
+                    crate::frame_time::present_completed(&timing, done.GPUStartTime(), done.GPUEndTime());
                 });
                 // SAFETY: Metal retains the completion block until the callback runs.
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };

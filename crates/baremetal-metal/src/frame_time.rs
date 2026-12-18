@@ -630,6 +630,26 @@ fn valid_timestamps(first: f64, last: f64) -> bool {
     first.is_finite() && last.is_finite() && first > 0.0 && last >= first
 }
 
+/// A command buffer [`commit_host_time`] counted (`commit` > 0) has completed: it leaves the
+/// in-flight count and its GPU time joins the frame's idle split.
+fn landed_idle(commit: f64, gpu_start: f64, gpu_end: f64) {
+    if commit > 0.0 {
+        IN_FLIGHT.fetch_sub(1, Relaxed);
+        if gpu_start > 0.0 && gpu_end >= gpu_start {
+            CBS.lock().unwrap_or_else(|e| e.into_inner()).push([commit, gpu_start, gpu_end]);
+        }
+    }
+}
+
+/// The present's command buffer completed: its GPU time joins the frame's GPU union and idle
+/// split, and it leaves the in-flight count. The submit path's counts ([`completed`]) stay its
+/// own. Without this the present was counted in flight at commit and never out, and
+/// `in_flight_max` grew by one a frame (launch 1797606578: 2 to 3,760).
+pub(crate) fn present_completed(submission: &GpuSubmission, gpu_start: f64, gpu_end: f64) {
+    landed_idle(submission.commit, gpu_start, gpu_end);
+    submission.execution(gpu_start, gpu_end);
+}
+
 /// Only called by the existing submit-path completion handlers.
 pub(crate) fn completed(
     submission: &GpuSubmission,
@@ -639,13 +659,7 @@ pub(crate) fn completed(
     kernel_end: f64,
 ) {
     TOTAL.add(Metric::CbsDone, 1);
-    let commit = submission.commit;
-    if commit > 0.0 {
-        IN_FLIGHT.fetch_sub(1, Relaxed);
-        if gpu_start > 0.0 && gpu_end >= gpu_start {
-            CBS.lock().unwrap_or_else(|e| e.into_inner()).push([commit, gpu_start, gpu_end]);
-        }
-    }
+    landed_idle(submission.commit, gpu_start, gpu_end);
     let latency = nanos(submission.started.elapsed());
     TOTAL.add(Metric::CbLatency, latency);
     TOTAL.max(Metric::CbLatencyMax, latency);
@@ -720,6 +734,12 @@ pub fn report(phase: Option<Phase>) {
     let idle = if idle_enabled() { idle_report() } else { String::new() };
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
     tracing::warn!("{line}{idle}");
+    // The residency line on its own, every 64 frames, when the memory trace (whose census holds
+    // the title lock for seconds once a minute) is off.
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    if !crate::memory_trace::traced() && FRAMES.fetch_add(1, Relaxed) % 64 == 63 {
+        crate::memory_trace::report_residency();
+    }
 }
 
 #[cfg(test)]

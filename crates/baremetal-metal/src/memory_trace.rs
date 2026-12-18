@@ -45,10 +45,34 @@ pub fn report() {
     let rate = GROWTH.sample(&[dense, largest, sum, footprint]);
     let [dense_rate, largest_rate, sum_rate, footprint_rate] = &rate[..] else { return };
     tracing::info!("memory by kind: dense pages {pages} ({dense} MiB, {dense_rate} MiB/min)");
-    // A heap's set held to a limit (`crate::dense::SetLimit`): what its last commit left to the passes.
+    let capped = left_to_passes();
+    tracing::info!("memory by kind: residency sets: {sets} live, largest {largest} MiB ({largest_rate} MiB/min), all {sum} MiB ({sum_rate} MiB/min; an allocation in several sets counts in each){capped}");
+    tracing::info!("memory by kind: footprint {footprint} MiB ({footprint_rate} MiB/min)");
+}
+
+/// Whether the memory trace (`BAREMETAL_TRACE_MEMORY`) is on.
+pub(crate) fn traced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok())
+}
+
+/// The residency line alone, with no census: from the frame-time trace when the memory trace is
+/// off (`crate::frame_time::report`, every 64 frames, the title lock not held).
+pub(crate) fn report_residency() {
+    let (sets, largest, sum) = residency_sets();
+    let capped = left_to_passes();
+    tracing::info!(
+        "memory by kind: residency sets: {sets} live, largest {} MiB, all {} MiB (an allocation in several sets counts in each){capped}",
+        largest >> 20,
+        sum >> 20
+    );
+}
+
+/// A heap's set held to a limit (`crate::dense::SetLimit`): what its last commit left to the passes.
+fn left_to_passes() -> String {
     let relaxed = std::sync::atomic::Ordering::Relaxed;
     let cap = crate::gfx::SET_CAP_MB.load(relaxed);
-    let capped = if cap == 0 {
+    if cap == 0 {
         String::new()
     } else {
         let [n, bytes, buffers, buffer_bytes, textures, texture_bytes, title, title_bytes] =
@@ -63,13 +87,11 @@ pub fn report() {
             n.saturating_sub(title),
             bytes.saturating_sub(title_bytes) >> 20
         )
-    };
-    tracing::info!("memory by kind: residency sets: {sets} live, largest {largest} MiB ({largest_rate} MiB/min), all {sum} MiB ({sum_rate} MiB/min; an allocation in several sets counts in each){capped}");
-    tracing::info!("memory by kind: footprint {footprint} MiB ({footprint_rate} MiB/min)");
+    }
 }
 
 /// The kind of a heap's allocation for the residency line (`crate::dense::Reconciled::outside_kinds`):
-/// bit 0 a texture; bit 1, with `BAREMETAL_TRACE_MEMORY`, over title memory: a no-copy buffer over
+/// bit 0 a texture; bit 1, with the memory or frame-time trace, over title memory: a no-copy buffer over
 /// the title's pages, or a texture made over one (`create_texture_over_memory`, texture-buffer
 /// views). Every pass that names such an allocation has the kernel make those pages resident, from
 /// the title's pools: file-backed with `BAREMETAL_POOL_BACKING=file`, so read back from storage
@@ -77,9 +99,8 @@ pub fn report() {
 /// thread in that kernel call and 13,686 allocations (7,421 MiB) named by every pass.
 pub(crate) fn allocation_kind(r: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLResource>) -> usize {
     use objc2_foundation::NSObjectProtocol;
-    static TRACED: OnceLock<bool> = OnceLock::new();
     let texture = r.respondsToSelector(objc2::sel!(textureType));
-    let title = *TRACED.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok()) && over_title(r, texture);
+    let title = (traced() || crate::frame_time::enabled()) && over_title(r, texture);
     usize::from(texture) | usize::from(title) << 1
 }
 
