@@ -590,7 +590,8 @@ fn physical_memory() -> u64 {
 fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
     match asked {
         Some("0") => (false, false),
-        Some("heap") => (supported, false),
+        // `heap:<MiB>`: heap sets held to that many MiB (`crate::dense::SetLimit::for_switch`).
+        Some(v) if v == "heap" || v.trim().starts_with("heap:") => (supported, false),
         Some(_) => (supported, supported && memory > 16 << 30),
         None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
     }
@@ -615,7 +616,7 @@ impl Metal {
         let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
-        let set_limit = crate::dense::SetLimit::for_memory(memory);
+        let set_limit = crate::dense::SetLimit::for_switch(asked.as_deref(), memory);
         let cap_mb = if residency_sets && set_limit.bytes != u64::MAX { set_limit.bytes >> 20 } else { 0 };
         crate::gfx::SET_CAP_MB.store(cap_mb, std::sync::atomic::Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2032,6 +2033,8 @@ mod tests {
         assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
+        assert_eq!(residency_mode(Some("heap:5500"), true, 11 * GIB), (true, false), "heap sets held to a limit");
+        assert_eq!(residency_mode(Some("heap:5500"), true, 64 * GIB), (true, false), "no pool set either");
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
         assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));

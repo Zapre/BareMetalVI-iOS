@@ -50,6 +50,16 @@ impl SetLimit {
         }
         SetLimit { bytes: memory / 8 * 3, step: 256 << 20 }
     }
+
+    /// The limit `BAREMETAL_METAL_RESIDENCY_SETS` asks for: `heap:<MiB>`, that many MiB in all
+    /// (256 MiB added a commit); anything else, [`Self::for_memory`].
+    pub fn for_switch(asked: Option<&str>, memory: u64) -> SetLimit {
+        let mib = asked.and_then(|v| v.trim().strip_prefix("heap:")).and_then(|n| n.trim().parse::<u64>().ok());
+        match mib {
+            Some(mib) if mib > 0 => SetLimit { bytes: mib.saturating_mul(1 << 20), step: 256 << 20 },
+            _ => SetLimit::for_memory(memory),
+        }
+    }
 }
 
 /// What a reconciliation did, and what it left out of the set.
@@ -62,8 +72,11 @@ pub struct Reconciled {
     /// Allocations entries name that the set does not hold, and their bytes.
     pub outside: usize,
     pub outside_bytes: u64,
-    /// An allocation left out had room but not this commit's step: commit again soon.
-    pub waits_for_step: bool,
+    /// The same by the kind the caller tells (`kind`: 0 or 1; Metal's heaps: buffers, textures).
+    pub outside_kinds: [(usize, u64); 2],
+    /// Commit again soon: an allocation left out had room but not this commit's step, or this
+    /// commit added some by their own sizes while Metal's count of the set may leave more room.
+    pub again: bool,
 }
 
 struct Slot<V> {
@@ -361,7 +374,7 @@ impl<R, V> Dense<R, V> {
     /// the set (if either count is not 0) and only then calls [`Self::finish_commit`].
     #[cfg(test)]
     pub fn reconcile(&mut self, add: impl FnMut(&R), remove: impl FnMut(&R)) -> (u64, u64) {
-        let r = self.reconcile_within(SetLimit::NONE, |_| 0, add, remove);
+        let r = self.reconcile_within(SetLimit::NONE, None, |_| 0, |_| 0, add, remove);
         (r.adds, r.removes)
     }
 
@@ -371,10 +384,19 @@ impl<R, V> Dense<R, V> {
     /// adds no more than `limit.step` (one at least). An allocation left out is not in the set:
     /// the passes that reach it name it themselves ([`Self::each_outside`]); it is added at a later
     /// commit once there is room. A member stays until no entry names it.
+    ///
+    /// `held`: what the set holds as Metal counts it (`MTLResidencySet::allocatedSize`), the room
+    /// measured from it. Members' own sizes count memory they share (a texture over a buffer, pool
+    /// windows over the same pages) once each, and summed came to about twice Metal's count: the
+    /// phone's set stopped at half its limit (build 1711, launch 1797579433). Added allocations
+    /// are counted by their own sizes, so a commit adds at most what fits, and the next one, with
+    /// Metal's new count, adds more ([`Reconciled::again`]). `None`: the members' sizes summed.
     pub fn reconcile_within(
         &mut self,
         limit: SetLimit,
+        held: Option<u64>,
         size: impl Fn(&R) -> u64,
+        kind: impl Fn(&R) -> usize,
         mut add: impl FnMut(&R),
         mut remove: impl FnMut(&R),
     ) -> Reconciled {
@@ -388,10 +410,13 @@ impl<R, V> Dense<R, V> {
                     r.removes += 1;
                     a.committed = false;
                 }
-                (true, true) => r.bytes += size(&a.resource),
+                (true, true) if held.is_none() => r.bytes += size(&a.resource),
                 (false, true) => wanted.push((size(&a.resource), id as u32)),
-                (false, false) => {}
+                _ => {}
             }
+        }
+        if let Some(held) = held {
+            r.bytes = held;
         }
         wanted.sort_unstable();
         let mut added = 0u64;
@@ -407,9 +432,13 @@ impl<R, V> Dense<R, V> {
             } else {
                 r.outside += 1;
                 r.outside_bytes += bytes;
-                r.waits_for_step |= room;
+                let k = &mut r.outside_kinds[kind(&a.resource).min(1)];
+                k.0 += 1;
+                k.1 += bytes;
+                r.again |= room;
             }
         }
+        r.again |= held.is_some() && r.adds != 0 && r.outside != 0;
         r
     }
 
@@ -493,7 +522,7 @@ mod tests {
             dense.set(index, Some(size), || Rc::new(size), None);
         }
         let limit = SetLimit { bytes: 110, step: u64::MAX };
-        let r = dense.reconcile_within(limit, |r| **r as u64, |_| {}, |_| {});
+        let r = dense.reconcile_within(limit, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
         assert_eq!((r.adds, r.bytes, r.outside, r.outside_bytes), (4, 106, 1, 100));
         let mut outside = Vec::new();
         dense.each_outside(|key, _| outside.push(key));
@@ -501,11 +530,11 @@ mod tests {
         assert!(dense.committed(5) && dense.committed(60) && !dense.committed(100));
         // The 60 goes: still no room for the 100 (46 + 100 > 110).
         dense.set(3, None, || unreachable!(), None);
-        let r = dense.reconcile_within(limit, |r| **r as u64, |_| {}, |_| {});
+        let r = dense.reconcile_within(limit, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
         assert_eq!((r.adds, r.removes, r.outside), (0, 1, 1));
         dense.finish_commit();
         // A larger limit: the 100 comes in, once.
-        let r = dense.reconcile_within(SetLimit { bytes: 200, step: u64::MAX }, |r| **r as u64, |_| {}, |_| {});
+        let r = dense.reconcile_within(SetLimit { bytes: 200, step: u64::MAX }, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
         assert_eq!((r.adds, r.outside, r.bytes), (1, 0, 146));
     }
 
@@ -533,9 +562,12 @@ mod tests {
             }
             let calls = std::cell::RefCell::new(HashMap::<usize, u32>::new());
             let added = std::cell::Cell::new(0u64);
+            let held: u64 = metal.borrow().iter().map(|&k| k as u64).sum();
             let r = dense.reconcile_within(
                 limit,
+                Some(held),
                 |r| **r as u64,
+                |r| **r % 2,
                 |a| {
                     *calls.borrow_mut().entry(**a).or_default() += 1;
                     added.set(added.get() + **a as u64);
@@ -554,10 +586,69 @@ mod tests {
             assert_eq!(metal.union(&outside).copied().collect::<HashSet<_>>(), named, "round {round}: one missed");
             assert!(metal.iter().all(|&k| dense.committed(k)) && outside.iter().all(|&k| !dense.committed(k)));
             let held: u64 = metal.iter().map(|&k| k as u64).sum();
-            assert_eq!(held, r.bytes);
+            assert!(held <= r.bytes, "removals only lower what the set holds");
             assert!(held <= limit.bytes, "round {round}: {held} over the limit");
             assert_eq!(outside.len(), r.outside);
+            assert_eq!(r.outside_kinds[0].0 + r.outside_kinds[1].0, r.outside);
+            assert_eq!(r.outside_kinds[0].1 + r.outside_kinds[1].1, r.outside_bytes);
         }
+    }
+
+    /// `heap:<MiB>` sets the limit; `heap`, other values and a bad number take the memory's.
+    #[test]
+    fn the_switch_value_sets_the_limit_or_leaves_the_memorys() {
+        let memory = 11_700u64 << 20;
+        assert_eq!(SetLimit::for_switch(Some("heap:5500"), memory), SetLimit { bytes: 5500 << 20, step: 256 << 20 });
+        assert_eq!(SetLimit::for_switch(Some(" heap: 300 "), 48 << 30).bytes, 300 << 20);
+        for other in [None, Some("heap"), Some("heap:"), Some("heap:lots"), Some("heap:0"), Some("1"), Some("0")] {
+            assert_eq!(SetLimit::for_switch(other, memory), SetLimit::for_memory(memory), "{other:?}");
+        }
+    }
+
+    /// Members count memory they share once each, Metal once: here Metal's count of a member is
+    /// half its own size. Measured from Metal's count, the set climbs commit by commit toward the
+    /// limit (asking to commit again while it adds and leaves some out), never past it by Metal's
+    /// count, and each commit adds an allocation once; by the members' own sizes alone it would
+    /// have stopped at half.
+    #[test]
+    fn a_capped_set_climbs_by_metals_count_toward_its_limit() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(PAGE, true);
+        for index in 0..200 {
+            let size = 10 + index;
+            dense.set(index, Some(size), || Rc::new(size), None);
+        }
+        let limit = SetLimit { bytes: 8_000, step: u64::MAX };
+        let metals = |k: usize| k as u64 / 2;
+        let metal = std::cell::RefCell::new(HashSet::<usize>::new());
+        let (mut last, mut commits) = (0u64, 0);
+        loop {
+            let held: u64 = metal.borrow().iter().map(|&k| metals(k)).sum();
+            let r = dense.reconcile_within(
+                limit,
+                Some(held),
+                |r| **r as u64,
+                |_| 0,
+                |a| assert!(metal.borrow_mut().insert(**a), "added twice"),
+                |_| unreachable!("nothing goes"),
+            );
+            dense.finish_commit();
+            commits += 1;
+            let now: u64 = metal.borrow().iter().map(|&k| metals(k)).sum();
+            assert!(now <= limit.bytes && now >= last, "commit {commits}: {last} -> {now}");
+            last = now;
+            if !r.again {
+                break;
+            }
+            assert!(commits < 40, "it settles");
+        }
+        let by_own_sizes: u64 = {
+            let mut sizes: Vec<u64> = (10..210).collect();
+            sizes.sort_unstable();
+            let mut held = 0;
+            sizes.into_iter().take_while(|&s| { held += s; held <= limit.bytes }).map(metals_of).sum()
+        };
+        fn metals_of(s: u64) -> u64 { s / 2 }
+        assert!(commits > 1 && last > 2 * by_own_sizes - 200 && last > 7_500, "{commits} commits: {last}, own sizes alone {by_own_sizes}");
     }
 
     /// `named_below` answers what asking `entries_of` key by key answers, below any bound, for

@@ -274,25 +274,29 @@ pub struct Heap {
     /// commit left out of it: allocations, bytes. The passes that reach those name them.
     limit: crate::dense::SetLimit,
     outside: Cell<(usize, u64)>,
-    /// When a commit left allocations out for its step alone: the set is committed again
-    /// [`STEP_GAP`] later (not at every pass), so the step spreads wiring over time.
+    /// When a commit left allocations out that may fit (its step, or room by Metal's count still
+    /// to be read): the set is committed again [`STEP_GAP`] later (not at every pass).
     step_wait: Cell<Option<std::time::Instant>>,
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
 }
 
-/// What the last heap-set commit left out of its set for the passes to name, allocations and
-/// bytes, and the set's limit in MiB (0: none): the `memory by kind: residency sets` line.
-pub(crate) static LEFT_OUT: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// What the last heap-set commit left out of its set for the passes to name: allocations and
+/// bytes in all, of buffers, of textures; and the set's limit in MiB (0: none). For the
+/// `memory by kind: residency sets` line.
+pub(crate) static LEFT_OUT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 pub(crate) static SET_CAP_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The least time between two commits of a heap's set that add allocations its step left out.
 const STEP_GAP: std::time::Duration = std::time::Duration::from_millis(100);
 
-fn note_left_out(allocations: usize, bytes: u64) {
-    LEFT_OUT[0].store(allocations as u64, std::sync::atomic::Ordering::Relaxed);
-    LEFT_OUT[1].store(bytes, std::sync::atomic::Ordering::Relaxed);
+fn note_left_out(r: &crate::dense::Reconciled) {
+    let [(buffers, buffer_bytes), (textures, texture_bytes)] = r.outside_kinds;
+    let values = [r.outside as u64, r.outside_bytes, buffers as u64, buffer_bytes, textures as u64, texture_bytes];
+    for (at, value) in LEFT_OUT.iter().zip(values) {
+        at.store(value, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct KeptEntry {
@@ -408,10 +412,15 @@ impl Heap {
             let mut waits = false;
             let (more_adds, more_removes) = match &mut dense {
                 Some(dense) => {
-                    let r = dense.reconcile_within(self.limit, |a| MTLResource::allocatedSize(&**a) as u64, add, remove);
+                    use objc2_foundation::NSObjectProtocol;
+                    // Room is measured from what Metal counts the set holds (shared memory once).
+                    let held = Some(set.allocatedSize());
+                    let size = |a: &Res| MTLResource::allocatedSize(&**a) as u64;
+                    let texture = |a: &Res| usize::from(a.respondsToSelector(objc2::sel!(textureType)));
+                    let r = dense.reconcile_within(self.limit, held, size, texture, add, remove);
                     self.outside.set((r.outside, r.outside_bytes));
-                    note_left_out(r.outside, r.outside_bytes);
-                    waits = r.waits_for_step;
+                    note_left_out(&r);
+                    waits = r.again;
                     (r.adds, r.removes)
                 }
                 None => crate::residency::reconcile(&counts, &mut in_set, &retired, add, remove),
@@ -443,7 +452,7 @@ impl Heap {
             views.append(&mut self.retired_views.borrow_mut());
             gone.extend(retired.drain().map(|(_, r)| r));
             metal.keep_until_done(gone, views);
-            // Left out for this commit's step alone: committed again a little later.
+            // Left out but may fit (the step, or Metal's new count): committed again a little later.
             self.step_wait.set(waits.then(std::time::Instant::now));
             self.dirty.set(false);
             self.views_dirty.set(false);

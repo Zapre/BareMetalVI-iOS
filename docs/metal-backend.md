@@ -454,6 +454,16 @@ far above `gpu`. Guess: 32 to 47 GiB Macs keep the encoders' naming (a 32 GB Mac
 with the set, #530). `BAREMETAL_METAL_RESIDENCY_SETS=heap` goes back to the previous default on any
 Mac. Full diagnosis on #530.
 
+Below 32 GiB a heap's set is held to a limit (`crate::dense::SetLimit`): three eighths of the
+memory, or the MiB of `BAREMETAL_METAL_RESIDENCY_SETS=heap:<MiB>`, with at most 256 MiB added a
+commit. A commit adds the smallest allocations first while what the set holds as Metal counts it
+(`allocatedSize`, shared memory once) plus their own sizes fits, and commits again 100 ms later
+while it adds and leaves some out. What it leaves out the passes that reach it name, as without a
+set (the set is committed before a pass names anything). On the phone a set holding every
+allocation (6.3 GB of 11) hung in the kernel at world entry (launch 1797575482). The `memory by
+kind: residency sets` line gives the limit and what the last commit left to the passes, buffers
+and textures apart.
+
 With a heap's set, Metal's hazard tracking no longer sees what a pass reaches through the heap, so the
 host orders the queue's work itself (the queue event and the fence under **Residency** below).
 The heap tests run in all three modes (`common::backends()`).

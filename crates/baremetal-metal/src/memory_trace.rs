@@ -51,8 +51,13 @@ pub fn report() {
     let capped = if cap == 0 {
         String::new()
     } else {
-        let (n, bytes) = (crate::gfx::LEFT_OUT[0].load(relaxed), crate::gfx::LEFT_OUT[1].load(relaxed));
-        format!("; a heap's set holds at most {cap} MiB, its last commit left {n} allocations ({} MiB) to the passes", bytes >> 20)
+        let [n, bytes, buffers, buffer_bytes, textures, texture_bytes] = crate::gfx::LEFT_OUT.each_ref().map(|a| a.load(relaxed));
+        format!(
+            "; a heap's set holds at most {cap} MiB, its last commit left {n} allocations ({} MiB) to the passes: {buffers} buffers ({} MiB), {textures} textures ({} MiB)",
+            bytes >> 20,
+            buffer_bytes >> 20,
+            texture_bytes >> 20
+        )
     };
     tracing::info!("memory by kind: residency sets: {sets} live, largest {largest} MiB ({largest_rate} MiB/min), all {sum} MiB ({sum_rate} MiB/min; an allocation in several sets counts in each){capped}");
     tracing::info!("memory by kind: footprint {footprint} MiB ({footprint_rate} MiB/min)");
