@@ -129,6 +129,54 @@ pub fn stale_pending(error: &str, seen: u64) -> bool {
     error.contains(PENDING) && arrivals() != seen
 }
 
+/// The most a compute pipeline's compile waits, on its own `pipeline-compile` thread, for a
+/// library on its way from the PC ([`while_pending`]). The fetches of launch 1797609684 took 0.2
+/// to 12.8 s, most under 3.
+pub const COMPILE_WAITS: Duration = Duration::from_secs(10);
+
+/// Waits up to `most` for a library to be stored or given up after `seen` ([`arrivals`]),
+/// looking every 5 ms; whether one was.
+pub fn wait_for_arrival(seen: u64, most: Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if arrivals() != seen {
+            return true;
+        }
+        let left = most.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(5)));
+    }
+}
+
+/// `make` (a conversion and its compile) made again each time a library arrives
+/// ([`arrivals`]) while its answer is [`PENDING`], for up to `most` in all (`wait` waits for an
+/// arrival after a count, up to a time: [`wait_for_arrival`]). Its last answer, with the count of
+/// arrivals as it was when that make began, for [`stale_pending`].
+///
+/// A compute pipeline's compile runs this on its `pipeline-compile` thread when its wait is
+/// handed to the recording thread (`metal::compute_offlock`). Before, the bind waited for the
+/// library under the title lock up to a second at a time (`compute_hold`): a phone held its frames
+/// for about a second at each of 50 first binds in a new area (launch 1797609684).
+pub fn while_pending<T>(
+    most: Duration,
+    arrivals: impl Fn() -> u64,
+    wait: impl Fn(u64, Duration) -> bool,
+    mut make: impl FnMut() -> Result<T, String>,
+) -> (u64, Result<T, String>) {
+    let started = std::time::Instant::now();
+    loop {
+        let seen = arrivals();
+        let made = make();
+        let pending = matches!(&made, Err(e) if e.contains(PENDING));
+        let left = most.saturating_sub(started.elapsed());
+        if !pending || left.is_zero() || !wait(seen, left) {
+            return (seen, made);
+        }
+    }
+}
+
 /// Libraries stored and given up so far, and those still asked for.
 pub fn counts() -> (u64, u64, usize) {
     let waiting = SHARED
@@ -246,6 +294,58 @@ fn store(dir: &Path, key: &str, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// A compile whose library is on its way is made again when one arrives, and ends with its
+    /// pipeline; with none arriving it ends pending after its time, with the count it began at.
+    #[test]
+    fn a_compile_waits_for_its_library_and_is_made_again_when_it_comes() {
+        use std::cell::Cell;
+        let arrivals = Cell::new(7u64);
+        let makes = Cell::new(0);
+        // Pending twice, then made: each wait sees an arrival.
+        let (seen, made) = super::while_pending(
+            Duration::from_secs(10),
+            || arrivals.get(),
+            |seen, _| {
+                assert_eq!(seen, arrivals.get(), "waits from the count its make began at");
+                arrivals.set(arrivals.get() + 1);
+                true
+            },
+            || {
+                makes.set(makes.get() + 1);
+                if makes.get() < 3 { Err(format!("not yet: {}", super::PENDING)) } else { Ok("pipeline") }
+            },
+        );
+        assert_eq!((seen, made, makes.get()), (9, Ok("pipeline"), 3));
+        // No arrival: pending once, then given back as pending (the caller may collect it later).
+        let waited = Cell::new(Duration::ZERO);
+        let (seen, made) = super::while_pending(
+            Duration::from_secs(10),
+            || 4,
+            |_, left| {
+                waited.set(left);
+                false
+            },
+            || Err::<(), _>(super::PENDING.to_owned()),
+        );
+        assert_eq!(seen, 4);
+        assert!(made.is_err_and(|e| e.contains(super::PENDING)));
+        assert!(waited.get() > Duration::from_secs(9), "waited for what was left of its time");
+        // Not pending: made once, no wait.
+        let (_, made) = super::while_pending(Duration::from_secs(10), || 0, |_, _| unreachable!("no wait"), || Err::<(), _>("refused".to_owned()));
+        assert_eq!(made, Err("refused".to_owned()));
+        // No time: made once.
+        let (_, made) = super::while_pending(Duration::ZERO, || 0, |_, _| unreachable!("no time"), || Err::<(), _>(super::PENDING.to_owned()));
+        assert!(made.is_err());
+    }
+
+    #[test]
+    fn a_count_that_moved_ends_the_wait_at_once() {
+        // Other tests of this process move the count; it never reaches u64::MAX.
+        let started = std::time::Instant::now();
+        assert!(super::wait_for_arrival(u64::MAX, Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     use super::*;
     use std::cell::{Cell, RefCell};
 

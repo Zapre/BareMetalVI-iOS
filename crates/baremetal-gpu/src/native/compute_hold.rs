@@ -51,15 +51,31 @@ pub(crate) const RETRY: Duration = Duration::from_secs(1);
 /// ends the wait at once. And the pipeline is made again at least every [`RETRY`]: an answer of
 /// "pending" given before its library came is never waited on for longer (build 0214 held the
 /// title's lock for 84 s or more on one, its library already stored, launch 1797549914).
-pub(crate) fn hold<R>(wait: Duration, arrivals: impl Fn() -> u64, mut make: impl FnMut(Duration, bool) -> (R, bool)) -> R {
+///
+/// Where the compile's wait can be handed to the recording thread (`hand_off`: the off-lock
+/// compile), a pending answer is not waited on here, under the title lock, at all: the pipeline is
+/// made again at once, as after the retry, and its compile, handed off, waits for the library on
+/// its own thread (`live_source::while_pending`). Before, each first bind of a pipeline whose
+/// library was on its way held the frame for a second (launch 1797609684: 50 binds in a new area,
+/// fetches of 0.2 to 12.8 s). Once a hold: a make that still says "pending" is waited on as before.
+pub(crate) fn hold<R>(
+    wait: Duration,
+    arrivals: impl Fn() -> u64,
+    hand_off: impl Fn() -> bool,
+    mut make: impl FnMut(Duration, bool) -> (R, bool),
+) -> R {
     let started = std::time::Instant::now();
-    let mut again = false;
+    let (mut again, mut handed) = (false, false);
     loop {
         let seen = arrivals();
         let (made, fetching) = make(wait.saturating_sub(started.elapsed()), again);
         let left = wait.saturating_sub(started.elapsed());
         if !fetching || left.is_zero() {
             return made;
+        }
+        if !handed && hand_off() {
+            (handed, again) = (true, true);
+            continue;
         }
         again = !wait_for(left.min(RETRY), |()| arrivals() != seen);
     }
@@ -80,13 +96,20 @@ pub(super) fn wait() -> Option<Duration> {
 }
 
 /// A compute pipeline was waited for: counted, and said when it held its frame for over a
-/// second or was still not made (its dispatch is then dropped after all).
+/// second, was still not made (its dispatch is then dropped after all), or had its compile's wait
+/// handed to the recording thread (`handed_off`: the list is recorded again once it is made).
 #[cfg(target_vendor = "apple")]
-pub(super) fn held(took: Duration, put_off: bool, frame: u64) {
+pub(super) fn held(took: Duration, put_off: bool, handed_off: bool, frame: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LONG: AtomicU64 = AtomicU64::new(0);
     static LOST: AtomicU64 = AtomicU64::new(0);
-    if put_off {
+    static HANDED: AtomicU64 = AtomicU64::new(0);
+    if handed_off {
+        let n = HANDED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() || took >= Duration::from_secs(1) {
+            tracing::info!(frame, ms = took.as_millis() as u64, handed_off = n, "a compute pipeline's compile was handed off the title lock (its list is recorded again once it is made)");
+        }
+    } else if put_off {
         let n = LOST.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::warn!(frame, ms = took.as_millis() as u64, lost = n, "a compute pipeline was not made within BAREMETAL_COMPUTE_WAIT_S: its dispatch is dropped this time");
@@ -139,7 +162,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let arrivals = AtomicU64::new(0);
         let started = std::time::Instant::now();
-        let made = hold(Duration::from_secs(3), || arrivals.load(Relaxed), |_, _| {
+        let made = hold(Duration::from_secs(3), || arrivals.load(Relaxed), || false, |_, _| {
             if arrivals.fetch_add(1, Relaxed) == 0 { ("pending", true) } else { ("made", false) }
         });
         assert_eq!(made, "made");
@@ -152,7 +175,7 @@ mod tests {
     #[test]
     fn a_pending_answer_with_no_arrival_to_come_is_made_again_within_a_second() {
         let started = std::time::Instant::now();
-        let made = hold(Duration::from_secs(5), || 7, |_, again| if again { ("made", false) } else { ("pending", true) });
+        let made = hold(Duration::from_secs(5), || 7, || false, |_, again| if again { ("made", false) } else { ("pending", true) });
         assert_eq!(made, "made");
         let took = started.elapsed();
         assert!(took >= RETRY && took < RETRY * 2, "held {took:?}");
@@ -169,7 +192,7 @@ mod tests {
             sender.fetch_add(1, Relaxed);
         });
         let started = std::time::Instant::now();
-        let made = hold(Duration::from_secs(5), || arrivals.load(Relaxed), |_, again| {
+        let made = hold(Duration::from_secs(5), || arrivals.load(Relaxed), || false, |_, again| {
             assert!(!again, "made again for an arrival, not for the retry");
             if arrivals.load(Relaxed) == 0 { ("pending", true) } else { ("made", false) }
         });
@@ -186,7 +209,7 @@ mod tests {
         let wait = Duration::from_millis(1500);
         let mut makes = Vec::new();
         let started = std::time::Instant::now();
-        let made = hold(wait, || 0, |left, again| {
+        let made = hold(wait, || 0, || false, |left, again| {
             makes.push((left, again));
             ("pending", true)
         });
@@ -196,5 +219,39 @@ mod tests {
         let agains: Vec<bool> = makes.iter().map(|m| m.1).collect();
         assert_eq!(agains, [false, true, true]);
         assert!(makes[0].0 > Duration::from_millis(1400) && makes[1].0 <= Duration::from_millis(500) && makes[2].0.is_zero());
+    }
+
+    /// With the off-lock compile, a pending library is not waited on under the lock: the
+    /// pipeline is made again at once (told so, as after the retry), and its make hands the wait
+    /// off. No sleep: launch 1797609684 held a frame a second at each such bind.
+    #[test]
+    fn a_pending_library_is_handed_off_at_once_where_the_compile_can_be() {
+        let mut makes = Vec::new();
+        let started = std::time::Instant::now();
+        let made = hold(Duration::from_secs(120), || 3, || true, |_, again| {
+            makes.push(again);
+            if again { ("handed off", false) } else { ("pending", true) }
+        });
+        assert_eq!(made, "handed off");
+        assert_eq!(makes, [false, true]);
+        assert!(started.elapsed() < Duration::from_millis(100), "held {:?}", started.elapsed());
+    }
+
+    /// A make that still says "pending" after the hand-off (nothing to hand the wait to after
+    /// all) is waited on as before, and handed off once only.
+    #[test]
+    fn a_hand_off_is_tried_once_a_hold_then_the_library_is_waited_for() {
+        let mut makes = Vec::new();
+        let hand_offs = std::cell::Cell::new(0);
+        let started = std::time::Instant::now();
+        let made = hold(Duration::from_millis(1500), || 0, || { hand_offs.set(hand_offs.get() + 1); true }, |_, again| {
+            makes.push(again);
+            ("pending", true)
+        });
+        assert_eq!(made, "pending");
+        assert_eq!(hand_offs.get(), 1);
+        assert_eq!(makes[..2], [false, true]);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(1500) && took < Duration::from_millis(1500) + RETRY, "held {took:?}");
     }
 }

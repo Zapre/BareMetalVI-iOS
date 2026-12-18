@@ -4396,7 +4396,8 @@ fn held_compute(
 ) -> (Pipe<Metal>, bool) {
     let started = std::time::Instant::now();
     let frame_wait = t.compile_wait;
-    let result = super::compute_hold::hold(wait, baremetal_metal::live_source::arrivals, |left, again| {
+    let hand_off = baremetal_metal::metal::compute_hand_off;
+    let result = super::compute_hold::hold(wait, baremetal_metal::live_source::arrivals, hand_off, |left, again| {
         if again {
             t.forget_fetch_put_offs();
         }
@@ -4407,7 +4408,8 @@ fn held_compute(
         ((made, t.shaders.put_off != put_off), fetching)
     });
     t.compile_wait = frame_wait;
-    super::compute_hold::held(started.elapsed(), result.1, crate::frame::current());
+    let handed_off = baremetal_metal::metal::render_compile_wait_pending();
+    super::compute_hold::held(started.elapsed(), result.1, handed_off, crate::frame::current());
     result
 }
 

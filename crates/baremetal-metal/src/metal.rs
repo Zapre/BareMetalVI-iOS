@@ -1002,6 +1002,12 @@ pub fn compute_offlock() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::COMPUTE_COMPILE_OFFLOCK.on())
 }
 
+/// Whether a new compute pipeline's compile wait would be handed to the recording caller now:
+/// [`compute_offlock`], and the caller asked to capture it ([`defer_render_compile`]).
+pub fn compute_hand_off() -> bool {
+    compute_offlock() && RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Capture))
+}
+
 /// A transient lookup result whose compile wait will be collected by the recording caller.
 pub fn render_compile_wait_pending() -> bool {
     RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Waiting(_)))
@@ -1031,7 +1037,7 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
     mesh: bool,
     start: impl FnOnce() -> Result<J, String>,
 ) -> Result<Option<T>, String> {
-    within_until(compiling, key, wait, std::time::Duration::ZERO, mesh, start)
+    within_until(compiling, key, wait, std::time::Duration::ZERO, mesh, false, start)
 }
 
 /// As [`within`], for a job whose compile may take as long as a caller waiting `longest` would
@@ -1043,6 +1049,7 @@ pub(crate) fn within_until<T: 'static, J: FnOnce() -> T + Send + 'static>(
     wait: std::time::Duration,
     longest: std::time::Duration,
     mesh: bool,
+    join_waits: bool,
     start: impl FnOnce() -> Result<J, String>,
 ) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
@@ -1062,7 +1069,10 @@ pub(crate) fn within_until<T: 'static, J: FnOnce() -> T + Send + 'static>(
                 compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
             }
-            (rx, done, std::time::Duration::ZERO)
+            // A compute dispatch is held for its pipeline (`join_waits`): joining a compile a
+            // warm-up started waits as starting one does. With no wait, a dispatch was put off and
+            // dropped 4 ms into its bind (launch 1797609684, frame 5936).
+            (rx, done, if join_waits { wait } else { std::time::Duration::ZERO })
         }
         None => {
             let job = start()?;
@@ -1150,7 +1160,7 @@ fn a_compile_started_for_a_longer_wait_keeps_that_deadline() {
         let _ = rx.recv();
         4u8
     };
-    assert_eq!(within_until(&compiling, [2; 32], Duration::ZERO, Duration::from_secs(120), false, || Ok(job)), Ok(None));
+    assert_eq!(within_until(&compiling, [2; 32], Duration::ZERO, Duration::from_secs(120), false, false, || Ok(job)), Ok(None));
     assert_eq!(compiling.borrow().get(&[2; 32]).map(|(_, d)| d.deadline), Some(Duration::from_secs(120)));
     drop(tx);
     let joined = within(&compiling, [2; 32], Duration::from_secs(30), false, || -> Result<fn() -> u8, String> { panic!("joined, not started again") });
@@ -1260,21 +1270,31 @@ impl Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
         longest: std::time::Duration,
+        fetch_wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
         let deadline = crate::archive::compile_deadline(wait.max(longest));
         let key = compile_key(dxil, layout);
-        // Each job answers with the count of library arrivals as it was when it began.
+        // Each job answers with the count of library arrivals as it was when its last try began,
+        // having waited up to `fetch_wait` on its thread for a library on its way from the PC.
         let start = || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || (crate::live_source::arrivals(), compiler.compute(&dxil, layout.as_ref(), deadline)))
+            Ok(move || {
+                crate::live_source::while_pending(
+                    fetch_wait,
+                    crate::live_source::arrivals,
+                    crate::live_source::wait_for_arrival,
+                    || compiler.compute(&dxil, layout.as_ref(), deadline),
+                )
+            })
         };
-        let mut made = within_until(&self.compiling, key, wait, longest, compute_offlock(), start)?;
+        let offlock = compute_offlock();
+        let mut made = within_until(&self.compiling, key, wait, longest, offlock, true, start)?;
         // A "library pending" answer given before a library arrived may be out of date (an
         // off-lock job's answer is collected later): it is dropped and the pipeline made again.
         if let Some((seen, Err(e))) = &made
             && crate::live_source::stale_pending(e, *seen)
         {
-            made = within_until(&self.compiling, key, wait, longest, compute_offlock(), start)?;
+            made = within_until(&self.compiling, key, wait, longest, offlock, true, start)?;
         }
         made.map(|(_, state)| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
@@ -1642,7 +1662,9 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        self.compute_within(dxil, layout, wait, wait)
+        // Handed to the recording thread, a compile waits for its library on its own thread.
+        let fetch_wait = if compute_offlock() { crate::live_source::COMPILE_WAITS } else { std::time::Duration::ZERO };
+        self.compute_within(dxil, layout, wait, wait, fetch_wait)
     }
 
     /// Started with no wait, as a compile whose dispatch will wait `longest` for it may take:
@@ -1653,7 +1675,7 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         longest: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        self.compute_within(dxil, layout, std::time::Duration::ZERO, longest)
+        self.compute_within(dxil, layout, std::time::Duration::ZERO, longest, std::time::Duration::ZERO)
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {
