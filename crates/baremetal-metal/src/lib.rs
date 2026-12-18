@@ -48,6 +48,9 @@ pub mod late_work;
 mod fill_order;
 #[cfg(target_vendor = "apple")]
 mod stalled;
+#[cfg(any(target_vendor = "apple", test))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod unaccepted;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod render_record;
 pub mod title_wait;

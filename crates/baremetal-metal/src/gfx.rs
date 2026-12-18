@@ -1697,14 +1697,17 @@ impl Metal {
             return Err("no command buffer (test)".to_string());
         }
         let cb = self.new_command_buffer(queue)?;
+        crate::unaccepted::waits_from_here();
         attached_heaps.clear();
         for (f, v) in waits {
             if let Some((ev, raw)) = f.encode_wait(*v) {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                crate::unaccepted::waits_on(ProtocolObject::from_ref(&*ev), raw);
             }
         }
         if let Some((event, v)) = after {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(event), v);
+            crate::unaccepted::waits_on(ProtocolObject::from_ref(event), v);
             #[cfg(test)]
             PIECE_WAITS.with(|n| n.set(n.get() + 1));
         }
@@ -2920,6 +2923,7 @@ impl GraphicsBackend for Metal {
             None
         };
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
+        crate::unaccepted::waits_from_here();
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
         if self.trace_fails {
@@ -2937,6 +2941,7 @@ impl GraphicsBackend for Metal {
         for (f, v) in work.waits {
             if let Some((ev, raw)) = f.encode_wait(*v) {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                crate::unaccepted::waits_on(ProtocolObject::from_ref(&*ev), raw);
             }
         }
         // With residency sets the encoders do not name what they reach through a heap (nor, with
@@ -2968,6 +2973,7 @@ impl GraphicsBackend for Metal {
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+            crate::unaccepted::waits_on(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
         let fuse_guest = !guest.is_empty()
@@ -3203,6 +3209,7 @@ impl GraphicsBackend for Metal {
             queue.5.set(mine);
             if before > 0 {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.4), before);
+                crate::unaccepted::waits_on(ProtocolObject::from_ref(&*queue.4), before);
                 #[cfg(test)]
                 crate::fill_order::EARLIER_WAITS.with(|n| n.set(n.get() + 1));
             }
@@ -3255,8 +3262,9 @@ impl GraphicsBackend for Metal {
         } else {
             Owed::of(events, &work.passes[first..], work.signals.len())
         };
-        let owed = std::sync::Arc::new(owed);
+        let owed = std::sync::Arc::new(owed.with_waits());
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        mark_when_scheduled(&cb, &owed);
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
         // the GPU left them, read when the command buffer completes, by pipeline name.
         let indirect_dispatches: Vec<(String, usize)> = match indirect_trace() {
@@ -3573,7 +3581,7 @@ impl Metal {
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
     ) -> std::sync::Arc<Owed> {
-        let owed = std::sync::Arc::new(owed);
+        let owed = std::sync::Arc::new(owed.with_waits());
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // Tests: a piece the GPU drops, as one it fails (its passes and its event signal not run).
@@ -3592,6 +3600,7 @@ impl Metal {
             cb
         };
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        mark_when_scheduled(cb, &owed);
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
         let trace = self.trace_fails;
         let tinfo = tinfo.map(|(d, args)| {
@@ -4002,6 +4011,10 @@ pub(crate) struct Owed {
     refund: std::sync::Mutex<Refund>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+    /// Metal scheduled the command buffer: the kernel took it ([`mark_when_scheduled`]).
+    scheduled: std::sync::atomic::AtomicBool,
+    /// The events the command buffer waits for from other work or the CPU (`crate::unaccepted`).
+    waits: Vec<crate::unaccepted::Wait>,
 }
 
 /// Fills (buffer, offset, length, byte) and then events (raised, never lowered) an [`Owed`] pays
@@ -4053,7 +4066,15 @@ impl Owed {
             signals,
             refund: std::sync::Mutex::default(),
             completed: std::sync::atomic::AtomicBool::new(false),
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+            waits: Vec::new(),
         }
+    }
+
+    /// With the waits of the command buffer this thread is committing (`crate::unaccepted`).
+    fn with_waits(mut self) -> Owed {
+        self.waits = crate::unaccepted::take_waits();
+        self
     }
 
     /// What later passes owe if a piece boundary stopped them from ever being encoded: their
@@ -4216,6 +4237,16 @@ fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight
     FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Marks `owed` when Metal schedules `cb`: the kernel took it (`crate::unaccepted`). Before commit.
+fn mark_when_scheduled(cb: &ProtocolObject<dyn MTLCommandBuffer>, owed: &std::sync::Arc<Owed>) {
+    let owed = owed.clone();
+    let scheduled = block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        owed.scheduled.store(true, std::sync::atomic::Ordering::Release);
+    });
+    // SAFETY: the block is retained by Metal until it has run.
+    unsafe { cb.addScheduledHandler(&*scheduled as *const _ as *mut _) };
+}
+
 impl Metal {
     /// Keeps `resources` and `views` that a heap let go until every command buffer made before
     /// now has finished ([`Self::let_go_of_done`]). Without that, a texture view or a span buffer
@@ -4287,6 +4318,7 @@ fn notify_completion() {
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
 fn landed(serial: u64, queue: usize, failed: bool) {
     crate::stalled::landed();
+    crate::unaccepted::landed(queue, serial);
     flights().retain(|f| f.serial != serial);
     if let Some(pipes) = CB_PIPES.lock().unwrap_or_else(|e| e.into_inner()).remove(&serial)
         && failed
@@ -4330,7 +4362,8 @@ const OUT_OF_MEMORY: isize = 8;
 /// later, or unreported for 30 s, will never run. If one does run after all, its draws land late
 /// and its signals and writes repeat what was paid. The console has no lost command buffers, so
 /// this is our recovery, not console behaviour: the title goes on and the lost frames' draws are
-/// missing.
+/// missing. One Metal never scheduled, with its waits met, is not lost but still in the kernel's
+/// submission: it is not paid, only said (`crate::unaccepted`).
 pub fn recover_lost() -> usize {
     recover_lost_after(LOST_BEHIND_A_FAILURE, crate::late_work::lost_after_switch())
 }
@@ -4339,28 +4372,58 @@ pub fn recover_lost() -> usize {
 /// pays only those behind a failure. One paid on age that the GPU was only slow on still runs,
 /// after the title saw it done (`crate::late_work`).
 fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: Option<std::time::Duration>) -> usize {
+    use crate::unaccepted::{Seen, Verdict};
+    let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Each command buffer in flight: lost, kept, or still in the kernel (`crate::unaccepted`).
+    let verdicts: std::collections::HashMap<u64, (Verdict, std::time::Duration, usize)> = {
+        let flying = flights();
+        let seen: Vec<Seen> = flying
+            .iter()
+            .map(|f| Seen {
+                queue: f.queue,
+                age: f.since.elapsed(),
+                scheduled: f.owed.scheduled.load(std::sync::atomic::Ordering::Acquire)
+                    || crate::unaccepted::passed(f.queue, f.serial),
+                waits_met: crate::unaccepted::met(&f.owed.waits),
+                behind_failure: failures
+                    .iter()
+                    .any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure),
+            })
+            .collect();
+        let judged = crate::unaccepted::judge(&seen, anyway);
+        flying.iter().zip(seen.iter().zip(judged)).map(|(f, (s, v))| (f.serial, (v, s.age, s.queue))).collect()
+    };
+    let verdict = |f: &Flight| verdicts.get(&f.serial).map_or(Verdict::Keep, |v| v.0);
     // A GPU that stopped without a word from Metal is stopped as after a hang error, and what it
-    // never ran is not paid (`crate::stalled`).
-    let oldest = flights().iter().map(|f| (f.serial, f.since.elapsed())).max_by_key(|f| f.1);
+    // never ran is not paid (`crate::stalled`). One the kernel has not taken is not on the GPU.
+    let oldest = flights()
+        .iter()
+        .filter(|f| verdict(f) != Verdict::Unaccepted)
+        .map(|f| (f.serial, f.since.elapsed()))
+        .max_by_key(|f| f.1);
     if crate::revoked::holds()
         || crate::stalled::check(oldest, |serial| IN_FLIGHT.lock().ok()?.get(&serial).map(|(_, d)| d.clone()))
     {
         return 0;
     }
-    let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lost: Vec<Flight> = {
         let mut flying = flights();
-        let is_lost = |f: &Flight| {
-            anyway.is_some_and(|a| f.since.elapsed() >= a)
-                || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure)
-        };
-        let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
+        let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(|f| verdict(f) == Verdict::Pay);
         *flying = kept.into();
         lost
     };
     for f in &lost {
         f.owed.recover();
     }
+    let said_after = crate::unaccepted::said_after(anyway);
+    let unaccepted: Vec<_> = verdicts
+        .iter()
+        .filter(|(_, (v, age, _))| *v == Verdict::Unaccepted && *age >= said_after)
+        .map(|(serial, (_, age, queue))| {
+            (*serial, *queue, *age, IN_FLIGHT.lock().ok().and_then(|f| f.get(serial).map(|(_, d)| d.clone())))
+        })
+        .collect();
+    crate::unaccepted::say(&unaccepted);
     if !lost.is_empty() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {

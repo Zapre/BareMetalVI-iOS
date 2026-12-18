@@ -101,6 +101,7 @@ impl FillOrder {
             let before = queue.5.get();
             if before > 0 {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.4), before);
+                crate::unaccepted::waits_on(ProtocolObject::from_ref(&*queue.4), before);
                 #[cfg(test)]
                 EARLIER_WAITS.with(|n| n.set(n.get() + 1));
             }
