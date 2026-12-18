@@ -322,8 +322,47 @@ pub fn inventory() {
     }
 }
 
-/// Bytes free on the phone for the app's files.
+/// Bytes free on the phone for the app's files: what iOS offers a download it is asked for
+/// (`volumeAvailableCapacityForImportantUsage`, which counts the purgeable space iOS frees for it), or
+/// the file system's own figure when that cannot be read. The file system's alone said 22.0 GB on
+/// 2026-12-19 while iOS Settings showed 89.25 GB free: it leaves the purgeable space out.
 pub fn free_bytes() -> Option<u64> {
+    important_free().or_else(file_system_free)
+}
+
+/// `NSURL`'s `NSURLVolumeAvailableCapacityForImportantUsageKey` of the Documents folder.
+fn important_free() -> Option<u64> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let path = objc2_foundation::NSString::from_str(&documents().to_string_lossy());
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: the key is Foundation's exported `NSString *const`, read where dlsym finds it;
+        // the messages are NSURL's and NSNumber's, with out-pointers to locals that live through
+        // the call; what they return is autoreleased into this pool.
+        unsafe {
+            let symbol = c"NSURLVolumeAvailableCapacityForImportantUsageKey";
+            let key = libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()).cast::<*mut AnyObject>();
+            if key.is_null() || (*key).is_null() {
+                return None;
+            }
+            let url: *mut AnyObject = msg_send![objc2::class!(NSURL), fileURLWithPath: &*path];
+            if url.is_null() {
+                return None;
+            }
+            let mut value: *mut AnyObject = std::ptr::null_mut();
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let read: bool = msg_send![url, getResourceValue: &raw mut value, forKey: *key, error: &raw mut error];
+            if !read || value.is_null() {
+                return None;
+            }
+            let bytes: i64 = msg_send![value, longLongValue];
+            u64::try_from(bytes).ok()
+        }
+    })
+}
+
+/// The file system's free blocks for the Documents folder (`statfs`): purgeable space not counted.
+fn file_system_free() -> Option<u64> {
     let path = std::ffi::CString::new(documents().to_string_lossy().as_bytes()).ok()?;
     let mut buf = [0u8; 4096];
     // SAFETY: `statfs` fills the buffer it is given; 4 KiB is larger than the structure.
