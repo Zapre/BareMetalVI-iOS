@@ -590,7 +590,7 @@ fn physical_memory() -> u64 {
 fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
     match asked {
         Some("0") => (false, false),
-        // `heap:<MiB>`: heap sets held to that many MiB (`crate::dense::SetLimit::for_switch`).
+        // `heap:<cap>[:<floor>]`: heap sets held to that many MiB (`crate::dense::SetLimit::for_switch`).
         Some(v) if v == "heap" || v.trim().starts_with("heap:") => (supported, false),
         Some(_) => (supported, supported && memory > 16 << 30),
         None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
@@ -632,6 +632,7 @@ impl Metal {
                 memory_gb = memory >> 30,
                 set_cap_mb = cap_mb(set_limit.bytes),
                 set_step_mb = cap_mb(set_limit.step),
+                set_floor_mb = set_limit.floor >> 20,
                 switch = asked.as_deref().unwrap_or("unset"),
                 request_residency = baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
                 "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap or 1)"

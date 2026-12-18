@@ -28,25 +28,27 @@ pub(crate) fn pages_live() -> (usize, usize) {
 /// Allocations remembered without hashing: the pools a ring heap's fresh entries alternate over.
 const RECENT: usize = 4;
 
-/// How much a heap's residency set may hold ([`Dense::reconcile_within`]): bytes in all, and
-/// bytes added at one commit. On the phone a set that held nearly all of the GPU's memory (6.3
+/// How much a heap's residency set may hold ([`Dense::reconcile_within`]): bytes in all, bytes
+/// added at one commit, and the device's free bytes under which a commit adds nothing. On the phone a set that held nearly all of the GPU's memory (6.3
 /// GB of 11, file-backed pool windows included) hung in the kernel while a commit at world entry
 /// wired gigabytes with 170 MB free (Boot C, launch 1797575482).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetLimit {
     pub bytes: u64,
     pub step: u64,
+    pub floor: u64,
 }
 
 impl SetLimit {
     /// No limit: every allocation entries name is in the set.
-    pub const NONE: SetLimit = SetLimit { bytes: u64::MAX, step: u64::MAX };
+    pub const NONE: SetLimit = SetLimit { bytes: u64::MAX, step: u64::MAX, floor: 0 };
 
     /// Bytes a commit may add: what one kernel call wires. 256 MiB at world entry, with about 150
     /// MB free, hung as a whole set had (build 1752, launch 1797581105).
     pub const STEP: u64 = 64 << 20;
     /// Free memory of the device under which a commit adds nothing (it removes what goes, and is
-    /// tried again): both hangs came in commits that added while 110 to 180 MB was free.
+    /// tried again), unless the switch gives another: both hangs came in commits that added while
+    /// 110 to 180 MB was free.
     pub const FREE_FLOOR: u64 = 300 << 20;
 
     /// The limit for a device of `memory` bytes: none from 32 GiB (the Macs that have sets by
@@ -55,26 +57,35 @@ impl SetLimit {
         if memory == 0 || memory >= 32 << 30 {
             return SetLimit::NONE;
         }
-        SetLimit { bytes: memory / 8 * 3, step: Self::STEP }
+        SetLimit { bytes: memory / 8 * 3, step: Self::STEP, floor: Self::FREE_FLOOR }
     }
 
     /// This limit for a commit made with `free` bytes of the device free (`None`: not known):
-    /// under [`Self::FREE_FLOOR`] it adds nothing; no limit stays none.
+    /// under its floor it adds nothing; no limit stays none.
     pub fn admitting(self, free: Option<u64>) -> SetLimit {
         match free {
-            Some(free) if self != SetLimit::NONE && free < Self::FREE_FLOOR => SetLimit { step: 0, ..self },
+            Some(free) if self != SetLimit::NONE && free < self.floor => SetLimit { step: 0, ..self },
             _ => self,
         }
     }
 
-    /// The limit `BAREMETAL_METAL_RESIDENCY_SETS` asks for: `heap:<MiB>`, that many MiB in all
-    /// ([`Self::STEP`] added a commit); anything else, [`Self::for_memory`].
+    /// The limit `BAREMETAL_METAL_RESIDENCY_SETS` asks for: `heap:<cap>[:<floor>]` in MiB, that
+    /// much in all ([`Self::STEP`] added a commit) and no adds under that much free (0: never held
+    /// back for memory). An empty, 0 or bad cap takes [`Self::for_memory`]'s, a missing or bad
+    /// floor [`Self::FREE_FLOOR`]; no limit (32 GiB and up, unless a cap is given) takes no floor.
     pub fn for_switch(asked: Option<&str>, memory: u64) -> SetLimit {
-        let mib = asked.and_then(|v| v.trim().strip_prefix("heap:")).and_then(|n| n.trim().parse::<u64>().ok());
-        match mib {
-            Some(mib) if mib > 0 => SetLimit { bytes: mib.saturating_mul(1 << 20), step: Self::STEP },
-            _ => SetLimit::for_memory(memory),
+        let mut limit = SetLimit::for_memory(memory);
+        let Some(value) = asked.and_then(|v| v.trim().strip_prefix("heap:")) else {
+            return limit;
+        };
+        let mut mib = value.split(':').map(|n| n.trim().parse::<u64>().ok());
+        if let Some(cap) = mib.next().flatten().filter(|&cap| cap > 0) {
+            limit = SetLimit { bytes: cap.saturating_mul(1 << 20), step: Self::STEP, floor: Self::FREE_FLOOR };
         }
+        if let Some(floor) = mib.next().flatten().filter(|_| limit != SetLimit::NONE) {
+            limit.floor = floor.saturating_mul(1 << 20);
+        }
+        limit
     }
 }
 
@@ -537,7 +548,7 @@ mod tests {
         for (index, size) in [100usize, 5, 40, 60, 1].into_iter().enumerate() {
             dense.set(index, Some(size), || Rc::new(size), None);
         }
-        let limit = SetLimit { bytes: 110, step: u64::MAX };
+        let limit = SetLimit { bytes: 110, step: u64::MAX, floor: 0 };
         let r = dense.reconcile_within(limit, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
         assert_eq!((r.adds, r.bytes, r.outside, r.outside_bytes), (4, 106, 1, 100));
         let mut outside = Vec::new();
@@ -550,7 +561,7 @@ mod tests {
         assert_eq!((r.adds, r.removes, r.outside), (0, 1, 1));
         dense.finish_commit();
         // A larger limit: the 100 comes in, once.
-        let r = dense.reconcile_within(SetLimit { bytes: 200, step: u64::MAX }, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
+        let r = dense.reconcile_within(SetLimit { bytes: 200, step: u64::MAX, floor: 0 }, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
         assert_eq!((r.adds, r.outside, r.bytes), (1, 0, 146));
     }
 
@@ -561,7 +572,7 @@ mod tests {
     #[test]
     fn a_capped_set_and_the_passes_cover_every_named_allocation_once() {
         let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(2 * PAGE, true);
-        let limit = SetLimit { bytes: 3_000, step: 700 };
+        let limit = SetLimit { bytes: 3_000, step: 700, floor: 0 };
         let metal = std::cell::RefCell::new(HashSet::<usize>::new());
         let mut x = 5u64;
         for round in 0..400 {
@@ -614,7 +625,7 @@ mod tests {
     /// again; above it, it adds again. No limit is not held back.
     #[test]
     fn a_commit_adds_nothing_while_free_memory_is_low_and_asks_again() {
-        let limit = SetLimit { bytes: 1_000, step: 100 };
+        let limit = SetLimit { bytes: 1_000, step: 100, floor: SetLimit::FREE_FLOOR };
         assert_eq!(limit.admitting(Some(SetLimit::FREE_FLOOR - 1)).step, 0);
         assert_eq!(limit.admitting(Some(SetLimit::FREE_FLOOR)), limit);
         assert_eq!(limit.admitting(None), limit);
@@ -641,11 +652,32 @@ mod tests {
     #[test]
     fn the_switch_value_sets_the_limit_or_leaves_the_memorys() {
         let memory = 11_700u64 << 20;
-        assert_eq!(SetLimit::for_switch(Some("heap:5500"), memory), SetLimit { bytes: 5500 << 20, step: 64 << 20 });
+        let floor = SetLimit::FREE_FLOOR;
+        assert_eq!(SetLimit::for_switch(Some("heap:5500"), memory), SetLimit { bytes: 5500 << 20, step: 64 << 20, floor });
         assert_eq!(SetLimit::for_switch(Some(" heap: 300 "), 48 << 30).bytes, 300 << 20);
-        for other in [None, Some("heap"), Some("heap:"), Some("heap:lots"), Some("heap:0"), Some("1"), Some("0")] {
+        for other in [None, Some("heap"), Some("heap:"), Some("heap:lots"), Some("heap:0"), Some("1"), Some("0"), Some("heap:0:x")] {
             assert_eq!(SetLimit::for_switch(other, memory), SetLimit::for_memory(memory), "{other:?}");
         }
+    }
+
+    /// `heap:<cap>:<floor>` sets the free-memory floor too, in MiB (0: never held back); an empty
+    /// cap keeps the memory's, a bad floor the default. A Mac with no limit takes no floor.
+    #[test]
+    fn the_switch_value_sets_the_free_memory_floor() {
+        let memory = 11_700u64 << 20;
+        let phone = SetLimit::for_memory(memory);
+        assert_eq!(phone.floor, 300 << 20, "plain heap keeps today's floor");
+        let both = SetLimit::for_switch(Some("heap:3000:150"), memory);
+        assert_eq!(both, SetLimit { bytes: 3000 << 20, step: 64 << 20, floor: 150 << 20 });
+        assert_eq!(SetLimit::for_switch(Some("heap::200"), memory), SetLimit { floor: 200 << 20, ..phone });
+        assert_eq!(SetLimit::for_switch(Some(" heap: 3000 : 0 "), memory).floor, 0);
+        assert_eq!(SetLimit::for_switch(Some("heap:3000:lots"), memory).floor, 300 << 20);
+        assert_eq!(SetLimit::for_switch(Some("heap::200"), 48 << 30), SetLimit::NONE);
+        assert_eq!(SetLimit::for_switch(Some("heap:3000:200"), 48 << 30).floor, 200 << 20);
+        // The floor is what a commit is held back under.
+        assert_eq!(both.admitting(Some((150 << 20) - 1)).step, 0);
+        assert_eq!(both.admitting(Some(150 << 20)), both);
+        assert_eq!(SetLimit { floor: 0, ..both }.admitting(Some(0)).step, 64 << 20);
     }
 
     /// Members count memory they share once each, Metal once: here Metal's count of a member is
@@ -660,7 +692,7 @@ mod tests {
             let size = 10 + index;
             dense.set(index, Some(size), || Rc::new(size), None);
         }
-        let limit = SetLimit { bytes: 8_000, step: u64::MAX };
+        let limit = SetLimit { bytes: 8_000, step: u64::MAX, floor: 0 };
         let metals = |k: usize| k as u64 / 2;
         let metal = std::cell::RefCell::new(HashSet::<usize>::new());
         let (mut last, mut commits) = (0u64, 0);

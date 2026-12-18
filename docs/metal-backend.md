@@ -457,7 +457,9 @@ Mac. Full diagnosis on #530.
 Below 32 GiB a heap's set is held to a limit (`crate::dense::SetLimit`): three eighths of the
 memory, or the MiB of `BAREMETAL_METAL_RESIDENCY_SETS=heap:<MiB>`, with at most 64 MiB added a
 commit, and none while the device has less than 300 MiB free (the commit removes what goes and
-is tried again). A commit adds the smallest allocations first while what the set holds as Metal counts it
+is tried again), or less than the floor of `heap:<cap>:<floor MiB>` (`heap::<floor>` keeps the
+memory's cap; a floor of 0 never holds a commit back). The start-up `metal: residency` line gives
+`set_cap_mb`, `set_step_mb` and `set_floor_mb`. A commit adds the smallest allocations first while what the set holds as Metal counts it
 (`allocatedSize`, shared memory once) plus their own sizes fits, and commits again 100 ms later
 while it adds and leaves some out. What it leaves out the passes that reach it name, as without a
 set (the set is committed before a pass names anything). On the phone a set holding every
