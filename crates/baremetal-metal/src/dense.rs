@@ -42,21 +42,37 @@ impl SetLimit {
     /// No limit: every allocation entries name is in the set.
     pub const NONE: SetLimit = SetLimit { bytes: u64::MAX, step: u64::MAX };
 
+    /// Bytes a commit may add: what one kernel call wires. 256 MiB at world entry, with about 150
+    /// MB free, hung as a whole set had (build 1752, launch 1797581105).
+    pub const STEP: u64 = 64 << 20;
+    /// Free memory of the device under which a commit adds nothing (it removes what goes, and is
+    /// tried again): both hangs came in commits that added while 110 to 180 MB was free.
+    pub const FREE_FLOOR: u64 = 300 << 20;
+
     /// The limit for a device of `memory` bytes: none from 32 GiB (the Macs that have sets by
-    /// default), else three eighths of the memory, and 256 MiB added a commit.
+    /// default), else three eighths of the memory, and [`Self::STEP`] added a commit.
     pub fn for_memory(memory: u64) -> SetLimit {
         if memory == 0 || memory >= 32 << 30 {
             return SetLimit::NONE;
         }
-        SetLimit { bytes: memory / 8 * 3, step: 256 << 20 }
+        SetLimit { bytes: memory / 8 * 3, step: Self::STEP }
+    }
+
+    /// This limit for a commit made with `free` bytes of the device free (`None`: not known):
+    /// under [`Self::FREE_FLOOR`] it adds nothing; no limit stays none.
+    pub fn admitting(self, free: Option<u64>) -> SetLimit {
+        match free {
+            Some(free) if self != SetLimit::NONE && free < Self::FREE_FLOOR => SetLimit { step: 0, ..self },
+            _ => self,
+        }
     }
 
     /// The limit `BAREMETAL_METAL_RESIDENCY_SETS` asks for: `heap:<MiB>`, that many MiB in all
-    /// (256 MiB added a commit); anything else, [`Self::for_memory`].
+    /// ([`Self::STEP`] added a commit); anything else, [`Self::for_memory`].
     pub fn for_switch(asked: Option<&str>, memory: u64) -> SetLimit {
         let mib = asked.and_then(|v| v.trim().strip_prefix("heap:")).and_then(|n| n.trim().parse::<u64>().ok());
         match mib {
-            Some(mib) if mib > 0 => SetLimit { bytes: mib.saturating_mul(1 << 20), step: 256 << 20 },
+            Some(mib) if mib > 0 => SetLimit { bytes: mib.saturating_mul(1 << 20), step: Self::STEP },
             _ => SetLimit::for_memory(memory),
         }
     }
@@ -381,7 +397,7 @@ impl<R, V> Dense<R, V> {
     /// [`Self::reconcile`] with the set held to `limit` (`size`: an allocation's bytes): one
     /// `remove` for each member no entry names, then one `add` for each named allocation the set
     /// does not hold, the smallest first, while the set stays within `limit.bytes` and this commit
-    /// adds no more than `limit.step` (one at least). An allocation left out is not in the set:
+    /// adds no more than `limit.step` (one at least; none with a step of 0). An allocation left out is not in the set:
     /// the passes that reach it name it themselves ([`Self::each_outside`]); it is added at a later
     /// commit once there is room. A member stays until no entry names it.
     ///
@@ -423,7 +439,7 @@ impl<R, V> Dense<R, V> {
         for (bytes, id) in wanted {
             let a = self.allocations[id as usize].as_mut().expect("a wanted allocation");
             let room = r.bytes.saturating_add(bytes) <= limit.bytes;
-            if room && (r.adds == 0 || added.saturating_add(bytes) <= limit.step) {
+            if room && limit.step != 0 && (r.adds == 0 || added.saturating_add(bytes) <= limit.step) {
                 add(&a.resource);
                 a.committed = true;
                 r.adds += 1;
@@ -503,14 +519,14 @@ mod tests {
         dense
     }
 
-    /// No limit from 32 GiB, as before; below it three eighths of the memory, 256 MiB a commit.
+    /// No limit from 32 GiB, as before; below it three eighths of the memory, 64 MiB a commit.
     #[test]
     fn the_set_limit_follows_the_memory() {
         assert_eq!(SetLimit::for_memory(48 << 30), SetLimit::NONE);
         assert_eq!(SetLimit::for_memory(0), SetLimit::NONE);
         let phone = SetLimit::for_memory(11_700 << 20);
         assert_eq!(phone.bytes, (11_700u64 << 20) / 8 * 3);
-        assert_eq!(phone.step, 256 << 20);
+        assert_eq!(phone.step, 64 << 20);
     }
 
     /// A set held to a limit takes the smallest allocations first and leaves the largest to the
@@ -594,11 +610,38 @@ mod tests {
         }
     }
 
+    /// Under the free-memory floor a commit adds nothing, removes what goes and asks to commit
+    /// again; above it, it adds again. No limit is not held back.
+    #[test]
+    fn a_commit_adds_nothing_while_free_memory_is_low_and_asks_again() {
+        let limit = SetLimit { bytes: 1_000, step: 100 };
+        assert_eq!(limit.admitting(Some(SetLimit::FREE_FLOOR - 1)).step, 0);
+        assert_eq!(limit.admitting(Some(SetLimit::FREE_FLOOR)), limit);
+        assert_eq!(limit.admitting(None), limit);
+        assert_eq!(SetLimit::NONE.admitting(Some(0)), SetLimit::NONE);
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(PAGE, true);
+        for (index, size) in [10usize, 20, 30].into_iter().enumerate() {
+            dense.set(index, Some(size), || Rc::new(size), None);
+        }
+        let r = dense.reconcile_within(limit, Some(0), |r| **r as u64, |_| 0, |_| {}, |_| {});
+        assert_eq!((r.adds, r.outside), (3, 0));
+        dense.finish_commit();
+        // Low on memory: the 20 goes, the 40 that came waits, and the commit asks again.
+        dense.set(1, None, || unreachable!(), None);
+        dense.set(3, Some(40), || Rc::new(40), None);
+        let low = limit.admitting(Some(100 << 20));
+        let r = dense.reconcile_within(low, Some(40), |r| **r as u64, |_| 0, |_| {}, |_| {});
+        assert_eq!((r.adds, r.removes, r.outside, r.again), (0, 1, 1, true));
+        dense.finish_commit();
+        let r = dense.reconcile_within(limit.admitting(Some(1 << 30)), Some(40), |r| **r as u64, |_| 0, |_| {}, |_| {});
+        assert_eq!((r.adds, r.outside, r.again), (1, 0, false));
+    }
+
     /// `heap:<MiB>` sets the limit; `heap`, other values and a bad number take the memory's.
     #[test]
     fn the_switch_value_sets_the_limit_or_leaves_the_memorys() {
         let memory = 11_700u64 << 20;
-        assert_eq!(SetLimit::for_switch(Some("heap:5500"), memory), SetLimit { bytes: 5500 << 20, step: 256 << 20 });
+        assert_eq!(SetLimit::for_switch(Some("heap:5500"), memory), SetLimit { bytes: 5500 << 20, step: 64 << 20 });
         assert_eq!(SetLimit::for_switch(Some(" heap: 300 "), 48 << 30).bytes, 300 << 20);
         for other in [None, Some("heap"), Some("heap:"), Some("heap:lots"), Some("heap:0"), Some("1"), Some("0")] {
             assert_eq!(SetLimit::for_switch(other, memory), SetLimit::for_memory(memory), "{other:?}");

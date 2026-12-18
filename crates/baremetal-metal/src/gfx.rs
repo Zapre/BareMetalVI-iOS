@@ -287,6 +287,8 @@ pub struct Heap {
 /// `memory by kind: residency sets` line.
 pub(crate) static LEFT_OUT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 pub(crate) static SET_CAP_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Commits that added nothing to a heap's set for low free memory (`SetLimit::admitting`).
+pub(crate) static HELD_LOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The least time between two commits of a heap's set that add allocations its step left out.
 const STEP_GAP: std::time::Duration = std::time::Duration::from_millis(100);
@@ -417,7 +419,13 @@ impl Heap {
                     let held = Some(set.allocatedSize());
                     let size = |a: &Res| MTLResource::allocatedSize(&**a) as u64;
                     let texture = |a: &Res| usize::from(a.respondsToSelector(objc2::sel!(textureType)));
-                    let r = dense.reconcile_within(self.limit, held, size, texture, add, remove);
+                    // Nothing is added while the device is low on free memory (`SetLimit::admitting`).
+                    let free = (self.limit != crate::dense::SetLimit::NONE).then(crate::memory_trace::free_mib).flatten();
+                    let limit = self.limit.admitting(free.map(|mib| mib << 20));
+                    let r = dense.reconcile_within(limit, held, size, texture, add, remove);
+                    if limit.step == 0 && r.outside != 0 {
+                        HELD_LOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     self.outside.set((r.outside, r.outside_bytes));
                     note_left_out(&r);
                     waits = r.again;

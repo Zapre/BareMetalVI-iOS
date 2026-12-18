@@ -52,8 +52,9 @@ pub fn report() {
         String::new()
     } else {
         let [n, bytes, buffers, buffer_bytes, textures, texture_bytes] = crate::gfx::LEFT_OUT.each_ref().map(|a| a.load(relaxed));
+        let held = crate::gfx::HELD_LOW.load(relaxed);
         format!(
-            "; a heap's set holds at most {cap} MiB, its last commit left {n} allocations ({} MiB) to the passes: {buffers} buffers ({} MiB), {textures} textures ({} MiB)",
+            "; a heap's set holds at most {cap} MiB, its last commit left {n} allocations ({} MiB) to the passes: {buffers} buffers ({} MiB), {textures} textures ({} MiB); commits that added nothing for low free memory so far {held}",
             bytes >> 20,
             buffer_bytes >> 20,
             texture_bytes >> 20
@@ -178,6 +179,17 @@ fn host_pages() -> Option<(libc::mach_port_t, u64)> {
 
 /// The system's wired memory, MiB (`host_statistics64`).
 pub fn wired_mib() -> Option<u64> {
+    vm_pages(|info| u64::from(info.wire_count)).map(|bytes| bytes >> 20)
+}
+
+/// The system's free memory, MiB: its free pages (`host_statistics64`), the footprint line's
+/// `phone free`.
+pub fn free_mib() -> Option<u64> {
+    vm_pages(|info| u64::from(info.free_count)).map(|bytes| bytes >> 20)
+}
+
+/// Bytes of the pages `pages` picks out of the system's VM statistics.
+fn vm_pages(pages: impl FnOnce(&libc::vm_statistics64) -> u64) -> Option<u64> {
     let (host, page_bytes) = host_pages()?;
     let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -188,7 +200,7 @@ pub fn wired_mib() -> Option<u64> {
     }
     // SAFETY: a successful full-sized read filled the structure.
     let info = unsafe { info.assume_init() };
-    Some((u64::from(info.wire_count) * page_bytes) >> 20)
+    Some(pages(&info) * page_bytes)
 }
 
 #[test]
