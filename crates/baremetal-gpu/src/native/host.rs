@@ -276,6 +276,8 @@ mod null_textures;
 mod quick_run;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
+#[path = "submission.rs"]
+mod submission;
 #[path = "table_clean.rs"]
 mod table_clean;
 #[path = "trace_hooks.rs"]
@@ -1096,7 +1098,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Plane `plane` of the twin of depth texture `key`, if it has one (tests read it back).
     #[cfg(test)]
-    #[cfg(target_vendor = "apple")]
     pub(crate) fn twin_plane_of(&self, key: usize, plane: usize) -> Option<Rc<B::Texture>> {
         Some(self.twins.borrow().get(&key)?.as_ref()?.planes.get(plane)?.texture.clone())
     }
@@ -7817,8 +7818,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
-        #[cfg(target_vendor = "apple")]
-        let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        // What only the backend's answer decides (`submission`): taken before it is asked.
+        let after = submission::AfterSubmit::new(
+            &cmds,
+            &groups,
+            &pre,
+            &copy_passes,
+            waits,
+            #[cfg(target_vendor = "apple")]
+            super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds),
+        );
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -7827,81 +7836,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
-        #[cfg(target_vendor = "apple")]
-        if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
-            self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
-        }
         if let Some(t0) = t0 {
             let total = t0.elapsed();
             let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();
             let prep = total.checked_sub(submit).unwrap_or_default();
             tracing::info!("{}", submit_timing_line(lists.len(), cmds.len(), prep, submit));
         }
-        // A twin copy that never ran (nothing committed, a refused pass, a piece that never
-        // started): its twin goes back to the side newer before its first such copy, so a later
-        // use copies again (#20). A lost write with no copy before it costs at most a needless copy.
-        if let Err(f) = &submitted {
-            let mut back: Vec<&Rc<Twin<B>>> = vec![];
-            for &(n, k) in &copy_passes {
-                if f.committed && !f.refused.contains(&n) {
-                    continue;
-                }
-                for (t, _, was) in &pre[k] {
-                    if !back.iter().any(|b| Rc::ptr_eq(b, t)) {
-                        t.newer.set(*was);
-                        back.push(t);
-                    }
-                }
-            }
-        }
-        // A refused submission must not lose its bottom-of-pipe value writes: another queue waits
-        // on one of them with no other way to go on, and a lost write is the title's
-        // `Unsignaled CrossQueueBarrier`, which kills it (#80).
-        //
-        // A command buffer that committed carries the refused passes' fills itself: the backend
-        // re-encodes them as a blit pass of the same command buffer, in the GPU's order (after
-        // the passes that ran, before the fence signals), so a queue the fence releases or a
-        // value wait the CPU polls sees the writes only once this submission's earlier GPU passes
-        // have run. Paying them here instead would let a waiting queue go on before those passes
-        // ran, and a GPU fill that did run would then overwrite a newer value the title wrote.
-        //
-        // A submission that never committed lost every pass, and no GPU work of its is in
-        // flight: its fills are paid on the CPU. They still come after the fence values the
-        // submission waited for (#484): while one is not reached, the fills are held and paid by
-        // [`Self::pay_held_fills`] once it is. A later lost submission behind held fills is held
-        // too, so the fills keep their order. Pass `n` is group `n` below.
-        if let Err(f) = &submitted
-            && !f.committed
-        {
-            let mut fills = Vec::new();
-            for group in &groups {
-                let Group::Blit(a, b) = group else { continue };
-                for cmd in &cmds[*a..*b] {
-                    if let Cmd::Fill { dst, len, value } = cmd {
-                        fills.push((*dst, *len, *value));
-                    }
-                }
-            }
-            if !fills.is_empty() {
-                let paid = fills.len();
-                self.held_fills.borrow_mut().push_back(HeldFills {
-                    waits: waits.iter().map(|(f, v)| (Rc::clone(f), *v)).collect(),
-                    fills,
-                });
-                let (_, left) = self.pay_held_fills();
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
-                });
-                if left == 0 {
-                    tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
-                } else {
-                    tracing::debug!(
-                        "native host holds {paid} value writes of a submission that never committed until its waits are reached ({left} submissions held): {f}"
-                    );
-                }
-            }
-        }
+        self.after_submit(after, &submitted);
         submitted.map_err(|e| e.to_string())
     }
 
