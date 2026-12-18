@@ -56,8 +56,8 @@ pub(crate) fn traced() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok())
 }
 
-/// The residency line alone, with no census: from the frame-time trace when the memory trace is
-/// off (`crate::frame_time::report`, every 64 frames, the title lock not held).
+/// The residency line alone, with no census: from the frame-time trace (`crate::frame_time::report`,
+/// every 64 frames, the title lock not held), whatever the memory trace's period.
 pub(crate) fn report_residency() {
     let (sets, largest, sum) = residency_sets();
     let capped = left_to_passes();
