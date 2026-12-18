@@ -40,6 +40,31 @@ pub(crate) fn wait_for(most: Duration, done: impl Fn(()) -> bool) -> bool {
     }
 }
 
+/// How often a held pipeline is made again while no library arrives.
+pub(crate) const RETRY: Duration = Duration::from_secs(1);
+
+/// Makes a compute pipeline, holding for up to `wait` while `make` says its library is on its
+/// way from the PC (`(made, fetching)`). `make` is given the time left, and `true` when the
+/// pipeline is made again without a library having arrived.
+///
+/// The count of `arrivals` is read before each make, so a library that arrives while one runs
+/// ends the wait at once. And the pipeline is made again at least every [`RETRY`]: an answer of
+/// "pending" given before its library came is never waited on for longer (build 0214 held the
+/// title's lock for 84 s or more on one, its library already stored, launch 1797549914).
+pub(crate) fn hold<R>(wait: Duration, arrivals: impl Fn() -> u64, mut make: impl FnMut(Duration, bool) -> (R, bool)) -> R {
+    let started = std::time::Instant::now();
+    let mut again = false;
+    loop {
+        let seen = arrivals();
+        let (made, fetching) = make(wait.saturating_sub(started.elapsed()), again);
+        let left = wait.saturating_sub(started.elapsed());
+        if !fetching || left.is_zero() {
+            return made;
+        }
+        again = !wait_for(left.min(RETRY), |()| arrivals() != seen);
+    }
+}
+
 /// The wait the switch gives (read once).
 #[cfg(target_vendor = "apple")]
 pub(super) fn wait() -> Option<Duration> {
@@ -104,5 +129,72 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(20));
         // No time at all still looks once.
         assert!(wait_for(Duration::ZERO, |()| true));
+    }
+
+    /// Build 0214's freeze (launch 1797549914): an off-lock compile answered "library pending",
+    /// the library arrived, and only then was the answer collected. The arrival came during the
+    /// make, so a hold that reads the count after the make waits for one that has come.
+    #[test]
+    fn a_library_that_arrives_while_the_pipeline_is_made_ends_the_hold_at_once() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let arrivals = AtomicU64::new(0);
+        let started = std::time::Instant::now();
+        let made = hold(Duration::from_secs(3), || arrivals.load(Relaxed), |_, _| {
+            if arrivals.fetch_add(1, Relaxed) == 0 { ("pending", true) } else { ("made", false) }
+        });
+        assert_eq!(made, "made");
+        assert!(started.elapsed() < Duration::from_millis(500), "held {:?}", started.elapsed());
+    }
+
+    /// A "pending" answer kept from before the library was stored (its arrival counted before
+    /// the hold began) is not waited on to the end: the pipeline is made again within a second,
+    /// told that nothing arrived, so that it does not take the kept answer.
+    #[test]
+    fn a_pending_answer_with_no_arrival_to_come_is_made_again_within_a_second() {
+        let started = std::time::Instant::now();
+        let made = hold(Duration::from_secs(5), || 7, |_, again| if again { ("made", false) } else { ("pending", true) });
+        assert_eq!(made, "made");
+        let took = started.elapsed();
+        assert!(took >= RETRY && took < RETRY * 2, "held {took:?}");
+    }
+
+    /// A library that arrives during the hold ends it at once, without waiting for the retry.
+    #[test]
+    fn a_library_that_arrives_during_the_hold_ends_it() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let arrivals = std::sync::Arc::new(AtomicU64::new(0));
+        let sender = arrivals.clone();
+        let arriving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            sender.fetch_add(1, Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let made = hold(Duration::from_secs(5), || arrivals.load(Relaxed), |_, again| {
+            assert!(!again, "made again for an arrival, not for the retry");
+            if arrivals.load(Relaxed) == 0 { ("pending", true) } else { ("made", false) }
+        });
+        arriving.join().unwrap();
+        assert_eq!(made, "made");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(200) && took < RETRY, "held {took:?}");
+    }
+
+    /// With no library, the hold ends when its time is up, having made the pipeline again once a
+    /// second and once more at the end, each time with the time left.
+    #[test]
+    fn a_hold_with_no_library_ends_when_its_time_is_up() {
+        let wait = Duration::from_millis(1500);
+        let mut makes = Vec::new();
+        let started = std::time::Instant::now();
+        let made = hold(wait, || 0, |left, again| {
+            makes.push((left, again));
+            ("pending", true)
+        });
+        let took = started.elapsed();
+        assert_eq!(made, "pending");
+        assert!(took >= wait && took < wait + RETRY, "held {took:?}");
+        let agains: Vec<bool> = makes.iter().map(|m| m.1).collect();
+        assert_eq!(agains, [false, true, true]);
+        assert!(makes[0].0 > Duration::from_millis(1400) && makes[1].0 <= Duration::from_millis(500) && makes[2].0.is_zero());
     }
 }

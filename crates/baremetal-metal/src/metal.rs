@@ -30,7 +30,7 @@ pub struct Metal {
     pub(crate) archive: std::cell::OnceCell<Option<std::sync::Arc<crate::archive::Archive>>>,
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
     /// by their DXIL and layout.
-    compiling: Compiling<Result<ComputeState, String>>,
+    compiling: Compiling<(u64, Result<ComputeState, String>)>,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
     pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
@@ -1251,11 +1251,21 @@ impl Metal {
         longest: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
         let deadline = crate::archive::compile_deadline(wait.max(longest));
-        let made = within_until(&self.compiling, compile_key(dxil, layout), wait, longest, compute_offlock(), || {
+        let key = compile_key(dxil, layout);
+        // Each job answers with the count of library arrivals as it was when it began.
+        let start = || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || compiler.compute(&dxil, layout.as_ref(), deadline))
-        })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
+            Ok(move || (crate::live_source::arrivals(), compiler.compute(&dxil, layout.as_ref(), deadline)))
+        };
+        let mut made = within_until(&self.compiling, key, wait, longest, compute_offlock(), start)?;
+        // A "library pending" answer given before a library arrived may be out of date (an
+        // off-lock job's answer is collected later): it is dropped and the pipeline made again.
+        if let Some((seen, Err(e))) = &made
+            && crate::live_source::stale_pending(e, *seen)
+        {
+            made = within_until(&self.compiling, key, wait, longest, compute_offlock(), start)?;
+        }
+        made.map(|(_, state)| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
 }
 
@@ -2053,7 +2063,7 @@ mod tests {
         assert!(m.create_compute_pipeline_within(AFFINE, None, std::time::Duration::from_secs(30)).unwrap().is_none());
         assert!(asked.elapsed() < std::time::Duration::from_secs(10));
         let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
-        tx.send(crate::archive::Sendable(m.compiler().unwrap().compute(AFFINE, None, deadline))).unwrap();
+        tx.send(crate::archive::Sendable((crate::live_source::arrivals(), m.compiler().unwrap().compute(AFFINE, None, deadline)))).unwrap();
         assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
         // One nothing has started is compiled on its own thread and waited for.

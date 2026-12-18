@@ -4388,24 +4388,24 @@ fn compute_hold(key: usize) -> Option<std::time::Duration> {
 }
 
 /// `make`, the making of a compute pipeline, with up to `wait` for it: for Metal's compile, and
-/// for a library the PC is still converting (the pipeline is made again when one arrives).
+/// for a library the PC is still converting (the pipeline is made again when one arrives, and
+/// at least once a second: [`super::compute_hold::hold`]).
 /// Returns the pipeline and whether it is still put off (the caller then keeps nothing).
 fn held_compute(
     t: &mut MetalTitle, wait: std::time::Duration, mut make: impl FnMut(&mut MetalTitle) -> Pipe<Metal>,
 ) -> (Pipe<Metal>, bool) {
     let started = std::time::Instant::now();
-    let frame_wait = std::mem::replace(&mut t.compile_wait, wait);
-    let result = loop {
+    let frame_wait = t.compile_wait;
+    let result = super::compute_hold::hold(wait, baremetal_metal::live_source::arrivals, |left, again| {
+        if again {
+            t.forget_fetch_put_offs();
+        }
+        t.compile_wait = left;
         let put_off = t.shaders.put_off;
         let made = make(t);
         let fetching = matches!(made, Pipe::Refused(w) if w == why::PUT_OFF_FETCH);
-        let seen = baremetal_metal::live_source::arrivals();
-        let arrived = |_: ()| baremetal_metal::live_source::arrivals() != seen;
-        if !fetching || !super::compute_hold::wait_for(wait.saturating_sub(started.elapsed()), arrived) {
-            break (made, t.shaders.put_off != put_off);
-        }
-        t.compile_wait = wait.saturating_sub(started.elapsed());
-    };
+        ((made, t.shaders.put_off != put_off), fetching)
+    });
     t.compile_wait = frame_wait;
     super::compute_hold::held(started.elapsed(), result.1, crate::frame::current());
     result

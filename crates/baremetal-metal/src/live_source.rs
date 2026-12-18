@@ -121,6 +121,14 @@ pub fn arrivals() -> u64 {
     ARRIVALS.load(Relaxed)
 }
 
+/// Whether `error`, a conversion's answer, is a [`PENDING`] that may be out of date: a library
+/// was stored or given up since [`arrivals`] was `seen`, before the conversion looked for it.
+/// An off-lock compile's answer is collected later; one given before its library came must not
+/// be waited on (build 0214, launch 1797549914): the pipeline is made again instead.
+pub fn stale_pending(error: &str, seen: u64) -> bool {
+    error.contains(PENDING) && arrivals() != seen
+}
+
 /// Libraries stored and given up so far, and those still asked for.
 pub fn counts() -> (u64, u64, usize) {
     let waiting = SHARED
@@ -310,6 +318,19 @@ mod tests {
         assert!(matches!(asked, Asked::GivenUp(_)) && !fetch && matches!(state, State::GivenUp(_)));
         let (asked, _, fetch) = missed(Some(&state));
         assert!(matches!(asked, Asked::GivenUp(_)) && !fetch);
+    }
+
+    /// A "pending" answer is out of date once a library arrives after the conversion began;
+    /// other answers, and pending ones with no arrival since, stand.
+    #[test]
+    fn a_pending_answer_given_before_a_library_arrived_is_out_of_date() {
+        let pending = format!("not in the prebuilt library cache ({PENDING})");
+        let seen = arrivals();
+        assert!(!stale_pending(&pending, seen));
+        ARRIVALS.fetch_add(1, Relaxed);
+        assert!(stale_pending(&pending, seen));
+        assert!(!stale_pending("the converter refused it", seen));
+        assert!(!stale_pending(&pending, arrivals()));
     }
 
     #[test]

@@ -664,11 +664,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return;
         }
         l.arrivals = arrivals;
+        self.forget_fetch_put_offs();
+        for key in self.libraries.waiting_render.drain(..) {
+            self.libraries.render.remove(&key);
+        }
+    }
+
+    /// Forgets the compute pipelines put off for a library asked for from the PC, as an arrival
+    /// does: a held dispatch makes its pipeline again once a second (`compute_hold::hold`).
+    pub(super) fn forget_fetch_put_offs(&mut self) {
+        let l = &mut self.libraries;
         for key in l.waiting_compute.drain(..) {
             l.compute.remove(&key);
-        }
-        for key in l.waiting_render.drain(..) {
-            l.render.remove(&key);
         }
     }
 
