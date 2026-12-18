@@ -1,5 +1,5 @@
 //! The on-screen controller: Apple's `GCVirtualController` (GameController, iOS 15 or later) in
-//! the Xbox layout, two sticks, A/B/X/Y, both shoulders, both triggers and Menu. Its buttons and
+//! the Xbox layout, two sticks, A/B/X/Y, both shoulders and both triggers. Its buttons and
 //! sticks are held for as long as a finger is on them, which the title sees whenever it reads the
 //! pad; the old key buttons only press for a moment.
 //!
@@ -28,8 +28,10 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 /// It could not be made on this system (said once in the log).
 static MISSING: AtomicBool = AtomicBool::new(false);
 
-/// The elements, by the names of GameController's `GCInput...` constants.
-const ELEMENTS: [&std::ffi::CStr; 11] = [
+/// The elements, by the names of GameController's `GCInput...` constants: only those Apple lists for
+/// a virtual controller's configuration. An element it does not take (Menu did, in build 1653) raises
+/// an Objective-C exception, which aborts the app when it reaches Rust.
+const ELEMENTS: [&std::ffi::CStr; 10] = [
     c"GCInputLeftThumbstick",
     c"GCInputRightThumbstick",
     c"GCInputButtonA",
@@ -40,8 +42,14 @@ const ELEMENTS: [&std::ffi::CStr; 11] = [
     c"GCInputRightShoulder",
     c"GCInputLeftTrigger",
     c"GCInputRightTrigger",
-    c"GCInputButtonMenu",
 ];
+
+/// `Documents/vpad-pending`: made before the controller is made or connected and removed once that
+/// returned. Found at the next boot, it means the controller took the app down: it is then not shown
+/// at boot ('Pad' still tries), so that a fault in it cannot stop every boot.
+fn pending_mark() -> std::path::PathBuf {
+    crate::data::documents().join("vpad-pending")
+}
 
 unsafe extern "C" {
     static _dispatch_main_q: std::ffi::c_void;
@@ -59,6 +67,10 @@ pub fn show_at_boot() {
 }
 
 extern "C" fn show_on_main(_: *mut std::ffi::c_void) {
+    if pending_mark().exists() {
+        logln!("pad: the on-screen controller took the app down when it was last shown; not shown at boot ('Pad' tries again)");
+        return;
+    }
     show();
 }
 
@@ -117,8 +129,14 @@ fn controller() -> *mut AnyObject {
 }
 
 fn show() {
+    if SHOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    let mark = pending_mark();
+    let _ = std::fs::write(&mark, b"");
     let controller = controller();
     if controller.is_null() || SHOWN.swap(true, Ordering::SeqCst) {
+        let _ = std::fs::remove_file(&mark);
         return;
     }
     // The reply comes once the controller is connected (or could not be).
@@ -142,6 +160,7 @@ fn show() {
     unsafe {
         let _: () = msg_send![controller, connectWithReplyHandler: &*reply];
     }
+    let _ = std::fs::remove_file(&mark);
 }
 
 fn hide() {
