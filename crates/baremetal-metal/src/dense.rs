@@ -89,6 +89,14 @@ impl SetLimit {
     }
 }
 
+/// Whether a heap set's commit of entry changes may wait (`gfx::Metal::commit_heap`): only while
+/// the set leaves nothing out by its limit (`outside`: allocations its last commit left out), no
+/// step of a set still filling is due, and the last commit that changed it was less than `gap` ago
+/// (`since_published`; `None`: never). Meanwhile the passes name what was named since themselves.
+pub fn commit_may_wait(outside: usize, step_due: bool, since_published: Option<std::time::Duration>, gap: std::time::Duration) -> bool {
+    outside == 0 && !step_due && since_published.is_some_and(|t| t < gap)
+}
+
 /// What a reconciliation did, and what it left out of the set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reconciled {
@@ -480,7 +488,6 @@ impl<R, V> Dense<R, V> {
 
     /// Each allocation entries name that the set does not hold (left out by the limit, or named
     /// since the last reconciliation): what a pass that reaches it names itself.
-    #[cfg(test)]
     pub fn each_outside(&self, mut f: impl FnMut(usize, &R)) {
         self.allocations.iter().flatten().filter(|a| a.count != 0 && !a.committed).for_each(|a| f(a.key, &a.resource));
     }
@@ -623,6 +630,49 @@ mod tests {
             assert_eq!(r.outside_kinds.iter().map(|k| k.0).sum::<usize>(), r.outside);
             assert_eq!(r.outside_kinds.iter().map(|k| k.1).sum::<u64>(), r.outside_bytes);
         }
+    }
+
+    /// A commit of entry changes waits only while the set leaves nothing out, no step is due, and
+    /// the last commit that changed the set was under the gap ago (launch 1797609684: 9 commits a
+    /// frame of an uncapped set, about 5 ms each besides their changes).
+    #[test]
+    fn a_commit_of_entry_changes_waits_only_for_a_set_that_holds_everything() {
+        let (gap, ms) = (std::time::Duration::from_millis(500), std::time::Duration::from_millis);
+        assert!(commit_may_wait(0, false, Some(ms(100)), gap));
+        assert!(!commit_may_wait(0, false, Some(ms(500)), gap), "the gap has passed");
+        assert!(!commit_may_wait(0, false, None, gap), "never committed: the heap buffer goes in first");
+        assert!(!commit_may_wait(3, false, Some(ms(100)), gap), "a set still filling commits its steps");
+        assert!(!commit_may_wait(0, true, Some(ms(100)), gap), "a step is due");
+    }
+
+    /// While a commit waits, the passes name what was named since the last one (`each_outside`),
+    /// and an entry cleared and written again in between changes nothing at the next commit.
+    #[test]
+    fn what_waits_for_a_commit_is_named_by_the_passes_and_churn_in_between_cancels() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(64, true);
+        for index in 0..8 {
+            dense.set(index, Some(100 + index), || Rc::new(100 + index), None);
+        }
+        let r = dense.reconcile_within(SetLimit::NONE, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
+        dense.finish_commit();
+        assert_eq!((r.adds, r.outside), (8, 0));
+        let outside = |d: &Dense<Rc<usize>, Rc<usize>>| {
+            let mut keys = Vec::new();
+            d.each_outside(|key, _| keys.push(key));
+            keys.sort_unstable();
+            keys
+        };
+        assert!(outside(&dense).is_empty(), "the set holds everything");
+        // Between commits: entry 0 cleared and written again with its allocation, entry 9 new.
+        dense.set(0, None, || unreachable!(), None);
+        dense.set(0, Some(100), || Rc::new(100), None);
+        dense.set(9, Some(200), || Rc::new(200), None);
+        assert_eq!(outside(&dense), [200], "only the new allocation is named by the passes");
+        let (adds, removes) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let r = dense.reconcile_within(SetLimit::NONE, None, |r| **r as u64, |_| 0, |_| adds.set(adds.get() + 1), |_| removes.set(removes.get() + 1));
+        dense.finish_commit();
+        assert_eq!((adds.get(), removes.get(), r.outside), (1, 0, 0), "the churn of entry 0 cancelled");
+        assert!(outside(&dense).is_empty());
     }
 
     /// What a set leaves out, by the four kinds the caller tells (Metal's heaps: buffer or

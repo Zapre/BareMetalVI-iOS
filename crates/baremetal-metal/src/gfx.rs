@@ -278,6 +278,9 @@ pub struct Heap {
     /// When a commit left allocations out that may fit (its step, or room by Metal's count still
     /// to be read): the set is committed again [`STEP_GAP`] later (not at every pass).
     step_wait: Cell<Option<std::time::Instant>>,
+    /// When a commit last changed the set ([`Heap::publish_set`]): a commit of entry changes waits
+    /// [`COMMIT_GAP`] after it (`Metal::commit_heap`).
+    published_at: Cell<Option<std::time::Instant>>,
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
@@ -293,6 +296,20 @@ pub(crate) static HELD_LOW: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 /// The least time between two commits of a heap's set that add allocations its step left out.
 const STEP_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The least time between two commits of the entry changes of a heap's set that leaves nothing out
+/// by its limit. Each commit costs the kernel about 5 ms besides its adds and removes, under the
+/// title lock: launch 1797609684 (an uncapped set of 31,000 to 36,000 allocations) committed 9
+/// times a frame, 65 ms a frame at the median and 200 at p90. Until the next commit the passes
+/// name what was named since themselves (`Heap::with_slices`, a few dozen allocations), what the
+/// title let go stays in the set, and an entry cleared and written again in between changes
+/// nothing. Steps of a set still filling, and the commits that let memory go (`flush_heap`, a
+/// heap's full retired list), do not wait. The device tests commit at once, as they check a set
+/// right after its entries change; the rule is tested in `crate::dense`.
+#[cfg(not(test))]
+const COMMIT_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(test)]
+const COMMIT_GAP: std::time::Duration = std::time::Duration::ZERO;
 
 fn note_left_out(r: &crate::dense::Reconciled) {
     // Kinds: bit 0 a texture, bit 1 over title memory (`crate::memory_trace::allocation_kind`).
@@ -439,7 +456,10 @@ impl Heap {
                     if limit.step == 0 && r.outside != 0 {
                         HELD_LOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    self.outside.set((r.outside, r.outside_bytes));
+                    // What passes name depends on whether the set leaves anything out (`with_slices`).
+                    if self.outside.replace((r.outside, r.outside_bytes)).0 != r.outside {
+                        self.slices_dirty.set(true);
+                    }
                     note_left_out(&r);
                     waits = r.again;
                     (r.adds, r.removes)
@@ -500,6 +520,7 @@ impl Heap {
         let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
         crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
         self.set_commits.set(self.set_commits.get() + 1);
+        self.published_at.set(Some(std::time::Instant::now()));
     }
 
     /// Entries that name an allocation.
@@ -620,6 +641,23 @@ impl Heap {
 impl Heap {
     /// The allocations the heap names, split read-only and writable, for an unbounded pass.
     fn with_slices<R>(&self, f: impl FnOnce(&[RawRes], &[RawRes]) -> R) -> R {
+        // A set that leaves nothing out by its limit: only what was named since its last commit,
+        // which waits up to `COMMIT_GAP`. A texture without `ShaderWrite` is read-only, as its
+        // entries say in the look below, which goes over every entry (840,000 at world).
+        if let Some(dense) = self.dense.as_ref().filter(|_| self.set.is_some() && self.outside.get().0 == 0) {
+            if self.slices_dirty.replace(false) {
+                let mut slices = self.alloc_slices.borrow_mut();
+                let (ro, rw) = &mut *slices;
+                ro.clear();
+                rw.clear();
+                dense.borrow().each_outside(|_, r| {
+                    let ptr = NonNull::from(ProtocolObject::from_ref(&**r));
+                    if read_only_texture(r) { ro.push(ptr) } else { rw.push(ptr) }
+                });
+            }
+            let slices = self.alloc_slices.borrow();
+            return f(&slices.0, &slices.1);
+        }
         if self.slices_dirty.replace(false) {
             // An allocation is writable when any entry naming it is.
             let read_only = self.read_only.borrow();
@@ -645,6 +683,16 @@ impl Heap {
         }
         let slices = self.alloc_slices.borrow();
         f(&slices.0, &slices.1)
+    }
+}
+
+/// Whether `r` is a texture shaders cannot write (no `ShaderWrite` usage): passes name it read-only.
+fn read_only_texture(r: &Res) -> bool {
+    use objc2_foundation::NSObjectProtocol;
+    r.respondsToSelector(objc2::sel!(textureType)) && {
+        // SAFETY: `usage` of an MTLTexture (it answers `textureType`).
+        let usage: MTLTextureUsage = unsafe { objc2::msg_send![&**r, usage] };
+        !usage.contains(MTLTextureUsage::ShaderWrite)
     }
 }
 
@@ -1668,6 +1716,7 @@ impl Metal {
             limit: self.set_limit,
             outside: Cell::new((0, 0)),
             step_wait: Cell::new(None),
+            published_at: Cell::new(None),
             kept: Rc::downgrade(&self.kept_until_done),
         };
         heap.commit_set(self);
@@ -1764,7 +1813,13 @@ impl Metal {
     fn commit_heap(&self, heap: &Heap) {
         let Some(set) = &heap.set else { return };
         let step_due = heap.step_wait.get().is_some_and(|at| at.elapsed() >= STEP_GAP);
-        if heap.dirty.get() || step_due {
+        let waits = crate::dense::commit_may_wait(
+            heap.outside.get().0,
+            step_due,
+            heap.published_at.get().map(|at| at.elapsed()),
+            COMMIT_GAP,
+        );
+        if (heap.dirty.get() || step_due) && !waits {
             heap.commit_set(self);
             self.request(set);
             self.count(|c| {
@@ -1893,7 +1948,9 @@ impl Metal {
                         buf_stages,
                     );
                 }
+                let mut listed = 0usize;
                 rh.with_slices(|ro, rw| {
+                    listed = ro.len() + rw.len();
                     if !ro.is_empty() {
                         use_batch(ro, MTLResourceUsage::Read, plan.full_stages);
                     }
@@ -1914,8 +1971,8 @@ impl Metal {
                 if !overrides.is_empty() {
                     emit_scoped_ranges(rh, overrides, None, &mut use_batch);
                 }
-                // With a set, what it leaves out; without, the heap buffer and every allocation.
-                let named = if in_set { rh.outside.get().0 as u64 } else { 1 + allocs_len };
+                // With a set, what it does not hold; without, the heap buffer and every allocation.
+                let named = if in_set { listed as u64 } else { 1 + allocs_len };
                 self.count(|c| {
                     c.heap_resources += named;
                     c.heap_entries = c.heap_entries.max(refs_len);
