@@ -805,9 +805,10 @@ const FAST_ALL: u8 = 63;
 /// whether it is on. The locked path runs that switch's hook for each command of that work; the
 /// list-local path runs none. `BAREMETAL_TRACE_FLOW_SNAP` needs `BAREMETAL_TRACE_FLOW`'s capture,
 /// so it is that row. `BAREMETAL_UPSCALER=9`'s hooks only see FidelityFX's programs, which
-/// `list_local::try_dispatch` sends to the locked path alone (`metalfx::takes_lock`).
+/// `list_local::try_dispatch` sends to the locked path alone (`metalfx::takes_lock`), and
+/// `BAREMETAL_SKIP_PIPELINES` only a listed pipeline's commands (`skipped_pipeline`).
 pub(super) type FastOff = (&'static str, u8, fn() -> bool);
-pub(super) const FAST_RECORDING_OFF: [FastOff; 16] = [
+pub(super) const FAST_RECORDING_OFF: [FastOff; 15] = [
     ("BAREMETAL_LIST_LOCAL=0 or BAREMETAL_LIST_BINDS_LOCAL=0", FAST_ALL, || !super::list_local::enabled()),
     // `pass_note` reads the title's textures for each command.
     ("BAREMETAL_TRACE_PASSES (its window)", FAST_ALL, pass_on),
@@ -817,8 +818,6 @@ pub(super) const FAST_RECORDING_OFF: [FastOff; 16] = [
     ("BAREMETAL_TRACE_TARGETS", FAST_ALL, tracing_targets),
     // `trace_root_memory` (every draw) and `trace_compute_root` read the host's pools.
     ("BAREMETAL_TRACE_ROOT_MEMORY", FAST_ALL, || !root_trace_hashes().is_empty()),
-    // Changes the picture: drops dispatches. Kept everywhere (not narrowed) to be safe.
-    ("BAREMETAL_SKIP_PIPELINES", FAST_ALL, has_skipped_pipelines),
     // Changes the picture: drops draws. Kept everywhere (not narrowed) to be safe.
     ("BAREMETAL_SKIP_DRAWS", FAST_ALL, || skipping().is_some()),
     // `rec_trace::note` copies records under TITLE.
@@ -865,8 +864,9 @@ fn each_switch_sends_only_its_work_through_the_locked_path() {
     assert!(only("BAREMETAL_TRACE_DISPATCH_FLAGS", FAST_ALL & !FAST_INDIRECT_DISPATCH).is_empty());
     assert!(only("BAREMETAL_TRACE_RECORD_WRITERS", FAST_DRAW | FAST_THREADS | FAST_MESH | FAST_INDIRECT_DRAW).is_empty());
     assert!(only("BAREMETAL_TRACE_RECTS", FAST_DISPATCH | FAST_THREADS | FAST_MESH | FAST_INDIRECT_DISPATCH).is_empty());
-    // Removed: MetalFX sends only FidelityFX's programs through the locked path.
-    assert!(FAST_RECORDING_OFF.iter().all(|c| !c.0.contains("UPSCALER")));
+    // Removed: MetalFX sends only FidelityFX's programs through the locked path, and a skipped
+    // pipeline's commands go there from the list-local paths (`list_local::skipped_here`).
+    assert!(FAST_RECORDING_OFF.iter().all(|c| !c.0.contains("UPSCALER") && !c.0.contains("SKIP_PIPELINES")));
     assert!(fast_recording_off(&FAST_RECORDING_OFF, FAST_ALL, |_| false).is_empty());
 }
 
@@ -4560,7 +4560,7 @@ fn with_compute_dispatch(
             }
             return None;
         }
-        if has_skipped_pipelines() && skipped_dispatch(t, l, how) {
+        if !skipped_pipeline_hashes().is_empty() && skipped_dispatch(t, l, how) {
             return None;
         }
         let lookup_started = (how == How::Indirect && lock_traced()).then(std::time::Instant::now);
@@ -5947,18 +5947,13 @@ fn skipped_pipeline_hashes() -> &'static [String] {
     })
 }
 
-fn has_skipped_pipelines() -> bool {
-    !skipped_pipeline_hashes().is_empty()
-}
-
 /// `BAREMETAL_SKIP_PIPELINES=<hash>[,<hash>...]` (debugging): whether title pipeline `pipeline`
 /// has a shader of one of the listed 16-digit hashes, so that its draws and dispatches are
-/// dropped (to see which work makes a fault in the picture). Read once; off when unset.
-fn skipped_pipeline(pipeline: usize) -> bool {
+/// dropped (to see which work makes a fault in the picture). Read once; off when unset. The
+/// list-local paths send such a pipeline's commands here, to the locked paths that drop them.
+pub(super) fn skipped_pipeline(pipeline: usize) -> bool {
     let hashes = skipped_pipeline_hashes();
-    !hashes.is_empty()
-        && crate::pipeline::native_stages(pipeline as This)
-            .is_some_and(|(stages, _)| stages.iter().any(|(_, sh)| hashes.contains(&sh.hash)))
+    !hashes.is_empty() && crate::pipeline::has_shader_of(pipeline as This, hashes)
 }
 
 /// A dispatch of a pipeline `BAREMETAL_SKIP_PIPELINES` lists: counted as dropped and noted in the

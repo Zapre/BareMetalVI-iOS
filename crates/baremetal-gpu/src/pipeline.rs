@@ -748,6 +748,13 @@ pub(crate) fn native_stages(
     Some((stages, p.graphics.as_deref().cloned()))
 }
 
+/// Whether pipeline `this` has a shader of one of `hashes` (`BAREMETAL_SKIP_PIPELINES`): asked
+/// for each command a list records, so it looks the stages up in place.
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) fn has_shader_of(this: This, hashes: &[String]) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
+}
+
 /// The owned stages of a described mesh pipeline whose linked result still needs preparation.
 #[cfg(target_vendor = "apple")]
 pub(crate) fn cold_mesh_stages(this: This) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
@@ -1798,6 +1805,11 @@ mod tests {
             &pipeline(q).shaders[1]
         ));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+        // A pipeline has a shader of a skipped hash when either stage has it; none for others.
+        let pixel = pipeline(p).shaders[1].hash.clone();
+        assert!(has_shader_of(p, &["0000000000000000".to_owned(), pixel]));
+        assert!(!has_shader_of(p, &["0000000000000000".to_owned()]));
+        assert!(!has_shader_of(std::ptr::null(), &[pipeline(p).shaders[0].hash.clone()]));
     }
 
     /// The stream layout the title builds (title+0x86f090): root

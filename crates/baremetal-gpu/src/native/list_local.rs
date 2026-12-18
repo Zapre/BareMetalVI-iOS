@@ -66,6 +66,13 @@ fn fast_allowed(work: u8) -> bool {
 
 const _: () = assert!(glue::FAST_RECORDING_OFF.len() <= 16, "one bit per switch");
 
+/// `BAREMETAL_SKIP_PIPELINES`: a command of a pipeline it lists goes to the locked path, which
+/// drops and counts it; the other pipelines' commands stay list-local. Before, one listed hash
+/// sent every draw and dispatch through the title lock (a phone's world frame, ~10,000 takes).
+fn skipped_here(l: &MetalList) -> bool {
+    glue::skipped_pipeline(l.pipeline)
+}
+
 /// The names of the switches in `on` (bits of `glue::FAST_RECORDING_OFF`) if they are not those
 /// last seen in `last`.
 fn locked_switches_change(last: &AtomicU16, on: u16) -> Option<Vec<&'static str>> {
@@ -1462,6 +1469,9 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if skipped_here(l) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -1521,6 +1531,9 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if skipped_here(l) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -1584,6 +1597,9 @@ pub(super) fn try_dispatch_mesh(
     }
     let records = u64::from(n);
     glue::with_plain_list_inner(this, |l| {
+        if skipped_here(l) {
+            return false;
+        }
         if !l.targets_ready {
             for _ in 0..n {
                 glue::refuse_mesh(MeshRefusal::NoPipeline, record.is_some());
@@ -1665,6 +1681,9 @@ enum FastGraphics {
 }
 
 fn resolve_fast_graphics(l: &mut MetalList, one: bool, records: u32) -> FastGraphics {
+    if skipped_here(l) {
+        return FastGraphics::Miss;
+    }
     if !l.targets_ready {
         glue::dropped("a draw of a pass whose render targets the host cannot make");
         return FastGraphics::Dropped;
@@ -1884,6 +1903,9 @@ pub(super) fn try_indirect_dispatch(
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if skipped_here(l) {
+            return false;
+        }
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
         }
@@ -2113,7 +2135,7 @@ mod tests {
     fn a_new_set_of_locked_switches_is_logged_once() {
         let (last, name) = (AtomicU16::new(0), |i: usize| glue::FAST_RECORDING_OFF[i].0);
         assert_eq!(locked_switches_change(&last, 0), None);
-        let at = |part| (0..16).find(|&i| name(i).contains(part)).unwrap();
+        let at = |part| (0..glue::FAST_RECORDING_OFF.len()).find(|&i| name(i).contains(part)).unwrap();
         let (p, a) = (at("TRACE_PASSES"), at("AMBIENT (without"));
         let (passes, ambient) = (1 << p, 1 << a);
         assert_eq!(locked_switches_change(&last, ambient), Some(vec![name(a)]));
