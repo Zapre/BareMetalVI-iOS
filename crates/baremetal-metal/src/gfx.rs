@@ -2168,6 +2168,17 @@ impl ResourceBackend for Metal {
         self.create_heap_as(kind, count, baremetal_core::switch_on!(baremetal_core::switches::DENSE_ENTRIES))
     }
 
+    /// What `encode_render` sizes a pass by: the texture's size and samples, and the slices it
+    /// renders to (`baremetal_backend::clear_fold` folds a clear only into a pass of the same).
+    fn target_extent(&self, t: &Texture) -> Option<baremetal_backend::clear_fold::TargetExtent> {
+        Some(baremetal_backend::clear_fold::TargetExtent {
+            width: t.tex.width(),
+            height: t.tex.height(),
+            layers: t.target_layers,
+            samples: t.tex.sampleCount(),
+        })
+    }
+
     fn heap_address(&self, heap: &Heap, index: usize) -> u64 {
         heap.buf().gpuAddress() + (index * ENTRY) as u64
     }

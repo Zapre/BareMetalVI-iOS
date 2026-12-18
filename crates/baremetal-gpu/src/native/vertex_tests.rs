@@ -29,6 +29,42 @@ fn a_draw_with_only_vertex_slot_two_submits_its_buffer() {
     assert_eq!(*host.backend.draws.borrow(), [vec![(2, 0x40000, 0x40100)]]);
 }
 
+/// A clear of a render target, then a draw into it: when the backend tells target extents, it is
+/// given one pass that clears and draws (`baremetal_backend::clear_fold`); when it cannot, the
+/// clear's pass and the draw's, as before. A refused submission still fails.
+#[test]
+fn a_clear_before_a_draw_into_its_target_goes_into_the_draws_pass() {
+    let host = NativeHost::new(Capture::default());
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x40000,
+        len: 0x4000,
+        memory_entry: None,
+    };
+    host.memory().mapped(0x80000, pool.len, &pool, 0);
+    let target = Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4));
+    let mut list = NativeList::default();
+    list.clear_render_target(&target, [0.25, 0.5, 0.75, 1.0]);
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_render_targets(std::slice::from_ref(&target), None);
+    list.set_vertex_buffer(2, 0x80100);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    let clear = Some([0.25, 0.5, 0.75, 1.0]);
+
+    host.backend.fold.set(true);
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(*host.backend.render_passes.borrow(), [(vec![clear], 1)], "one pass clears and draws");
+
+    host.backend.render_passes.borrow_mut().clear();
+    host.backend.fold.set(false);
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(*host.backend.render_passes.borrow(), [(vec![clear], 0), (vec![None], 1)], "no extents: as before");
+
+    host.backend.fold.set(true);
+    *host.backend.refuse.borrow_mut() = Some((true, vec![0]));
+    assert!(host.execute(&(), &[&list], &[], &[]).is_err(), "the folded pass refused");
+}
+
 #[derive(Default)]
 pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
@@ -42,7 +78,14 @@ pub(super) struct Capture {
     // When set, `submit_passes` fails with it: (whether the command buffer committed, the pass
     // indices dropped from it).
     pub(super) refuse: std::cell::RefCell<Option<(bool, Vec<usize>)>>,
+    /// Whether `target_extent` tells extents (so the host folds clear-only passes), and each
+    /// render pass given: its colour targets' clears and its draw count.
+    fold: std::cell::Cell<bool>,
+    render_passes: RefCell<Vec<RenderSeen>>,
 }
+
+/// A render pass as `Capture` was given it: its colour targets' clears and its draw count.
+type RenderSeen = (Vec<Option<[f64; 4]>>, usize);
 
 pub(super) enum CapturedDescriptor {
     Buffer(usize, usize, u32),
@@ -85,6 +128,9 @@ impl GraphicsBackend for Capture {
                 }
                 Pass::Render(render) => {
                     self.render_barriers.borrow_mut().push(render.barrier_before);
+                    self.render_passes
+                        .borrow_mut()
+                        .push((render.color.iter().map(|c| c.clear).collect(), render.draws.len()));
                     for draw in &render.draws {
                         self.draws.borrow_mut().push(
                             draw.vertex_buffers
@@ -157,6 +203,10 @@ impl ResourceBackend for Capture {
 
     fn create_heap(&self, _: HeapKind, count: usize) -> Result<Self::Heap, String> {
         Ok(RefCell::new(vec![None; count]))
+    }
+    fn target_extent(&self, t: &TextureDesc) -> Option<baremetal_backend::clear_fold::TargetExtent> {
+        let extent = baremetal_backend::clear_fold::TargetExtent { width: t.width, height: t.height, layers: 1, samples: 1 };
+        self.fold.get().then_some(extent)
     }
     fn heap_address(&self, _: &Self::Heap, index: usize) -> u64 {
         (index * 32) as u64

@@ -7812,6 +7812,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
+        // A clear-only render pass goes into the render pass after it where the picture cannot
+        // change; refused passes are mapped back to these before `after_submit` reads them.
+        let (passes, folded) = baremetal_backend::clear_fold::fold_clear_passes(passes, |t| self.backend.target_extent(t));
         #[cfg(target_vendor = "apple")]
         drop(build);
         #[cfg(target_vendor = "apple")]
@@ -7842,6 +7845,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let prep = total.checked_sub(submit).unwrap_or_default();
             tracing::info!("{}", submit_timing_line(lists.len(), cmds.len(), prep, submit));
         }
+        let submitted = submitted.map_err(|mut f| {
+            f.refused = folded.refused(&f.refused);
+            f
+        });
         self.after_submit(after, &submitted);
         submitted.map_err(|e| e.to_string())
     }
