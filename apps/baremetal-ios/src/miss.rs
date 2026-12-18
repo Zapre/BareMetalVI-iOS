@@ -128,6 +128,25 @@ fn is_away() -> bool {
     AWAY.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// How long connection attempts have found no PC, if they find none now.
+fn away_for() -> Option<Duration> {
+    AWAY.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|since| since.elapsed())
+}
+
+/// Why a shader library is not asked for, when the PC has been away for [`AWAY_LIMIT`] or more:
+/// offline, a pipeline is refused at once instead of waiting through the backend's tries for a
+/// PC that is not there (a run started offline, or the link lost for good). The backend asks for
+/// that key no more in this run; keys first met after the PC answers again are asked as before.
+fn offline_refusal(away: Option<Duration>) -> Option<String> {
+    let away = away.filter(|a| *a >= AWAY_LIMIT)?;
+    Some(format!(
+        "the PC has not answered for {} s: refused at once while offline",
+        away.as_secs()
+    ))
+}
+
 /// What the keep-warm thread does in a round.
 #[derive(Debug, PartialEq)]
 enum Keep {
@@ -695,6 +714,9 @@ impl Fetcher {
             RangeError::Refused(e) => ConvertError::Refused(e),
             RangeError::Link(e) => ConvertError::Unreached(e),
         };
+        if let Some(why) = offline_refusal(away_for()) {
+            return Err(ConvertError::Refused(why));
+        }
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ConvertError::Refused(
                 "the key is not 64 hex digits".to_owned(),
@@ -881,10 +903,12 @@ impl Fetcher {
 }
 
 /// Makes the link to the PC the packed-data reader's miss source and the Metal backend's source
-/// of shader libraries, if the PC answers now. Called before the title starts. Without a PC both
-/// are left as they are: a read the pack lacks fails, a shader without a library is refused.
-/// With it, a read whose fetch fails for the link does not fail: the reader asks again until it
-/// arrives (`gpk`: only `NotFound` from [`Fetcher::fetch`] fails a read).
+/// of shader libraries. Called before the title starts. A read whose fetch fails for the link does
+/// not fail: the reader asks again until it arrives (`gpk`: only `NotFound` from
+/// [`Fetcher::fetch`] fails a read). A PC that does not answer now is taken as away from the start
+/// (since 2026-12-19; before, no source was made and such a read failed): a read the pack lacks
+/// waits for it (switching Tailscale on brings it), and a shader library the cache lacks is
+/// refused at once ([`offline_refusal`]). Only a build without a link key has no source.
 #[cfg(target_os = "ios")]
 pub fn register() {
     use baremetal_hle::modules::gpk;
@@ -906,12 +930,12 @@ pub fn register() {
     };
     link.set_io_timeout(Duration::from_secs(5));
     let started = Instant::now();
-    if let Err(e) = link.keep_warm() {
-        crate::logln!(
-            "miss source: none, the PC is not reachable ({e}): a read the pack lacks fails"
-        );
-        SOURCE.store(1, Ordering::Relaxed);
-        return;
+    let offline = link.keep_warm().err();
+    if offline.is_some() {
+        let since = Instant::now()
+            .checked_sub(AWAY_LIMIT)
+            .unwrap_or_else(Instant::now);
+        *AWAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(since);
     }
     let answer = started.elapsed().as_millis();
     let connections = std::env::var("BAREMETAL_MISS_CONNECTIONS")
@@ -928,11 +952,17 @@ pub fn register() {
         Fetcher::new(link, connections, Box::new(|line| crate::logln!("{line}")))
             .with_hard_limit(hard),
     );
-    let open = fetcher.warm(fetcher.warm_count());
-    crate::logln!(
-        "miss source: the PC answers ({answer} ms); a read the pack lacks and a shader library the cache lacks are fetched from it ({open} connections open, {} at most)",
-        connections.clamp(1, 64)
-    );
+    if let Some(e) = &offline {
+        crate::logln!(
+            "miss source: OFFLINE, the PC is not reachable ({e}): a read the pack lacks WAITS for the PC (the log names its archive; switch Tailscale on to bring it), and a shader library the cache lacks is refused at once"
+        );
+    } else {
+        let open = fetcher.warm(fetcher.warm_count());
+        crate::logln!(
+            "miss source: the PC answers ({answer} ms); a read the pack lacks and a shader library the cache lacks are fetched from it ({open} connections open, {} at most)",
+            connections.clamp(1, 64)
+        );
+    }
     let keeper = Arc::clone(&fetcher);
     let spawned = std::thread::Builder::new()
         .name("miss-keep-warm".to_owned())
@@ -1190,6 +1220,17 @@ mod tests {
             Box::new(move |line| sink.lock().unwrap().push(line.to_owned())),
         );
         (fetcher, lines)
+    }
+
+    #[test]
+    fn offline_a_shader_library_is_refused_at_once_after_the_away_limit() {
+        assert_eq!(offline_refusal(None), None);
+        assert_eq!(
+            offline_refusal(Some(AWAY_LIMIT - Duration::from_millis(1))),
+            None
+        );
+        let why = offline_refusal(Some(AWAY_LIMIT + Duration::from_secs(2))).unwrap();
+        assert!(why.contains("12 s") && why.contains("offline"), "{why}");
     }
 
     #[test]
