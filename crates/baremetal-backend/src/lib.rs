@@ -4,6 +4,9 @@
 pub mod backend;
 #[cfg(test)]
 mod backend_tests;
+pub mod clear_fold;
+#[cfg(test)]
+mod clear_fold_tests;
 pub mod dxil;
 pub mod guest_descriptor;
 pub mod resources;

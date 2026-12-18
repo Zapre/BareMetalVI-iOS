@@ -326,6 +326,12 @@ pub trait ResourceBackend: ComputeBackend {
     type Sampler;
 
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Self::Heap, String>;
+    /// `tex` as a render target: its size, slices and samples, if the backend can tell
+    /// ([`crate::clear_fold`]). The default cannot, and the host folds no clear into a pass.
+    fn target_extent(&self, tex: &Self::Texture) -> Option<crate::clear_fold::TargetExtent> {
+        let _ = tex;
+        None
+    }
     /// The GPU address of entry `index`: what a root descriptor table holds.
     fn heap_address(&self, heap: &Self::Heap, index: usize) -> u64;
     /// A raw buffer SRV or UAV over `size` bytes at `title` inside `buffer`.
