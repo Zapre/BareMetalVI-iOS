@@ -258,7 +258,7 @@ the PC over the miss source's connections, and the PC answers with its cache fil
 - PC: `--convert-cache DIR --prebake EXE --converter DLL` (`serve.cmd` has them). `POST
   /v1/convert?key=<64 hex>` carries the miss (record text and DXIL). If `DIR\<key>` exists it is
   the answer; otherwise the server writes `DIR\missing\<key>.txt` and `.dxil` and runs `EXE --misses
-  DIR --only <key> --converter DLL`: no shell, one run at a time, nothing of the request on the
+  DIR --only <key> --converter DLL`: no shell, up to 4 runs side by side (each of a different key; a key asked for twice at once is converted once), nothing of the request on the
   command line but the checked key. Each request is a line of `<uploads>\convert-requests.log`.
   `--exclude-dir missing` keeps the misses out of what a sync fetches; the converted library is in
   the served folder, so a later sync carries it too.

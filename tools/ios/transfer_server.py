@@ -60,7 +60,7 @@ the phone meets a shader whose Metal library is not in its cache; the app sends 
 body: 4-byte little-endian length, the miss record's text of that length, then the DXIL). If DIR\<key>
 exists it is the answer. Otherwise the server writes DIR\missing\<key>.txt and <key>.dxil, runs
 `EXE --misses DIR --only <key> --converter DLL` (no shell; nothing of the request but the checked key is
-on the command line; one run at a time) and answers with DIR\<key>. The answer's first byte says which:
+on the command line; up to 4 runs side by side, each of a different key, a key converted once) and answers with DIR\<key>. The answer's first byte says which:
 0, then the file's size (8 bytes, little-endian) and its first 64 KiB at most (the app fetches the rest
 with /v1/converted, several pieces at once); 1, then the reason, when EXE says it cannot convert this
 one (exit code 3: the last line it wrote). Anything else (another exit code, no output file, 60 s
@@ -254,9 +254,18 @@ class Originals:
 class Converter:
     """Shader libraries converted for the phone on request (see --convert-cache)."""
 
+    # Conversions run side by side, each of a different key: the phone meets new shaders in bursts
+    # (13-16 a minute in boot 1797609684), and one at a time made it wait 164 s for 21.6 s of
+    # converting. Each run touches only its own record and writes its library atomically.
+    PARALLEL = 4
+
     def __init__(self, cache: Path, prebake: Path, dll: Path, log: Path):
         self.cache, self.prebake, self.dll, self.log_path = cache.resolve(), prebake, dll, log
-        self.lock, self.log_lock, self.count = threading.Lock(), threading.Lock(), 0
+        self.log_lock, self.count = threading.Lock(), 0
+        self.slots = threading.BoundedSemaphore(self.PARALLEL)
+        # One lock per key being converted: a second request for the same key waits for the first
+        # and then finds its library, so a key is converted once.
+        self.keys_lock, self.keys = threading.Lock(), {}
 
     def library(self, key: str):
         """The converted library of `key`, or None. `key` is checked by the caller."""
@@ -265,35 +274,49 @@ class Converter:
 
     def convert(self, key: str, record: bytes, dxil: bytes):
         """(0, path): the library is there; (1, text): it cannot be converted; (2, text): a fault here."""
-        with self.lock:
-            out = self.library(key)
-            if out is not None:
-                return 0, out, "already there"
-            started = time.monotonic()
-            missing = self.cache / "missing"
-            try:
-                missing.mkdir(exist_ok=True)
-                for ext, data in ((".txt", record), (".dxil", dxil)):
-                    part = missing / f"{key}{ext}.part"
-                    part.write_bytes(data)
-                    os.replace(part, missing / f"{key}{ext}")
-                done = subprocess.run(
-                    [str(self.prebake), "--misses", str(self.cache), "--only", key, "--converter", str(self.dll)],
-                    capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
-            except (OSError, subprocess.TimeoutExpired) as e:
-                return 2, None, f"{type(e).__name__}: {e}"
-            # The verdict is the last line the converter prints ("refused: <why>"); its stderr only if
-            # it printed nothing.
-            said = [line.strip() for line in done.stdout.splitlines() if line.strip()] \
-                or [line.strip() for line in done.stderr.splitlines() if line.strip()]
-            last = said[-1][:400] if said else ""
-            out = self.library(key)
-            if done.returncode == 0 and out is not None:
-                return 0, out, f"converted in {time.monotonic() - started:.2f} s"
-            if done.returncode == 3:
-                return 1, None, last or "the converter gave no reason"
-            return 2, None, f"exit code {done.returncode}" + (", no output file" if done.returncode == 0 else "") + f": {last}"
+        with self.keys_lock:
+            entry = self.keys.setdefault(key, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                out = self.library(key)
+                if out is not None:
+                    return 0, out, "already there"
+                with self.slots:
+                    return self._convert(key, record, dxil)
+        finally:
+            with self.keys_lock:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self.keys[key]
+
+    def _convert(self, key: str, record: bytes, dxil: bytes):
+        """`convert` for a key no other request is converting, with a slot held."""
+        started = time.monotonic()
+        missing = self.cache / "missing"
+        try:
+            missing.mkdir(exist_ok=True)
+            for ext, data in ((".txt", record), (".dxil", dxil)):
+                part = missing / f"{key}{ext}.part"
+                part.write_bytes(data)
+                os.replace(part, missing / f"{key}{ext}")
+            done = subprocess.run(
+                [str(self.prebake), "--misses", str(self.cache), "--only", key, "--converter", str(self.dll)],
+                capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 2, None, f"{type(e).__name__}: {e}"
+        # The verdict is the last line the converter prints ("refused: <why>"); its stderr only if
+        # it printed nothing.
+        said = [line.strip() for line in done.stdout.splitlines() if line.strip()] \
+            or [line.strip() for line in done.stderr.splitlines() if line.strip()]
+        last = said[-1][:400] if said else ""
+        out = self.library(key)
+        if done.returncode == 0 and out is not None:
+            return 0, out, f"converted in {time.monotonic() - started:.2f} s"
+        if done.returncode == 3:
+            return 1, None, last or "the converter gave no reason"
+        return 2, None, f"exit code {done.returncode}" + (", no output file" if done.returncode == 0 else "") + f": {last}"
 
     def note(self, client: str, key: str, outcome: str):
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {client} {key} {outcome}\n"
