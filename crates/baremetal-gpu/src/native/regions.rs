@@ -353,6 +353,8 @@ impl Regions {
 
     /// Where the first run of pool `pool` that starts after byte `at` starts: the pages from
     /// `at` up to there are in no run unless the one [`Self::find`] gives for `at` holds them.
+    /// The reference [`ByPage::next_start`] is tested against; the host asks [`Self::by_page`].
+    #[cfg(test)]
     pub fn next_start(&self, pool: usize, at: u64) -> Option<u64> {
         let p = self.pools.get(&pool)?;
         p.main.get(p.main.partition_point(|r| r.0 <= at)).map(|r| r.0)
