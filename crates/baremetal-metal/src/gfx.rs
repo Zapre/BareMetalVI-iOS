@@ -21,6 +21,7 @@ pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 mod compute_hazards;
 pub(crate) mod guest;
+mod prepare;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -2886,11 +2887,9 @@ impl GraphicsBackend for Metal {
         }
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
-        let guest = self.guest.pending.take();
-        self.let_go_of_done();
-        self.log_gate_stats();
+        // What the host's mirrors share with this submission, taken before any pass is encoded.
+        let prepare::Prepared { guest } = self.prepare_submission(work);
         if self.trace_fails {
-            report_in_flight();
             self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
         }
