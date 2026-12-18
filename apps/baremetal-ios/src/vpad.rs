@@ -1,7 +1,7 @@
 //! The on-screen controller: Apple's `GCVirtualController` (GameController, iOS 15 or later) in
-//! the Xbox layout, two sticks, A/B/X/Y, both shoulders and both triggers. Its buttons and
-//! sticks are held for as long as a finger is on them, which the title sees whenever it reads the
-//! pad; the old key buttons only press for a moment.
+//! the Xbox layout: the left stick, LB and LT on the left; the right stick and A/B/X/Y on the right.
+//! Its buttons and sticks are held for as long as a finger is on them, which the title sees whenever
+//! it reads the pad; the old key buttons only press for a moment.
 //!
 //! Connected, it is a `GCController` with an extended gamepad like a Bluetooth one, so `pad` reads
 //! it with no change to the input path: `GCController.current` is the controller used last, so a
@@ -30,8 +30,10 @@ static MISSING: AtomicBool = AtomicBool::new(false);
 
 /// The elements, by the names of GameController's `GCInput...` constants: only those Apple lists for
 /// a virtual controller's configuration. An element it does not take (Menu did, in build 1653) raises
-/// an Objective-C exception, which aborts the app when it reaches Rust.
-const ELEMENTS: [&std::ffi::CStr; 10] = [
+/// an Objective-C exception, which aborts the app when it reaches Rust. Apple's layout takes, per
+/// side, one stick and at most four buttons (WWDC21 10081): with RB and RT too, the right side had six,
+/// and on build 1711 the stick that could be found turned the camera. RB and RT are left out for now.
+const ELEMENTS: [&std::ffi::CStr; 8] = [
     c"GCInputLeftThumbstick",
     c"GCInputRightThumbstick",
     c"GCInputButtonA",
@@ -39,9 +41,7 @@ const ELEMENTS: [&std::ffi::CStr; 10] = [
     c"GCInputButtonX",
     c"GCInputButtonY",
     c"GCInputLeftShoulder",
-    c"GCInputRightShoulder",
     c"GCInputLeftTrigger",
-    c"GCInputRightTrigger",
 ];
 
 /// `Documents/vpad-pending`: made before the controller is made or connected and removed once that

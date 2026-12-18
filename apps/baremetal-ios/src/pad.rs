@@ -186,7 +186,57 @@ extern "C-unwind" fn pad_tick(_this: &AnyObject, _cmd: Sel, _timer: *mut AnyObje
             return;
         }
         let gamepad: *mut AnyObject = msg_send![controller, extendedGamepad];
-        gameinput::set_live_pad(snapshot_of(gamepad));
+        let snapshot = snapshot_of(gamepad);
+        note_input(&snapshot);
+        gameinput::set_live_pad(snapshot);
+    }
+}
+
+/// Says in the log which sticks and buttons the controller reports, when that changes: at most once
+/// a second and 300 times a launch. It shows which stick a touch on the on-screen controller moves.
+fn note_input(s: &ControllerSnapshot) {
+    static LAST: std::sync::Mutex<(String, Option<std::time::Instant>, u32)> =
+        std::sync::Mutex::new((String::new(), None, 0));
+    let stick = |name: &str, x: f32, y: f32| {
+        if x.hypot(y) > 0.3 {
+            format!("{name} stick ({x:+.1},{y:+.1})")
+        } else {
+            String::new()
+        }
+    };
+    let mut parts = vec![stick("left", s.left_x, s.left_y), stick("right", s.right_x, s.right_y)];
+    for (on, name) in [
+        (s.a, "A"),
+        (s.b, "B"),
+        (s.x, "X"),
+        (s.y, "Y"),
+        (s.left_shoulder, "LB"),
+        (s.right_shoulder, "RB"),
+        (s.left_trigger > 0.3, "LT"),
+        (s.right_trigger > 0.3, "RT"),
+        (s.up || s.down || s.left || s.right, "d-pad"),
+        (s.menu, "Menu"),
+    ] {
+        if on {
+            parts.push(name.to_string());
+        }
+    }
+    parts.retain(|p| !p.is_empty());
+    // Which sticks and buttons, without the stick values: a held stick logs once, not every tick.
+    let shape: String = parts.iter().map(|p| p.split(" (").next().unwrap_or(p)).collect::<Vec<_>>().join(",");
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    if shape == last.0 || last.2 >= 300 || last.1.is_some_and(|t| now.duration_since(t).as_secs() < 1) {
+        return;
+    }
+    *last = (shape, Some(now), last.2 + 1);
+    drop(last);
+    if parts.is_empty() {
+        logln!("pad input: nothing held");
+    } else {
+        logln!("pad input: {}", parts.join(", "));
     }
 }
 
