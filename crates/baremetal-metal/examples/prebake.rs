@@ -31,7 +31,8 @@
 //! (`support/pairs.rs`), and with `--match <file>` says which of them has that file's DXIL.
 //! With `--mesh` it takes the log's mesh pipelines instead: each mesh program linked to its pixel
 //! program and fitted, as the native host translates them (a phone never asks for a mesh program
-//! translated alone).
+//! translated alone). `--dual` with `--pairs`: each pipeline's pixel program is also converted for
+//! dual-source blending (give it the pipelines whose blend state reads a second source).
 //! Prints counts and refusal messages only.
 //!
 //! The containers, the translations and the cache are game data: keep them outside the repo.
@@ -365,9 +366,15 @@ mod run {
                         println!("  {name} is the {what} of vertex {vertex} pixel {pixel}");
                     }
                     let layout = prebuilt::layout_of(&shader);
-                    match convert(&msc, &shader.dxil, layout.as_ref(), shader.stage == HwStage::Ms, false) {
-                        Ok(_) => made += 1,
-                        Err(e) => *failed.entry(format!("{what}: {}", reason(&e))).or_default() += 1,
+                    // With `--dual`, a pipeline's pixel program for dual-source blending too: the
+                    // linked pixel program of a mesh pipeline is no plain translation, so the
+                    // corpus's `--dual` never made it.
+                    let forms: &[bool] = if dual && shader.stage == HwStage::Ps { &[false, true] } else { &[false] };
+                    for &dual_source in forms {
+                        match convert(&msc, &shader.dxil, layout.as_ref(), shader.stage == HwStage::Ms, dual_source) {
+                            Ok(_) => made += 1,
+                            Err(e) => *failed.entry(format!("{what}{}: {}", if dual_source { " dual-source" } else { "" }, reason(&e))).or_default() += 1,
+                        }
                     }
                 }
             }
