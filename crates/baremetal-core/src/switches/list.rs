@@ -527,7 +527,7 @@ super::switches! {
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "Runs submissions, queue signals and waits, and presents on a \"baremetal submit\" thread behind a bounded queue (macOS)";
+        "Submissions, queue signals and waits, presents on a \"baremetal submit\" thread; fold: a Signal joins the work's buffer";
     SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,

@@ -105,6 +105,8 @@ pub(crate) struct Pumped {
     /// Heads that had been held and went on in this pump: their queue, what held them and for
     /// how long (from when they were first found held).
     pub(crate) released: Vec<(usize, HoldKind, Duration)>,
+    /// Signals that went in the command buffer of the piece before them ([`World::fold`]).
+    pub(crate) folded: u32,
 }
 
 /// A queue head held at least as long as a limit ([`Held::break_held_longer_than`]).
@@ -155,6 +157,10 @@ impl<S> Held<S> {
     }
 }
 
+/// Runs a piece ([`World::run`]): the queue, its segments, the Signals right behind it (token,
+/// value); gives how many of those it took.
+pub(crate) type Run<'a, S> = &'a mut dyn FnMut(usize, Vec<S>, &[(usize, u64)]) -> usize;
+
 /// What the pump needs from the outside world.
 pub(crate) struct World<'a, S> {
     /// A memory value (address, bytes).
@@ -162,10 +168,15 @@ pub(crate) struct World<'a, S> {
     /// A fence's value.
     pub(crate) fence: &'a dyn Fn(usize) -> u64,
     /// Runs a piece (a queue, its segments in order) to completion, the
-    /// bottom-of-pipe writes included.
-    pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>),
+    /// bottom-of-pipe writes included. With [`Self::fold`], it is also given the Signals right
+    /// behind the piece on its queue (token, value) and returns how many of the first of them
+    /// went in the piece's command buffer, signalled at its end; the rest go to [`Self::signal`].
+    pub(crate) run: Run<'a, S>,
     /// Attempts a signal or ordered action; false leaves it at the FIFO head for retry.
     pub(crate) signal: &'a mut dyn FnMut(usize, u64) -> bool,
+    /// Whether a piece takes the Signals behind it (`BAREMETAL_SUBMIT_THREAD=fold`): one command
+    /// buffer instead of one more for each Signal, which signals at the same point either way.
+    pub(crate) fold: bool,
 }
 
 impl<S> Held<S> {
@@ -187,6 +198,26 @@ impl<S> Held<S> {
             for (queue, items) in &mut self.queues {
                 let mut piece = Vec::new();
                 loop {
+                    if w.fold && !piece.is_empty() && matches!(items.front(), Some((Item::Signal(..), ..))) {
+                        let follow: Vec<(usize, u64)> = items
+                            .iter()
+                            .map_while(|(item, ..)| match item {
+                                Item::Signal(token, value) => Some((*token, *value)),
+                                _ => None,
+                            })
+                            .collect();
+                        let taken = (w.run)(*queue, std::mem::take(&mut piece), &follow).min(follow.len());
+                        done.pieces += 1;
+                        for &(token, _) in &follow[..taken] {
+                            if let Some((_, _, Some(at))) = items.pop_front() {
+                                done.released.push((*queue, HoldKind::Action { token }, at.elapsed()));
+                            }
+                        }
+                        done.folded += taken as u32;
+                        moved |= taken > 0;
+                        // What the piece did not take is signalled on its own below.
+                        continue;
+                    }
                     let ready = match items.front_mut() {
                         None => false,
                         Some((Item::Segment(_, waits), since, held_since)) => {
@@ -214,7 +245,7 @@ impl<S> Held<S> {
                         // it runs first.
                         Some((Item::Signal(token, value), _, held_since)) => {
                             if !piece.is_empty() {
-                                (w.run)(*queue, std::mem::take(&mut piece));
+                                (w.run)(*queue, std::mem::take(&mut piece), &[]);
                                 done.pieces += 1;
                             }
                             let ok = (w.signal)(*token, *value);
@@ -241,7 +272,7 @@ impl<S> Held<S> {
                     }
                 }
                 if !piece.is_empty() {
-                    (w.run)(*queue, piece);
+                    (w.run)(*queue, piece, &[]);
                     done.pieces += 1;
                 }
             }
@@ -407,7 +438,7 @@ mod tests {
     fn pump(held: &mut Held<&'static str>, fake: &RefCell<Fake>) -> Pumped {
         let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
         let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
-        let mut run = |q: usize, segments: Vec<&'static str>| {
+        let mut run = |q: usize, segments: Vec<&'static str>, _: &[(usize, u64)]| {
             let mut f = fake.borrow_mut();
             for s in &segments {
                 for (a, v) in f.writes.get(s).cloned().unwrap_or_default() {
@@ -417,6 +448,7 @@ mod tests {
                 }
             }
             f.log.push(format!("q{q}: {}", segments.join(" ")));
+            0
         };
         let mut signal = |fence: usize, value: u64| {
             let mut f = fake.borrow_mut();
@@ -424,7 +456,7 @@ mod tests {
             f.log.push(format!("signal {fence} {value}"));
             true
         };
-        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
+        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal, fold: false })
     }
 
     #[cfg(target_vendor = "apple")]
@@ -506,8 +538,9 @@ mod tests {
                 checked.borrow_mut().push(token);
                 value.get()
             },
-            run: &mut |_, _| unreachable!(),
+            run: &mut |_, _, _| unreachable!(),
             signal: &mut |_, _| unreachable!(),
+            fold: false,
         };
         for _ in 0..2 {
             assert!(held.pump(&mut world).retired_waits.is_empty());
@@ -531,13 +564,16 @@ mod tests {
         held.push(2, Item::Segment("independent", vec![]));
         let log = RefCell::new(Vec::new());
         let ready = std::cell::Cell::new(false);
-        let mut run = |_, pieces: Vec<&'static str>| log.borrow_mut().extend(pieces);
+        let mut run = |_, pieces: Vec<&'static str>, _: &[(usize, u64)]| {
+            log.borrow_mut().extend(pieces);
+            0
+        };
         let mut signal = |_, _| {
             if !ready.get() { return false; }
             log.borrow_mut().push("present");
             true
         };
-        let mut world = World { read: &|_, _| None, fence: &|_| 0, run: &mut run, signal: &mut signal };
+        let mut world = World { read: &|_, _| None, fence: &|_| 0, run: &mut run, signal: &mut signal, fold: false };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["render", "independent"]);
         ready.set(true);
@@ -560,7 +596,10 @@ mod tests {
         let log = RefCell::new(Vec::new());
         let completed = std::cell::Cell::new(0);
         let failing = std::cell::Cell::new(true);
-        let mut run = |_, pieces: Vec<&'static str>| log.borrow_mut().extend(pieces);
+        let mut run = |_, pieces: Vec<&'static str>, _: &[(usize, u64)]| {
+            log.borrow_mut().extend(pieces);
+            0
+        };
         let mut signal = |fence, value| {
             assert_eq!((fence, value), (10, 7));
             if failing.get() { return false; }
@@ -569,7 +608,7 @@ mod tests {
             true
         };
         let fence = |_| completed.get();
-        let mut world = World { read: &|_, _| None, fence: &fence, run: &mut run, signal: &mut signal };
+        let mut world = World { read: &|_, _| None, fence: &fence, run: &mut run, signal: &mut signal, fold: false };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["producer", "independent"]);
         assert!(held.holds_work(1) && held.holds_work(2));
@@ -602,13 +641,17 @@ mod tests {
         let mut ran = Vec::new();
         let read = |_, _| None;
         let fence = |_| 0;
-        let mut run = |q, segs: Vec<&'static str>| ran.push((q, segs));
+        let mut run = |q, segs: Vec<&'static str>, _: &[(usize, u64)]| {
+            ran.push((q, segs));
+            0
+        };
         let mut signal = |_, _| true;
         let p = held.pump(&mut World {
             read: &read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            fold: false,
         });
         assert_eq!((p.pieces, p.segments, p.unknown), (0, 0, 0));
         assert!(ran.is_empty());
@@ -833,15 +876,156 @@ mod tests {
         held.push(4, Item::Signal(7, 1));
         assert!(held.break_held_at(Instant::now() + Duration::from_secs(60), Duration::ZERO).is_empty(), "nothing found held yet");
         let read = |_: u64, _: u8| Some(0);
-        let mut run = |q: usize, segments: Vec<&'static str>| fake.borrow_mut().log.push(format!("q{q}: {}", segments.join(" ")));
+        let mut run = |q: usize, segments: Vec<&'static str>, _: &[(usize, u64)]| {
+            fake.borrow_mut().log.push(format!("q{q}: {}", segments.join(" ")));
+            0
+        };
         let mut refuse = |_, _| false;
-        held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse });
+        held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse, fold: false });
         let broken = held.break_held_at(Instant::now() + Duration::from_secs(21), Duration::from_secs(20));
         let kinds: Vec<_> = broken.iter().map(|b| (b.queue, b.kind.clone())).collect();
         assert_eq!(kinds, [(2, HoldKind::Value(vec![ge(0x100, 1)])), (3, HoldKind::Fence { token: 9, value: 4 })]);
-        let p = held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse });
+        let p = held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse, fold: false });
         assert_eq!(fake.borrow().log, ["q2: value", "q3: after fence"]);
         assert!(p.retired_waits.is_empty(), "the broken fence wait was handed back by the break, not retired by the pump");
         assert!(held.holds_work(4) && !held.holds_work(2) && !held.holds_work(3), "the signal stays held for retry");
+    }
+    /// What a pump handed out, one entry a command buffer: the queue, its segments and the Signals
+    /// it carried (`run` with what it took), or a Signal on its own (`signal`).
+    #[derive(Debug, PartialEq, Eq)]
+    enum Buffer {
+        Work(usize, Vec<&'static str>, Vec<usize>),
+        Signal(usize),
+    }
+
+    /// Pumps with fold on or off. `run` takes the Signals behind a piece up to the first token in
+    /// `unfoldable` (a present, say); a fence signal completes when its command buffer is handed
+    /// out (fence token = Signal token).
+    fn pump_folding(held: &mut Held<&'static str>, fold: bool, unfoldable: &[usize], refuse_runs: bool) -> (Vec<Buffer>, Pumped) {
+        let out = RefCell::new(Vec::new());
+        let fences = RefCell::new(HashMap::new());
+        let fence = |f: usize| *fences.borrow().get(&f).unwrap_or(&0);
+        let mut run = |q: usize, segments: Vec<&'static str>, follow: &[(usize, u64)]| {
+            if refuse_runs {
+                out.borrow_mut().push(Buffer::Work(q, segments, vec![]));
+                return 0;
+            }
+            let taken: Vec<(usize, u64)> = follow.iter().copied().take_while(|(t, _)| !unfoldable.contains(t)).collect();
+            for &(t, v) in &taken {
+                fences.borrow_mut().insert(t, v);
+            }
+            out.borrow_mut().push(Buffer::Work(q, segments, taken.iter().map(|(t, _)| *t).collect()));
+            taken.len()
+        };
+        let mut signal = |t: usize, v: u64| {
+            fences.borrow_mut().insert(t, v);
+            out.borrow_mut().push(Buffer::Signal(t));
+            true
+        };
+        let p = held.pump(&mut World { read: &|_, _| Some(0), fence: &fence, run: &mut run, signal: &mut signal, fold });
+        (out.into_inner(), p)
+    }
+
+    #[test]
+    fn a_piece_takes_the_signals_right_behind_it_and_no_later_one() {
+        let fill = |held: &mut Held<&'static str>| {
+            held.push(1, Item::Segment("a", vec![]));
+            held.push(1, Item::Signal(10, 7));
+            held.push(1, Item::Signal(11, 8));
+            held.push(1, Item::Segment("b", vec![]));
+            held.push(1, Item::Signal(12, 9));
+        };
+        let mut held = Held::new();
+        fill(&mut held);
+        let (out, p) = pump_folding(&mut held, true, &[], false);
+        // A Signal goes in the buffer of the piece before it, never in a later piece's: 11 must
+        // not wait for "b", and 12 must not be signalled before "b".
+        assert_eq!(out, [Buffer::Work(1, vec!["a"], vec![10, 11]), Buffer::Work(1, vec!["b"], vec![12])]);
+        assert_eq!((p.pieces, p.segments, p.folded), (2, 2, 3));
+        assert!(held.is_empty());
+        let mut held = Held::new();
+        fill(&mut held);
+        let (out, p) = pump_folding(&mut held, false, &[], false);
+        assert_eq!(
+            out,
+            [
+                Buffer::Work(1, vec!["a"], vec![]),
+                Buffer::Signal(10),
+                Buffer::Signal(11),
+                Buffer::Work(1, vec!["b"], vec![]),
+                Buffer::Signal(12),
+            ],
+            "off: a buffer a piece and one a Signal, as before"
+        );
+        assert_eq!(p.folded, 0);
+    }
+
+    #[test]
+    fn what_the_piece_does_not_take_is_signalled_on_its_own_in_order() {
+        let mut held = Held::new();
+        held.push(1, Item::Segment("frame", vec![]));
+        held.push(1, Item::Signal(10, 1));
+        held.push(1, Item::Signal(20, 0));
+        held.push(1, Item::Signal(11, 2));
+        held.push(1, Item::Segment("next", vec![]));
+        let (out, p) = pump_folding(&mut held, true, &[20], false);
+        assert_eq!(
+            out,
+            [
+                Buffer::Work(1, vec!["frame"], vec![10]),
+                Buffer::Signal(20),
+                Buffer::Signal(11),
+                Buffer::Work(1, vec!["next"], vec![]),
+            ]
+        );
+        assert_eq!(p.folded, 1);
+        // A refused piece takes nothing: its Signals go out on their own, as without fold.
+        let mut held = Held::new();
+        held.push(1, Item::Segment("refused", vec![]));
+        held.push(1, Item::Signal(10, 1));
+        let (out, p) = pump_folding(&mut held, true, &[], true);
+        assert_eq!(out, [Buffer::Work(1, vec!["refused"], vec![]), Buffer::Signal(10)]);
+        assert_eq!((p.pieces, p.folded), (1, 0));
+    }
+
+    #[test]
+    fn a_signal_with_no_piece_before_it_in_this_pump_goes_alone() {
+        let mut held = Held::new();
+        held.push(1, Item::Signal(10, 1));
+        held.push(1, Item::Segment("after", vec![]));
+        let (out, p) = pump_folding(&mut held, true, &[], false);
+        assert_eq!(out, [Buffer::Signal(10), Buffer::Work(1, vec!["after"], vec![])]);
+        assert_eq!(p.folded, 0);
+    }
+
+    /// The consumer on another queue runs in the same pump either way, after its producer's
+    /// Signal, and the work runs in the same order: only the buffers change.
+    #[test]
+    fn folding_keeps_the_order_across_queues() {
+        let fill = |held: &mut Held<&'static str>| {
+            held.push(2, Item::FenceWait(10, 7));
+            held.push(2, Item::Segment("consumer", vec![]));
+            held.push(1, Item::Segment("producer", vec![]));
+            held.push(1, Item::Signal(10, 7));
+            held.push(1, Item::Segment("after", vec![]));
+        };
+        let work = |out: &[Buffer]| -> Vec<&'static str> {
+            out.iter()
+                .flat_map(|b| match b {
+                    Buffer::Work(_, s, signals) => s.iter().copied().chain(signals.iter().map(|_| "signal 10")).collect(),
+                    Buffer::Signal(_) => vec!["signal 10"],
+                })
+                .collect()
+        };
+        let (mut on, mut off) = (Held::new(), Held::new());
+        fill(&mut on);
+        fill(&mut off);
+        let (folded, p_on) = pump_folding(&mut on, true, &[], false);
+        let (alone, p_off) = pump_folding(&mut off, false, &[], false);
+        assert_eq!(work(&folded), work(&alone));
+        assert_eq!(work(&folded), ["producer", "signal 10", "after", "consumer"]);
+        assert_eq!((folded.len(), alone.len()), (3, 4), "one buffer fewer");
+        assert_eq!((p_on.retired_waits, p_off.retired_waits), (vec![10], vec![10]));
+        assert!(on.is_empty() && off.is_empty());
     }
 }

@@ -527,7 +527,18 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
     /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
     pub(super) hold_limit: Option<std::time::Duration>,
+    /// A queue's Signals go in the command buffer of the work right before them on the queue, not
+    /// one each (`BAREMETAL_SUBMIT_THREAD=fold`, [`fold_signals`]). See [`World::fold`].
+    pub(super) fold_signals: bool,
     pub stats: Stats,
+}
+
+/// `BAREMETAL_SUBMIT_THREAD=fold`: the submit thread, and a queue's fence Signals in the command
+/// buffer of the work before them. Each command buffer pays the kernel for the whole heap set
+/// (phone, launch 1797609684: 14-31 ms each, ~44 a frame, a Signal alone in one after most
+/// submissions); a Signal at the end of the work's buffer signals at the same point.
+pub(crate) fn fold_signals(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "fold")
 }
 
 /// How long a signal or present must have been held for `BAREMETAL_TRACE_HOLD` to log it.
@@ -670,6 +681,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             unmade: Unmade::default(),
             ghosts: Default::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
+            fold_signals: fold_signals(baremetal_core::switches::SUBMIT_THREAD.var().ok().as_deref()),
             held: Held::new(),
             #[cfg(target_vendor = "apple")]
             timer_pump_handoff: Default::default(),
@@ -857,6 +869,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        self.push_segments(queue, segments);
+        self.pump();
+    }
+
+    /// [`Self::submit_synced`] and then [`Self::signal_queue`] on the same queue, pumped once: with
+    /// [`Self::fold_signals`] the Signal goes in the command buffer of the work before it, as when
+    /// both were held. The submit thread pairs them when the title's Signal is next in its queue.
+    pub fn submit_synced_then_signal(
+        &mut self,
+        queue: usize,
+        segments: Vec<(NativeList<B>, Vec<Wait>)>,
+        (fence, initial, value): (usize, u64, u64),
+    ) {
+        self.push_segments(queue, segments);
+        self.push_signal(queue, fence, initial, value);
+        self.pump();
+    }
+
+    fn push_segments(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
@@ -867,12 +898,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.stats.segments += 1;
             self.held.push(queue, Item::Segment(Rc::new(copies), Vec::new()));
         }
-        self.pump();
     }
 
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
     /// until submission succeeds, including when no earlier work is held.
     pub fn signal_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
+        self.push_signal(queue, fence, initial, value);
+        self.pump();
+    }
+
+    fn push_signal(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
         let r = self.requested.entry(fence).or_insert((0, std::time::Instant::now()));
         if value > r.0 {
             *r = (value, std::time::Instant::now());
@@ -895,7 +930,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         self.actions.insert(n, action);
         self.held.push(queue, Item::Signal(n, 0));
-        self.pump();
     }
 
     /// Queues a host-only fence signal behind the work on `queue`, without adding the fence to
@@ -1085,6 +1119,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             queue_fences,
             pending_epochs,
             named_firsts,
+            fold_signals,
             ..
         } = self;
         let memory = host.memory();
@@ -1125,7 +1160,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let trace_heap = super::textures::bake::tracing_heap_draws();
         #[cfg(target_vendor = "apple")]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+        // Both closures below read the held actions: `run` the Signals it takes, `signal` the rest.
+        let actions = std::cell::RefCell::new(actions);
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>, follow: &[(usize, u64)]| -> usize {
             stats.pieces += 1;
             // A queue the title released while its work was held, or one that could not be made
             // when the work came, is made now: dropped, the work lost its value writes (#532).
@@ -1140,7 +1177,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         let paid = host.pay_fills_on_cpu(&refs);
                         stats.refused += 1;
                         tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
-                        return;
+                        return 0;
                     }
                 },
             };
@@ -1166,6 +1203,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
+            // The fence Signals right behind the piece on this queue, up to the first the buffer
+            // cannot carry (a present, a Signal not made yet): signalled at its end.
+            let folded: Vec<(usize, Rc<B::Fence>, u64)> = {
+                let actions = actions.borrow();
+                (follow.iter())
+                    .map_while(|(n, _)| match actions.get(n) {
+                        Some(QueuedAction::Signal(fq, f, value)) if Rc::ptr_eq(fq, &q) => Some((*n, f.clone(), *value)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            signals.extend(folded.iter().map(|(_, f, v)| (&**f, *v)));
             match host.execute(&q, &refs, &[], &signals) {
                 Ok(()) => {
                     super::held_trace::submitted(host.backend.work_mark(), queue, &lists);
@@ -1201,6 +1250,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if trace_heap {
                         executed.push(lists);
                     }
+                    let mut actions = actions.borrow_mut();
+                    for (n, ..) in &folded {
+                        actions.remove(n);
+                    }
+                    folded.len()
                 }
                 Err(e) => {
                     host.take_written();
@@ -1209,11 +1263,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if let Some((f, v)) = &epoch_sig {
                         host.backend.signal(f, *v);
                     }
+                    // Nothing taken: the Signals go out on their own, as without fold. A folded Signal
+                    // that fails to encode (a rewound fence whose new event cannot be made: rare)
+                    // fails the piece with it, as its own epoch and copy-back signals already do.
+                    0
                 }
             }
         };
         let mut signal = |n: usize, _: u64| {
-            match actions.get(&n) {
+            match actions.borrow().get(&n) {
                 Some(QueuedAction::Signal(q, f, value)) => {
                     if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
                         tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
@@ -1231,7 +1289,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Some(QueuedAction::Unmade(..)) => return false,
                 None => {}
             }
-            actions.remove(&n);
+            actions.borrow_mut().remove(&n);
             true
         };
         let done = held.pump(&mut World {
@@ -1239,6 +1297,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            fold: *fold_signals,
         });
         stats.waited += done.waited.len() as u64;
         #[cfg(target_vendor = "apple")]
@@ -1777,5 +1836,102 @@ mod timer_cpu_tests {
         assert_eq!(parse_hold_limit(Some("0")), None);
         assert_eq!(parse_hold_limit(Some("soon")), None);
         assert_eq!(parse_hold_limit(Some(" 45 ")), Some(std::time::Duration::from_secs(45)));
+    }
+}
+
+/// `BAREMETAL_SUBMIT_THREAD=fold` on the recording backend (runs on every host): how many command
+/// buffers a submission and its Signal take, and that the Signal still reaches its value.
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+
+    fn title(fold: bool) -> Title<Recording> {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.fold_signals = fold;
+        t.host.backend.complete_on_submit.set(true);
+        t.ensure_queue(1).unwrap();
+        t
+    }
+
+    fn work() -> Vec<(NativeList<Recording>, Vec<Wait>)> {
+        vec![(NativeList::default(), Vec::new())]
+    }
+
+    /// The title fence values each command buffer signals (from 100 up; below are the queue's
+    /// epoch fence's, which every piece signals).
+    fn buffers(t: &Title<Recording>) -> Vec<Vec<u64>> {
+        (t.host.backend.buffers.borrow().iter())
+            .map(|(_, signals)| signals.iter().copied().filter(|&v| v >= 100).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_switch_value_fold_turns_it_on_and_nothing_else_does() {
+        assert!(fold_signals(Some("fold")) && fold_signals(Some(" fold ")));
+        for other in [None, Some("1"), Some("0"), Some(""), Some("on"), Some("Fold")] {
+            assert!(!fold_signals(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_submission_paired_with_its_signal_is_one_command_buffer() {
+        let mut t = title(true);
+        t.submit_synced_then_signal(1, work(), (10, 0, 107));
+        assert_eq!(buffers(&t), [vec![107]], "the Signal at the end of the work's buffer");
+        assert_eq!(t.fence_value(10, 0), 107);
+        assert!(!t.holds());
+        let mut off = title(false);
+        off.submit_synced_then_signal(1, work(), (10, 0, 107));
+        assert_eq!(buffers(&off), [vec![], vec![107]], "off: one buffer more, as before");
+        assert_eq!(off.fence_value(10, 0), 107);
+    }
+
+    #[test]
+    fn unpaired_a_signal_after_its_submission_is_a_buffer_of_its_own() {
+        // The two calls pump apart: the work is gone when the Signal comes (the submit thread pairs
+        // them when it can).
+        let mut t = title(true);
+        t.submit_synced(1, work());
+        t.signal_queue(1, 10, 0, 107);
+        assert_eq!(buffers(&t), [vec![], vec![107]]);
+    }
+
+    #[test]
+    fn held_work_and_the_signals_behind_it_go_in_one_buffer_when_released() {
+        for fold in [true, false] {
+            let mut t = title(fold);
+            t.wait_queue(1, 20, 0, 1);
+            t.submit_synced(1, work());
+            t.signal_queue(1, 10, 0, 107);
+            t.signal_queue(1, 11, 0, 108);
+            t.submit_synced(1, work());
+            t.signal_queue(1, 12, 0, 109);
+            assert!(buffers(&t).is_empty(), "held behind the fence wait");
+            t.signal_cpu(20, 0, 1);
+            let want: Vec<Vec<u64>> = match fold {
+                true => vec![vec![107, 108], vec![109]],
+                false => vec![vec![], vec![107], vec![108], vec![], vec![109]],
+            };
+            assert_eq!(buffers(&t), want, "fold {fold}");
+            assert_eq!((t.fence_value(10, 0), t.fence_value(11, 0), t.fence_value(12, 0)), (107, 108, 109));
+            assert!(!t.holds() && t.actions.is_empty(), "every folded action is let go");
+        }
+    }
+
+    #[test]
+    fn a_refused_buffer_leaves_its_signal_to_go_alone() {
+        let mut t = title(true);
+        t.wait_queue(1, 20, 0, 1);
+        t.submit_synced(1, work());
+        t.signal_queue(1, 10, 0, 107);
+        t.host.backend.refuse_submits.set(true);
+        t.signal_cpu(20, 0, 1);
+        assert!(buffers(&t).is_empty());
+        assert!(t.holds(), "the Signal is kept for a retry, its work was refused");
+        t.host.backend.refuse_submits.set(false);
+        t.pump();
+        assert_eq!(buffers(&t), [vec![107]], "the Signal alone");
+        assert_eq!(t.fence_value(10, 0), 107);
     }
 }

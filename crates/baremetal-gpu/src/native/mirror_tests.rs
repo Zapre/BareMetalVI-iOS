@@ -49,6 +49,9 @@ pub(in crate::native) struct Recording {
     /// that carried passes are counted in `passes_submitted`.
     pub(in crate::native) complete_on_submit: Cell<bool>,
     pub(in crate::native) passes_submitted: Cell<usize>,
+    /// Every command buffer committed (not refused), in order: its passes and the values it
+    /// signals at its end.
+    pub(in crate::native) buffers: RefCell<Vec<(usize, Vec<u64>)>>,
 }
 /// One thing the recording backend was handed that the owner can see the result of.
 #[derive(Clone, Debug, PartialEq)]
@@ -370,6 +373,7 @@ impl GraphicsBackend for Recording {
                 error: "refused for the test".into(),
             });
         }
+        self.buffers.borrow_mut().push((work.passes.len(), work.signals.iter().map(|&(_, v)| v).collect()));
         for &(f, v) in work.signals {
             self.signalled.borrow_mut().push(v);
             if self.complete_on_submit.get() {
