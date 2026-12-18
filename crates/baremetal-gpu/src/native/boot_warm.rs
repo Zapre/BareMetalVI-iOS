@@ -49,11 +49,12 @@ const SHORT: u64 = 2 << 30;
 const BUDGET_LEAST: u64 = 256 << 20;
 const BUDGET_MOST: u64 = 1536 << 20;
 
-/// What the stage is doing, for [`progress`]: 0 nothing, 1 translating, 2 making compute pipelines.
+/// What the stage is doing, for [`progress`]: 0 nothing, 1 translating, 2 making compute pipelines,
+/// 3 making the listed pipelines once (`compile_once`).
 static PHASE: AtomicU8 = AtomicU8::new(0);
-static DONE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
-static REFUSED: AtomicUsize = AtomicUsize::new(0);
+pub(super) static REFUSED: AtomicUsize = AtomicUsize::new(0);
 static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// What a translation holds in the [`Gate`] while it runs: the most heap one may take at its peak.
@@ -125,6 +126,7 @@ fn line(phase: u8, done: usize, total: usize, refused: usize, elapsed: Duration)
     let what = match phase {
         1 => "shaders before the title",
         2 => "compute pipelines before the title",
+        3 => "pipelines made once (compile once)",
         _ => return None,
     };
     let mut text = format!("{what}: {done} of {total}");
@@ -144,7 +146,7 @@ fn line(phase: u8, done: usize, total: usize, refused: usize, elapsed: Duration)
 }
 
 #[cfg(target_vendor = "apple")]
-fn begin(phase: u8, total: usize) {
+pub(super) fn begin(phase: u8, total: usize) {
     DONE.store(0, Relaxed);
     REFUSED.store(0, Relaxed);
     TOTAL.store(total, Relaxed);
@@ -153,7 +155,7 @@ fn begin(phase: u8, total: usize) {
 }
 
 #[cfg(target_vendor = "apple")]
-fn end() {
+pub(super) fn end() {
     PHASE.store(0, Relaxed);
     *SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -161,6 +163,8 @@ fn end() {
 /// The stage (module docs): `Start::before_title` of the iOS app's launch.
 #[cfg(target_vendor = "apple")]
 pub fn before_title() {
+    // A list of the title's pipelines new to this phone, made once (`compile_once`).
+    super::compile_once::run();
     if !baremetal_core::switches::PREWARM_FIRST.on() {
         tracing::info!("no shader stage before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;

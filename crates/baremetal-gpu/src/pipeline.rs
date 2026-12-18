@@ -428,6 +428,17 @@ fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> Stri
     format!("{options:?};fit={fit}")
 }
 
+/// A mesh container linked to its pixel container and fitted as [`Shader::native_linked`] does it,
+/// through the linked cache on disk, and kept nowhere in memory: for `native::compile_once`, which
+/// makes hundreds of pipelines and lets each go.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn linked_once(mesh: &[u8], pixel: Option<&[u8]>) -> Result<Linked, String> {
+    let options = linked_options(pixel);
+    let fit = crate::native::shaders::mesh_fit();
+    let settings = linked_settings(&options, fit);
+    crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options)).map(Linked::from_fitted)
+}
+
 /// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and
 /// whether it links (`false` for a refusal, which is cached as well).
 #[cfg(target_vendor = "apple")]
