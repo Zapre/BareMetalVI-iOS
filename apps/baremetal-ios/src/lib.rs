@@ -15,6 +15,7 @@
 //! - `storage`: what is kept on the phone by kind, and what of it 'Clean' removes (plain Rust, tested on the PC).
 //! - `lastrun`, `verdict`: what became of the previous run (the verdict is plain Rust, tested on the PC).
 //! - `pad`, `vpad`: a game controller drives the title's pad; `vpad` is the on-screen one.
+//! - `thermal`: the phone's thermal state and Low Power Mode in the log.
 //! - `boot`: starting the title (the iOS counterpart of `apps/baremetal/src/native_run.rs`).
 pub mod miss;
 pub mod storage;
@@ -45,6 +46,8 @@ mod metal;
 mod pad;
 #[cfg(target_os = "ios")]
 mod status;
+#[cfg(target_os = "ios")]
+mod thermal;
 #[cfg(target_os = "ios")]
 mod vpad;
 

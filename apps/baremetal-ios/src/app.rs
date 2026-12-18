@@ -72,6 +72,7 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     if unfinished.is_some() {
         LAST_RUN_UNFINISHED.store(true, Ordering::SeqCst);
     }
+    crate::thermal::start();
     register_classes();
     autoreleasepool(|_| {
         let delegate = NSString::from_str("BMAppDelegate");
