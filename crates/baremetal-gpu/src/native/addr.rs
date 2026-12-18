@@ -125,7 +125,7 @@ pub struct Pairs {
     short: u64,
     /// Where in `keys` each key is: with a pair for every run of pages there are thousands,
     /// and a page table asks for each of them.
-    index: std::collections::HashMap<PairKey, usize>,
+    index: baremetal_core::fast_hash::HashMap<PairKey, usize>,
     /// Slots of `keys` that are free again.
     free: Vec<usize>,
     /// The slot each change of `epoch` was to, the oldest kept first, and the epoch before it:
@@ -452,6 +452,96 @@ pub fn build_regions_keeping(maps: &[Mapping], pairs: &mut Pairs, first: u32, ke
             let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
             words[at] = pair_index(first, pair);
             words[at + 1] = (page as u32).wrapping_sub((pool_at - start) as u32);
+        }
+    }
+    words
+}
+
+/// [`build_regions_keeping`], a run or a gap between runs at a time instead of a page at a time:
+/// `next(pool, at)` is where the first run of pool `pool` that starts after byte `at` starts
+/// (`None`: none does). The pages before it are in no run and are passed over at once (their
+/// level-2 blocks made with `keep_blocks`, as the pages would make them); a run's pages all get
+/// the same entry (a page and its bytes in the pool move together) and are filled at once. The
+/// same words, and the same pairs asked for in the same order. A phone's rebuild, several a
+/// frame, walked ~160,000 pages of its mappings for the GPU one by one.
+pub fn build_regions_skipping(
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    keep_blocks: bool,
+    run: &dyn Fn(usize, u64) -> Option<(u64, u64)>,
+    next: &dyn Fn(usize, u64) -> Option<u64>,
+) -> Vec<u32> {
+    let null = pair_index(first, 0);
+    let empty: Vec<u32> = [null, 0].repeat(BLOCK / 2);
+    // Room for a block for each 256 MiB region a mapping reaches, made once.
+    let mut reached = [0u64; LEVEL_1 / 64];
+    for m in maps {
+        let end = ((m.at + m.len) & !(PAGE - 1)).min(1 << 40);
+        let from = m.at.next_multiple_of(PAGE);
+        if from < end {
+            (from >> 28..=(end - PAGE) >> 28).for_each(|l1| reached[(l1 / 64) as usize] |= 1 << (l1 % 64));
+        }
+    }
+    let blocks: usize = reached.iter().map(|w| w.count_ones() as usize).sum();
+    let mut words = Vec::with_capacity(LEVEL_1 + (1 + blocks) * BLOCK);
+    words.resize(LEVEL_1, 0);
+    words.extend_from_slice(&empty);
+    let block = |words: &mut Vec<u32>, l1: usize| -> usize {
+        if words[l1] == 0 {
+            words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
+            words.extend_from_slice(&empty);
+        }
+        LEVEL_1 + words[l1] as usize * BLOCK
+    };
+    let mut last: Option<(usize, u64, u64, Option<u32>)> = None;
+    for m in maps {
+        // Addresses of 40 bits only, and pages wholly in the pool: the bytes in the pool grow
+        // with the page, so the first page past either ends the mapping's pages.
+        let end = ((m.at + m.len) & !(PAGE - 1)).min(1 << 40);
+        let mut page = m.at.next_multiple_of(PAGE);
+        while page < end {
+            let pool_at = m.offset + (page - m.at);
+            if pool_at + PAGE > m.pool_len {
+                break;
+            }
+            let held = match last {
+                Some((pool, start, size, pair)) if pool == m.pool && pool_at >= start && pool_at + PAGE <= start + size => Some((start, size, pair)),
+                _ => run(m.pool, pool_at).filter(|&(start, size)| pool_at + PAGE <= start + size).map(|(start, size)| {
+                    let pair = pairs.pair(Pairs::region_key(m.pool, m.base, m.pool_len, start, size));
+                    last = Some((m.pool, start, size, pair));
+                    (start, size, pair)
+                }),
+            };
+            let in_pool = (m.pool_len - pool_at) / PAGE;
+            let Some((start, size, pair)) = held else {
+                // No run holds a page whose bytes start before the next run does (runs do not
+                // overlap): the first that may be held is the first at or past that start.
+                let stop = next(m.pool, pool_at)
+                    .map_or(end, |s| page.saturating_add(s.saturating_sub(pool_at).max(1).next_multiple_of(PAGE)).min(end));
+                if keep_blocks {
+                    for l1 in page >> 28..=(stop - PAGE).min(page + (in_pool - 1) * PAGE) >> 28 {
+                        block(&mut words, l1 as usize);
+                    }
+                }
+                page = stop;
+                continue;
+            };
+            // The pages from here wholly in the run and in the pool, a level-2 block at a time.
+            let stop = page.saturating_add(((start + size - pool_at) / PAGE).min(in_pool) * PAGE).min(end);
+            let entry = [pair.map_or(0, |pair| pair_index(first, pair)), (page as u32).wrapping_sub((pool_at - start) as u32)];
+            while page < stop {
+                let l1 = (page >> 28) as usize;
+                let to = (((page >> 28) + 1) << 28).min(stop);
+                if pair.is_some() || keep_blocks {
+                    let at = block(&mut words, l1);
+                    if pair.is_some() {
+                        let from = at + 2 * ((page >> 16) as usize & 0xFFF);
+                        words[from..from + 2 * ((to - page) / PAGE) as usize].as_chunks_mut::<2>().0.fill(entry);
+                    }
+                }
+                page = to;
+            }
         }
     }
     words
@@ -1157,5 +1247,96 @@ mod tests {
             assert_ne!(block, 0, "{page:#x}");
             assert_eq!(blocks(&with)[block - 1] as u64, page >> 28);
         }
+    }
+
+    /// Of runs `(pool, from, size)`, in order and none over another as `regions::Regions` keeps
+    /// them: the run of `pool` that holds byte `at`.
+    fn find_in(runs: &[(usize, u64, u64)], pool: usize, at: u64) -> Option<(u64, u64)> {
+        runs.iter().find(|r| r.0 == pool && r.1 <= at && at < r.1 + r.2).map(|r| (r.1, r.2))
+    }
+
+    /// Where the first run of `pool` after byte `at` starts.
+    fn next_in(runs: &[(usize, u64, u64)], pool: usize, at: u64) -> Option<u64> {
+        runs.iter().filter(|r| r.0 == pool && r.1 > at).map(|r| r.1).min()
+    }
+
+    /// Passing over the pages no run holds makes the table a page-by-page walk makes, and asks
+    /// for the same pairs in the same order: random pools, mappings (some not on a page, some
+    /// past their pool's end or past 40 bits, two over the same pages) and runs (some ending
+    /// inside a page, one cut short by the pool's end), with and without kept blocks.
+    #[test]
+    fn skipping_the_pages_in_no_run_makes_the_same_table() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n.max(1)
+        };
+        for round in 0..400 {
+            let pools = 1 + rand(3) as usize;
+            let mut runs = Vec::new();
+            let mut lens = Vec::new();
+            for pool in 1..=pools {
+                let len = (1 + rand(600)) * PAGE + if rand(3) == 0 { rand(PAGE) } else { 0 };
+                lens.push(len);
+                let mut at = rand(8) * PAGE;
+                while at < len {
+                    let size = (1 + rand(40)) * PAGE - if rand(4) == 0 { 1 + rand(PAGE - 1) } else { 0 };
+                    if rand(3) != 0 {
+                        runs.push((pool, at, size.min(len - at)));
+                    }
+                    at += size.next_multiple_of(PAGE) + rand(30) * PAGE;
+                }
+            }
+            let mut maps = Vec::new();
+            for _ in 0..1 + rand(6) {
+                let pool = 1 + rand(pools as u64) as usize;
+                let len = lens[pool - 1];
+                let offset = rand(len / PAGE + 4) * PAGE + if rand(4) == 0 { rand(PAGE) } else { 0 };
+                let at = if rand(8) == 0 { (1 << 40) - rand(64) * PAGE } else { ((1 + rand(0x3F)) << 28) | (rand(0x800) * PAGE) };
+                let at = at + if rand(5) == 0 { rand(PAGE) } else { 0 };
+                maps.push(map(at, rand(len / PAGE + 64) * PAGE + rand(2) * 0x4000, pool, len, offset));
+            }
+            if rand(4) == 0 {
+                maps.push(maps[0]);
+            }
+            let (find, next) = (|p, a| find_in(&runs, p, a), |p, a| next_in(&runs, p, a));
+            for keep in [false, true] {
+                let (mut walked, mut skipped) = (Pairs::chunked(SHORT), Pairs::chunked(SHORT));
+                let want = build_regions_keeping(&maps, &mut walked, FIRST, keep, &find);
+                let got = build_regions_skipping(&maps, &mut skipped, FIRST, keep, &find, &next);
+                assert!(got == want, "round {round}, keep {keep}: {maps:x?} {runs:x?}");
+                assert_eq!(skipped.keys, walked.keys, "round {round}, keep {keep}");
+            }
+        }
+    }
+
+    /// A rebuild asks where runs are once a run or a gap between runs, not once a title page:
+    /// 4 GiB of a pool mapped, two runs in it. The page-by-page walk asks 65,536 times.
+    #[test]
+    fn the_table_of_runs_asks_once_a_run_not_once_a_page() {
+        let len = 1 << 32;
+        let maps = [map(0x10_0000_0000, len, 1, len, 0)];
+        let runs = [(1, 0x1000_0000, 3 * PAGE), (1, 0x9000_0000, 64 * PAGE)];
+        let (find, next) = (|p, a| find_in(&runs, p, a), |p, a| next_in(&runs, p, a));
+        let asked = std::cell::Cell::new(0);
+        let counted_find = |pool, at| {
+            asked.set(asked.get() + 1);
+            find(pool, at)
+        };
+        let counted_next = |pool, at| {
+            asked.set(asked.get() + 1);
+            next(pool, at)
+        };
+        for keep in [false, true] {
+            asked.set(0);
+            let words = build_regions_skipping(&maps, &mut Pairs::chunked(SHORT), FIRST, keep, &counted_find, &counted_next);
+            assert!(asked.get() <= 8, "{} lookups", asked.get());
+            assert_eq!(words, build_regions_keeping(&maps, &mut Pairs::chunked(SHORT), FIRST, keep, &find));
+        }
+        asked.set(0);
+        build_regions_keeping(&maps, &mut Pairs::chunked(SHORT), FIRST, true, &counted_find);
+        assert!(asked.get() >= 65_000, "the walk asks once a page");
     }
 }

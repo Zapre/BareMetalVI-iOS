@@ -151,6 +151,67 @@ pub struct Census {
     pub dropped: u64,
 }
 
+/// The runs of pools by page ([`Regions::by_page`]): per page, how many runs start at or before
+/// it, so that the run a byte is in and the next run after it are found with no search. A pool
+/// with a run that does not start on a page (none today) is searched.
+pub struct ByPage<'a> {
+    pools: baremetal_core::fast_hash::HashMap<usize, PoolPages<'a>>,
+}
+
+/// A pool's runs, and per page how many start at or before it (`None`: searched).
+struct PoolPages<'a> {
+    runs: &'a [(u64, u64)],
+    starts: Option<Vec<u32>>,
+}
+
+impl<'a> ByPage<'a> {
+    /// `(pool, its length, its runs in order, none over another)`.
+    pub fn new(pools: impl Iterator<Item = (usize, u64, &'a [(u64, u64)])>) -> ByPage<'a> {
+        let pools = pools
+            .map(|(pool, len, runs)| {
+                let pages = runs.last().map_or(0, |r| r.0 + r.1).max(len).div_ceil(PAGE);
+                let paged = runs.iter().all(|r| r.0 % PAGE == 0) && runs.len() < u32::MAX as usize && pages < 1 << 32;
+                let starts = paged.then(|| {
+                    let mut i = 0;
+                    (0..pages)
+                        .map(|page| {
+                            while runs.get(i).is_some_and(|r| r.0 <= page * PAGE) {
+                                i += 1;
+                            }
+                            i as u32
+                        })
+                        .collect()
+                });
+                (pool, PoolPages { runs, starts })
+            })
+            .collect();
+        ByPage { pools }
+    }
+
+    /// The runs of `pool`, and how many of them start at or before byte `at`.
+    fn before(&self, pool: usize, at: u64) -> Option<(&'a [(u64, u64)], usize)> {
+        let PoolPages { runs, starts } = self.pools.get(&pool)?;
+        let n = match starts {
+            // Runs start on pages: those at or before `at` are those at or before its page.
+            Some(starts) => starts.get((at / PAGE) as usize).map_or(runs.len(), |&n| n as usize),
+            None => runs.partition_point(|r| r.0 <= at),
+        };
+        Some((runs, n))
+    }
+
+    /// [`Regions::find`].
+    pub fn find(&self, pool: usize, at: u64) -> Option<(u64, u64)> {
+        let (runs, n) = self.before(pool, at)?;
+        runs[..n].last().copied().filter(|&(from, len)| at < from + len)
+    }
+
+    /// [`Regions::next_start`].
+    pub fn next_start(&self, pool: usize, at: u64) -> Option<u64> {
+        let (runs, n) = self.before(pool, at)?;
+        runs.get(n).map(|r| r.0)
+    }
+}
+
 /// The runs of each pool's pages that have a view.
 pub struct Regions {
     /// Pages the GPU cannot reach that a run goes over to hold the next ones it can.
@@ -288,6 +349,19 @@ impl Regions {
         let p = self.pools.get(&pool)?;
         let after = p.main.partition_point(|r| r.0 <= at);
         p.main[..after].last().copied().filter(|&(from, n)| at < from + n)
+    }
+
+    /// Where the first run of pool `pool` that starts after byte `at` starts: the pages from
+    /// `at` up to there are in no run unless the one [`Self::find`] gives for `at` holds them.
+    pub fn next_start(&self, pool: usize, at: u64) -> Option<u64> {
+        let p = self.pools.get(&pool)?;
+        p.main.get(p.main.partition_point(|r| r.0 <= at)).map(|r| r.0)
+    }
+
+    /// [`Self::find`] and [`Self::next_start`] by page, for one page table: a phone's table
+    /// asks them some 70,000 times (one of ~45,000 mappings a page or a few long).
+    pub fn by_page(&self) -> ByPage<'_> {
+        ByPage::new(self.pools.iter().map(|(&pool, p)| (pool, p.len, &p.main[..])))
     }
 
     /// The run of the pool's own that holds all of `[at, at + size)` of pool `pool`.
@@ -454,6 +528,44 @@ impl Regions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The index by page answers as the runs' own search: bytes on and off pages, in runs, in
+    /// gaps, past the last run and past the pool, for pools of random runs, and a pool with a
+    /// run off a page (searched).
+    #[test]
+    fn the_index_by_page_finds_what_the_runs_do() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n.max(1)
+        };
+        for _ in 0..200 {
+            let mut regions = Regions::new(0, 600);
+            let pools: Vec<(usize, u64)> = (1..=1 + rand(3) as usize).map(|p| (p, (1 + rand(200)) * PAGE + rand(2) * 0x4000)).collect();
+            for &(pool, len) in &pools {
+                for _ in 0..rand(30) {
+                    let at = rand(len);
+                    regions.hold(pool, len, at, 1 + rand(8 * PAGE), 1);
+                }
+            }
+            let by_page = regions.by_page();
+            for &(pool, len) in &pools {
+                for _ in 0..300 {
+                    let at = rand(len + 4 * PAGE);
+                    assert_eq!(by_page.find(pool, at), regions.find(pool, at), "{at:#x}");
+                    assert_eq!(by_page.next_start(pool, at), regions.next_start(pool, at), "{at:#x}");
+                }
+            }
+            assert_eq!(by_page.find(99, 0), None);
+        }
+        let runs = [(0, PAGE), (3 * PAGE + 0x100, PAGE)];
+        let off_page = ByPage::new([(7, 8 * PAGE, &runs[..])].into_iter());
+        assert_eq!(off_page.find(7, 3 * PAGE + 0x80), None);
+        assert_eq!(off_page.find(7, 3 * PAGE + 0x180), Some(runs[1]));
+        assert_eq!(off_page.next_start(7, PAGE), Some(runs[1].0));
+    }
 
     #[test]
     fn the_switch_says_whether_a_view_waits_for_data() {

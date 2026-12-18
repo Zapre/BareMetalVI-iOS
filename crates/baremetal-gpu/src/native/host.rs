@@ -5518,7 +5518,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let runs = self.regions.as_ref().expect("views by page").borrow();
             // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: a lookup into a page no run holds marks the page.
             let keep_blocks = self.runs_idle.borrow().on();
-            addr::build_regions_keeping(&view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks, &|pool, at| runs.find(pool, at))
+            let by_page = runs.by_page();
+            addr::build_regions_skipping(&view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at))
         };
         let stamp = before ^ self.runs_stamp();
         if super::options::memory_uses() {

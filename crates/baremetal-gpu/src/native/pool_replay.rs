@@ -1645,4 +1645,229 @@ mod tests {
         print!("{}", table(&h, &recs, &policies, rows));
         println!("{:.1} s", t0.elapsed().as_secs_f64());
     }
+
+    /// `BAREMETAL_POOL_REPLAY=<trace>`: the page tables of runs (`NativeHost::memory_table_by_page`)
+    /// over the trace's mappings for the GPU and the runs a phone's policy (`idle=512,loading,
+    /// longest=4m`) has at its last third of follows, built page by page and passing over pages
+    /// in no run: the same words, and the time each takes; with the time of the follows and of
+    /// the pages the GPU can reach (`regions::reachable`), the other parts of a rebuild.
+    #[test]
+    #[ignore]
+    fn page_tables_of_a_trace() {
+        use super::super::addr::{self, Mapping};
+        use std::time::Instant;
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let (h, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let follows = recs.iter().filter(|r| matches!(r, Record::Follow { .. })).count();
+        let mut r = Replay::new(h, Policy::parse("phone:idle=512,loading,longest=4m").unwrap());
+        // What the title maps for the GPU and for the CPU only, by title address.
+        let (mut gpu, mut cpu) = (TitleMap::default(), TitleMap::default());
+        let (mut seen, mut lens) = (0usize, HashMap::new());
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let (mut walk, mut skip, mut reach, mut follow, mut pages, mut runs) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut idle, mut extra, mut words) = (vec![], vec![], vec![]);
+        for rec in &recs {
+            match *rec {
+                Record::Map { title_at, len, pool, offset, gpu: for_gpu, .. } => {
+                    let (to, from) = if for_gpu { (&mut gpu, &mut cpu) } else { (&mut cpu, &mut gpu) };
+                    from.cut(title_at, title_at + len);
+                    to.map(title_at, len, pool, offset);
+                }
+                Record::Unmap { title_at, len, .. } => {
+                    gpu.cut(title_at, title_at + len);
+                    cpu.cut(title_at, title_at + len);
+                }
+                _ => {}
+            }
+            let Record::Follow { frame, pools, .. } = rec else {
+                r.record(rec);
+                continue;
+            };
+            for p in pools {
+                lens.insert(p.id as usize, p.len);
+            }
+            let t = Instant::now();
+            r.record(rec);
+            let followed = t.elapsed().as_secs_f64() * 1e3;
+            seen += 1;
+            if seen * 3 < follows * 2 || seen % 8 != 0 {
+                continue;
+            }
+            let maps_of = |m: &TitleMap| -> Vec<Mapping> {
+                m.0.iter()
+                    .filter_map(|(&at, &(end, pool, offset))| {
+                        let pool = pool? as usize;
+                        let pool_len = *lens.get(&pool)?;
+                        Some(Mapping { at, len: end - at, pool, base: 0x7000_0000 + pool * (1 << 30), pool_len, offset })
+                    })
+                    .collect()
+            };
+            let (maps, cpu_maps) = (maps_of(&gpu), maps_of(&cpu));
+            let pieces: Vec<_> = maps
+                .iter()
+                .map(|m| (m, false))
+                .chain(cpu_maps.iter().map(|m| (m, true)))
+                .map(|(m, cpu_only)| super::super::regions::Piece { pool: m.pool, offset: m.offset, len: m.len, cpu_only })
+                .collect();
+            let t = Instant::now();
+            let reached = super::super::regions::reachable(&pieces);
+            reach.push(t.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(reached);
+            let (mut walked, mut skipped) = (addr::Pairs::chunked(h_chunk(&r)), addr::Pairs::chunked(h_chunk(&r)));
+            let t = Instant::now();
+            let want = addr::build_regions_keeping(&maps, &mut walked, 1000, true, &|pool, at| r.runs.find(pool, at));
+            walk.push(t.elapsed().as_secs_f64() * 1e3);
+            // As `NativeHost::memory_table_by_page` makes it: the index by page, then the table.
+            let t = Instant::now();
+            let by_page = r.runs.by_page();
+            let got = addr::build_regions_skipping(&maps, &mut skipped, 1000, true, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
+            skip.push(t.elapsed().as_secs_f64() * 1e3);
+            drop(by_page);
+            assert!(got == want && skipped.keys == walked.keys, "frame {frame}: the tables differ");
+            // `NativeHost::free_idle_pairs`' look for pairs whose runs went, over this table's pairs.
+            let t = Instant::now();
+            let gone = skipped.keys.iter().flatten().filter(|k| addr::Pairs::region(k).is_some_and(|(from, size)| !r.runs.has(k.pool, from, size))).count();
+            idle.push(t.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(gone);
+            extra.push(r.runs.census().extra_runs as f64);
+            follow.push(followed);
+            words.push(got.len() as f64);
+            // The last table's mappings and runs, for `page_tables_of_a_snapshot`.
+            let mut snap = String::new();
+            for m in &maps {
+                snap += &format!("m {} {} {} {} {}
+", m.at, m.len, m.pool, m.pool_len, m.offset);
+            }
+            for &pool in lens.keys() {
+                let mut at = 0;
+                loop {
+                    if let Some((from, size)) = r.runs.find(pool, at) {
+                        snap += &format!("r {pool} {from} {size}
+");
+                    }
+                    match r.runs.next_start(pool, at) {
+                        Some(s) => at = s,
+                        None => break,
+                    }
+                }
+            }
+            std::fs::write(snapshot_path(), snap).expect("write the snapshot");
+            pages.push(maps.iter().map(|m| (m.len / PAGE) as f64).sum());
+            runs.push(r.runs.census().runs as f64);
+        }
+        println!(
+            "{} tables of {} follows: pages mapped for the GPU {:.0}, runs {:.0} (+{:.0} over them), table words {:.0}; median ms: page by page {:.2}, a run at a time with the index {:.2}, reachable {:.2}, follow {:.2}, gone pairs {:.2}",
+            walk.len(),
+            follows,
+            median(&mut pages),
+            median(&mut runs),
+            median(&mut extra),
+            median(&mut words),
+            median(&mut walk),
+            median(&mut skip),
+            median(&mut reach),
+            median(&mut follow),
+            median(&mut idle),
+        );
+    }
+
+    fn h_chunk(r: &Replay) -> u64 {
+        r.header.chunk.max(2 * PAGE)
+    }
+
+    /// Where `page_tables_of_a_trace` leaves its last table's mappings and runs (game data: it
+    /// stays on the machine, outside the tree).
+    fn snapshot_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("baremetal-page-tables.snap")
+    }
+
+    /// The page table of the snapshot `page_tables_of_a_trace` left, built page by page and a run
+    /// at a time, 20 times each: the time of each, of the empty blocks alone, and the table's size.
+    #[test]
+    #[ignore]
+    fn page_tables_of_a_snapshot() {
+        use super::super::addr::{self, Mapping};
+        use std::time::Instant;
+        let Ok(text) = std::fs::read_to_string(snapshot_path()) else {
+            eprintln!("no snapshot: run page_tables_of_a_trace first");
+            return;
+        };
+        let (mut maps, mut runs) = (Vec::new(), HashMap::<usize, Vec<(u64, u64)>>::new());
+        for line in text.lines() {
+            let f: Vec<u64> = line[2..].split(' ').map(|v| v.parse().unwrap()).collect();
+            match &line[..1] {
+                "m" => maps.push(Mapping { at: f[0], len: f[1], pool: f[2] as usize, base: 0x7000_0000 + f[2] as usize * (1 << 30), pool_len: f[3], offset: f[4] }),
+                _ => runs.entry(f[0] as usize).or_default().push((f[1], f[2])),
+            }
+        }
+        runs.values_mut().for_each(|r| r.sort_unstable());
+        let search = |pool: usize, at: u64| {
+            let r = runs.get(&pool)?;
+            r[..r.partition_point(|r| r.0 <= at)].last().copied().filter(|&(from, n)| at < from + n)
+        };
+        let lens: HashMap<usize, u64> = maps.iter().map(|m| (m.pool, m.pool_len)).collect();
+        let t = Instant::now();
+        let by_page = super::super::regions::ByPage::new(runs.iter().map(|(&pool, r)| (pool, lens.get(&pool).copied().unwrap_or(0), &r[..])));
+        println!("the index by page: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+        let find = |pool: usize, at: u64| by_page.find(pool, at);
+        let next = |pool: usize, at: u64| by_page.next_start(pool, at);
+        for m in &maps {
+            assert_eq!(find(m.pool, m.offset), search(m.pool, m.offset));
+        }
+        let time = |f: &mut dyn FnMut() -> Vec<u32>| {
+            let mut ms: Vec<f64> = (0..20)
+                .map(|_| {
+                    let t = Instant::now();
+                    std::hint::black_box(f());
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            ms[10]
+        };
+        // How many lookups a table makes, and what they cost alone.
+        let (finds, nexts) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+        let counted = addr::build_regions_skipping(
+            &maps,
+            &mut addr::Pairs::chunked(64 << 20),
+            1000,
+            true,
+            &|p, a| {
+                finds.set(finds.get() + 1);
+                find(p, a)
+            },
+            &|p, a| {
+                nexts.set(nexts.get() + 1);
+                next(p, a)
+            },
+        );
+        std::hint::black_box(counted);
+        let probes: Vec<(usize, u64)> = maps.iter().map(|m| (m.pool, m.offset)).collect();
+        let lookups = time(&mut || {
+            probes.iter().map(|&(p, a)| find(p, a).map_or(0, |r| r.0) + next(p, a).unwrap_or(0)).map(|v| v as u32).collect()
+        });
+        let keys: Vec<addr::PairKey> = maps.iter().filter_map(|m| find(m.pool, m.offset).map(|(f, n)| addr::Pairs::region_key(m.pool, m.base, m.pool_len, f, n))).collect();
+        let mut warm = addr::Pairs::chunked(64 << 20);
+        let paired = time(&mut || keys.iter().map(|&k| warm.pair(k).unwrap_or(0)).collect());
+        println!("lookups a table: {} finds, {} nexts; the finds and nexts of one per mapping alone {lookups:.2} ms; a pair for each of {} mappings' runs {paired:.2} ms", finds.get(), nexts.get(), keys.len());
+        for keep in [false, true] {
+            let words = addr::build_regions_skipping(&maps, &mut addr::Pairs::chunked(64 << 20), 1000, keep, &find, &next);
+            let blocks = (words.len() - 4096) / 8192;
+            let walk = time(&mut || addr::build_regions_keeping(&maps, &mut addr::Pairs::chunked(64 << 20), 1000, keep, &find));
+            let skip = time(&mut || addr::build_regions_skipping(&maps, &mut addr::Pairs::chunked(64 << 20), 1000, keep, &find, &next));
+            let empty = time(&mut || [1000u32, 0].repeat(blocks * 4096));
+            println!(
+                "keep {keep}: {} mappings, {} runs, {blocks} blocks ({} MiB); median ms: page by page {walk:.2}, a run at a time {skip:.2}, the empty blocks alone {empty:.2}",
+                maps.len(),
+                runs.values().map(Vec::len).sum::<usize>(),
+                (words.len() * 4) >> 20,
+            );
+        }
+    }
 }
