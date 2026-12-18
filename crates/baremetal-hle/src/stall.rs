@@ -449,7 +449,8 @@ fn start_load_line() {
 
 /// Raises the host threads of other crates that the classes put in the frame class by name
 /// (`thread_class::RAISED_BY_NAME`: the GPU's submit thread, which title threads wait for when
-/// its queue is full) with an override, once each: 5, 15 and 30 s after the title starts, then
+/// its queue is full, and its timer thread, which runs held GPU work under the title lock) with an
+/// override, once each: 5, 15 and 30 s after the title starts, then
 /// every minute, as such threads are made when the title first needs them.
 fn start_raising() {
     if !crate::thread_class::on() {
@@ -469,7 +470,7 @@ fn start_raising() {
                 }
                 raised.push(t.id);
                 // SAFETY: the thread was alive a moment ago, and these threads live as long as the
-                // process (the submit thread ends only with it).
+                // process (the submit and timer threads end only with it).
                 let ok = unsafe {
                     baremetal_platform::thread::raise_other(
                         t.key,

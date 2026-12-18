@@ -4,8 +4,8 @@
 //! * frame, user-interactive (kept on the performance cores): as before the title's main thread
 //!   and the thread that presents (`TitleQos::Frame`) and our audio threads; now also the title's
 //!   render thread (its entry title+0x23cefb0, which the title starts at BELOW_NORMAL), title
-//!   threads it asks HIGHEST or TIME_CRITICAL for, and the GPU's submit thread (raised from
-//!   outside with an override: its code is the GPU crate's);
+//!   threads it asks HIGHEST or TIME_CRITICAL for, and the GPU's submit and timer threads (raised
+//!   from outside with an override: their code is the GPU crate's);
 //! * work, user-initiated: title threads asked ABOVE_NORMAL for, the DirectStorage workers;
 //! * bookkeeping, utility (the efficiency cores): title threads asked LOWEST or IDLE for, and our
 //!   own watchers: the footprint line, the stall report and the load line, the memory watches.
@@ -173,8 +173,12 @@ pub(crate) fn title_priority_set(priority: i32) {
     }
 }
 
-/// Host threads of other crates raised to the frame class by name, from outside.
-pub(crate) const RAISED_BY_NAME: &[&str] = &["baremetal submit"];
+/// Host threads of other crates raised to the frame class by name, from outside: the GPU's submit
+/// thread, and its timer thread (`glue::start_timer`), which runs the held GPU work whose fences
+/// come in under the title lock. At its default priority (31) the timer held that lock about half
+/// of a world frame on build 1752 while the title's job workers ran at 47, and every thread that
+/// needs the lock waited for the slowest one on two performance cores.
+pub(crate) const RAISED_BY_NAME: &[&str] = &["baremetal submit", "baremetal native host"];
 
 #[cfg(test)]
 mod tests {
@@ -187,6 +191,14 @@ mod tests {
         assert!(!on_of(Some("0"), true));
         assert!(!on_of(Some("off"), true));
         assert!(on_of(Some("1"), false));
+    }
+
+    /// The GPU crate's threads that title threads wait on are raised by their names (the
+    /// timer's is `baremetal_gpu::native::glue::start_timer`'s; the submit thread's its `Fifo`'s).
+    #[test]
+    fn the_gpu_threads_the_frame_waits_on_are_raised() {
+        assert!(RAISED_BY_NAME.contains(&"baremetal submit"));
+        assert!(RAISED_BY_NAME.contains(&"baremetal native host"));
     }
 
     #[test]
