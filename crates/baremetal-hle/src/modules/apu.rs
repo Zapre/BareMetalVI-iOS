@@ -12,6 +12,7 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use opus_pure::OpusDecoder;
 
@@ -323,9 +324,26 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
+/// Nanoseconds spent in [`process`] and packets it took, since [`take_decode_stats`] last read
+/// them. The console's APU decodes in hardware; here it is the title's own thread that waits.
+static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+static DECODE_PACKETS: AtomicU64 = AtomicU64::new(0);
+
+/// The decode time (ns) and packets since the last call, for the WASAPI line once a second.
+pub(crate) fn take_decode_stats() -> (u64, u64) {
+    (DECODE_NS.swap(0, Relaxed), DECODE_PACKETS.swap(0, Relaxed))
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+    let started = std::time::Instant::now();
+    decode(decoder, options, command, result);
+    DECODE_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    DECODE_PACKETS.fetch_add(1, Relaxed);
+}
+
+fn decode(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -523,6 +541,9 @@ mod tests {
             S_OK
         );
         assert_eq!(total, 2);
+        // The decode is counted for the WASAPI line (other tests may decode meanwhile: at least).
+        let (ns, packets) = take_decode_stats();
+        assert!(packets >= 1 && ns > 0, "{packets} packets in {ns} ns");
         // Two results queued for stream 3: its queue is full.
         assert_eq!(
             XApuEnqueueCommand(handle, (&raw const process).cast(), &mut total),

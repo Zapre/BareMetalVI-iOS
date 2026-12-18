@@ -597,6 +597,8 @@ impl Shared {
         }
         let interval = state.logged.elapsed();
         if interval.as_secs() >= 1 {
+            // Opus decoded for the title's APU calls on its own threads since the last line.
+            let (apu_ns, apu_packets) = crate::modules::apu::take_decode_stats();
             if state.released > 0 || state.dry_frames > 0 {
                 let ms = |d: Duration| d.as_millis() as u64;
                 tracing::info!(
@@ -610,6 +612,8 @@ impl Shared {
                     lead_ms = state.lead.now as u64 * 1000 / u64::from(self.format.rate),
                     longest_pass_ms = ms(state.longest_pass),
                     longest_take_ms = ms(state.longest_take),
+                    apu_decode_us = apu_ns / 1000,
+                    apu_packets,
                     "WASAPI: render client released frames in the last second"
                 );
             }
