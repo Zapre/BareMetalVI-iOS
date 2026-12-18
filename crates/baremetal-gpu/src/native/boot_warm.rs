@@ -163,8 +163,6 @@ pub(super) fn end() {
 /// The stage (module docs): `Start::before_title` of the iOS app's launch.
 #[cfg(target_vendor = "apple")]
 pub fn before_title() {
-    // A list of the title's pipelines new to this phone, made once (`compile_once`).
-    super::compile_once::run();
     if !baremetal_core::switches::PREWARM_FIRST.on() {
         tracing::info!("no shader stage before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;

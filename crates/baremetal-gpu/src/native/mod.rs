@@ -53,9 +53,8 @@ pub(crate) mod compute_warm;
 #[cfg(any(test, target_vendor = "apple"))]
 pub mod boot_warm;
 pub mod compile_list;
-#[cfg(any(test, target_vendor = "apple"))]
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-pub(crate) mod compile_once;
+pub mod compile_once;
 pub(crate) mod follow;
 pub(crate) mod release_views;
 pub(crate) mod runs_idle;
