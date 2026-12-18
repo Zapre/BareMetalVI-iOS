@@ -23,7 +23,8 @@
 //! CPU share, the wait with what it waits on, the host frames above the title's code and the guest call stack. A
 //! thread at 99% with no noted wait is the title spinning in its own code (polling a flag); the guest stack says
 //! where. Other threads (the GPU's workers, the audio thread, the app's own) get one line each. Then every
-//! subsystem that registered a reporter writes its lines.
+//! subsystem that registered a reporter writes its lines, from a thread of their own and for at most 5 s: a
+//! read of title memory the kernel holds must not end the report, nor the reports after it.
 //!
 //! Nothing is stopped to make the report: thread states and stacks are read while the threads run (through the
 //! kernel, so a stack that changes under the reader gives a short or odd list, never a fault). The thread that
@@ -42,6 +43,10 @@ const REPEAT: u64 = 60;
 /// Host frames named on a title thread's `host:` line and on a host thread's line.
 const HOST_FRAMES: usize = 10;
 const HOST_THREAD_FRAMES: usize = 5;
+/// Host frames named on the line of a host thread whose place is the point ([`host_thread_frames`]).
+const DEEP_HOST_THREAD_FRAMES: usize = 16;
+/// How long a report waits for the reporters' lines (`progress::run_reporters`).
+const REPORTERS_WAIT: Duration = Duration::from_secs(5);
 /// Guest frames listed for a thread.
 const GUEST_FRAMES: usize = 64;
 
@@ -344,7 +349,7 @@ fn report(what: &str, number: u32, line: &mut dyn FnMut(&str)) {
             "stall: host thread '{}' id {} {}, cpu {}%: ",
             t.name, t.id, t.state, t.cpu
         );
-        for (i, &a) in t.frames.iter().take(HOST_THREAD_FRAMES).enumerate() {
+        for (i, &a) in t.frames.iter().take(host_thread_frames(&t.name, t.state)).enumerate() {
             if i > 0 {
                 text.push_str(" < ");
             }
@@ -352,12 +357,35 @@ fn report(what: &str, number: u32, line: &mut dyn FnMut(&str)) {
         }
         line(&text);
     }
-    for (name, reporter) in progress::reporters() {
-        reporter(&mut |l| line(&format!("stall: [{name}] {l}")));
+    match progress::run_reporters(REPORTERS_WAIT, &mut |name, l| line(&format!("stall: [{name}] {l}"))) {
+        progress::Reported::Done => {}
+        progress::Reported::Late => line(&format!(
+            "stall: a reporter did not finish in {} s and is left running (a read of title memory the kernel holds?); \
+             its thread 'stall-reporters' is listed in the next report",
+            REPORTERS_WAIT.as_secs()
+        )),
+        progress::Reported::EarlierStillRunning => {
+            line("stall: no reporter ran: one of an earlier report's has still not finished (see 'stall-reporters')")
+        }
     }
     line(&format!(
         "stall: end of report {number}: {with_title} threads with title code or in a noted wait"
     ));
+}
+
+/// The host frames named on a host thread's line: more for the GPU's threads that run title work under the
+/// title lock (`thread_class::RAISED_BY_NAME`), for the reporters' own thread, and for any thread the kernel
+/// holds in an uninterruptible wait. A phone (launch 1797605634) stood with Metal's submission thread in such a
+/// wait and the title lock held for good, and five frames showed neither where nor why.
+fn host_thread_frames(name: &str, state: &str) -> usize {
+    if state == "waiting (uninterruptible)"
+        || name == "stall-reporters"
+        || crate::thread_class::RAISED_BY_NAME.contains(&name)
+    {
+        DEEP_HOST_THREAD_FRAMES
+    } else {
+        HOST_THREAD_FRAMES
+    }
 }
 
 /// Most threads the load line names.
@@ -1089,6 +1117,16 @@ mod load_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gpu_threads_and_threads_the_kernel_holds_get_the_deep_stack() {
+        assert_eq!(host_thread_frames("baremetal native host", "waiting"), DEEP_HOST_THREAD_FRAMES);
+        assert_eq!(host_thread_frames("baremetal submit", "running"), DEEP_HOST_THREAD_FRAMES);
+        assert_eq!(host_thread_frames("stall-reporters", "waiting"), DEEP_HOST_THREAD_FRAMES);
+        assert_eq!(host_thread_frames("", "waiting (uninterruptible)"), DEEP_HOST_THREAD_FRAMES);
+        assert_eq!(host_thread_frames("dstorage 0", "waiting"), HOST_THREAD_FRAMES);
+        const { assert!(DEEP_HOST_THREAD_FRAMES > HOST_THREAD_FRAMES) };
+    }
 
     #[test]
     fn the_switch_gives_the_limit() {
