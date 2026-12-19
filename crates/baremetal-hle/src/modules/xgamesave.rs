@@ -311,6 +311,10 @@ fn commit(
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    // The rename itself survives a power loss once the folder is synced too
+    // (a killed process keeps it either way). Best effort.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     step();
     Ok(())
 }
@@ -467,8 +471,28 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container; one line in
+    /// the log for each.
     fn submit(&self) -> HRESULT {
+        let started = std::time::Instant::now();
+        let hr = self.apply();
+        let (written, deleted) = self.changes.iter().fold((0usize, 0usize), |(w, d), (_, data)| match data {
+            Some(data) => (w + data.len(), d),
+            None => (w, d + 1),
+        });
+        tracing::info!(
+            container = self.name,
+            blobs_written = self.changes.len() - deleted,
+            bytes = written,
+            deleted,
+            result = format_args!("{:#010x}", hr as u32),
+            ms = started.elapsed().as_millis() as u64,
+            "game save: commit"
+        );
+        hr
+    }
+
+    fn apply(&self) -> HRESULT {
         #[cfg(test)]
         tests::COMMITTED_ON.with(|t| t.set(t.get() + 1));
         let _saves = saves_lock();
@@ -553,8 +577,23 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
-/// Reads the named blobs (all of them for `None`) of a container.
+/// Reads the named blobs (all of them for `None`) of a container; one line
+/// in the log for each read.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    let result = read_version(c, names);
+    match &result {
+        Ok(blobs) => tracing::info!(
+            container = c.name,
+            blobs = blobs.len(),
+            bytes = blobs.iter().map(|(_, d)| d.len()).sum::<usize>(),
+            "game save: read"
+        ),
+        Err(hr) => tracing::info!(container = c.name, result = format_args!("{:#010x}", *hr as u32), "game save: read failed"),
+    }
+    result
+}
+
+fn read_version(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
@@ -728,7 +767,11 @@ extern "system" fn delete_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+        (Some(p), Some(name)) if valid_container(&name) => {
+            let hr = delete(&p.root, &name);
+            tracing::info!(container = name, result = format_args!("{:#010x}", hr as u32), "game save: delete");
+            hr
+        }
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
     };
@@ -1148,6 +1191,10 @@ mod tests {
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
+        slot_update(root, display, changes).submit()
+    }
+
+    fn slot_update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> Update {
         Update {
             name: "Slot".into(),
             dir: container_dir(root, "Slot"),
@@ -1157,7 +1204,6 @@ mod tests {
                 .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
                 .collect(),
         }
-        .submit()
     }
 
     /// The container `Slot`: display name and blobs.
@@ -1186,12 +1232,12 @@ mod tests {
             return;
         };
         let root = PathBuf::from(root);
+        let changes = [("a", Some("new a")), ("b", None), ("c", Some("new c"))];
         let hr = if op == "update" {
-            update(
-                &root,
-                "two",
-                &[("a", Some("new a")), ("b", None), ("c", Some("new c"))],
-            )
+            update(&root, "two", &changes)
+        } else if op == "queued" {
+            // Committed on the saves thread, as the title's submits are.
+            commit_later(slot_update(&root, "two", &changes)).recv().unwrap()
         } else {
             delete(&root, "Slot")
         };
@@ -1199,16 +1245,16 @@ mod tests {
         println!("FINISHED");
     }
 
-    /// Kills a process in the middle of an update (and of a deletion) at
-    /// every step: what is left is the whole old container or the whole
-    /// new one.
+    /// Kills a process in the middle of an update (on the caller's thread and
+    /// on the saves thread) and of a deletion, at every step: what is left
+    /// is the whole old container or the whole new one.
     #[test]
     fn a_kill_at_any_step_leaves_old_or_new() {
         let new = Some((
             "two".into(),
             vec![("a".into(), "new a".into()), ("c".into(), "new c".into())],
         ));
-        for (op, after) in [("update", new), ("delete", None)] {
+        for (op, after) in [("update", new.clone()), ("queued", new), ("delete", None)] {
             let mut seen = (0, 0);
             for stop in 1.. {
                 let dir = tempfile::tempdir().unwrap();
