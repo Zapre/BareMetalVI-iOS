@@ -88,9 +88,9 @@ pub fn fits(count: usize) -> bool {
 }
 
 /// Level 1 of the table: 4096 dwords (address bits 28-39), a level-2 block number.
-const LEVEL_1: usize = 4096;
+pub(super) const LEVEL_1: usize = 4096;
 /// A level-2 block: 4096 entries of two dwords (address bits 16-27).
-const BLOCK: usize = 4096 * 2;
+pub(super) const BLOCK: usize = 4096 * 2;
 
 /// What a view pair shows: `[chunk * CHUNK, ..)` of pool `pool` (whose mapping is at `base`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,7 +103,7 @@ pub struct PairKey {
 }
 
 /// A mapping of the pool table, as the table builder reads it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub at: u64,
     pub len: u64,
@@ -238,6 +238,11 @@ impl Pairs {
             }
         };
         Some(n as u32 + 1)
+    }
+
+    /// Whether a key with no pair would find none ([`Self::pair`] gives `None`).
+    pub fn full(&self) -> bool {
+        self.free.is_empty() && self.keys.len() + 1 >= reserved() / 2
     }
 
     /// Slot `n` holds another key, or none, than it did: a heap that wrote it has it wrong.
@@ -487,19 +492,41 @@ pub fn build_regions_skipping(
     let mut words = Vec::with_capacity(LEVEL_1 + (1 + blocks) * BLOCK);
     words.resize(LEVEL_1, 0);
     words.extend_from_slice(&empty);
-    let block = |words: &mut Vec<u32>, l1: usize| -> usize {
+    let mut block = |words: &mut Vec<u32>, l1: usize| -> Option<usize> {
         if words[l1] == 0 {
             words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
             words.extend_from_slice(&empty);
         }
-        LEVEL_1 + words[l1] as usize * BLOCK
+        Some(LEVEL_1 + words[l1] as usize * BLOCK)
     };
+    walk_regions(maps, pairs, first, keep_blocks, run, next, (0, 1 << 40), &mut words, &mut block);
+    words
+}
+
+/// The walk of [`build_regions_skipping`] over the pages of `maps` in `[lo, hi)` (`span`): the
+/// whole table's, or a patch's 256 MiB regions ([`super::table_patch`]), which then passes only the
+/// mappings that reach them. `block(words, l1)` is where the level-2 block of region `l1` starts in
+/// `words`, made if the table has none; `None` stops the walk (a patch's table has no such block),
+/// and the walk then returns `false`. Pairs are asked for in the order of the pages: a run's pair
+/// is made at its first page, as in the whole table's walk.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn walk_regions(
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    keep_blocks: bool,
+    run: &dyn Fn(usize, u64) -> Option<(u64, u64)>,
+    next: &dyn Fn(usize, u64) -> Option<u64>,
+    (lo, hi): (u64, u64),
+    words: &mut Vec<u32>,
+    block: &mut dyn FnMut(&mut Vec<u32>, usize) -> Option<usize>,
+) -> bool {
     let mut last: Option<(usize, u64, u64, Option<u32>)> = None;
     for m in maps {
         // Addresses of 40 bits only, and pages wholly in the pool: the bytes in the pool grow
         // with the page, so the first page past either ends the mapping's pages.
-        let end = ((m.at + m.len) & !(PAGE - 1)).min(1 << 40);
-        let mut page = m.at.next_multiple_of(PAGE);
+        let end = ((m.at + m.len) & !(PAGE - 1)).min(1 << 40).min(hi);
+        let mut page = m.at.next_multiple_of(PAGE).max(lo);
         while page < end {
             let pool_at = m.offset + (page - m.at);
             if pool_at + PAGE > m.pool_len {
@@ -521,7 +548,9 @@ pub fn build_regions_skipping(
                     .map_or(end, |s| page.saturating_add(s.saturating_sub(pool_at).max(1).next_multiple_of(PAGE)).min(end));
                 if keep_blocks {
                     for l1 in page >> 28..=(stop - PAGE).min(page + (in_pool - 1) * PAGE) >> 28 {
-                        block(&mut words, l1 as usize);
+                        if block(words, l1 as usize).is_none() {
+                            return false;
+                        }
                     }
                 }
                 page = stop;
@@ -534,7 +563,7 @@ pub fn build_regions_skipping(
                 let l1 = (page >> 28) as usize;
                 let to = (((page >> 28) + 1) << 28).min(stop);
                 if pair.is_some() || keep_blocks {
-                    let at = block(&mut words, l1);
+                    let Some(at) = block(words, l1) else { return false };
                     if pair.is_some() {
                         let from = at + 2 * ((page >> 16) as usize & 0xFFF);
                         words[from..from + 2 * ((to - page) / PAGE) as usize].as_chunks_mut::<2>().0.fill(entry);
@@ -544,7 +573,7 @@ pub fn build_regions_skipping(
             }
         }
     }
-    words
+    true
 }
 
 /// A root view's pair and offset where a view is over a run of pages: the address is at byte
