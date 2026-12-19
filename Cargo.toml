@@ -47,6 +47,8 @@ miniz_oxide = "0.9.1"
 bcdec_rs = "0.2.1"
 # CRC-32 of the packs' overlays with the CPU's CRC instructions (MIT OR Apache-2.0, pure Rust).
 crc32fast = "1.5.6"
+# zlib streams of DirectStorage requests (Zlib licence, pure Rust; the Rust allocator, not C's).
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
