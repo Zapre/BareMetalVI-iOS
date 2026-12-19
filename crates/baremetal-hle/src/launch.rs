@@ -552,6 +552,8 @@ pub fn start(start: Start) -> Result<Running, String> {
     if STARTED.swap(true, Ordering::SeqCst) {
         return Err("a title was already started in this process (restart the app to start again)".into());
     }
+    // The app set the switches before this (between its stages) and does not after: they are kept from here on.
+    baremetal_core::switches::freeze();
     let result = prepare(start);
     if let Err(e) = &result {
         tracing::error!("boot: start failed: {e:#}");

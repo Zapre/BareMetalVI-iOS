@@ -14,6 +14,7 @@
 //! exercise environment functions. `xtask/src/switches.rs` lists them.
 
 use std::ffi::{OsStr, OsString};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 mod list;
 
@@ -107,6 +108,55 @@ pub struct Switch {
     pub purpose: &'static str,
     /// A switch this one has no effect without.
     pub requires: Option<&'static str>,
+    /// Its place in [`ALL`] (`u16::MAX` for one that is not there): where [`Switch::on`] keeps its answer once the
+    /// title runs ([`freeze`]).
+    pub index: u16,
+}
+
+/// Whether the switches are frozen ([`freeze`]).
+static FROZEN: AtomicBool = AtomicBool::new(false);
+/// [`Switch::on`]'s answers once frozen, by [`Switch::index`]: 0 not read yet, 1 off, 2 on.
+static ON: [AtomicU8; ALL.len()] = [const { AtomicU8::new(0) }; ALL.len()];
+
+/// The environment's switches stay as they are from now on: the title starts. The app sets them before that,
+/// between its stages, and never after. From here [`Switch::on`] reads each switch once more and then answers from
+/// a cache: some sites ask per draw or per dispatch, and every read of the environment takes the environment's
+/// lock and walks it name by name. (Before this, and in tests, each call reads the environment.)
+pub fn freeze() {
+    FROZEN.store(true, Ordering::Release);
+}
+
+/// The answer kept in `slot` (0 not read yet, 1 off, 2 on), else `read`'s, which is kept there.
+fn kept_or(slot: &AtomicU8, read: impl FnOnce() -> bool) -> bool {
+    match slot.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = read();
+            slot.store(1 + u8::from(on), Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// `name`'s place in `names`, at compile time ([`Switch::index`]); `u16::MAX` if it is not there.
+#[doc(hidden)]
+pub const fn index_in(names: &[&str], name: &str) -> u16 {
+    let mut i = 0;
+    while i < names.len() {
+        let (a, b) = (names[i].as_bytes(), name.as_bytes());
+        if a.len() == b.len() {
+            let mut k = 0;
+            while k < a.len() && a[k] == b[k] {
+                k += 1;
+            }
+            if k == a.len() {
+                return i as u16;
+            }
+        }
+        i += 1;
+    }
+    u16::MAX
 }
 
 impl Switch {
@@ -133,8 +183,17 @@ impl Switch {
     }
 
     /// Whether the switch is on under its [`Rule`]. A [`Rule::Value`] switch is on when it is set.
-    /// Reads the environment at each call; [`switch_on!`](crate::switch_on) reads it once.
+    /// Reads the environment at each call until the title starts, then once more ([`freeze`]);
+    /// [`switch_on!`](crate::switch_on) reads it once per call site.
     pub fn on(&self) -> bool {
+        match (FROZEN.load(Ordering::Acquire), ON.get(self.index as usize)) {
+            (true, Some(slot)) => kept_or(slot, || self.read_on()),
+            _ => self.read_on(),
+        }
+    }
+
+    /// [`Switch::on`] from the environment as it is now.
+    fn read_on(&self) -> bool {
         match self.rule {
             Rule::Number => crate::env_flag(self.name, self.default == "on"),
             _ => self.on_for(self.var_os().as_deref()),
@@ -213,10 +272,13 @@ macro_rules! switches {
                 rule: $crate::switches::Rule::$rule,
                 purpose: $purpose,
                 requires: $crate::switches::switches!(@requires $($req)?),
+                index: $crate::switches::index_in(NAMES, concat!("BAREMETAL_", stringify!($name))),
             };
         )*
         /// Every switch, in the order of the table.
         pub const ALL: &[$crate::switches::Switch] = &[$($name),*];
+        /// Their names, in the same order: what [`Switch::index`](crate::switches::Switch::index) counts in.
+        const NAMES: &[&str] = &[$(concat!("BAREMETAL_", stringify!($name))),*];
     };
     (@requires) => { None };
     (@requires $req:ident) => { Some(concat!("BAREMETAL_", stringify!($req))) };
@@ -359,6 +421,7 @@ mod tests {
             rule: Rule::Set,
             purpose: "Test input",
             requires: None,
+            index: u16::MAX,
         };
         let read = || crate::switch_on!(ONCE);
         // SAFETY: no other test or thread reads this variable.
@@ -401,7 +464,35 @@ mod tests {
             rule: Rule::Set,
             purpose: "Test input",
             requires: None,
+            index: u16::MAX,
         }
+    }
+
+    #[test]
+    fn each_switch_knows_its_place_in_the_table() {
+        for (i, s) in ALL.iter().enumerate() {
+            assert_eq!(s.index as usize, i, "{}", s.name);
+        }
+        assert_eq!(index_in(&["BAREMETAL_A", "BAREMETAL_AB"], "BAREMETAL_AB"), 1);
+        assert_eq!(index_in(&["BAREMETAL_AB"], "BAREMETAL_A"), u16::MAX);
+    }
+
+    /// Once frozen, a switch is read once and its answer kept: the environment is not read again.
+    #[test]
+    fn a_kept_answer_is_read_once() {
+        let slot = AtomicU8::new(0);
+        let reads = std::cell::Cell::new(0);
+        let read = |on: bool| {
+            reads.set(reads.get() + 1);
+            on
+        };
+        assert!(kept_or(&slot, || read(true)));
+        assert!(kept_or(&slot, || read(false)), "the kept answer, not a new read");
+        assert_eq!(reads.get(), 1);
+        let off = AtomicU8::new(0);
+        assert!(!kept_or(&off, || read(false)));
+        assert!(!kept_or(&off, || read(true)));
+        assert_eq!(reads.get(), 2);
     }
 
     #[test]
@@ -466,6 +557,7 @@ mod tests {
             rule: Rule::UnlessZero,
             purpose: "Test input",
             requires: None,
+            index: u16::MAX,
         };
         const NUMBER: Switch = Switch {
             name: "BAREMETAL_TEST_REGISTRY_NUMBER",
