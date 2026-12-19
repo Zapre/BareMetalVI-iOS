@@ -344,6 +344,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     retired_tables: RefCell<Vec<(u64, Option<u64>, Rc<Pages<B>>)>>,
     memory_table_words_len: RefCell<HashMap<u64, usize>>,
+    /// What each heap's page table over runs was built from (`runs_table`), and that table.
+    memory_table_inputs: RefCell<HashMap<u64, runs_table::Built<B>>>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -993,6 +995,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
             memory_table_words_len: RefCell::default(),
+            memory_table_inputs: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -5511,25 +5514,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// [`Self::memory_table`] where a view is over a run of pages: the table of the runs
     /// [`Self::follow_runs`] just brought up to date.
-    fn memory_table_by_page(&self, heap: &NativeHeap<B>, view: &PageView, before: u64) -> Result<Rc<Pages<B>>, String> {
+    fn memory_table_by_page(&self, heap: &NativeHeap<B>, view: &Rc<PageView>, before: u64) -> Result<Rc<Pages<B>>, String> {
         if let Some(live) = &self.live {
             live.note_table();
         }
         self.free_idle_pairs();
+        let stamp = before ^ self.runs_stamp();
+        // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: a lookup into a page no run holds marks the page.
+        let keep_blocks = self.runs_idle.borrow().on();
+        // `BAREMETAL_MEMORY_TABLE_FAST=runs`: what the heap's table was built from, unchanged, gives it unbuilt
+        // (after the idle pairs went). `use_marks` then keeps the last build's regions: the same words.
+        if let Some(table) = self.unchanged_runs_table(heap, &self.table_inputs(heap, view, keep_blocks), stamp) {
+            return Ok(table);
+        }
         let words = {
             let mut c = self.contract.borrow_mut();
             let runs = self.regions.as_ref().expect("views by page").borrow();
-            // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: a lookup into a page no run holds marks the page.
-            let keep_blocks = self.runs_idle.borrow().on();
             let by_page = runs.by_page();
             addr::build_regions_skipping(&view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at))
         };
-        let stamp = before ^ self.runs_stamp();
         if super::options::memory_uses() {
             self.use_marks.borrow_mut().regions = super::use_marks::regions_of_blocks(&words);
         }
-        // `BAREMETAL_MEMORY_TABLE_FAST=runs`: the same words keep the table, others reuse a retired buffer.
-        self.place_runs_table(heap, &words, stamp)
+        // The same words keep the table, others reuse a retired buffer; the inputs are taken after the build, which
+        // may have made pairs.
+        self.place_runs_table(heap, &words, stamp, Some(self.table_inputs(heap, view, keep_blocks)))
     }
 
     /// For the memory trace: the pages of the pools the GPU can reach as the mapping list is

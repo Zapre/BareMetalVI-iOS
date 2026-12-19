@@ -1885,6 +1885,83 @@ mod tests {
         );
     }
 
+    /// `BAREMETAL_POOL_REPLAY=<trace>`: `BAREMETAL_MEMORY_TABLE_FAST=runs`'s rule for skipping a page table's build
+    /// (`runs_table::TableInputs`) over a phone's trace, at every follow under the phone's policy. When the
+    /// mappings for the GPU and the runs' generation are what the last build had, the build would be skipped: built
+    /// here anyway, its words must be the last build's. Also counts how many builds the rule saves. (Fresh pairs for
+    /// each build, as `page_tables_of_a_trace` makes them: the pairs' part of the rule is their own state.)
+    #[test]
+    #[ignore]
+    fn the_skip_rule_over_a_trace() {
+        use super::super::addr::{self, Mapping};
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let (h, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let mut r = Replay::new(h, Policy::parse("phone:idle=512,loading,longest=4m").unwrap());
+        let (mut gpu, mut cpu, mut lens) = (TitleMap::default(), TitleMap::default(), HashMap::new());
+        type Key = (u64, u64, usize, usize, u64, u64);
+        let key = |m: &Mapping| -> Key { (m.at, m.len, m.pool, m.base, m.pool_len, m.offset) };
+        // The last build's mappings, runs' generation and words.
+        let mut last: Option<(Vec<Key>, u64, Vec<u32>)> = None;
+        let (mut follows, mut skipped, mut moved_only, mut last_frame) = (0u64, 0u64, 0u64, 0u64);
+        for rec in &recs {
+            match *rec {
+                Record::Map { title_at, len, pool, offset, gpu: for_gpu, .. } => {
+                    let (to, from) = if for_gpu { (&mut gpu, &mut cpu) } else { (&mut cpu, &mut gpu) };
+                    from.cut(title_at, title_at + len);
+                    to.map(title_at, len, pool, offset);
+                }
+                Record::Unmap { title_at, len, .. } => {
+                    gpu.cut(title_at, title_at + len);
+                    cpu.cut(title_at, title_at + len);
+                }
+                _ => {}
+            }
+            let Record::Follow { frame, pools, .. } = rec else {
+                r.record(rec);
+                continue;
+            };
+            for p in pools {
+                lens.insert(p.id as usize, p.len);
+            }
+            r.record(rec);
+            follows += 1;
+            last_frame = *frame;
+            let maps: Vec<Mapping> = gpu
+                .0
+                .iter()
+                .filter_map(|(&at, &(end, pool, offset))| {
+                    let pool = pool? as usize;
+                    Some(Mapping { at, len: end - at, pool, base: 0x7000_0000 + pool * (1 << 30), pool_len: *lens.get(&pool)?, offset })
+                })
+                .collect();
+            let inputs: Vec<_> = maps.iter().map(key).collect();
+            let generation = r.runs.generation();
+            let mut pairs = addr::Pairs::chunked(h_chunk(&r));
+            let by_page = r.runs.by_page();
+            let words = addr::build_regions_skipping(&maps, &mut pairs, 1000, true, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
+            drop(by_page);
+            if let Some((was, was_generation, was_words)) = &last {
+                if *was == inputs && *was_generation == generation {
+                    skipped += 1;
+                    assert!(*was_words == words, "frame {frame}: unchanged inputs built other words");
+                    continue;
+                }
+                if *was_words == words {
+                    moved_only += 1;
+                }
+            }
+            last = Some((inputs, generation, words));
+        }
+        println!(
+            "{follows} follows to frame {last_frame}: the rule skips {skipped} builds ({:.0}%), all with the same words; of the builds it keeps, {moved_only} gave the same words anyway",
+            100.0 * skipped as f64 / follows.max(1) as f64
+        );
+        assert!(follows > 0, "the trace has follows");
+    }
+
     fn h_chunk(r: &Replay) -> u64 {
         r.header.chunk.max(2 * PAGE)
     }
