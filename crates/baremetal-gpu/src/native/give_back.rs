@@ -213,6 +213,16 @@ pub fn in_use_by_gpu(address: usize, len: usize) -> bool {
     WATCHED.lock().unwrap_or_else(|e| e.into_inner()).in_use(address, len)
 }
 
+/// [`in_use_by_gpu`] without waiting for its lock (`None`: held), for a stall report's fault line,
+/// which must not wait on a thread the kernel holds.
+pub fn try_in_use_by_gpu(address: usize, len: usize) -> Option<bool> {
+    match WATCHED.try_lock() {
+        Ok(mut w) => Some(w.in_use(address, len)),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().in_use(address, len)),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// For the memory trace: the buffers over pool pages that are not gone, and their bytes.
 pub fn census() -> (usize, u64) {
     WATCHED.lock().unwrap_or_else(|e| e.into_inner()).census()

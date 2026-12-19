@@ -14,6 +14,7 @@
 //! stall: thread 'title' id 31040 running, cpu 99%: not in a noted wait
 //! stall:   guest calls, innermost first: game_scarlett_master 81b200 < 53ebfe0
 //! stall: host thread 'shader-prewarm' id 31051 waiting, cpu 0%: system_kernel __psynch_cvwait+0x8 < ...
+//! stall: [faults] thread 'dstorage-2' id 31060 (pc 0x1f0e1c2a0, sp 0x16f2a3b10): store of 32 bytes at 0x2a40011000: title memory of the stream pool #7 +0x3c011000 (64 KiB page 0x3c01); a buffer the GPU may hold lies over it
 //! stall: [gpu] 3 pipelines queued for the compiler, oldest 212 s
 //! stall: end of report 1: 38 threads with title code or in a noted wait
 //! ```
@@ -89,6 +90,8 @@ struct Seen {
     priority: i32,
     /// Return addresses, innermost first.
     frames: Vec<u64>,
+    /// Its registers, for a thread the kernel holds (`faults`).
+    regs: Option<crate::fault_at::Regs>,
 }
 
 /// Every thread of the process but the calling one.
@@ -146,12 +149,14 @@ fn threads() -> Vec<Seen> {
                 let mut regs = [0u64; ARM_THREAD_STATE64_COUNT as usize / 2];
                 let mut n = ARM_THREAD_STATE64_COUNT;
                 let mut frames = Vec::new();
+                let mut kept = None;
                 if thread_get_state(port, ARM_THREAD_STATE64, regs.as_mut_ptr(), &mut n) == 0 {
                     // x0..x28, then fp, lr, sp, pc.
                     let (fp, lr, pc) = (regs[29], regs[30], regs[32]);
                     let mut out = [0u64; MAX_FRAMES];
                     let got = guest_stack::walk(&[pc, lr], fp, &mut out);
                     frames.extend_from_slice(&out[..got]);
+                    kept = crate::fault_at::Regs::of_state(&regs);
                 }
                 seen.push(Seen {
                     key,
@@ -161,6 +166,7 @@ fn threads() -> Vec<Seen> {
                     cpu,
                     priority,
                     frames,
+                    regs: kept,
                 });
             }
             mach_port_deallocate(mach_task_self_, port);
@@ -362,6 +368,12 @@ fn report(what: &str, number: u32, line: &mut dyn FnMut(&str)) {
         }
         line(&text);
     }
+    // The threads the kernel holds, for the `faults` reporter: their instructions are read off this thread.
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = seen
+        .iter()
+        .filter(|t| t.state == "waiting (uninterruptible)")
+        .filter_map(|t| Some((t.name.clone(), t.id, t.regs?)))
+        .collect();
     match progress::run_reporters(REPORTERS_WAIT, &mut |name, l| line(&format!("stall: [{name}] {l}"))) {
         progress::Reported::Done => {}
         progress::Reported::Late => line(&format!(
@@ -376,6 +388,93 @@ fn report(what: &str, number: u32, line: &mut dyn FnMut(&str)) {
     line(&format!(
         "stall: end of report {number}: {with_title} threads with title code or in a noted wait"
     ));
+}
+
+/// The threads of the latest report the kernel holds in an uninterruptible wait: name, id, registers.
+static HELD: std::sync::Mutex<Vec<(String, u32, crate::fault_at::Regs)>> = std::sync::Mutex::new(Vec::new());
+
+/// Within this many bytes of a thread's stack pointer, an address is taken for its stack.
+#[cfg(target_vendor = "apple")]
+const STACK_NEAR: u64 = 1 << 20;
+
+/// The `faults` reporter: for each thread the kernel holds (the world-entry freezes: Metal's submission thread, and
+/// title and DirectStorage threads beside it), what it is doing at its PC.
+/// - At a load or store (a page fault the kernel holds it on): the address, and where that is: a title pool page
+///   (the stream pool's or another's), whether a buffer the GPU may hold lies over it, the pool's own mapping,
+///   the thread's stack, an image, or none of these.
+/// - Past an `svc`: the call (x16) and x0 to x2, with where a read's or write's buffer is.
+///
+/// It reads the instruction words through the kernel, and a code page the kernel is still bringing in can hold that
+/// read: so it runs among the reporters, on their thread, with their time limit. Nothing here waits for a lock.
+#[cfg(target_vendor = "apple")]
+fn faults(line: &mut dyn FnMut(&str)) {
+    use crate::fault_at::{At, at, call_name};
+    let held = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
+    for (name, id, r) in held {
+        let who = format!("thread '{name}' id {id} (pc {:#x}, sp {:#x})", r.pc, r.sp);
+        let (mut before, mut word) = (None, None);
+        let mut pair = [0u64; 1];
+        if guest_stack::read_words(r.pc.wrapping_sub(4), &mut pair) {
+            (before, word) = (Some(pair[0] as u32), Some((pair[0] >> 32) as u32));
+        } else if guest_stack::read_words(r.pc, &mut pair) {
+            word = Some(pair[0] as u32);
+        }
+        match at(before, word, &r) {
+            At::Access(a) => line(&format!(
+                "{who}: {} of {} bytes at {:#x}: {}",
+                if a.store { "store" } else { "load" },
+                a.bytes,
+                a.address,
+                place(a.address, r.sp)
+            )),
+            At::Call { number, args: [x0, x1, x2] } => {
+                let call = call_name(number).map_or_else(|| format!("call {}", number as i64), str::to_owned);
+                // read, write, pread, pwrite: x1 is the buffer.
+                let buffer = matches!(number, 3 | 4 | 153 | 154)
+                    .then(|| format!("; its buffer is {}", place(x1, r.sp)))
+                    .unwrap_or_default();
+                line(&format!("{who}: in {call} (x16 {}), x0 {x0:#x}, x1 {x1:#x}, x2 {x2:#x}{buffer}", number as i64))
+            }
+            At::Other(Some(w)) => line(&format!("{who}: the instruction there ({w:#010x}) is not a load, store or call")),
+            At::Other(None) => line(&format!(
+                "{who}: its instruction cannot be read (a code page the kernel is bringing in?); the pc is {}",
+                place(r.pc, r.sp)
+            )),
+        }
+    }
+}
+
+/// Where `address` is, for [`faults`].
+#[cfg(target_vendor = "apple")]
+fn place(address: u64, sp: u64) -> String {
+    use crate::modules::xmem_physical::{Place, try_place};
+    let held = |own: usize| match baremetal_gpu::native::give_back::try_in_use_by_gpu(own, 1) {
+        Some(true) => "a buffer the GPU may hold lies over it",
+        Some(false) => "no GPU buffer lies over it",
+        None => "GPU buffers: ? (their list is busy)",
+    };
+    let pool = |stream: bool| if stream { "the stream pool" } else { "pool" };
+    match try_place(address as usize) {
+        None => "? (the page table is busy)".to_owned(),
+        Some(Place::View { pool: id, offset, own, stream }) => format!(
+            "title memory of {} #{id} +{offset:#x} (64 KiB page {:#x}); {}",
+            pool(stream),
+            offset >> 16,
+            own.map_or("the pool has no own mapping", held)
+        ),
+        Some(Place::Own { pool: id, offset, stream }) => format!(
+            "the own mapping of {} #{id} +{offset:#x} (64 KiB page {:#x}); {}",
+            pool(stream),
+            offset >> 16,
+            held(address as usize)
+        ),
+        Some(Place::Neither) if address.abs_diff(sp) < STACK_NEAR => "the thread's stack".to_owned(),
+        Some(Place::Neither) => {
+            let mut text = String::from("no pool's: ");
+            host_frame(&mut text, address);
+            text
+        }
+    }
 }
 
 /// The host frames named on a host thread's line: more for the GPU's threads that run title work under the
@@ -1024,6 +1123,9 @@ pub fn start() {
             .name("stall-report".into())
             .spawn(move || {
                 crate::thread_class::bookkeeping();
+                // First: the threads the kernel holds, before anything else reads title memory.
+                #[cfg(target_vendor = "apple")]
+                progress::add_reporter("faults", faults);
                 #[cfg(target_vendor = "apple")]
                 progress::add_reporter("title", title_wait);
                 let mut watch = Watch {

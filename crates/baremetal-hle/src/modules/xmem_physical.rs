@@ -690,6 +690,46 @@ pub fn try_pool_backed(at: usize, len: usize) -> Option<bool> {
     Some(physical.views.range(..end).next_back().is_some_and(|(&base, (size, _))| base + size > at))
 }
 
+/// Where an address is, for a stall report's fault line ([`try_place`]).
+#[cfg(target_vendor = "apple")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Title memory a physical-page view shows: byte `offset` of pool `pool`, at `own` in the pool's own
+    /// mapping (`None` for a pool without one); `stream` for the title pager's pool.
+    View { pool: usize, offset: usize, own: Option<usize>, stream: bool },
+    /// The pool's own mapping itself (what Metal's buffers wrap).
+    Own { pool: usize, offset: usize, stream: bool },
+    Neither,
+}
+
+/// Where `at` is, without waiting for a lock (`None`: one is held). A stall report asks this about the address a
+/// stuck thread faulted on: a thread that holds the page table may be the stuck one.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn try_place(at: usize) -> Option<Place> {
+    fn now<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+        match m.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+    let stream = now(&PAGER_VIEW)?.as_ref().map(|(p, _, _)| p.id);
+    {
+        let physical = now(&PHYSICAL)?;
+        if let Some((&base, (size, slice))) = physical.views.range(..=at).next_back()
+            && at < base + size
+        {
+            let (info, offset) = (&slice.pool.info, slice.index * PAGE + (at - base));
+            let own = (info.base != 0).then_some(info.base + offset);
+            return Some(Place::View { pool: info.id, offset, own, stream: stream == Some(info.id) });
+        }
+    }
+    let pools = now(&POOLS)?;
+    Some(pools.values().find(|p| p.base != 0 && (p.base..p.base + p.len).contains(&at)).map_or(Place::Neither, |p| {
+        Place::Own { pool: p.id, offset: at - p.base, stream: stream == Some(p.id) }
+    }))
+}
+
 /// The view of the title's pager over its whole pool, once the title has mapped it
 /// ([`Observer::pager_view`]): the pool, the view's address and its length.
 pub fn pager_view() -> Option<(PoolInfo, usize, usize)> {

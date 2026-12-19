@@ -17,6 +17,8 @@ pub mod footprint;
 mod pipeline_warm;
 /// Which cores each thread asks for on the phone (`BAREMETAL_THREAD_CLASSES`).
 mod thread_class;
+/// What a thread the kernel holds is doing at its PC, for the stall report.
+mod fault_at;
 /// The system's allocator with large blocks counted by size and by where they were asked for.
 #[cfg(target_vendor = "apple")]
 pub mod heap_watch;
