@@ -4438,28 +4438,59 @@ pub fn recover_lost() -> usize {
     recover_lost_after(LOST_BEHIND_A_FAILURE, crate::late_work::lost_after_switch())
 }
 
+/// The command buffers in flight as `crate::unaccepted::judge` sees them, oldest first: with
+/// `failures` (per queue the newest serial Metal failed, and when), behind one at least
+/// `behind_a_failure` ago.
+fn seen_flights(
+    flying: &std::collections::VecDeque<Flight>,
+    failures: &[(usize, u64, std::time::Instant)],
+    behind_a_failure: std::time::Duration,
+) -> Vec<crate::unaccepted::Seen> {
+    flying
+        .iter()
+        .map(|f| crate::unaccepted::Seen {
+            queue: f.queue,
+            age: f.since.elapsed(),
+            scheduled: f.owed.scheduled.load(std::sync::atomic::Ordering::Acquire) || crate::unaccepted::passed(f.queue, f.serial),
+            waits_met: crate::unaccepted::met(&f.owed.waits),
+            behind_failure: failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure),
+        })
+        .collect()
+}
+
+/// Whether the kernel holds one of the GPU's submissions now: a command buffer in flight Metal
+/// has not scheduled for `crate::unaccepted::HELD_AFTER` or more, everything it waits for
+/// signalled (`crate::unaccepted::holds`). For the streamed-memory relief, which must not raise
+/// the title's budget then: launch 1797640295 stood at world entry with three such for 31 s, and
+/// relief, taking the stand for a refusal to stream, raised the budget by 1.5 GB. Judged when
+/// asked, not by the recovery's timer, which may be stuck in the kernel itself (1797638602); `true`
+/// while the list of command buffers is busy, as waiting a moment is the safe side.
+pub fn kernel_holds_submissions() -> bool {
+    let flying = match FLIGHTS.try_lock() {
+        Ok(f) => f,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    let failures = match FAILURES.try_lock() {
+        Ok(f) => f.clone(),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().clone(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    let seen = seen_flights(&flying, &failures, LOST_BEHIND_A_FAILURE);
+    drop(flying);
+    crate::unaccepted::holds(&seen, crate::unaccepted::HELD_AFTER)
+}
+
 /// `anyway`: how long any command buffer may go unreported (`BAREMETAL_RECOVER_LOST_S`); `None`
 /// pays only those behind a failure. One paid on age that the GPU was only slow on still runs,
 /// after the title saw it done (`crate::late_work`).
 fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: Option<std::time::Duration>) -> usize {
-    use crate::unaccepted::{Seen, Verdict};
+    use crate::unaccepted::Verdict;
     let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // Each command buffer in flight: lost, kept, or still in the kernel (`crate::unaccepted`).
     let verdicts: std::collections::HashMap<u64, (Verdict, std::time::Duration, usize)> = {
         let flying = flights();
-        let seen: Vec<Seen> = flying
-            .iter()
-            .map(|f| Seen {
-                queue: f.queue,
-                age: f.since.elapsed(),
-                scheduled: f.owed.scheduled.load(std::sync::atomic::Ordering::Acquire)
-                    || crate::unaccepted::passed(f.queue, f.serial),
-                waits_met: crate::unaccepted::met(&f.owed.waits),
-                behind_failure: failures
-                    .iter()
-                    .any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure),
-            })
-            .collect();
+        let seen = seen_flights(&flying, &failures, behind_a_failure);
         let judged = crate::unaccepted::judge(&seen, anyway);
         flying.iter().zip(seen.iter().zip(judged)).map(|(f, (s, v))| (f.serial, (v, s.age, s.queue))).collect()
     };

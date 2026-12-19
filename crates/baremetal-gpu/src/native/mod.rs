@@ -31,6 +31,17 @@ pub(crate) fn pass_on() -> bool {
     PASS_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the kernel holds one of the GPU's submissions now
+/// (`baremetal_metal::gfx::kernel_holds_submissions`): the streamed-memory relief
+/// (`baremetal_hle`'s `stream_budget`) must not raise the title's budget then, as the frame stands
+/// for the kernel, not for streaming. Never without Metal.
+pub fn kernel_holds_submissions() -> bool {
+    #[cfg(target_vendor = "apple")]
+    return baremetal_metal::gfx::kernel_holds_submissions();
+    #[cfg(not(target_vendor = "apple"))]
+    false
+}
+
 #[cfg(target_vendor = "apple")]
 mod ab;
 pub mod addr;

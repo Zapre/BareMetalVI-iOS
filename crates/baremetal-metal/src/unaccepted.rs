@@ -71,6 +71,16 @@ pub(crate) fn judge(flights: &[Seen], anyway: Option<Duration>) -> Vec<Verdict> 
         .collect()
 }
 
+/// How long a command buffer stays unscheduled, everything it waits for signalled, before the
+/// kernel counts as holding it ([`holds`]): one the kernel takes is scheduled within milliseconds.
+pub(crate) const HELD_AFTER: Duration = Duration::from_secs(2);
+
+/// Whether the kernel holds a submission: a command buffer of `flights` (oldest first) it has not
+/// accepted ([`judge`]), `after` old or older.
+pub(crate) fn holds(flights: &[Seen], after: Duration) -> bool {
+    flights.iter().zip(judge(flights, None)).any(|(f, v)| v == Verdict::Unaccepted && f.age >= after)
+}
+
 /// How old a command buffer the kernel has not accepted is when it is said: the age rule's, else
 /// its default.
 pub(crate) fn said_after(anyway: Option<Duration>) -> Duration {
@@ -179,6 +189,24 @@ mod tests {
 
     fn seen(queue: usize, age: u64, scheduled: bool, waits_met: bool) -> Seen {
         Seen { queue, age: Duration::from_secs(age), scheduled, waits_met, behind_failure: false }
+    }
+
+    /// Launch 1797640295: three command buffers the kernel had not taken for 31 s at world entry,
+    /// while the streamed-memory relief raised the title's budget. The kernel holds a submission
+    /// only for one unscheduled with its waits met, old enough.
+    #[test]
+    fn the_kernel_holds_a_submission_only_for_one_it_has_not_taken_for_a_while() {
+        let after = HELD_AFTER;
+        assert!(holds(&[seen(1, 31, false, true)], after));
+        assert!(holds(&[seen(1, 0, true, true), seen(2, 3, false, true)], after), "any queue's");
+        assert!(!holds(&[], after), "nothing in flight");
+        assert!(!holds(&[seen(1, 1, false, true)], after), "taken within moments, as usual");
+        assert!(!holds(&[seen(1, 31, true, true)], after), "scheduled: on the GPU, slow at most");
+        assert!(!holds(&[seen(1, 31, false, false)], after), "waits for an event not yet signalled");
+        // Behind one that waits on its queue: unscheduled behind it, not in the kernel.
+        assert!(!holds(&[seen(1, 31, false, false), seen(1, 31, false, true)], after));
+        let behind = Seen { behind_failure: true, ..seen(1, 31, false, true) };
+        assert!(!holds(&[behind], after), "lost behind a failure: paid, not held");
     }
 
     /// Launch 1797605634: two command buffers of one queue with no waits, never scheduled, 32 s
