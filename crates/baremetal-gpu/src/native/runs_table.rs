@@ -44,6 +44,23 @@
 //! - the texture-page count through the runs: it leaves pages out of new runs only.
 //!
 //! So they are not inputs: a count that moves with no runs changed builds no new words.
+//!
+//! **Only mappings for the CPU changed: no follow either** (`runs`, [`NativeHost::cpu_only_changes_keep`]). In
+//! 1797666442 (build 1735) the skip above held for 99.6% of the storms' tables, yet each still cost about 6 ms:
+//! - mapping, unmapping or remapping moves the pool table's generation;
+//! - each move made the whole mapping list again, the view (every page of every pool through `regions::reachable`),
+//!   the follow and the idle pairs' look before the skip could be decided.
+//!
+//! A phone's trace (1797666484) has thousands of mappings for the CPU only made and taken away every 64 frames.
+//! When the change log since the table was last right holds only changes wholly inside ranges the title made for
+//! the CPU only (`cpu_kind`), none over a mapping the table's view shows the GPU, and the stamp's other parts (the
+//! runs, what is live, the pairs) are as they were, the view would show the GPU the same mappings: the table stays,
+//! at the cost of the changes since the last look. Pages are hidden from the GPU this way only while
+//! `BAREMETAL_POOL_PAGES_HIDE` hides those for the CPU (its default).
+//!
+//! The follow such a change skips runs at the next table or the next frame (`run_for`): runs are made for what
+//! commands name as they name it, so a run that a mapping for the CPU only would have ended only goes a frame
+//! later. `runs-verify` makes the table anyway and counts those whose words then differ.
 //! - In 1797661288's page-table storms, 15 frames of 7.6-24 s held 68% of gameplay. Each frame built 1,000-3,300
 //!   tables at about 7 ms, and 99% of the builds were kept as the same words (gpu-gal, 2026-12-19). The stamp moves
 //!   for mapping changes the GPU can't see (the title mapping and unmapping CPU-only ranges, or the same pages again).
@@ -98,10 +115,21 @@ pub(super) enum Placed {
     Made,
     /// Not built: the inputs were what built the heap's table (under `runs-verify`, built and checked).
     Unchanged,
+    /// Not followed or built: only mappings for the CPU changed (under `runs-verify`, built and checked).
+    Early,
 }
 
-/// A heap's page table over runs and what it was built from.
-pub(super) type Built<B> = (TableInputs, std::rc::Weak<Pages<B>>);
+/// A heap's page table over runs, what it was built from, and when it was last known right.
+pub(super) struct Built<B: DescriptorBackend> {
+    inputs: TableInputs,
+    table: std::rc::Weak<Pages<B>>,
+    /// The pool table's generation the table's view of the mappings is right at.
+    checked: u64,
+    /// The stamp's other parts then ([`NativeHost::stamp_parts`]).
+    parts: (u64, u64),
+    /// `runs-verify`: [`NativeHost::cpu_only_changes_keep`] would have kept the table.
+    early: bool,
+}
 
 /// What a heap's page table over runs is built from (module docs): equal inputs build equal words.
 pub(super) struct TableInputs {
@@ -146,7 +174,68 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.memory_table_inputs
             .borrow()
             .get(&heap.start)
-            .is_some_and(|(was, built)| std::ptr::eq(built.as_ptr(), Rc::as_ptr(table)) && was.same(inputs))
+            .is_some_and(|b| std::ptr::eq(b.table.as_ptr(), Rc::as_ptr(table)) && b.inputs.same(inputs))
+    }
+
+    /// The parts of a table's stamp besides the pool table's generation: the runs' ([`Self::runs_stamp`]) and
+    /// what is live.
+    fn stamp_parts(&self) -> (u64, u64) {
+        (self.runs_stamp(), self.live.as_ref().map_or(0, |l| l.generation()))
+    }
+
+    /// The pool table's generation `view` was made for; 0 if it isn't the host's view now.
+    fn view_generation(&self, view: &Rc<PageView>) -> u64 {
+        self.page_view.borrow().as_ref().filter(|(_, v)| Rc::ptr_eq(v, view)).map_or(0, |((generation, _), _)| *generation)
+    }
+
+    /// `heap`'s table, neither followed nor built (module docs), when since it was last right only mappings for the
+    /// CPU changed (by [`Runs`] from the switch).
+    pub(super) fn cpu_only_changes_keep(&self, heap: &NativeHeap<B>) -> Option<Rc<Pages<B>>> {
+        self.cpu_only_changes_keep_as(Runs::now(), heap, &crate::native::cpu_kind::cpu_only_through)
+    }
+
+    /// [`Self::cpu_only_changes_keep`] in `mode`, with `cpu_only` saying whether a title range `[at, end]` is the
+    /// CPU's only: only `runs` keeps the table; `runs-verify` notes that it would have, and
+    /// [`Self::place_runs_table_as`] checks the words.
+    pub(super) fn cpu_only_changes_keep_as(&self, mode: Runs, heap: &NativeHeap<B>, cpu_only: &dyn Fn(u64, u64) -> bool) -> Option<Rc<Pages<B>>> {
+        if mode == Runs::Off || self.regions.is_none() || !pages_hidden().0 {
+            return None;
+        }
+        let generation = self.memory.generation();
+        let mut known = self.memory_table_inputs.borrow_mut();
+        let built = known.get_mut(&heap.start)?;
+        let keep = {
+            let current = heap.table.borrow();
+            let pairs = &self.contract.borrow().pairs;
+            current.as_ref().is_some_and(|(_, table)| std::ptr::eq(built.table.as_ptr(), Rc::as_ptr(table)))
+                && built.checked != 0
+                && built.parts == self.stamp_parts()
+                && built.inputs.pairs == (pairs.epoch, pairs.keys.len())
+                && built.inputs.keep_blocks == self.runs_idle.borrow().on()
+                && self.memory.changed_since(built.checked).is_some_and(|ranges| {
+                    let shown = &built.inputs.view.for_gpu;
+                    ranges.iter().all(|&(at, end)| {
+                        let (at, end) = (at as u64, end as u64);
+                        // The first mapping shown that ends past `at`: it must start past `end`.
+                        let first = shown.partition_point(|m| m.at + m.len <= at);
+                        shown.get(first).is_none_or(|m| m.at > end) && cpu_only(at, end)
+                    })
+                })
+        };
+        if mode == Runs::Verify {
+            built.early = keep;
+            return None;
+        }
+        if !keep {
+            return None;
+        }
+        built.checked = generation;
+        drop(known);
+        say(mode, Placed::Early, false);
+        let mut current = heap.table.borrow_mut();
+        let (at, table) = current.as_mut()?;
+        *at = self.table_stamp(generation);
+        Some(table.clone())
     }
 
     /// `heap`'s table at `stamp`, unbuilt, when `inputs` are what built it (by [`Runs`] from the switch).
@@ -161,6 +250,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         say(mode, Placed::Unchanged, false);
+        // Right at this view's mappings, with the stamp's parts as they are now.
+        let checked = self.view_generation(&inputs.view);
+        if let Some(b) = self.memory_table_inputs.borrow_mut().get_mut(&heap.start) {
+            (b.checked, b.parts) = (checked, self.stamp_parts());
+        }
         let mut current = heap.table.borrow_mut();
         let (at, table) = current.as_mut()?;
         *at = stamp;
@@ -181,8 +275,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         stamp: u64,
         inputs: Option<TableInputs>,
     ) -> Result<(Rc<Pages<B>>, Placed), String> {
-        // Only `runs-verify` builds a table whose inputs are unchanged.
+        // Only `runs-verify` builds a table whose inputs are unchanged, or after only mappings for the CPU changed.
         let unchanged = mode == Runs::Verify && inputs.as_ref().is_some_and(|i| self.built_from(heap, i));
+        let early = mode == Runs::Verify && self.memory_table_inputs.borrow().get(&heap.start).is_some_and(|b| b.early);
         let need = words.len() * 4;
         let now = self.submissions.get();
         let same_len = self.memory_table_words_len.borrow().get(&heap.start) == Some(&words.len());
@@ -203,7 +298,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && mark.is_some_and(|m| self.backend.work_done(m))
             })
         };
-        let would = if unchanged {
+        let would = if early {
+            Placed::Early
+        } else if unchanged {
             Placed::Unchanged
         } else if kept {
             Placed::Kept
@@ -212,6 +309,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             Placed::Made
         };
+        // A table the early look would have kept counts as differing only through `unchanged`: the follow it would
+        // have skipped may change the runs, and then other words are expected.
         say(mode, would, unchanged && !kept);
         let table = match (mode, would) {
             (Runs::On, Placed::Kept) => {
@@ -257,11 +356,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `table` is `heap`'s, built from `inputs`; none known (or `off`, which has no use for them): none kept.
     fn note_inputs(&self, mode: Runs, heap: &NativeHeap<B>, inputs: Option<TableInputs>, table: &Rc<Pages<B>>) {
-        let mut known = self.memory_table_inputs.borrow_mut();
-        match inputs.filter(|_| mode != Runs::Off) {
-            Some(inputs) => known.insert(heap.start, (inputs, Rc::downgrade(table))),
-            None => known.remove(&heap.start),
+        let Some(inputs) = inputs.filter(|_| mode != Runs::Off) else {
+            self.memory_table_inputs.borrow_mut().remove(&heap.start);
+            return;
         };
+        let (checked, parts) = (self.view_generation(&inputs.view), self.stamp_parts());
+        let built = Built { inputs, table: Rc::downgrade(table), checked, parts, early: false };
+        self.memory_table_inputs.borrow_mut().insert(heap.start, built);
     }
 }
 
@@ -272,7 +373,7 @@ static DIFFERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// `differs`: under `runs-verify`, a build from unchanged inputs gave other words than the table has.
 fn say(mode: Runs, would: Placed, differs: bool) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     static LAST: AtomicU64 = AtomicU64::new(0);
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     if mode == Runs::Off {
@@ -284,7 +385,7 @@ fn say(mode: Runs, would: Placed, differs: bool) {
     }
     COUNTS[would as usize].fetch_add(1, Relaxed);
     if differs {
-        COUNTS[4].fetch_add(1, Relaxed);
+        COUNTS[5].fetch_add(1, Relaxed);
         DIFFERED.fetch_add(1, Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("BAREMETAL_MEMORY_TABLE_FAST=runs-verify: a page table built from unchanged inputs differs from the heap's (first time)"));
@@ -292,16 +393,17 @@ fn say(mode: Runs, would: Placed, differs: bool) {
     let secs = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
     let last = LAST.load(Relaxed);
     if secs >= last + SAY_EVERY_S && LAST.compare_exchange(last, secs, Relaxed, Relaxed).is_ok() {
-        let [kept, reused, made, unchanged, differed] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+        let [kept, reused, made, unchanged, early, differed] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
         tracing::info!(
             kept,
             reused,
             made,
             unchanged,
+            early,
             differed,
-            "memory tables over runs ({}): {} since the last line: inputs unchanged {unchanged} (no build; of them words differed {differed}), kept {kept} (same words), into a retired buffer {reused}, new buffers {made}",
+            "memory tables over runs ({}): {} since the last line: only mappings for the CPU changed {early} (no follow, no build), inputs unchanged {unchanged} (no build; of these two, words differed {differed}), kept {kept} (same words), into a retired buffer {reused}, new buffers {made}",
             if mode == Runs::On { "BAREMETAL_MEMORY_TABLE_FAST=runs" } else { "runs-verify: what runs would have done; all were built, into new buffers" },
-            kept + reused + made + unchanged
+            kept + reused + made + unchanged + early
         );
     }
 }
@@ -497,6 +599,257 @@ mod tests {
         let (t, _) = h.place_runs_table_as(Runs::Verify, &heap, &words(2), 3, inputs()).unwrap();
         assert_eq!(DIFFERED.load(Relaxed), before + 1, "other words from unchanged inputs");
         assert!(t.words_equal(&words(2)), "the heap gets what was built");
+    }
+
+    use crate::native::memory::{PoolInfo, PoolObserver};
+
+    /// A host whose page tables are over runs, as a phone's (`BAREMETAL_POOL_PAIRS=pages`), made without the switches
+    /// (which would reserve pairs for every heap the other tests make).
+    fn by_page_host() -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>) {
+        let mut h = NativeHost::new(Recording::default());
+        h.regions = Some(RefCell::new(crate::native::regions::Regions::new(0, 600)));
+        let heap = h.heap(HeapKind::Resource, 0x7000_0000, 64).unwrap();
+        h.backend.work.set(Some((5, 5)));
+        (h, heap)
+    }
+
+    const GPU_AT: u64 = 0x10_0000_0000;
+    const CPU_AT: u64 = 0x20_0000_0000;
+
+    fn pool(id: usize) -> PoolInfo {
+        PoolInfo { id, base: 0x3000_0000 * id, len: 1 << 26, memory_entry: None }
+    }
+
+    /// `h`'s view now, as `page_view` makes it for the pool table's generation: the mappings the GPU is shown are
+    /// those not in [`CPU_AT`]'s range.
+    fn view_now(h: &NativeHost<Recording>) -> Rc<PageView> {
+        let (generation, maps) = h.mapping_list();
+        let for_gpu = maps.iter().copied().filter(|m| m.at < CPU_AT).collect();
+        let view = Rc::new(PageView { reach: Default::default(), for_gpu, paged: Default::default() });
+        *h.page_view.borrow_mut() = Some(((generation, 0), view.clone()));
+        view
+    }
+
+    /// The table built at the view now, as `memory_table_by_page` places it.
+    fn build(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, mode: Runs, words: &[u32]) -> Rc<Pages<Recording>> {
+        let view = view_now(h);
+        let stamp = h.table_stamp(h.memory.generation());
+        h.place_runs_table_as(mode, heap, words, stamp, Some(h.table_inputs(heap, &view, false))).unwrap().0
+    }
+
+    /// The title's ranges for the CPU only, in these tests: from [`CPU_AT`] on, 1 GiB.
+    fn cpu_only(at: u64, end: u64) -> bool {
+        at >= CPU_AT && end < CPU_AT + (1 << 30)
+    }
+
+    /// Under `runs`, after mappings only for the CPU changed (made, taken away, made over), the table stays at the
+    /// pool table's new generation with no follow or build, and the next look starts from there. A change over a
+    /// mapping the GPU is shown, one the CPU-only ranges don't hold through its end, a change of the runs, or a
+    /// table another path made follow and build again; `off` and `runs-verify` never keep it.
+    #[test]
+    fn only_cpu_mapping_changes_keep_the_table_without_a_follow() {
+        let (h, heap) = by_page_host();
+        let (gpu, cpu) = (pool(1), pool(2));
+        h.memory.mapped(GPU_AT as usize, 1 << 20, &gpu, 0);
+        let a = build(&h, &heap, Runs::On, &words(1));
+        let keep = |mode| h.cpu_only_changes_keep_as(mode, &heap, &cpu_only);
+        assert!(keep(Runs::On).is_some_and(|t| Rc::ptr_eq(&a, &t)), "nothing changed (the stamp holds first)");
+        h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
+        let kept = keep(Runs::On).expect("a mapping for the CPU only");
+        assert!(Rc::ptr_eq(&a, &kept));
+        assert_eq!(heap.table.borrow().as_ref().map(|(s, _)| *s), Some(h.table_stamp(h.memory.generation())), "at the new stamp");
+        h.memory.unmapped(CPU_AT as usize, 1 << 16);
+        h.memory.mapped(CPU_AT as usize + (1 << 20), 1 << 18, &cpu, 1 << 16);
+        assert!(keep(Runs::On).is_some(), "more of them, since the last look");
+        assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, h.memory.generation(), "the next look starts here");
+        for mode in [Runs::Off, Runs::Verify] {
+            h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
+            assert!(keep(mode).is_none(), "{mode:?}");
+            let _ = build(&h, &heap, Runs::On, &words(1));
+        }
+        // over a mapping the GPU is shown, even in a range said to be the CPU's only
+        h.memory.mapped(GPU_AT as usize + (1 << 19), 1 << 16, &cpu, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, &heap, &|_, _| true).is_none(), "over a mapping the GPU is shown");
+        assert!(keep(Runs::On).is_none(), "over the GPU's");
+        let _ = build(&h, &heap, Runs::On, &words(2));
+        // a range the CPU-only ranges hold, but not through its end
+        h.memory.mapped(CPU_AT as usize + (1 << 30) - (1 << 16), 1 << 16, &cpu, 0);
+        assert!(keep(Runs::On).is_none(), "not the CPU's only through its end");
+        let _ = build(&h, &heap, Runs::On, &words(2));
+        // the runs changed meanwhile
+        h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
+        h.regions.as_ref().unwrap().borrow_mut().hold(1, 1 << 26, 0, 1 << 16, 0);
+        assert!(keep(Runs::On).is_none(), "the runs changed");
+        let _ = build(&h, &heap, Runs::On, &words(2));
+        // another path's table
+        h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
+        heap.table.borrow_mut().replace((0, Rc::new(Pages::new(&h.backend, 64).unwrap())));
+        assert!(keep(Runs::On).is_none(), "not the table it was right for");
+    }
+
+    /// `runs-verify` builds after only mappings for the CPU changed, and counts it when the words then differ with the
+    /// inputs unchanged.
+    #[test]
+    fn verify_counts_cpu_only_changes_that_build_other_words() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (h, heap) = by_page_host();
+        let (gpu, cpu) = (pool(1), pool(2));
+        h.memory.mapped(GPU_AT as usize, 1 << 20, &gpu, 0);
+        let _ = build(&h, &heap, Runs::Verify, &words(1));
+        let before = DIFFERED.load(Relaxed);
+        h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::Verify, &heap, &cpu_only).is_none(), "verify builds");
+        let _ = build(&h, &heap, Runs::Verify, &words(1));
+        assert_eq!(DIFFERED.load(Relaxed), before, "the same words");
+        h.memory.mapped(CPU_AT as usize + (1 << 20), 1 << 16, &cpu, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::Verify, &heap, &cpu_only).is_none());
+        let _ = build(&h, &heap, Runs::Verify, &words(3));
+        assert_eq!(DIFFERED.load(Relaxed), before + 1, "other words after a change only for the CPU");
+    }
+
+    /// A phone's case on the PC: 20,000 mappings for the GPU and 20,000 for the CPU only, then 200 changes of a
+    /// mapping for the CPU only. Each costs a whole follow, view and build through `memory_table`, or the early look
+    /// alone (`runs`): the time of each, and the early look keeps the very words a full table makes after them. Run
+    /// alone (`--ignored`): it turns `cpu_kind`'s ranges on for the process, as a phone has them.
+    #[test]
+    #[ignore]
+    fn many_mappings_cpu_only_changes_cost_the_early_look_only() {
+        use crate::native::cpu_kind::{self, Kind, Said};
+        use std::time::Instant;
+        // SAFETY: run alone, on one thread; `cpu_kind` reads it once.
+        unsafe { std::env::set_var("BAREMETAL_POOL_PAIRS", "pages") };
+        const N: usize = 20_000;
+        const PAGE: usize = 1 << 16;
+        cpu_kind::record(GPU_AT, (N * PAGE) as u64, Kind::Cached, Said::Protect(0x04 | 0x2000));
+        cpu_kind::record(CPU_AT, 1 << 33, Kind::Cached, Said::Protect(0x04));
+        assert!(cpu_kind::cpu_only_through(CPU_AT, CPU_AT + 0x1000), "cpu_kind's ranges are on");
+        let (mut h, _) = by_page_host();
+        h.live = Some(std::sync::Arc::new(crate::native::live::Live::new(1 << 26, false)));
+        let heap = h.heap(HeapKind::Resource, 0x7100_0000, 64).unwrap();
+        let (gpu, cpu) = (PoolInfo { len: N * PAGE, ..pool(1) }, PoolInfo { len: 2 * N * PAGE, ..pool(2) });
+        for i in 0..N {
+            h.memory.mapped(GPU_AT as usize + i * PAGE, PAGE, &gpu, i * PAGE);
+            h.memory.mapped(CPU_AT as usize + 2 * i * PAGE, PAGE, &cpu, i * PAGE);
+        }
+        let churn = |k: usize| {
+            let at = CPU_AT as usize + 2 * (k % N) * PAGE;
+            h.memory.unmapped(at, PAGE);
+            h.memory.mapped(at + PAGE, PAGE, &cpu, (k % N) * PAGE);
+        };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        // the whole path (as `off`): follow, view, build
+        let _ = h.memory_table(&heap).unwrap();
+        let full: Vec<f64> = (0..200)
+            .map(|k| {
+                churn(k);
+                let t = Instant::now();
+                let _ = h.memory_table(&heap).unwrap();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        // the table over runs, then the early look only
+        let (view, _) = h.follow_runs().expect("views by page");
+        let stamp = h.table_stamp(h.memory.generation());
+        let words = {
+            let mut c = h.contract.borrow_mut();
+            let runs = h.regions.as_ref().unwrap().borrow();
+            let by_page = runs.by_page();
+            addr::build_regions_skipping(&view.for_gpu, &mut c.pairs, heap.count as u32, false, &|p, at| by_page.find(p, at), &|p, at| by_page.next_start(p, at))
+        };
+        let kept = h.place_runs_table_as(Runs::On, &heap, &words, stamp, Some(h.table_inputs(&heap, &view, false))).unwrap().0;
+        let early: Vec<f64> = (200..400)
+            .map(|k| {
+                churn(k);
+                let t = Instant::now();
+                let got = h.cpu_only_changes_keep_as(Runs::On, &heap, &cpu_kind::cpu_only_through);
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                assert!(got.is_some_and(|t| Rc::ptr_eq(&t, &kept)), "change {k}: kept");
+                ms
+            })
+            .collect();
+        // a whole table now has the kept words
+        let full_now = h.memory_table(&heap).unwrap();
+        // SAFETY: both tables hold `words.len()` words or more (they're `words.len() * 4` bytes or more).
+        let same = unsafe { std::slice::from_raw_parts(kept.ptr().cast::<u32>(), words.len()) };
+        assert!(full_now.words_equal(same), "a whole table after 200 changes for the CPU only has the kept words");
+        let (full, early) = (median(full), median(early));
+        println!("{N} + {N} mappings, a change for the CPU only: the whole path {full:.3} ms, the early look {early:.4} ms (median of 200; {:.0}x)", full / early.max(1e-9));
+        assert!(early * 20.0 < full, "the early look is a small part of the whole path");
+    }
+
+    /// `BAREMETAL_POOL_REPLAY=<trace>`: the title's mapping changes in a phone's trace, by kind, per 64 frames: what a
+    /// page-table storm's churn is made of. A map is
+    /// - **same**: the pool pages already at that address, for the same user;
+    /// - **back**: what an unmap of this or the last frame took away, mapped again as it was;
+    /// - **cpu**: for the CPU only;
+    /// - **gpu**: one the GPU sees.
+    ///
+    /// An unmap took away what the GPU saw, or what only the CPU did.
+    #[test]
+    #[ignore]
+    fn mapping_changes_of_a_trace() {
+        use crate::native::pool_trace::{self, Record};
+        use std::collections::{BTreeMap, HashMap};
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let (_, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        type Map = (u64, Option<u64>, u64, bool);
+        // title address: (end, pool, offset, for the GPU)
+        let mut maps: BTreeMap<u64, Map> = BTreeMap::new();
+        let mut gone: HashMap<u64, (Map, u64)> = HashMap::new();
+        // per 64 frames: same, back, cpu, gpu maps; gpu, cpu unmaps
+        let mut by: BTreeMap<u64, [u64; 6]> = BTreeMap::new();
+        let cut = |maps: &mut BTreeMap<u64, Map>, at: u64, end: u64| {
+            let over: Vec<u64> = maps.range(..end).filter(|(_, m)| m.0 > at).map(|(&s, _)| s).collect();
+            let mut taken = Vec::new();
+            for s in over {
+                let m = maps.remove(&s).expect("listed");
+                taken.push((s, m));
+                if s < at {
+                    maps.insert(s, (at, m.1, m.2, m.3));
+                }
+                if m.0 > end {
+                    maps.insert(end, (m.0, m.1, m.2 + (end - s), m.3));
+                }
+            }
+            taken
+        };
+        for rec in &recs {
+            match *rec {
+                Record::Map { frame, title_at, len, pool, offset, gpu } => {
+                    let m = (title_at + len, pool, offset, gpu);
+                    let kind = if maps.get(&title_at) == Some(&m) {
+                        0
+                    } else if gone.get(&title_at).is_some_and(|&(was, at)| was == m && at + 1 >= frame) {
+                        1
+                    } else if gpu {
+                        3
+                    } else {
+                        2
+                    };
+                    by.entry(frame / 64).or_default()[kind] += 1;
+                    if kind != 0 {
+                        cut(&mut maps, title_at, title_at + len);
+                        maps.insert(title_at, m);
+                    }
+                }
+                Record::Unmap { frame, title_at, len } => {
+                    for (s, m) in cut(&mut maps, title_at, title_at + len) {
+                        by.entry(frame / 64).or_default()[if m.3 { 4 } else { 5 }] += 1;
+                        gone.insert(s, (m, frame));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (w, c) in &by {
+            println!("frames {:5}-{:5}: maps same {} back {} cpu {} gpu {}; unmaps gpu {} cpu {}", w * 64, w * 64 + 63, c[0], c[1], c[2], c[3], c[4], c[5]);
+        }
     }
 
     #[test]

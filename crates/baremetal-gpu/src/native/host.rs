@@ -5231,6 +5231,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_vendor = "apple")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
+        // `BAREMETAL_MEMORY_TABLE_FAST=runs`: since the table was right, only mappings for the CPU changed.
+        if let Some(table) = self.cpu_only_changes_keep(heap) {
+            return Ok(table);
+        }
         if let Some((view, before)) = self.follow_runs() {
             return self.memory_table_by_page(heap, &view, before);
         }
