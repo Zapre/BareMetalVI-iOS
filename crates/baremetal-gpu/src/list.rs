@@ -1733,6 +1733,15 @@ mod tests {
     };
     use tracing::{Event, Metadata, Subscriber, span};
 
+    /// The allocator's allocation callback slot (0x48) is `object::ignore`, at the address whose
+    /// signature `object::method_sigs` records.
+    #[test]
+    fn the_allocator_slot_that_ignores_has_the_recorded_signature() {
+        let slot = ALLOCATOR_FUNCTIONS.f[9] as usize;
+        assert_eq!(slot, object::ignore as *const () as usize);
+        assert!(crate::object::method_sigs().contains(&(slot, ">w")), "slot 0x48 has no recorded signature");
+    }
+
     /// A list's upload memory is a graphics block when the runtime gives them: the native host's
     /// GPU reads it at its CPU address (the ray-tracing structure builder's geometry descriptions;
     /// from the host heap they lay above 2^40, where it read zeros). Zeroed, and given back with

@@ -458,7 +458,11 @@ fn caller() -> String {
     String::new()
 }
 
-/// Accepts and ignores (debug-only settings).
+/// Accepts and ignores (debug-only settings). Never inlined, so there is one copy, at the address
+/// [`method_sigs`] records: a small function gets a copy in each codegen unit that takes its
+/// address, and in 0337 LLVM merged the device table's copy with an identical
+/// `<[u8; 4] as Default>::default`, which then had no signature (a warning at the table's first use).
+#[inline(never)]
 pub(crate) extern "system" fn ignore() -> HRESULT {
     S_OK
 }
@@ -519,6 +523,16 @@ mod tests {
                 (160, "device")
             );
         }
+    }
+
+    /// The device's debug error filter slot (0x228) is `ignore`, at the address whose signature
+    /// [`method_sigs`] records: a copy of it elsewhere had none, and its first use warned.
+    #[test]
+    fn the_device_slot_that_ignores_has_the_recorded_signature() {
+        // SAFETY: slot 69 of the device's table of 160.
+        let slot = unsafe { *(*crate::device::device()).functions().add(69) } as usize;
+        assert_eq!(slot, ignore as *const () as usize);
+        assert!(method_sigs().contains(&(slot, ">w")), "slot 0x228 has no recorded signature");
     }
 
     /// `expose_object` swaps an object's table in place, on another thread, by storing through
