@@ -160,23 +160,47 @@ pub(crate) fn wired_excess() -> Option<u64> {
     None
 }
 
-/// A heap set gave `count` members (`bytes`) to the passes for wired memory ([`wired_excess`]):
-/// counted, and said every ten seconds while it goes on.
-pub(crate) fn note_shed(count: usize, bytes: u64) {
+/// A heap set's commit gave `count` members (`bytes`) to the passes for wired memory
+/// ([`wired_excess`]), the set holding `before` bytes (Metal's count) when it began: one line a
+/// pass, each with the set's MiB before and after and the phone's wired memory, so that a run
+/// shows whether it gives back gigabytes. A pass that gave nothing says nothing. Past
+/// [`SHED_LINES`] lines, one every ten seconds with the passes since.
+pub(crate) fn note_shed(count: usize, bytes: u64, before: u64) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static SHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    static SINCE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    SHED[0].fetch_add(count as u64, Relaxed);
-    SHED[1].fetch_add(bytes, Relaxed);
-    SHED[2].fetch_add(1, Relaxed);
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.is_some_and(|t| t.elapsed().as_secs() < 10) {
+    if count == 0 {
         return;
     }
-    *said = Some(std::time::Instant::now());
-    let (members, bytes, commits) = (SHED[0].swap(0, Relaxed), SHED[1].swap(0, Relaxed), SHED[2].swap(0, Relaxed));
-    tracing::info!(members, mib = bytes >> 20, commits, excess_mib = wired_excess().unwrap_or(0) >> 20, "metal: pool set relief: the phone's wired memory is past its ceiling (BAREMETAL_TEXTURE_WIRED_CEILING_MB): heap sets gave their largest members to the passes and add none, in the last ten seconds");
+    SINCE[0].fetch_add(count as u64, Relaxed);
+    SINCE[1].fetch_add(bytes, Relaxed);
+    SINCE[2].fetch_add(1, Relaxed);
+    if LINES.fetch_add(1, Relaxed) >= SHED_LINES {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_some_and(|t| t.elapsed().as_secs() < 10) {
+            return;
+        }
+        *said = Some(std::time::Instant::now());
+    }
+    let (members, mib, passes) = (SINCE[0].swap(0, Relaxed), SINCE[1].swap(0, Relaxed) >> 20, SINCE[2].swap(0, Relaxed));
+    #[cfg(target_vendor = "apple")]
+    let wired = crate::memory_trace::wired_mib().map_or(-1, |w| w as i64);
+    #[cfg(not(target_vendor = "apple"))]
+    let wired = -1i64;
+    tracing::info!(
+        members,
+        mib,
+        passes,
+        set_mb = format_args!("{} -> {}", before >> 20, before.saturating_sub(bytes) >> 20),
+        phone_wired_mib = wired,
+        excess_mib = wired_excess().unwrap_or(0) >> 20,
+        "metal: pool set relief: the phone's wired memory is past its ceiling (BAREMETAL_TEXTURE_WIRED_CEILING_MB): a heap set gave its largest members to the passes and adds none"
+    );
 }
+
+/// Lines [`note_shed`] writes one a pass before it writes one every ten seconds.
+const SHED_LINES: u64 = 512;
 
 /// A pool buffer at `key` is dropped: it is no member any more.
 pub(crate) fn dropped(key: usize) {

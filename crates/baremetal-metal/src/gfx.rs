@@ -463,7 +463,7 @@ impl Heap {
                     if let (Some(excess), Some(now)) = (crate::pool_relief::wired_excess(), held) {
                         limit.step = 0;
                         (shed, shed_bytes) = dense.shed_to(now.saturating_sub(excess), held, size, remove);
-                        crate::pool_relief::note_shed(shed, shed_bytes);
+                        crate::pool_relief::note_shed(shed, shed_bytes, now);
                     }
                     let held = held.map(|h| h.saturating_sub(shed_bytes));
                     let r = dense.reconcile_within(limit, held, size, kind, add, remove);
