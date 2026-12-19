@@ -206,14 +206,45 @@ fn freed(ptr: *mut u8, size: usize) {
     }
 }
 
+/// Requests the system refused at first, and those a second try then served.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+static RETRIED: AtomicU64 = AtomicU64::new(0);
+
+/// Requests the system's allocator refused, and how many of those got memory on a second try after the allocators
+/// gave their free memory back ([`or_after_relief`]); the footprint line says them.
+pub fn refused() -> (u64, u64) {
+    (REFUSED.load(Ordering::Relaxed), RETRIED.load(Ordering::Relaxed))
+}
+
+/// `p`, or when the system refused (`p` null): the allocators' free memory handed back to the system (`relief`),
+/// then one more try (`again`).
+///
+/// A refusal means the process is at its memory limit. Launch 1797653220 aborted on the submit thread over 120
+/// bytes with 331 MB available. The allocators keep freed memory for reuse: in 1797652699 they held about 285 MB
+/// more than was in use. Handing it back (`malloc_zone_pressure_relief`, what a memory warning does in
+/// `relief.rs`) allocates nothing and takes no lock of ours, so it is safe here. Without the second try, std's
+/// allocation-error handler aborts the process.
+fn or_after_relief(p: *mut u8, again: impl FnOnce() -> *mut u8, relief: impl FnOnce() -> usize) -> *mut u8 {
+    if !p.is_null() {
+        return p;
+    }
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+    let _ = relief();
+    let q = again();
+    if !q.is_null() {
+        RETRIED.fetch_add(1, Ordering::Relaxed);
+    }
+    q
+}
+
 /// The system's allocator, counting large blocks ([module docs](self)).
 pub struct Counting;
 
 // SAFETY: every request goes to `System` unchanged; the counting touches only this module's own statics.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded.
-        let p = unsafe { System.alloc(layout) };
+        // SAFETY: forwarded (both tries).
+        let p = or_after_relief(unsafe { System.alloc(layout) }, || unsafe { System.alloc(layout) }, baremetal_platform::mem::heap_relief);
         if layout.size() >= LARGE {
             made(p, layout.size());
         }
@@ -221,8 +252,8 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded.
-        let p = unsafe { System.alloc_zeroed(layout) };
+        // SAFETY: forwarded (both tries).
+        let p = or_after_relief(unsafe { System.alloc_zeroed(layout) }, || unsafe { System.alloc_zeroed(layout) }, baremetal_platform::mem::heap_relief);
         if layout.size() >= LARGE {
             made(p, layout.size());
         }
@@ -238,8 +269,12 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: forwarded.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        // SAFETY: forwarded; a refused realloc leaves `ptr` as it was, so the second try is the same request.
+        let p = or_after_relief(
+            unsafe { System.realloc(ptr, layout, new_size) },
+            || unsafe { System.realloc(ptr, layout, new_size) },
+            baremetal_platform::mem::heap_relief,
+        );
         if !p.is_null() && (layout.size() >= LARGE || new_size >= LARGE) {
             if layout.size() >= LARGE {
                 freed(ptr, layout.size());
@@ -293,6 +328,25 @@ pub fn places(most: usize) -> (Vec<Place>, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused request gets one more try after the relief, and the counts say what happened; a served one costs
+    /// nothing.
+    #[test]
+    fn a_refused_request_is_tried_again_once_after_the_relief() {
+        let mut block = [0u8; 8];
+        let got = block.as_mut_ptr();
+        let (refused, retried) = refused();
+        let mut reliefs = 0;
+        assert_eq!(or_after_relief(got, || panic!("no second try"), || { reliefs += 1; 0 }), got);
+        assert_eq!(reliefs, 0);
+        assert_eq!(or_after_relief(std::ptr::null_mut(), || got, || { reliefs += 1; 1 << 20 }), got);
+        assert_eq!(reliefs, 1);
+        let mut tries = 0;
+        assert!(or_after_relief(std::ptr::null_mut(), || { tries += 1; std::ptr::null_mut() }, || 0).is_null());
+        assert_eq!(tries, 1, "one more try, not a loop");
+        let (r, ok) = super::refused();
+        assert!(r >= refused + 2 && ok > retried, "{r} {ok}");
+    }
 
     #[test]
     fn sizes_fall_in_their_class() {

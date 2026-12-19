@@ -239,6 +239,8 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         heap,
         heap_held,
         rust_large = rust_large >> 20,
+        alloc_refused = crate::heap_watch::refused().0,
+        alloc_retried = crate::heap_watch::refused().1,
         xmem_heap = xmem_heap >> 20,
         xmem_heap_blocks = xmem_blocks,
         xmem_pooled = xmem_pooled >> 20,
