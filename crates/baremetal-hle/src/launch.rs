@@ -505,6 +505,79 @@ pub fn set_foreground(active: bool) {
 
 // ---- the start ----
 
+/// The executable's bytes: a read-only mapping of the file where the system
+/// gives one (its pages are the file's and cost no memory of ours), else
+/// read into memory.
+enum ExeBytes {
+    Mapped(*const u8, usize),
+    Read(Vec<u8>),
+}
+
+impl ExeBytes {
+    fn open(path: &Path) -> std::io::Result<ExeBytes> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+        if len > 0 {
+            // SAFETY: a fresh read-only private mapping of the whole file, unmapped on drop.
+            let at = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+            if at != libc::MAP_FAILED {
+                return Ok(ExeBytes::Mapped(at.cast(), len));
+            }
+        }
+        std::fs::read(path).map(ExeBytes::Read)
+    }
+
+    fn mapped(&self) -> bool {
+        matches!(self, ExeBytes::Mapped(..))
+    }
+}
+
+impl std::ops::Deref for ExeBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            // SAFETY: the mapping lives until drop.
+            ExeBytes::Mapped(at, len) => unsafe { std::slice::from_raw_parts(*at, *len) },
+            ExeBytes::Read(bytes) => bytes,
+        }
+    }
+}
+
+impl Drop for ExeBytes {
+    fn drop(&mut self) {
+        if let ExeBytes::Mapped(at, len) = *self {
+            // SAFETY: mapped in `open` with this length; nothing borrows it past this.
+            unsafe { libc::munmap(at.cast_mut().cast(), len) };
+        }
+    }
+}
+
+/// Maps the executable's image from its laid-out copy under the data folder
+/// (`images/`, written on the first boot of each executable), so its pages
+/// cost memory only once written: the copy `NativeImage::map` makes is all
+/// written, 131 to 260 MB of footprint at "image mapped" on the phone. A copy
+/// that cannot be written or mapped falls back to the copy in memory.
+fn map_image(exe: &Path, bytes: &[u8], data_root: &Path) -> Result<NativeImage> {
+    use baremetal_loader::image_file;
+    let laid_out = || -> Result<NativeImage> {
+        let info = baremetal_pe::ImageInfo::parse(bytes)?;
+        let len = image_file::mapped_len(&info, baremetal_platform::mem::page_size());
+        let path = image_file::path_for(&data_root.join("images"), exe)?;
+        if !path.exists() {
+            let started = std::time::Instant::now();
+            image_file::write(bytes, &info, len, &path)?;
+            tracing::info!(path = %path.display(), len, ms = started.elapsed().as_millis() as u64, "boot: the image was laid out in a file");
+        }
+        let file = std::fs::File::open(&path)?;
+        NativeImage::map_file(bytes, &file, None)
+    };
+    laid_out().or_else(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "boot: the image is copied, not mapped from its file");
+        NativeImage::map(bytes, None)
+    })
+}
+
 /// The executable in `dir`: the one named, or the only `.exe` there.
 fn find_exe(dir: &Path, named: Option<&str>) -> Result<PathBuf> {
     if let Some(name) = named {
@@ -601,8 +674,8 @@ fn prepare(start: Start) -> Result<Running> {
     let exe = find_exe(&title_dir, exe.as_deref())?;
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
     baremetal_gpu::clock::initialize();
-    let bytes = std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?;
-    tracing::info!(exe = %exe.display(), bytes = bytes.len(), "boot: executable read");
+    let bytes = ExeBytes::open(&exe).with_context(|| format!("reading {}", exe.display()))?;
+    tracing::info!(exe = %exe.display(), bytes = bytes.len(), mapped = bytes.mapped(), "boot: executable read");
     stage("executable read");
 
     // The runtime of the recompiled code, then the image and its unit.
@@ -623,7 +696,7 @@ fn prepare(start: Start) -> Result<Running> {
     tracing::info!(runtime = %runtime.display(), "boot: runtime loaded");
     stage("runtime loaded");
 
-    let image = NativeImage::map(&bytes, None).with_context(|| format!("mapping {exe_name}"))?;
+    let image = map_image(&exe, &bytes, &data_root).with_context(|| format!("mapping {exe_name}"))?;
     drop(bytes);
     tracing::info!(
         base = format_args!("{:#x}", image.base()),

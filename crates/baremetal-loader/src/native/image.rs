@@ -105,6 +105,23 @@ impl NativeImage {
     /// relocation, or to place a DLL); by default the preferred base, then
     /// any free range if that is taken.
     pub fn map(bytes: &[u8], base: Option<usize>) -> Result<NativeImage> {
+        Self::map_with(bytes, base, |image| {
+            load_time::TOTALS.timed(load_time::SECTIONS, || image.copy_sections(bytes))
+        })
+    }
+
+    /// As [`Self::map`], but the image's memory is a private mapping of
+    /// `file`, the image laid out as mapped ([`crate::image_file`]): a page
+    /// costs memory only once it is written, where a copy is all written.
+    /// `bytes` is the original file, for the headers, relocations and unwind
+    /// tables.
+    pub fn map_file(bytes: &[u8], file: &std::fs::File, base: Option<usize>) -> Result<NativeImage> {
+        Self::map_with(bytes, base, |image| image.map_over(file))
+    }
+
+    /// Maps the image's range, fills it with `fill`, relocates it and adds
+    /// its unwind tables; the range is released if any step fails.
+    fn map_with(bytes: &[u8], base: Option<usize>, fill: impl FnOnce(&NativeImage) -> Result<()>) -> Result<NativeImage> {
         let info = ImageInfo::parse(bytes)?;
         if info.size_of_image == 0 {
             bail!("image has zero SizeOfImage");
@@ -127,8 +144,7 @@ impl NativeImage {
             len,
             info,
         };
-        let sections = load_time::TOTALS.timed(load_time::SECTIONS, || image.copy_sections(bytes));
-        if let Err(err) = sections.and_then(|()| image.relocate(bytes)) {
+        if let Err(err) = fill(&image).and_then(|()| image.relocate(bytes)) {
             // SAFETY: fresh mapping not yet exposed to unwind tables or title code.
             let _ = unsafe { mem::release(image.base as *mut u8, image.len) };
             return Err(err);
@@ -201,30 +217,37 @@ impl NativeImage {
     }
 
     fn copy_sections(&self, bytes: &[u8]) -> Result<()> {
-        let opt = layout::optional_header_offset(bytes).context("no optional header")?;
-        // SizeOfHeaders is at offset 60 of the optional header.
-        let headers = layout::read_u32(bytes, opt + 60).context("no SizeOfHeaders")? as usize;
-        let copy = |rva: usize, from: usize, len: usize| -> Result<()> {
-            let src = bytes
-                .get(from..from.checked_add(len).context("section overflows")?)
-                .with_context(|| format!("section data {from:#x}+{len:#x} past the file"))?;
-            if rva.checked_add(len).is_none_or(|end| end > self.len) {
-                bail!("section at {rva:#x}+{len:#x} past the image");
-            }
-            // SAFETY: inside our own writable mapping, checked above.
+        for (rva, range) in crate::image_file::pieces(bytes, &self.info, self.len)? {
+            // SAFETY: inside our own writable mapping and the file, both checked by `pieces`.
             unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), (self.base + rva) as *mut u8, len)
+                std::ptr::copy_nonoverlapping(bytes[range.clone()].as_ptr(), (self.base + rva) as *mut u8, range.len())
             };
-            Ok(())
+        }
+        Ok(())
+    }
+
+    /// Maps `file`, the image laid out as mapped and as long as the image,
+    /// over the image's own fresh range: private and writable, its pages
+    /// read from the file until written.
+    fn map_over(&self, file: &std::fs::File) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn mmap(at: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+        }
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_FIXED: i32 = 0x10;
+        let len = file.metadata()?.len();
+        if len != self.len as u64 {
+            bail!("laid-out image is {len:#x} bytes, the image {:#x}", self.len);
+        }
+        // SAFETY: replaces only the range this image allocated and nothing uses yet.
+        let at = unsafe {
+            mmap(self.base as *mut _, self.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), 0)
         };
-        copy(0, 0, headers.min(bytes.len()))?;
-        for s in &self.info.sections {
-            let len = if s.virtual_size == 0 {
-                s.file_size
-            } else {
-                s.file_size.min(s.virtual_size)
-            };
-            copy(s.rva as usize, s.file_offset as usize, len as usize)?;
+        if at as usize != self.base {
+            bail!("mapping the laid-out image: {}", std::io::Error::last_os_error());
         }
         Ok(())
     }
@@ -412,6 +435,39 @@ mod tests {
         put32(&mut pe, sec + 36, SCN_MEM_READ);
         pe[0x200..0x200 + reloc_body.len()].copy_from_slice(reloc_body);
         pe
+    }
+
+    /// An image mapped from its laid-out file holds what the copy holds,
+    /// and its pages can be written.
+    #[test]
+    fn an_image_mapped_from_its_file_matches_the_copy() {
+        let mut reloc = Vec::new();
+        reloc.extend_from_slice(&0x1000u32.to_le_bytes());
+        reloc.extend_from_slice(&8u32.to_le_bytes());
+        let pe = synthetic_pe(0x2000, 0x1000, 8, &reloc);
+        let info = ImageInfo::parse(&pe).unwrap();
+        let len = crate::image_file::mapped_len(&info, mem::page_size());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.image");
+        crate::image_file::write(&pe, &info, len, &path).unwrap();
+        let copy = NativeImage::map(&pe, None).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mapped = NativeImage::map_file(&pe, &file, None).unwrap();
+        // SAFETY: both images are mapped and `len` long.
+        let (a, b) = unsafe {
+            (
+                std::slice::from_raw_parts(copy.base() as *const u8, len),
+                std::slice::from_raw_parts_mut(mapped.base() as *mut u8, len),
+            )
+        };
+        assert!(a == &b[..], "the mapped image differs from the copy");
+        b[len - 1] = 0x5a;
+        assert_eq!(std::fs::read(&path).unwrap()[len - 1], 0, "a write reached the file");
+        // SAFETY: no title code ran.
+        unsafe {
+            copy.unmap();
+            mapped.unmap();
+        }
     }
 
     #[test]

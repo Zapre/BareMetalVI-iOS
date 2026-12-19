@@ -26,6 +26,7 @@
 
 #[cfg(target_vendor = "apple")]
 pub mod native;
+pub mod image_file;
 pub mod prepare;
 pub mod resolve;
 pub mod resolution;
