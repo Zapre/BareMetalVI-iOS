@@ -30,9 +30,10 @@ pub enum RunsIdle {
 /// every frame it is drawn from, and one let go too soon is made again at once.
 pub const FRAMES: std::ops::RangeInclusive<u32> = 2..=100_000;
 
-/// `off`, `0`, empty or unset for [`RunsIdle::Off`]; `measure`; or a number of frames in [`FRAMES`].
+/// `off`, `0`, empty or unset for [`RunsIdle::Off`]; `measure`; or a number of frames in [`FRAMES`]. Any
+/// of them may end in `,wired` ([`graceless_when_wired`]).
 pub fn parse(raw: Option<&str>) -> Result<RunsIdle, String> {
-    match raw.map(str::trim) {
+    match raw.map(|v| strip_wired(v).0) {
         None | Some("" | "off" | "0") => Ok(RunsIdle::Off),
         Some("measure") => Ok(RunsIdle::Measure),
         Some(n) => match n.parse::<u32>() {
@@ -44,6 +45,23 @@ pub fn parse(raw: Option<&str>) -> Result<RunsIdle, String> {
             )),
         },
     }
+}
+
+/// The value without its `,wired` part, and whether it had one.
+fn strip_wired(raw: &str) -> (&str, bool) {
+    let v = raw.trim();
+    match v.strip_suffix(",wired") {
+        Some(rest) => (rest.trim(), true),
+        None => (v, false),
+    }
+}
+
+/// `BAREMETAL_POOL_RUNS_IDLE=<frames>,wired`: while the phone's wired memory is past its ceiling
+/// (`BAREMETAL_TEXTURE_WIRED_CEILING_MB`), a page shown anew or under a mapping change gets no
+/// grace (the GPU side's `runs_idle`). Read once.
+pub fn graceless_when_wired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switches::POOL_RUNS_IDLE.var().ok().is_some_and(|v| strip_wired(&v).1))
 }
 
 /// What the switch asks for in this process, read once. `Err` says why the value is not one: the caller
@@ -126,9 +144,11 @@ mod tests {
         assert_eq!(parse(Some(" 60 ")), Ok(RunsIdle::Drop { frames: 60 }));
         assert_eq!(parse(Some("2")), Ok(RunsIdle::Drop { frames: 2 }));
         assert_eq!(parse(Some("100000")), Ok(RunsIdle::Drop { frames: 100_000 }));
-        for bad in ["1", "100001", "-5", "on", "60f", "measure:8"] {
+        for bad in ["1", "100001", "-5", "on", "60f", "measure:8", "32,wire", "wired"] {
             assert!(parse(Some(bad)).is_err(), "{bad}");
         }
+        assert_eq!(parse(Some(" 32,wired ")), Ok(RunsIdle::Drop { frames: 32 }));
+        assert_eq!((strip_wired("32,wired"), strip_wired(" 32 ")), (("32", true), ("32", false)));
     }
 
     #[test]

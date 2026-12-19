@@ -2,7 +2,9 @@
 //! (`pool_trace`, `pool_trace_rec`), for a replay of the pool runs' policy on a PC (`pool_replay`,
 //! `tools/pool-replay`). The file is opened at the first follow; a relative path is under the app's
 //! `Documents` as dumps are (`logs/pool` writes `Documents/logs/pool-<seconds>.bmpt`, which the
-//! app's log push takes). It stops past 512 MiB. Off, each hook is a load of one flag.
+//! app's log push takes). It stops past 512 MiB, or past `<file>,cap=<MiB>` (the runs bursts of
+//! launches 1797688272 and 1797691267 came after their traces stopped). Off, each hook is a load
+//! of one flag.
 
 use super::follow::{self, FollowInputs, FollowOpts};
 use super::pool_trace::{BufferKind, Header, Mark, Sample, WriteSource};
@@ -14,6 +16,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 const CAP: u64 = 512 << 20;
+
+/// The switch's value as `(file, cap in bytes)`: `<file>` or `<file>,cap=<MiB>` (16 MiB to 16 GiB;
+/// another cap, or none, is [`CAP`]).
+fn spec(value: &str) -> (&str, u64) {
+    let v = value.trim();
+    match v.rsplit_once(",cap=") {
+        Some((file, mib)) => {
+            let cap = mib.trim().parse::<u64>().ok().filter(|m| (16..=16 << 10).contains(m)).map_or(CAP, |m| m << 20);
+            (file.trim(), cap)
+        }
+        None => (v, CAP),
+    }
+}
 
 /// The recorder, once the file is open.
 static REC: Mutex<Option<Recorder<std::fs::File>>> = Mutex::new(None);
@@ -63,7 +78,8 @@ fn open(chunk: u64) {
         return;
     }
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let asked = baremetal_core::switches::POOL_TRACE.value();
+    let value = baremetal_core::switches::POOL_TRACE.value();
+    let (asked, cap) = spec(&value);
     #[cfg(target_vendor = "apple")]
     let path = super::present_dump::dump_dir(&format!("{asked}-{secs}.bmpt"));
     #[cfg(not(target_vendor = "apple"))]
@@ -74,10 +90,10 @@ fn open(chunk: u64) {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::File::create(&path))
-        .and_then(|file| Recorder::new(file, &header, CAP));
+        .and_then(|file| Recorder::new(file, &header, cap));
     match made {
         Ok(r) => {
-            tracing::info!(path = %path.display(), ?stream_pool, "pool trace: writing (BAREMETAL_POOL_TRACE)");
+            tracing::info!(path = %path.display(), ?stream_pool, cap_mib = cap >> 20, "pool trace: writing (BAREMETAL_POOL_TRACE)");
             let mut r = r;
             for m in std::mem::take(&mut *EARLY.lock().unwrap_or_else(|e| e.into_inner())) {
                 put_mapping(&mut r, m);
@@ -318,5 +334,18 @@ pub(crate) fn named(keys: impl IntoIterator<Item = usize>, measure: impl FnOnce(
 pub(crate) fn released(key: usize) {
     if on() {
         with(|r| r.released(crate::frame::current(), key));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CAP, spec};
+
+    #[test]
+    fn the_value_is_a_file_and_maybe_a_cap() {
+        assert_eq!(spec("logs/pool"), ("logs/pool", CAP));
+        assert_eq!(spec(" logs/pool,cap=2048 "), ("logs/pool", 2048 << 20));
+        assert_eq!(spec("logs/pool,cap=8"), ("logs/pool", CAP), "below 16 MiB: the default");
+        assert_eq!(spec("logs/pool,cap=lots"), ("logs/pool", CAP));
     }
 }

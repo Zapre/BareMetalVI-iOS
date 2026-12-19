@@ -114,6 +114,12 @@ fn ceiling() -> u64 {
     0
 }
 
+/// Whether the phone's wired memory is past `BAREMETAL_TEXTURE_WIRED_CEILING_MB` (read at most twice a
+/// second): the pool runs' idle policy gives no grace then (`runs_idle`, `,wired`).
+pub(crate) fn wired_past_ceiling() -> bool {
+    wired_excess() > 0
+}
+
 /// Bytes of wired memory past the ceiling, read at most twice a second.
 #[cfg(target_vendor = "apple")]
 fn wired_excess() -> u64 {

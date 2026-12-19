@@ -111,6 +111,28 @@ impl Pool {
         }
     }
 
+    /// The pages over bytes `[offset, offset + n)` that are shown start their grace again in frame
+    /// `frame` (a mapping change went over them): from then, as if shown anew. Not a mark, so
+    /// that [`Self::revoke`] can take it back.
+    fn regrace(&mut self, offset: u64, n: u64, frame: u64) {
+        let end = (offset + n).div_ceil(PAGE).min(self.first.len() as u64);
+        for first in self.first.iter_mut().take(end as usize).skip((offset / PAGE) as usize) {
+            if *first != NEVER {
+                *first = (*first).max(frame);
+            }
+        }
+    }
+
+    /// No page's grace lasts past `ended` (a frame whose grace is over at the follow): only marks
+    /// and commands' ranges keep pages from then ([`RunsIdle::wired`]).
+    fn revoke(&mut self, ended: u64) {
+        for first in &mut self.first {
+            if *first != NEVER && *first > ended {
+                *first = ended;
+            }
+        }
+    }
+
     /// The pages over bytes `[offset, offset + n)` are no longer known as written by the GPU.
     fn unwrite(&mut self, offset: u64, n: u64) {
         let end = (offset + n).div_ceil(PAGE).min(self.last.len() as u64);
@@ -180,6 +202,8 @@ struct Counts {
     back: u64,
     back_bytes: u64,
     pages: u64,
+    /// Follows with no grace for pages shown anew or remapped ([`RunsIdle::wired`]).
+    graceless: u64,
 }
 
 /// Pages a sweep must find marked for the frames after it to count ([`Clock::Drawn`]): a loading
@@ -226,6 +250,15 @@ pub(crate) struct RunsIdle {
     /// The pool table's generation the runs were last followed at ([`Self::mapped_since`]).
     generation: Option<u64>,
     counts: Counts,
+    /// `BAREMETAL_POOL_RUNS_IDLE=<frames>,wired`: while the phone's wired memory is past its
+    /// ceiling (`pressed`, said at each follow, [`Self::wired`]), no page has grace (a page shown
+    /// anew or under a mapping change, and one whose grace began before the pressure): it keeps or
+    /// gets a run only once a lookup marks it or a command names it. In launch 1797691267 the
+    /// remap came right after a GPU idle, wired at 1.5 GB, and the pressure only after. After a title remapped its GPU pools, the grace made runs over all their
+    /// pages (1,384 to 4,395 MiB in launch 1797691267's frames 4712-4723, 2329's 3536-3541, while
+    /// the frames' lookups marked under 140 MiB), which the GPU wires, and the phone paged.
+    graceless: bool,
+    pressed: bool,
 }
 
 /// Whether pages of one pool may be shown, for [`super::regions::Regions::collect`] and `cover`.
@@ -289,7 +322,34 @@ impl RunsIdle {
             back: Vec::new(),
             generation: None,
             counts: Counts::default(),
+            graceless: false,
+            pressed: false,
         }
+    }
+
+    /// [`Self::graceless`], as `BAREMETAL_POOL_RUNS_IDLE`'s `,wired` asks.
+    pub fn graceless_when_wired(mut self, on: bool) -> RunsIdle {
+        self.graceless = on;
+        self
+    }
+
+    /// The runs are followed now with the phone's wired memory past its ceiling (`over`) or not:
+    /// with [`Self::graceless`], what this follow shows anew or finds remapped has no grace.
+    pub fn wired(&mut self, over: bool) {
+        self.pressed = self.graceless && over && self.on();
+        if self.pressed {
+            self.counts.graceless += 1;
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!("pool runs: the phone's wired memory is past its ceiling: pages shown anew or remapped get no grace, a run only once used (BAREMETAL_POOL_RUNS_IDLE=<frames>,wired; first time)");
+            });
+        }
+    }
+
+    /// The frame a page shown anew or under a mapping change counts from at `now`: now, or with no
+    /// grace ([`Self::wired`]) one whose grace is over.
+    fn grace_from(&self, now: u64) -> u64 {
+        if self.pressed { now.saturating_sub(self.frames + 1) } else { now }
     }
 
     /// From the switch, where views are over runs of pages (`pages`); off elsewhere. Its frames are
@@ -300,6 +360,7 @@ impl RunsIdle {
             .and_then(|r| r.drop_after());
         use baremetal_core::switches::{POOL_RUNS_CUT_AT_WORLD, POOL_RUNS_IDLE_BURST, POOL_RUNS_IDLE_LOADING};
         RunsIdle::with(frames.filter(|_| pages), POOL_RUNS_IDLE_LOADING.on(), POOL_RUNS_CUT_AT_WORLD.on(), POOL_RUNS_IDLE_BURST.on())
+            .graceless_when_wired(baremetal_core::pool_runs::graceless_when_wired())
     }
 
     /// A policy of `frames` (`None`: off) as the switches would make it, for the host and for a
@@ -396,17 +457,17 @@ impl RunsIdle {
         else {
             return;
         };
-        let frame = self.now(frame);
+        let frame = self.grace_from(self.now(frame));
         let Some(ranges) = changed(since) else {
             for p in self.pools.values_mut() {
-                p.fresh(0, p.len, frame);
+                p.regrace(0, p.len, frame);
             }
             return;
         };
         for (start, end) in ranges {
             for (pool, offset, n) in pages(start as u64, (end - start) as u64) {
                 if let Some(p) = self.pools.get_mut(&pool) {
-                    p.fresh(offset, n, frame);
+                    p.regrace(offset, n, frame);
                     // The title took the page for something else: the GPU's stores before say
                     // nothing of it now.
                     p.unwrite(offset, n);
@@ -437,17 +498,23 @@ impl RunsIdle {
         }
         let frame = self.now(frame);
         let cut = self.cut_due(frame);
+        let (grace, pressed) = (self.grace_from(frame), self.pressed);
         let p = self
             .pools
             .entry(pool)
             .or_insert_with(|| Pool::new(base, len));
+        // Wired past its ceiling: the grace pages have now (a remap or a show before the pressure
+        // came) goes too, and does not come back after it.
+        if pressed {
+            p.revoke(grace);
+        }
         // A change of the chunks or the texture pages may change any page; else only where the
         // pages the GPU can reach changed.
         let whole = !p.looked || p.alive.as_deref() != alive || p.counted != self.counted;
         if whole {
             (p.alive, p.counted, p.looked) = (alive.map(<[u64]>::to_vec), self.counted, true);
         }
-        p.look(reach, whole, shown, frame);
+        p.look(reach, whole, shown, grace);
         Keeper {
             pages: Some(p),
             frame,
@@ -642,8 +709,9 @@ impl RunsIdle {
 
 fn line(c: &Counts, frames: u64) -> String {
     let mib = |b: u64| b >> 20;
+    let graceless = if c.graceless > 0 { format!("; {} follows with no grace (wired past its ceiling)", c.graceless) } else { String::new() };
     format!(
-        "pool runs idle {frames} frames: let go {} runs ({} MiB), made again {} runs ({} MiB) for {} pages marked with no run, since the last line (BAREMETAL_POOL_RUNS_IDLE)",
+        "pool runs idle {frames} frames: let go {} runs ({} MiB), made again {} runs ({} MiB) for {} pages marked with no run{graceless}, since the last line (BAREMETAL_POOL_RUNS_IDLE)",
         c.dropped,
         mib(c.dropped_bytes),
         c.back,
@@ -817,6 +885,83 @@ mod tests {
         assert!(!keeps(&idle, late + frames + 1, 3));
     }
 
+    /// `,wired`: while wired is past its ceiling, a page under a mapping change gets no grace (idle
+    /// at once unless marked since its grace would have run out); a mark brings it back; without the
+    /// pressure, or without the setting, the grace is as before. A page the GPU wrote stays until a
+    /// mapping changes over it either way.
+    #[test]
+    fn under_wired_pressure_a_remapped_page_has_no_grace() {
+        let frames = u64::from(FRAMES);
+        let late = 10_000;
+        let remap = |idle: &mut RunsIdle, generation: u64, frame: u64, page: u64| {
+            idle.mapped_since(generation, frame, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &move |_, _| vec![(7, page * PAGE, PAGE)]);
+        };
+        for (graceless, over, kept) in [(true, true, false), (true, false, true), (false, true, true)] {
+            let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(graceless);
+            looked(&mut idle, 50, 0xff, &|p| p < 8);
+            idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+            idle.wired(over);
+            remap(&mut idle, 2, late, 3);
+            assert_eq!(keeps(&idle, late + 1, 3), kept, "graceless {graceless}, over {over}");
+            assert_eq!(idle.counts.graceless, u64::from(graceless && over));
+        }
+        // A mark after the remap keeps it as any mark does.
+        let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
+        looked(&mut idle, 50, 0xff, &|p| p < 8);
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+        idle.wired(true);
+        remap(&mut idle, 2, late, 3);
+        idle.marked(7, 3 * PAGE, false, late + 2);
+        assert!(keeps(&idle, late + 2 + frames, 3));
+        // Written by the GPU before: kept until the next remap, which then takes the bit with it.
+        let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
+        looked(&mut idle, 50, 0xff, &|p| p < 8);
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+        assert!(idle.wrote(7, 5 * PAGE));
+        idle.wired(true);
+        remap(&mut idle, 2, late, 4);
+        assert!(keeps(&idle, late + 1, 5), "written, not remapped: kept");
+    }
+
+    /// `,wired`: grace a remap gave before the pressure goes when it comes, and does not come back
+    /// when it ends; a mark keeps the page as before.
+    #[test]
+    fn grace_given_before_the_pressure_goes_when_it_comes() {
+        let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
+        looked(&mut idle, 50, 0xff, &|p| p < 8);
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+        let late = 10_000;
+        idle.wired(false);
+        idle.mapped_since(2, late, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &|_, _| vec![(7, 3 * PAGE, 2 * PAGE)]);
+        idle.marked(7, 4 * PAGE, false, late + 1);
+        let follow = |idle: &mut RunsIdle, frame: u64, over: bool| {
+            idle.wired(over);
+            idle.begin(frame, 0, &[POOL]);
+            let k = idle.pool(POOL, &[0xff], None, &|p| p < 8, frame);
+            (k.keeps(3), k.keeps(4))
+        };
+        assert_eq!(follow(&mut idle, late + 2, false), (true, true), "remapped: its grace");
+        assert_eq!(follow(&mut idle, late + 3, true), (false, true), "the pressure: grace gone, the mark keeps page 4");
+        assert_eq!(follow(&mut idle, late + 4, false), (false, true), "after it: no grace again");
+    }
+
+    /// `,wired`: a page shown anew under the pressure starts idle (no grace); without it, its grace
+    /// runs from the frame it was shown.
+    #[test]
+    fn under_wired_pressure_a_page_shown_anew_has_no_grace() {
+        let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
+        looked(&mut idle, 50, 0x0f, &|p| p < 4);
+        idle.wired(true);
+        let late = 10_000;
+        idle.begin(late, 0, &[POOL]);
+        assert!(!idle.pool(POOL, &[0xff], None, &|p| p < 8, late).keeps(6), "shown anew under pressure: no grace");
+        let mut calm = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
+        looked(&mut calm, 50, 0x0f, &|p| p < 4);
+        calm.wired(false);
+        calm.begin(late, 0, &[POOL]);
+        assert!(calm.pool(POOL, &[0xff], None, &|p| p < 8, late).keeps(6), "shown anew: its grace");
+    }
+
     /// Off (and measure), every page is kept, nothing is noted and the stamp stays.
     #[test]
     fn off_changes_nothing() {
@@ -933,7 +1078,8 @@ mod tests {
                 dropped_bytes: 2 * PAGE,
                 back: 2,
                 back_bytes: 3 * PAGE,
-                pages: 2
+                pages: 2,
+                graceless: 0
             }
         );
         idle.swept(late + 10);

@@ -54,7 +54,7 @@ mod memory_trace;
 mod pressure;
 #[cfg(target_vendor = "apple")]
 pub(super) mod names;
-mod shrink;
+pub(crate) mod shrink;
 mod pool_pages;
 pub(super) mod tops;
 

@@ -75,6 +75,9 @@ pub(crate) struct Policy {
     /// ([`UNNAMED_GOES_AFTER`] frames on), since only a command's range puts a run in a heap entry;
     /// one a command named is held to the end (its entries may still name it). Nothing is nulled.
     pub release_unnamed: bool,
+    /// `BAREMETAL_POOL_RUNS_IDLE=<frames>,wired` with this ceiling, MiB: while the trace's last
+    /// measured wired memory is past it, pages shown anew or remapped get no grace.
+    pub wired: Option<u64>,
 }
 
 /// Frames a gone run's buffer that no command named stays: the page tables and pairs of the work
@@ -83,11 +86,11 @@ const UNNAMED_GOES_AFTER: u64 = 16;
 
 impl Policy {
     pub fn off() -> Policy {
-        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None, release_unnamed: false }
+        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None, release_unnamed: false, wired: None }
     }
 
     /// `name:key=value,key,...` with keys `idle=<frames>`, `loading`, `cut`, `burst`, `stream_only`,
-    /// `keep`, `longest=<n>[k|m]`, `gap=<n>[k|m]`, `release=<frames>`.
+    /// `keep`, `longest=<n>[k|m]`, `gap=<n>[k|m]`, `release=<frames>`, `wired=<MiB>`.
     pub fn parse(spec: &str) -> Result<Policy, String> {
         let (name, rest) = spec.split_once(':').unwrap_or((spec, ""));
         let mut p = Policy { name: name.trim().to_string(), ..Policy::off() };
@@ -106,6 +109,7 @@ impl Policy {
             let (k, v) = item.split_once('=').unwrap_or((item, ""));
             match k {
                 "idle" => p.frames = Some(v.parse().map_err(|e| format!("idle: {e}"))?),
+                "wired" => p.wired = Some(v.parse().map_err(|e| format!("wired: {e}"))?),
                 "loading" => p.loading = true,
                 "cut" => p.cut = true,
                 "burst" => p.burst = true,
@@ -263,11 +267,13 @@ pub(crate) struct Replay {
     closed_frames: Vec<u64>,
     summary: Summary,
     pub rows: Vec<Row>,
+    /// The wired memory the trace measured last, MiB.
+    wired_now: Option<u32>,
 }
 
 impl Replay {
     pub fn new(header: Header, policy: Policy) -> Replay {
-        let idle = RunsIdle::with(policy.frames, policy.loading, policy.cut, policy.burst);
+        let idle = RunsIdle::with(policy.frames, policy.loading, policy.cut, policy.burst).graceless_when_wired(policy.wired.is_some());
         let runs = Regions::new(policy.gap, RUN_IDLE);
         Replay {
             copies_spans: 0,
@@ -290,6 +296,7 @@ impl Replay {
             closed_frames: Vec::new(),
             summary: Summary::default(),
             rows: Vec::new(),
+            wired_now: None,
         }
     }
 
@@ -329,6 +336,7 @@ impl Replay {
             }
             Record::Frame { frame, sample } => {
                 self.frame = *frame;
+                self.wired_now = sample.wired_mib.or(self.wired_now);
                 self.row(*sample);
             }
             // What the title maps and writes does not depend on the policy: `stale` reads them.
@@ -362,6 +370,7 @@ impl Replay {
                 texture: &texture,
                 changed: &changed,
                 pool_ranges: &pool_ranges,
+                wired_over: self.policy.wired.is_some_and(|ceiling| self.wired_now.is_some_and(|w| u64::from(w) > ceiling)),
             };
             let opts = FollowOpts { stream_only: self.policy.stream_only, stream, keep_runs: self.policy.keep_runs, recut: false, longest_cap: self.policy.longest };
             follow_pools(&mut self.idle, &mut self.runs, &inp, &opts)
@@ -1512,10 +1521,12 @@ mod tests {
                 longest: Some(8 << 20),
                 gap: 64 << 10,
                 release_after: Some(16),
-                release_unnamed: true
+                release_unnamed: true,
+                wired: None
             }
         );
         assert!(Policy::parse("x:bogus").is_err());
+        assert_eq!(Policy::parse("w:idle=32,wired=7168").unwrap().wired, Some(7168));
         assert_eq!(usual().len(), 13);
     }
 
@@ -1709,7 +1720,7 @@ mod tests {
             eprintln!("BAREMETAL_POOL_REPLAY is not set");
             return;
         };
-        let (h, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let (h, recs) = read_trace(&path);
         let policies = match std::env::var("BAREMETAL_POOL_REPLAY_POLICIES") {
             Ok(s) => s.split(';').filter(|s| !s.trim().is_empty()).map(|s| Policy::parse(s).unwrap()).collect(),
             Err(_) => usual(),
@@ -1732,7 +1743,7 @@ mod tests {
             return;
         };
         let per_frame = std::env::var("BAREMETAL_POOL_REPLAY_TURN").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
-        let (_, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let (_, recs) = read_trace(&path);
         let t0 = std::time::Instant::now();
         let (line, missed) = signatures(&recs, per_frame);
         println!("{line}");
@@ -1770,7 +1781,7 @@ mod tests {
             eprintln!("BAREMETAL_POOL_REPLAY is not set");
             return;
         };
-        let (h, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let (h, recs) = read_trace(&path);
         let follows = recs.iter().filter(|r| matches!(r, Record::Follow { .. })).count();
         let mut r = Replay::new(h, Policy::parse("phone:idle=512,loading,longest=4m").unwrap());
         // What the title maps for the GPU and for the CPU only, by title address.
@@ -1900,7 +1911,7 @@ mod tests {
             eprintln!("BAREMETAL_POOL_REPLAY is not set");
             return;
         };
-        let (h, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let (h, recs) = read_trace(&path);
         let mut r = Replay::new(h, Policy::parse("phone:idle=512,loading,longest=4m").unwrap());
         let (mut gpu, mut cpu, mut lens) = (TitleMap::default(), TitleMap::default(), HashMap::new());
         type Key = (u64, u64, usize, usize, u64, u64);
@@ -1962,6 +1973,13 @@ mod tests {
             100.0 * skipped as f64 / follows.max(1) as f64
         );
         assert!(follows > 0, "the trace has follows");
+    }
+
+    /// A phone's trace, read up to its last whole record: one cut at its size cap ends inside one.
+    fn read_trace(path: &str) -> (Header, Vec<Record>) {
+        let file = std::fs::File::open(path).expect("open the trace");
+        let (h, recs, _) = pool_trace::read_cut(std::io::BufReader::new(file), true).expect("read the trace");
+        (h, recs)
     }
 
     fn h_chunk(r: &Replay) -> u64 {
