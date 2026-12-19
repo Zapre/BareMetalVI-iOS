@@ -65,9 +65,9 @@ const SWEEP_EVERY: u32 = 32;
 /// The buffers over pool pages that the GPU may still keep in memory.
 #[derive(Default)]
 pub struct Watched {
-    /// The ranges of pool memory a buffer lies over (address, bytes), and whether the buffer
-    /// is gone for good.
-    buffers: Vec<(Vec<(usize, usize)>, Arc<AtomicBool>)>,
+    /// The ranges of pool memory a buffer lies over (address, bytes), whether the buffer is gone
+    /// for good, and when a sweep first saw it gone.
+    buffers: Vec<(Vec<(usize, usize)>, Arc<AtomicBool>, Option<std::time::Instant>)>,
     /// How many of `buffers` lie over each unit of memory (address / [`UNIT`]); none: no entry.
     over: std::collections::HashMap<usize, u32>,
     /// How many there were when those that are gone were last dropped from the list.
@@ -77,7 +77,16 @@ pub struct Watched {
     /// [`cleaner`]: the units no buffer lies over any more are kept in `freed` when sweeps find them.
     collect: bool,
     freed: Vec<usize>,
+    /// How long a buffer's pages stay in use after Metal said it let it go ([`UNWIRED_AFTER`] for
+    /// this process's list; none in tests that do not ask).
+    grace: std::time::Duration,
 }
+
+/// The GPU's wiring of a no-copy buffer outlives the buffer by a little: the phone's probe (build
+/// 1609) found a page Metal had let go (its deallocator run) still wired at once, and no longer
+/// 100 ms later. A hole made in a file under a wired page, or a wired page killed, is what this
+/// list is there to stop, so a buffer counts as in use until this long after it went.
+pub const UNWIRED_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn units(ranges: &[(usize, usize)]) -> impl Iterator<Item = usize> + '_ {
     ranges.iter().filter(|r| r.1 != 0).flat_map(|&(at, n)| at / UNIT..=(at.saturating_add(n) - 1) / UNIT)
@@ -96,15 +105,17 @@ impl Watched {
             *self.over.entry(unit).or_insert(0) += 1;
         }
         let gone = Arc::new(AtomicBool::new(false));
-        self.buffers.push((ranges, gone.clone()));
+        self.buffers.push((ranges, gone.clone(), None));
         gone
     }
 
     /// Drops the buffers that are gone for good from the list.
     pub fn sweep(&mut self) {
-        let (over, freed, collect) = (&mut self.over, &mut self.freed, self.collect);
-        self.buffers.retain(|(ranges, gone)| {
-            let stays = !gone.load(Ordering::Acquire);
+        let (over, freed, collect, grace) = (&mut self.over, &mut self.freed, self.collect, self.grace);
+        let now = std::time::Instant::now();
+        self.buffers.retain_mut(|(ranges, gone, seen)| {
+            // Gone, and the grace since a sweep first saw it gone passed (none: at once).
+            let stays = !gone.load(Ordering::Acquire) || (!grace.is_zero() && now.duration_since(*seen.get_or_insert(now)) < grace);
             if !stays {
                 for unit in units(ranges) {
                     if let std::collections::hash_map::Entry::Occupied(mut e) = over.entry(unit) {
@@ -173,11 +184,11 @@ impl Watched {
     /// counts twice).
     pub fn census(&mut self) -> (usize, u64) {
         self.sweep();
-        (self.buffers.len(), self.buffers.iter().flat_map(|(ranges, _)| ranges.iter().map(|r| r.1 as u64)).sum())
+        (self.buffers.len(), self.buffers.iter().flat_map(|(ranges, _, _)| ranges.iter().map(|r| r.1 as u64)).sum())
     }
 }
 
-static WATCHED: std::sync::LazyLock<Mutex<Watched>> = std::sync::LazyLock::new(Mutex::default);
+static WATCHED: std::sync::LazyLock<Mutex<Watched>> = std::sync::LazyLock::new(|| Mutex::new(Watched { grace: UNWIRED_AFTER, ..Watched::default() }));
 
 /// The pool memory a hole is being made under now (address, bytes), and its end's signal.
 static HOLE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
@@ -330,6 +341,20 @@ mod cleaner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With a grace, a buffer that went keeps its pages in use until the grace has passed since a
+    /// sweep first saw it gone (the GPU's wiring outlives the buffer a little).
+    #[test]
+    fn a_buffer_that_went_keeps_its_pages_for_the_grace() {
+        let mut w = Watched { grace: std::time::Duration::from_millis(40), ..Watched::default() };
+        let a = w.watch(vec![(0x10_0000, UNIT)]);
+        a.store(true, Ordering::Release);
+        w.sweep();
+        assert!(w.covered(0x10_0000, 1), "just went: still in use");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        w.sweep();
+        assert!(!w.covered(0x10_0000, 1), "the grace passed");
+    }
 
     /// The cleaner's units: those no buffer lies over once a sweep finds their last buffer gone,
     /// merged into ranges; not one another buffer still lies over, nor one a buffer made since
