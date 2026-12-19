@@ -14,9 +14,14 @@
 //! **What `runs` does with a newly built table's words:**
 //! 1. **Kept:** the same length and the same words as the heap's current table. It stays, only its stamp moves,
 //!    and no buffer is written. Its readers see what they saw.
-//! 2. **Reused:** a retired table buffer takes them, written in place. Only one no submission holds any more
-//!    (its last `Rc` is the retired list's), whose work has finished (`span_may_go`), and of a size between the
-//!    words and twice them.
+//! 2. **Reused:** a retired table buffer takes them, written in place. Only one that:
+//!    - no submission holds any more (its last `Rc` is the retired list's);
+//!    - was retired in an earlier submission than this one;
+//!    - is past the work its last submission committed, which is known only once a later submission has begun:
+//!      the commands prepared before the rebuild bound it, but their command buffers are made at submit. So it
+//!      gets its work mark at the first look from a later submission, and is reused once that work is done
+//!      (gpu-gal's review of 0a0e948b);
+//!    - is between the words' size and twice it.
 //! 3. **Made:** a new buffer, as before.
 //!
 //! The table it replaces is retired for reuse: at most [`RETIRED_KEPT`], oldest out.
@@ -58,6 +63,9 @@ impl Runs {
     }
 }
 
+/// A replaced table: the submission it was replaced in, the work mark of its readers once known, the table.
+type Retired<B> = (u64, Option<u64>, Rc<Pages<B>>);
+
 /// Replaced tables kept for reuse, at most.
 pub(super) const RETIRED_KEPT: usize = 6;
 /// Seconds between the lines.
@@ -89,12 +97,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let now = self.submissions.get();
         let same_len = self.memory_table_words_len.borrow().get(&heap.start) == Some(&words.len());
         let kept = same_len && heap.table.borrow().as_ref().is_some_and(|(_, t)| t.words_equal(words));
-        let reusable = |retired: &[(u64, Option<u64>, Rc<Pages<B>>)]| {
+        // A table retired in an earlier submission gets its mark now: every command buffer of the submission that
+        // last bound it has been made by the time a later one begins.
+        for (at, mark, _) in self.retired_tables.borrow_mut().iter_mut() {
+            if *at < now && mark.is_none() {
+                *mark = self.backend.work_mark();
+            }
+        }
+        let reusable = |retired: &[Retired<B>]| {
             retired.iter().position(|(at, mark, t)| {
-                Rc::strong_count(t) == 1
+                *at < now
+                    && Rc::strong_count(t) == 1
                     && Rc::strong_count(&t.buf) == 1
                     && (need..=need.max(65536).saturating_mul(2)).contains(&t.byte_len())
-                    && span_may_go(*at, *mark, now, |m| self.backend.work_done(m))
+                    && mark.is_some_and(|m| self.backend.work_done(m))
             })
         };
         let would = if kept {
@@ -133,7 +149,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && let Some((_, old)) = replaced
         {
             let mut retired = self.retired_tables.borrow_mut();
-            retired.push((now, self.backend.work_mark(), old));
+            // No mark yet: the work that reads it is only all known in a later submission (above).
+            retired.push((now, None, old));
             if retired.len() > RETIRED_KEPT {
                 retired.remove(0);
             }
@@ -190,8 +207,13 @@ mod tests {
         (0..4096u32).map(|i| i.wrapping_mul(2_654_435_761) ^ seed).collect()
     }
 
-    /// The same words at a new stamp keep the table; new words go into a retired buffer once no one holds it and its
-    /// work is done; a held or unfinished one is not taken.
+    /// The next submission begins: what the host's execute does first.
+    fn next_submission(h: &NativeHost<Recording>) {
+        h.submissions.set(h.submissions.get() + 1);
+    }
+
+    /// The same words at a new stamp keep the table. New words go into a retired buffer once a later submission has
+    /// begun, no one holds it and the work its submission committed is done. A held one is not taken.
     #[test]
     fn runs_keeps_same_words_and_reuses_a_finished_retired_buffer() {
         let (h, heap) = host();
@@ -203,46 +225,86 @@ mod tests {
         assert_eq!(heap.table.borrow().as_ref().map(|(s, _)| *s), Some(2), "its stamp moved");
         let a_buf = Rc::as_ptr(&a.buf);
         drop((a, kept));
-        // new words: a's table is current, so nothing is retired yet: a new buffer; a's goes to the retired list
+        // new words: a's table is retired in this submission; a new buffer
         let (b, placed) = h.place_runs_table_as(Runs::On, &heap, &words(2), 3).unwrap();
         assert_eq!(placed, Placed::Made);
         assert!(b.words_equal(&words(2)));
-        // a's buffer is free and its work done: the next words go into it
+        // in the next submission, with the work done, a's buffer takes the next words
+        next_submission(&h);
         let (c, placed) = h.place_runs_table_as(Runs::On, &heap, &words(3), 4).unwrap();
         assert_eq!(placed, Placed::Reused);
         assert_eq!(Rc::as_ptr(&c.buf), a_buf, "a's buffer again");
         assert!(c.words_equal(&words(3)));
-        // b is retired now but still held (as a submission would hold it): not taken
+        // b is retired and still held (as a submission would hold it): not taken
+        next_submission(&h);
         let (d, placed) = h.place_runs_table_as(Runs::On, &heap, &words(4), 5).unwrap();
         assert_eq!(placed, Placed::Made, "b is held");
         assert!(!Rc::ptr_eq(&d.buf, &b.buf));
         drop((b, c, d));
         for k in 0..20 {
+            next_submission(&h);
             let _ = h.place_runs_table_as(Runs::On, &heap, &words(10 + k), 10 + u64::from(k)).unwrap();
         }
         assert!(h.retired_tables.borrow().len() <= RETIRED_KEPT, "the retired list stays short");
     }
 
-    /// A table retired while work was in flight is not written until that work is done.
+    /// gpu-gal's case (review of 0a0e948b): a table retired during a submission's prep is still read by that
+    /// submission's command buffers, which are made after it, at submit. It's not reused in its own submission. In
+    /// the next one it waits for the work that submission committed, not for the work done when it was retired.
     #[test]
-    fn a_retired_buffer_waits_for_the_work_in_flight_when_it_was_retired() {
+    fn a_retired_buffer_waits_for_its_submissions_command_buffers() {
         let (h, heap) = host();
-        h.backend.work.set(Some((9, 5)));
         let (a, _) = h.place_runs_table_as(Runs::On, &heap, &words(1), 1).unwrap();
         let a_buf = Rc::as_ptr(&a.buf);
         drop(a);
-        let (b, placed) = h.place_runs_table_as(Runs::On, &heap, &words(2), 2).unwrap();
-        assert_eq!(placed, Placed::Made);
+        // submission N: a is retired while all work so far (to 5) is done
+        let (b, _) = h.place_runs_table_as(Runs::On, &heap, &words(2), 2).unwrap();
         drop(b);
-        // a is retired with mark 9; work is done to 5 only
         let (c, placed) = h.place_runs_table_as(Runs::On, &heap, &words(3), 3).unwrap();
-        assert_eq!(placed, Placed::Made, "a's work is in flight");
-        assert_ne!(Rc::as_ptr(&c.buf), a_buf);
+        assert_eq!(placed, Placed::Made, "never in the submission that retired it");
         drop(c);
-        h.backend.work.set(Some((9, 9)));
+        // N commits: its command buffers take the work mark to 9, not done yet
+        h.backend.work.set(Some((9, 5)));
+        next_submission(&h);
         let (d, placed) = h.place_runs_table_as(Runs::On, &heap, &words(4), 4).unwrap();
-        assert_eq!(placed, Placed::Reused, "once that work is done");
-        assert!(d.words_equal(&words(4)));
+        assert_eq!(placed, Placed::Made, "N's command buffers still read it");
+        assert_ne!(Rc::as_ptr(&d.buf), a_buf);
+        drop(d);
+        h.backend.work.set(Some((9, 9)));
+        next_submission(&h);
+        let (e, placed) = h.place_runs_table_as(Runs::On, &heap, &words(5), 5).unwrap();
+        assert_eq!(placed, Placed::Reused, "once N's work is done");
+        assert!(e.words_equal(&words(5)));
+    }
+
+    /// A backend that gives no work marks never has a retired buffer reused: nothing says its readers are done.
+    #[test]
+    fn without_work_marks_nothing_is_reused() {
+        let (h, heap) = host();
+        h.backend.work.set(None);
+        for k in 0..4u32 {
+            next_submission(&h);
+            let (t, placed) = h.place_runs_table_as(Runs::On, &heap, &words(k), u64::from(k)).unwrap();
+            assert_eq!(placed, Placed::Made, "{k}");
+            drop(t);
+        }
+    }
+
+    /// A table retired with a mark in this very submission (as the off-runs fast path retires them) is not reused
+    /// in it: that submission's command buffers are made after the mark.
+    #[test]
+    fn a_table_marked_in_this_submission_waits_for_the_next() {
+        let (h, heap) = host();
+        let (a, _) = h.place_runs_table_as(Runs::On, &heap, &words(1), 1).unwrap();
+        drop(a);
+        let spare = Rc::new(Pages::new(&h.backend, words(1).len() * 4).unwrap());
+        h.retired_tables.borrow_mut().push((h.submissions.get(), Some(5), spare));
+        let (b, placed) = h.place_runs_table_as(Runs::On, &heap, &words(2), 2).unwrap();
+        assert_eq!(placed, Placed::Made, "not in the submission that marked it");
+        drop(b);
+        next_submission(&h);
+        let (_, placed) = h.place_runs_table_as(Runs::On, &heap, &words(3), 3).unwrap();
+        assert_eq!(placed, Placed::Reused, "in the next one, its work done");
     }
 
     /// Off and verify make a new buffer every time, as before; verify keeps the retired list so its count of what
