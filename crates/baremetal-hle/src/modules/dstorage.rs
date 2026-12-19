@@ -1167,8 +1167,10 @@ const PANIC_TAG: u64 = u64::MAX;
 
 /// `BAREMETAL_TRACE_FRAME_TIME`: what requests read and decompressed over the run, logged once
 /// at exit (#2). Plain requests are copies; packed ones are zlib, BCPack or both. `read_cpu_ms`
-/// reads sources (a plain copy is all read), `decode_cpu_ms` decompresses into destinations; both
-/// are summed over the pool's workers, which run at once, so they are not wall time.
+/// reads sources (a plain copy is all read), `decode_cpu_ms` decompresses into destinations, and
+/// counts the phone packs' own decoding too (an xz stream, a solid block, a rebuilt texture level,
+/// [`super::gpk::Pack::decoded`]); both are summed over the pool's workers, which run at once, so
+/// they are not wall time.
 pub static TOTALS: Totals<5> = Totals::new(
     "dstorage totals",
     [
@@ -1237,6 +1239,7 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
     if options & MEMORY_SOURCE == 0 {
         // SAFETY: a file object we created; the title keeps it open.
         let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        let decoding = totals_clock();
         // A packed stream: the pack holds its decoded bytes (zlib requests), or rebuilds them (a texture level the
         // pack dropped, whatever the request's codec). Other requests read their source through `read_into`.
         let stored = file.pack.as_ref().and_then(|pack| match pack.entry_at(request.offset)?.1.codec {
@@ -1255,6 +1258,8 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
                 out[..n].copy_from_slice(&bytes[..n]);
                 Ok(n)
             })?;
+            // the pack's decoding (or the decoded bytes it keeps) and the copy out
+            TOTALS.add_since(DECODE_MS, decoding);
             TOTALS.add(PACKED_BYTES, u64::from(request.source_size));
             TOTALS.add(DECODED_BYTES, size as u64);
             return Ok(());
