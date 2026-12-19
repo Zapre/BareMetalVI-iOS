@@ -173,6 +173,10 @@ fn log(milestone: Option<&str>) {
     }
 }
 
+/// The anonymous stream pool's MiB in memory (high half) and compressed (low half) at the last scan.
+#[cfg(target_vendor = "apple")]
+static STREAM_ANON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The second line: where the footprint is ([module docs](self)). `scan`: count the pools' pages.
 #[cfg(target_vendor = "apple")]
 fn log_parts(footprint: u64, compressed: u64, scan: bool) {
@@ -190,6 +194,8 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         let began = std::time::Instant::now();
         let (mut r, mut p) = (0usize, 0usize);
         let mut each = String::new();
+        // The title pager's pool, if it is anonymous (`BAREMETAL_POOL_BACKING=file-below:<MiB>`).
+        let pager = xmem_physical::pager_view().map(|(info, _, _)| info.id);
         for pool in pools.iter().filter(|p| p.base != 0) {
             // A pool released since the list was taken is refused by the system: left out.
             if let Some(t) = mem::touched(pool.base, pool.len) {
@@ -197,6 +203,9 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
                 p += t.paged_out;
                 if pool.len >= 64 << 20 {
                     let _ = write!(each, " {}/{}", mb(t.resident), mb(pool.len));
+                }
+                if Some(pool.id) == pager && !pool.file_backed {
+                    STREAM_ANON.store((mb(t.resident) << 32) | mb(t.paged_out), Ordering::Relaxed);
                 }
             }
         }
@@ -219,6 +228,23 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
     let [stream_used, stream_budget, stream_peak] =
         stream.map_or([-1i64; 3], |(f, _)| f.map(|bytes| (bytes >> 20) as i64));
     let stream_starved = stream.is_some_and(|(_, starved)| starved);
+    // The anonymous stream pool's pages against the title's use of it: what it holds past its use
+    // stays in the footprint (give-back is for file pools only), counted at the last scan.
+    if scan
+        && let Some(id) = xmem_physical::pager_view().map(|(info, _, _)| info.id)
+        && pools.iter().any(|p| p.id == id && !p.file_backed)
+    {
+        let packed = STREAM_ANON.load(Ordering::Relaxed);
+        let (in_memory, compressed) = (packed >> 32, packed & 0xFFFF_FFFF);
+        tracing::info!(
+            in_memory,
+            compressed,
+            touched = in_memory + compressed,
+            stream_used,
+            stream_budget,
+            "footprint: the stream pool is anonymous memory (BAREMETAL_POOL_BACKING=file-below): MiB in memory and compressed against the title's use of it; what is past the use stays in the footprint until its pager hands the pages out again"
+        );
+    }
     if let Some(([used, budget, _], starved)) = stream {
         crate::modules::stream_budget::note_starved(starved, used, budget);
     }

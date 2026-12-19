@@ -1061,6 +1061,14 @@ pub struct PagePool {
 /// anonymous memory because of it.
 static FILE_POOL_FAILED: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
 
+/// The `BAREMETAL_POOL_BACKING` value this build did not understand, and why: its pools are
+/// files instead ([`PoolBacking::for_pool`]). `None`: understood.
+pub fn backing_not_understood() -> Option<String> {
+    NOT_UNDERSTOOD.get().cloned()
+}
+
+static NOT_UNDERSTOOD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// Why file-backed pools are anonymous after all, and how many are: `None` when every pool is
 /// what `BAREMETAL_POOL_BACKING` asked for.
 pub fn file_pool_failure() -> Option<(String, u64)> {
@@ -1170,17 +1178,28 @@ impl PoolBacking {
         }
     }
 
-    /// The sizes of the pools that are file-backed (`None`: none). A value that is not
-    /// understood is an error at the first pool, not a quiet default.
+    /// The sizes of the pools that are file-backed (`None`: none). A value this build does not
+    /// understand (an environment newer than the build) is `file`, every pool as a file, which
+    /// every phone build since 10 Dec has run with; [`backing_not_understood`] says what it was,
+    /// for the system layer's log. Not an error: a pool that cannot be made ends the title.
     fn configured_from() -> io::Result<Option<(usize, usize)>> {
-        static CHOICE: std::sync::OnceLock<Result<Option<(usize, usize)>, String>> = std::sync::OnceLock::new();
-        CHOICE
-            .get_or_init(|| {
-                let raw = baremetal_core::switches::POOL_BACKING.var().ok();
-                PoolBacking::file_from(raw.as_deref()).map_err(|e| e.to_string())
-            })
-            .clone()
-            .map_err(io::Error::other)
+        static CHOICE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+        Ok(*CHOICE.get_or_init(|| {
+            let raw = baremetal_core::switches::POOL_BACKING.var().ok();
+            let (rule, not_understood) = PoolBacking::rule_or_file(raw.as_deref());
+            if let Some(why) = not_understood {
+                let _ = NOT_UNDERSTOOD.set(why);
+            }
+            rule
+        }))
+    }
+
+    /// [`Self::file_from`], or for a value it does not understand `file` (every pool), and why.
+    fn rule_or_file(raw: Option<&str>) -> (Option<(usize, usize)>, Option<String>) {
+        match PoolBacking::file_from(raw) {
+            Ok(rule) => (rule, None),
+            Err(e) => (Some((0, usize::MAX)), Some(e.to_string())),
+        }
     }
 
     /// What pools are made of when the switch names a backing for all of them or for the large
@@ -1712,6 +1731,17 @@ mod tests {
         assert_eq!(clean_suffix(" file:2048,clean "), ("file:2048", true));
         assert_eq!(clean_suffix("file"), ("file", false));
         assert!(PoolBacking::file_from(Some("anon,clean")).unwrap().is_none());
+    }
+
+    /// A value this build does not know makes every pool a file, as the phones have run since
+    /// 10 Dec, and says why; one it knows is its own rule.
+    #[test]
+    fn a_value_not_understood_falls_back_to_file() {
+        let (rule, why) = PoolBacking::rule_or_file(Some("file-above:9000"));
+        assert_eq!(rule, Some((0, usize::MAX)));
+        assert!(why.is_some_and(|w| w.contains("file-above:9000")));
+        assert_eq!(PoolBacking::rule_or_file(Some("file-below:2048")), (Some((0, 2048 << 20)), None));
+        assert_eq!(PoolBacking::rule_or_file(None), (None, None));
     }
 
     /// `file-below:2048`: the title's heaps (1,162 and 1,277 MiB) stay files, its stream pool
