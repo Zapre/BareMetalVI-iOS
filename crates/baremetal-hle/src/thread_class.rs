@@ -83,16 +83,70 @@ pub(crate) fn of_title_thread(function: Option<usize>, priority: i32) -> Option<
     of_priority(priority)
 }
 
+/// `BAREMETAL_THREAD_CLASSES=io`: on, with the bookkeeping class kept off throttled disk I/O ([`qos_of`]).
+///
+/// The world-entry freezes (launches 1797640295, 1797645070) stood with title, DirectStorage and scanner
+/// threads in uninterruptible page waits next to the GPU's submission. The utility class's disk I/O is
+/// throttled whatever the thread's own I/O policy asks: the kernel applies the more throttled of the two (XNU's
+/// `thread_policy.c`, `qos_iotier`: tier 1 at best for utility, 0 for the default class and above). So a
+/// watcher or a LOWEST title thread that faults a pool page in, or reads a pack, waits behind every other
+/// read. A thread at a higher class that needs the same busy page waits with it.
+pub(crate) fn io_of(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("io"))
+}
+
+/// The QoS class and relative priority a thread of `class` is given (`io`: [`io_of`]).
+#[cfg(target_vendor = "apple")]
+fn qos_of(class: Class, io: bool) -> (u32, i32) {
+    use baremetal_platform::thread as t;
+    match class {
+        Class::Frame => (t::QOS_CLASS_USER_INTERACTIVE, 0),
+        Class::Work => (t::QOS_CLASS_USER_INITIATED, 0),
+        // The default class's disk I/O is not throttled; at −15 its CPU priority (16) stays under utility's (20).
+        Class::Bookkeeping if io => (t::QOS_CLASS_DEFAULT, -15),
+        Class::Bookkeeping => (t::QOS_CLASS_UTILITY, 0),
+    }
+}
+
+/// [`io_of`] of the switch as the process starts.
+fn io() -> bool {
+    static IO: LazyLock<bool> = LazyLock::new(|| io_of(baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref()));
+    *IO
+}
+
+/// With `BAREMETAL_THREAD_CLASSES=io`: the process's disk I/O at the important tier, said once with what it was.
+/// Call it when the title starts.
+pub(crate) fn launch_io_policy() {
+    #[cfg(target_vendor = "apple")]
+    if on() && io() {
+        unsafe extern "C" {
+            fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
+            fn getiopolicy_np(iotype: i32, scope: i32) -> i32;
+        }
+        const IOPOL_TYPE_DISK: i32 = 0;
+        const IOPOL_SCOPE_PROCESS: i32 = 0;
+        const IOPOL_IMPORTANT: i32 = 1;
+        // SAFETY: calls with constant arguments that change only this process's I/O policy.
+        let (was, set, now) = unsafe {
+            let was = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS);
+            let set = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_IMPORTANT);
+            (was, set, getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS))
+        };
+        tracing::info!(
+            was,
+            set,
+            now,
+            "thread classes: io: the process's disk I/O is at the important tier (1), and bookkeeping threads (our watchers, the title's LOWEST and IDLE threads) run at the default class, relative priority -15, not utility, so their page-ins and reads are not throttled (BAREMETAL_THREAD_CLASSES=io)"
+        );
+    }
+}
+
 /// Puts the calling thread in `class`.
 pub(crate) fn apply(class: Class) {
     #[cfg(target_vendor = "apple")]
     {
-        use baremetal_platform::thread as t;
-        let _ = match class {
-            Class::Frame => t::set_qos(t::QOS_CLASS_USER_INTERACTIVE, 0),
-            Class::Work => t::set_qos(t::QOS_CLASS_USER_INITIATED, 0),
-            Class::Bookkeeping => t::set_qos(t::QOS_CLASS_UTILITY, 0),
-        };
+        let (qos, relative) = qos_of(class, io());
+        let _ = baremetal_platform::thread::set_qos(qos, relative);
     }
     #[cfg(not(target_vendor = "apple"))]
     let _ = class;
@@ -195,6 +249,29 @@ mod tests {
 
     /// The GPU crate's threads that title threads wait on are raised by their names (the
     /// timer's is `baremetal_gpu::native::glue::start_timer`'s; the submit thread's its `Fifo`'s).
+    #[test]
+    fn io_is_its_own_value_of_the_switch() {
+        assert!(io_of(Some("io")) && io_of(Some(" IO ")));
+        for other in [None, Some(""), Some("1"), Some("on"), Some("0"), Some("off"), Some("io2")] {
+            assert!(!io_of(other), "{other:?}");
+        }
+        // And it turns the classes on.
+        assert!(on_of(Some("io"), false));
+    }
+
+    /// With io, bookkeeping leaves utility (throttled disk I/O) for the default class at -15; the others stay.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn io_moves_only_bookkeeping_off_the_throttled_class() {
+        use baremetal_platform::thread as t;
+        assert_eq!(qos_of(Class::Bookkeeping, false), (t::QOS_CLASS_UTILITY, 0));
+        assert_eq!(qos_of(Class::Bookkeeping, true), (t::QOS_CLASS_DEFAULT, -15));
+        for io in [false, true] {
+            assert_eq!(qos_of(Class::Frame, io), (t::QOS_CLASS_USER_INTERACTIVE, 0));
+            assert_eq!(qos_of(Class::Work, io), (t::QOS_CLASS_USER_INITIATED, 0));
+        }
+    }
+
     #[test]
     fn the_gpu_threads_the_frame_waits_on_are_raised() {
         assert!(RAISED_BY_NAME.contains(&"baremetal submit"));

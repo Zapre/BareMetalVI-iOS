@@ -1115,6 +1115,7 @@ pub fn start() {
     STARTED.call_once(|| {
         start_load_line();
         start_raising();
+        crate::thread_class::launch_io_policy();
         let raw = baremetal_core::switches::STALL_REPORT.var().ok();
         let Some(limit) = limit_of(raw.as_deref(), cfg!(target_os = "ios")) else {
             return;

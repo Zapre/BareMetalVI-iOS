@@ -51,12 +51,19 @@ pub(super) fn read_pooled(
 /// round's reads and the probes at submission are unchanged), and one line saying how it reads.
 pub(super) fn scanner_thread() {
     use baremetal_platform::thread as t;
-    let classes = on_unless_off(baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref(), cfg!(target_os = "ios"));
-    let utility = classes && t::set_qos(t::QOS_CLASS_UTILITY, 0);
+    let raw = baremetal_core::switches::THREAD_CLASSES.var().ok();
+    let classes = on_unless_off(raw.as_deref(), cfg!(target_os = "ios"));
+    // `io` (`baremetal_hle::thread_class::io_of`): the default class at -15, whose page-ins are not
+    // throttled as utility's are. The scanner faults pool pages in, and it stood among the
+    // threads the kernel held at the world-entry freezes (1797640295).
+    let io = raw.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("io"));
+    let utility = classes && !io && t::set_qos(t::QOS_CLASS_UTILITY, 0);
+    let unthrottled = classes && io && t::set_qos(t::QOS_CLASS_DEFAULT, -15);
     tracing::info!(
         plain_reads = super::plain_reads(),
         utility,
-        "texture scanner: reads pool memory by plain copies (BAREMETAL_PLAIN_READS), runs at the utility class (BAREMETAL_THREAD_CLASSES)"
+        unthrottled,
+        "texture scanner: reads pool memory by plain copies (BAREMETAL_PLAIN_READS), runs at the utility class, or the default class at -15 with io (BAREMETAL_THREAD_CLASSES)"
     );
 }
 
