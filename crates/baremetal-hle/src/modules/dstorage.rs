@@ -570,7 +570,7 @@ struct Lane {
     held: Vec<(u64, Command)>,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: BTreeMap<u64, Request>,
+    reads: BTreeMap<u64, HeldRead>,
     statuses: BTreeMap<u64, Status>,
     running: BTreeMap<u64, Running>,
     failures: BTreeMap<u64, HRESULT>,
@@ -593,7 +593,7 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: HeldRead,
     staging: u64,
 }
 
@@ -757,14 +757,14 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &request) = lane.reads.first_key_value()?;
-        let staging = staging_bytes(&request);
+        let (_, first) = lane.reads.first_key_value()?;
+        let staging = staging_bytes(first);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_first();
+        let (seq, request) = lane.reads.pop_first()?;
         let started = std::time::Instant::now();
         let thread = std::thread::current();
         lane.running.insert(
@@ -772,7 +772,7 @@ impl Lanes {
             Running {
                 started,
                 thread,
-                request,
+                request: *request,
             },
         );
         self.staged += staging;
@@ -1007,8 +1007,52 @@ const SUPPORTED: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Request),
+    Read(HeldRead),
     Status(Status),
+}
+
+/// A read request and, for a read from a file, a reference on the file
+/// object until the read is dropped (run, canceled, or its queue closed):
+/// the title may release the file once the read is enqueued, and the read
+/// went on through the freed object (#416).
+struct HeldRead {
+    request: Request,
+    file: *mut Instance<File>,
+}
+
+impl HeldRead {
+    /// Takes a reference on the request's file if it reads one of ours.
+    fn new(request: Request) -> HeldRead {
+        let ours = request.options & !SUPPORTED == 0 && request.options & MEMORY_SOURCE == 0;
+        let file = if ours { request.source.cast::<Instance<File>>().cast_mut() } else { std::ptr::null_mut() };
+        if !file.is_null() {
+            add_ref_instance(file);
+        }
+        HeldRead { request, file }
+    }
+}
+
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        if !self.file.is_null() {
+            release(self.file);
+        }
+    }
+}
+
+impl std::ops::Deref for HeldRead {
+    type Target = Request;
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
+/// A read that holds nothing: the tests' requests name files of their own.
+#[cfg(test)]
+impl From<Request> for HeldRead {
+    fn from(request: Request) -> HeldRead {
+        HeldRead { request, file: std::ptr::null_mut() }
+    }
 }
 
 /// A status entry to write, holding a reference on its array.
@@ -1035,7 +1079,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    queue(this, Command::Read(request));
+    queue(this, Command::Read(HeldRead::new(request)));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1763,6 +1807,25 @@ mod tests {
         result(array, index)
     }
 
+    /// A read holds a reference on its file until the read is dropped: the
+    /// title may release the file once the read is enqueued.
+    #[test]
+    fn a_read_holds_its_file() {
+        let (_dir, file) = file_with(&[1, 2, 3, 4]);
+        // SAFETY: the file object, which the read below keeps alive.
+        let refs = || unsafe { &*file.cast::<Instance<File>>() }.refs.load(Ordering::SeqCst);
+        let mut out = [0u8; 4];
+        let held = HeldRead::new(request(0, out.as_mut_ptr().cast(), 4, file, 0, 4));
+        assert_eq!(refs(), 2);
+        void(file, 0x10); // the title's Release
+        assert_eq!(refs(), 1, "the read keeps the file");
+        assert_eq!(execute(&held, None), Ok(()));
+        assert_eq!(out, [1, 2, 3, 4]);
+        drop(held);
+        let memory = HeldRead::new(request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 4, out.as_ptr().cast(), 0, 4));
+        assert!(memory.file.is_null(), "a memory source holds nothing");
+    }
+
     fn file_with(bytes: &[u8]) -> (tempfile::TempDir, *mut c_void) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
@@ -1961,7 +2024,7 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
-        lane.unsubmitted.push(Command::Read(r));
+        lane.unsubmitted.push(Command::Read(r.into()));
     }
 
     #[test]
@@ -2094,9 +2157,9 @@ mod tests {
             let mut l = s.lock();
             let lane = l.lanes.get_mut(&0).unwrap();
             lane.unsubmitted.extend([
-                Command::Read(bad),
+                Command::Read(bad.into()),
                 status(0),
-                Command::Read(good),
+                Command::Read(good.into()),
                 status(1),
             ]);
             l.submit(0);
@@ -2121,7 +2184,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(r));
+            .push(Command::Read(r.into()));
         l.submit(0);
         let job = l.start().unwrap();
         let running = running_reads(&l);
