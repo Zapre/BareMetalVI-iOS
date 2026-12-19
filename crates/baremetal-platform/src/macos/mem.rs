@@ -1140,27 +1140,40 @@ pub enum PoolBacking {
 }
 
 impl PoolBacking {
-    /// From the switch's value, the size in bytes from which a pool is file-backed: `file` is
-    /// every pool (0), `file:<MiB>` the pools of at least that many MiB (the large ones, while
-    /// the small or busy ones stay anonymous and are never read back from storage); unset, empty
-    /// or `anon` is none (`None`). A `,clean` after the value is [`pools_cleaned`]'s, not the
-    /// backing's.
-    fn file_from(raw: Option<&str>) -> io::Result<Option<usize>> {
-        let bad = |v: &str| io::Error::other(format!("BAREMETAL_POOL_BACKING={v}: anon, file or file:<MiB>, each with ,clean or not"));
+    /// From the switch's value, the sizes in bytes of the pools that are file-backed, from and
+    /// below (`len` file-backed where `from <= len < below`):
+    /// - `file` is every pool;
+    /// - `file:<MiB>` the pools of at least that many MiB (the large ones, while the small or busy
+    ///   ones stay anonymous and are never read back from storage);
+    /// - `file-below:<MiB>` the pools smaller than that, the larger ones anonymous: the title's
+    ///   stream pool (3,977 MiB, the only one of 2 GiB and more) out of the file, where its pages
+    ///   were wired for the GPU, written by dstorage and read by the scanner at once and all of
+    ///   them waited on the file (launch 1797684391, a heap set's commit in the kernel);
+    /// - unset, empty or `anon` is none (`None`).
+    ///
+    /// A `,clean` after the value is [`pools_cleaned`]'s, not the backing's.
+    fn file_from(raw: Option<&str>) -> io::Result<Option<(usize, usize)>> {
+        let bad = |v: &str| io::Error::other(format!("BAREMETAL_POOL_BACKING={v}: anon, file, file:<MiB> or file-below:<MiB>, each with ,clean or not"));
+        let mib = |v: &str| v.trim().parse::<usize>().map(|m| m.saturating_mul(1 << 20));
         match raw.map(|v| clean_suffix(v).0) {
             None | Some("" | "anon") => Ok(None),
-            Some("file") => Ok(Some(0)),
-            Some(v) => match v.strip_prefix("file:").map(|mib| mib.trim().parse::<usize>()) {
-                Some(Ok(mib)) => Ok(Some(mib.saturating_mul(1 << 20))),
-                _ => Err(bad(v)),
-            },
+            Some("file") => Ok(Some((0, usize::MAX))),
+            Some(v) => {
+                if let Some(below) = v.strip_prefix("file-below:") {
+                    return mib(below).map(|b| Some((0, b))).map_err(|_| bad(v));
+                }
+                match v.strip_prefix("file:").map(mib) {
+                    Some(Ok(from)) => Ok(Some((from, usize::MAX))),
+                    _ => Err(bad(v)),
+                }
+            }
         }
     }
 
-    /// The size from which new pools are file-backed (`None`: never). A value that is not
+    /// The sizes of the pools that are file-backed (`None`: none). A value that is not
     /// understood is an error at the first pool, not a quiet default.
-    fn configured_from() -> io::Result<Option<usize>> {
-        static CHOICE: std::sync::OnceLock<Result<Option<usize>, String>> = std::sync::OnceLock::new();
+    fn configured_from() -> io::Result<Option<(usize, usize)>> {
+        static CHOICE: std::sync::OnceLock<Result<Option<(usize, usize)>, String>> = std::sync::OnceLock::new();
         CHOICE
             .get_or_init(|| {
                 let raw = baremetal_core::switches::POOL_BACKING.var().ok();
@@ -1181,10 +1194,15 @@ impl PoolBacking {
 
     /// What a new pool of `len` bytes is made of.
     pub fn for_pool(len: usize) -> io::Result<PoolBacking> {
-        Ok(match PoolBacking::configured_from()? {
-            Some(from) if len >= from => PoolBacking::File,
+        Ok(PoolBacking::of(PoolBacking::configured_from()?, len))
+    }
+
+    /// What a pool of `len` bytes is made of under rule `rule` ([`Self::file_from`]).
+    fn of(rule: Option<(usize, usize)>, len: usize) -> PoolBacking {
+        match rule {
+            Some((from, below)) if len >= from && len < below => PoolBacking::File,
             _ => PoolBacking::Anonymous,
-        })
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -1680,17 +1698,36 @@ mod tests {
         assert_eq!(PoolBacking::file_from(None).unwrap(), None);
         assert_eq!(PoolBacking::file_from(Some("")).unwrap(), None);
         assert_eq!(PoolBacking::file_from(Some(" anon ")).unwrap(), None);
-        assert_eq!(PoolBacking::file_from(Some("file")).unwrap(), Some(0));
-        assert_eq!(PoolBacking::file_from(Some("file:2048")).unwrap(), Some(2048 << 20));
-        assert_eq!(PoolBacking::file_from(Some(" file: 64 ")).unwrap(), Some(64 << 20));
+        assert_eq!(PoolBacking::file_from(Some("file")).unwrap(), Some((0, usize::MAX)));
+        assert_eq!(PoolBacking::file_from(Some("file:2048")).unwrap(), Some((2048 << 20, usize::MAX)));
+        assert_eq!(PoolBacking::file_from(Some(" file: 64 ")).unwrap(), Some((64 << 20, usize::MAX)));
         assert!(PoolBacking::file_from(Some("disk")).is_err());
         assert!(PoolBacking::file_from(Some("file:big")).is_err());
         assert!(PoolBacking::file_from(Some("file:")).is_err());
-        assert_eq!(PoolBacking::file_from(Some("file,clean")).unwrap(), Some(0));
-        assert_eq!(PoolBacking::file_from(Some(" file:2048 , clean ")).unwrap(), Some(2048 << 20));
+        assert_eq!(PoolBacking::file_from(Some("file,clean")).unwrap(), Some((0, usize::MAX)));
+        assert_eq!(PoolBacking::file_from(Some(" file:2048 , clean ")).unwrap(), Some((2048 << 20, usize::MAX)));
+        assert_eq!(PoolBacking::file_from(Some("file-below:2048")).unwrap(), Some((0, 2048 << 20)));
+        assert!(PoolBacking::file_from(Some("file-below:")).is_err());
+        assert!(PoolBacking::file_from(Some("file-below:lots")).is_err());
         assert_eq!(clean_suffix(" file:2048,clean "), ("file:2048", true));
         assert_eq!(clean_suffix("file"), ("file", false));
         assert!(PoolBacking::file_from(Some("anon,clean")).unwrap().is_none());
+    }
+
+    /// `file-below:2048`: the title's heaps (1,162 and 1,277 MiB) stay files, its stream pool
+    /// (3,977 MiB) is anonymous; `file:2048` the other way round; `file` and unset as before.
+    #[test]
+    fn file_below_leaves_the_largest_pools_anonymous() {
+        let mib = |m: usize| m << 20;
+        let below = PoolBacking::file_from(Some("file-below:2048")).unwrap();
+        assert_eq!(PoolBacking::of(below, mib(1162)), PoolBacking::File);
+        assert_eq!(PoolBacking::of(below, mib(1277)), PoolBacking::File);
+        assert_eq!(PoolBacking::of(below, mib(3977)), PoolBacking::Anonymous);
+        let from = PoolBacking::file_from(Some("file:2048")).unwrap();
+        assert_eq!(PoolBacking::of(from, mib(1162)), PoolBacking::Anonymous);
+        assert_eq!(PoolBacking::of(from, mib(3977)), PoolBacking::File);
+        assert_eq!(PoolBacking::of(PoolBacking::file_from(Some("file")).unwrap(), mib(3977)), PoolBacking::File);
+        assert_eq!(PoolBacking::of(None, mib(64)), PoolBacking::Anonymous);
     }
 
     /// A flush of a file-backed pool's dirty page returns at once and leaves its bytes.

@@ -36,7 +36,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_LOG` | string | default level | value | stable | Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG |
 | `BAREMETAL_PIPELINE_WARM` | enum | off | value | experimental | Host store of pipeline descriptions made again at boot by a maker the GPU sets (none does; see RENDER_WARM); record |
 | `BAREMETAL_PIPELINE_WARM_THREADS` | int | 2 | value | experimental | Background threads that make stored pipelines at boot, 1 to 4, below the title's priority |
-| `BAREMETAL_POOL_BACKING` | enum | anon | value | experimental | Title page pools: anon; file = unlinked temp files, outside the footprint; file:&lt;MiB&gt; = large only; ,clean flushes freed |
+| `BAREMETAL_POOL_BACKING` | enum | anon | value | experimental | Pools: anon; file = temp files, outside the footprint; file:&lt;MiB&gt; large ones; file-below:&lt;MiB&gt; small ones; ,clean |
 | `BAREMETAL_STALL_REPORT` | int | 10 on iOS, else off | value | diagnostic | Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off |
 | `BAREMETAL_STREAM_BUDGET_MIB` | int | 2048 on iOS, else the title's | value | experimental | The title's budget for streamed textures and geometry in MiB, only ever lowered; title = its own (3977 as a Series S) |
 | `BAREMETAL_STREAM_GIVE_BACK` | string | 2 on iOS, else off | value | experimental | Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried |
