@@ -9,7 +9,10 @@
 //! If those two functions lose their `cfg`, this becomes `include!` of the example and nothing else.
 //! Keep the two in step: the group rules below are `Requested::groups` and `apply_requested`.
 //!
-//! `lift_input <title.exe> <out.exe>`; writes `<out.exe>.known` for `lift-split --known`. The output is
+//! `lift_input <title.exe> <out.exe> [--title-fixes]`; writes `<out.exe>.known` for `lift-split --known`.
+//! `--title-fixes`: also the fixes of the title's own bugs that `baremetal_game` lists for the build
+//! (`KnownBuild::title_fixes`). Off by default, so a lift made before them is still made again byte for
+//! byte (`variant.py --title-fixes` makes a variant with them). The output is
 //! game data: it stays outside the repository, and the tool refuses a path inside it.
 use anyhow::{Context, Result, bail};
 use baremetal_loader::resolution::{self, Patched, Site};
@@ -38,7 +41,11 @@ unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> 
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, input, output] = args.as_slice() else { bail!("usage: lift_input <title.exe> <out.exe>") };
+    let (input, output, title_fixes) = match args.as_slice() {
+        [_, input, output] => (input, output, false),
+        [_, input, output, flag] if flag == "--title-fixes" => (input, output, true),
+        _ => bail!("usage: lift_input <title.exe> <out.exe> [--title-fixes]"),
+    };
     // Game bytes never go in the repository: refuse an output path inside it.
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
     let out_dir = std::path::Path::new(output).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
@@ -69,6 +76,14 @@ fn main() -> Result<()> {
             // SAFETY: `image` is this function's own buffer of the image's size.
             let r = unsafe { write_together(base, size, &[(&site, p.replacement)]) };
             println!("hang watchdog  {} at +{:#x}", if matches!(r, Patched::Done) { "off" } else { "left on" }, p.rva);
+        }
+    }
+    if title_fixes {
+        for f in known.map(|b| b.title_fixes).unwrap_or_default() {
+            let site = Site { at: f.patch.rva as usize, what: f.what, bytes: f.patch.original };
+            // SAFETY: as above.
+            let r = unsafe { write_together(base, size, &[(&site, f.patch.replacement)]) };
+            println!("title fix      {} at +{:#x}: {r:?}", f.what, f.patch.rva);
         }
     }
     // `Requested::groups`: the pool check and the resized output go together.

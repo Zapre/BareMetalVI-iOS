@@ -3,13 +3,16 @@ r"""A variant of a lift that is already built: the same lift with other load-tim
 change. The lift folder and its dist folder are read and never written.
 
     python tools/lift-win/variant.py <game folder> <lift dir> <dist dir> <work dir> <out dist dir>
-                                     --set NAME=VALUE [--set ...] [--no-build] [--jobs N]
+                                     [--set NAME=VALUE ...] [--title-fixes] [--no-build] [--jobs N]
+
+--title-fixes: the variant's input also gets the title fixes (`lift_input --title-fixes`).
 
 What it does, and stops at the first step that does not hold:
 
  1. lift_input with the lift's own settings (<lift>/.settings) must write <lift>/input/<exe> byte for
     byte: the tools still make this lift's input.
- 2. lift_input with the settings and every --set writes <work>/input/<exe>; the bytes that differ are listed.
+ 2. lift_input with the settings, every --set (and --title-fixes) writes <work>/input/<exe>; the bytes that
+    differ are listed.
  3. The lifter, with the lift's options, lifts that input into <work>/<stem>. Every unit is compared with
     the lift's; the ones that differ are the variant's units. (rt.h is not compared: the variant's units are
     compiled with the lift's own rt.h, so no other unit has to be compiled again.)
@@ -146,6 +149,7 @@ def main():
     for name in ('game', 'lift', 'dist', 'work', 'out'):
         ap.add_argument(name)
     ap.add_argument('--set', action='append', default=[], metavar='NAME=VALUE', help='a lift_input switch of the variant')
+    ap.add_argument('--title-fixes', action='store_true', help="the title fixes in the variant's input (lift_input --title-fixes)")
     ap.add_argument('--no-build', action='store_true', help='use the lifter and lift_input as they are built')
     ap.add_argument('--jobs', type=int, default=4)
     ap.add_argument('--per-unit', type=int, default=2000)
@@ -158,8 +162,8 @@ def main():
     if out.exists() and any(out.iterdir()):
         sys.exit(f'{out} is not empty.')
     sets = dict(s.split('=', 1) for s in a.set)
-    if not sets:
-        sys.exit('Nothing to change: give --set NAME=VALUE.')
+    if not sets and not a.title_fixes:
+        sys.exit('Nothing to change: give --set NAME=VALUE or --title-fixes.')
     kernel32 = ctypes.windll.kernel32
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     kernel32.SetPriorityClass(wintypes.HANDLE(kernel32.GetCurrentProcess()), 0x4000)   # below normal, inherited
@@ -174,7 +178,8 @@ def main():
     var_env = dict(base_env, **sets)
     build = json.loads((lift / 'build.json').read_text())
     cflags = build['cflags']
-    note(f'variant of {lift} ({dist}): ' + ' '.join(f'{k}={v}' for k, v in sets.items()))
+    note(f'variant of {lift} ({dist}): ' + ' '.join(f'{k}={v}' for k, v in sets.items())
+         + (' title fixes' if a.title_fixes else ''))
     note('lift settings: ' + ' '.join(f'{k}={v}' for k, v in settings.items() if v))
     note('compile flags: ' + ' '.join(cflags))
 
@@ -200,7 +205,7 @@ def main():
         note(f'step 1: lift_input with the lift\'s settings writes {ours.name} byte for byte ({sha(ours)[:16]})')
         ctl.unlink(); Path(str(ctl) + '.known').unlink()
         new = work / 'input' / pe.name
-        text = must([lift_input, pe, new], env=var_env)
+        text = must([lift_input, pe, new] + (['--title-fixes'] if a.title_fixes else []), env=var_env)
         print(''.join('  ' + l + '\n' for l in text.splitlines()), end='')
         if Path(str(new) + '.known').read_bytes() != Path(str(ours) + '.known').read_bytes():
             sys.exit('step 2: the list of known functions changed; that needs a full lift.')

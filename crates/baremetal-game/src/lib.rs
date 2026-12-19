@@ -25,6 +25,17 @@ pub struct KnownBuild {
     /// not finished a frame for 30 checks, which a world load streamed from
     /// slow storage and the first world frames outlast (#135).
     pub hang_watchdog: &'static [CodePatch],
+    /// Fixes of the title's own bugs, applied to the lift's input when asked for
+    /// (`tools/lift-win`'s `lift_input --title-fixes`): each a change of the same length, made only
+    /// where its original bytes are found.
+    pub title_fixes: &'static [TitleFix],
+}
+
+/// A fix of one of the title's own bugs: what it is, and its bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct TitleFix {
+    pub what: &'static str,
+    pub patch: CodePatch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +143,37 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             rva: 0x2215d84,
             original: &[0x74, 0x04],
             replacement: &[0x66, 0x90],
+        },
+    ],
+    // Two bugs found by larpcity/larp (#211, #709) and carried by VODKA (GPL-3.0-or-later); the
+    // code around each site was checked against this build's executable.
+    title_fixes: &[
+        // The audio mixer's update (+0x5267720) takes the mixer's lock first (the call to +0x4b40).
+        // When the mixer has no output (its dword at +0x52c is 0), the branch here leaves through a
+        // bare epilogue that never releases that lock, so the mixer's next update waits on it for
+        // good. The branch now goes to the normal exit, which restores the same registers and
+        // tail-calls the unlock (+0x4d9dab0) with the mixer in rcx: the jump's rel32 0x5ae becomes 0x532.
+        TitleFix {
+            what: "audio mixer unlock",
+            patch: CodePatch {
+                rva: 0x5267747,
+                original: &[0x0f, 0x84, 0xae, 0x05, 0x00, 0x00],
+                replacement: &[0x0f, 0x84, 0x32, 0x05, 0x00, 0x00],
+            },
+        },
+        // The 16-bit range allocator's free-node test (+0xad52d0) refuses a node index equal to the
+        // first of the two list heads the initializer reserves at the end of the node table. Two
+        // workers can race through the allocator's size check, and a stale link of 0xffff can then
+        // pass the test and reach a merge that scales it into an address far past the table. `je`
+        // becomes `jbe`: every index at or above the first head is refused, 0xffff included. (VODKA
+        // also serializes the allocator's slot code with a detour; that needs a hook.)
+        TitleFix {
+            what: "range allocator free-node test",
+            patch: CodePatch {
+                rva: 0xad52db,
+                original: &[0x66, 0x39, 0x0d, 0x4e, 0x9d, 0x5b, 0x08, 0x74, 0x0a],
+                replacement: &[0x66, 0x39, 0x0d, 0x4e, 0x9d, 0x5b, 0x08, 0x76, 0x0a],
+            },
         },
     ],
 }];
