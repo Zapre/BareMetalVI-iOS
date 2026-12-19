@@ -27,7 +27,8 @@
 //! Launch 1797653570 got four warnings and was still ended at 6,612 MB. At the warnings the phone dropped our wired
 //! GPU memory, and Metal's own allocations then counted in our footprint (gpu-gal). Acting earlier keeps the phone
 //! above the point where that happens. File-pool pageout adds I/O, which world entry is short of, so the early pass
-//! leaves it to the critical level.
+//! leaves it to the critical level. Each pass also tells the GPU side, at most every ten seconds
+//! (`pressure::running_low`): the pool set's relief then lets idle pool buffers leave the queues' set.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -123,6 +124,16 @@ pub(crate) fn pass_for(available: Option<usize>, since_last: Option<u64>, refuse
     Some(if available < CRITICAL { Pass::Full } else { Pass::Cheap })
 }
 
+/// Whether a pass at `now` tells the GPU side the host runs low, given when it last did (both as in [`due`]: seconds
+/// since the process first asked, plus one; 0 for never); `told` becomes `now` when it does.
+fn tell_gpu(now: u64, told: &mut u64) -> bool {
+    let due = due(now, *told);
+    if due {
+        *told = now;
+    }
+    due
+}
+
 /// The standby thread, once started.
 static STANDBY: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 /// An allocation was refused since the standby thread last looked.
@@ -144,6 +155,7 @@ pub(crate) fn start() {
         let spawned = std::thread::Builder::new().name("memory-standby".into()).spawn(|| {
             let _ = STANDBY.set(std::thread::current());
             let mut last: Option<Instant> = None;
+            let mut told = 0;
             loop {
                 std::thread::park_timeout(std::time::Duration::from_secs(1));
                 let refused = REFUSED.swap(false, Ordering::AcqRel);
@@ -161,10 +173,15 @@ pub(crate) fn start() {
                 if !refused {
                     last = Some(Instant::now());
                 }
+                let gpu_told = tell_gpu(started().elapsed().as_secs() + 1, &mut told);
+                #[cfg(target_vendor = "apple")]
+                if gpu_told {
+                    baremetal_gpu::running_low();
+                }
                 let mb = |bytes: usize| bytes >> 20;
                 let left = |a: Option<usize>| a.map_or(-1, |a| mb(a) as i64);
                 tracing::warn!(
-                    "memory {}: gave back pack cache {} MiB, allocator {} MiB, file pools {} of {} MiB in memory; footprint {} -> {} MiB, available {} -> {} MiB, {} ms",
+                    "memory {}: gave back pack cache {} MiB, allocator {} MiB, file pools {} of {} MiB in memory; footprint {} -> {} MiB, available {} -> {} MiB, {} ms{}",
                     if refused { "refused an allocation" } else if pass == Pass::Full { "critical (before any warning)" } else { "low (before any warning)" },
                     mb(r.pack_cache),
                     mb(r.allocator),
@@ -175,6 +192,7 @@ pub(crate) fn start() {
                     left(available),
                     left(mem::available()),
                     began.elapsed().as_millis(),
+                    if gpu_told { "; the GPU's pool relief asked" } else { "" },
                 );
             }
         });
@@ -234,6 +252,17 @@ mod tests {
         assert_eq!(pass_for(None, None, false), None, "unknown: nothing of its own accord");
         assert_eq!(pass_for(Some(2000 * MB), Some(1), true), Some(Pass::Full), "a refused allocation: at once, all");
         assert_eq!(pass_for(None, Some(1), true), Some(Pass::Full));
+    }
+
+    #[test]
+    fn the_gpu_side_is_told_at_most_every_ten_seconds() {
+        let mut told = 0;
+        assert!(tell_gpu(3, &mut told), "the first pass tells it");
+        assert_eq!(told, 3);
+        assert!(!tell_gpu(12, &mut told), "not again within ten seconds");
+        assert_eq!(told, 3, "a pass that does not tell it keeps the time");
+        assert!(tell_gpu(13, &mut told));
+        assert_eq!(told, 13);
     }
 
     #[test]

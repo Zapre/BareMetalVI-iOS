@@ -61,6 +61,11 @@ pub use baremetal_metal::gfx::stop_gpu;
 #[cfg(target_vendor = "apple")]
 pub use baremetal_metal::save_pipeline_archives;
 
+/// The host runs low on memory before the system has warned (`baremetal_metal::pressure::running_low`; `hle`'s
+/// relief): only the pool set's relief acts on it.
+#[cfg(target_vendor = "apple")]
+pub use baremetal_metal::pressure::running_low;
+
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_vendor = "apple")]
 pub use baremetal_metal::present::{
