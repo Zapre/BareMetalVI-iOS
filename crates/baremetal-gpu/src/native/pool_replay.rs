@@ -800,7 +800,9 @@ impl TitleMap {
 /// is asked when the trace shows it, and at each frame's end the views over the ranges that frame
 /// changed (as `follow_title_pages` asks) and, in turn, up to `per_frame` of the others; every
 /// signature the change log keeps is walked again. Returns the line and the misses (a kept
-/// signature whose range maps other pages now: must be 0).
+/// signature whose range maps other pages now: must be 0). Tests only: `tools/pool-replay`
+/// compiles this file without `memory.rs`.
+#[cfg(test)]
 pub(crate) fn signatures(records: &[Record], per_frame: usize) -> (String, u64) {
     use super::memory::{Cursor, PoolInfo, PoolObserver, PoolTable, SignatureCache, range_verify_counts};
     const PAGE: u64 = 1 << 14;
