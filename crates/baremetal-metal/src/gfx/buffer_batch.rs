@@ -49,7 +49,7 @@ impl Metal {
         );
         heap.typed_views.set(dense.typed());
         let retired_views = dense.retired_views();
-        let full = dense.retired() + retired_views > RETIRED_OBJECTS;
+        let retired = dense.retired() + retired_views;
         drop(dense);
         heap.note_entry(index, false, change.added || change.retired);
         if heap.trace_mirrors && !made {
@@ -62,12 +62,8 @@ impl Metal {
             if retired_views > 0 {
                 heap.views_dirty.set(true);
             }
-            if (change.retired || retired_views > 0) && full {
-                if heap.dirty.get() {
-                    heap.commit_set(self);
-                } else {
-                    heap.flush_retired_views(self);
-                }
+            if (change.retired || retired_views > 0) && retired > RETIRED_OBJECTS {
+                self.retired_full(heap, retired);
             }
         }
     }

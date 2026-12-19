@@ -42,6 +42,10 @@ type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 64;
 const RETIRED_OBJECTS: usize = 512;
+/// The retired objects past which a bind commits a heap's set itself (`crate::dense::on_retired`):
+/// only a heap no pass commits gets there, since a pass that uses it commits at most a
+/// [`COMMIT_GAP`] apart (world entry retired about 1,500 a second).
+const RETIRED_CEILING: usize = 16 * RETIRED_OBJECTS;
 type RawRes = NonNull<ProtocolObject<dyn MTLResource>>;
 
 /// The stage bits [`use_heaps_encoder`] and [`emit_scoped_ranges`] pass a batch with.
@@ -297,15 +301,16 @@ pub(crate) static HELD_LOW: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// The least time between two commits of a heap's set that add allocations its step left out.
 const STEP_GAP: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// The least time between two commits of the entry changes of a heap's set that leaves nothing out
-/// by its limit. Each commit costs the kernel about 5 ms besides its adds and removes, under the
-/// title lock: launch 1797609684 (an uncapped set of 31,000 to 36,000 allocations) committed 9
-/// times a frame, 65 ms a frame at the median and 200 at p90. Until the next commit the passes
-/// name what was named since themselves (`Heap::with_slices`, a few dozen allocations), what the
-/// title let go stays in the set, and an entry cleared and written again in between changes
-/// nothing. Steps of a set still filling, and the commits that let memory go (`flush_heap`, a
-/// heap's full retired list), do not wait. The device tests commit at once, as they check a set
-/// right after its entries change; the rule is tested in `crate::dense`.
+/// The least time between two commits of a heap's set by the passes (`Metal::commit_heap`). Each
+/// commit costs the kernel about 5 ms besides its adds and removes, under the title lock: launch
+/// 1797609684 (an uncapped set of 31,000 to 36,000 allocations) committed 9 times a frame, 65 ms a
+/// frame at the median and 200 at p90, and 1797637683 froze at world entry in one of 9 a frame
+/// (510 ms of them). Until the next commit the passes name what the set does not hold themselves
+/// (`Heap::with_slices`), what the title let go stays in the set, and an entry cleared and written
+/// again in between changes nothing. The steps of a set still filling wait too, as do the retired
+/// objects of a bind (`Metal::retired_full`); a pool's release (`flush_heap`) does not. The device
+/// tests commit at once, as they check a set right after its entries change; the rule is tested in
+/// `crate::dense`.
 #[cfg(not(test))]
 const COMMIT_GAP: std::time::Duration = std::time::Duration::from_millis(500);
 #[cfg(test)]
@@ -1496,7 +1501,7 @@ impl Metal {
         }
         heap.typed_views.set(dense.typed());
         let retired_views = dense.retired_views();
-        let full = dense.retired() + retired_views > RETIRED_OBJECTS;
+        let retired = dense.retired() + retired_views;
         drop(dense);
         let mut ro_changed = false;
         {
@@ -1517,12 +1522,8 @@ impl Metal {
             if retired_views > 0 {
                 heap.views_dirty.set(true);
             }
-            if (any_retired || retired_views > 0) && full {
-                if heap.dirty.get() {
-                    heap.commit_set(self);
-                } else {
-                    heap.flush_retired_views(self);
-                }
+            if (any_retired || retired_views > 0) && retired > RETIRED_OBJECTS {
+                self.retired_full(heap, retired);
             }
         }
     }
@@ -1578,7 +1579,7 @@ impl Metal {
             };
             heap.typed_views.set(dense.typed());
             let retired_views = dense.retired_views();
-            let full = dense.retired() + retired_views > RETIRED_OBJECTS;
+            let retired = dense.retired() + retired_views;
             drop(dense);
             heap.note_entry(index, keep.is_some() && !can_write, change.added || change.retired);
             if heap.set.is_some() {
@@ -1588,12 +1589,8 @@ impl Metal {
                 if retired_views > 0 {
                     heap.views_dirty.set(true);
                 }
-                if (change.retired || retired_views > 0) && full {
-                    if heap.dirty.get() {
-                        heap.commit_set(self);
-                    } else {
-                        heap.flush_retired_views(self);
-                    }
+                if (change.retired || retired_views > 0) && retired > RETIRED_OBJECTS {
+                    self.retired_full(heap, retired);
                 }
             }
             return;
@@ -1659,15 +1656,11 @@ impl Metal {
                 if let Some(view) = retired_view {
                     views.push(view);
                 }
-                let full = retired_allocs.len() + views.len() > RETIRED_OBJECTS;
+                let retired = retired_allocs.len() + views.len();
                 drop(views);
                 drop(retired_allocs);
-                if full {
-                    if heap.dirty.get() {
-                        heap.commit_set(self);
-                    } else {
-                        heap.flush_retired_views(self);
-                    }
+                if retired > RETIRED_OBJECTS {
+                    self.retired_full(heap, retired);
                 }
             }
         }
@@ -1809,16 +1802,24 @@ impl Metal {
         }
     }
 
+    /// A bind's heap holds more than [`RETIRED_OBJECTS`] retired objects, `retired` in all
+    /// (`crate::dense::on_retired`): its views go if the set has no changes; else the next pass
+    /// that uses the heap commits (`commit_heap`, on the submit thread), not this title thread, up
+    /// to [`RETIRED_CEILING`]. Launch 1797637683 froze at world entry in such a commit on a title
+    /// thread, in the kernel (`IOGPUResourceGroupUpdateResources`).
+    pub(super) fn retired_full(&self, heap: &Heap, retired: usize) {
+        match crate::dense::on_retired(heap.dirty.get(), retired, RETIRED_CEILING) {
+            crate::dense::Retired::FlushViews => heap.flush_retired_views(self),
+            crate::dense::Retired::Wait => {}
+            crate::dense::Retired::Commit => heap.commit_set(self),
+        }
+    }
+
     /// A heap's set brought up to date with its entries (within its limit), if they changed.
     fn commit_heap(&self, heap: &Heap) {
         let Some(set) = &heap.set else { return };
         let step_due = heap.step_wait.get().is_some_and(|at| at.elapsed() >= STEP_GAP);
-        let waits = crate::dense::commit_may_wait(
-            heap.outside.get().0,
-            step_due,
-            heap.published_at.get().map(|at| at.elapsed()),
-            COMMIT_GAP,
-        );
+        let waits = crate::dense::commit_may_wait(heap.published_at.get().map(|at| at.elapsed()), COMMIT_GAP);
         if (heap.dirty.get() || step_due) && !waits {
             heap.commit_set(self);
             self.request(set);
@@ -9079,27 +9080,29 @@ mod heap_set_tests {
         assert!(let_go(&m, || buffer_weak.load().is_none() && view_weak.load().is_none()));
     }
 
+    /// Past `RETIRED_OBJECTS` a bind leaves its retired objects to the next pass that uses the
+    /// heap; one no pass commits is bounded at `RETIRED_CEILING`, where the bind commits.
     #[test]
     fn a_heap_without_command_buffers_bounds_pending_removals() {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
         let Some(set) = &heap.set else { return };
-        let textures: Vec<_> = (0..RETIRED_OBJECTS + 2)
+        let textures: Vec<_> = (0..RETIRED_CEILING + 2)
             .map(|_| m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap())
             .collect();
         m.write_texture(&heap, 0, &textures[0], 0.0);
         let commits = heap.set_commits.get();
-        for texture in &textures[1..=RETIRED_OBJECTS] {
+        for texture in &textures[1..=RETIRED_CEILING] {
             m.write_texture(&heap, 0, texture, 0.0);
         }
-        assert_eq!(heap.set_commits.get(), commits);
-        assert_eq!(heap.pending_retired().0, RETIRED_OBJECTS);
-        m.write_texture(&heap, 0, &textures[RETIRED_OBJECTS + 1], 0.0);
+        assert_eq!(heap.set_commits.get(), commits, "no bind commits below the ceiling");
+        assert_eq!(heap.pending_retired().0, RETIRED_CEILING);
+        m.write_texture(&heap, 0, &textures[RETIRED_CEILING + 1], 0.0);
         assert_eq!(heap.set_commits.get(), commits + 1);
         assert_eq!(heap.pending_retired().0, 0);
         assert!(!heap.dirty.get());
         assert_eq!(set.allocationCount(), 2);
-        assert!(set.containsAllocation(ProtocolObject::from_ref(&*textures[RETIRED_OBJECTS + 1].tex)));
+        assert!(set.containsAllocation(ProtocolObject::from_ref(&*textures[RETIRED_CEILING + 1].tex)));
         assert_eq!(set_calls(&m), (2, 0), "only the heap buffer and final texture were added");
         assert_set_matches(&heap);
     }
@@ -9112,11 +9115,11 @@ mod heap_set_tests {
         let (buffer, ptr) = m.host_buffer(65536).unwrap();
         let commits = heap.set_commits.get();
         let calls = set_calls(&m);
-        for _ in 0..RETIRED_OBJECTS - 1 {
+        for _ in 0..RETIRED_CEILING - 1 {
             m.write_typed_buffer(&heap, 0, &buffer, ptr, 1024, Format::Rgba32Uint, true);
             m.clear_entry(&heap, 0);
         }
-        assert_eq!(heap.pending_retired(), (1, RETIRED_OBJECTS - 1));
+        assert_eq!(heap.pending_retired(), (1, RETIRED_CEILING - 1));
         assert!(heap.dirty.get());
         m.write_typed_buffer(&heap, 0, &buffer, ptr, 1024, Format::Rgba32Uint, true);
         m.clear_entry(&heap, 0);

@@ -89,12 +89,36 @@ impl SetLimit {
     }
 }
 
-/// Whether a heap set's commit of entry changes may wait (`gfx::Metal::commit_heap`): only while
-/// the set leaves nothing out by its limit (`outside`: allocations its last commit left out), no
-/// step of a set still filling is due, and the last commit that changed it was less than `gap` ago
-/// (`since_published`; `None`: never). Meanwhile the passes name what was named since themselves.
-pub fn commit_may_wait(outside: usize, step_due: bool, since_published: Option<std::time::Duration>, gap: std::time::Duration) -> bool {
-    outside == 0 && !step_due && since_published.is_some_and(|t| t < gap)
+/// Whether a heap set's commit may wait (`gfx::Metal::commit_heap`): while the last commit that
+/// changed it was less than `gap` ago (`since_published`; `None`: never, so the first goes at once).
+/// Every commit waits so, the steps of a set still filling and the release of retired allocations
+/// included: launch 1797637683 froze at world entry in a commit, with 9 commits a frame (510 ms of
+/// them) under the title lock, 1,500 entries changing a frame. Meanwhile the passes name what the
+/// set does not hold themselves (`each_outside`).
+pub fn commit_may_wait(since_published: Option<std::time::Duration>, gap: std::time::Duration) -> bool {
+    since_published.is_some_and(|t| t < gap)
+}
+
+/// What a bind (a title thread writing descriptors) does once its heap's retired allocations and
+/// views pass the bound (`gfx`'s `RETIRED_OBJECTS`), `retired` of them in all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retired {
+    /// The set has no changes: the retired views go, which asks nothing of the kernel.
+    FlushViews,
+    /// The next commit of a pass that uses the heap releases them (on the submit thread, at most
+    /// a commit gap later); the bind does not commit.
+    Wait,
+    /// A heap no pass commits (written, never drawn with) holds them past `ceiling`: the bind
+    /// commits, as the only bound left.
+    Commit,
+}
+
+pub fn on_retired(dirty: bool, retired: usize, ceiling: usize) -> Retired {
+    match (dirty, retired > ceiling) {
+        (false, _) => Retired::FlushViews,
+        (true, false) => Retired::Wait,
+        (true, true) => Retired::Commit,
+    }
 }
 
 /// What a reconciliation did, and what it left out of the set.
@@ -632,17 +656,28 @@ mod tests {
         }
     }
 
-    /// A commit of entry changes waits only while the set leaves nothing out, no step is due, and
-    /// the last commit that changed the set was under the gap ago (launch 1797609684: 9 commits a
-    /// frame of an uncapped set, about 5 ms each besides their changes).
+    /// Every commit waits until the gap after the last one that changed the set, a filling set's
+    /// steps and the release of retired allocations included (launch 1797637683 froze at world
+    /// entry in one of 9 commits a frame); the first goes at once.
     #[test]
-    fn a_commit_of_entry_changes_waits_only_for_a_set_that_holds_everything() {
+    fn every_commit_waits_for_the_gap_after_the_last() {
         let (gap, ms) = (std::time::Duration::from_millis(500), std::time::Duration::from_millis);
-        assert!(commit_may_wait(0, false, Some(ms(100)), gap));
-        assert!(!commit_may_wait(0, false, Some(ms(500)), gap), "the gap has passed");
-        assert!(!commit_may_wait(0, false, None, gap), "never committed: the heap buffer goes in first");
-        assert!(!commit_may_wait(3, false, Some(ms(100)), gap), "a set still filling commits its steps");
-        assert!(!commit_may_wait(0, true, Some(ms(100)), gap), "a step is due");
+        assert!(commit_may_wait(Some(ms(100)), gap));
+        assert!(commit_may_wait(Some(ms(499)), gap));
+        assert!(!commit_may_wait(Some(ms(500)), gap), "the gap has passed");
+        assert!(!commit_may_wait(None, gap), "never committed: the heap buffer goes in first");
+        assert!(!commit_may_wait(Some(ms(100)), std::time::Duration::ZERO), "the device tests commit at once");
+    }
+
+    /// A title thread's bind never commits a heap's set for its retired objects, unless the heap
+    /// is one no pass commits and they pass the ceiling.
+    #[test]
+    fn a_bind_leaves_retired_objects_to_the_next_pass_up_to_the_ceiling() {
+        assert_eq!(on_retired(false, 513, 8192), Retired::FlushViews, "no set changes: views only");
+        assert_eq!(on_retired(false, 9000, 8192), Retired::FlushViews);
+        assert_eq!(on_retired(true, 513, 8192), Retired::Wait, "past the bound: the next pass commits");
+        assert_eq!(on_retired(true, 8192, 8192), Retired::Wait);
+        assert_eq!(on_retired(true, 8193, 8192), Retired::Commit, "a heap no pass commits");
     }
 
     /// While a commit waits, the passes name what was named since the last one (`each_outside`),
