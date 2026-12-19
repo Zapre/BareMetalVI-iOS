@@ -276,6 +276,8 @@ mod null_textures;
 mod quick_run;
 #[path = "runs_table.rs"]
 mod runs_table;
+#[path = "buffer_epoch.rs"]
+mod buffer_epoch;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "submission.rs"]
@@ -346,6 +348,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     memory_table_words_len: RefCell<HashMap<u64, usize>>,
     /// What each heap's page table over runs was built from (`runs_table`), and that table.
     memory_table_inputs: RefCell<HashMap<u64, runs_table::Built<B>>>,
+    /// `BAREMETAL_REMIRROR=buffers`: what address-only views follow (`buffer_epoch`); the buffer resources' changes,
+    /// and the keys that are buffers.
+    buffer_follow: buffer_epoch::Mode,
+    buffers_epoch: Cell<u64>,
+    buffer_keys: RefCell<std::collections::HashSet<usize>>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -868,6 +875,8 @@ pub struct MirrorStamp {
     /// Global epoch when the dependency was last checked, so the usual table scan needs no
     /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
     epoch: Cell<u64>,
+    /// What else the view follows (`BAREMETAL_REMIRROR=buffers`, `buffer_epoch`).
+    follows: buffer_epoch::Follows,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -999,6 +1008,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             retired_tables: RefCell::default(),
             memory_table_words_len: RefCell::default(),
             memory_table_inputs: RefCell::default(),
+            buffer_follow: buffer_epoch::Mode::now(),
+            buffers_epoch: Cell::new(0),
+            buffer_keys: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -2926,6 +2938,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        self.note_buffer_kind(key);
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
         let mut versions = self.resource_versions.borrow_mut();
@@ -2990,6 +3003,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_buffer: false,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
+            follows: self.follows(view),
         }
     }
 
@@ -3008,6 +3022,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
         if stamp.fixed_null {
             return true;
+        }
+        // `BAREMETAL_REMIRROR=buffers`: a sampler holds with its record, an address-only buffer view with the buffers.
+        if let Some(current) = self.follows_current(stamp, memory, epoch) {
+            return current;
         }
         if stamp.memory != memory {
             return false;

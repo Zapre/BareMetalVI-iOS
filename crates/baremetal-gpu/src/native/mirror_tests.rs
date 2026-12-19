@@ -14,7 +14,7 @@ pub(in crate::native) struct Recording {
     accept_guest: Cell<bool>,
     guest_feedback: RefCell<Option<Vec<(u32, GuestSlot)>>>,
     host_buffers: Cell<usize>,
-    writes: std::cell::Cell<u64>,
+    pub(in crate::native) writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,

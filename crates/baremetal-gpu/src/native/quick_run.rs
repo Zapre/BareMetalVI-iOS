@@ -384,6 +384,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_buffer: true,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
+            follows: self.follows_quick(key),
         }
     }
 }

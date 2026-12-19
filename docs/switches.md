@@ -279,7 +279,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_GPU_WRITE_GUARD` | bool | off | number | experimental | 1: a root view's run stops where the title's pages stop following the pool's (past it stores drop, reads give 0) |
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
-| `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |
+| `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again isn't shown again by the entries that showed it; buffers(-verify): buffer views follow buffers |
 | `BAREMETAL_COMPUTE_WAIT_S` | int | 120 on iOS, else off | value | experimental | Seconds a compute pipeline may hold its frame to be made, so its dispatch is not dropped; 0 = the frame's budget |
 | `BAREMETAL_DRAW_WAIT_S` | int | 10 | value | experimental | Seconds a frame may hold for its draws' new pipelines before the rest are put off and their draws dropped; 1 to 120 |
 | `BAREMETAL_COMPUTE_WARM` | bool | on | unless 0 | kill switch | 0: on iOS, compute pipelines earlier runs bound are no longer made in the background at boot |
