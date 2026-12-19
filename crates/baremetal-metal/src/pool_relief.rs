@@ -199,6 +199,21 @@ pub(crate) fn note_shed(count: usize, bytes: u64, before: u64) {
     );
 }
 
+/// A heap commit that added nothing did not ask for residency (`gfx` `commit_heap`): counted, and
+/// said once a minute.
+pub(crate) fn note_request_skipped() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    SKIPPED.fetch_add(1, Relaxed);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.is_some_and(|t| t.elapsed().as_secs() < 60) {
+        return;
+    }
+    *said = Some(std::time::Instant::now());
+    tracing::info!(skipped = SKIPPED.swap(0, Relaxed), "metal: pool set relief: heap commits that added nothing asked for no residency, in the last minute (BAREMETAL_METAL_RESIDENCY_SETS=pool-relief)");
+}
+
 /// Lines [`note_shed`] writes one a pass before it writes one every ten seconds.
 const SHED_LINES: u64 = 512;
 

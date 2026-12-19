@@ -1830,8 +1830,17 @@ impl Metal {
         let step_due = heap.step_wait.get().is_some_and(|at| at.elapsed() >= STEP_GAP);
         let waits = crate::dense::commit_may_wait(heap.published_at.get().map(|at| at.elapsed()), COMMIT_GAP);
         if (heap.dirty.get() || step_due) && !waits {
+            let added_before = self.counts.get().set_adds;
             heap.commit_set(self);
-            self.request(set);
+            // `pool-relief`: only a commit that added something asks for residency. One that only
+            // removed (members given to the passes under wired pressure) has nothing new to make
+            // resident, and the request (IOGPU making the whole set resident) is what stood in the
+            // kernel under memory pressure in launch 1797659158 (Metal::request < commit_heap).
+            if !crate::pool_relief::ON.load(std::sync::atomic::Ordering::Relaxed) || self.counts.get().set_adds != added_before {
+                self.request(set);
+            } else {
+                crate::pool_relief::note_request_skipped();
+            }
             self.count(|c| {
                 c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
                 c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
