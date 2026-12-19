@@ -201,8 +201,13 @@ struct Bits<'a> {
 
 impl Bits<'_> {
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        // Eight bytes at once where the frame has them; past its end the
+        // bytes read as zeros, as below.
+        if let Some(&word) = self.data.get(byte..).and_then(|d| d.first_chunk::<8>()) {
+            return ((u64::from_be_bytes(word) << (self.pos % 8)) >> 32) as u32;
+        }
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
@@ -235,26 +240,52 @@ impl Bits<'_> {
     }
 }
 
+/// `10^(exp / 20)`, the gain of a band, from a table over the steps titles
+/// use: computed as it was per band, so the same values.
+fn band_quant(exp: i32) -> f32 {
+    const LOW: i32 = -256;
+    static TABLE: OnceLock<Box<[f32]>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| (LOW..LOW + 1024).map(|e| 10f32.powf(e as f32 / 20.0)).collect());
+    table.get(exp.wrapping_sub(LOW) as usize).copied().unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0))
+}
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// By the next [`LOOKUP_BITS`] bits: the length and symbol of the code
+    /// they begin, or length 0 for a longer code, searched in `codes`.
+    lookup: Box<[(u8, i32)]>,
 }
+
+/// Bits a code table is indexed by: the codes most read are shorter.
+const LOOKUP_BITS: u32 = 10;
 
 impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
         let mut code = 0u64;
         let mut codes = Vec::new();
+        let mut lookup = vec![(0u8, 0i32); 1 << LOOKUP_BITS].into_boxed_slice();
         for (symbol, len) in entries {
+            if u32::from(len) <= LOOKUP_BITS {
+                let first = (code >> (32 - LOOKUP_BITS)) as usize;
+                let n = 1usize << (LOOKUP_BITS - u32::from(len));
+                lookup[first..first + n].fill((len, symbol));
+            }
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        Vlc { codes, lookup }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
+        let (len, symbol) = self.lookup[(v >> (32 - LOOKUP_BITS)) as usize];
+        if len != 0 {
+            bits.pos += len as usize;
+            return symbol;
+        }
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
@@ -1110,7 +1141,7 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = band_quant(exp);
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1208,6 +1239,40 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every code table reads through its lookup what a search of its codes
+    /// reads, for every 16-bit prefix and a spread of the bits after it.
+    #[test]
+    fn code_lookups_read_what_the_search_reads() {
+        let c = codes();
+        for vlc in [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1] {
+            for prefix in 0..=u16::MAX {
+                for low in [0u32, 0x5a5a, 0xffff] {
+                    let v = u32::from(prefix) << 16 | low;
+                    let data = v.to_be_bytes();
+                    let mut fast = Bits { data: &data, pos: 0, end: 32 };
+                    let symbol = vlc.read(&mut fast);
+                    let i = vlc.codes.partition_point(|code| code.0 <= v) - 1;
+                    assert_eq!((symbol, fast.pos), (vlc.codes[i].2, vlc.codes[i].1 as usize), "{v:#010x}");
+                }
+            }
+        }
+    }
+
+    /// Peeking eight bytes at once reads the bits five single bytes read,
+    /// zeros past the end included.
+    #[test]
+    fn peeks_read_the_same_bits_near_the_end() {
+        let data: Vec<u8> = (0..24u32).map(|i| (i.wrapping_mul(0x9e) ^ 0x5a) as u8).collect();
+        for pos in 0..data.len() * 8 {
+            let b = Bits { data: &data, pos, end: data.len() * 8 };
+            let mut v = 0u64;
+            for i in 0..5 {
+                v = v << 8 | u64::from(*data.get(pos / 8 + i).unwrap_or(&0));
+            }
+            assert_eq!(b.peek32(), (v << (24 + pos % 8) >> 32) as u32, "at bit {pos}");
+        }
+    }
 
     /// The quantisation step a mono subframe header with the given step
     /// fields (value, width) ends with; the frame ends after the fields.
