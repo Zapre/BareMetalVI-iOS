@@ -196,10 +196,26 @@ fn case(dev: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLComma
     let synced = unsafe { libc::msync(flush.cast_mut().cast(), page, libc::MS_SYNC) } == 0;
     let kib = written().saturating_sub(start) >> 10;
     let flushed = modified(at, page);
+    // Build 1437: a page Metal had let go stayed `M` through that flush and nothing was written. Is it
+    // still wired? A flush that also invalidates is refused for wired pages (EBUSY, as for locked
+    // ones); then one more plain flush a second later, in case the wiring goes late.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // SAFETY: as above; invalidating drops the page's cached copy after writing it, and it is read
+    // back from its file (the probe's own) if touched again.
+    let invalidate = match unsafe { libc::msync(flush.cast_mut().cast(), page, libc::MS_SYNC | libc::MS_INVALIDATE) } {
+        0 => "ok".to_owned(),
+        _ => format!("refused ({})", std::io::Error::last_os_error()),
+    };
+    let invalidated = modified(at, page);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    // SAFETY: as above.
+    let late = unsafe { libc::msync(flush.cast_mut().cast(), page, libc::MS_SYNC) } == 0;
+    let late_kib = written().saturating_sub(start) >> 10;
     format!(
-        "made=yes pass={pass} data={} modified before/wrapped/after/released/let-go/flushed={before}/{wrapped}/{after}/{released}/{let_go}/{flushed} deallocator={dealloc} written_when_flushed={}",
+        "made=yes pass={pass} data={} modified before/wrapped/after/released/let-go/flushed={before}/{wrapped}/{after}/{released}/{let_go}/{flushed} deallocator={dealloc} written_when_flushed={} invalidate={invalidate} modified_then={invalidated} written_a_second_later={}",
         if data { "ok" } else { "wrong" },
-        if synced { format!("{kib} KiB") } else { "? (msync failed)".into() }
+        if synced { format!("{kib} KiB") } else { "? (msync failed)".into() },
+        if late { format!("{late_kib} KiB") } else { "? (msync failed)".into() }
     )
 }
 
