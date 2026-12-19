@@ -102,7 +102,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DSTORAGE_REUSE_FILE_INPUT` | bool | off | only 1 | experimental | Reuse up to 64 KiB of compressed file input per DirectStorage worker (#627; expires 2026-12-15) |
 | `BAREMETAL_DUMP_BCPACK` | string | unset | value | diagnostic | Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded |
 | `BAREMETAL_DUMP_DSP` | string | unset | value | diagnostic | Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files |
-| `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent |
+| `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | Values combine (ir,suspend): ir = reverb from the title's IR; suspend = title suspend notice (not DSP); else synthetic |
 | `BAREMETAL_HANDLES_RWLOCK` | bool | on | unless 0 | kill switch | Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824) |
 | `BAREMETAL_HOST_MEMORY_COPIES` | enum | auto | value | experimental | memcpy, memmove, memset of the title's own vcruntime140.dll from the host: on, off; auto = on with TEXTURE_WRITE_WATCH |
 | `BAREMETAL_INPUT_LATCH` | bool | off | value | experimental | Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off |

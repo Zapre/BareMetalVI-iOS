@@ -140,7 +140,7 @@ super::switches! {
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
         "Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files";
     GUESS_DSP: Bool = "off", Hle, Experimental, Set,
-        "Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent";
+        "Values combine (ir,suspend): ir = reverb from the title's IR; suspend = title suspend notice (not DSP); else synthetic";
     HANDLES_RWLOCK: Bool = "on", Hle, KillSwitch, UnlessZero,
         "Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824)";
     HOST_MEMORY_COPIES: Enum = "auto", Hle, Experimental, Value,

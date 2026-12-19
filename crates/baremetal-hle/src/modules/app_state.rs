@@ -5,8 +5,10 @@
 //! The console suspends a title that leaves the screen: its routines run
 //! with `quiesced` set, it has about a second to save and go quiet, then it
 //! is frozen; on its return they run again with `quiesced` clear. The phone
-//! does the same to an app that leaves the front, so the title is told
-//! here. The changes run on a thread of ours, one after another in the
+//! does the same to an app that goes to the background, so the title is
+//! told here, with `suspend` among the values of `BAREMETAL_GUESS_DSP` (a set,
+//! e.g. `ir,suspend`; nothing to do with DSP), off by default until a
+//! phone run has shown it safe. The changes run on a thread of ours, one after another in the
 //! order they came, each running the routines in the order they were
 //! registered: titles hand the suspend to another thread of theirs and wait
 //! for it inside the routine, and the app's own thread must not wait for
@@ -49,6 +51,9 @@ pub fn unregister(id: usize) {
 pub fn changed(quiesced: bool) {
     static STARTED: OnceLock<bool> = OnceLock::new();
     static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !enabled() {
+        return;
+    }
     if routines().is_empty() || SUSPENDED.swap(quiesced, std::sync::atomic::Ordering::AcqRel) == quiesced {
         return;
     }
@@ -72,14 +77,27 @@ pub fn changed(quiesced: bool) {
     CHANGES.1.notify_one();
 }
 
-/// Runs the routines registered now, with `quiesced`.
+/// Whether the title is told (`suspend` in `BAREMETAL_GUESS_DSP`); a test turns it
+/// on for itself.
+fn enabled() -> bool {
+    #[cfg(test)]
+    if tests::ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    super::dsp::guess_dsp_values().is_some_and(|values| values.iter().any(|v| v == "suspend"))
+}
+
+/// Runs the routines registered now, with `quiesced`. Meanwhile a command
+/// queue method we do not have (SuspendX, ResumeX) answers S_OK.
 fn run_routines(quiesced: bool) {
     let now: Vec<(usize, usize, usize)> = routines().clone();
     let start = Instant::now();
+    baremetal_gpu::object::set_title_changing_state(true);
     for (_, routine, context) in &now {
         // SAFETY: the title's state change routine, `(BOOLEAN quiesced, PVOID context)`.
         unsafe { crate::title::call(*routine, &[u64::from(quiesced), *context as u64]) };
     }
+    baremetal_gpu::object::set_title_changing_state(false);
     let took = start.elapsed();
     tracing::info!(quiesced, routines = now.len(), ms = took.as_millis() as u64, "app state: the title was told");
     if took > DEADLINE {
@@ -92,6 +110,9 @@ mod tests {
     use super::*;
     use std::ffi::c_void;
 
+    /// The switch, for the test.
+    pub(super) static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     /// A suspend and a resume reach every routine registered, in that order,
     /// with its context; a routine unregistered hears nothing.
     #[test]
@@ -103,6 +124,8 @@ mod tests {
         let kept = register(routine as usize, 7);
         let gone = register(routine as usize, 9);
         unregister(gone);
+        changed(true); // the switch is off: nothing
+        ON.store(true, std::sync::atomic::Ordering::Relaxed);
         changed(false); // not suspended: no resume
         changed(true);
         changed(true);

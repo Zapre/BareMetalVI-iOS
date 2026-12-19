@@ -398,6 +398,21 @@ const KINDS: [&str; 16] = [
 
 const MAX_SLOTS: usize = 160;
 
+/// Index of the command queue in [`KINDS`].
+const COMMAND_QUEUE: usize = 8;
+const _: () = assert!(matches!(KINDS[COMMAND_QUEUE].as_bytes(), b"command queue"));
+
+/// Set while the title's suspend or resume routines run: a command queue
+/// method we do not have (its SuspendX and ResumeX among them) then answers
+/// S_OK and does nothing. A suspend the title sees fail is a worse risk than a
+/// queue that keeps running, which the phone stops anyway in the background.
+static TITLE_CHANGING_STATE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's suspend or resume routines are running ([`TITLE_CHANGING_STATE`]).
+pub fn set_title_changing_state(on: bool) {
+    TITLE_CHANGING_STATE.store(on, Ordering::Release);
+}
+
 /// Which unwritten slots have been reported; each is logged once.
 static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
     [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
@@ -414,6 +429,16 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>(
     a5: usize,
 ) -> HRESULT {
     trace_missing(KIND, SLOT, [this, a1, a2, a3, a4, a5]);
+    if KIND == COMMAND_QUEUE && TITLE_CHANGING_STATE.load(Ordering::Acquire) {
+        if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                slot = format_args!("{:#x}", SLOT * 8),
+                caller = caller(),
+                "command queue method we do not have, called while the title suspends or resumes: S_OK, nothing done"
+            );
+        }
+        return S_OK;
+    }
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
         tracing::warn!(
             object = KINDS[KIND],

@@ -852,6 +852,20 @@ extern "C-unwind" fn scene_will_resign_active(
     }
 }
 
+extern "C-unwind" fn scene_did_enter_background(_this: &AnyObject, _cmd: Sel, _scene: *mut AnyObject) {
+    logln!("scene background");
+    if BOOTED.load(Ordering::SeqCst) {
+        baremetal_hle::launch::set_background(true);
+    }
+}
+
+extern "C-unwind" fn scene_will_enter_foreground(_this: &AnyObject, _cmd: Sel, _scene: *mut AnyObject) {
+    logln!("scene foreground");
+    if BOOTED.load(Ordering::SeqCst) {
+        baremetal_hle::launch::set_background(false);
+    }
+}
+
 /// The compile-once stage, on the stage thread. It reads the translator's build folder, fixed at
 /// its first use: it runs after the settings are applied (at start, and again by a sync that
 /// brought new ones). Never once a title has booted (one title a process, and the stage must not
@@ -1268,6 +1282,14 @@ fn register_classes() {
         scene.add_method(
             sel!(sceneWillResignActive:),
             scene_will_resign_active as extern "C-unwind" fn(_, _, _),
+        );
+        scene.add_method(
+            sel!(sceneDidEnterBackground:),
+            scene_did_enter_background as extern "C-unwind" fn(_, _, _),
+        );
+        scene.add_method(
+            sel!(sceneWillEnterForeground:),
+            scene_will_enter_foreground as extern "C-unwind" fn(_, _, _),
         );
         add_actions(&mut scene);
         if let Some(protocol) = objc2::runtime::AnyProtocol::get(c"UIWindowSceneDelegate") {

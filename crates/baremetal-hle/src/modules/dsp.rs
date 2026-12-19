@@ -9,14 +9,14 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! With `BAREMETAL_GUESS_DSP=ir`, a mono convolution of 1024-frame blocks,
+//! With `ir` in `BAREMETAL_GUESS_DSP` (a set of values: `ir,suspend`), a mono convolution of 1024-frame blocks,
 //! the only kind the title activates (it connects with one channel at most),
 //! is computed from the title's own impulse response ([`ConsoleConvolver`]):
 //! off by default, as it costs about 6 ms of CPU a second per stream on the
 //! thread that submits, which the phone has none of yet. The response is in
 //! the coprocessor's partitioned frequency-domain layout; the layout is the
 //! one the VODKA fork read off the title's assets, not checked here against
-//! a console. Other convolutions get, with `BAREMETAL_GUESS_DSP=1`, a short
+//! a console. Other convolutions get, with another value such as `1`, a short
 //! synthetic decaying-noise tail (see `synthetic_ir`), carried across blocks;
 //! without it they are silence. Other block transforms stay silent either
 //! way: their shape is unknown.
@@ -682,7 +682,20 @@ fn guess_dsp() -> bool {
     if tests::GUESS.with(std::cell::Cell::get) {
         return true;
     }
-    baremetal_core::switches::GUESS_DSP.on()
+    guess_dsp_values().is_some_and(|values| values.iter().any(|v| !matches!(v.as_str(), "ir" | "suspend")))
+}
+
+/// `BAREMETAL_GUESS_DSP` as the set of values it is (`ir,suspend`), lower
+/// case and trimmed; `None` when unset. `ir` is the title-IR reverb, `suspend`
+/// the title's suspend notice (`modules::app_state`, not DSP), any other value
+/// the synthetic tail.
+pub(crate) fn guess_dsp_values() -> Option<Vec<String>> {
+    let raw = baremetal_core::switches::GUESS_DSP.var().ok()?;
+    Some(guess_dsp_parse(&raw))
+}
+
+fn guess_dsp_parse(raw: &str) -> Vec<String> {
+    raw.split(',').map(|v| v.trim().to_ascii_lowercase()).collect()
 }
 
 /// `BAREMETAL_GUESS_DSP=ir`: the title's convolutions are computed from its
@@ -693,7 +706,7 @@ fn title_ir() -> bool {
     if tests::TITLE_IR.with(std::cell::Cell::get) {
         return true;
     }
-    baremetal_core::switches::GUESS_DSP.var().is_ok_and(|v| v.trim().eq_ignore_ascii_case("ir"))
+    guess_dsp_values().is_some_and(|values| values.iter().any(|v| v == "ir"))
 }
 
 /// Logs the leading floats of a convolution stream's own impulse response at
@@ -1331,5 +1344,12 @@ mod tests {
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
         output
+    }
+
+    /// The switch's values combine as a set.
+    #[test]
+    fn guess_values_are_a_set() {
+        assert_eq!(guess_dsp_parse(" IR , suspend"), ["ir", "suspend"]);
+        assert_eq!(guess_dsp_parse("1"), ["1"]);
     }
 }
