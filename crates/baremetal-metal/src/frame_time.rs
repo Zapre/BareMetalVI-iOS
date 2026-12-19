@@ -58,6 +58,9 @@ metrics! {
     LockWait => ("lock_wait", Ms),
     LockTakes => ("lock_takes", Count),
     LockMaxHold => ("lock_max_hold", Ms),
+    // The holders' own CPU time while they held the title lock (`lock_held` is their wall time): a share well
+    // under `lock_held` is time a holder was off the cores, preempted or in the kernel, with the lock held.
+    LockCpu => ("lock_cpu", Ms),
     HoldSubmit => ("hold_submit", Ms),
     HoldSync => ("hold_sync", Ms),
     HoldTimer => ("hold_timer", Ms),
@@ -511,7 +514,19 @@ impl Drop for Timer {
 
 pub struct LockTiming {
     held: Instant,
+    /// The holding thread's CPU time at the take ([`thread_cpu_ns`]).
+    cpu: u64,
     _cpu: Option<CpuScope>,
+}
+
+/// The calling thread's CPU time, in nanoseconds.
+fn thread_cpu_ns() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: fills the local `timespec` it is given.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) } != 0 {
+        return 0;
+    }
+    (now.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(now.tv_nsec as u64)
 }
 
 /// Called just after TITLE.lock(), only when `start()` returned a timestamp.
@@ -519,7 +534,7 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
     TOTAL.add(Metric::LockTakes, 1);
-    LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
+    LockTiming { held, cpu: thread_cpu_ns(), _cpu: kind.samples_cpu().then(CpuScope::start) }
 }
 
 /// Called immediately before the TITLE guard unlocks. `drained` nanoseconds of the hold were
@@ -527,6 +542,7 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
 pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     let ns = nanos(timing.held.elapsed());
     TOTAL.add(Metric::LockHeld, ns);
+    TOTAL.add(Metric::LockCpu, thread_cpu_ns().saturating_sub(timing.cpu));
     TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
     if matches!(kind, Metric::HoldSubmit) {
@@ -790,6 +806,18 @@ pub fn report(phase: Option<Phase>) {
 
 #[cfg(test)]
 mod tests {
+    /// `lock_cpu`'s clock counts this thread's work: about the wall time of a busy loop, never more.
+    #[test]
+    fn the_thread_cpu_clock_follows_a_busy_loop() {
+        let (cpu, wall) = (super::thread_cpu_ns(), std::time::Instant::now());
+        let mut x = 1u64;
+        while wall.elapsed() < std::time::Duration::from_millis(20) {
+            x = std::hint::black_box(x.wrapping_mul(3).rotate_left(1));
+        }
+        let (spent, passed) = (super::thread_cpu_ns() - cpu, super::nanos(wall.elapsed()));
+        assert!(spent >= 5_000_000 && spent <= passed + 1_000_000, "cpu {spent} ns over {passed} ns");
+    }
+
     #[test]
     fn a_core_probe_is_slow_from_1_6_times_the_fastest() {
         use super::probe_is_slow;
