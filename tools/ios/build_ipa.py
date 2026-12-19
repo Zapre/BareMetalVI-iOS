@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 r"""Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMetal.ipa.
 
-    python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [-j N]
+    python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [-j N] [--lto fat|off]
                                   [--lift DIR ...] [--data NAME=DIR ...] [--blob-mb N]
                                   [--link-key FILE] [--server HOST[:PORT]] [--server-fallback ADDRESS]
 
 1. cargo builds `baremetal-ios` for aarch64-apple-ios as a static library (tools/ios/ios_env.py sets
-   the compiler, archiver and header root).
+   the compiler, archiver and header root). By default with fat LTO and one codegen unit (`--lto off`:
+   the workspace's plain release profile): the release profile, overridden for this build only, so the
+   repository's Cargo.toml and the PC tools built in the same target folder are unchanged.
 2. ld64.lld links it once with undefined symbols allowed; what remains undefined is exactly what the
    app imports from the system. tools/ios/link_stubs.py turns that list into .tbd stubs.
 3. ld64.lld links again, strictly, against the stubs: the app executable, with the linker's ad-hoc
@@ -217,6 +219,8 @@ def main():
     ap.add_argument("--server", default="port-pc", help="the PC's name on the private network, optionally :port")
     ap.add_argument("--server-fallback", default=None, help="numeric address tried after the name (default: tailscale ip -4)")
     ap.add_argument("-j", type=int, default=4)
+    ap.add_argument("--lto", choices=("fat", "off"), default="fat",
+                    help="fat (default): the app's Rust code with fat LTO and codegen-units=1; off: the plain release profile")
     a = ap.parse_args()
     variants = []
     for item in a.variant:
@@ -256,7 +260,16 @@ def main():
         remaps.append((a.target_dir.resolve(), "/target"))
     env["CARGO_ENCODED_RUSTFLAGS"] = "".join(f"--remap-path-prefix={a}={b}" for a, b in remaps)
 
-    print("cargo build")
+    # The app's own code is CPU-bound under the title lock: one optimisation unit across all our crates
+    # lets the compiler inline across them (VODKA, the study cpu-frame made, ships the same settings).
+    # Set for this cargo run only, through cargo's profile variables.
+    if a.lto == "fat":
+        env["CARGO_PROFILE_RELEASE_LTO"] = "fat"
+        env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "1"
+    else:
+        env.pop("CARGO_PROFILE_RELEASE_LTO", None)
+        env.pop("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", None)
+    print(f"cargo build (lto {a.lto})")
     cargo = ["cargo", "build", "--release", "-p", "baremetal-ios", "--target", ios_env.TARGET, "-j", a.j]
     if a.features:
         cargo += ["--features", a.features]
