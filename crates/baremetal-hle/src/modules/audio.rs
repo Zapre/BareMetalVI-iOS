@@ -39,7 +39,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A heap block. The heap holds one reference while the title owns the block, and the decoder one per
 /// stretch of it that it is reading or writing ([`Pinned`]): `ApuFree` takes the block's address range
 /// back at once, but its memory goes back only when the last reference ends. The title frees buffers
-/// the decoder is still in (#416), which unmapped them under it.
+/// the decoder is still in (VODKA #416), which unmapped them under it.
 struct Block {
     host: usize,
     size: usize,
@@ -490,7 +490,7 @@ impl Context {
     }
 
     /// Changes one field and keeps the rest of the word as it is at the store: the title refills an
-    /// input (word 0's valid bits) while the decoder moves the write block in the same word (#416).
+    /// input (word 0's valid bits) while the decoder moves the write block in the same word (VODKA #416).
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
         let _ = self.word(word).fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
@@ -614,7 +614,7 @@ impl Xma {
     /// Fills every enabled context's output as far as it has room; false
     /// when there was none to fill. A round writes one block per voice and
     /// holds each voice's lock only for that: the title's mixer thread waits
-    /// on the lock to move a read block (#416), and a whole ring took one
+    /// on the lock to move a read block (VODKA #416), and a whole ring took one
     /// decode per frame under it.
     fn pump(&self) -> bool {
         let start = Instant::now();
@@ -693,7 +693,7 @@ fn fill_block(context: Context, voice: &mut Voice) -> bool {
 }
 
 /// How long a voice whose inputs ran out waits for the title to refill one
-/// before it plays out its tail and ends (#416). The title refills late while
+/// before it plays out its tail and ends (VODKA #416). The title refills late while
 /// its threads are held up, and a voice that ended at once went silent until
 /// the title enabled it again.
 const DRY_HOLD: Duration = Duration::from_millis(50);
@@ -1047,7 +1047,7 @@ extern "system" fn submit(
     };
     // An XMA command waits for its voice's lock and touches nothing the
     // state's lock guards, so it runs without it: the title's message reads
-    // and other commands on the object do not wait behind a voice (#416).
+    // and other commands on the object do not wait behind a voice (VODKA #416).
     if xma_command(command, word) {
         return finish(this, command, id, notification);
     }

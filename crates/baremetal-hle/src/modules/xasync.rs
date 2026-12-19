@@ -74,7 +74,7 @@ struct Task {
 
 /// A queue's callbacks submitted and not yet run to their end, and whether
 /// it is terminated. Ports are shared between queues (composite queues), so
-/// a queue knows its own work by this, not by its ports (#2217).
+/// a queue knows its own work by this, not by its ports (VODKA #2217).
 #[derive(Default)]
 struct Pending {
     count: Mutex<usize>,
@@ -483,7 +483,7 @@ pub fn XTaskQueueSubmitDelayedCallback(
 /// waiting out a delay (they run with `canceled`), leaving other queues'
 /// callbacks on shared ports alone. Once the queue's callbacks still running
 /// have returned, calls `callback`: before returning when `wait` is set,
-/// else on a thread of ours (#2217).
+/// else on a thread of ours (VODKA #2217).
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
     wait: bool,

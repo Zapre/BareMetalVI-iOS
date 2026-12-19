@@ -1014,7 +1014,7 @@ enum Command {
 /// A read request and, for a read from a file, a reference on the file
 /// object until the read is dropped (run, canceled, or its queue closed):
 /// the title may release the file once the read is enqueued, and the read
-/// went on through the freed object (#416).
+/// went on through the freed object (VODKA #5461).
 struct HeldRead {
     request: Request,
     file: *mut Instance<File>,
