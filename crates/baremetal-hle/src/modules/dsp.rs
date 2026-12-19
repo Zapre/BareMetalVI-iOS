@@ -9,9 +9,11 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! A mono convolution of 1024-frame blocks, the only kind the title
-//! activates (it connects with one channel at most), is computed from the
-//! title's own impulse response ([`ConsoleConvolver`]). The response is in
+//! With `BAREMETAL_GUESS_DSP=ir`, a mono convolution of 1024-frame blocks,
+//! the only kind the title activates (it connects with one channel at most),
+//! is computed from the title's own impulse response ([`ConsoleConvolver`]):
+//! off by default, as it costs about 6 ms of CPU a second per stream on the
+//! thread that submits, which the phone has none of yet. The response is in
 //! the coprocessor's partitioned frequency-domain layout; the layout is the
 //! one the VODKA fork read off the title's assets, not checked here against
 //! a console. Other convolutions get, with `BAREMETAL_GUESS_DSP=1`, a short
@@ -683,6 +685,17 @@ fn guess_dsp() -> bool {
     baremetal_core::switches::GUESS_DSP.on()
 }
 
+/// `BAREMETAL_GUESS_DSP=ir`: the title's convolutions are computed from its
+/// own impulse response ([`ConsoleConvolver`]); a test turns it on for its
+/// own thread (`tests::TITLE_IR`).
+fn title_ir() -> bool {
+    #[cfg(test)]
+    if tests::TITLE_IR.with(std::cell::Cell::get) {
+        return true;
+    }
+    baremetal_core::switches::GUESS_DSP.var().is_ok_and(|v| v.trim().eq_ignore_ascii_case("ir"))
+}
+
 /// Logs the leading floats of a convolution stream's own impulse response at
 /// activation, to help settle what format `StreamDesc::ir` is actually in
 /// (see native-host.md). Off by default; reads at most 8 floats, bounded by
@@ -759,7 +772,7 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let console = ConsoleConvolver::new(desc);
+    let console = title_ir().then(|| ConsoleConvolver::new(desc)).flatten();
     if let Some(c) = &console {
         tracing::info!(partitions = c.partitions(), "audio DSP: a convolution with the title's impulse response");
     }
@@ -902,6 +915,7 @@ mod tests {
         /// of the tests running beside it (#148).
         pub(super) static DUMP_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         pub(super) static GUESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static TITLE_IR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -1280,10 +1294,23 @@ mod tests {
         }
     }
 
-    /// The title's mono 1024-frame convolution sounds without the guess
-    /// switch; a non-finite input sample counts as silence.
+    /// With `BAREMETAL_GUESS_DSP=ir` the title's mono 1024-frame convolution
+    /// sounds; a non-finite input sample counts as silence. Without it the
+    /// stream stays silent.
     #[test]
     fn the_titles_convolution_is_computed_from_its_response() {
+        let silent = run_title_stream();
+        assert!(silent.iter().all(|&v| v == 0.0), "computed without the switch");
+        TITLE_IR.with(|t| t.set(true));
+        let output = run_title_stream();
+        TITLE_IR.with(|t| t.set(false));
+        assert!(output.iter().all(|v| v.is_finite()));
+        assert!(output.iter().any(|&v| v != 0.0), "the reverb is silent");
+    }
+
+    /// One block of the title's stream shape, then one in place; the first
+    /// block's output.
+    fn run_title_stream() -> Vec<f32> {
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 1, &mut dsp), S_OK);
@@ -1297,13 +1324,12 @@ mod tests {
         let command = Command { gains: [1.0, 1.0], input: block.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
-        assert!(output.iter().all(|v| v.is_finite()));
-        assert!(output.iter().any(|&v| v != 0.0), "the reverb is silent");
         // In place, as the title may submit it.
         let command = Command { gains: [1.0, 1.0], input: block.as_ptr(), output: block.as_mut_ptr(), reserved: 0 };
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
-        assert!(block.iter().all(|v| v.is_finite()) && block.iter().any(|&v| v != 0.25));
+        assert!(block.iter().all(|v| v.is_finite()));
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+        output
     }
 }
