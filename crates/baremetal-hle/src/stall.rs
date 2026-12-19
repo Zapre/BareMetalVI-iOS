@@ -543,21 +543,20 @@ fn load_line(mut threads: Vec<Load<'_>>, total: usize) -> String {
     line
 }
 
-/// The seconds between load lines: `raw` is the switch's value, `phone` whether this is the
-/// host where it is on by default. `None` is off.
-fn load_every(raw: Option<&str>, phone: bool) -> Option<u64> {
-    match raw.map(str::trim) {
-        None | Some("") => phone.then_some(30),
-        Some(v) => v.parse::<u64>().ok().filter(|&s| s > 0),
-    }
-}
-
 /// Logs the busiest threads every `BAREMETAL_THREAD_LOAD` seconds (30 on iOS, off elsewhere), from
 /// a thread of its own: which threads take the cores in a normal run, at what priority (are the
 /// frame's threads on the fast cores?), and in which function.
 fn start_load_line() {
     let raw = baremetal_core::switches::THREAD_LOAD.var().ok();
-    let Some(every) = load_every(raw.as_deref(), cfg!(target_os = "ios")) else {
+    let (every, profile) = crate::title_profile::load_setting(raw.as_deref(), cfg!(target_os = "ios"));
+    // `,profile`: the busiest title threads are sampled too (`title_profile`), with or without the load line.
+    #[cfg(target_vendor = "apple")]
+    if profile {
+        crate::title_profile::start();
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = profile;
+    let Some(every) = every else {
         return;
     };
     crate::host_posix::count_multi_wakes();
@@ -1227,6 +1226,7 @@ mod load_tests {
 
     #[test]
     fn the_load_line_is_every_30_s_on_a_phone_and_off_elsewhere_unless_set() {
+        let load_every = |raw, phone| crate::title_profile::load_setting(raw, phone).0;
         assert_eq!(load_every(None, true), Some(30));
         assert_eq!(load_every(None, false), None);
         assert_eq!(load_every(Some("0"), true), None);

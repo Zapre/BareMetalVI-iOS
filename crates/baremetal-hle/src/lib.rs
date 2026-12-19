@@ -19,6 +19,8 @@ mod pipeline_warm;
 mod thread_class;
 /// What a thread the kernel holds is doing at its PC, for the stall report.
 mod fault_at;
+/// Where the busiest title threads spend their time (`BAREMETAL_THREAD_LOAD=<s>,profile`).
+mod title_profile;
 /// The system's allocator with large blocks counted by size and by where they were asked for.
 #[cfg(target_vendor = "apple")]
 pub mod heap_watch;

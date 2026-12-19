@@ -48,7 +48,7 @@ super::switches! {
     THREAD_CLASSES: Enum = "on on iOS, else off", Host, Experimental, Value,
         "Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: no I/O throttle/cache); 0 off";
     THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
-        "Seconds between log lines naming the busiest threads: CPU share, priority, state, innermost function; 0 = off";
+        "Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
