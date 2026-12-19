@@ -22,6 +22,8 @@ pub struct Metal {
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
+    /// `pool-relief`: under memory pressure the pool set's idle members leave it (`pool_relief`).
+    pub(crate) pool_relief: bool,
     /// What a heap's residency set may hold ([`crate::dense::SetLimit`], from the device's memory).
     pub(crate) set_limit: crate::dense::SetLimit,
     /// The set of the title's pool buffers, made when the first one is.
@@ -508,6 +510,7 @@ pub static ON_POOL_BUFFER_FREED: std::sync::OnceLock<fn(usize, u64)> = std::sync
 impl Drop for Buffer {
     fn drop(&mut self) {
         if self.pool {
+            crate::pool_relief::dropped(std::ptr::from_ref(self) as usize);
             let bytes = self.buf.length() as u64;
             POOL_BUFFERS_FREED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             if let Some(told) = ON_POOL_BUFFER_FREED.get() {
@@ -598,6 +601,7 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
         // `heap:<cap>[:<floor>]`: heap sets held to that many MiB (`crate::dense::SetLimit::for_switch`).
         Some(v) if v == "heap" || v.trim().starts_with("heap:") => (supported, false),
         Some(v) if v.trim() == "pool" || v.trim().starts_with("pool:") => (supported, supported),
+        Some(v) if v.trim() == "pool-relief" || v.trim().starts_with("pool-relief:") => (supported, supported),
         Some(_) => (supported, supported && memory > 16 << 30),
         None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
     }
@@ -622,6 +626,8 @@ impl Metal {
         let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
+        let pool_relief = pool_sets && asked.as_deref().is_some_and(|v| v.trim().starts_with("pool-relief"));
+        crate::pool_relief::ON.store(pool_relief, std::sync::atomic::Ordering::Relaxed);
         let set_limit = crate::dense::SetLimit::for_switch(asked.as_deref(), memory);
         let cap_mb = if residency_sets && set_limit.bytes != u64::MAX { set_limit.bytes >> 20 } else { 0 };
         crate::gfx::SET_CAP_MB.store(cap_mb, std::sync::atomic::Ordering::Relaxed);
@@ -641,7 +647,8 @@ impl Metal {
                 set_floor_mb = set_limit.floor >> 20,
                 switch = asked.as_deref().unwrap_or("unset"),
                 request_residency = baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
-                "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap, pool or 1)"
+                pool_relief,
+                "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap, pool, pool-relief or 1)"
             );
         });
         // Whether a read-only alias of a pool's file can be wrapped and stays clean (one line).
@@ -669,6 +676,7 @@ impl Metal {
             msc,
             residency_sets,
             pool_sets,
+            pool_relief,
             set_limit,
             pool_set: Default::default(),
             counts: Default::default(),
@@ -1621,12 +1629,43 @@ impl ComputeBackend for Metal {
             return Err("GPU residency has stopped".into());
         };
         let mut joined = false;
-        for b in buffers.iter().filter(|b| b.pool && !b.is_resident()) {
+        // `pool-relief`: this submission starts; under a new pressure the members no submission
+        // named lately, whose work is done, leave the set first (`pool_relief`).
+        let mut members = self.pool_relief.then(|| crate::pool_relief::MEMBERS.lock().unwrap_or_else(|e| e.into_inner()));
+        let submission = members.as_mut().map(|m| {
+            let n = m.begin(crate::gfx::work_mark());
+            if m.due(crate::pressure::relief_asked_so_far()) {
+                let (mut left, mut bytes) = (0usize, 0u64);
+                for key in m.idle(crate::gfx::work_done) {
+                    // SAFETY: a member's buffer is alive: its drop takes it out of the members
+                    // under this lock first (`pool_relief::dropped`).
+                    let b = unsafe { &*(key as *const Buffer) };
+                    set.removeAllocation(ProtocolObject::from_ref(&*b.buf));
+                    b.resident.borrow_mut().take();
+                    m.gone(key);
+                    left += 1;
+                    bytes += b.buf.length() as u64;
+                }
+                if left > 0 {
+                    set.commit();
+                    tracing::info!(left, mib = bytes >> 20, idle_submissions = crate::pool_relief::IDLE_SUBMISSIONS, "metal: pool set relief: under memory pressure, pool buffers no submission named lately left the queues' set (BAREMETAL_METAL_RESIDENCY_SETS=pool-relief); they join it again when named");
+                }
+            }
+            n
+        });
+        for b in buffers.iter().filter(|b| b.pool) {
+            if let (Some(m), Some(n)) = (members.as_mut(), submission) {
+                m.named(std::ptr::from_ref(*b) as usize, n);
+            }
+            if b.is_resident() {
+                continue;
+            }
             set.addAllocation(ProtocolObject::from_ref(&*b.buf));
             *b.resident.borrow_mut() = Some(set.clone());
             self.count(|c| c.added += 1);
             joined = true;
         }
+        drop(members);
         if joined {
             set.commit();
         }
@@ -2076,6 +2115,7 @@ mod tests {
         assert_eq!(residency_mode(Some("pool:16384:0"), true, 12 * GIB), (true, true), "the pool's set on a phone too");
         assert_eq!(residency_mode(Some(" pool "), true, 8 * GIB), (true, true));
         assert_eq!(residency_mode(Some("pool"), false, 64 * GIB), (false, false), "no sets, no pool set");
+        assert_eq!(residency_mode(Some("pool-relief:16384:0"), true, 12 * GIB), (true, true), "relief is a pool set too");
         assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);

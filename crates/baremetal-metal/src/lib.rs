@@ -19,6 +19,9 @@ pub mod disk;
 pub mod device_report;
 #[cfg(target_vendor = "apple")]
 mod ro_alias_probe;
+/// The pool set's relief under memory pressure (`BAREMETAL_METAL_RESIDENCY_SETS=pool-relief`).
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) mod pool_relief;
 #[cfg(target_vendor = "apple")]
 pub mod frame_time;
 #[cfg(target_vendor = "apple")]

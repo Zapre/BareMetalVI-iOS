@@ -56,6 +56,21 @@ pub(crate) fn gpu_out_of_memory() {
     RAISED.fetch_or(GPU, Relaxed);
 }
 
+/// The host runs low on memory before the system has warned (`hle`'s relief at its threshold).
+/// Only the pool set's relief reads it ([`relief_asked_so_far`], `pool_relief`): texture copies
+/// stay until a real warning. Safe on any thread.
+pub fn running_low() {
+    LOW.fetch_add(1, Relaxed);
+}
+
+static LOW: AtomicU32 = AtomicU32::new(0);
+
+/// Pressures of every kind so far, running low included: what the pool set's relief acts on.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn relief_asked_so_far() -> u32 {
+    raised_so_far().wrapping_add(LOW.load(Relaxed))
+}
+
 /// The allocator refused a host allocation that its caller puts off instead of ending the app.
 /// Safe on any thread.
 pub fn allocation_refused() {

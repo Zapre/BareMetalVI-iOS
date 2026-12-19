@@ -407,7 +407,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FENCE_ON_BARRIER` | bool | off | only 1 | experimental | Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap |
 | `BAREMETAL_FRAME_OVERLAP` | bool | off | only 1 | experimental | Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16) |
 | `BAREMETAL_METAL_REQUEST_RESIDENCY` | bool | off | number | experimental | Each heap's residency set calls requestResidency after each commit instead of being made resident again |
-| `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0: per encoder; heap[:cap[:floor]] MiB: sets; pool[:cap[:floor]]: and the pools on queues; else +pools &gt;16G (#530) |
+| `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0: per encoder; heap[:cap[:floor]] MiB: sets; pool[:cap[:floor]]: +pools on queues; pool-relief: idle go at pressure |
 | `BAREMETAL_MSC_DYLIB` | string | /usr/local/lib/libmetalirconverter.dylib | value | stable | Path to the Metal Shader Converter library; unset or empty uses the installed default |
 | `BAREMETAL_MSC_TARGET` | enum | off | value | experimental | 1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15) |
 | `BAREMETAL_MSC_UNALIGNED_TYPED` | bool | on | unless 0 | kill switch | 0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path) |

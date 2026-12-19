@@ -733,7 +733,7 @@ super::switches! {
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
-        "0: per encoder; heap[:cap[:floor]] MiB: sets; pool[:cap[:floor]]: and the pools on queues; else +pools >16G (#530)";
+        "0: per encoder; heap[:cap[:floor]] MiB: sets; pool[:cap[:floor]]: +pools on queues; pool-relief: idle go at pressure";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

@@ -76,7 +76,10 @@ impl SetLimit {
     /// floor [`Self::FREE_FLOOR`]; no limit (32 GiB and up, unless a cap is given) takes no floor.
     pub fn for_switch(asked: Option<&str>, memory: u64) -> SetLimit {
         let mut limit = SetLimit::for_memory(memory);
-        let Some(value) = asked.and_then(|v| v.trim().strip_prefix("heap:").or_else(|| v.trim().strip_prefix("pool:"))) else {
+        let Some(value) = asked.and_then(|v| {
+            let v = v.trim();
+            v.strip_prefix("heap:").or_else(|| v.strip_prefix("pool:")).or_else(|| v.strip_prefix("pool-relief:"))
+        }) else {
             return limit;
         };
         let mut mib = value.split(':').map(|n| n.trim().parse::<u64>().ok());
@@ -794,6 +797,7 @@ mod tests {
         assert_eq!(SetLimit::for_switch(Some("heap::200"), 48 << 30), SetLimit::NONE);
         assert_eq!(SetLimit::for_switch(Some("heap:3000:200"), 48 << 30).floor, 200 << 20);
         assert_eq!(SetLimit::for_switch(Some("pool:3000:150"), memory), both, "pool: is held as heap: is");
+        assert_eq!(SetLimit::for_switch(Some("pool-relief:3000:150"), memory), both, "and pool-relief:");
         // The floor is what a commit is held back under.
         assert_eq!(both.admitting(Some((150 << 20) - 1)).step, 0);
         assert_eq!(both.admitting(Some(150 << 20)), both);
