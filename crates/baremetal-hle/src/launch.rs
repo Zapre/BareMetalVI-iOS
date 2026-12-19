@@ -499,6 +499,8 @@ pub fn set_foreground(active: bool) {
     // Held buttons and keys are let go when the app leaves the front, as upstream's window does.
     crate::modules::gameinput::set_live_input(active);
     tracing::info!(active, "boot: app foreground state");
+    // The title's suspend routines, so it can save before the phone freezes it.
+    crate::modules::app_state::changed(!active);
 }
 
 // ---- the start ----

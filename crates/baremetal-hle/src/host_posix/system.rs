@@ -2613,9 +2613,28 @@ pub extern "system" fn WaitNamedPipeW(_name: *const u16, _timeout: u32) -> i32 {
     0
 }
 
-// Process state notifications: the title is told of nothing.
+// Process state notifications: suspend and resume as the app leaves the
+// front and comes back (`modules::app_state`); constrained mode never comes.
 
 pub extern "system" fn RegisterAppStateChangeNotification(
+    routine: usize,
+    context: *const c_void,
+    registration: *mut *mut c_void,
+) -> u32 {
+    if routine == 0 || registration.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let id = crate::modules::app_state::register(routine, context as usize);
+    // SAFETY: the title's output word.
+    unsafe { registration.write(id as *mut c_void) };
+    0
+}
+
+pub extern "system" fn UnregisterAppStateChangeNotification(registration: *mut c_void) {
+    crate::modules::app_state::unregister(registration as usize);
+}
+
+pub extern "system" fn RegisterAppConstrainedChangeNotification(
     _routine: usize,
     _context: *const c_void,
     registration: *mut *mut c_void,
@@ -2625,16 +2644,6 @@ pub extern "system" fn RegisterAppStateChangeNotification(
         unsafe { registration.write(0x10 as *mut c_void) };
     }
     0
-}
-
-pub extern "system" fn UnregisterAppStateChangeNotification(_registration: *mut c_void) {}
-
-pub extern "system" fn RegisterAppConstrainedChangeNotification(
-    routine: usize,
-    context: *const c_void,
-    registration: *mut *mut c_void,
-) -> u32 {
-    RegisterAppStateChangeNotification(routine, context, registration)
 }
 
 pub extern "system" fn UnregisterAppConstrainedChangeNotification(_registration: *mut c_void) {}

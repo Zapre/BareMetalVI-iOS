@@ -8,6 +8,7 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
+pub mod app_state;
 #[cfg(target_vendor = "apple")]
 pub mod apu;
 pub mod audio;
