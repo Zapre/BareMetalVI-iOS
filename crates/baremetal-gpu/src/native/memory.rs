@@ -269,6 +269,33 @@ fn say_shared_pages(maps: &BTreeMap<usize, Map>, at: usize, len: usize, pool: us
     }
 }
 
+/// What the title maps at `[addr, end)`, whatever the cuts between mappings: per piece inside the
+/// range, its start, end, pool and the offset of its start. Two that are equal say the same
+/// pages; `None` where part of it is not mapped. For `range-verify` ([`SignatureCache`]).
+fn clipped_signature(maps: &BTreeMap<usize, Map>, addr: usize, end: usize) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let (mut at, mut run): (usize, Option<(usize, usize, usize)>) = (addr, None);
+    let mut flush = |run: (usize, usize, usize), to: usize| (run.0, to, run.1, run.2).hash(&mut h);
+    while at < end {
+        let (&start, m) = maps.range(..=at).next_back().filter(|e| at < *e.0 + e.1.len)?;
+        let to = (start + m.len).min(end);
+        let offset = m.offset + (at - start);
+        // A piece that goes on from the last in the same pool joins it: cuts are not seen.
+        run = match run {
+            Some((from, pool, first)) if pool == m.pool && first + (at - from) == offset => Some((from, pool, first)),
+            Some(prev) => {
+                flush(prev, at);
+                Some((at, m.pool, offset))
+            }
+            None => Some((at, m.pool, offset)),
+        };
+        at = to;
+    }
+    flush(run?, end);
+    Some(h.finish())
+}
+
 fn hash_mapping(hash: &mut impl std::hash::Hasher, at: usize, len: usize, pool: usize, offset: usize) {
     use std::hash::Hash;
     (at, len, pool, offset).hash(hash);
@@ -283,20 +310,102 @@ struct Inner {
     released: Vec<usize>,
     /// Counts every change to pools and mappings ([`PoolTable::generation`]).
     generation: u64,
-    /// [`PoolTable::signature`]s computed at generation `.0`, by range: a world frame asks for
-    /// the same large views' signatures thousands of times between two changes of the table, and
-    /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
-    signatures: (u64, baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>),
+    /// [`PoolTable::signature`]s by range, each with the generation it was last known good at
+    /// (`.0`: the generation the map was last emptied at): a world frame asks for the same large
+    /// views' signatures thousands of times between two changes of the table, and each walks
+    /// every mapping the view spans (`mir_resolve` about 50 ms a frame). How a change of the table
+    /// meets them is [`SignatureCache`].
+    signatures: (u64, baremetal_core::fast_hash::HashMap<(usize, usize), (u64, Option<u64>)>),
     /// The title ranges mappings changed over, with the generation of each change, oldest first
     /// ([`PoolTable::changed_since`]); at most [`CHANGES_KEPT`]. `changes_floor`: the generation
     /// from which the log is whole.
     changes: std::collections::VecDeque<(u64, usize, usize)>,
     changes_floor: u64,
+    /// `range-verify`: each range's [`clipped_signature`] as of its last walk.
+    clipped: baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>,
 }
 
 const CHANGES_KEPT: usize = 16_384;
 
+/// The most logged changes [`Inner::unchanged_since`] tests a range against; past it the range is
+/// taken as changed (its signature walked again, as before the log was used).
+const RANGE_CHECK_MOST: usize = 64;
+
+/// The most signatures kept; the cache is emptied when it is full.
+const SIGNATURES_KEPT: usize = 1 << 16;
+
+/// `BAREMETAL_POOL_MAP_SIGNATURE`'s values for [`PoolTable::signature`]'s cache (the host's own,
+/// `1` and `verify`, leave it as `Generation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SignatureCache {
+    /// Every signature is walked again once the table changed anywhere.
+    #[default]
+    Generation,
+    /// `range`: a signature stays while the change log says no change met its range, or it was
+    /// cut or more than [`RANGE_CHECK_MOST`] changes are to be tested (walked again then). What a
+    /// caller asks is whether the title's mappings under the range are the same; a change outside
+    /// it can split a mapping the walk hashes whole (a new value, the same pages), so the value
+    /// kept is the one of when it was walked.
+    Range,
+    /// `range-verify`: as `Range`, and a signature the log keeps is walked again: the walk's is
+    /// used, and where the two say different pages ([`clipped_signature`]) it is counted.
+    RangeVerify,
+}
+
+impl SignatureCache {
+    pub(crate) fn parse(value: &str) -> SignatureCache {
+        match value.trim() {
+            "range" => SignatureCache::Range,
+            "range-verify" => SignatureCache::RangeVerify,
+            _ => SignatureCache::Generation,
+        }
+    }
+}
+
+/// `range-verify`: signatures the log kept, those whose walk said other pages (a change the log
+/// missed), and those whose walk differed only in how the mappings around it were cut.
+static RANGE_VERIFY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `range-verify`'s counts so far: (kept by the log and walked again, other pages, other cuts only).
+pub fn range_verify_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (RANGE_VERIFY[0].load(Relaxed), RANGE_VERIFY[1].load(Relaxed), RANGE_VERIFY[2].load(Relaxed))
+}
+
+/// A consumer's place in the change log ([`PoolTable::changes`]): the generation it has seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor(u64);
+
 impl Inner {
+    /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
+    /// `None` when the log no longer reaches back that far.
+    fn changes_after(&self, since: u64) -> Option<Vec<(usize, usize)>> {
+        if since < self.changes_floor {
+            return None;
+        }
+        let from = self.changes.partition_point(|c| c.0 <= since);
+        let mut r: Vec<(usize, usize)> = self.changes.range(from..).map(|c| (c.1, c.2)).collect();
+        r.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(r.len());
+        for (a, b) in r {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        Some(merged)
+    }
+
+    /// Whether the log says no mapping over `[start, end)` changed after generation `since`:
+    /// `false` also where it cannot say (cut, or more than [`RANGE_CHECK_MOST`] changes since).
+    fn unchanged_since(&self, since: u64, start: usize, end: usize) -> bool {
+        if since < self.changes_floor {
+            return false;
+        }
+        let from = self.changes.partition_point(|c| c.0 <= since);
+        self.changes.len() - from <= RANGE_CHECK_MOST && self.changes.range(from..).all(|&(_, a, b)| b <= start || a >= end)
+    }
+
     fn note_change(&mut self, start: usize, end: usize) {
         if self.changes.len() == CHANGES_KEPT
             && let Some((g, ..)) = self.changes.pop_front()
@@ -346,6 +455,8 @@ impl Inner {
 pub struct PoolTable {
     inner: Mutex<Inner>,
     published_generation: std::sync::atomic::AtomicU64,
+    /// How [`PoolTable::signature`]'s cache meets a change (the switch, read at first use).
+    signature_cache: std::sync::OnceLock<SignatureCache>,
     #[cfg(target_vendor = "apple")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
@@ -572,13 +683,25 @@ impl PoolTable {
         );
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
+        let mode = self.signature_cache();
         let mut g = self.lock();
         let generation = g.generation;
-        if g.signatures.0 != generation {
+        if (mode == SignatureCache::Generation && g.signatures.0 != generation) || g.signatures.1.len() >= SIGNATURES_KEPT {
             g.signatures = (generation, Default::default());
+            g.clipped.clear();
         }
-        if let Some(&known) = g.signatures.1.get(&(addr, len)) {
-            return known;
+        // `range-verify`: the value the log kept, walked again below.
+        let mut kept = None;
+        match g.signatures.1.get(&(addr, len)).copied() {
+            Some((at, known)) if at == generation => return known,
+            Some((at, known)) if mode != SignatureCache::Generation && g.unchanged_since(at, addr, end) => {
+                if mode == SignatureCache::Range {
+                    g.signatures.1.insert((addr, len), (generation, known));
+                    return known;
+                }
+                kept = Some(known);
+            }
+            _ => {}
         }
         let walk = |g: &Inner| -> Option<u64> {
             let (&at, m) = g.maps.range(..=addr).next_back()?;
@@ -596,9 +719,27 @@ impl PoolTable {
             Some(h.finish())
         };
         let signature = walk(&g);
-        if g.signatures.1.len() < 1 << 16 {
-            g.signatures.1.insert((addr, len), signature);
+        if let Some(known) = kept
+            && known != signature
+        {
+            // Other pages, or the same pages under mappings cut otherwise: only the first is a miss.
+            let missed = g.clipped.get(&(addr, len)) != Some(&clipped_signature(&g.maps, addr, end));
+            RANGE_VERIFY[if missed { 1 } else { 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if missed {
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    tracing::warn!(addr = format_args!("{addr:#x}"), len, "BAREMETAL_POOL_MAP_SIGNATURE=range-verify: the change log kept a signature whose range now maps other pages");
+                }
+            }
         }
+        if kept.is_some() {
+            RANGE_VERIFY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if mode == SignatureCache::RangeVerify {
+            let clipped = clipped_signature(&g.maps, addr, end);
+            g.clipped.insert((addr, len), clipped);
+        }
+        g.signatures.1.insert((addr, len), (generation, signature));
         signature
     }
 
@@ -619,21 +760,46 @@ impl PoolTable {
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
+        self.lock().changes_after(since)
+    }
+
+    /// The change log's place now, for [`Self::changes`]. What the log holds: every change of a
+    /// mapping (map, unmap, a map over mappings, a pool's mappings at its release). Not in it:
+    /// what pages hold (holes the pager's pages were given back as, stores), a pool made (it has
+    /// no mappings yet; the generation moves with no range), and the pool runs.
+    pub fn cursor(&self) -> Cursor {
+        Cursor(self.lock().generation)
+    }
+
+    /// The title ranges whose mappings changed since `since` (merged, sorted), and `since` moved
+    /// to now, under one lock (a change made between a separate look at the generation and the log
+    /// would be lost). `None`: the log does not reach back, so the caller does its whole pass.
+    pub fn changes(&self, since: &mut Cursor) -> Option<Vec<(usize, usize)>> {
         let g = self.lock();
-        if since < g.changes_floor {
+        let changed = g.changes_after(since.0);
+        since.0 = g.generation;
+        changed
+    }
+
+    /// Whether a mapping over `[start, end)` changed since `since`; `None` when the log does not
+    /// reach back.
+    pub fn changed_over(&self, since: Cursor, start: usize, end: usize) -> Option<bool> {
+        let g = self.lock();
+        if since.0 < g.changes_floor {
             return None;
         }
-        let mut r: Vec<(usize, usize)> = g.changes.iter().filter(|c| c.0 > since).map(|c| (c.1, c.2)).collect();
-        drop(g);
-        r.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(r.len());
-        for (a, b) in r {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        Some(merged)
+        let from = g.changes.partition_point(|c| c.0 <= since.0);
+        Some(g.changes.range(from..).any(|&(_, a, b)| b > start && a < end))
+    }
+
+    /// [`SignatureCache`] as the switch asks, unless a test said otherwise first.
+    fn signature_cache(&self) -> SignatureCache {
+        *self.signature_cache.get_or_init(|| SignatureCache::parse(&baremetal_core::switches::POOL_MAP_SIGNATURE.value()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_signature_cache(&self, mode: SignatureCache) {
+        self.signature_cache.set(mode).expect("set before the first signature");
     }
 
     fn generation_published(&self) -> u64 {
@@ -1014,6 +1180,110 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    /// A cursor sees each change once: the ranges since it, merged, and nothing the next time; a
+    /// pool made moves the generation and logs no range.
+    #[test]
+    fn a_cursor_reads_each_logged_change_once() {
+        let t = PoolTable::default();
+        let p = pool(2);
+        t.pool_created(&p);
+        let mut c = t.cursor();
+        assert_eq!(t.changes(&mut c), Some(vec![]));
+        t.mapped(0x7000_0000, 0x1_0000, &p, 0);
+        t.mapped(0x7001_0000, 0x1_0000, &p, 0x1_0000);
+        t.unmapped(0x9000_0000, 0x1_0000);
+        let before = c;
+        assert_eq!(t.changes(&mut c), Some(vec![(0x7000_0000, 0x7002_0000), (0x9000_0000, 0x9001_0000)]));
+        assert_eq!(t.changes(&mut c), Some(vec![]), "moved past them");
+        assert_eq!(t.changed_over(before, 0x7001_8000, 0x7001_9000), Some(true));
+        assert_eq!(t.changed_over(before, 0x8000_0000, 0x8100_0000), Some(false));
+        t.pool_created(&pool(3));
+        assert_eq!(t.changes(&mut c), Some(vec![]), "a pool made has no mappings yet");
+        // Past what the log keeps: the caller does its whole pass.
+        for i in 0..CHANGES_KEPT + 1 {
+            t.unmapped(0xA000_0000 + i * 0x1_0000, 0x1_0000);
+        }
+        assert_eq!(t.changes(&mut c), None);
+        assert_eq!(t.changed_over(before, 0x7000_0000, 0x7000_1000), None);
+    }
+
+    /// `range`: a signature stays while no logged change met its range, also when a change beside
+    /// it cut the mapping it lies in (the same pages, a new walk value); a change inside it, or
+    /// more changes than are tested, walks it again.
+    #[test]
+    fn a_signature_stays_until_a_change_meets_its_range() {
+        let views = |mode| {
+            let t = PoolTable::default();
+            t.set_signature_cache(mode);
+            let p = pool(2);
+            t.pool_created(&p);
+            t.mapped(0x7000_0000, 0x10_0000, &p, 0);
+            let first = t.signature(0x7004_0000, 0x1000);
+            t.mapped(0x9000_0000, 0x1_0000, &p, 0x20_0000);
+            let elsewhere = t.signature(0x7004_0000, 0x1000);
+            t.unmapped(0x7000_0000, 0x1_0000);
+            let cut_beside = t.signature(0x7004_0000, 0x1000);
+            t.mapped(0x7004_0000, 0x1_0000, &p, 0x50_0000);
+            let remapped = t.signature(0x7004_0000, 0x1000);
+            for i in 0..RANGE_CHECK_MOST + 1 {
+                t.unmapped(0xA000_0000 + i * 0x1_0000, 0x1_0000);
+            }
+            let after_burst = t.signature(0x7004_0000, 0x1000);
+            (first, elsewhere, cut_beside, remapped, after_burst)
+        };
+        let (first, elsewhere, cut_beside, remapped, after_burst) = views(SignatureCache::Range);
+        assert!(first.is_some());
+        assert_eq!(elsewhere, first, "a change elsewhere");
+        assert_eq!(cut_beside, first, "kept: the pages under it are the same");
+        assert_ne!(remapped, first, "a change inside it");
+        assert_eq!(after_burst, remapped, "walked again past the test's limit: the same pages, the same value");
+        let walked = views(SignatureCache::Generation);
+        assert_eq!(walked.0, first, "the same hash both ways");
+        assert_ne!(walked.2, first, "a walk hashes the cut mapping anew");
+        assert_eq!(walked.3, remapped);
+    }
+
+    /// `range-verify` walks every signature the log keeps: a cut beside it counts as another cut,
+    /// never as a miss, and the walk's value is the one returned.
+    #[test]
+    fn range_verify_counts_cuts_apart_from_misses() {
+        let t = PoolTable::default();
+        t.set_signature_cache(SignatureCache::RangeVerify);
+        let p = pool(2);
+        t.pool_created(&p);
+        t.mapped(0x7000_0000, 0x10_0000, &p, 0);
+        let first = t.signature(0x7004_0000, 0x1000);
+        let (kept, missed, cuts) = range_verify_counts();
+        t.unmapped(0x7000_0000, 0x1_0000);
+        let now = t.signature(0x7004_0000, 0x1000);
+        let (kept2, missed2, cuts2) = range_verify_counts();
+        assert!(kept2 > kept, "kept by the log and walked again");
+        assert_eq!(missed2, missed, "the same pages: no miss");
+        assert!(cuts2 > cuts, "another cut");
+        assert_ne!(now, first, "the walk's value is used");
+    }
+
+    /// The clipped signature says pages, not cuts: equal across a split of the same pages, other
+    /// for other pages, `None` over a gap.
+    #[test]
+    fn the_clipped_signature_sees_pages_not_cuts() {
+        let whole = PoolTable::default();
+        let split = PoolTable::default();
+        let p = pool(2);
+        for t in [&whole, &split] {
+            t.pool_created(&p);
+        }
+        whole.mapped(0x7000_0000, 0x4_0000, &p, 0x10_0000);
+        split.mapped(0x7000_0000, 0x2_0000, &p, 0x10_0000);
+        split.mapped(0x7002_0000, 0x2_0000, &p, 0x12_0000);
+        let clipped = |t: &PoolTable, a: usize, b: usize| clipped_signature(&t.lock().maps, a, b);
+        assert_eq!(clipped(&whole, 0x7001_0000, 0x7003_0000), clipped(&split, 0x7001_0000, 0x7003_0000));
+        assert!(clipped(&whole, 0x7001_0000, 0x7003_0000).is_some());
+        split.mapped(0x7002_0000, 0x2_0000, &p, 0x30_0000);
+        assert_ne!(clipped(&whole, 0x7001_0000, 0x7003_0000), clipped(&split, 0x7001_0000, 0x7003_0000));
+        assert_eq!(clipped(&whole, 0x6fff_0000, 0x7001_0000), None, "a gap");
     }
 
     /// The stall reporter's lookup: a title address a mapping shows and an address in a pool's own

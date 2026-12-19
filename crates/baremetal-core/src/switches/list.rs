@@ -423,7 +423,7 @@ super::switches! {
     PLAIN_READS: Bool = "on on iOS, else off", Gpu, Experimental, Value,
         "Reads title memory pools show by copies from the pools' own mappings, no kernel call; 0 = off (#704, review 2026-12-23)";
     POOL_MAP_SIGNATURE: Enum = "off", Gpu, Experimental, Value,
-        "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
+        "1: one hash per resolved mapping; range: signatures kept till the change log meets them; verify, range-verify compare";
     DISPLAY_MODE: String = "auto", Gpu, Experimental, Value,
         "<w>x<h>: the size of the display mode the host reports to the title; unset: 3840x2160, on iOS 1280x720";
     POOL_CHUNK_MB: Int = "64", Gpu, Experimental, Value,

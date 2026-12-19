@@ -245,7 +245,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PLACED_AGAIN` | bool | off | only 1 | experimental | Reads a placed texture description again at the next submission when its memory differs from the host copy |
 | `BAREMETAL_PLACED_SHARE` | bool | off | number | experimental | A placed view over GPU-written texture memory shows that texture when one host texture can show both |
 | `BAREMETAL_PLAIN_READS` | bool | on on iOS, else off | value | experimental | Reads title memory pools show by copies from the pools' own mappings, no kernel call; 0 = off (#704, review 2026-12-23) |
-| `BAREMETAL_POOL_MAP_SIGNATURE` | enum | off | value | experimental | 1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16) |
+| `BAREMETAL_POOL_MAP_SIGNATURE` | enum | off | value | experimental | 1: one hash per resolved mapping; range: signatures kept till the change log meets them; verify, range-verify compare |
 | `BAREMETAL_DISPLAY_MODE` | string | auto | value | experimental | &lt;w&gt;x&lt;h&gt;: the size of the display mode the host reports to the title; unset: 3840x2160, on iOS 1280x720 |
 | `BAREMETAL_POOL_CHUNK_MB` | int | 64 | value | experimental | With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out |
 | `BAREMETAL_POOL_PAGES_GAP_KB` | int | 0 | value | experimental | With BAREMETAL_POOL_PAIRS=pages, KiB of CPU-only pages a view goes over to hold the next GPU pages: fewer, longer views |

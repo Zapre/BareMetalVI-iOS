@@ -795,6 +795,79 @@ impl TitleMap {
     }
 }
 
+/// The pool table's signatures (`PoolTable::signature`) under `BAREMETAL_POOL_MAP_SIGNATURE=
+/// range-verify` over the trace's mappings: each view's range (16 KiB pages, as the host's wraps)
+/// is asked when the trace shows it, and at each frame's end the views over the ranges that frame
+/// changed (as `follow_title_pages` asks) and, in turn, up to `per_frame` of the others; every
+/// signature the change log keeps is walked again. Returns the line and the misses (a kept
+/// signature whose range maps other pages now: must be 0).
+pub(crate) fn signatures(records: &[Record], per_frame: usize) -> (String, u64) {
+    use super::memory::{Cursor, PoolInfo, PoolObserver, PoolTable, SignatureCache, range_verify_counts};
+    const PAGE: u64 = 1 << 14;
+    let t = PoolTable::default();
+    t.set_signature_cache(SignatureCache::RangeVerify);
+    let pool = |id: u64| PoolInfo { id: id as usize, base: 0, len: usize::MAX >> 1, memory_entry: None };
+    let range = |at: u64, len: u64| (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
+    let (kept0, missed0, cuts0) = range_verify_counts();
+    let mut views: HashMap<u64, (u64, u64)> = HashMap::new();
+    let mut order: Vec<u64> = Vec::new();
+    let (mut turn, mut asked, mut frames, mut changes) = (0usize, 0u64, 0u64, 0u64);
+    let mut cursor: Cursor = t.cursor();
+    let mut frame = None;
+    let mut ask = |t: &PoolTable, (a, b): (u64, u64)| {
+        let _ = t.signature(a, b - a);
+        asked += 1;
+    };
+    for r in records {
+        let f = match *r {
+            Record::Map { frame, .. } | Record::Unmap { frame, .. } | Record::View { frame, .. } => frame,
+            _ => continue,
+        };
+        if frame.is_some_and(|last| last != f) {
+            frames += 1;
+            let changed = t.changes(&mut cursor);
+            for &(a, b) in views.values() {
+                let met = changed.as_ref().is_none_or(|c| c.iter().any(|&(s, e)| (s as u64) < b && (e as u64) > a));
+                if met {
+                    ask(&t, (a, b));
+                }
+            }
+            for _ in 0..per_frame.min(order.len()) {
+                turn = (turn + 1) % order.len();
+                if let Some(&v) = views.get(&order[turn]) {
+                    ask(&t, v);
+                }
+            }
+        }
+        frame = Some(f);
+        match *r {
+            Record::Map { title_at, len, pool: Some(p), offset, .. } => {
+                t.mapped(title_at as usize, len as usize, &pool(p), offset as usize);
+                changes += 1;
+            }
+            Record::Map { title_at, len, pool: None, .. } | Record::Unmap { title_at, len, .. } => {
+                t.unmapped(title_at as usize, len as usize);
+                changes += 1;
+            }
+            Record::View { entry, title_at, len, .. } if title_at != 0 && len != 0 => {
+                let v = range(title_at, len);
+                if views.insert(entry, v).is_none() {
+                    order.push(entry);
+                }
+                ask(&t, v);
+            }
+            _ => {}
+        }
+    }
+    let (kept, missed, cuts) = range_verify_counts();
+    let (kept, missed, cuts) = (kept - kept0, missed - missed0, cuts - cuts0);
+    let line = format!(
+        "signatures under range-verify: {frames} frames, {changes} mapping changes, {} views, {asked} asked; {kept} kept by the change log and walked again: {missed} said other pages (misses), {cuts} other cuts only",
+        views.len()
+    );
+    (line, missed)
+}
+
 /// Writes into memory the title has since reused, from a trace's version-5 records (`--stale`):
 /// a [`Record::Write`] or a command's range ([`Record::Ask`] with its title address) whose title
 /// address does not lie over the pool range it went to, when it was made (the title unmapped it or
@@ -1644,6 +1717,41 @@ mod tests {
         println!("{} records, {:?}", recs.len(), h);
         print!("{}", table(&h, &recs, &policies, rows));
         println!("{:.1} s", t0.elapsed().as_secs_f64());
+    }
+
+    /// `BAREMETAL_POOL_REPLAY=<trace>`: the signatures' `range-verify` over the trace (see
+    /// [`signatures`]); `BAREMETAL_POOL_REPLAY_TURN=<n>` views asked in turn a frame (2,000 if unset).
+    /// Fails on a miss.
+    #[test]
+    #[ignore]
+    fn signatures_of_a_trace() {
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let per_frame = std::env::var("BAREMETAL_POOL_REPLAY_TURN").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+        let (_, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        let t0 = std::time::Instant::now();
+        let (line, missed) = signatures(&recs, per_frame);
+        println!("{line}");
+        println!("{:.1} s", t0.elapsed().as_secs_f64());
+        assert_eq!(missed, 0, "the change log kept a signature whose pages changed");
+    }
+
+    /// The replay finds no miss where the log is complete, and asks views over a frame's changes.
+    #[test]
+    fn signatures_replay_a_small_trace_without_misses() {
+        let recs = vec![
+            Record::Map { frame: 1, title_at: 0x7000_0000, len: 0x10_0000, pool: Some(2), offset: 0, gpu: true },
+            Record::View { frame: 1, entry: 5, title_at: 0x7004_0000, pool: 2, offset: 0x4_0000, len: 0x1000, writable: false, again: false, buffer: None },
+            Record::Unmap { frame: 2, title_at: 0x7000_0000, len: 0x1_0000 },
+            Record::Map { frame: 3, title_at: 0x9000_0000, len: 0x1_0000, pool: Some(2), offset: 0x20_0000, gpu: true },
+            Record::Map { frame: 4, title_at: 0x7004_0000, len: 0x1_0000, pool: Some(2), offset: 0x50_0000, gpu: true },
+            Record::Unmap { frame: 5, title_at: 0x9000_0000, len: 0x1_0000 },
+        ];
+        let (line, missed) = signatures(&recs, 10);
+        assert_eq!(missed, 0, "{line}");
+        assert!(line.contains("4 frames"), "{line}");
     }
 
     /// `BAREMETAL_POOL_REPLAY=<trace>`: the page tables of runs (`NativeHost::memory_table_by_page`)
