@@ -367,7 +367,7 @@ super::switches! {
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MEMORY_TABLE_FAST: Enum = "off", Gpu, Experimental, Value,
-        "1/verify: off-runs tables by run; runs/runs-verify/runs-submission: tables over runs skip builds (runs_table.rs)";
+        "1/verify: off-runs by run; runs/runs-verify/runs-submission skip builds; +-patch/-patch-verify: patch (table_patch.rs)";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,

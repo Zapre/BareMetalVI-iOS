@@ -29,6 +29,41 @@ use std::collections::HashMap;
 /// Tables kept to patch from, one per heap (its `first`), the oldest going first.
 const KEPT: usize = 4;
 
+/// What `BAREMETAL_MEMORY_TABLE_FAST` says of patching: a value that ends in `-patch` patches,
+/// one in `-patch-verify` also builds whole and uses that; the rest of the value is as before
+/// ([`Mode::base`], `runs_table`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    On,
+    Verify,
+}
+
+impl Mode {
+    pub fn of(value: &str) -> Mode {
+        let v = value.trim();
+        if v.ends_with("-patch-verify") {
+            Mode::Verify
+        } else if v.ends_with("-patch") {
+            Mode::On
+        } else {
+            Mode::Off
+        }
+    }
+
+    /// From the switch, read once.
+    pub fn now() -> Mode {
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| Mode::of(&baremetal_core::switches::MEMORY_TABLE_FAST.value()))
+    }
+
+    /// The switch's value without its patch part: what the rest of the host reads it as.
+    pub fn base(value: &str) -> &str {
+        let v = value.trim();
+        v.strip_suffix("-patch-verify").or_else(|| v.strip_suffix("-patch")).unwrap_or(v)
+    }
+}
+
 /// What the patcher did so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -136,7 +171,33 @@ impl Patcher {
         b.runs.clear();
         b.runs.extend(by_page.runs().map(|(pool, runs)| (pool, runs.to_vec())));
         (b.epoch, b.full) = (pairs.epoch, pairs.full());
+        self.say();
         &self.kept[i].words
+    }
+
+    /// One line every 30 s with tables built: patched and whole.
+    fn say(&self) {
+        static LAST: std::sync::Mutex<Option<(std::time::Instant, Counts)>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let Some((at, before)) = *last else {
+            *last = Some((now, self.counts));
+            return;
+        };
+        if now.duration_since(at) < std::time::Duration::from_secs(30) {
+            return;
+        }
+        let c = self.counts;
+        tracing::info!(
+            patched = c.patched - before.patched,
+            whole = c.whole - before.whole,
+            walked = c.walked - before.walked,
+            regions = c.regions - before.regions,
+            differed = c.differed - before.differed,
+            whole_why = ?std::array::from_fn::<u64, 5, _>(|i| c.why[i] - before.why[i]),
+            "page tables over runs in the last 30 s: patched (regions walked again, of regions with a block) and built whole (BAREMETAL_MEMORY_TABLE_FAST=...-patch)"
+        );
+        *last = Some((now, c));
     }
 }
 
@@ -471,6 +532,14 @@ mod tests {
         let runs = vec![(1, vec![(0, 128 * MIB)])];
         let c = same(&[(a.clone(), runs.clone()), (b, runs.clone()), (a, runs)]);
         assert_eq!((c.patched, c.whole), (0, 3));
+    }
+
+    #[test]
+    fn the_switch_value_says_patch_and_keeps_the_rest() {
+        assert_eq!((Mode::of("runs-submission-patch"), Mode::base("runs-submission-patch")), (Mode::On, "runs-submission"));
+        assert_eq!((Mode::of("runs-patch-verify"), Mode::base("runs-patch-verify")), (Mode::Verify, "runs"));
+        assert_eq!((Mode::of("runs-verify"), Mode::base("runs-verify")), (Mode::Off, "runs-verify"));
+        assert_eq!((Mode::of("runs-submission"), Mode::base(" runs-submission ")), (Mode::Off, "runs-submission"));
     }
 
     #[test]

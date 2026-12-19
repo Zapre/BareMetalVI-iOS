@@ -401,6 +401,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     null_textures: RefCell<Option<null_textures::NullTextures<B::Texture>>>,
     /// `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately get no run (`runs_idle`).
     runs_idle: RefCell<super::runs_idle::RunsIdle>,
+    /// `BAREMETAL_MEMORY_TABLE_FAST=...-patch`: tables over runs patched from the last one built
+    /// (`table_patch`).
+    table_patch: RefCell<super::table_patch::Patcher>,
     /// `BAREMETAL_POOL_PAGES_KEEP=1`: runs are never dropped.
     keep_runs: bool,
     /// `BAREMETAL_POOL_PAGES_SHOW=mapped`: a page the GPU can reach has a view whether or not
@@ -1013,6 +1016,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             marked: RefCell::default(),
             idling: RefCell::default(),
             runs_idle: RefCell::new(super::runs_idle::RunsIdle::from_switch(regions.is_some())),
+            table_patch: RefCell::default(),
             regions,
             gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on()).rewriting(baremetal_core::switches::POOL_RELEASE_REWRITE.on())),
             page_view: RefCell::default(),
@@ -5531,18 +5535,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(table) = self.unchanged_runs_table(heap, &self.table_inputs(heap, view, keep_blocks), stamp) {
             return Ok(table);
         }
-        let words = {
+        // `-patch`: only the regions whose mappings or runs changed are walked again (`table_patch`); the words stay the
+        // patcher's, read from here on.
+        let mut patcher = self.table_patch.borrow_mut();
+        let whole: Vec<u32>;
+        let words: &[u32] = {
             let mut c = self.contract.borrow_mut();
             let runs = self.regions.as_ref().expect("views by page").borrow();
             let by_page = runs.by_page();
-            addr::build_regions_skipping(&view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at))
+            match super::table_patch::Mode::now() {
+                super::table_patch::Mode::Off => {
+                    whole = addr::build_regions_skipping(&view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
+                    &whole
+                }
+                mode => patcher.build(&view.for_gpu, &by_page, &mut c.pairs, heap.count as u32, keep_blocks, mode == super::table_patch::Mode::Verify),
+            }
         };
         if super::options::memory_uses() {
-            self.use_marks.borrow_mut().regions = super::use_marks::regions_of_blocks(&words);
+            self.use_marks.borrow_mut().regions = super::use_marks::regions_of_blocks(words);
         }
         // The same words keep the table, others reuse a retired buffer; the inputs are taken after the build, which
         // may have made pairs.
-        self.place_runs_table(heap, &words, stamp, Some(self.table_inputs(heap, view, keep_blocks)))
+        self.place_runs_table(heap, words, stamp, Some(self.table_inputs(heap, view, keep_blocks)))
     }
 
     /// For the memory trace: the pages of the pools the GPU can reach as the mapping list is

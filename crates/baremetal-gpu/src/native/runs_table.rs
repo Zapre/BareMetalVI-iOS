@@ -102,7 +102,8 @@ impl Runs {
     /// The switch's value: `runs` or `runs-verify`; any other value (the off-runs path's `1` and `verify` too)
     /// leaves tables over runs as before.
     pub(super) fn of(value: &str) -> Runs {
-        match value.trim() {
+        // A `-patch` or `-patch-verify` part is `table_patch`'s; the rest reads as before.
+        match crate::native::table_patch::Mode::base(value) {
             "runs" | "runs-submission" => Runs::On,
             "runs-verify" => Runs::Verify,
             _ => Runs::Off,
@@ -116,7 +117,7 @@ impl Runs {
 
     /// `runs-submission`: tables also stay within a submission (module docs).
     fn by_submission_of(value: &str) -> bool {
-        value.trim() == "runs-submission"
+        crate::native::table_patch::Mode::base(value) == "runs-submission"
     }
 
     fn by_submission() -> bool {
@@ -1045,6 +1046,11 @@ mod tests {
         assert_eq!(Runs::of("runs-submission"), Runs::On);
         assert!(Runs::by_submission_of(" runs-submission") && !Runs::by_submission_of("runs") && !Runs::by_submission_of("runs-verify"));
         assert_eq!(Runs::of(" runs-verify "), Runs::Verify);
+        // PR2's patch is a suffix (`table_patch`): the rest reads as before.
+        assert_eq!(Runs::of("runs-submission-patch"), Runs::On);
+        assert!(Runs::by_submission_of("runs-submission-patch") && Runs::by_submission_of("runs-submission-patch-verify"));
+        assert_eq!(Runs::of("runs-patch-verify"), Runs::On);
+        assert!(!Runs::by_submission_of("runs-patch"));
         for other in ["", "1", "verify", "off", "run"] {
             assert_eq!(Runs::of(other), Runs::Off, "{other:?}");
         }
