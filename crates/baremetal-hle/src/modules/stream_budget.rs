@@ -366,6 +366,10 @@ struct Seen {
     budget: u64,
     starved: bool,
     pool: u64,
+    /// The kernel holds one of the GPU's submissions (`baremetal_gpu::native::kernel_holds_submissions`):
+    /// the frame stands for it, not for streaming (launch 1797640295 stood at world entry with three for
+    /// 31 s, and relief raised the budget from 2048 to 3977 MiB). Asked only while the title refuses.
+    kernel_holds: bool,
 }
 
 /// What relief does after one look.
@@ -374,6 +378,9 @@ enum Relieve {
     Nothing,
     /// Raise the budget (said in one line).
     Raise { from: u64, to: u64 },
+    /// The frame stands while refused, but the kernel holds a GPU submission: not counted, and the stand
+    /// starts again from nothing once it lets go (said once a frame).
+    KernelHolds,
     /// The frame stands while refused, and the budget is the pool's size already (said once).
     NoRoom,
     /// Lower the budget toward the one it had, to the use (not said).
@@ -401,6 +408,8 @@ struct Relief {
     /// The budget before the first raise, while raised or lowering.
     base: Option<u64>,
     no_room_said: bool,
+    /// `Relieve::KernelHolds` was said at this frame.
+    kernel_said: bool,
     /// For the lines: raises so far, and the frame, seconds and peak use since the last.
     raises: u32,
     raised_frame: u64,
@@ -415,9 +424,22 @@ fn page_up(bytes: u64) -> u64 {
 impl Relief {
     /// One look, `step` seconds after the last.
     fn look(&mut self, s: Seen, step: u64, asked: ReliefAsked) -> Relieve {
+        let standing = s.frame != 0 && s.frame == self.frame && s.starved;
+        self.kernel_said &= s.frame == self.frame;
+        let done = self.weigh(s, step, asked);
+        if done == Relieve::Nothing && standing && s.kernel_holds && !self.kernel_said {
+            self.kernel_said = true;
+            return Relieve::KernelHolds;
+        }
+        done
+    }
+
+    fn weigh(&mut self, s: Seen, step: u64, asked: ReliefAsked) -> Relieve {
         let moved = s.frame != self.frame;
         self.frame = s.frame;
-        self.stood = if moved || !s.starved { 0 } else { self.stood + step };
+        // A stand while the kernel holds a GPU submission is not counted, and one counted before it starts
+        // again from nothing: only a stand of `asked.stand` seconds refused with the kernel letting go raises.
+        self.stood = if moved || !s.starved || s.kernel_holds { 0 } else { self.stood + step };
         self.since_raise += step;
         self.peak = self.peak.max(s.used);
         // Before the title's first frame nothing stands: its start is not watched.
@@ -511,7 +533,8 @@ pub(crate) fn start_relief() {
             else {
                 continue;
             };
-            let seen = Seen { frame, used, budget, starved, pool: pool as u64 };
+            let kernel_holds = starved && baremetal_gpu::native::kernel_holds_submissions();
+            let seen = Seen { frame, used, budget, starved, pool: pool as u64, kernel_holds };
             let set = |to: u64| {
                 // SAFETY: the known build's budget word, read whole by the title at each hand-out; one
                 // aligned store, never below the use (`Relief::look`).
@@ -532,6 +555,11 @@ pub(crate) fn start_relief() {
                         pool / (1 << 20)
                     );
                 }
+                Relieve::KernelHolds => tracing::info!(
+                    "streamed memory: relief: the title's frame stands at {frame} while it refuses streaming ({} of {} MiB in use), but the kernel holds a GPU submission: not counted as a refusal, budget unchanged (said once a frame)",
+                    used / MIB,
+                    budget / MIB
+                ),
                 Relieve::NoRoom => tracing::warn!(
                     "streamed memory: relief: the title's frame stands at {frame} while it refuses streaming, but its budget ({} MiB) leaves no room in its pool ({} MiB): a lift with a larger BAREMETAL_STREAM_POOL_MIB or a lower BAREMETAL_STREAM_BUDGET_MIB gives it some (said once)",
                     budget / MIB,
@@ -651,7 +679,39 @@ mod tests {
     const STAND: ReliefAsked = ReliefAsked { stand: 10, step: 512 * MIB };
 
     fn seen(frame: u64, used_mib: u64, budget: u64, starved: bool, pool_mib: u64) -> Seen {
-        Seen { frame, used: used_mib * MIB, budget, starved, pool: pool_mib * MIB }
+        Seen { frame, used: used_mib * MIB, budget, starved, pool: pool_mib * MIB, kernel_holds: false }
+    }
+
+    /// Refused while the kernel holds a GPU submission.
+    fn held(frame: u64, used_mib: u64, budget: u64, pool_mib: u64) -> Seen {
+        Seen { kernel_holds: true, ..seen(frame, used_mib, budget, true, pool_mib) }
+    }
+
+    #[test]
+    fn a_stand_while_the_kernel_holds_a_submission_is_not_counted_and_its_count_starts_again() {
+        let mut r = Relief::default();
+        let budget = 2048 * MIB;
+        let said = |looks: Vec<Relieve>| looks.into_iter().filter(|x| *x != Relieve::Nothing).collect::<Vec<_>>();
+        for frame in 1..30 {
+            assert_eq!(r.look(seen(frame, 2039, budget, true, 3977), 1, STAND), Relieve::Nothing);
+        }
+        // The frame stands refused at 2496 for 8 s, 2 short of a raise.
+        for _ in 0..9 {
+            assert_eq!(r.look(seen(2496, 2039, budget, true, 3977), 1, STAND), Relieve::Nothing);
+        }
+        // Launch 1797640295: then the kernel holds submissions for 31 s. Not a raise, said once.
+        assert_eq!(said((0..40).map(|_| r.look(held(2496, 2039, budget, 3977), 1, STAND)).collect()), [Relieve::KernelHolds]);
+        // It lets go and the frame still stands refused: a whole stand again, not the 2 s that were left.
+        for _ in 0..9 {
+            assert_eq!(r.look(seen(2496, 2039, budget, true, 3977), 1, STAND), Relieve::Nothing);
+        }
+        assert_eq!(r.look(seen(2496, 2039, budget, true, 3977), 1, STAND), Relieve::Raise { from: budget, to: 2560 * MIB });
+        // At the raised budget a kernel hold gives no further step, and is said again only at another frame.
+        let budget = 2560 * MIB;
+        assert_eq!(said((0..40).map(|_| r.look(held(2496, 2550, budget, 3977), 1, STAND)).collect()), Vec::<Relieve>::new());
+        r.look(seen(2497, 2550, budget, true, 3977), 1, STAND);
+        assert_eq!(said((0..20).map(|_| r.look(held(2497, 2550, budget, 3977), 1, STAND)).collect()), [Relieve::KernelHolds]);
+        assert_eq!(r.raises, 1);
     }
 
     #[test]
@@ -683,7 +743,7 @@ mod tests {
         assert_eq!(r.look(seen(2001, 2500, budget, false, 2560), 1, STAND), Relieve::Follow(2500 * MIB));
         budget = 2500 * MIB;
         let used = 2400 * MIB + 5;
-        let Relieve::Follow(to) = r.look(Seen { frame: 2002, used, budget, starved: false, pool: 2560 * MIB }, 1, STAND) else {
+        let Relieve::Follow(to) = r.look(Seen { frame: 2002, used, budget, starved: false, pool: 2560 * MIB, kernel_holds: false }, 1, STAND) else {
             panic!("not lowered");
         };
         assert!(to >= used && to % PAGE == 0 && to - used < PAGE);
