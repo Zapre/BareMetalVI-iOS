@@ -5322,13 +5322,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // right at the budget boundary.
             let low_water = limit * 9 / 10;
             let target_free = counted.saturating_sub(low_water).max(over);
-            let mut to_evict = choose_evictions(candidates, target_free);
+            let to_evict = choose_evictions(candidates, target_free);
             let freed_unshown: u64 = to_evict
                 .iter()
                 .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
                 .sum();
             // Then shown textures, as their mip tails (`shrink.rs`), and only past that, as the
-            // last resort, shown textures whole with their entries cleared.
+            // last resort, idle shown textures as their last levels: no entry is cleared.
             let shrunk_before = (freed_unshown < target_free && !cold_heap.is_empty()).then(|| self.shrunk.clone());
             let shrunk = if freed_unshown < target_free {
                 self.shrink_to(shrinkable, target_free - freed_unshown)
@@ -5342,12 +5342,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 cold_heap.retain(|&(key, _, _)| {
                     self.textures.contains_key(&key) && (!self.shrunk.contains(&key) || before.contains(&key))
                 });
-                let last = choose_evictions(cold_heap, target_free - freed);
-                let bytes: u64 = last.iter().filter_map(|k| self.textures.get(k).map(|t| t.host_bytes)).sum();
-                if !last.is_empty() {
-                    self.note_cleared(last.len() as u64, bytes, target_free - freed);
-                }
-                to_evict.extend(last);
+                // Shrunk to their last levels: their entries keep showing them (`shrink.rs`).
+                self.shrink_deep_to(cold_heap, target_free - freed);
             }
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");

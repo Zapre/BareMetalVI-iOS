@@ -78,24 +78,65 @@ fn over_budget_a_shown_texture_becomes_its_mip_tail_not_a_cleared_entry() {
     assert!(t.unloaded.contains(&1));
 }
 
-/// A texture a draw named lately, or one that is its tail already, is not shrunk; with nothing
-/// left to shrink and `BAREMETAL_COLD_HEAP_EVICT=1`, the last resort gives an idle one up whole.
+/// The last resort (`BAREMETAL_COLD_HEAP_EVICT=1`) clears no entry: an idle shown texture that is
+/// its tail already is made again as its last levels (4 texels a side), its entry still showing it;
+/// one of a single level, which has nothing to leave off, stays whole. A texture a draw the scan saw
+/// read lately is neither shrunk nor touched by the last resort.
 #[test]
-fn only_the_last_resort_clears_an_entry_and_only_with_cold_eviction() {
+fn the_last_resort_shrinks_a_shown_texture_to_its_last_levels_and_never_clears_its_entry() {
     let (mut t, _mem) = shown_texture(64, 1);
+    t.cold_heap_evict = true;
+    t.set_texture_budget(1);
+    t.budget.serial = 400;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert!(t.textures.contains_key(&1), "one level: nothing to leave off, kept whole");
+    assert!(!t.host.is_evicted(1), "never given up");
+    assert!(!t.shrunk.contains(&1));
+
+    // 256 texels a side is its tail already: only the last resort leaves levels off.
+    let (mut t, _mem) = shown_texture(256, 9);
+    let whole = t.textures[&1].host_bytes;
     t.set_texture_budget(1);
     t.budget.serial = 200;
     t.budget.next_check = 0;
     t.keep_to_budget();
-    assert!(t.textures.contains_key(&1), "too small to shrink, and no cold eviction: kept");
-    assert!(!t.shrunk.contains(&1));
-
+    assert_eq!(t.textures[&1].dropped, 0, "a tail already, and no cold eviction: kept as it is");
     t.cold_heap_evict = true;
     t.budget.serial = 400;
     t.budget.next_check = 0;
     t.keep_to_budget();
-    assert!(!t.textures.contains_key(&1), "the last resort");
-    assert!(t.host.is_evicted(1));
+    assert!(t.textures.contains_key(&1), "the last resort keeps it");
+    assert!(!t.host.is_evicted(1), "its entry is not cleared");
+    assert!(t.host.texture_in_use(1), "the entry still shows it");
+    assert!(t.shrunk.contains(&1));
+    assert_eq!(t.textures[&1].dropped, 6, "256 texels a side down to 4");
+    assert!(t.textures[&1].host_bytes * 1000 < whole, "about what giving it up frees");
+    let registered = t.host.texture_at(1).expect("still a texture for its views");
+    assert!(std::rc::Rc::ptr_eq(&registered, &t.textures[&1].texture), "the last levels are what views of it get");
+    assert!(t.unloaded.contains(&1), "filled from title memory at the next sync");
+
+    // Named again: whole.
+    t.unloaded.clear();
+    let named: FastSet<usize> = [1].into_iter().collect();
+    t.realize_names(&named);
+    assert!(!t.shrunk.contains(&1));
+    assert_eq!(t.textures[&1].dropped, 0);
+    assert_eq!(t.textures[&1].host_bytes, whole);
+
+    // A tail made at an earlier check goes down to its last levels at a later one.
+    let (mut t, _mem) = shown_texture(1024, 11);
+    t.set_texture_budget(1);
+    t.budget.serial = 200;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert_eq!(t.textures[&1].dropped, 2, "1024 down to its 256 tail first");
+    t.cold_heap_evict = true;
+    t.budget.serial = 400;
+    t.budget.next_check = 0;
+    t.keep_to_budget();
+    assert_eq!(t.textures[&1].dropped, 8, "then 1024 down to 4");
+    assert!(!t.host.is_evicted(1));
 
     // A texture read by a draw the scan saw is neither shrunk nor given up meanwhile.
     let (mut t, _mem) = shown_texture(1024, 11);

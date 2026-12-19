@@ -12,10 +12,14 @@
 //! Now, past the copies nothing shows, the least recently named textures that entries show are
 //! made again as their mip tail ([`TAIL_SIDE`] texels a side at most, filled from title memory):
 //! their entries show a texture, blurry, not nothing. One is made whole again when a draw the scan
-//! sees or a submission's tables name it, or when the budget has room again. Giving up a shown
-//! texture whole and clearing its entries is left as the last resort, still under
-//! `BAREMETAL_COLD_HEAP_EVICT=1`, and logged; where a wired ceiling is set (a phone), only while
-//! wired memory is past it. On a phone the budget also comes down by what the system's wired
+//! sees or a submission's tables name it, or when the budget has room again. The last resort,
+//! still under `BAREMETAL_COLD_HEAP_EVICT=1` and logged, and where a wired ceiling is set (a phone)
+//! only while wired memory is past it, makes idle shown textures again as their last levels
+//! ([`DEEP_SIDE`] texels a side at most): about what giving them up frees, but their entries
+//! still show a texture, of about the right colour. Entries are never cleared: in the run that got
+//! into the world (0337, wired past the ceiling), giving shown textures up cleared about 34,000
+//! entries, and surfaces, foliage, fences and decals drew black or not at all. A texture of one
+//! level, which no level can be left off, stays whole. On a phone the budget also comes down by what the system's wired
 //! memory is past `BAREMETAL_TEXTURE_WIRED_CEILING_MB`: what the GPU holds is wired, and the system
 //! ends the app when it runs short, whatever the app's own figures say.
 //!
@@ -41,14 +45,28 @@ pub(super) const WIRED_FLOOR: u64 = 64 << 20;
 /// Shrunk textures made whole again at one check while the budget has room.
 const RESTORE_PER_CHECK: usize = 8;
 
+/// The largest side of what the last resort leaves of a shown texture: one block of a compressed
+/// format.
+pub(super) const DEEP_SIDE: u32 = 4;
+
 /// Of a texture of `mips` levels whose largest side is `side`, the top levels to leave off so its
-/// largest side is at most [`TAIL_SIDE`]; one level is always kept.
-pub(super) fn tail_levels(mips: usize, side: u32) -> usize {
+/// largest side is at most `most`; one level is always kept.
+fn levels_off(mips: usize, side: u32, most: u32) -> usize {
     let mut n = 0;
-    while n + 1 < mips && (side >> n) > TAIL_SIDE {
+    while n + 1 < mips && (side >> n) > most {
         n += 1;
     }
     n
+}
+
+/// [`levels_off`] down to [`TAIL_SIDE`]: a shrunk texture's.
+pub(super) fn tail_levels(mips: usize, side: u32) -> usize {
+    levels_off(mips, side, TAIL_SIDE)
+}
+
+/// [`levels_off`] down to [`DEEP_SIDE`]: what the last resort leaves.
+pub(super) fn deep_levels(mips: usize, side: u32) -> usize {
+    levels_off(mips, side, DEEP_SIDE)
 }
 
 /// The budget a check keeps to: `limit` (0: none), less what wired memory is past its ceiling
@@ -72,9 +90,9 @@ pub(super) fn wired_ceiling(var: Option<&str>, phone: bool) -> u64 {
     }
 }
 
-/// Whether the last resort may clear entries: where a wired ceiling is set, only while wired
-/// memory is past it (with room, a material made blank costs more than the memory it frees);
-/// where none is, as the switch says.
+/// Whether the last resort may act (its deep shrinks): where a wired ceiling is set, only while
+/// wired memory is past it (with room, a material made blurry costs more than the memory it
+/// frees); where none is, as the switch says.
 pub(super) fn clear_allowed(watched: bool, excess: u64) -> bool {
     !watched || excess > 0
 }
@@ -136,8 +154,8 @@ pub(super) fn far_over(limit: u64, counted: u64, percent: u64) -> bool {
 }
 
 /// What the budget did with shown textures since the last line: shrunk (count, bytes freed),
-/// made whole again, given up whole with their entries cleared (count, bytes), and the checks
-/// made far over the budget (`BAREMETAL_TEXTURE_SHRINK_FAR_OVER`).
+/// made whole again, shrunk to their last levels by the last resort (count, bytes freed), and the
+/// checks made far over the budget (`BAREMETAL_TEXTURE_SHRINK_FAR_OVER`).
 static SHRINK_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
@@ -208,7 +226,31 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Makes texture `key` again as its mip tail. The bytes it frees (0: not made).
     pub(super) fn shrink(&mut self, key: usize) -> u64 {
         let Some(t) = self.textures.get(&key) else { return 0 };
-        let (floor, levels) = (t.info.dropped_levels(), tail_levels(t.info.layout.mips.len(), t.info.width.max(t.info.height)));
+        let levels = tail_levels(t.info.layout.mips.len(), t.info.width.max(t.info.height));
+        let freed = self.shrink_by(key, levels);
+        if freed != 0 {
+            SHRINK_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SHRINK_TRACE[1].fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
+        }
+        freed
+    }
+
+    /// The last resort for texture `key`, which a heap entry shows: made again as its last levels
+    /// ([`DEEP_SIDE`] texels a side at most), its entries still showing it. Not one a GPU copy
+    /// needs whole, nor one that has nothing more to leave off. The bytes it frees (0: not made).
+    pub(super) fn shrink_deep(&mut self, key: usize) -> u64 {
+        let Some(t) = self.textures.get(&key) else { return 0 };
+        let levels = deep_levels(t.info.layout.mips.len(), t.info.width.max(t.info.height));
+        if self.full.contains(&key) || levels <= t.dropped {
+            return 0;
+        }
+        self.shrink_by(key, levels)
+    }
+
+    /// Texture `key` made again without its top `levels` levels. The bytes it frees (0: not made).
+    fn shrink_by(&mut self, key: usize, levels: usize) -> u64 {
+        let Some(t) = self.textures.get(&key) else { return 0 };
+        let floor = t.info.dropped_levels();
         let Some(desc) = t.info.host_desc_without(levels) else { return 0 };
         let Some((old, new)) = self.replace_levels(key, levels, &desc, floor) else { return 0 };
         // Not one whose missing levels come back when their pages are mapped: it is smaller on
@@ -216,10 +258,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.trimmed.remove(&key);
         self.trimmed_queue.retain(|&k| k != key);
         self.shrunk.insert(key);
-        let freed = old.saturating_sub(new);
-        SHRINK_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        SHRINK_TRACE[1].fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
-        freed
+        old.saturating_sub(new)
     }
 
     /// Makes a shrunk texture whole again (with the levels its pages hold): a draw the scan saw or
@@ -258,22 +297,40 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         freed
     }
 
-    /// The last resort: shown textures given up whole, their entries cleared (`cold_heap`).
-    pub(super) fn note_cleared(&self, copies: u64, bytes: u64, short: u64) {
+    /// The last resort (`cold_heap`: idle textures heap entries show): the least recently named are
+    /// shrunk to their last levels ([`Self::shrink_deep`]) until `want` bytes are freed, and logged.
+    /// No entry is cleared. The bytes freed.
+    pub(super) fn shrink_deep_to(&mut self, mut candidates: Vec<(usize, u64, u64)>, want: u64) -> u64 {
+        candidates.sort_by_key(|&(key, _, used)| (used, key));
+        let (mut freed, mut copies) = (0, 0);
+        for (key, _, _) in candidates {
+            if freed >= want {
+                break;
+            }
+            let bytes = self.shrink_deep(key);
+            if bytes != 0 {
+                freed += bytes;
+                copies += 1;
+            }
+        }
+        if copies == 0 {
+            return 0;
+        }
         SHRINK_TRACE[3].fetch_add(copies, std::sync::atomic::Ordering::Relaxed);
-        SHRINK_TRACE[4].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        SHRINK_TRACE[4].fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 16 || n.is_power_of_two() {
             tracing::warn!(
                 times = n,
                 copies,
-                mib = bytes >> 20,
-                short_mib = short >> 20,
+                mib = freed >> 20,
+                short_mib = want.saturating_sub(freed) >> 20,
                 live_mib = self.budget.live >> 20,
-                "texture budget: shrinking to mip tails freed too little; gave up textures heap entries show and cleared their entries (BAREMETAL_COLD_HEAP_EVICT): a shader that reads one through an index the host did not see samples nothing until it is named again"
+                "texture budget: shrinking to mip tails freed too little; made idle textures heap entries show again as their last levels, at most 4 texels a side (BAREMETAL_COLD_HEAP_EVICT): their entries still show them, nothing is cleared"
             );
         }
+        freed
     }
 
     /// While the budget has room (a quarter of it free after the restore), makes up to
@@ -311,13 +368,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             shrunk = take(0),
             freed_mib = take(1) >> 20,
             restored = take(2),
-            cleared = take(3),
-            cleared_mib = take(4) >> 20,
+            deep = take(3),
+            deep_mib = take(4) >> 20,
             far_checks = take(5),
             shrunk_now = self.shrunk.len(),
             live_mib = self.budget.live >> 20,
             limit_mib = self.budget_limit() >> 20,
-            "texture budget: shown textures made again as their mip tails, made whole again, and given up with their entries cleared, in the last ten seconds"
+            "texture budget: shown textures made again as their mip tails, made whole again, and made again as their last levels by the last resort (deep), in the last ten seconds"
         );
     }
 }
@@ -336,6 +393,15 @@ mod tests {
         assert_eq!(tail_levels(9, 256), 0, "already a tail");
         assert_eq!(tail_levels(1, 4096), 0, "one level: nothing to leave off");
         assert_eq!(tail_levels(3, 4096), 2, "the last level stays");
+    }
+
+    #[test]
+    fn the_last_resort_leaves_at_most_4_texels_a_side_and_keeps_one_level() {
+        assert_eq!(deep_levels(11, 1024), 8, "1024 -> 4");
+        assert_eq!(deep_levels(9, 256), 6, "a tail already: 256 -> 4");
+        assert_eq!(deep_levels(3, 4096), 2, "the last level stays, whatever its size");
+        assert_eq!(deep_levels(1, 64), 0, "one level: nothing to leave off");
+        assert_eq!(deep_levels(4, 6), 1, "6 -> 3");
     }
 
     #[test]
@@ -359,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn entries_are_cleared_only_past_a_set_wired_ceiling() {
+    fn the_last_resort_acts_only_past_a_set_wired_ceiling() {
         assert!(!clear_allowed(true, 0), "a phone with room: never");
         assert!(clear_allowed(true, 300 * MIB), "a phone past its ceiling: the last resort");
         assert!(clear_allowed(false, 0), "no ceiling (a Mac): as the switch says");
