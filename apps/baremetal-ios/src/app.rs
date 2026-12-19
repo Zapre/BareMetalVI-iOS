@@ -5,8 +5,9 @@
 //! `Info.plist` names `BMSceneDelegate` in its scene manifest.
 
 use std::ffi::{c_char, c_int};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
+use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
@@ -856,6 +857,65 @@ extern "C-unwind" fn scene_did_enter_background(_this: &AnyObject, _cmd: Sel, _s
     logln!("scene background");
     if BOOTED.load(Ordering::SeqCst) {
         baremetal_hle::launch::set_background(true);
+        save_archives_in_background();
+    }
+}
+
+/// The background task covering a pipeline-archive save (0 is `UIBackgroundTaskInvalid`).
+/// Whoever swaps it to 0 ends it: the save thread when done, or iOS's expiration handler first.
+static ARCHIVE_TASK: AtomicUsize = AtomicUsize::new(0);
+/// A save is running: going to the background again meanwhile starts no second one.
+static ARCHIVE_SAVING: AtomicBool = AtomicBool::new(false);
+
+fn end_archive_task() {
+    let task = ARCHIVE_TASK.swap(0, Ordering::SeqCst);
+    if task != 0 {
+        // SAFETY: `endBackgroundTask:` may be called from any thread, with an identifier that
+        // `beginBackgroundTaskWithName:expirationHandler:` returned and that is ended once.
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+            let _: () = msg_send![app, endBackgroundTask: task];
+        }
+    }
+}
+
+/// Swiping the app away in the app switcher kills it while it is suspended, with no exit path, so
+/// the pipelines learned since the last archive write would be lost: this writes them as the app
+/// goes to the background, on a thread of its own (the main thread is not held), under a
+/// background task so that iOS lets it finish before suspending the app. On the main thread.
+fn save_archives_in_background() {
+    if ARCHIVE_SAVING.swap(true, Ordering::SeqCst) {
+        logln!("pipeline archives: a save is still running, none started");
+        return;
+    }
+    let expired = RcBlock::new(|| {
+        logln!("pipeline archives: iOS ended the background time before the save was done");
+        end_archive_task();
+    });
+    // SAFETY: on the main thread (a scene delegate callback); UIKit copies the block. The
+    // expiration handler runs on the main thread too, so not before the store below.
+    let task: usize = unsafe {
+        let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+        msg_send![app, beginBackgroundTaskWithName: &*ns("pipeline archives"), expirationHandler: &*expired]
+    };
+    if task == 0 {
+        logln!("pipeline archives: iOS gave no background time; saving anyway");
+    }
+    ARCHIVE_TASK.store(task, Ordering::SeqCst);
+    let spawned = std::thread::Builder::new().name("archive save".into()).spawn(|| {
+        let started = std::time::Instant::now();
+        let left = baremetal_gpu::save_pipeline_archives(std::time::Duration::from_secs(4));
+        logln!(
+            "pipeline archives: saved on going to the background in {} ms, {left} still queued",
+            started.elapsed().as_millis()
+        );
+        end_archive_task();
+        ARCHIVE_SAVING.store(false, Ordering::SeqCst);
+    });
+    if let Err(e) = spawned {
+        logln!("pipeline archives: no thread for the save: {e}");
+        end_archive_task();
+        ARCHIVE_SAVING.store(false, Ordering::SeqCst);
     }
 }
 
