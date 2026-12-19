@@ -10,7 +10,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use baremetal_platform::sync::{wait_on_address, wake_all, wake_one};
@@ -37,11 +37,36 @@ pub(super) fn multi_waiters() -> u32 {
     MULTI_WAITERS.load(Ordering::SeqCst)
 }
 
+/// For the thread-load line, while it is on ([`count_multi_wakes`]): signals; those made while threads waited on
+/// several objects; the waiters they woke; and the looks of a woken waiter that took nothing (woken by another
+/// object's signal: every signal wakes every such waiter, where Windows wakes only that object's).
+static MULTI_WAKES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTING: AtomicBool = AtomicBool::new(false);
+
+/// Multi-object wakes are counted from now on (the thread-load line takes them).
+pub(crate) fn count_multi_wakes() {
+    COUNTING.store(true, Ordering::Relaxed);
+}
+
+/// The counts of [`MULTI_WAKES`] since the last call: signals, signals with multi-object waiters, waiters woken,
+/// looks that took nothing.
+pub(crate) fn take_multi_wakes() -> [u64; 4] {
+    MULTI_WAKES.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
 /// Something a wait could be waiting for was signalled.
 pub(super) fn signalled() {
     // SeqCst on both sides: a waiter that registers after this load reads the new epoch.
     EPOCH.fetch_add(1, Ordering::SeqCst);
-    if MULTI_WAITERS.load(Ordering::SeqCst) != 0 {
+    let waiters = MULTI_WAITERS.load(Ordering::SeqCst);
+    if COUNTING.load(Ordering::Relaxed) {
+        MULTI_WAKES[0].fetch_add(1, Ordering::Relaxed);
+        if waiters != 0 {
+            MULTI_WAKES[1].fetch_add(1, Ordering::Relaxed);
+            MULTI_WAKES[2].fetch_add(u64::from(waiters), Ordering::Relaxed);
+        }
+    }
+    if waiters != 0 {
         wake_all(&EPOCH);
     }
 }
@@ -57,6 +82,7 @@ pub(super) fn wait_multiple(objects: &[Waitable], all: bool, timeout: Option<Dur
 
 fn wait_registered(objects: &[Waitable], all: bool, timeout: Option<Duration>) -> u32 {
     let deadline = timeout.map(|t| Instant::now() + t);
+    let mut woken = false;
     loop {
         let mut seen = EPOCH.load(Ordering::SeqCst);
         if all {
@@ -91,7 +117,12 @@ fn wait_registered(objects: &[Waitable], all: bool, timeout: Option<Duration>) -
                 _ => return WAIT_TIMEOUT,
             },
         };
+        // Woken, looked, nothing to take: the wake was another object's.
+        if woken && COUNTING.load(Ordering::Relaxed) {
+            MULTI_WAKES[3].fetch_add(1, Ordering::Relaxed);
+        }
         wait_on_address(&EPOCH, seen, left);
+        woken = true;
     }
 }
 

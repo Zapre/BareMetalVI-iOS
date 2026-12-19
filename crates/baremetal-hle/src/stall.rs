@@ -492,6 +492,17 @@ fn host_thread_frames(name: &str, state: &str) -> usize {
     }
 }
 
+/// The multi-object wake line, beside the load line: over `every` seconds, how many waiters each signal woke while
+/// threads waited on several objects, and how many of those wakes found nothing to take.
+fn multi_wakes_line([signals, with_waiters, woken, took_nothing]: [u64; 4], every: u64) -> String {
+    let per = |n: u64, d: u64| if d == 0 { 0.0 } else { n as f64 / d as f64 };
+    format!(
+        "multi-waits in {every} s: {signals} signals, {with_waiters} while threads waited on several objects, waking {woken} ({:.1} a signal); {took_nothing} wakes found nothing to take ({:.0}%)",
+        per(woken, with_waiters),
+        100.0 * per(took_nothing, woken),
+    )
+}
+
 /// Most threads the load line names.
 const LOAD_THREADS: usize = 10;
 /// Threads below this share of a core are left out of the load line.
@@ -549,6 +560,7 @@ fn start_load_line() {
     let Some(every) = load_every(raw.as_deref(), cfg!(target_os = "ios")) else {
         return;
     };
+    crate::host_posix::count_multi_wakes();
     let spawned = std::thread::Builder::new().name("thread-load".into()).spawn(move || {
         crate::thread_class::bookkeeping();
         loop {
@@ -572,6 +584,7 @@ fn start_load_line() {
                 })
                 .collect();
             tracing::info!("{}", load_line(loads, seen.len()));
+            tracing::info!("{}", multi_wakes_line(crate::host_posix::take_multi_wakes(), every));
         }
     });
     if let Err(e) = spawned {
@@ -1225,6 +1238,14 @@ mod load_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_multi_wait_line_says_wakes_per_signal_and_the_share_that_took_nothing() {
+        let line = multi_wakes_line([10, 4, 12, 6], 30);
+        assert!(line.contains("in 30 s: 10 signals, 4 while"), "{line}");
+        assert!(line.contains("waking 12 (3.0 a signal); 6 wakes found nothing to take (50%)"), "{line}");
+        assert!(multi_wakes_line([3, 0, 0, 0], 30).contains("waking 0 (0.0 a signal); 0 wakes found nothing to take (0%)"));
+    }
 
     #[test]
     fn the_gpu_threads_and_threads_the_kernel_holds_get_the_deep_stack() {

@@ -33,6 +33,7 @@ mod mf;
 mod mixer;
 mod unwinding;
 mod sync;
+pub(crate) use sync::{count_multi_wakes, take_multi_wakes};
 mod system;
 pub(crate) mod ucrt;
 mod winhttp;
@@ -2049,5 +2050,40 @@ mod memory_tests {
         assert_eq!(CloseHandle(auto_ev), 1);
         assert_eq!(CloseHandle(other_ev), 1);
         assert_eq!(CloseHandle(never_ev), 1);
+    }
+
+    /// The thread-load line's multi-wait counts: setting an event nobody waits on still wakes a thread waiting on two
+    /// others, which looks, takes nothing and sleeps again; the one it waits on then ends its wait. Other tests may
+    /// signal meanwhile, so the counts are at least these.
+    #[test]
+    fn a_signal_wakes_every_multi_waiter_and_the_counts_say_so() {
+        sync::count_multi_wakes();
+        let (a, b, c) = (
+            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+        );
+        let (a_raw, b_raw) = (a as usize, b as usize);
+        let before = sync::multi_waiters();
+        let waiter = std::thread::spawn(move || {
+            let pair = [a_raw as *mut c_void, b_raw as *mut c_void];
+            WaitForMultipleObjects(2, pair.as_ptr(), 0, 5000)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while sync::multi_waiters() <= before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = sync::take_multi_wakes();
+        assert_eq!(SetEvent(c), 1);
+        std::thread::sleep(Duration::from_millis(50));
+        let [signals, with_waiters, woken, took_nothing] = sync::take_multi_wakes();
+        assert!(signals >= 1 && with_waiters >= 1 && woken >= 1, "{signals} {with_waiters} {woken}");
+        assert!(took_nothing >= 1, "the waiter woke for c and took nothing");
+        assert_eq!(SetEvent(a), 1);
+        assert_eq!(waiter.join().unwrap(), WAIT_OBJECT_0);
+        for h in [a, b, c] {
+            assert_eq!(CloseHandle(h), 1);
+        }
     }
 }
