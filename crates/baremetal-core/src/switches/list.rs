@@ -367,7 +367,7 @@ super::switches! {
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MEMORY_TABLE_FAST: Enum = "off", Gpu, Experimental, Value,
-        "1 builds page tables per mapping run without per-page lookups. verify compares legacy (#1, expires 2026-12-17)";
+        "1/verify: off-runs page tables per mapping run; runs/runs-verify: tables over runs kept if equal or in a retired buffer";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,

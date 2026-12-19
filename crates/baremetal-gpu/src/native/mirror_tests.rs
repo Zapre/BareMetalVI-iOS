@@ -23,7 +23,7 @@ pub(in crate::native) struct Recording {
     spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
     /// all work has finished.
-    work: Cell<Option<(u64, u64)>>,
+    pub(in crate::native) work: Cell<Option<(u64, u64)>>,
     reclaims: Cell<u64>,
     flush_calls: Cell<u64>,
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.

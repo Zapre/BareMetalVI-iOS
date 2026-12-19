@@ -274,6 +274,8 @@ mod note_written;
 mod null_textures;
 #[path = "quick_run.rs"]
 mod quick_run;
+#[path = "runs_table.rs"]
+mod runs_table;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "submission.rs"]
@@ -5526,10 +5528,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if super::options::memory_uses() {
             self.use_marks.borrow_mut().regions = super::use_marks::regions_of_blocks(&words);
         }
-        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
-        table.write(&words);
-        *heap.table.borrow_mut() = Some((stamp, table.clone()));
-        Ok(table)
+        // `BAREMETAL_MEMORY_TABLE_FAST=runs`: the same words keep the table, others reuse a retired buffer.
+        self.place_runs_table(heap, &words, stamp)
     }
 
     /// For the memory trace: the pages of the pools the GPU can reach as the mapping list is

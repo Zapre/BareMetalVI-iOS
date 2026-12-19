@@ -217,7 +217,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_LIST_LOCAL` | bool | on | unless 0 | kill switch | 0 restores list recording under the title lock instead of the list-local path |
 | `BAREMETAL_LOAD_BEFORE_WRITE` | bool | on | number | kill switch | A GPU-writable texture made after a submission's sync takes its first upload before that submission's work |
 | `BAREMETAL_MAGENTA` | bool | off | set | diagnostic | Fills new render targets with magenta, so a target never drawn into stays magenta |
-| `BAREMETAL_MEMORY_TABLE_FAST` | enum | off | value | experimental | 1 builds page tables per mapping run without per-page lookups. verify compares legacy (#1, expires 2026-12-17) |
+| `BAREMETAL_MEMORY_TABLE_FAST` | enum | off | value | experimental | 1/verify: off-runs page tables per mapping run; runs/runs-verify: tables over runs kept if equal or in a retired buffer |
 | `BAREMETAL_MESH_FIT` | bool | on | unless 0 | kill switch | 0 leaves an over-limit linked mesh program as linked, so it is refused as before |
 | `BAREMETAL_MESH_OVER_LIMIT` | bool | off | only 1 | diagnostic | 1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion |
 | `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | int | unset | value | experimental | MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none |
