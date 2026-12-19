@@ -58,6 +58,7 @@ pub const OUT_OF_LOCAL_STORAGE: HRESULT = 0x8083_0003_u32 as i32;
 pub const UPDATE_TOO_BIG: HRESULT = 0x8083_0005_u32 as i32;
 pub const QUOTA_EXCEEDED: HRESULT = 0x8083_0006_u32 as i32;
 pub const BUFFER_TOO_SMALL: HRESULT = 0x8083_0007_u32 as i32;
+const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as i32;
 pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
 
 /// Per user and title, as documented.
@@ -468,6 +469,8 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        #[cfg(test)]
+        tests::COMMITTED_ON.with(|t| t.set(t.get() + 1));
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -959,9 +962,59 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// Commits the update on the saves thread and completes the call when it is
+/// committed. Each blob is written and synced (`F_FULLFSYNC` on Apple, tens
+/// of milliseconds each), which held the title's thread through a whole save.
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let done = commit_later(Update {
+        name: update.name.clone(),
+        dir: update.dir.clone(),
+        display: update.display.clone(),
+        changes: update.changes.clone(),
+    });
+    xasync::pending_with(block, (&raw const SUBMIT).cast(), move || match done.recv() {
+        Ok(hr) if hr >= 0 => Ok(Vec::new()),
+        Ok(hr) => Err(hr),
+        Err(_) => Err(E_UNEXPECTED),
+    })
+}
+
+/// Updates the saves thread commits, oldest first: one after another in the
+/// order the title submitted them, as one container's versions must be.
+static SAVE_QUEUE: (Mutex<std::collections::VecDeque<(Update, std::sync::mpsc::Sender<HRESULT>)>>, std::sync::Condvar) =
+    (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
+
+/// Queues `update` for the saves thread, started on first use; the result
+/// comes on the receiver. Without the thread it is committed here.
+fn commit_later(update: Update) -> std::sync::mpsc::Receiver<HRESULT> {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("baremetal saves".into())
+            .spawn(|| {
+                loop {
+                    let queue = SAVE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut queue = SAVE_QUEUE.1.wait_while(queue, |q| q.is_empty()).unwrap_or_else(|e| e.into_inner());
+                    let Some((update, done)) = queue.pop_front() else {
+                        continue;
+                    };
+                    drop(queue);
+                    let _ = done.send(update.submit());
+                }
+            })
+            .is_ok()
+    });
+    if started {
+        SAVE_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back((update, tx));
+        SAVE_QUEUE.1.notify_one();
+    } else {
+        let _ = tx.send(update.submit());
+    }
+    rx
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1005,6 +1058,51 @@ static VTABLE: Methods<30> = Methods([
 mod tests {
     use std::io::BufRead;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    thread_local! {
+        /// Updates committed on this thread.
+        pub(super) static COMMITTED_ON: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// An update submitted is committed on the saves thread, not the
+    /// title's, and two submitted at once land in the order they came.
+    #[test]
+    fn submits_commit_in_order_off_the_title_thread() {
+        let this: This = &OBJECT;
+        let saves = tempfile::tempdir().unwrap();
+        let provider = give(Provider::open(saves.path(), Some("scid")).unwrap());
+        let mut container = std::ptr::null_mut();
+        type Create = extern "system" fn(This, *const Provider, *const c_char, *mut *mut Container) -> HRESULT;
+        assert_eq!(method::<Create>(&OBJECT, 0x80)(this, provider, c"Slot_2".as_ptr(), &mut container), S_OK);
+        type Update_ = extern "system" fn(This, *const Container, *const c_char, *mut *mut Update) -> HRESULT;
+        type Write = extern "system" fn(This, *mut Update, *const c_char, *const u8, usize) -> HRESULT;
+        type Submit = extern "system" fn(This, *const Update, *mut AsyncBlock) -> HRESULT;
+        let mut blocks = [block(), block(), block()];
+        let mut updates = Vec::new();
+        for (i, b) in blocks.iter_mut().enumerate() {
+            let mut update = std::ptr::null_mut();
+            assert_eq!(method::<Update_>(&OBJECT, 0xb8)(this, container, c"Save".as_ptr(), &mut update), S_OK);
+            let data = vec![i as u8; 64 << 10];
+            assert_eq!(method::<Write>(&OBJECT, 0xc8)(this, update, c"world".as_ptr(), data.as_ptr(), data.len()), S_OK);
+            assert_eq!(method::<Submit>(&OBJECT, 0xe0)(this, update, b), S_OK);
+            updates.push(update);
+        }
+        for b in &mut blocks {
+            assert_eq!(xasync::XAsyncGetStatus(b, true), S_OK);
+        }
+        assert_eq!(COMMITTED_ON.with(std::cell::Cell::get), 0, "committed on the title's thread");
+        // SAFETY: a container we made, still open.
+        let dir = &unsafe { &*container }.dir;
+        let version = current(dir).unwrap().unwrap();
+        let world = version.blobs.iter().position(|n| n == "world").unwrap();
+        let data = std::fs::read(version.blob(world)).unwrap();
+        assert!(data.iter().all(|&b| b == 2), "the last update submitted is not the one kept");
+        for update in updates {
+            close_update(this, update);
+        }
+        close_container(this, container);
+        close_provider(this, provider);
+    }
 
     use super::*;
     use crate::modules::xgameruntime::method;
