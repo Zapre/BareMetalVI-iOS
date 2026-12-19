@@ -416,8 +416,17 @@ fn miss_source() -> Option<Arc<dyn MissSource>> {
     MISS_SOURCE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The list every miss is appended to, and whether a host named it ([`set_miss_list`]).
-static MISS_LIST: Mutex<Option<(std::path::PathBuf, bool)>> = Mutex::new(None);
+/// The list every miss is appended to (a host can name it, [`set_miss_list`]): its file, and the file opened for
+/// appending, with the lines not yet written to it. Lines go through that buffer, written once a second by a
+/// thread of its own ([`flush_miss_list`]): world entry lists thousands of reads, one per distinct read, from the
+/// DirectStorage workers, and each line used to open, write and close the file with the list locked. A kill loses
+/// at most the last second's lines.
+struct MissList {
+    path: std::path::PathBuf,
+    out: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+static MISS_LIST: Mutex<Option<MissList>> = Mutex::new(None);
 
 /// Names the file every miss is appended to. Unset, it is `gpk-misses.txt` in the pack folder
 /// (`BAREMETAL_GPK_DIR`). One line per read that reached a range its pack does not hold:
@@ -426,19 +435,20 @@ static MISS_LIST: Mutex<Option<(std::path::PathBuf, bool)>> = Mutex::new(None);
 /// `tools/bootpack.py` takes the file as one more trace). Outcomes: `fetched`, `kept` (answered from the overlay
 /// alone), `failed` (the source did), `absent` (no source). A read is listed once a run per outcome.
 pub fn set_miss_list(path: std::path::PathBuf) {
-    *MISS_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, true));
+    // (the list it replaces writes its last lines as it goes)
+    *MISS_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(MissList { path, out: None });
 }
 
 fn set_default_miss_list(path: std::path::PathBuf) {
     let mut list = MISS_LIST.lock().unwrap_or_else(|e| e.into_inner());
     if list.is_none() {
-        *list = Some((path, false));
+        *list = Some(MissList { path, out: None });
     }
 }
 
 /// The file misses are listed in, once a pack was opened by path or a host named one.
 pub fn miss_list() -> Option<std::path::PathBuf> {
-    MISS_LIST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(p, _)| p.clone())
+    MISS_LIST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.path.clone())
 }
 
 fn since_first_use() -> u128 {
@@ -448,13 +458,52 @@ fn since_first_use() -> u128 {
 
 fn list_miss(archive: &str, offset: u64, len: usize, outcome: &str, fetched: u64, took_ms: u128) {
     use std::io::Write;
-    let list = MISS_LIST.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((path, _)) = list.as_ref() else { return };
+    let mut list = MISS_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(list) = list.as_mut() else { return };
     let line = format!("M {archive} {offset} {len} {} {outcome} {fetched} {took_ms}\n", since_first_use());
-    // (one write of one line, under the lock: lines of several threads do not mix)
-    if let Err(error) = std::fs::OpenOptions::new().append(true).create(true).open(path).and_then(|mut f| f.write_all(line.as_bytes())) {
-        tracing::warn!(list = %path.display(), %error, "gpk: a miss could not be added to the list");
+    if list.out.is_none() {
+        match std::fs::OpenOptions::new().append(true).create(true).open(&list.path) {
+            Ok(file) => list.out = Some(std::io::BufWriter::with_capacity(64 << 10, file)),
+            Err(error) => {
+                tracing::warn!(list = %list.path.display(), %error, "gpk: a miss could not be added to the list");
+                return;
+            }
+        }
+        start_flushing();
     }
+    // (whole lines into the buffer, under the lock: lines of several threads do not mix)
+    if let Some(out) = list.out.as_mut()
+        && let Err(error) = out.write_all(line.as_bytes())
+    {
+        tracing::warn!(list = %list.path.display(), %error, "gpk: a miss could not be added to the list");
+    }
+}
+
+/// Writes the miss list's buffered lines to its file ([`MissList`]). A thread does it once a second; a reader of
+/// the file calls it first.
+pub fn flush_miss_list() {
+    use std::io::Write;
+    let mut list = MISS_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = list.as_mut()
+        && let Some(out) = list.out.as_mut()
+        && let Err(error) = out.flush()
+    {
+        tracing::warn!(list = %list.path.display(), %error, "gpk: lines of the miss list could not be written");
+    }
+}
+
+/// The thread that writes the miss list once a second, started with the list's first line.
+fn start_flushing() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("gpk miss list".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            flush_miss_list();
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "gpk: no thread writes the miss list: its lines are written when the buffer fills");
+        }
+    });
 }
 
 static FETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -554,25 +603,10 @@ impl Drop for Waited {
     }
 }
 
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
-/// CRC-32 (the zlib one).
+/// CRC-32 (the zlib one). `crc32fast` uses the CPU's CRC instructions (arm64's `crc32x`): a piece of up to
+/// 1 MiB is checked the first time a run serves from it, and world entry serves gigabytes from the overlays.
 fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &b| CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8))
+    crc32fast::hash(data)
 }
 
 fn write_at(file: &std::fs::File, mut at: u64, mut data: &[u8]) -> std::io::Result<()> {
@@ -604,9 +638,10 @@ struct Piece {
 
 struct MoreState {
     loaded: bool,
-    file: Option<std::fs::File>,
+    /// Shared with the reads, which read it with the state unlocked ([`More::read_parts`]).
+    file: Option<Arc<std::fs::File>>,
     /// `<pack>.gpk.add`, if there is one: only ever read.
-    added: Option<std::fs::File>,
+    added: Option<Arc<std::fs::File>>,
     /// Where the next record goes: the end of the last whole record.
     end: u64,
     /// By offset, never overlapping.
@@ -719,7 +754,7 @@ impl More {
                     tracing::warn!(overlay = %self.add_path.display(), left = len - end, "gpk: the added overlay ends in something that is no record (cut short on the way?): what follows its last whole record is not used");
                 }
                 tracing::info!(overlay = %self.add_path.display(), ranges = st.pieces.len(), bytes = st.pieces.iter().map(|p| p.len as u64).sum::<u64>(), "gpk: ranges added on the PC are served beside the pack");
-                st.added = Some(file);
+                st.added = Some(Arc::new(file));
             } else {
                 tracing::warn!(overlay = %self.add_path.display(), "gpk: the added overlay is not one of this archive: not used");
             }
@@ -755,7 +790,7 @@ impl More {
                 tracing::info!(overlay = %self.path.display(), ranges = st.pieces.len() - before, bytes = st.pieces.iter().filter(|p| !p.added).map(|p| p.len as u64).sum::<u64>(), "gpk: ranges fetched in earlier runs are served from the overlay");
             }
         }
-        st.file = Some(file);
+        st.file = Some(Arc::new(file));
     }
 
     /// One line of the miss list for a read of this pack's absent ranges; the same read with the same outcome is
@@ -785,32 +820,44 @@ impl More {
         Ok(())
     }
 
-    /// Copies `[pos, pos + dst.len())`, which the pieces cover, out of the overlay. `Err`: a piece's data failed
-    /// its CRC and was forgotten (the range is uncovered again).
-    fn copy(&self, st: &mut MoreState, pos: u64, dst: &mut [u8]) -> Result<(), Error> {
-        let end = pos + dst.len() as u64;
+    /// The pieces that cover `[pos, end)`, with the files they are in: under the lock, only where things are.
+    /// `None` if a piece's file is not open (no piece is taken without it).
+    fn parts(st: &MoreState, pos: u64, end: u64) -> Option<Vec<(Piece, Arc<std::fs::File>)>> {
         let first = st.pieces.partition_point(|p| p.offset + p.len as u64 <= pos);
-        let mut k = first;
-        while k < st.pieces.len() && st.pieces[k].offset < end {
-            let p = st.pieces[k];
-            let Some(file) = (if p.added { &st.added } else { &st.file }) else { return bad("no overlay file") };
+        st.pieces[first..]
+            .iter()
+            .take_while(|p| p.offset < end)
+            .map(|p| Some((*p, if p.added { st.added.clone() } else { st.file.clone() }?)))
+            .collect()
+    }
+
+    /// Copies `[pos, pos + dst.len())` out of `parts`, with the state unlocked: several threads read one archive's
+    /// overlays at once (world entry serves gigabytes from them, from the six DirectStorage workers). A piece not
+    /// checked yet in this run is read whole and checked against its CRC first. `Err(Some(piece))`: its data
+    /// failed the check (or could not be read for it); `Err(None)`: a checked piece could not be read.
+    fn read_parts(parts: &[(Piece, Arc<std::fs::File>)], pos: u64, dst: &mut [u8]) -> Result<(), Option<Piece>> {
+        let end = pos + dst.len() as u64;
+        for (p, file) in parts {
             let (a, b) = (pos.max(p.offset), end.min(p.offset + p.len as u64));
             let out = &mut dst[(a - pos) as usize..(b - pos) as usize];
             if p.checked {
-                Source::read_at(file, p.at + (a - p.offset), out)?;
+                Source::read_at(&**file, p.at + (a - p.offset), out).map_err(|_| None)?;
             } else {
                 let mut whole = vec![0u8; p.len as usize];
-                if Source::read_at(file, p.at, &mut whole).is_err() || crc32(&whole) != p.crc {
-                    tracing::error!(overlay = %(if p.added { &self.add_path } else { &self.path }).display(), offset = p.offset, len = p.len, "gpk: a range in the overlay fails its check: forgotten, it will be fetched again");
-                    st.pieces.remove(k);
-                    return Err(Error::Absent { offset: p.offset });
+                if Source::read_at(&**file, p.at, &mut whole).is_err() || crc32(&whole) != p.crc {
+                    return Err(Some(*p));
                 }
                 out.copy_from_slice(&whole[(a - p.offset) as usize..(b - p.offset) as usize]);
-                st.pieces[k].checked = true;
             }
-            k += 1;
         }
         Ok(())
+    }
+
+    /// Where `piece` is in `st.pieces` now (others may have come or gone while the state was unlocked): the one
+    /// whose data is at the same place in the same file.
+    fn find(st: &MoreState, piece: &Piece) -> Option<usize> {
+        let k = st.pieces.partition_point(|p| p.offset < piece.offset);
+        st.pieces.get(k).is_some_and(|p| p.at == piece.at && p.added == piece.added).then_some(k)
     }
 
     /// The original bytes `[pos, pos + dst.len())`, which lie inside the absent entry `[lo, hi)`: from the overlay,
@@ -827,17 +874,36 @@ impl More {
         loop {
             let gaps = uncovered(&st.pieces, pos, end);
             if gaps.is_empty() {
-                if self.copy(&mut st, pos, dst).is_ok() {
-                    drop(st);
-                    if !fetched {
-                        // (listed too: the next pack build wants every range the title read, not only what
-                        // happened to need a fetch of its own)
-                        FROM_OVERLAY.fetch_add(1, Relaxed);
-                        self.note(pos, dst.len(), "kept", 0, 0);
+                // Where the bytes are, under the lock; the reads, and a piece's first check, without it.
+                let Some(parts) = Self::parts(&st, pos, end) else { return bad("no overlay file") };
+                drop(st);
+                let read = Self::read_parts(&parts, pos, dst);
+                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match read {
+                    Ok(()) => {
+                        for (p, _) in parts.iter().filter(|(p, _)| !p.checked) {
+                            if let Some(k) = Self::find(&st, p) {
+                                st.pieces[k].checked = true;
+                            }
+                        }
+                        drop(st);
+                        if !fetched {
+                            // (listed too: the next pack build wants every range the title read, not only what
+                            // happened to need a fetch of its own)
+                            FROM_OVERLAY.fetch_add(1, Relaxed);
+                            self.note(pos, dst.len(), "kept", 0, 0);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    Err(Some(p)) => {
+                        tracing::error!(overlay = %(if p.added { &self.add_path } else { &self.path }).display(), offset = p.offset, len = p.len, "gpk: a range in the overlay fails its check: forgotten, it will be fetched again");
+                        if let Some(k) = Self::find(&st, &p) {
+                            st.pieces.remove(k);
+                        }
+                    }
+                    Err(None) => {}
                 }
-                continue; // a piece failed its check and is gone: the range has a gap now
+                continue; // a piece failed its check and is gone: the range has a gap now (or a read failed: again)
             }
             if st.file.is_none() || miss_source().is_none() {
                 drop(st);
@@ -2240,6 +2306,7 @@ mod tests {
         assert!(matches!(pack.read_plain(40_000, &mut [0u8; 8]), Err(Error::Absent { offset: 40_000 })));
         assert_eq!(asked(name).len(), 7);
         // the list: the reads of absent ranges as the title asked them, each once a run per outcome
+        flush_miss_list();
         let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).collect();
         let short: Vec<String> = lines.iter().map(|l| format!("{} {} {} {} {} {}", l[0], l[1], l[2], l[3], l[5], l[6])).collect();
         assert_eq!(
@@ -2483,6 +2550,7 @@ mod tests {
         assert_eq!(waiting(), None);
         // the list: the reads that waited are listed as fetched (or kept, for the one that waited for another's
         // fetch of its page), and never as failed; the refused one is
+        flush_miss_list();
         let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).collect();
         let of = |offset: &str, len: &str| -> Vec<String> { lines.iter().filter(|l| l[1] == name && l[2] == offset && l[3] == len).map(|l| l[5].clone()).collect() };
         assert_eq!(of("20000", "100"), ["fetched"]);
@@ -2638,6 +2706,49 @@ mod tests {
     fn crc32_is_the_zlib_one() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
+    }
+
+    /// Several threads read one archive's overlay at once, the state unlocked while they read and check: each gets
+    /// its bytes; every piece served is checked once it has been read whole; a damaged piece is forgotten (and is
+    /// refused with no source) whichever thread finds it, and the others go on.
+    #[test]
+    fn threads_read_one_overlay_at_once_and_its_pieces_are_checked_once_read() {
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("together");
+        let (more, add, name) = (dir.join("t.rpf.gpk.more"), dir.join("t.rpf.gpk.add"), "t.rpf");
+        set_miss_list(dir.join("misses.txt"));
+        clear_miss_source();
+        let bytes = |a: u64, n: u64| (a..a + n).map(byte_at).collect::<Vec<u8>>();
+        let ranges: Vec<(u64, Vec<u8>)> = (0..8).map(|k| (20_000 + k * 2_000, bytes(20_000 + k * 2_000, 2_000))).collect();
+        let mut made = overlay_of(167_000, &ranges);
+        // the sixth piece's data is damaged
+        made[16 + 5 * (24 + 2_000) + 24 + 7] ^= 0x40;
+        std::fs::write(&add, &made).unwrap();
+        let pack = Pack::open(sparse()).unwrap().keep_misses(name, more.clone());
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let pack = &pack;
+                s.spawn(move || {
+                    for round in 0..20u64 {
+                        let k = (t + round) % 8;
+                        // inside one piece: a read reaching the damaged one from its neighbour would be refused too
+                        let off = (round * 37) % 1_000;
+                        let (at, n) = (20_000 + k * 2_000 + off, 200 + (round * 53) % (1_800 - off));
+                        let mut out = vec![0u8; n as usize];
+                        match pack.read_plain(at, &mut out) {
+                            Ok(true) => assert_eq!(out, bytes(at, n), "{at}+{n}"),
+                            Err(Error::Absent { .. }) => assert_eq!(k, 5, "only the damaged piece is refused"),
+                            other => panic!("{at}+{n}: {other:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        let checked: Vec<(u64, bool)> = pack.more.as_ref().unwrap().state.lock().unwrap().pieces.iter().map(|p| (p.offset, p.checked)).collect();
+        assert_eq!(checked, (0..8).filter(|&k| k != 5).map(|k| (20_000 + k * 2_000, true)).collect::<Vec<_>>());
+        drop(pack);
+        assert_eq!(std::fs::read(&add).unwrap(), made, "the added overlay is not written");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A pack built in memory: a RAW entry reads back, an ABSENT one and a read past the end are refused.

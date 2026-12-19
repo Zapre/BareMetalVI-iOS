@@ -45,6 +45,8 @@ memchr = "2.8.3"
 miniz_oxide = "0.9.1"
 # BC block decoding for texture levels the packed game data leaves out (MIT, pure Rust).
 bcdec_rs = "0.2.1"
+# CRC-32 of the packs' overlays with the CPU's CRC instructions (MIT OR Apache-2.0, pure Rust).
+crc32fast = "1.5.6"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).

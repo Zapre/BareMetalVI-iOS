@@ -16,6 +16,7 @@ baremetal-formats.workspace = true
 opus-pure.workspace = true
 miniz_oxide.workspace = true
 bcdec_rs.workspace = true
+crc32fast.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
