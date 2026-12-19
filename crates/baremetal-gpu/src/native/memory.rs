@@ -565,6 +565,11 @@ impl PoolTable {
     /// must follow one another in title addresses. `None` where part of it is not mapped.
     pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
         use std::hash::Hasher;
+        #[cfg(target_vendor = "apple")]
+        let _timed = baremetal_metal::frame_time::Timer::counted(
+            baremetal_metal::frame_time::Metric::Signature,
+            baremetal_metal::frame_time::Metric::Signatures,
+        );
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
         let mut g = self.lock();

@@ -230,6 +230,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// [`Self::release_gone_runs`] in frame `frame`.
     pub(super) fn release_gone_runs_at(&self, frame: u64) {
+        #[cfg(target_vendor = "apple")]
+        let _timed = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::GoneRuns);
         // Gone runs' view pairs go here too, once a frame, and not only when a page table is made
         // (`free_idle_pairs`): while the title loads no shader looks pages up, no table is made,
         // and the pairs held their runs' buffers through the whole climb, with this switch or

@@ -253,6 +253,13 @@ metrics! {
     Follow => ("follow", Ms),
     FollowVisited => ("follow_visited", Count),
     Released => ("released", Ms),
+    // `PoolTable::signature`, wherever it is asked (most of `follow`'s walk), and its calls.
+    Signature => ("signature", Ms),
+    Signatures => ("signatures", Count),
+    // `release_gone_runs`: the part of `released` that is not in host.rs.
+    GoneRuns => ("gone_runs", Ms),
+    // Probes of the submitting lock holder's core that ran slow ([`core_probe`]).
+    CoreSlow => ("core_slow", Count),
     Resident => ("resident", Ms),
     Build => ("build", Ms),
     Cbs => ("cbs", Count),
@@ -522,6 +529,44 @@ pub fn lock_released(timing: LockTiming, kind: Metric, drained: u64) {
     TOTAL.add(Metric::LockHeld, ns);
     TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
+    if matches!(kind, Metric::HoldSubmit) {
+        core_probe();
+    }
+}
+
+/// Dependent integer steps of one core probe: about 20 µs on a performance core.
+const PROBE_STEPS: u64 = 16_384;
+
+/// Once a second, on the submit thread while it still holds the title lock: [`PROBE_STEPS`] dependent integer
+/// steps, timed. They take about 2-3 times as long on an efficiency core as on a performance core, so a probe at
+/// [`probe_is_slow`] of the run's fastest counts in `core_slow`. With about one probe a second, `core_slow` over
+/// the seconds of the frames says how often the lock's holder ran on the slow cores (the phone has two fast ones,
+/// and more threads than that ask for them).
+fn core_probe() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static FASTEST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let Some(origin) = ORIGIN.get() else { return };
+    let now = nanos(origin.elapsed());
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + 1_000_000_000, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let started = Instant::now();
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..PROBE_STEPS {
+        x = (x.wrapping_mul(0xd1b5_4a32_d192_ed03) ^ i).rotate_left(17);
+    }
+    std::hint::black_box(x);
+    let ns = nanos(started.elapsed());
+    let fastest = FASTEST.fetch_min(ns, Relaxed).min(ns);
+    if probe_is_slow(ns, fastest) {
+        TOTAL.add(Metric::CoreSlow, 1);
+    }
+}
+
+/// A probe that took 1.6 times the fastest or more ran on a slow core.
+fn probe_is_slow(ns: u64, fastest: u64) -> bool {
+    ns.saturating_mul(5) >= fastest.saturating_mul(8)
 }
 
 /// `BAREMETAL_TRACE_FRAME_TIME=2`: where the GPU's idle time
@@ -745,6 +790,15 @@ pub fn report(phase: Option<Phase>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_core_probe_is_slow_from_1_6_times_the_fastest() {
+        use super::probe_is_slow;
+        assert!(!probe_is_slow(20_000, 20_000));
+        assert!(!probe_is_slow(31_999, 20_000));
+        assert!(probe_is_slow(32_000, 20_000));
+        assert!(probe_is_slow(55_000, 20_000));
+    }
+
     use super::*;
 
     #[test]
