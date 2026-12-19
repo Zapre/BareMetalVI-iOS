@@ -17,6 +17,17 @@
 //!
 //! Warnings come in bursts; one that arrives within ten seconds of the last one that was acted on is counted and
 //! not acted on again.
+//!
+//! **Before the warning, and when an allocation is refused.** A standby thread ([`start`]) also gives back:
+//! - when the system refuses one of our allocations (the allocator wakes it, [`allocation_refused`]): everything
+//!   above, at once, while the allocator waits and tries again (`heap_watch`);
+//! - when available memory falls under [`LOW`], before any warning: the cheap steps (pack cache, the allocator's
+//!   free pages), at most every [`PROACTIVE_APART`] seconds; under [`CRITICAL`] the file pools' pages too.
+//!
+//! Launch 1797653570 got four warnings and was still ended at 6,612 MB. At the warnings the phone dropped our wired
+//! GPU memory, and Metal's own allocations then counted in our footprint (gpu-gal). Acting earlier keeps the phone
+//! above the point where that happens. File-pool pageout adds I/O, which world entry is short of, so the early pass
+//! leaves it to the critical level.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -58,12 +69,7 @@ pub struct Released {
 
 /// Gives back what can be given back, now, on the calling thread.
 pub fn release() -> Released {
-    let mut r = Released::default();
-    let cache = gpk::cache_use();
-    r.pack_cache = cache.bytes;
-    gpk::set_cache_budget(0);
-    gpk::set_cache_budget(cache.budget);
-    r.allocator = mem::heap_relief();
+    let mut r = release_cheap();
     for pool in xmem_physical::pools()
         .iter()
         .filter(|p| p.file_backed && p.base != 0)
@@ -78,6 +84,104 @@ pub fn release() -> Released {
         r.pools_after += mem::touched(pool.base, pool.len).map_or(before.resident, |t| t.resident);
     }
     r
+}
+
+/// The cheap steps of [`release`]: the pack cache and the allocators' free pages; no I/O.
+fn release_cheap() -> Released {
+    let cache = gpk::cache_use();
+    gpk::set_cache_budget(0);
+    gpk::set_cache_budget(cache.budget);
+    Released { pack_cache: cache.bytes, allocator: mem::heap_relief(), ..Released::default() }
+}
+
+/// Available memory under which the standby thread gives back the cheap steps before any warning.
+pub(crate) const LOW: usize = 600 << 20;
+/// Available memory under which it gives back the file pools' pages too.
+pub(crate) const CRITICAL: usize = 300 << 20;
+/// Seconds between two passes the standby thread makes of its own accord.
+pub(crate) const PROACTIVE_APART: u64 = 10;
+
+/// What the standby thread gives back at one look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// The pack cache and the allocators' free pages.
+    Cheap,
+    /// [`release`]: the file pools' pages too.
+    Full,
+}
+
+/// The pass at a look: `available` memory now (unknown: none of its own accord), seconds since its last pass of
+/// its own accord, and whether an allocation was refused since the last look (always a full pass).
+pub(crate) fn pass_for(available: Option<usize>, since_last: Option<u64>, refused: bool) -> Option<Pass> {
+    if refused {
+        return Some(Pass::Full);
+    }
+    let available = available?;
+    if available >= LOW || since_last.is_some_and(|s| s < PROACTIVE_APART) {
+        return None;
+    }
+    Some(if available < CRITICAL { Pass::Full } else { Pass::Cheap })
+}
+
+/// The standby thread, once started.
+static STANDBY: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+/// An allocation was refused since the standby thread last looked.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// For the allocator, when the system refused one of its requests: the standby thread gives back at once.
+/// Allocates nothing and takes no lock (an atomic store and an unpark).
+pub(crate) fn allocation_refused() {
+    REFUSED.store(true, Ordering::Release);
+    if let Some(standby) = STANDBY.get() {
+        standby.unpark();
+    }
+}
+
+/// Starts the standby thread (module docs), once. Call it when the title starts.
+pub(crate) fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("memory-standby".into()).spawn(|| {
+            let _ = STANDBY.set(std::thread::current());
+            let mut last: Option<Instant> = None;
+            loop {
+                std::thread::park_timeout(std::time::Duration::from_secs(1));
+                let refused = REFUSED.swap(false, Ordering::AcqRel);
+                let since = last.map(|t| t.elapsed().as_secs());
+                let Some(pass) = pass_for(mem::available(), since, refused) else {
+                    continue;
+                };
+                // A warning's pass is giving back now: this look has nothing to add.
+                if RUNNING.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                let (footprint, available, began) = (mem::footprint(), mem::available(), Instant::now());
+                let r = if pass == Pass::Full { release() } else { release_cheap() };
+                RUNNING.store(false, Ordering::SeqCst);
+                if !refused {
+                    last = Some(Instant::now());
+                }
+                let mb = |bytes: usize| bytes >> 20;
+                let left = |a: Option<usize>| a.map_or(-1, |a| mb(a) as i64);
+                tracing::warn!(
+                    "memory {}: gave back pack cache {} MiB, allocator {} MiB, file pools {} of {} MiB in memory; footprint {} -> {} MiB, available {} -> {} MiB, {} ms",
+                    if refused { "refused an allocation" } else if pass == Pass::Full { "critical (before any warning)" } else { "low (before any warning)" },
+                    mb(r.pack_cache),
+                    mb(r.allocator),
+                    mb(r.pools_before.saturating_sub(r.pools_after)),
+                    mb(r.pools_before),
+                    mb(footprint),
+                    mb(mem::footprint()),
+                    left(available),
+                    left(mem::available()),
+                    began.elapsed().as_millis(),
+                );
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("memory: the standby relief thread did not start: {e}");
+        }
+    });
 }
 
 /// The system says memory is short (module docs). Callable from any thread, the main one included: returns at once.
@@ -118,6 +222,19 @@ pub fn memory_warning() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_standby_gives_back_cheaply_when_low_fully_when_critical_or_refused() {
+        const MB: usize = 1 << 20;
+        assert_eq!(pass_for(Some(2000 * MB), None, false), None, "enough memory");
+        assert_eq!(pass_for(Some(599 * MB), None, false), Some(Pass::Cheap));
+        assert_eq!(pass_for(Some(299 * MB), None, false), Some(Pass::Full));
+        assert_eq!(pass_for(Some(599 * MB), Some(4), false), None, "not again within 10 s");
+        assert_eq!(pass_for(Some(599 * MB), Some(10), false), Some(Pass::Cheap));
+        assert_eq!(pass_for(None, None, false), None, "unknown: nothing of its own accord");
+        assert_eq!(pass_for(Some(2000 * MB), Some(1), true), Some(Pass::Full), "a refused allocation: at once, all");
+        assert_eq!(pass_for(None, Some(1), true), Some(Pass::Full));
+    }
 
     #[test]
     fn warnings_in_a_burst_are_acted_on_once() {

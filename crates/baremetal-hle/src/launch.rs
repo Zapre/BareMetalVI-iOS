@@ -635,6 +635,8 @@ pub fn start(start: Start) -> Result<Running, String> {
     }
     // The app set the switches before this (between its stages) and does not after: they are kept from here on.
     baremetal_core::switches::freeze();
+    // Gives back before the system's warnings, and when an allocation is refused (`relief`).
+    crate::relief::start();
     let result = prepare(start);
     if let Err(e) = &result {
         tracing::error!("boot: start failed: {e:#}");
