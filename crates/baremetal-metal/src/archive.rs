@@ -2,8 +2,8 @@
 //! library cache's folder (`disk::use_dir`). A run loads the archive files of its GPU that the
 //! caps keep ([`keep_files`]) and looks a pipeline up in all of them first (failing on a miss); a
 //! miss is compiled as before and queued. The `pipeline-archive` thread adds what is queued to a
-//! new archive and, every [`WRITE_EVERY`] while there are new ones, writes that archive to a file
-//! of its own and begins another (no lookup or compile waits for a write or an add; a lookup
+//! new archive and, every [`WRITE_EVERY`] while there are new ones (sooner after a burst, or once
+//! memory pressure came: `archive_due`), writes that archive to a file of its own and begins another (no lookup or compile waits for a write or an add; a lookup
 //! during an add searches all but the archive being added to, `Archive::settled`). The exit paths
 //! ([`save_pipeline_archives`]) and a dropped backend add and write what is left.
 //!
@@ -22,7 +22,8 @@
 //! still crashes the service is split (`Archive::write_out`).
 //!
 //! Limits: a run killed outright (SIGKILL, a reset) loses what it added since its last write, up
-//! to about [`WRITE_EVERY`] (32 times that late in a long run, [`DOUBLE_AFTER`]) and a round's adds
+//! to about [`WRITE_EVERY`] (a sixth of it after a burst, a twelfth once memory pressure came; 32
+//! times that late in a long run, [`DOUBLE_AFTER`]) and a round's adds
 //! and write, what is still queued and parts of a split not yet written. A pipeline that
 //! crashes the service in a write of its own is lost for later runs, which add it again; so are
 //! those of a write that fails otherwise (a full disk), or at an exit with no time left to split
@@ -287,6 +288,9 @@ struct Own {
     /// The pipelines added to it, and when the first was.
     added: Vec<Add>,
     since: Option<Instant>,
+    /// Memory pressures so far ([`crate::pressure::relief_asked_so_far`]) when the first was added:
+    /// one since makes the write come sooner ([`crate::archive_due::write_due`]).
+    pressure_at: u32,
     /// The timed writes so far ([`DOUBLE_AFTER`]).
     timed: u32,
     /// What a lookup searches: `adding` first, then `Archive::settled`'s (those written before,
@@ -399,7 +403,7 @@ impl Archive {
         let path = dir.join(format!("{write}-{secs}-{}-{n}.metalarchive", std::process::id()));
         let list = NSArray::from_retained_slice(&[std::slice::from_ref(&adding), &loaded].concat());
         let loaded = NSArray::from_retained_slice(&loaded);
-        let own = Own { adding, added: Vec::new(), since: None, timed: 0, list };
+        let own = Own { adding, added: Vec::new(), since: None, pressure_at: 0, timed: 0, list };
         let archive = Arc::new(Archive {
             dev: dev.clone(),
             settled: Mutex::new(loaded.clone()),
@@ -646,7 +650,10 @@ impl Archive {
                     let started = Instant::now();
                     if add(&own.adding) {
                         own.added.push(add);
-                        own.since.get_or_insert(started);
+                        if own.since.is_none() {
+                            own.since = Some(started);
+                            own.pressure_at = crate::pressure::relief_asked_so_far();
+                        }
                     }
                     took += 1;
                     note(started, what);
@@ -683,9 +690,18 @@ impl Archive {
     fn write(&self, wait: Duration, until: Option<Instant>, exit: bool) {
         let mut own = self.changing.write().unwrap_or_else(|e| e.into_inner());
         let doubled = wait.saturating_mul(1 << (own.timed / DOUBLE_AFTER).min(MAX_DOUBLINGS));
-        if own.since.is_none_or(|since| since.elapsed() < doubled) {
+        let pressed = crate::pressure::relief_asked_so_far() != own.pressure_at;
+        let Some(waited) = own.since.map(|since| since.elapsed()) else { return };
+        if !crate::archive_due::write_due(waited, own.added.len(), pressed, doubled) {
             return;
         }
+        let why = match () {
+            _ if wait.is_zero() => "at an exit",
+            _ if waited >= doubled => "timed",
+            _ if own.added.len() >= crate::archive_due::BURST => "after a burst",
+            _ => "under memory pressure",
+        };
+        let count = own.added.len();
         // Until there is another to add to, this one is not written.
         let next = match empty(&self.dev) {
             Ok(next) => next,
@@ -707,7 +723,7 @@ impl Archive {
         drop(own);
         let started = Instant::now();
         self.write_out(vec![Part { archive: Some(full), added, again: Vec::new() }], until, exit);
-        note(started, "pipeline archive written");
+        note(started, &format!("pipeline archive written ({count} pipelines, {why})"));
     }
 
     /// Writes each archive of `todo` (one made here for a part of a split archive, which has none),

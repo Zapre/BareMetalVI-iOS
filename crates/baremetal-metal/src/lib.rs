@@ -6,6 +6,8 @@
 pub use baremetal_backend::{backend, resources};
 #[cfg(target_vendor = "apple")]
 mod archive;
+#[cfg(any(target_vendor = "apple", test))]
+mod archive_due;
 #[cfg(target_vendor = "apple")]
 pub use archive::{archive_counts, compile_cpu_time, is_compiler_crash, once_loaded, save_pipeline_archives, write_compile_once};
 /// The compile-once stage's archive files: its limits, and which of them the archive loads.
