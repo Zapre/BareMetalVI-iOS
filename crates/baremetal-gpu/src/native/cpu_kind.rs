@@ -73,7 +73,65 @@ impl std::fmt::Display for Said {
 }
 
 /// `start -> (length, kind, what the title said)`.
-static RANGES: Mutex<BTreeMap<u64, (u64, Kind, Said)>> = Mutex::new(BTreeMap::new());
+type Ranges = BTreeMap<u64, (u64, Kind, Said)>;
+/// What holds each address, in pieces that don't overlap: `start -> (end, kind, what the title said)`.
+type Pieces = BTreeMap<u64, (u64, Kind, Said)>;
+
+/// The ranges the title made, and the pieces made from them at the first look after a change ([`pieces_of`]).
+struct Kept {
+    ranges: Ranges,
+    pieces: Option<Pieces>,
+}
+
+static RANGES: Mutex<Kept> = Mutex::new(Kept { ranges: BTreeMap::new(), pieces: None });
+
+/// `f` over the pieces, made again first if a range was recorded since the last look.
+///
+/// A look used to go from the address back over the starts below it to the first range that
+/// holds it. The ranges are never forgotten, so ranges that ended before the address piled up
+/// under it. In 1797691267, after 4,700 frames, one `page_view` spent 15.1 s in it under the
+/// title lock: a look for each of thousands of mappings. A piece is one look in a tree.
+fn with_pieces<R>(f: impl FnOnce(&Pieces) -> R) -> R {
+    let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = &mut *kept;
+    f(kept.pieces.get_or_insert_with(|| pieces_of(&kept.ranges)))
+}
+
+/// What holds each address, as [`lookup`] finds it: of the ranges that hold it, the one with the
+/// greatest start (a commit inside a reservation starts at or after it). A sweep over the starts
+/// and ends in order, with the ranges holding the point by start and their ends in a heap.
+fn pieces_of(ranges: &Ranges) -> Pieces {
+    use std::cmp::Reverse;
+    let mut points: Vec<u64> = ranges.iter().flat_map(|(&s, &(len, ..))| [s, s.saturating_add(len)]).collect();
+    points.sort_unstable();
+    points.dedup();
+    let (mut holding, mut ends) = (BTreeMap::new(), std::collections::BinaryHeap::new());
+    let (mut starts, mut out) = (ranges.iter().peekable(), BTreeMap::new());
+    for (i, &p) in points.iter().enumerate() {
+        while let Some(&Reverse((end, start))) = ends.peek() {
+            if end > p {
+                break;
+            }
+            ends.pop();
+            holding.remove(&start);
+        }
+        while let Some(&(&s, &(len, kind, said))) = starts.peek().filter(|e| *e.0 == p) {
+            let end = s.saturating_add(len);
+            holding.insert(s, (end, kind, said));
+            ends.push(Reverse((end, s)));
+            starts.next();
+        }
+        if let (Some(&next), Some((_, &(_, kind, said)))) = (points.get(i + 1), holding.last_key_value()) {
+            out.insert(p, (next, kind, said));
+        }
+    }
+    out
+}
+
+/// What the piece that holds `addr` says, if one does.
+fn held(pieces: &Pieces, addr: u64) -> Option<(Kind, Said)> {
+    pieces.range(..=addr).next_back().filter(|(_, (end, ..))| addr < *end).map(|(_, &(_, kind, said))| (kind, said))
+}
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -114,7 +172,7 @@ fn reaches_gpu(said: Said) -> Option<bool> {
 /// Whether the title mapped the range that holds `addr` for the GPU; `None` where no range the
 /// title made holds it (nothing is known: a caller keeps showing such memory).
 pub fn gpu_access(addr: u64) -> Option<bool> {
-    lookup(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), addr).and_then(|(_, s)| reaches_gpu(s))
+    with_pieces(|pieces| held(pieces, addr).and_then(|(_, s)| reaches_gpu(s)))
 }
 
 /// Whether every address of `[at, end]` is in a range the title made for the CPU only, as
@@ -122,48 +180,47 @@ pub fn gpu_access(addr: u64) -> Option<bool> {
 /// across ranges side by side and ranges inside others. `end` too: a mapping the title cut at
 /// `end` goes on from there.
 pub fn cpu_only_through(at: u64, end: u64) -> bool {
-    through(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), at, end)
+    with_pieces(|pieces| through(pieces, at, end))
 }
 
-fn through(ranges: &BTreeMap<u64, (u64, Kind, Said)>, at: u64, end: u64) -> bool {
-    // From piece to piece: what holds `x` decides up to its end or the next range's start.
+fn through(pieces: &Pieces, at: u64, end: u64) -> bool {
+    // From piece to piece, with no gap: each must be the CPU's only.
     let mut x = at;
     loop {
-        let Some((&start, &(len, _, said))) = ranges.range(..=x).rev().find(|(start, (len, _, _))| x - **start < *len) else {
+        let Some((_, &(piece_end, _, said))) = pieces.range(..=x).next_back().filter(|(_, (e, ..))| x < *e) else {
             return false;
         };
         if reaches_gpu(said) != Some(false) {
             return false;
         }
-        let next = ranges.range(x + 1..).next().map_or(start + len, |(&s, _)| s.min(start + len));
-        if next > end {
+        if piece_end > end {
             return true;
         }
-        x = next;
+        x = piece_end;
     }
 }
 
 /// For each address of `addrs`, whether the title mapped the range that holds it for the CPU
 /// only ([`gpu_access`] says `Some(false)`): one look at the ranges for a whole mapping list.
 pub fn cpu_only(addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
-    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    addrs.into_iter().map(|addr| lookup(&ranges, addr).and_then(|(_, s)| reaches_gpu(s)) == Some(false)).collect()
+    with_pieces(|pieces| addrs.into_iter().map(|addr| held(pieces, addr).and_then(|(_, s)| reaches_gpu(s)) == Some(false)).collect())
 }
 
 /// For the memory trace: of `items` (address, bytes), the bytes the title mapped for the GPU,
 /// those it mapped for the CPU only, and those it said nothing of (in no range it made, or in
 /// one it made with no access at all).
 pub fn gpu_split(items: impl IntoIterator<Item = (u64, u64)>) -> [u64; 3] {
-    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = [0u64; 3];
-    for (addr, bytes) in items {
-        out[match lookup(&ranges, addr).and_then(|(_, s)| reaches_gpu(s)) {
-            Some(true) => 0,
-            Some(false) => 1,
-            None => 2,
-        }] += bytes;
-    }
-    out
+    with_pieces(|pieces| {
+        let mut out = [0u64; 3];
+        for (addr, bytes) in items {
+            out[match held(pieces, addr).and_then(|(_, s)| reaches_gpu(s)) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            }] += bytes;
+        }
+        out
+    })
 }
 
 /// `BAREMETAL_TRACE_XMEM_PROTECT=1` (an empty value or `0` leaves it off).
@@ -175,15 +232,19 @@ pub fn trace_on() -> bool {
 /// The title mapped `[addr, addr + len)` for the CPU as `kind`, saying `said`.
 pub fn record(addr: u64, len: u64, kind: Kind, said: Said) {
     if len != 0 && on() {
-        RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert(addr, (len, kind, said));
+        let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        kept.ranges.insert(addr, (len, kind, said));
+        kept.pieces = None;
     }
 }
 
 /// The kind of the nearest range that holds `addr`, if one does.
 pub fn of(addr: u64) -> Option<Kind> {
-    lookup(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), addr).map(|(k, _)| k)
+    with_pieces(|pieces| held(pieces, addr).map(|(k, _)| k))
 }
 
+/// [`held`] as a look from the address back over the starts below it (the reference the pieces are made to).
+#[cfg(test)]
 fn lookup(ranges: &BTreeMap<u64, (u64, Kind, Said)>, addr: u64) -> Option<(Kind, Said)> {
     // A commit inside a reservation starts at or after it, so the nearest start that holds the
     // address is the most specific range.
@@ -197,13 +258,13 @@ fn lookup(ranges: &BTreeMap<u64, (u64, Kind, Said)>, addr: u64) -> Option<(Kind,
 /// For the trace: how many of `items` (address, bytes) start in a range of each kind of `said`
 /// (`None`: in no range), and their bytes, most bytes first.
 pub fn split(items: impl IntoIterator<Item = (u64, u64)>) -> Vec<(Option<Said>, usize, u64)> {
-    split_in(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), items)
+    with_pieces(|pieces| split_in(pieces, items))
 }
 
-fn split_in(ranges: &BTreeMap<u64, (u64, Kind, Said)>, items: impl IntoIterator<Item = (u64, u64)>) -> Vec<(Option<Said>, usize, u64)> {
+fn split_in(pieces: &Pieces, items: impl IntoIterator<Item = (u64, u64)>) -> Vec<(Option<Said>, usize, u64)> {
     let mut by: BTreeMap<Option<Said>, (usize, u64)> = BTreeMap::new();
     for (addr, bytes) in items {
-        let e = by.entry(lookup(ranges, addr).map(|(_, s)| s)).or_default();
+        let e = by.entry(held(pieces, addr).map(|(_, s)| s)).or_default();
         e.0 += 1;
         e.1 += bytes;
     }
@@ -215,7 +276,7 @@ fn split_in(ranges: &BTreeMap<u64, (u64, Kind, Said)>, items: impl IntoIterator<
 /// For the trace: the ranges kept, by what the title said: (said, ranges, bytes), most bytes first.
 pub fn totals() -> Vec<(Said, usize, u64)> {
     let mut by: BTreeMap<Said, (usize, u64)> = BTreeMap::new();
-    for (len, _, said) in RANGES.lock().unwrap_or_else(|e| e.into_inner()).values() {
+    for (len, _, said) in RANGES.lock().unwrap_or_else(|e| e.into_inner()).ranges.values() {
         let e = by.entry(*said).or_default();
         e.0 += 1;
         e.1 += len;
@@ -233,6 +294,65 @@ pub fn rows<S: std::fmt::Display>(rows: &[(S, usize, u64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn through_ranges(ranges: &Ranges, at: u64, end: u64) -> bool {
+        through(&pieces_of(ranges), at, end)
+    }
+
+    /// The pieces say for every address what the look back over the starts finds: over ranges side by side,
+    /// overlapping, inside others, made again at a start, and the addresses around each start and end.
+    #[test]
+    fn the_pieces_hold_what_the_look_back_finds() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..200 {
+            let mut ranges = Ranges::new();
+            for _ in 0..1 + next(40) {
+                let at = next(1 << 12) * 0x10;
+                let long = next(4) == 0;
+                let len = 0x10 * (1 + next(if long { 1 << 10 } else { 16 }));
+                let said = if next(2) == 0 { Said::Protect(0x04) } else { Said::Protect(0x04 | 0x2000) };
+                ranges.insert(at, (len, Kind::Cached, said));
+            }
+            let pieces = pieces_of(&ranges);
+            let mut probes: Vec<u64> = ranges.iter().flat_map(|(&s, &(len, ..))| [s.saturating_sub(1), s, s + 1, s + len - 1, s + len, s + len + 1]).collect();
+            probes.extend((0..64).map(|_| next(1 << 17)));
+            for a in probes {
+                assert_eq!(held(&pieces, a), lookup(&ranges, a), "round {round}, address {a:#x}");
+            }
+        }
+    }
+
+    /// With the ranges piled up as a long run leaves them (many that ended below an address, inside one large
+    /// reservation), a look is a search in the pieces, not a walk back over them. Run alone (`--ignored`).
+    #[test]
+    #[ignore]
+    fn many_ranges_cost_a_search_a_look() {
+        const N: u64 = 50_000;
+        let mut ranges = Ranges::new();
+        ranges.insert(0, (N * 0x20 + 0x1000, Kind::Cached, Said::Protect(0x801)));
+        for i in 0..N {
+            ranges.insert(0x10 + i * 0x20, (0x10, Kind::Cached, Said::Protect(0x04)));
+        }
+        let probes: Vec<u64> = (0..N).map(|i| N * 0x20 + (i % 0x800)).collect();
+        let t = std::time::Instant::now();
+        let back: usize = probes.iter().filter(|&&a| lookup(&ranges, a).is_some()).count();
+        let walked = t.elapsed();
+        let t = std::time::Instant::now();
+        let pieces = pieces_of(&ranges);
+        let made = t.elapsed();
+        let t = std::time::Instant::now();
+        let looked: usize = probes.iter().filter(|&&a| held(&pieces, a).is_some()).count();
+        let searched = t.elapsed();
+        assert_eq!(back, looked);
+        println!("{N} ranges, {N} looks: back over the starts {walked:?}; the pieces made in {made:?}, looks in them {searched:?}");
+        assert!(searched * 100 < walked, "a search a look");
+    }
 
     #[test]
     fn kinds_from_the_titles_flags() {
@@ -254,21 +374,21 @@ mod tests {
         ranges.insert(0x4000, (0x2000, Kind::Cached, Said::Protect(0x04 | 0x2000)));
         ranges.insert(0x8000, (0x4000, Kind::Cached, Said::Protect(0x04)));
         ranges.insert(0x9000, (0x1000, Kind::Cached, Said::Protect(0x04 | 0x2000)));
-        assert!(through(&ranges, 0x1000, 0x1fff) && through(&ranges, 0x1400, 0x1800));
-        assert!(!through(&ranges, 0x1800, 0x2000), "its end is past the range");
-        assert!(!through(&ranges, 0x4000, 0x4800), "the GPU's");
-        assert!(!through(&ranges, 0x3000, 0x3800), "in no range");
-        assert!(through(&ranges, 0x8000, 0x8fff));
-        assert!(!through(&ranges, 0x8000, 0x9000), "a range for the GPU starts inside");
-        assert!(through(&ranges, 0xa000, 0xbfff), "past the inner one");
+        assert!(through_ranges(&ranges, 0x1000, 0x1fff) && through_ranges(&ranges, 0x1400, 0x1800));
+        assert!(!through_ranges(&ranges, 0x1800, 0x2000), "its end is past the range");
+        assert!(!through_ranges(&ranges, 0x4000, 0x4800), "the GPU's");
+        assert!(!through_ranges(&ranges, 0x3000, 0x3800), "in no range");
+        assert!(through_ranges(&ranges, 0x8000, 0x8fff));
+        assert!(!through_ranges(&ranges, 0x8000, 0x9000), "a range for the GPU starts inside");
+        assert!(through_ranges(&ranges, 0xa000, 0xbfff), "past the inner one");
         // side by side, and one for the CPU inside another
         ranges.insert(0x10000, (0x1000, Kind::Cached, Said::Protect(0x04)));
         ranges.insert(0x11000, (0x1000, Kind::Cached, Said::Protect(0x04)));
         ranges.insert(0x11400, (0x100, Kind::Cached, Said::Protect(0x02)));
-        assert!(through(&ranges, 0x10800, 0x11800), "across ranges side by side and one inside");
-        assert!(!through(&ranges, 0x10800, 0x12000), "past the last");
+        assert!(through_ranges(&ranges, 0x10800, 0x11800), "across ranges side by side and one inside");
+        assert!(!through_ranges(&ranges, 0x10800, 0x12000), "past the last");
         ranges.insert(0x12000, (0x1000, Kind::Cached, Said::Protect(0x04 | 0x1000)));
-        assert!(!through(&ranges, 0x11800, 0x12800), "into one for the GPU");
+        assert!(!through_ranges(&ranges, 0x11800, 0x12800), "into one for the GPU");
     }
 
     #[test]
@@ -307,7 +427,7 @@ mod tests {
         r.insert(0x1000_0000, (0x100_0000, Kind::WriteCombined, rw));
         r.insert(0x1040_0000, (0x10_0000, Kind::WriteCombined, gpu_ro));
         r.insert(0x3000_0000, (0x1000, Kind::Cached, Said::MemType(3)));
-        let rows = split_in(&r, [(0x1000_0000, 0x40_0000), (0x1040_0000, 0x8_0000), (0x1048_0000, 0x1000), (0x3000_0000, 0x100), (0x9000_0000, 0x10)]);
+        let rows = split_in(&pieces_of(&r), [(0x1000_0000, 0x40_0000), (0x1040_0000, 0x8_0000), (0x1048_0000, 0x1000), (0x3000_0000, 0x100), (0x9000_0000, 0x10)]);
         assert_eq!(
             rows,
             vec![

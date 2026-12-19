@@ -880,6 +880,9 @@ mod tests {
         let (full, early) = (median(full), median(early));
         println!("{N} + {N} mappings, a change for the CPU only: the whole path {full:.3} ms, the early look {early:.4} ms (median of 200; {:.0}x)", full / early.max(1e-9));
         assert!(early * 20.0 < full, "the early look is a small part of the whole path");
+        // a range recorded since the last look is seen at the next one
+        cpu_kind::record(CPU_AT, 0x1000, Kind::Cached, Said::Protect(0x04 | 0x2000));
+        assert!(!cpu_kind::cpu_only_through(CPU_AT, CPU_AT + 0x100), "a range for the GPU recorded since the last look");
     }
 
     /// `BAREMETAL_POOL_REPLAY=<trace>`: the title's mapping changes in a phone's trace, by kind, per 64 frames: what a
