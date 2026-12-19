@@ -19,8 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
@@ -36,12 +36,51 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+/// A heap block. The heap holds one reference while the title owns the block, and the decoder one per
+/// stretch of it that it is reading or writing ([`Pinned`]): `ApuFree` takes the block's address range
+/// back at once, but its memory goes back only when the last reference ends. The title frees buffers
+/// the decoder is still in (#416), which unmapped them under it.
 struct Block {
+    host: usize,
     size: usize,
     apu: u32,
     layout: Layout,
     /// The mapping the block is in (base, length) when it is not from the host heap ([`map_block`]).
     mapped: Option<(usize, usize)>,
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        APU_HEAP_BYTES.fetch_sub(self.layout.size() as u64, Ordering::Relaxed);
+        match self.mapped {
+            #[cfg(target_vendor = "apple")]
+            // SAFETY: mapped by `map_block` with this length; the title freed the block and nothing pins it.
+            Some((base, len)) => drop(unsafe { baremetal_platform::mem::release(base as *mut u8, len) }),
+            #[cfg(not(target_vendor = "apple"))]
+            Some(_) => {}
+            // SAFETY: allocated by `heap_alloc` with this layout; the title freed the block and nothing pins it.
+            None => unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) },
+        }
+    }
+}
+
+/// Bytes of a heap block the decoder reads or writes, kept mapped while this lives.
+struct Pinned {
+    _block: Arc<Block>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Pinned {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: inside the block, which the held reference keeps allocated.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above; the title and the audio hardware share the memory like on the console.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
 }
 
 /// From this size a block aligned past 16 bytes is a mapping of its own.
@@ -73,7 +112,7 @@ fn map_block(layout: Layout) -> Option<(*mut u8, (usize, usize))> {
 
 struct Heap {
     /// By host address.
-    blocks: BTreeMap<usize, Block>,
+    blocks: BTreeMap<usize, Arc<Block>>,
     /// Host address by device address.
     by_apu: BTreeMap<u32, usize>,
     /// Free device address ranges, start to end, merged with neighbours.
@@ -155,7 +194,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     }
     APU_HEAP_BYTES.fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, mapped });
+        .insert(ptr as usize, Arc::new(Block { host: ptr as usize, size, apu, layout, mapped }));
     heap.by_apu.insert(apu, ptr as usize);
     Some((ptr, apu))
 }
@@ -167,17 +206,9 @@ fn heap_free(ptr: *mut u8) {
     };
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
-    APU_HEAP_BYTES.fetch_sub(block.layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
     drop(heap);
-    match block.mapped {
-        #[cfg(target_vendor = "apple")]
-        // SAFETY: mapped by `map_block` with this length; the title has freed the block.
-        Some((base, len)) => drop(unsafe { baremetal_platform::mem::release(base as *mut u8, len) }),
-        #[cfg(not(target_vendor = "apple"))]
-        Some(_) => {}
-        // SAFETY: allocated by `heap_alloc` with this layout.
-        None => unsafe { std::alloc::dealloc(ptr, block.layout) },
-    }
+    // The memory goes now, or when the decoder lets go of the last stretch it pinned.
+    drop(block);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -225,17 +256,17 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 }
 
 /// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+/// them all, kept allocated while the result lives.
+fn heap_pin(apu: u32, len: usize) -> Option<Pinned> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    offset
-        .checked_add(len)
-        .is_some_and(|end| end <= heap.blocks[&host].size)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    let block = &heap.blocks[&host];
+    offset.checked_add(len).is_some_and(|end| end <= block.size).then(|| Pinned {
+        _block: Arc::clone(block),
+        ptr: (host + offset) as *mut u8,
+        len,
+    })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -436,24 +467,33 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
-    fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+    fn word(self, word: usize) -> &'static AtomicU32 {
+        // SAFETY: an aligned word inside the context array (64-byte contexts in a 256-aligned block),
+        // which the XMA read guard keeps allocated through every command and decoding pass. The title
+        // reads and writes it concurrently, like the hardware's.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }
     }
 
+    fn get(self, word: usize) -> u32 {
+        self.word(word).load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        self.word(word).store(value, Ordering::Release);
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Changes one field and keeps the rest of the word as it is at the store: the title refills an
+    /// input (word 0's valid bits) while the decoder moves the write block in the same word (#416).
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let _ = self.word(word).fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some((old & !mask) | ((value << shift) & mask))
+        });
     }
 
     fn channels(self) -> usize {
@@ -569,17 +609,27 @@ impl Xma {
     }
 
     /// Fills every enabled context's output as far as it has room; false
-    /// when there was none to fill.
+    /// when there was none to fill. A round writes one block per voice and
+    /// holds each voice's lock only for that: the title's mixer thread waits
+    /// on the lock to move a read block (#416), and a whole ring took one
+    /// decode per frame under it.
     fn pump(&self) -> bool {
         let start = Instant::now();
-        let mut active = 0;
-        for index in self.enabled() {
-            if let (Some(context), Some(voice)) = (
-                self.context(index),
-                &mut *lock(&self.voices[index as usize]),
-            ) {
-                pump(context, voice);
-                active += 1;
+        let mut active;
+        loop {
+            let mut wrote = false;
+            active = 0;
+            for index in self.enabled() {
+                if let (Some(context), Some(voice)) = (
+                    self.context(index),
+                    &mut *lock(&self.voices[index as usize]),
+                ) {
+                    wrote |= fill_block(context, voice);
+                    active += 1;
+                }
+            }
+            if !wrote {
+                break;
             }
         }
         let took = start.elapsed();
@@ -590,41 +640,53 @@ impl Xma {
     }
 }
 
+/// Fills the whole ring as far as it has room.
+#[cfg(test)]
 fn pump(context: Context, voice: &mut Voice) {
+    while fill_block(context, voice) {}
+}
+
+/// Writes the next output block if the ring has room and there is a block's
+/// worth of samples; false when it wrote none. Only a voice whose input has
+/// ended writes a short block, filled up with silence: one that waits for its
+/// input writes nothing, where a block cut at the end of an input put silence
+/// between two inputs of one stream.
+fn fill_block(context: Context, voice: &mut Voice) -> bool {
     let size = context.field(0, 22, 5);
-    if size == 0 {
-        return;
+    if size == 0 || context.field(1, 31, 1) == 0 {
+        return false;
     }
-    while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
-            return;
-        }
-        // The write block is the title's too: taken modulo the ring before
-        // the first write, which would otherwise land past the ring's end.
-        let write = context.field(0, 27, 5) % size;
-        let Some(address) = context.get(7).checked_add(write * BLOCK_BYTES as u32) else {
-            return;
-        };
-        let Some(out) = heap_bytes(address, BLOCK_BYTES) else {
-            return;
-        };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
-        }
-        voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
-        let write = (write + 1) % size;
-        context.set_field(0, 27, 5, write);
-        // The read block is the title's: taken modulo the ring like the
-        // write block and `advance_read`'s. Compared as it is, one at or
-        // past the end would never be met, and a stream that loops would
-        // keep this voice (and its lock) filling forever.
-        if write == context.field(9, 0, 5) % size {
-            // Full: nothing more until the title advances its read block.
-            context.set_field(1, 31, 1, 0);
-        }
+    while voice.pcm.len() < SAMPLES_PER_BLOCK && decode(context, voice) {}
+    if voice.pcm.len() < SAMPLES_PER_BLOCK && !(voice.ended && !voice.pcm.is_empty()) {
+        return false;
     }
+    // The write block is the title's too: taken modulo the ring before
+    // the first write, which would otherwise land past the ring's end.
+    let write = context.field(0, 27, 5) % size;
+    let Some(address) = context.get(7).checked_add(write * BLOCK_BYTES as u32) else {
+        return false;
+    };
+    let Some(mut out) = heap_pin(address, BLOCK_BYTES) else {
+        return false;
+    };
+    for pair in out.bytes_mut().as_chunks_mut::<2>().0 {
+        let sample = voice.pcm.pop_front().unwrap_or(0);
+        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+        pair.copy_from_slice(&sample.to_le_bytes());
+    }
+    drop(out);
+    voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+    let write = (write + 1) % size;
+    context.set_field(0, 27, 5, write);
+    // The read block is the title's: taken modulo the ring like the
+    // write block and `advance_read`'s. Compared as it is, one at or
+    // past the end would never be met, and a stream that loops would
+    // keep this voice (and its lock) filling forever.
+    if write == context.field(9, 0, 5) % size {
+        // Full: nothing more until the title advances its read block.
+        context.set_field(1, 31, 1, 0);
+    }
+    true
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -658,10 +720,11 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(input) = heap_pin(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = input.bytes();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
@@ -736,7 +799,7 @@ fn dump_input(index: u32, context: Context) {
     }
     let dir = std::path::PathBuf::from(dir);
     let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
-    let input = heap_bytes(
+    let input = heap_pin(
         context.get(5) & !0x7ff,
         context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
     );
@@ -744,7 +807,7 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
     let _ = std::fs::write(
         dir.join(format!("{n:02}-{index}.xma")),
-        input.unwrap_or_default(),
+        input.as_ref().map_or(&[][..], Pinned::bytes),
     );
 }
 
@@ -940,11 +1003,17 @@ extern "system" fn submit(
         *lock(&SEEN) |= 1 << command;
         tracing::info!(command, "first coprocessor command of this kind");
     }
-    let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
+    // An XMA command waits for its voice's lock and touches nothing the
+    // state's lock guards, so it runs without it: the title's message reads
+    // and other commands on the object do not wait behind a voice (#416).
+    if xma_command(command, word) {
+        return finish(this, command, id, notification);
+    }
+    let mut state = state(this);
     match command {
         REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
         UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
@@ -952,13 +1021,19 @@ extern "system" fn submit(
             let flowgraph = word(1).unwrap_or(0);
             state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
         }
-        _ if xma_command(command, word) => {}
         // shortcut: context updates and the other SHAPE units' commands are
         // acknowledged but not carried out; add them when a title sends
         // them (each kind is logged once above).
         _ => {}
     }
+    drop(state);
+    finish(this, command, id, notification)
+}
+
+/// A submitted command's acknowledgement and notification word.
+fn finish(this: *mut Acp, command: u32, id: u64, notification: u32) -> HRESULT {
     if id != 0 {
+        let mut state = state(this);
         let mut done = [0u8; 16];
         done[..4].copy_from_slice(&command.to_le_bytes());
         done[4..12].copy_from_slice(&id.to_le_bytes());
@@ -967,15 +1042,15 @@ extern "system" fn submit(
         state.post(COMMAND_COMPLETED, &done);
     }
     if notification != 0
-        && let Some(bytes) = heap_bytes(notification, size_of::<u32>())
+        && let Some(mut word) = heap_pin(notification, size_of::<u32>())
     {
-        let ptr = bytes.as_mut_ptr();
+        let ptr = word.bytes_mut().as_mut_ptr();
         if (ptr as usize).is_multiple_of(align_of::<u32>()) {
-            // SAFETY: a 4-byte aligned u32 inside a live heap block.
+            // SAFETY: a 4-byte aligned u32 inside a pinned heap block.
             unsafe { ptr.cast::<u32>().write_volatile(1) };
         } else {
             for (i, byte) in 1u32.to_le_bytes().into_iter().enumerate() {
-                // SAFETY: `bytes` holds 4 bytes inside a live heap block.
+                // SAFETY: `word` holds 4 bytes inside a pinned heap block.
                 unsafe { ptr.add(i).write_volatile(byte) };
             }
         }
@@ -1662,7 +1737,7 @@ mod tests {
         assert_eq!(ApuAlloc(&mut ptr, &mut apu, 8, 16, 1), S_OK);
 
         // Overflowing length must not wrap `offset + len`.
-        assert!(heap_bytes(apu + 4, usize::MAX).is_none());
+        assert!(heap_pin(apu + 4, usize::MAX).is_none());
 
         // A notification word near the end of a heap block (< 4 bytes left) is ignored;
         // aligned and unaligned addresses that fit write `1u32` cleanly.
@@ -1693,12 +1768,13 @@ mod tests {
             let mut heap = lock(&HEAP);
             heap.blocks.insert(
                 host_addr,
-                Block {
+                Arc::new(Block {
+                    host: host_addr,
                     size: BLOCK_BYTES,
                     apu: low_apu,
                     layout: Layout::from_size_align(BLOCK_BYTES, 16).unwrap(),
                     mapped: None,
-                },
+                }),
             );
             heap.by_apu.insert(low_apu, host_addr);
         }
@@ -1729,7 +1805,8 @@ mod tests {
         {
             let mut heap = lock(&HEAP);
             heap.by_apu.remove(&low_apu);
-            heap.blocks.remove(&host_addr);
+            // The block is the test's vector, which frees itself.
+            std::mem::forget(heap.blocks.remove(&host_addr));
         }
         assert_eq!(voice.trace.produced, 0, "wrapped output address must not write");
         assert!(guard.iter().all(|&b| b == 0x55), "wrapped write corrupted low APU block");
@@ -1772,5 +1849,88 @@ mod tests {
         // SAFETY: live until `release(acp)` below.
         assert_eq!(unsafe { (*acp).functions() }, bridged);
         release(acp);
+    }
+
+    /// The title changes a context word (an input's packet count here) while
+    /// the decoder moves its write block in the same word: neither change is
+    /// lost.
+    #[test]
+    fn a_context_field_keeps_the_titles_concurrent_changes() {
+        const TITLE_CHANGES: u32 = 4000;
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let title_word = context.word(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..TITLE_CHANGES {
+                    // The title adds one to bits 0-11 as a whole-word store.
+                    let _ = title_word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+                        Some((w & !0xfff) | ((w + 1) & 0xfff))
+                    });
+                    std::hint::spin_loop();
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut write = 0;
+            while !done.load(Ordering::Acquire) {
+                write = (write + 1) % 32;
+                context.set_field(0, 27, 5, write);
+            }
+            assert_eq!(context.field(0, 27, 5), write);
+        });
+        assert_eq!(context.field(0, 0, 12), TITLE_CHANGES, "a title change was lost");
+    }
+
+    /// `ApuFree` of a block the decoder is reading takes its address range
+    /// back but leaves its memory until the decoder lets go of it.
+    #[test]
+    fn a_freed_block_lives_while_the_decoder_holds_it() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x1000, 0x800, 1), S_OK);
+        // SAFETY: 0x1000 bytes were allocated.
+        unsafe { ptr.cast::<u8>().write_bytes(0xa5, 0x1000) };
+        let live = apu_heap_bytes();
+        let pinned = heap_pin(apu + 0x100, 0x800).expect("inside the block");
+        ApuFree(ptr);
+        assert_eq!(ApuMapVirtualAddress(ptr), 0, "the title's block is gone");
+        assert!(heap_pin(apu + 0x100, 0x10).is_none());
+        assert_eq!(apu_heap_bytes(), live, "the memory went while the decoder held it");
+        assert!(pinned.bytes().iter().all(|&b| b == 0xa5));
+        drop(pinned);
+        assert_eq!(apu_heap_bytes(), live - 0x1000);
+    }
+
+    /// An XMA command does not wait for the coprocessor's state lock, which
+    /// the title's message reads take.
+    #[test]
+    fn xma_commands_do_not_wait_for_the_message_queue() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 2, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        let m = acp_methods(acp);
+        assert_eq!((m.connect)(acp, 16, 16), S_OK);
+        let held = state(acp);
+        let address = acp as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let submitter = std::thread::spawn(move || {
+            let acp = address as *mut Acp;
+            let words = [1u32, 1];
+            let r = (acp_methods(acp).submit)(acp, ADVANCE_XMA_READ, 0, u32::MAX, words.as_ptr().cast(), 0);
+            let _ = tx.send(r);
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        submitter.join().unwrap();
+        release(acp);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        assert_eq!(answer, Ok(S_OK), "the XMA command waited for the state lock");
     }
 }
