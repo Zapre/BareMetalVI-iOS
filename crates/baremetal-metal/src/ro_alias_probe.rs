@@ -21,9 +21,11 @@
 //! copy and read by a compute pass (a blit if no kernel could be made) into a buffer of Metal's own.
 //! One line says, for each: whether Metal made the buffer, whether the pass completed with the
 //! page's bytes, what `mincore` said of the page (`-` clean, `M` modified through this mapping, `O`
-//! through another) before wrapping, once wrapped and after the pass, and how many KiB the process
-//! wrote to storage when the page was flushed afterwards (`msync`): a page the wiring dirtied is
-//! written then. On its own thread, each pass with a time limit: nothing waits for it.
+//! through another) before wrapping, once wrapped, after the pass, once the buffer and the command
+//! buffer were released, once Metal's deallocator said it let the memory go, and after the flush
+//! (`msync`); how long the deallocator took; and how many KiB the process wrote to storage at the
+//! flush: a page the wiring dirtied is written then, if the flush can clean it (build 1344's
+//! probe flushed with the command buffer still holding the buffer, and wrote nothing). On its own thread, each pass with a time limit: nothing waits for it.
 //!
 //! If `rw` turns `M` and is written when flushed while `alias` stays `-` with nothing written, a
 //! read-only alias of the pools' pages the GPU only reads is the cure the guess says.
@@ -144,9 +146,16 @@ fn case(dev: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLComma
     let first = unsafe { at.read_volatile() };
     let before = modified(at, page);
     let start = written();
+    // Set by Metal once it has let the memory go (the buffer's last reference gone, the work that
+    // named it included): only then is the page no longer wired for it.
+    let freed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal = freed.clone();
+    let dealloc = block2::RcBlock::new(move |_: std::ptr::NonNull<std::ffi::c_void>, _: usize| {
+        signal.store(true, std::sync::atomic::Ordering::Release);
+    });
     // SAFETY: the page stays mapped until after the buffer is released (the caller unmaps it).
     let made = std::ptr::NonNull::new(at.cast_mut().cast()).and_then(|p| unsafe {
-        dev.newBufferWithBytesNoCopy_length_options_deallocator(p, page, MTLResourceOptions::StorageModeShared, None)
+        dev.newBufferWithBytesNoCopy_length_options_deallocator(p, page, MTLResourceOptions::StorageModeShared, Some(&dealloc))
     });
     let Some(buf) = made else {
         return format!("made=no (Metal refused it), modified before {before}");
@@ -173,13 +182,22 @@ fn case(dev: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLComma
     // SAFETY: `out` holds `page` bytes, read once the pass completed.
     let data = done && first == expect && unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), page) }.iter().all(|&b| b == expect);
     let after = modified(at, page);
+    // The command buffer holds the buffer too: both go, then Metal's deallocator says it let go.
+    drop(cb);
     drop(buf);
     let released = modified(at, page);
+    let since = std::time::Instant::now();
+    while !freed.load(std::sync::atomic::Ordering::Acquire) && since.elapsed() < PASS_LIMIT {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let dealloc = if freed.load(std::sync::atomic::Ordering::Acquire) { format!("{} ms", since.elapsed().as_millis()) } else { "not run".into() };
+    let let_go = modified(at, page);
     // SAFETY: a mapped page of the caller's; a flush only writes it to its file if it is dirty.
     let synced = unsafe { libc::msync(flush.cast_mut().cast(), page, libc::MS_SYNC) } == 0;
     let kib = written().saturating_sub(start) >> 10;
+    let flushed = modified(at, page);
     format!(
-        "made=yes pass={pass} data={} modified before/wrapped/after/released={before}/{wrapped}/{after}/{released} written_when_flushed={}",
+        "made=yes pass={pass} data={} modified before/wrapped/after/released/let-go/flushed={before}/{wrapped}/{after}/{released}/{let_go}/{flushed} deallocator={dealloc} written_when_flushed={}",
         if data { "ok" } else { "wrong" },
         if synced { format!("{kib} KiB") } else { "? (msync failed)".into() }
     )

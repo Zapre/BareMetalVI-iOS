@@ -1143,10 +1143,11 @@ impl PoolBacking {
     /// From the switch's value, the size in bytes from which a pool is file-backed: `file` is
     /// every pool (0), `file:<MiB>` the pools of at least that many MiB (the large ones, while
     /// the small or busy ones stay anonymous and are never read back from storage); unset, empty
-    /// or `anon` is none (`None`).
+    /// or `anon` is none (`None`). A `,clean` after the value is [`pools_cleaned`]'s, not the
+    /// backing's.
     fn file_from(raw: Option<&str>) -> io::Result<Option<usize>> {
-        let bad = |v: &str| io::Error::other(format!("BAREMETAL_POOL_BACKING={v}: anon, file or file:<MiB>"));
-        match raw.map(str::trim) {
+        let bad = |v: &str| io::Error::other(format!("BAREMETAL_POOL_BACKING={v}: anon, file or file:<MiB>, each with ,clean or not"));
+        match raw.map(|v| clean_suffix(v).0) {
             None | Some("" | "anon") => Ok(None),
             Some("file") => Ok(Some(0)),
             Some(v) => match v.strip_prefix("file:").map(|mib| mib.trim().parse::<usize>()) {
@@ -1192,6 +1193,40 @@ impl PoolBacking {
             PoolBacking::File => "file",
         }
     }
+}
+
+/// `value` without a trailing `,clean`, and whether it had one.
+fn clean_suffix(value: &str) -> (&str, bool) {
+    let v = value.trim();
+    match v.rsplit_once(',') {
+        Some((rest, tail)) if tail.trim() == "clean" => (rest.trim(), true),
+        _ => (v, false),
+    }
+}
+
+/// `BAREMETAL_POOL_BACKING=<backing>,clean`: the GPU side flushes the pages of a file-backed pool
+/// that its buffers no longer hold, in the background ([`flush_async`]), so that the system finds
+/// them clean when it wants their memory, instead of writing them out first while a thread waits.
+pub fn pools_cleaned() -> bool {
+    static CLEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CLEAN.get_or_init(|| baremetal_core::switches::POOL_BACKING.var().ok().is_some_and(|v| clean_suffix(&v).1))
+}
+
+/// Asks the system to write the dirty pages of `[addr, addr + len)` (whole 16 KiB pages around it)
+/// to their file, without waiting (`msync(MS_ASYNC)`). Pages of anonymous memory have no file:
+/// nothing is written for them.
+///
+/// # Safety
+/// The range must be mapped (a pool's own mapping); its contents are not changed.
+pub unsafe fn flush_async(addr: *mut u8, len: usize) -> io::Result<()> {
+    const MS_ASYNC: i32 = 0x1;
+    let from = addr as usize & !(KERNEL_PAGE - 1);
+    let to = (addr as usize).saturating_add(len).next_multiple_of(KERNEL_PAGE);
+    // SAFETY: the caller's mapped range, widened to whole kernel pages of it.
+    if to > from && unsafe { msync(from as *mut _, to - from, MS_ASYNC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl PagePool {
@@ -1651,6 +1686,24 @@ mod tests {
         assert!(PoolBacking::file_from(Some("disk")).is_err());
         assert!(PoolBacking::file_from(Some("file:big")).is_err());
         assert!(PoolBacking::file_from(Some("file:")).is_err());
+        assert_eq!(PoolBacking::file_from(Some("file,clean")).unwrap(), Some(0));
+        assert_eq!(PoolBacking::file_from(Some(" file:2048 , clean ")).unwrap(), Some(2048 << 20));
+        assert_eq!(clean_suffix(" file:2048,clean "), ("file:2048", true));
+        assert_eq!(clean_suffix("file"), ("file", false));
+        assert!(PoolBacking::file_from(Some("anon,clean")).unwrap().is_none());
+    }
+
+    /// A flush of a file-backed pool's dirty page returns at once and leaves its bytes.
+    #[test]
+    fn a_pool_range_is_flushed_without_waiting() {
+        let pool = PagePool::new_file_backed(4 * KERNEL_PAGE, &std::env::temp_dir()).unwrap();
+        let base = pool.base().unwrap();
+        // SAFETY: inside the pool's own mapping.
+        unsafe {
+            base.add(KERNEL_PAGE + 3).write(0x5A);
+            flush_async(base.add(KERNEL_PAGE + 3), 1).unwrap();
+            assert_eq!(base.add(KERNEL_PAGE + 3).read(), 0x5A);
+        }
     }
 
     #[test]

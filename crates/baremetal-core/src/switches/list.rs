@@ -30,7 +30,7 @@ super::switches! {
     PIPELINE_WARM_THREADS: Int = "2", Host, Experimental, Value,
         "Background threads that make stored pipelines at boot, 1 to 4, below the title's priority";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,
-        "Title page pools: anon = anonymous memory; file = unlinked temp files, outside an iOS footprint; file:<MiB> = large only";
+        "Title page pools: anon; file = unlinked temp files, outside the footprint; file:<MiB> = large only; ,clean flushes freed";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
         "Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off";
     STREAM_BUDGET_MIB: Int = "2048 on iOS, else the title's", Host, Experimental, Value,

@@ -74,6 +74,9 @@ pub struct Watched {
     swept_at: usize,
     /// Calls of [`Self::in_use`] since.
     asked: u32,
+    /// [`cleaner`]: the units no buffer lies over any more are kept in `freed` when sweeps find them.
+    collect: bool,
+    freed: Vec<usize>,
 }
 
 fn units(ranges: &[(usize, usize)]) -> impl Iterator<Item = usize> + '_ {
@@ -99,7 +102,7 @@ impl Watched {
 
     /// Drops the buffers that are gone for good from the list.
     pub fn sweep(&mut self) {
-        let over = &mut self.over;
+        let (over, freed, collect) = (&mut self.over, &mut self.freed, self.collect);
         self.buffers.retain(|(ranges, gone)| {
             let stays = !gone.load(Ordering::Acquire);
             if !stays {
@@ -108,6 +111,9 @@ impl Watched {
                         *e.get_mut() -= 1;
                         if *e.get() == 0 {
                             e.remove();
+                            if collect {
+                                freed.push(unit);
+                            }
                         }
                     }
                 }
@@ -146,6 +152,23 @@ impl Watched {
         self.covered(address, len)
     }
 
+    /// The pool memory no buffer has lain over since the last call, in ranges (address, bytes),
+    /// sorted and merged, less what a buffer made since lies over again ([`cleaner`]).
+    pub fn take_freed(&mut self) -> Vec<(usize, usize)> {
+        let mut units = std::mem::take(&mut self.freed);
+        units.retain(|unit| !self.over.contains_key(unit));
+        units.sort_unstable();
+        units.dedup();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for unit in units {
+            match ranges.last_mut() {
+                Some((at, n)) if *at + *n == unit * UNIT => *n += UNIT,
+                _ => ranges.push((unit * UNIT, UNIT)),
+            }
+        }
+        ranges
+    }
+
     /// The buffers that are not gone, and the bytes of their ranges (a page under two buffers
     /// counts twice).
     pub fn census(&mut self) -> (usize, u64) {
@@ -171,6 +194,8 @@ fn overlaps(hole: Option<(usize, usize)>, ranges: &[(usize, usize)]) -> bool {
 /// made. Where a hole is being made under one of the ranges ([`start_hole`]) it returns when
 /// the hole is done, or after two seconds.
 pub fn watch(ranges: Vec<(usize, usize)>) -> Arc<AtomicBool> {
+    #[cfg(target_vendor = "apple")]
+    cleaner::start();
     // Watched first, then the look for a hole: `start_hole` does the two the other way round.
     let gone = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).watch(ranges.clone());
     let hole = HOLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,9 +253,109 @@ pub fn census() -> (usize, u64) {
     WATCHED.lock().unwrap_or_else(|e| e.into_inner()).census()
 }
 
+/// `BAREMETAL_POOL_BACKING=<backing>,clean`: pool pages flushed to their file once no buffer of
+/// the GPU's holds them.
+///
+/// Metal wires every page of a buffer it is given without a copy, for writing, so a file-backed
+/// pool's page the GPU only read is dirty all the same (the phone's probe, build 1344: through
+/// today's read/write wrap, `-/-/M/M`). Before the system can take such a page back it writes it
+/// to the file, and whatever waits for the page waits for that write: a world entry wrote 1.4 GB
+/// back while title threads stood on stores into pool pages and the submit thread in the kernel
+/// (launch 1797652699). Here, once the last buffer over a page is gone (Metal's deallocator ran,
+/// [`watch`]'s flag), the page is flushed in the background (`msync(MS_ASYNC)`): the same bytes,
+/// written earlier and off the paths that wait, so the system finds the page clean.
+///
+/// guess: pages the GPU just let go are the ones the system takes next; flushing pages that are
+/// written again soon is wasted I/O. At most [`PER_TICK`] bytes are asked for every [`EVERY`],
+/// so that the flushes cannot flood the storage queue the title's page-ins wait in.
+#[cfg(target_vendor = "apple")]
+mod cleaner {
+    use super::WATCHED;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+    const PER_TICK: usize = 64 << 20;
+    const SAY_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Bytes asked to be flushed, ranges, and flushes the system refused, since the last line.
+    static DONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(super) fn start() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if !baremetal_platform::mem::pools_cleaned() {
+            return;
+        }
+        ONCE.call_once(|| {
+            WATCHED.lock().unwrap_or_else(|e| e.into_inner()).collect = true;
+            let started = std::thread::Builder::new().name("pool cleaner".into()).spawn(run);
+            tracing::info!(ok = started.is_ok(), every_ms = EVERY.as_millis() as u64, per_tick_mib = PER_TICK >> 20, "pool cleaner: pool pages no GPU buffer holds any more are flushed to their file in the background (BAREMETAL_POOL_BACKING=...,clean)");
+        });
+    }
+
+    fn run() {
+        let mut waiting: std::collections::VecDeque<(usize, usize)> = Default::default();
+        let mut said = std::time::Instant::now();
+        loop {
+            std::thread::sleep(EVERY);
+            {
+                let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+                w.sweep();
+                waiting.extend(w.take_freed());
+            }
+            let mut budget = PER_TICK;
+            while budget > 0 {
+                let Some((at, n)) = waiting.pop_front() else { break };
+                let now = n.min(budget);
+                if now < n {
+                    waiting.push_front((at + now, n - now));
+                }
+                budget -= now;
+                // SAFETY: a pool's own mapping, which stays mapped until the pool is let go; a
+                // range of a pool let go since is refused by the system, and counted.
+                let flushed = unsafe { baremetal_platform::mem::flush_async(at as *mut u8, now) };
+                DONE[if flushed.is_ok() { 0 } else { 2 }].fetch_add(if flushed.is_ok() { now as u64 } else { 1 }, Relaxed);
+                DONE[1].fetch_add(1, Relaxed);
+            }
+            if said.elapsed() >= SAY_EVERY && DONE.iter().any(|d| d.load(Relaxed) != 0) {
+                said = std::time::Instant::now();
+                let take = |i: usize| DONE[i].swap(0, Relaxed);
+                let (bytes, ranges, refused) = (take(0), take(1), take(2));
+                let left: usize = waiting.iter().map(|r| r.1).sum();
+                tracing::info!(flushed_mib = bytes >> 20, ranges, refused, waiting_mib = left >> 20, "pool cleaner: pool pages no GPU buffer holds asked to be written to their file in the last ten seconds");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cleaner's units: those no buffer lies over once a sweep finds their last buffer gone,
+    /// merged into ranges; not one another buffer still lies over, nor one a buffer made since
+    /// lies over again; and nothing while nobody collects.
+    #[test]
+    fn units_no_buffer_holds_any_more_are_handed_out_once() {
+        let mut w = Watched { collect: true, ..Watched::default() };
+        let a = w.watch(vec![(0x10_0000, 4 * UNIT)]);
+        let b = w.watch(vec![(0x10_0000 + 3 * UNIT, 2 * UNIT)]);
+        a.store(true, Ordering::Release);
+        w.sweep();
+        assert_eq!(w.take_freed(), [(0x10_0000, 3 * UNIT)], "the unit under the other buffer stays");
+        assert!(w.take_freed().is_empty(), "handed out once");
+        let c = w.watch(vec![(0x10_0000 + 5 * UNIT, UNIT)]);
+        b.store(true, Ordering::Release);
+        w.sweep();
+        let _again = w.watch(vec![(0x10_0000 + 3 * UNIT, UNIT)]);
+        assert_eq!(w.take_freed(), [(0x10_0000 + 4 * UNIT, UNIT)], "a unit wrapped again is left");
+        drop(c);
+
+        let mut quiet = Watched::default();
+        let d = quiet.watch(vec![(0x20_0000, UNIT)]);
+        d.store(true, Ordering::Release);
+        quiet.sweep();
+        assert!(quiet.take_freed().is_empty(), "nobody collects");
+    }
 
     /// A page is in use while a buffer over it is not gone for good, and not after.
     #[test]
