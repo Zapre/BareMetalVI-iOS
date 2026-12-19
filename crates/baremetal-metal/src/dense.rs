@@ -509,6 +509,34 @@ impl<R, V> Dense<R, V> {
         r
     }
 
+    /// Under wired pressure (`pool_relief::wired_excess`): the largest members leave the set until
+    /// it holds at most `target` bytes, by `held` (Metal's count) less what leaves, or the members'
+    /// own sizes summed. They are then outside it: a pass that reaches one names it itself
+    /// ([`Self::each_outside`]), as one a capped set leaves out. How many left, and their bytes.
+    pub fn shed_to(&mut self, target: u64, held: Option<u64>, size: impl Fn(&R) -> u64, mut remove: impl FnMut(&R)) -> (usize, u64) {
+        let mut members: Vec<(u64, u32)> = self
+            .allocations
+            .iter()
+            .enumerate()
+            .filter_map(|(id, a)| a.as_ref().filter(|a| a.committed && a.count != 0).map(|a| (size(&a.resource), id as u32)))
+            .collect();
+        let mut bytes = held.unwrap_or_else(|| members.iter().map(|m| m.0).sum());
+        members.sort_unstable_by(|a, b| b.cmp(a));
+        let (mut left, mut gone) = (0, 0u64);
+        for (bytes_of, id) in members {
+            if bytes <= target {
+                break;
+            }
+            let a = self.allocations[id as usize].as_mut().expect("a member");
+            remove(&a.resource);
+            a.committed = false;
+            bytes = bytes.saturating_sub(bytes_of);
+            left += 1;
+            gone += bytes_of;
+        }
+        (left, gone)
+    }
+
     /// Whether allocation `key` is in the set as of the last reconciliation.
     pub fn committed(&self, key: usize) -> bool {
         self.ids.get(&key).is_some_and(|&id| self.allocations[id as usize].as_ref().is_some_and(|a| a.committed))
@@ -602,6 +630,35 @@ mod tests {
         // A larger limit: the 100 comes in, once.
         let r = dense.reconcile_within(SetLimit { bytes: 200, step: u64::MAX, floor: 0 }, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
         assert_eq!((r.adds, r.outside, r.bytes), (1, 0, 146));
+    }
+
+    /// Under wired pressure the largest members go to the passes until the set is under the target,
+    /// and a commit that adds nothing keeps them out; once the pressure is gone they come back.
+    #[test]
+    fn a_set_under_wired_pressure_gives_its_largest_members_to_the_passes() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(PAGE, true);
+        for (index, size) in [100usize, 5, 40, 60, 1].into_iter().enumerate() {
+            dense.set(index, Some(size), || Rc::new(size), None);
+        }
+        let all = SetLimit::NONE;
+        let r = dense.reconcile_within(all, None, |r| **r as u64, |_| 0, |_| {}, |_| {});
+        assert_eq!((r.adds, r.bytes), (5, 206));
+        // 206 held, the excess 100: the 100 goes, nothing more.
+        let mut removed = Vec::new();
+        let (left, bytes) = dense.shed_to(106, Some(206), |r| **r as u64, |r| removed.push(**r));
+        assert_eq!((left, bytes, removed), (1, 100, vec![100]));
+        let r = dense.reconcile_within(SetLimit { step: 0, ..all }, Some(106), |r| **r as u64, |_| 0, |_| {}, |_| {});
+        assert_eq!((r.adds, r.outside, r.outside_bytes), (0, 1, 100), "kept out while nothing is added");
+        let mut outside = Vec::new();
+        dense.each_outside(|key, _| outside.push(key));
+        assert_eq!(outside, [100], "the passes name it");
+        // A larger excess takes the next largest, one at a time, until under the target.
+        let (left, bytes) = dense.shed_to(10, Some(106), |r| **r as u64, |_| {});
+        assert_eq!((left, bytes), (2, 100), "the 60 and the 40");
+        assert!(dense.committed(5) && dense.committed(1));
+        // The pressure gone: they come back.
+        let r = dense.reconcile_within(all, Some(6), |r| **r as u64, |_| 0, |_| {}, |_| {});
+        assert_eq!((r.adds, r.outside), (3, 0));
     }
 
     /// Under random writes and commits with a limit: each commit adds or removes an allocation at

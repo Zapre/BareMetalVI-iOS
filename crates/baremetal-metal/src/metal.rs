@@ -1634,9 +1634,11 @@ impl ComputeBackend for Metal {
         let mut members = self.pool_relief.then(|| crate::pool_relief::MEMBERS.lock().unwrap_or_else(|e| e.into_inner()));
         let submission = members.as_mut().map(|m| {
             let n = m.begin(crate::gfx::work_mark());
-            if m.due(crate::pressure::relief_asked_so_far()) {
+            let wired_over = crate::pool_relief::wired_excess().is_some();
+            let due = m.due_window(crate::pressure::relief_asked_so_far(), crate::pressure::gpu_failures_so_far(), wired_over, std::time::Instant::now());
+            if let Some(window) = due {
                 let (mut left, mut bytes) = (0usize, 0u64);
-                for key in m.idle(crate::gfx::work_done) {
+                for key in m.idle(window, crate::gfx::work_done) {
                     // SAFETY: a member's buffer is alive: its drop takes it out of the members
                     // under this lock first (`pool_relief::dropped`).
                     let b = unsafe { &*(key as *const Buffer) };
@@ -1648,7 +1650,7 @@ impl ComputeBackend for Metal {
                 }
                 if left > 0 {
                     set.commit();
-                    tracing::info!(left, mib = bytes >> 20, idle_submissions = crate::pool_relief::IDLE_SUBMISSIONS, "metal: pool set relief: under memory pressure, pool buffers no submission named lately left the queues' set (BAREMETAL_METAL_RESIDENCY_SETS=pool-relief); they join it again when named");
+                    tracing::info!(left, mib = bytes >> 20, idle_submissions = window, wired_over, "metal: pool set relief: under memory pressure, pool buffers no submission named lately left the queues' set (BAREMETAL_METAL_RESIDENCY_SETS=pool-relief); they join it again when named");
                 }
             }
             n

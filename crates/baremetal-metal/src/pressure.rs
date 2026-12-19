@@ -38,6 +38,7 @@ pub struct Pressure {
 
 /// The app's entry: call it when the system sends a memory warning. Safe on any thread.
 pub fn system_warning() {
+    TOTAL.fetch_add(1, Relaxed);
     COUNTS[0].fetch_add(1, Relaxed);
     RAISED.fetch_or(WARNING, Relaxed);
 }
@@ -52,6 +53,8 @@ pub(crate) fn raised_so_far() -> u32 {
 /// A command buffer failed with `MTLCommandBufferErrorOutOfMemory`.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn gpu_out_of_memory() {
+    TOTAL.fetch_add(1, Relaxed);
+    GPU_TOTAL.fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(1, Relaxed);
     RAISED.fetch_or(GPU, Relaxed);
 }
@@ -60,20 +63,30 @@ pub(crate) fn gpu_out_of_memory() {
 /// Only the pool set's relief reads it ([`relief_asked_so_far`], `pool_relief`): texture copies
 /// stay until a real warning. Safe on any thread.
 pub fn running_low() {
-    LOW.fetch_add(1, Relaxed);
+    TOTAL.fetch_add(1, Relaxed);
 }
 
-static LOW: AtomicU32 = AtomicU32::new(0);
+/// Every pressure so far, running low included, and the GPU's out-of-memory failures alone:
+/// never reset ([`take`] resets what it gives out), so a reader that compares sees each new one.
+static TOTAL: AtomicU32 = AtomicU32::new(0);
+static GPU_TOTAL: AtomicU32 = AtomicU32::new(0);
 
 /// Pressures of every kind so far, running low included: what the pool set's relief acts on.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn relief_asked_so_far() -> u32 {
-    raised_so_far().wrapping_add(LOW.load(Relaxed))
+    TOTAL.load(Relaxed)
+}
+
+/// Command buffers the GPU failed for want of memory, so far.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn gpu_failures_so_far() -> u32 {
+    GPU_TOTAL.load(Relaxed)
 }
 
 /// The allocator refused a host allocation that its caller puts off instead of ending the app.
 /// Safe on any thread.
 pub fn allocation_refused() {
+    TOTAL.fetch_add(1, Relaxed);
     COUNTS[2].fetch_add(1, Relaxed);
     RAISED.fetch_or(ALLOCATION, Relaxed);
 }

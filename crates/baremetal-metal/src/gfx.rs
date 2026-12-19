@@ -456,7 +456,16 @@ impl Heap {
                     let kind = |a: &Res| crate::memory_trace::allocation_kind(a);
                     // Nothing is added while the device is low on free memory (`SetLimit::admitting`).
                     let free = (self.limit != crate::dense::SetLimit::NONE).then(crate::memory_trace::free_mib).flatten();
-                    let limit = self.limit.admitting(free.map(|mib| mib << 20));
+                    let mut limit = self.limit.admitting(free.map(|mib| mib << 20));
+                    // `pool-relief`: with the phone's wired memory past its ceiling, the largest
+                    // members go to the passes until the set is that much smaller, and none is added.
+                    let (mut shed, mut shed_bytes) = (0, 0);
+                    if let (Some(excess), Some(now)) = (crate::pool_relief::wired_excess(), held) {
+                        limit.step = 0;
+                        (shed, shed_bytes) = dense.shed_to(now.saturating_sub(excess), held, size, remove);
+                        crate::pool_relief::note_shed(shed, shed_bytes);
+                    }
+                    let held = held.map(|h| h.saturating_sub(shed_bytes));
                     let r = dense.reconcile_within(limit, held, size, kind, add, remove);
                     if limit.step == 0 && r.outside != 0 {
                         HELD_LOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -467,7 +476,7 @@ impl Heap {
                     }
                     note_left_out(&r);
                     waits = r.again;
-                    (r.adds, r.removes)
+                    (r.adds, r.removes + shed as u64)
                 }
                 None => crate::residency::reconcile(&counts, &mut in_set, &retired, add, remove),
             };

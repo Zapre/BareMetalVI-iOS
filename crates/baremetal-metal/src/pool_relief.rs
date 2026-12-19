@@ -23,6 +23,11 @@ use std::collections::{HashMap, VecDeque};
 /// Submissions a pool buffer goes unnamed before a pressure may take it out of the set (about
 /// six frames at 40 a frame).
 pub(crate) const IDLE_SUBMISSIONS: u64 = 256;
+/// The window after a GPU out-of-memory failure or while the phone's wired memory is past its
+/// ceiling: what is not named within about a frame goes.
+pub(crate) const SHORT_IDLE_SUBMISSIONS: u64 = 32;
+/// The least time between two reliefs while wired memory stays past its ceiling.
+const WIRED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// The submissions whose start marks are kept.
 const MARKS_KEPT: usize = 4096;
 
@@ -35,8 +40,11 @@ pub(crate) struct Members {
     seen: HashMap<usize, u64>,
     /// The work mark at the start of each recent submission, oldest first.
     marks: VecDeque<(u64, u64)>,
-    /// The pressure count relief last acted on.
+    /// The pressure count relief last acted on, the GPU failures it last saw, and when it last
+    /// acted for wired memory.
     relieved: u32,
+    gpu_seen: u32,
+    wired_at: Option<std::time::Instant>,
 }
 
 impl Members {
@@ -74,13 +82,29 @@ impl Members {
         due
     }
 
-    /// The members unnamed for [`IDLE_SUBMISSIONS`] whose last submission's work is `done`.
-    pub(crate) fn idle(&self, done: impl Fn(u64) -> bool) -> Vec<usize> {
+    /// The idle window a relief now uses, if one is due: [`SHORT_IDLE_SUBMISSIONS`] after a new
+    /// GPU out-of-memory failure (`gpu`) or, at most every [`WIRED_EVERY`], while wired memory is
+    /// past its ceiling (`wired_over`); [`IDLE_SUBMISSIONS`] for any other new pressure (`raised`).
+    pub(crate) fn due_window(&mut self, raised: u32, gpu: u32, wired_over: bool, now: std::time::Instant) -> Option<u64> {
+        let new = self.due(raised);
+        if gpu != self.gpu_seen {
+            self.gpu_seen = gpu;
+            return Some(SHORT_IDLE_SUBMISSIONS);
+        }
+        if wired_over && self.wired_at.is_none_or(|t| now.duration_since(t) >= WIRED_EVERY) {
+            self.wired_at = Some(now);
+            return Some(SHORT_IDLE_SUBMISSIONS);
+        }
+        new.then_some(IDLE_SUBMISSIONS)
+    }
+
+    /// The members unnamed for `window` submissions whose last submission's work is `done`.
+    pub(crate) fn idle(&self, window: u64, done: impl Fn(u64) -> bool) -> Vec<usize> {
         let now = self.submissions;
         let mut keys: Vec<usize> = self
             .seen
             .iter()
-            .filter(|&(_, &n)| now.saturating_sub(n) >= IDLE_SUBMISSIONS && self.after(n).is_some_and(&done))
+            .filter(|&(_, &n)| now.saturating_sub(n) >= window && self.after(n).is_some_and(&done))
             .map(|(&key, _)| key)
             .collect();
         keys.sort_unstable();
@@ -92,6 +116,67 @@ pub(crate) static MEMBERS: std::sync::LazyLock<std::sync::Mutex<Members>> = std:
 
 /// Whether relief keeps its members (the switch's value): set once, by `Metal::new`.
 pub(crate) static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `BAREMETAL_TEXTURE_WIRED_CEILING_MB` (the texture budget's own ceiling): bytes of the phone's
+/// wired memory past which relief gives back (0: never). Unset: 8,192 MiB on a phone, off
+/// elsewhere.
+fn wired_ceiling(var: Option<&str>, phone: bool) -> u64 {
+    match var.map(str::trim) {
+        Some(v) => v.parse::<u64>().map_or(0, |mb| mb << 20),
+        None if phone => 8192 << 20,
+        None => 0,
+    }
+}
+
+/// With relief on, the bytes of the phone's wired memory past the ceiling, read at most twice a
+/// second; `None` when it is not past it (or relief is off).
+#[cfg(target_vendor = "apple")]
+pub(crate) fn wired_excess() -> Option<u64> {
+    if !ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ceiling = *CEILING.get_or_init(|| {
+        wired_ceiling(baremetal_core::switches::TEXTURE_WIRED_CEILING_MB.var().ok().as_deref(), cfg!(target_os = "ios"))
+    });
+    if ceiling == 0 {
+        return None;
+    }
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let excess = match *last {
+        Some((at, excess)) if at.elapsed() < std::time::Duration::from_millis(500) => excess,
+        _ => {
+            let excess = crate::memory_trace::wired_mib().map_or(0, |mib| (mib << 20).saturating_sub(ceiling));
+            *last = Some((std::time::Instant::now(), excess));
+            excess
+        }
+    };
+    (excess > 0).then_some(excess)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn wired_excess() -> Option<u64> {
+    None
+}
+
+/// A heap set gave `count` members (`bytes`) to the passes for wired memory ([`wired_excess`]):
+/// counted, and said every ten seconds while it goes on.
+pub(crate) fn note_shed(count: usize, bytes: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    SHED[0].fetch_add(count as u64, Relaxed);
+    SHED[1].fetch_add(bytes, Relaxed);
+    SHED[2].fetch_add(1, Relaxed);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.is_some_and(|t| t.elapsed().as_secs() < 10) {
+        return;
+    }
+    *said = Some(std::time::Instant::now());
+    let (members, bytes, commits) = (SHED[0].swap(0, Relaxed), SHED[1].swap(0, Relaxed), SHED[2].swap(0, Relaxed));
+    tracing::info!(members, mib = bytes >> 20, commits, excess_mib = wired_excess().unwrap_or(0) >> 20, "metal: pool set relief: the phone's wired memory is past its ceiling (BAREMETAL_TEXTURE_WIRED_CEILING_MB): heap sets gave their largest members to the passes and add none, in the last ten seconds");
+}
 
 /// A pool buffer at `key` is dropped: it is no member any more.
 pub(crate) fn dropped(key: usize) {
@@ -112,16 +197,16 @@ mod tests {
         let first = m.begin(10);
         m.named(0xA0, first);
         m.named(0xB0, first);
-        assert!(m.idle(|_| true).is_empty(), "named just now");
+        assert!(m.idle(IDLE_SUBMISSIONS, |_| true).is_empty(), "named just now");
         for i in 0..IDLE_SUBMISSIONS {
             let n = m.begin(20 + i);
             m.named(0xB0, n);
         }
         // 0xA0 was named in submission 1: its command buffers lie below submission 2's mark (20).
-        assert_eq!(m.idle(|mark| mark >= 20), vec![0xA0]);
-        assert!(m.idle(|mark| mark < 20).is_empty(), "its work is not done");
+        assert_eq!(m.idle(IDLE_SUBMISSIONS, |mark| mark >= 20), vec![0xA0]);
+        assert!(m.idle(IDLE_SUBMISSIONS, |mark| mark < 20).is_empty(), "its work is not done");
         m.gone(0xA0);
-        assert!(m.idle(|_| true).is_empty());
+        assert!(m.idle(IDLE_SUBMISSIONS, |_| true).is_empty());
     }
 
     /// Without a later submission there is no mark for the last one: nothing of it leaves.
@@ -131,8 +216,41 @@ mod tests {
         let n = m.begin(5);
         m.named(0xC0, n);
         m.submissions += IDLE_SUBMISSIONS;
-        assert!(m.idle(|_| true).is_empty(), "no submission after it has started");
+        assert!(m.idle(IDLE_SUBMISSIONS, |_| true).is_empty(), "no submission after it has started");
         assert_eq!(m.after(n), None);
+    }
+
+    /// A GPU out-of-memory failure, and wired memory past its ceiling at most once a second, use
+    /// the short window; another new pressure the long one; nothing new, none.
+    #[test]
+    fn the_window_follows_what_pressed() {
+        let mut m = Members::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(m.due_window(0, 0, false, t0), None);
+        assert_eq!(m.due_window(1, 0, false, t0), Some(IDLE_SUBMISSIONS), "a warning");
+        assert_eq!(m.due_window(1, 0, false, t0), None);
+        assert_eq!(m.due_window(2, 1, false, t0), Some(SHORT_IDLE_SUBMISSIONS), "a GPU failure");
+        assert_eq!(m.due_window(2, 1, true, t0), Some(SHORT_IDLE_SUBMISSIONS), "wired past the ceiling");
+        assert_eq!(m.due_window(2, 1, true, t0 + std::time::Duration::from_millis(500)), None, "not twice in a second");
+        assert_eq!(m.due_window(2, 1, true, t0 + std::time::Duration::from_secs(1)), Some(SHORT_IDLE_SUBMISSIONS));
+        // The short window takes members named a few frames ago.
+        let mut m = Members::default();
+        let n = m.begin(1);
+        m.named(0xD0, n);
+        for i in 0..SHORT_IDLE_SUBMISSIONS {
+            m.begin(2 + i);
+        }
+        assert_eq!(m.idle(SHORT_IDLE_SUBMISSIONS, |_| true), vec![0xD0]);
+        assert!(m.idle(IDLE_SUBMISSIONS, |_| true).is_empty());
+    }
+
+    #[test]
+    fn the_wired_ceiling_is_8_gib_on_a_phone_unless_set() {
+        assert_eq!(wired_ceiling(None, true), 8192 << 20);
+        assert_eq!(wired_ceiling(None, false), 0);
+        assert_eq!(wired_ceiling(Some(" 7168 "), false), 7168 << 20);
+        assert_eq!(wired_ceiling(Some("0"), true), 0);
+        assert_eq!(wired_ceiling(Some("lots"), true), 0);
     }
 
     /// A pressure is acted on once.
