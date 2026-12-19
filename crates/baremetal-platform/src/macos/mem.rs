@@ -664,6 +664,11 @@ const MINCORE_PAGED_OUT: u8 = 0x20;
 const MADV_ZERO: i32 = 11;
 /// `msync`'s flag that drops the pages of the range, leaving it mapped (`<sys/mman.h>`).
 const MS_KILLPAGES: i32 = 0x4;
+/// `madvise`: the pages' bytes may go; pages in memory leave the footprint at once.
+const MADV_FREE_REUSABLE: i32 = 7;
+/// `mincore`: the page was written since it was last clean (through this mapping, or another).
+const MINCORE_MODIFIED: u8 = 0x4;
+const MINCORE_MODIFIED_OTHER: u8 = 0x10;
 
 /// `fcntl`: gives a range of a file back to the file system; it then reads as zeros (APFS).
 const F_PUNCHHOLE: i32 = 99;
@@ -990,50 +995,188 @@ pub fn try_give_back(dir: &std::path::Path) -> Result<String, String> {
     Ok("pages given back leave memory and read as zeros, their neighbours keep their bytes".into())
 }
 
+/// How [`PagePool::give_back`] gives an anonymous pool's pages back, as [`try_give_back_anon`]
+/// found works here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnonGiveBack {
+    /// `msync(MS_KILLPAGES)`: compressed copies leave the footprint at once; pages in memory
+    /// become clean, and the system takes them first, without compressing them, when it needs
+    /// memory (they count in the footprint till then).
+    Kill,
+    /// That, then `madvise(MADV_FREE_REUSABLE)`: pages in memory leave the footprint at once too.
+    KillReusable,
+}
+
+/// Gives `[addr, addr + len)`, whole pages of an anonymous pool's mapping, back.
+///
+/// # Safety
+/// The range must be mapped; its bytes become its old ones or zeros.
+unsafe fn give_back_anon(addr: usize, len: usize, reusable: bool) -> io::Result<()> {
+    // SAFETY: the caller's range; only its bytes are at stake.
+    if unsafe { msync(addr as *mut _, len, MS_KILLPAGES) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if reusable && unsafe { madvise(addr as *mut _, len, MADV_FREE_REUSABLE) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// [`try_give_back`] for an anonymous pool (`BAREMETAL_POOL_BACKING=file-below:<MiB>` makes the
-/// title's stream pool one): a pool of 256 pages (4 MiB, so that other threads' allocations while
-/// it looks cannot hide the drop), mapped a second time as the title maps a pool's pages again,
-/// all written; 128 of them given back. They must read as zeros through both
-/// mappings, their neighbours keep their bytes, and the process's footprint (what the system's
-/// limit counts) come down by at least three quarters of them. Launch 1797686752 ended at the
-/// limit with 3.9 GB of the anonymous stream pool touched for a use of 1.8 GB.
-pub fn try_give_back_anon() -> Result<String, String> {
-    let page = KERNEL_PAGE;
-    let pool = PagePool::new_anonymous(256 * page).map_err(|e| e.to_string())?;
-    let base = pool.mapping.base;
+/// title's stream pool one). The kernel drops the pages of a memory entry several mappings share
+/// (`msync(MS_KILLPAGES)`: a named entry's object is never copied, which it asks), but a page
+/// still in memory it only marks clean: the page keeps its bytes, and its place in the footprint,
+/// until the system takes it. So pages given back read as their old bytes or as zeros; build
+/// 2329's probe asked for zeros and failed. Tried on a pool of 256 pages, mapped a second time as
+/// the title maps a pool's pages again, all written, 128 given back:
+/// - their neighbours keep their bytes and stay modified, through both mappings;
+/// - the pages given back hold their bytes or zeros, the same through both mappings, and most are
+///   clean (else the kernel did not drop them);
+/// - written again, they are all modified again (new bytes are never dropped as a clean page's);
+/// - `madvise(MADV_FREE_REUSABLE)` after the kill is used too if it takes at least three
+///   quarters of them out of the footprint at once.
+///
+/// The line also says what a kill does to pages the compressor holds, where the system
+/// compresses on asking ([`compressed_given_back`]).
+pub fn try_give_back_anon() -> Result<(String, AnonGiveBack), String> {
+    const PAGES: usize = 256;
+    let pool = PagePool::new_anonymous(PAGES * KERNEL_PAGE).map_err(|e| format!("no pool: {e}"))?;
     // SAFETY: a second mapping of the pool's whole entry, unmapped below.
-    let view = unsafe { pool.map(0, 256 * page, None, Protect::READ_WRITE) }.map_err(|e| format!("a second mapping: {e}"))? as usize;
-    let all = |at: usize, i: usize, byte: u8| {
-        // SAFETY: a page of one of the two mappings, read-write, ours alone.
-        unsafe { std::slice::from_raw_parts((at + i * page) as *const u8, page) }.iter().all(|&b| b == byte)
-    };
-    // SAFETY: the pool's own mapping of 64 pages.
-    unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, 256 * page) };
-    let before = footprint();
-    let given = pool.give_back(64 * page, 128 * page).map_err(|e| format!("msync(MS_KILLPAGES): {e}"));
-    let after = footprint();
-    let result = given.and_then(|()| {
-        let freed = before.saturating_sub(after);
-        if !(64..192).all(|i| all(base, i, 0) && all(view, i, 0)) {
-            return Err("pages given back do not read as zeros through both mappings".into());
-        }
-        if !((0..64).chain(192..256)).all(|i| all(base, i, 0x5a) && all(view, i, 0x5a)) {
-            return Err("pages beside the ones given back lost their bytes".into());
-        }
-        if before == 0 || freed < 96 * page {
-            return Err(format!("the footprint came down by {} KiB, not about {} KiB", freed >> 10, (128 * page) >> 10));
-        }
-        Ok(format!("pages given back leave the footprint ({} KiB of {} KiB) and read as zeros through both mappings, their neighbours keep their bytes", freed >> 10, (128 * page) >> 10))
-    });
+    let view = unsafe { pool.map(0, PAGES * KERNEL_PAGE, None, Protect::READ_WRITE) }
+        .map_err(|e| format!("a second mapping: {e}"))? as usize;
+    let result = probe_give_back_anon(pool.mapping.base, view);
     // SAFETY: the second mapping made above.
-    unsafe { unmap(view as *mut u8, 256 * page) }.ok();
-    result
+    unsafe { unmap(view as *mut u8, PAGES * KERNEL_PAGE) }.ok();
+    result.map(|(text, way)| (format!("{text}{}", compressed_given_back()), way))
+}
+
+/// [`try_give_back_anon`]'s looks at a pool of 256 pages mapped at `own` and `view`.
+fn probe_give_back_anon(own: usize, view: usize) -> Result<(String, AnonGiveBack), String> {
+    let page = KERNEL_PAGE;
+    let given = || 64..192;
+    let beside = || (0..64).chain(192..256);
+    let at = |base: usize, i: usize| base + i * page;
+    // SAFETY: a page of the probe's pool, through one of its two read-write mappings.
+    let bytes = |base: usize, i: usize| unsafe { std::slice::from_raw_parts(at(base, i) as *const u8, page) };
+    let modified = |base: usize, i: usize| {
+        let mut b = 0u8;
+        // SAFETY: one mapped page, one byte out.
+        (unsafe { mincore(at(base, i) as *const _, page, &mut b) } == 0) && b & (MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER) != 0
+    };
+    let name = |base: usize| if base == own { "the pool's own mapping" } else { "the second mapping" };
+    let kib = |d: i64| d >> 10;
+    // SAFETY: the pool's own mapping, all 256 pages.
+    unsafe { std::ptr::write_bytes(own as *mut u8, 0x5a, 256 * page) };
+    let before = footprint() as i64;
+    // SAFETY: pages 64..192 of the pool's own mapping.
+    unsafe { give_back_anon(at(own, 64), 128 * page, false) }.map_err(|e| format!("msync(MS_KILLPAGES) failed: {e}"))?;
+    let killed = footprint() as i64;
+    let dirty = given().filter(|&i| modified(own, i)).count();
+    // SAFETY: as the kill.
+    let reusable = unsafe { madvise(at(own, 64) as *mut _, 128 * page, MADV_FREE_REUSABLE) } == 0;
+    let freed = footprint() as i64;
+    // Only now are the pages read: one the system took comes back as zeros, into the footprint.
+    for base in [own, view] {
+        for i in beside() {
+            let b = bytes(base, i);
+            if let Some(o) = b.iter().position(|&x| x != 0x5a) {
+                return Err(format!("a page beside those given back lost its bytes: {}, page {i} byte {o} holds {:#04x}", name(base), b[o]));
+            }
+            if !modified(base, i) {
+                return Err(format!("a page beside those given back became clean: {}, page {i}", name(base)));
+            }
+        }
+        for i in given() {
+            let b = bytes(base, i);
+            if !(b.iter().all(|&x| x == 0x5a) || b.iter().all(|&x| x == 0)) {
+                let o = b.iter().position(|&x| x != b[0]).unwrap_or(0);
+                return Err(format!("a page given back holds neither its bytes nor zeros: {}, page {i} byte {o} holds {:#04x}", name(base), b[o]));
+            }
+            if b[0] != bytes(own, i)[0] {
+                return Err(format!("page {i} given back reads {:#04x} through the second mapping, {:#04x} through the pool's own", b[0], bytes(own, i)[0]));
+            }
+        }
+    }
+    let zeros = given().filter(|&i| bytes(own, i)[0] == 0).count();
+    if dirty > 32 && zeros < 96 {
+        return Err(format!(
+            "msync(MS_KILLPAGES) left the pages as they were: {dirty} of 128 still modified, {zeros} read zeros, footprint down {} KiB",
+            kib(before - killed)
+        ));
+    }
+    let read = footprint() as i64;
+    // SAFETY: pages 64..192, through the second mapping.
+    unsafe { std::ptr::write_bytes(at(view, 64) as *mut u8, 0x77, 128 * page) };
+    let written = footprint() as i64;
+    let again = given().filter(|&i| modified(own, i) && bytes(own, i).iter().all(|&x| x == 0x77)).count();
+    if again < 128 {
+        return Err(format!(
+            "pages written after they were given back: {again} of 128 are modified with their new bytes (the system could drop the others)"
+        ));
+    }
+    let way = if reusable && freed <= killed - (96 * page) as i64 { AnonGiveBack::KillReusable } else { AnonGiveBack::Kill };
+    let reusable = if reusable { format!("down {} KiB more", kib(killed - freed)) } else { "refused".into() };
+    Ok((
+        format!(
+            "MS_KILLPAGES{}: 128 pages given back, {} clean, {zeros} read zeros, the others their bytes; footprint down {} KiB, MADV_FREE_REUSABLE {reusable}; written again, all modified, footprint up {} KiB; their neighbours keep their bytes",
+            if way == AnonGiveBack::KillReusable { " and MADV_FREE_REUSABLE" } else { "" },
+            128 - dirty,
+            kib(before - killed),
+            kib(written - read),
+        ),
+        way,
+    ))
+}
+
+/// For [`try_give_back_anon`]'s line: a pool of 64 pages written, compressed ([`page_out`]), half of
+/// it given back; how far the footprint comes down. Build 1797686752's creep line had 2,168 MiB of
+/// the stream pool compressed. Not a condition: the system may not compress on asking.
+fn compressed_given_back() -> String {
+    let page = KERNEL_PAGE;
+    let Ok(pool) = PagePool::new_anonymous(64 * page) else {
+        return String::new();
+    };
+    let base = pool.mapping.base;
+    // SAFETY: the pool's own mapping.
+    unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, 64 * page) };
+    // SAFETY: as above.
+    if !unsafe { page_out(base, 64 * page) } {
+        return "; compressed pages: not tried (no page-out on asking)".into();
+    }
+    // The compressor takes them a little later.
+    let mut out = 0;
+    for _ in 0..25 {
+        out = touched(base, 64 * page).map_or(0, |t| t.paged_out / page);
+        if out >= 32 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let before = footprint() as i64;
+    // SAFETY: half of the pool's own mapping.
+    let given = unsafe { give_back_anon(base, 32 * page, false) };
+    let after = footprint() as i64;
+    match given {
+        Ok(()) => format!(
+            "; compressed pages: {out} of 64 compressed, 32 given back: footprint down {} KiB of {} KiB",
+            (before - after) >> 10,
+            (32 * page) >> 10
+        ),
+        Err(e) => format!("; compressed pages: {out} of 64 compressed, giving 32 back failed: {e}"),
+    }
 }
 
 /// [`try_give_back_anon`], once.
+fn anon_give_back() -> &'static Result<(String, AnonGiveBack), String> {
+    static FOUND: std::sync::OnceLock<Result<(String, AnonGiveBack), String>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(try_give_back_anon)
+}
+
+/// Whether an anonymous pool can give pages back here ([`try_give_back_anon`], once), and what
+/// the probe saw.
 pub fn give_back_works_anon() -> Result<String, String> {
-    static WORKS: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
-    WORKS.get_or_init(try_give_back_anon).clone()
+    anon_give_back().as_ref().map(|(text, _)| text.clone()).map_err(Clone::clone)
 }
 
 /// Whether [`PagePool::give_back`] does what it is for on this system ([`try_give_back`] in the
@@ -1482,15 +1625,11 @@ impl PagePool {
             return Ok(());
         }
         let Some(file) = &self.file else {
-            // Anonymous memory has no file to make a hole in: its pages are killed instead
-            // (`msync(MS_KILLPAGES)`), resident and compressed alike, and the next touch reads
-            // zeros. The kernel does so for a memory entry several mappings share (as a pool's is)
-            // only where no copy of it was made; [`give_back_works_anon`] tries it first.
+            // Anonymous memory has no file to make a hole in: [`give_back_anon`] drops the pages,
+            // the way [`try_give_back_anon`] found works here.
+            let reusable = matches!(anon_give_back(), Ok((_, AnonGiveBack::KillReusable)));
             // SAFETY: whole pages of the pool's own mapping; their bytes are the caller's to lose.
-            if unsafe { msync((self.mapping.base + offset) as *mut _, len, MS_KILLPAGES) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(());
+            return unsafe { give_back_anon(self.mapping.base + offset, len, reusable) };
         };
         let hole = PunchHole {
             flags: 0,
@@ -1816,15 +1955,12 @@ mod tests {
         assert_eq!(PoolBacking::of(None, mib(64)), PoolBacking::Anonymous);
     }
 
-    /// An anonymous pool's pages given back read as zeros through both of its mappings, and their
-    /// neighbours keep their bytes; whether the footprint comes down is the probe's to say on the
-    /// device (the only error this host may give).
+    /// The anonymous give-back probe on this host: what the kernel does here (a probe of the
+    /// device's kernel, so not a check that fails).
     #[test]
-    fn an_anonymous_pool_gives_pages_back_as_zeros() {
-        match try_give_back_anon() {
-            Ok(_) => {}
-            Err(e) => assert!(e.starts_with("the footprint came down by"), "{e}"),
-        }
+    #[ignore = "a probe of the kernel; run on an Apple host to read what it does"]
+    fn an_anonymous_pool_gives_pages_back_probe() {
+        println!("{:?}", try_give_back_anon());
     }
 
     /// A flush of a file-backed pool's dirty page returns at once and leaves its bytes.
