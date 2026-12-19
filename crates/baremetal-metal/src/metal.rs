@@ -587,11 +587,17 @@ fn physical_memory() -> u64 {
 /// the frame goes from about 270 to 360-540 ms. In the queue set they stay resident, and the GPU
 /// memory in use is the same 22 GB. Guess: 32 to 47 GiB Macs keep the encoders' naming until
 /// one has run the world with the set.
+///
+/// `pool[:<cap>[:<floor>]]`: the heaps' sets as `heap` gives them, and the pool's queue set on any
+/// device, the phone included. An A/B for the world-entry stall: named per encoder, every command
+/// buffer asks the kernel to wire the pool's buffers again in its submission, and the stuck
+/// threads were in that submission. In the queue set they are wired once, on the host's commits.
 fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
     match asked {
         Some("0") => (false, false),
         // `heap:<cap>[:<floor>]`: heap sets held to that many MiB (`crate::dense::SetLimit::for_switch`).
         Some(v) if v == "heap" || v.trim().starts_with("heap:") => (supported, false),
+        Some(v) if v.trim() == "pool" || v.trim().starts_with("pool:") => (supported, supported),
         Some(_) => (supported, supported && memory > 16 << 30),
         None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
     }
@@ -635,7 +641,7 @@ impl Metal {
                 set_floor_mb = set_limit.floor >> 20,
                 switch = asked.as_deref().unwrap_or("unset"),
                 request_residency = baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
-                "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap or 1)"
+                "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap, pool or 1)"
             );
         });
         // Whether a read-only alias of a pool's file can be wrapped and stays clean (one line).
@@ -2067,6 +2073,9 @@ mod tests {
         assert_eq!(residency_mode(Some("heap:5500"), true, 11 * GIB), (true, false), "heap sets held to a limit");
         assert_eq!(residency_mode(Some("heap:5500"), true, 64 * GIB), (true, false), "no pool set either");
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
+        assert_eq!(residency_mode(Some("pool:16384:0"), true, 12 * GIB), (true, true), "the pool's set on a phone too");
+        assert_eq!(residency_mode(Some(" pool "), true, 8 * GIB), (true, true));
+        assert_eq!(residency_mode(Some("pool"), false, 64 * GIB), (false, false), "no sets, no pool set");
         assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);
