@@ -106,6 +106,26 @@ impl Source for std::fs::File {
     }
 }
 
+/// A pack read past the file cache (`F_NOCACHE`, [`uncache`]) reads the same bytes, at any offset and length.
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn a_file_read_past_the_cache_reads_the_same_bytes() {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join(format!("gpk-nocache-{}", std::process::id()));
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i * 7 + 3) as u8).collect();
+    std::fs::File::create(&path).unwrap().write_all(&bytes).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    // SAFETY: a flag on the descriptor just opened.
+    assert_ne!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) }, -1);
+    for (at, len) in [(0usize, 4096usize), (3, 70_001), (65_535, 2), (199_990, 10)] {
+        let mut out = vec![0u8; len];
+        Source::read_at(&file, at as u64, &mut out).unwrap();
+        assert_eq!(out, bytes[at..at + len], "{at}+{len}");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 impl Source for Vec<u8> {
     fn size(&self) -> std::io::Result<u64> {
         Ok(self.len() as u64)
@@ -1637,6 +1657,43 @@ impl<S: Source> Pack<S> {
 /// The pack of the title file at `host_path`, when packs are configured (module docs) and this file has one.
 /// `Some(Err)`: the pack exists and cannot be used, which is an error for the caller, not a reason to read the
 /// original.
+/// Whether pack reads bypass the system's file cache: `BAREMETAL_THREAD_CLASSES=io`, the freeze test's I/O set
+/// (`thread_class::io_of`). World entry reads about 10 GB of packs; through the cache those reads push out the
+/// title's file-backed pool pages, which the GPU then waits to bring back in.
+fn uncached_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        baremetal_core::switches::THREAD_CLASSES.var().is_ok_and(|v| v.trim().eq_ignore_ascii_case("io"))
+    })
+}
+
+/// Has `file`'s reads bypass the system's file cache (`F_NOCACHE`) when [`uncached_asked`]; whether they do.
+///
+/// A large read loses nothing: it is one I/O of its size either way. What is lost is the read-ahead and the
+/// cache's copy, so reading the same bytes again goes to the flash. A pack keeps its last table pages parsed
+/// ([`PAGES_KEPT`]) and decoded data in its own store, so those are the ones read again least.
+fn uncache(file: &std::fs::File) -> bool {
+    if !uncached_asked() {
+        return false;
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: sets a flag on a descriptor this function's caller owns.
+        let done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } != -1;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(done, "gpk: pack reads bypass the file cache (F_NOCACHE; BAREMETAL_THREAD_CLASSES=io)")
+        });
+        done
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std::fs::File>>, Error>> {
     static CONFIG: std::sync::OnceLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::OnceLock::new();
     let (dir, game) = CONFIG
@@ -1662,6 +1719,7 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
         std::fs::File::open(&pack)
             .map_err(Error::Io)
             .and_then(|f| {
+                uncache(&f);
                 // A boot pack's marker records the pack's size: a pack of another size is not the one the marker
                 // was written for (cut short on the way, or one of the two is from another build).
                 let (len, said) = (f.metadata().map_err(Error::Io)?.len(), std::fs::read(&done).ok().and_then(|m| marker_pack_size(&m)));

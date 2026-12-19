@@ -46,7 +46,7 @@ super::switches! {
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     THREAD_CLASSES: Enum = "on on iOS, else off", Host, Experimental, Value,
-        "Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: unthrottled); 0 = off";
+        "Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: no I/O throttle/cache); 0 off";
     THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
         "Seconds between log lines naming the busiest threads: CPU share, priority, state, innermost function; 0 = off";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,

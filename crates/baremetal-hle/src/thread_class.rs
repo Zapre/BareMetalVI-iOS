@@ -83,7 +83,9 @@ pub(crate) fn of_title_thread(function: Option<usize>, priority: i32) -> Option<
     of_priority(priority)
 }
 
-/// `BAREMETAL_THREAD_CLASSES=io`: on, with the bookkeeping class kept off throttled disk I/O ([`qos_of`]).
+/// `BAREMETAL_THREAD_CLASSES=io`: on, and the freeze test's I/O set: the bookkeeping class kept off throttled disk
+/// I/O ([`qos_of`]), the process's disk I/O at the important tier ([`launch_io_policy`]), and pack reads past the
+/// file cache (`modules::gpk`, `F_NOCACHE`).
 ///
 /// The world-entry freezes (launches 1797640295, 1797645070) stood with title, DirectStorage and scanner
 /// threads in uninterruptible page waits next to the GPU's submission. The utility class's disk I/O is
@@ -136,7 +138,7 @@ pub(crate) fn launch_io_policy() {
             was,
             set,
             now,
-            "thread classes: io: the process's disk I/O is at the important tier (1), and bookkeeping threads (our watchers, the title's LOWEST and IDLE threads) run at the default class, relative priority -15, not utility, so their page-ins and reads are not throttled (BAREMETAL_THREAD_CLASSES=io)"
+            "thread classes: io: the process's disk I/O is at the important tier (1), and bookkeeping threads (our watchers, the title's LOWEST and IDLE threads) run at the default class, relative priority -15, not utility, so their page-ins and reads are not throttled; pack reads bypass the file cache (BAREMETAL_THREAD_CLASSES=io)"
         );
     }
 }

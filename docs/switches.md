@@ -44,7 +44,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STREAM_RELIEF` | string | off | value | experimental | &lt;s&gt;[,&lt;MiB&gt;]: a frame standing &lt;s&gt; s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512 |
 | `BAREMETAL_STRIPE_WATCH` | enum | off | value | diagnostic | on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
-| `BAREMETAL_THREAD_CLASSES` | enum | on on iOS, else off | value | experimental | Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: unthrottled); 0 = off |
+| `BAREMETAL_THREAD_CLASSES` | enum | on on iOS, else off | value | experimental | Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: no I/O throttle/cache); 0 off |
 | `BAREMETAL_THREAD_LOAD` | int | 30 on iOS, else off | value | diagnostic | Seconds between log lines naming the busiest threads: CPU share, priority, state, innermost function; 0 = off |
 | `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask |
 | `BAREMETAL_UI_SIZE` | string | the title's | value | experimental | Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160) |
