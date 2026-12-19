@@ -61,6 +61,22 @@
 //! The follow such a change skips runs at the next table or the next frame (`run_for`): runs are made for what
 //! commands name as they name it, so a run that a mapping for the CPU only would have ended only goes a frame
 //! later. `runs-verify` makes the table anyway and counts those whose words then differ.
+//!
+//! **Within one submission: only the pool table's generation moved** (`runs-submission`, besides all of `runs`). In
+//! 1797688272 (build 2329) the early look above refused nearly every storm table, and frames of 22-26 s spent
+//! 14-19 s in 2,000-2,700 tables, all inside the timer pump's prep. The title maps and unmaps physical pages on its
+//! own threads all the while (`XMemMapPhysicalPages`).
+//! - Memory a submitted command uses was mapped before the title submitted it. What the title maps while we prepare
+//!   the submission is for later work.
+//! - So a table made, kept or found right earlier in the same submission stays while only the pool table's
+//!   generation moved: the runs (which the submission's own commands make as they name memory), what is live, the
+//!   pairs and `keep_blocks` must be as they were.
+//! - Such a table is not proven right at the new generation. Its stamp doesn't move, so every later look comes back
+//!   here, and the next submission proves it in full or builds it.
+//! - That bounds the storm to a table a submission.
+//!
+//! The 10 s line also says why the early look refused: stamp parts, the change log, a change over a mapping the GPU
+//! is shown, or a range not the CPU's only.
 //! - In 1797661288's page-table storms, 15 frames of 7.6-24 s held 68% of gameplay. Each frame built 1,000-3,300
 //!   tables at about 7 ms, and 99% of the builds were kept as the same words (gpu-gal, 2026-12-19). The stamp moves
 //!   for mapping changes the GPU can't see (the title mapping and unmapping CPU-only ranges, or the same pages again).
@@ -87,7 +103,7 @@ impl Runs {
     /// leaves tables over runs as before.
     pub(super) fn of(value: &str) -> Runs {
         match value.trim() {
-            "runs" => Runs::On,
+            "runs" | "runs-submission" => Runs::On,
             "runs-verify" => Runs::Verify,
             _ => Runs::Off,
         }
@@ -97,7 +113,21 @@ impl Runs {
         static MODE: std::sync::OnceLock<Runs> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| Runs::of(&baremetal_core::switches::MEMORY_TABLE_FAST.value()))
     }
+
+    /// `runs-submission`: tables also stay within a submission (module docs).
+    fn by_submission_of(value: &str) -> bool {
+        value.trim() == "runs-submission"
+    }
+
+    fn by_submission() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| Runs::by_submission_of(&baremetal_core::switches::MEMORY_TABLE_FAST.value()))
+    }
 }
+
+/// Why the early look refused, counted for the 10 s line: the stamp's parts, the change log, a change over a mapping
+/// the GPU is shown, a range not the CPU's only.
+static REFUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// A replaced table: the submission it was replaced in, the work mark of its readers once known, the table.
 type Retired<B> = (u64, Option<u64>, Rc<Pages<B>>);
@@ -117,6 +147,8 @@ pub(super) enum Placed {
     Unchanged,
     /// Not followed or built: only mappings for the CPU changed (under `runs-verify`, built and checked).
     Early,
+    /// Not followed or built: within the submission, only the pool table's generation moved (`runs-submission`).
+    Submission,
 }
 
 /// A heap's page table over runs, what it was built from, and when it was last known right.
@@ -129,6 +161,8 @@ pub(super) struct Built<B: DescriptorBackend> {
     parts: (u64, u64),
     /// `runs-verify`: [`NativeHost::cpu_only_changes_keep`] would have kept the table.
     early: bool,
+    /// The submission the table was last made, kept or found right in.
+    submission: u64,
 }
 
 /// What a heap's page table over runs is built from (module docs): equal inputs build equal words.
@@ -191,45 +225,75 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// `heap`'s table, neither followed nor built (module docs), when since it was last right only mappings for the
     /// CPU changed (by [`Runs`] from the switch).
     pub(super) fn cpu_only_changes_keep(&self, heap: &NativeHeap<B>) -> Option<Rc<Pages<B>>> {
-        self.cpu_only_changes_keep_as(Runs::now(), heap, &crate::native::cpu_kind::cpu_only_through)
+        self.cpu_only_changes_keep_as(Runs::now(), Runs::by_submission(), heap, &crate::native::cpu_kind::cpu_only_through)
     }
 
-    /// [`Self::cpu_only_changes_keep`] in `mode`, with `cpu_only` saying whether a title range `[at, end]` is the
-    /// CPU's only: only `runs` keeps the table; `runs-verify` notes that it would have, and
-    /// [`Self::place_runs_table_as`] checks the words.
-    pub(super) fn cpu_only_changes_keep_as(&self, mode: Runs, heap: &NativeHeap<B>, cpu_only: &dyn Fn(u64, u64) -> bool) -> Option<Rc<Pages<B>>> {
+    /// [`Self::cpu_only_changes_keep`] in `mode`, with `by_submission` (`runs-submission`, module docs) and with
+    /// `cpu_only` saying whether a title range `[at, end]` is the CPU's only: only `runs` keeps the table;
+    /// `runs-verify` notes that it would have, and [`Self::place_runs_table_as`] checks the words.
+    pub(super) fn cpu_only_changes_keep_as(
+        &self,
+        mode: Runs,
+        by_submission: bool,
+        heap: &NativeHeap<B>,
+        cpu_only: &dyn Fn(u64, u64) -> bool,
+    ) -> Option<Rc<Pages<B>>> {
+        use std::sync::atomic::Ordering::Relaxed;
         if mode == Runs::Off || self.regions.is_none() || !pages_hidden().0 {
             return None;
         }
         let generation = self.memory.generation();
         let mut known = self.memory_table_inputs.borrow_mut();
         let built = known.get_mut(&heap.start)?;
-        let keep = {
+        let same_parts = {
             let current = heap.table.borrow();
             let pairs = &self.contract.borrow().pairs;
             current.as_ref().is_some_and(|(_, table)| std::ptr::eq(built.table.as_ptr(), Rc::as_ptr(table)))
-                && built.checked != 0
                 && built.parts == self.stamp_parts()
                 && built.inputs.pairs == (pairs.epoch, pairs.keys.len())
                 && built.inputs.keep_blocks == self.runs_idle.borrow().on()
-                && self.memory.changed_since(built.checked).is_some_and(|ranges| {
+        };
+        // Why not, as the first part that refused: the stamp's parts, the log, over the GPU's, not the CPU's only.
+        let refused = if !same_parts {
+            Some(0)
+        } else {
+            match (built.checked != 0).then(|| self.memory.changed_since(built.checked)).flatten() {
+                None => Some(1),
+                Some(ranges) => {
                     let shown = &built.inputs.view.for_gpu;
-                    ranges.iter().all(|&(at, end)| {
+                    ranges.iter().find_map(|&(at, end)| {
                         let (at, end) = (at as u64, end as u64);
                         // The first mapping shown that ends past `at`: it must start past `end`.
                         let first = shown.partition_point(|m| m.at + m.len <= at);
-                        shown.get(first).is_none_or(|m| m.at > end) && cpu_only(at, end)
+                        if shown.get(first).is_some_and(|m| m.at <= end) {
+                            Some(2)
+                        } else if !cpu_only(at, end) {
+                            Some(3)
+                        } else {
+                            None
+                        }
                     })
-                })
+                }
+            }
         };
+        if let Some(why) = refused {
+            REFUSED[why].fetch_add(1, Relaxed);
+        }
+        let in_submission = by_submission && same_parts && built.submission == self.submissions.get();
         if mode == Runs::Verify {
-            built.early = keep;
+            built.early = refused.is_none() || in_submission;
             return None;
         }
-        if !keep {
-            return None;
+        if refused.is_some() {
+            if !in_submission {
+                return None;
+            }
+            // Not proven right at the new generation: its stamp stays, and each look comes back here.
+            drop(known);
+            say(mode, Placed::Submission, false);
+            return heap.table.borrow().as_ref().map(|(_, table)| table.clone());
         }
-        built.checked = generation;
+        (built.checked, built.submission) = (generation, self.submissions.get());
         drop(known);
         say(mode, Placed::Early, false);
         let mut current = heap.table.borrow_mut();
@@ -253,7 +317,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Right at this view's mappings, with the stamp's parts as they are now.
         let checked = self.view_generation(&inputs.view);
         if let Some(b) = self.memory_table_inputs.borrow_mut().get_mut(&heap.start) {
-            (b.checked, b.parts) = (checked, self.stamp_parts());
+            (b.checked, b.parts, b.submission) = (checked, self.stamp_parts(), self.submissions.get());
         }
         let mut current = heap.table.borrow_mut();
         let (at, table) = current.as_mut()?;
@@ -361,7 +425,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         };
         let (checked, parts) = (self.view_generation(&inputs.view), self.stamp_parts());
-        let built = Built { inputs, table: Rc::downgrade(table), checked, parts, early: false };
+        let built = Built { inputs, table: Rc::downgrade(table), checked, parts, early: false, submission: self.submissions.get() };
         self.memory_table_inputs.borrow_mut().insert(heap.start, built);
     }
 }
@@ -373,7 +437,7 @@ static DIFFERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// `differs`: under `runs-verify`, a build from unchanged inputs gave other words than the table has.
 fn say(mode: Runs, would: Placed, differs: bool) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
     static LAST: AtomicU64 = AtomicU64::new(0);
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     if mode == Runs::Off {
@@ -385,7 +449,7 @@ fn say(mode: Runs, would: Placed, differs: bool) {
     }
     COUNTS[would as usize].fetch_add(1, Relaxed);
     if differs {
-        COUNTS[5].fetch_add(1, Relaxed);
+        COUNTS[6].fetch_add(1, Relaxed);
         DIFFERED.fetch_add(1, Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("BAREMETAL_MEMORY_TABLE_FAST=runs-verify: a page table built from unchanged inputs differs from the heap's (first time)"));
@@ -393,17 +457,23 @@ fn say(mode: Runs, would: Placed, differs: bool) {
     let secs = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
     let last = LAST.load(Relaxed);
     if secs >= last + SAY_EVERY_S && LAST.compare_exchange(last, secs, Relaxed, Relaxed).is_ok() {
-        let [kept, reused, made, unchanged, early, differed] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+        let [kept, reused, made, unchanged, early, submission, differed] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+        let [parts, log, gpu, not_cpu] = REFUSED.each_ref().map(|c| c.swap(0, Relaxed));
         tracing::info!(
             kept,
             reused,
             made,
             unchanged,
             early,
+            submission,
             differed,
-            "memory tables over runs ({}): {} since the last line: only mappings for the CPU changed {early} (no follow, no build), inputs unchanged {unchanged} (no build; of these two, words differed {differed}), kept {kept} (same words), into a retired buffer {reused}, new buffers {made}",
-            if mode == Runs::On { "BAREMETAL_MEMORY_TABLE_FAST=runs" } else { "runs-verify: what runs would have done; all were built, into new buffers" },
-            kept + reused + made + unchanged + early
+            refused_parts = parts,
+            refused_log = log,
+            refused_gpu = gpu,
+            refused_not_cpu = not_cpu,
+            "memory tables over runs ({}): {} since the last line: within the submission {submission} (only the pool table's generation moved), only mappings for the CPU changed {early} (no follow, no build), inputs unchanged {unchanged} (no build; of these, words differed {differed}), kept {kept} (same words), into a retired buffer {reused}, new buffers {made}; the early look refused for stamp parts {parts}, the change log {log}, a change over a mapping the GPU is shown {gpu}, a range not the CPU's only {not_cpu}",
+            if mode == Runs::On { "BAREMETAL_MEMORY_TABLE_FAST=runs or runs-submission" } else { "runs-verify: what runs would have done; all were built, into new buffers" },
+            kept + reused + made + unchanged + early + submission
         );
     }
 }
@@ -652,7 +722,7 @@ mod tests {
         let (gpu, cpu) = (pool(1), pool(2));
         h.memory.mapped(GPU_AT as usize, 1 << 20, &gpu, 0);
         let a = build(&h, &heap, Runs::On, &words(1));
-        let keep = |mode| h.cpu_only_changes_keep_as(mode, &heap, &cpu_only);
+        let keep = |mode| h.cpu_only_changes_keep_as(mode, false, &heap, &cpu_only);
         assert!(keep(Runs::On).is_some_and(|t| Rc::ptr_eq(&a, &t)), "nothing changed (the stamp holds first)");
         h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
         let kept = keep(Runs::On).expect("a mapping for the CPU only");
@@ -669,7 +739,7 @@ mod tests {
         }
         // over a mapping the GPU is shown, even in a range said to be the CPU's only
         h.memory.mapped(GPU_AT as usize + (1 << 19), 1 << 16, &cpu, 0);
-        assert!(h.cpu_only_changes_keep_as(Runs::On, &heap, &|_, _| true).is_none(), "over a mapping the GPU is shown");
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| true).is_none(), "over a mapping the GPU is shown");
         assert!(keep(Runs::On).is_none(), "over the GPU's");
         let _ = build(&h, &heap, Runs::On, &words(2));
         // a range the CPU-only ranges hold, but not through its end
@@ -687,6 +757,38 @@ mod tests {
         assert!(keep(Runs::On).is_none(), "not the table it was right for");
     }
 
+    /// `runs-submission`: within the submission, a table made, kept or found right in it stays while only the pool
+    /// table's generation moved, even after a map over a mapping the GPU is shown. Its stamp and the generation it was
+    /// proven at stay as they were. The runs changing, or the next submission, ends that, and plain `runs` never
+    /// does it.
+    #[test]
+    fn within_a_submission_only_the_generation_moving_keeps_the_table() {
+        let (h, heap) = by_page_host();
+        // a submission past the host's first, so a table's submission is its own
+        next_submission(&h);
+        let (gpu, cpu) = (pool(1), pool(2));
+        h.memory.mapped(GPU_AT as usize, 1 << 20, &gpu, 0);
+        let a = build(&h, &heap, Runs::On, &words(1));
+        let (stamp, checked) = (heap.table.borrow().as_ref().unwrap().0, h.memory_table_inputs.borrow()[&heap.start].checked);
+        let keep = |mode, by_submission| h.cpu_only_changes_keep_as(mode, by_submission, &heap, &cpu_only);
+        // the title maps over a mapping the GPU is shown while the submission is prepared
+        h.memory.mapped(GPU_AT as usize + (1 << 19), 1 << 16, &cpu, 0);
+        assert!(keep(Runs::On, false).is_none(), "runs alone");
+        let kept = keep(Runs::On, true).expect("within the submission");
+        assert!(Rc::ptr_eq(&a, &kept));
+        assert_eq!(heap.table.borrow().as_ref().unwrap().0, stamp, "its stamp stays");
+        assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, checked, "not proven at the new generation");
+        assert!(keep(Runs::Verify, true).is_none(), "verify builds");
+        // the submission's own commands make a run
+        h.regions.as_ref().unwrap().borrow_mut().hold(1, 1 << 26, 0, 1 << 16, 0);
+        assert!(keep(Runs::On, true).is_none(), "the runs changed");
+        let b = build(&h, &heap, Runs::On, &words(2));
+        h.memory.mapped(GPU_AT as usize + (1 << 18), 1 << 16, &cpu, 0);
+        assert!(keep(Runs::On, true).is_some_and(|t| Rc::ptr_eq(&t, &b)), "made in this submission: again");
+        next_submission(&h);
+        assert!(keep(Runs::On, true).is_none(), "the next submission proves it or builds");
+    }
+
     /// `runs-verify` builds after only mappings for the CPU changed, and counts it when the words then differ with the
     /// inputs unchanged.
     #[test]
@@ -698,11 +800,11 @@ mod tests {
         let _ = build(&h, &heap, Runs::Verify, &words(1));
         let before = DIFFERED.load(Relaxed);
         h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
-        assert!(h.cpu_only_changes_keep_as(Runs::Verify, &heap, &cpu_only).is_none(), "verify builds");
+        assert!(h.cpu_only_changes_keep_as(Runs::Verify, false, &heap, &cpu_only).is_none(), "verify builds");
         let _ = build(&h, &heap, Runs::Verify, &words(1));
         assert_eq!(DIFFERED.load(Relaxed), before, "the same words");
         h.memory.mapped(CPU_AT as usize + (1 << 20), 1 << 16, &cpu, 0);
-        assert!(h.cpu_only_changes_keep_as(Runs::Verify, &heap, &cpu_only).is_none());
+        assert!(h.cpu_only_changes_keep_as(Runs::Verify, false, &heap, &cpu_only).is_none());
         let _ = build(&h, &heap, Runs::Verify, &words(3));
         assert_eq!(DIFFERED.load(Relaxed), before + 1, "other words after a change only for the CPU");
     }
@@ -764,7 +866,7 @@ mod tests {
             .map(|k| {
                 churn(k);
                 let t = Instant::now();
-                let got = h.cpu_only_changes_keep_as(Runs::On, &heap, &cpu_kind::cpu_only_through);
+                let got = h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_kind::cpu_only_through);
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 assert!(got.is_some_and(|t| Rc::ptr_eq(&t, &kept)), "change {k}: kept");
                 ms
@@ -852,9 +954,93 @@ mod tests {
         }
     }
 
+    /// `BAREMETAL_POOL_REPLAY=<trace>`: what `runs-submission` could show a command stale, bounded by frame (the trace
+    /// marks frames, not submissions). A command's ask for a pool range counts when a map or unmap the GPU sees
+    /// changed pages of that range earlier in the same frame, after the frame's first ask: a table kept from before
+    /// that change could lack it. The submissions are finer than frames, so this counts at least what the rule could.
+    #[test]
+    #[ignore]
+    fn asks_after_a_gpu_mapping_change_in_the_frame() {
+        use crate::native::pool_trace::{self, Record};
+        use std::collections::BTreeMap;
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let (_, recs) = pool_trace::read(std::fs::File::open(&path).expect("open the trace")).expect("read the trace");
+        // title address: (end, pool, offset, for the GPU)
+        type Map = (u64, Option<u64>, u64, bool);
+        let mut maps: BTreeMap<u64, Map> = BTreeMap::new();
+        // what was there over `[at, end)`, taken away
+        let cut = |maps: &mut BTreeMap<u64, Map>, at: u64, end: u64| {
+            let over: Vec<u64> = maps.range(..end).filter(|(_, m)| m.0 > at).map(|(&s, _)| s).collect();
+            let mut taken = Vec::new();
+            for s in over {
+                let m = maps.remove(&s).expect("listed");
+                let (from, to) = (s.max(at), m.0.min(end));
+                taken.push((m.1, m.2 + (from - s), m.2 + (to - s), m.3));
+                if s < at {
+                    maps.insert(s, (at, m.1, m.2, m.3));
+                }
+                if m.0 > end {
+                    maps.insert(end, (m.0, m.1, m.2 + (end - s), m.3));
+                }
+            }
+            taken
+        };
+        // the pool ranges the GPU sees that changed in the frame since its first ask: (pool, from, to)
+        let (mut frame, mut asked, mut changed) = (u64::MAX, false, Vec::<(u64, u64, u64)>::new());
+        let (mut asks, mut stale, mut stale_frames, mut last_stale, mut changes) = (0u64, 0u64, 0u64, u64::MAX, 0u64);
+        for rec in &recs {
+            let f = match *rec {
+                Record::Map { frame, .. } | Record::Unmap { frame, .. } | Record::Ask { frame, .. } => frame,
+                _ => continue,
+            };
+            if f != frame {
+                (frame, asked) = (f, false);
+                changed.clear();
+            }
+            let mut note = |pool: Option<u64>, from: u64, to: u64, gpu: bool| {
+                if let (true, true, Some(pool)) = (asked, gpu, pool) {
+                    changed.push((pool, from, to));
+                    changes += 1;
+                }
+            };
+            match *rec {
+                Record::Map { title_at, len, pool, offset, gpu, .. } => {
+                    for (p, from, to, g) in cut(&mut maps, title_at, title_at + len) {
+                        note(p, from, to, g);
+                    }
+                    note(pool, offset, offset + len, gpu);
+                    maps.insert(title_at, (title_at + len, pool, offset, gpu));
+                }
+                Record::Unmap { title_at, len, .. } => {
+                    for (p, from, to, g) in cut(&mut maps, title_at, title_at + len) {
+                        note(p, from, to, g);
+                    }
+                }
+                Record::Ask { pool, at, size, .. } => {
+                    asked = true;
+                    asks += 1;
+                    if changed.iter().any(|&(p, a, b)| p == pool && a < at + size.max(1) && at < b) {
+                        stale += 1;
+                        if last_stale != f {
+                            (stale_frames, last_stale) = (stale_frames + 1, f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        println!("{asks} asks to frame {frame}; {changes} pool ranges the GPU sees changed after a frame's first ask; asks over such a change in the same frame: {stale} in {stale_frames} frames");
+        assert!(asks > 0 && changes > 0, "the trace has asks and changes");
+    }
+
     #[test]
     fn the_switch_names_runs_and_runs_verify_only() {
         assert_eq!(Runs::of("runs"), Runs::On);
+        assert_eq!(Runs::of("runs-submission"), Runs::On);
+        assert!(Runs::by_submission_of(" runs-submission") && !Runs::by_submission_of("runs") && !Runs::by_submission_of("runs-verify"));
         assert_eq!(Runs::of(" runs-verify "), Runs::Verify);
         for other in ["", "1", "verify", "off", "run"] {
             assert_eq!(Runs::of(other), Runs::Off, "{other:?}");

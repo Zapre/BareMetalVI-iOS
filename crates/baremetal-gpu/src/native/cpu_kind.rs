@@ -117,17 +117,30 @@ pub fn gpu_access(addr: u64) -> Option<bool> {
     lookup(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), addr).and_then(|(_, s)| reaches_gpu(s))
 }
 
-/// Whether one range the title made for the CPU only holds all of `[at, end]`, with no range of
-/// its own inside (whose mappings could be for the GPU). `end` too: a mapping the title cut
-/// at `end` goes on from there.
+/// Whether every address of `[at, end]` is in a range the title made for the CPU only, as
+/// [`cpu_only`] decides it for a mapping starting there (the nearest range that holds it):
+/// across ranges side by side and ranges inside others. `end` too: a mapping the title cut at
+/// `end` goes on from there.
 pub fn cpu_only_through(at: u64, end: u64) -> bool {
     through(&RANGES.lock().unwrap_or_else(|e| e.into_inner()), at, end)
 }
 
 fn through(ranges: &BTreeMap<u64, (u64, Kind, Said)>, at: u64, end: u64) -> bool {
-    let holder = ranges.range(..=at).rev().find(|(start, (len, _, _))| at - **start < *len);
-    holder.is_some_and(|(start, (len, _, said))| end - start < *len && reaches_gpu(*said) == Some(false))
-        && ranges.range(at + 1..=end).next().is_none()
+    // From piece to piece: what holds `x` decides up to its end or the next range's start.
+    let mut x = at;
+    loop {
+        let Some((&start, &(len, _, said))) = ranges.range(..=x).rev().find(|(start, (len, _, _))| x - **start < *len) else {
+            return false;
+        };
+        if reaches_gpu(said) != Some(false) {
+            return false;
+        }
+        let next = ranges.range(x + 1..).next().map_or(start + len, |(&s, _)| s.min(start + len));
+        if next > end {
+            return true;
+        }
+        x = next;
+    }
 }
 
 /// For each address of `addrs`, whether the title mapped the range that holds it for the CPU
@@ -232,8 +245,8 @@ mod tests {
         assert_eq!(Kind::from_attributes(9 << 29), Kind::Uncached);
     }
 
-    /// A title range is the CPU's only through `end` when one range for the CPU only holds it all, `end` included,
-    /// and no range of its own starts inside it.
+    /// A title range is the CPU's only through `end` when every address of it, `end` included, is in a range for the
+    /// CPU only as the nearest range that holds it: across ranges side by side, and around ranges inside others.
     #[test]
     fn a_range_is_the_cpus_only_through_its_end() {
         let mut ranges = BTreeMap::new();
@@ -248,6 +261,14 @@ mod tests {
         assert!(through(&ranges, 0x8000, 0x8fff));
         assert!(!through(&ranges, 0x8000, 0x9000), "a range for the GPU starts inside");
         assert!(through(&ranges, 0xa000, 0xbfff), "past the inner one");
+        // side by side, and one for the CPU inside another
+        ranges.insert(0x10000, (0x1000, Kind::Cached, Said::Protect(0x04)));
+        ranges.insert(0x11000, (0x1000, Kind::Cached, Said::Protect(0x04)));
+        ranges.insert(0x11400, (0x100, Kind::Cached, Said::Protect(0x02)));
+        assert!(through(&ranges, 0x10800, 0x11800), "across ranges side by side and one inside");
+        assert!(!through(&ranges, 0x10800, 0x12000), "past the last");
+        ranges.insert(0x12000, (0x1000, Kind::Cached, Said::Protect(0x04 | 0x1000)));
+        assert!(!through(&ranges, 0x11800, 0x12800), "into one for the GPU");
     }
 
     #[test]
