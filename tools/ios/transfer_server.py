@@ -68,6 +68,14 @@ without an end) is status 500: a fault here, and the app may ask again. Each req
 <uploads>\convert-requests.log. DIR is usually also mapped as library-cache, so a later sync carries what
 was converted; `--exclude-dir missing` keeps the misses themselves out of what is served.
 
+`--archives NAME=DIR`: the Metal pipeline archives the phone's runs write (Documents/<NAME>/
+pipelines-<gpu>-<secs>-<pid>-<seq>[-<write>].metalarchive, each written once) outlive an install, whose
+container starts empty. The app uploads each as it would a large log; once its hash checks out here, it
+is linked (or copied) into DIR, and each GPU's files there are cut to the caps the phone's loader keeps
+(archive.rs: 64 small files, 2 GiB, a run's files together), by the dates in their names, so a file the
+phone would drop is not sent back forever. DIR is served as NAME (beside the shader libraries), so a
+sync brings them back; the app never replaces an archive it has. DIR stays on this PC.
+
 Needs the `cryptography` package (pip install cryptography).
 """
 import argparse
@@ -77,6 +85,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -93,6 +102,86 @@ SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SHADER_KEY = re.compile(r"^[0-9a-f]{64}$")
 CONVERT_HEAD = 64 << 10
 TAILSCALE = r"C:\Program Files\Tailscale\tailscale.exe"
+# A Metal pipeline archive a run on the phone wrote: pipelines-<gpu>-<secs>-<pid>-<seq>[-<write>]
+# (crates/baremetal-metal/src/archive.rs), and the caps the phone's loader keeps them under.
+ARCHIVE_FILE = re.compile(r"^(pipelines-[0-9a-f]{8})-(\d{1,20})-(\d{1,20})-(\d{1,20})(?:-(\d{1,20}))?\.metalarchive$")
+ARCHIVE_MAX_FILES = 64
+ARCHIVE_MAX_BYTES = 2 << 30
+ARCHIVE_BIG = 256 << 20
+
+
+def archive_drops(files):
+    """The names of `files` ((name, size) of one GPU's archives) that the phone's loader would not
+    keep: archive.rs's keep_files, with the names' (secs, seq, write) for its dates. A run's files
+    go together, as new as its newest; big runs (a file of ARCHIVE_BIG or more) take the bytes
+    first, newest first; then small runs, newest first, while bytes are left, until one more would
+    make the small runs' files more than ARCHIVE_MAX_FILES (the newest is kept whatever its number)."""
+    def key(name):
+        m = ARCHIVE_FILE.match(name)
+        return int(m[2]), int(m[4]), int(m[5] or 0), name
+    runs = {}
+    for name, size in sorted(files, key=lambda f: key(f[0]), reverse=True):
+        m = ARCHIVE_FILE.match(name)
+        run = runs.setdefault(f"{m[1]}-{m[2]}-{m[3]}-{m[4]}", [[], 0, False])
+        run[0].append(name)
+        run[1] += size
+        run[2] |= size >= ARCHIVE_BIG
+    dropped, total = set(), 0
+    for names, size, big in runs.values():
+        if big:
+            if total + size <= ARCHIVE_MAX_BYTES:
+                total += size
+            else:
+                dropped.update(names)
+    small, full = 0, False
+    for names, size, big in runs.values():
+        if big:
+            continue
+        full |= small > 0 and small + len(names) > ARCHIVE_MAX_FILES
+        if not full and total + size <= ARCHIVE_MAX_BYTES:
+            total += size
+            small += len(names)
+        else:
+            dropped.update(names)
+    return dropped
+
+
+class Archives:
+    """The phone's pipeline archives kept here across its installs (see --archives)."""
+
+    def __init__(self, name: str, folder: Path):
+        self.name, self.folder, self.lock = name, folder, threading.Lock()
+
+    def take(self, upload: Path, file: str):
+        """A verified upload of the archive `file`: linked into the folder, then the caps."""
+        target = self.folder / file
+        with self.lock:
+            if not (target.is_file() and target.stat().st_size == upload.stat().st_size):
+                part = target.with_name(target.name + ".part")
+                part.unlink(missing_ok=True)
+                try:
+                    os.link(upload, part)
+                except OSError:
+                    shutil.copyfile(upload, part)
+                os.replace(part, target)
+            dropped = self.prune(ARCHIVE_FILE.match(file)[1])
+        kept = "dropped at once by the caps" if file in dropped else "kept"
+        print(f"{time.strftime('%H:%M:%S')} pipeline archive {file} ({upload.stat().st_size >> 20} MB): {kept}"
+              + (f"; {len(dropped)} older dropped" if dropped and file not in dropped else ""))
+
+    def prune(self, prefix=None):
+        """Deletes the files of each GPU (or of `prefix`) past the caps; returns their names."""
+        groups = {}
+        for e in os.scandir(self.folder):
+            m = ARCHIVE_FILE.match(e.name)
+            if e.is_file() and m and prefix in (None, m[1]):
+                groups.setdefault(m[1], []).append((e.name, e.stat().st_size))
+        dropped = set()
+        for files in groups.values():
+            dropped |= archive_drops(files)
+        for name in dropped:
+            (self.folder / name).unlink(missing_ok=True)
+        return dropped
 
 
 def read_key(path: Path) -> bytes:
@@ -332,7 +421,8 @@ class Converter:
             print(f"{time.strftime('%H:%M:%S')} convert {count}: {key[:16]}: {outcome}")
 
 
-def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, originals=None, converter=None):
+def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, originals=None, converter=None,
+                 archives=None):
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
     aead = ChaCha20Poly1305(enc_key)
@@ -545,6 +635,12 @@ def make_handler(tree: Tree, token: str, enc_key: bytes, uploads: Path, original
                               f"{'set aside, ' if size >= 0 else ''}the phone sends it again")
                         return self.reply(409)
                     print(f"{time.strftime('%H:%M:%S')} verified {build}/{run}/{name[: -len('.sha256')]} ({size} bytes)")
+                    folder, _, file = name[: -len(".sha256")].rpartition("/")
+                    if archives is not None and folder == archives.name and ARCHIVE_FILE.match(file):
+                        try:
+                            archives.take(copy, file)
+                        except OSError as e:
+                            print(f"{time.strftime('%H:%M:%S')} pipeline archive {file}: not kept ({e})")
             # Opened without truncating: pieces of one file may arrive on several connections at once.
             fd = os.open(target, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
             with os.fdopen(fd, "r+b") as f:
@@ -590,6 +686,9 @@ def main():
                          "(needs --prebake and --converter)")
     ap.add_argument("--prebake", type=Path, default=None, metavar="EXE", help="the converter program (prebake)")
     ap.add_argument("--converter", type=Path, default=None, metavar="DLL", help="the Metal shader converter library")
+    ap.add_argument("--archives", default=None, metavar="NAME=DIR",
+                    help="keep the phone's pipeline archives sent as NAME/pipelines-*.metalarchive in DIR, "
+                         "served as NAME, under the phone's caps")
     ap.add_argument("--uploads", type=Path, default=DEFAULT_UPLOADS)
     ap.add_argument("--originals", type=Path, default=None, metavar="DIR",
                     help="the folder of the title's original files: the app may read ranges of them (read-only, "
@@ -619,6 +718,17 @@ def main():
         if not name or not Path(src).is_file():
             sys.exit(f"--file {item}: expected NAME=PATH of an existing file")
         files.append((name, Path(src)))
+    archives = None
+    if a.archives is not None:
+        name, _, src = a.archives.partition("=")
+        if not name or "/" in name or not src:
+            sys.exit(f"--archives {a.archives}: expected NAME=DIR")
+        Path(src).mkdir(parents=True, exist_ok=True)
+        archives = Archives(name, Path(src))
+        dropped = archives.prune()
+        maps.append((name, Path(src)))
+        print(f"pipeline archives sent as {name}/pipelines-*.metalarchive are kept in {src} and served"
+              + (f" ({len(dropped)} past the caps dropped)" if dropped else ""))
     print("hashing the files on offer (cached after the first time)...")
     tree = Tree(maps, files, a.key.parent / "manifest-cache.json", a.exclude, a.exclude_dir)
     print(f"manifest {tree.id}: {len(tree.entries)} files, {sum(e[1] for e in tree.entries) >> 20} MB")
@@ -642,7 +752,7 @@ def main():
                 print(f"  NOTE: {what} {path} is not there now; a convert request fails until it is")
         print(f"shader libraries missing from {converter.cache} are converted on request; "
               f"requests are listed in {converter.log_path}")
-    server = Server((bind, a.port), make_handler(tree, token, enc_key, a.uploads, originals, converter))
+    server = Server((bind, a.port), make_handler(tree, token, enc_key, a.uploads, originals, converter, archives))
     print(f"listening on {bind}:{a.port} (tailnet only); uploads go to {a.uploads}; Ctrl+C stops")
     try:
         server.serve_forever()
