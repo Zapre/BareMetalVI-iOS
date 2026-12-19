@@ -1,0 +1,490 @@
+//! A page table over runs patched from the last one (M1's PR2): only the 256 MiB regions whose
+//! words can differ are walked again, the rest are copied.
+//!
+//! A page table over runs ([`addr::build_regions_skipping`]) is made of the GPU's mappings, each
+//! pool's runs, the view pairs, the heap's first pair (`first`) and `keep_blocks`. Its walk goes
+//! through the pages in title order (the mappings are by address), so a region's words depend on
+//! the mappings over it, the runs those reach and the pairs of those runs, and a region gets the
+//! next block number at its first page. So when, against the table of the last build:
+//! - only mappings in some regions differ (title ranges of a mapping in one list and not in the
+//!   other), and runs over some pool pages (a run in one list and not in the other, mapped to the
+//!   title ranges that show those pages, a title page to each side),
+//! - every pair slot that changed outside the walks (freed with its run, or taken by another heap's
+//!   table) is named in those regions only,
+//! - and the same regions get a block (else the block numbers after the first that differs move),
+//!
+//! the regions with a change are walked again and the others keep their words: the same words, and
+//! the same pairs made in the same order, as the whole table's walk (new runs only reach changed
+//! regions). Otherwise the table is built whole. A phone's rebuild walked every region for a change
+//! in a few (cpu-frame on launch 1797690541: 11-70 builds a frame of 3-5 ms, real runs changes).
+//!
+//! `BAREMETAL_MEMORY_TABLE_FAST=...-patch` patches; `...-patch-verify` also builds whole, uses that
+//! and says the first patch that differs. The proof on the PC: `pool_replay`'s
+//! `a_patched_page_table_is_the_whole_ones` over phone traces.
+
+use super::addr::{self, BLOCK, LEVEL_1, Mapping, PAGE, Pairs, pair_index};
+use super::regions::ByPage;
+use std::collections::HashMap;
+
+/// Tables kept to patch from, one per heap (its `first`), the oldest going first.
+const KEPT: usize = 4;
+
+/// What the patcher did so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Tables patched, and built whole (none to patch from, or one that could not be patched).
+    pub patched: u64,
+    pub whole: u64,
+    /// Of the patched: regions walked again, and regions with a block.
+    pub walked: u64,
+    pub regions: u64,
+    /// `-patch-verify`: patches that differed from the whole table.
+    pub differed: u64,
+    /// Tables built whole, by why ([`WHY`]).
+    pub why: [u64; 5],
+    /// Regions walked only because a pair slot that changed outside the walks is named there
+    /// (the guard; the runs' and mappings' changes cover them when the host frees a pair only
+    /// with its run).
+    pub guarded: u64,
+}
+
+/// Why a table was built whole ([`Counts::why`]).
+pub const WHY: [&str; 5] = [
+    "no table of the heap's yet",
+    "keep_blocks changed, or the pairs were all taken",
+    "the pairs' changes since are too many to say",
+    "a region gets a block it had not",
+    "a region loses its block",
+];
+
+/// A table built, with what it was built from.
+#[derive(Default)]
+struct Built {
+    first: u32,
+    keep_blocks: bool,
+    words: Vec<u32>,
+    /// By block number: the pairs its entries name (1-based, in order, each once).
+    named: Vec<Vec<u32>>,
+    maps: Vec<Mapping>,
+    runs: Vec<(usize, Vec<(u64, u64)>)>,
+    /// The pairs' epoch after it, and whether a new key found no pair then.
+    epoch: u64,
+    full: bool,
+}
+
+/// The tables to patch from, and the counts.
+#[derive(Default)]
+pub struct Patcher {
+    kept: Vec<Built>,
+    pub counts: Counts,
+}
+
+impl Patcher {
+    /// The words [`addr::build_regions_skipping`] makes of `maps` and the runs of `by_page`,
+    /// patched from the last table of the heap whose pairs start at `first` where that gives the
+    /// same words. With `verify`, the whole table too: its words are the ones returned.
+    pub fn build(&mut self, maps: &[Mapping], by_page: &ByPage<'_>, pairs: &mut Pairs, first: u32, keep_blocks: bool, verify: bool) -> &[u32] {
+        let find = |pool: usize, at: u64| by_page.find(pool, at);
+        let next = |pool: usize, at: u64| by_page.next_start(pool, at);
+        let at = self.kept.iter().position(|b| b.first == first);
+        let patched = match at {
+            None => Err(0),
+            Some(i) => {
+                let b = &mut self.kept[i];
+                if b.keep_blocks != keep_blocks || b.full { Err(1) } else { patch(b, maps, by_page, pairs, first, keep_blocks, &find, &next) }
+            }
+        };
+        let i = at.unwrap_or_else(|| {
+            if self.kept.len() >= KEPT {
+                self.kept.remove(0);
+            }
+            self.kept.push(Built::default());
+            self.kept.len() - 1
+        });
+        let c = &mut self.counts;
+        let b = &mut self.kept[i];
+        match patched {
+            Ok((walked, regions, guarded)) => {
+                c.patched += 1;
+                c.walked += walked;
+                c.regions += regions;
+                c.guarded += guarded;
+                if verify {
+                    let whole = addr::build_regions_skipping(maps, pairs, first, keep_blocks, &find, &next);
+                    if whole != b.words {
+                        c.differed += 1;
+                        let at = whole.iter().zip(&b.words).position(|(a, b)| a != b).unwrap_or(whole.len().min(b.words.len()));
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::warn!(word = at, whole = whole.len(), patched = b.words.len(), "BAREMETAL_MEMORY_TABLE_FAST=...-patch-verify: a patched page table differs from the whole one; the whole one is used (first time)");
+                        });
+                        b.words = whole;
+                        b.named = named_by_block(&b.words, first);
+                    }
+                }
+            }
+            Err(why) => {
+                c.whole += 1;
+                c.why[why] += 1;
+                b.words = addr::build_regions_skipping(maps, pairs, first, keep_blocks, &find, &next);
+                b.named = named_by_block(&b.words, first);
+            }
+        }
+        (b.first, b.keep_blocks) = (first, keep_blocks);
+        b.maps.clear();
+        b.maps.extend_from_slice(maps);
+        b.runs.clear();
+        b.runs.extend(by_page.runs().map(|(pool, runs)| (pool, runs.to_vec())));
+        (b.epoch, b.full) = (pairs.epoch, pairs.full());
+        &self.kept[i].words
+    }
+}
+
+/// 256 MiB regions, one bit each.
+#[derive(Clone)]
+struct Regions([u64; LEVEL_1 / 64]);
+
+impl Regions {
+    fn new() -> Regions {
+        Regions([0; LEVEL_1 / 64])
+    }
+
+    fn set(&mut self, l1: usize) {
+        self.0[l1 / 64] |= 1 << (l1 % 64);
+    }
+
+    fn has(&self, l1: usize) -> bool {
+        self.0[l1 / 64] >> (l1 % 64) & 1 != 0
+    }
+
+    /// The regions title bytes `[from, to)` reach (below 1 TiB, as the walk).
+    fn span(&mut self, from: u64, to: u64) {
+        let to = to.min(1 << 40);
+        if from < to {
+            (from >> 28..=(to - 1) >> 28).for_each(|l1| self.set(l1 as usize));
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..LEVEL_1).filter(|&l1| self.has(l1))
+    }
+
+    /// Runs of regions next to each other, `(first, past the last)`.
+    fn ranges(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for l1 in self.iter() {
+            match out.last_mut() {
+                Some(last) if last.1 == l1 => last.1 = l1 + 1,
+                _ => out.push((l1, l1 + 1)),
+            }
+        }
+        out
+    }
+}
+
+/// Patches `b`'s words in place: returns the regions walked again, those with a block, and those
+/// walked for the guard alone; where it cannot be, why ([`WHY`]: the caller builds the table whole,
+/// `b`'s words are lost).
+#[allow(clippy::too_many_arguments)]
+fn patch(
+    b: &mut Built,
+    maps: &[Mapping],
+    by_page: &ByPage<'_>,
+    pairs: &mut Pairs,
+    first: u32,
+    keep_blocks: bool,
+    find: &dyn Fn(usize, u64) -> Option<(u64, u64)>,
+    next: &dyn Fn(usize, u64) -> Option<u64>,
+) -> Result<(u64, u64, u64), usize> {
+    let mut touched = Regions::new();
+    // Mappings in one list and not in the other (both by address, none over another).
+    let (mut i, mut j) = (0, 0);
+    while i < b.maps.len() || j < maps.len() {
+        match (b.maps.get(i), maps.get(j)) {
+            (Some(o), Some(n)) if o == n => (i, j) = (i + 1, j + 1),
+            (Some(o), Some(n)) if o.at < n.at => {
+                touched.span(o.at, o.at + o.len);
+                i += 1;
+            }
+            (Some(o), Some(n)) if n.at < o.at => {
+                touched.span(n.at, n.at + n.len);
+                j += 1;
+            }
+            (Some(o), Some(n)) => {
+                touched.span(o.at, o.at + o.len);
+                touched.span(n.at, n.at + n.len);
+                (i, j) = (i + 1, j + 1);
+            }
+            (Some(o), None) => {
+                touched.span(o.at, o.at + o.len);
+                i += 1;
+            }
+            (None, Some(n)) => {
+                touched.span(n.at, n.at + n.len);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    // Runs in one list and not in the other: the regions of every title page that shows them.
+    let changed = changed_pool_pages(&b.runs, by_page);
+    if !changed.is_empty() {
+        for m in maps {
+            if let Some((_, pages)) = changed.iter().find(|(pool, _)| *pool == m.pool) {
+                touch_mapping(m, pages, &mut touched);
+            }
+        }
+    }
+    // Pair slots that changed outside this walk: an untouched block that names one is walked too.
+    let mut changed_pairs = Vec::<u64>::new();
+    for slot in pairs.changed_since(b.epoch).ok_or(2usize)? {
+        let n = slot + 1;
+        if changed_pairs.len() <= n / 64 {
+            changed_pairs.resize(n / 64 + 1, 0);
+        }
+        changed_pairs[n / 64] |= 1 << (n % 64);
+    }
+    let mut guarded = 0;
+    if !changed_pairs.is_empty() {
+        let changed = |n: u32| changed_pairs.get(n as usize / 64).is_some_and(|bits| bits >> (n % 64) & 1 != 0);
+        for l1 in 0..LEVEL_1 {
+            let block = b.words[l1] as usize;
+            if block != 0 && !touched.has(l1) && b.named.get(block).is_some_and(|named| named.iter().any(|&n| changed(n))) {
+                touched.set(l1);
+                guarded += 1;
+            }
+        }
+    }
+    let words = &mut b.words;
+    let regions = words[..LEVEL_1].iter().filter(|&&w| w != 0).count() as u64;
+    let walked = touched.iter().count() as u64;
+    let empty = [pair_index(first, 0), 0];
+    for l1 in touched.iter() {
+        let block = words[l1] as usize;
+        if block != 0 {
+            words[LEVEL_1 + block * BLOCK..][..BLOCK].as_chunks_mut::<2>().0.fill(empty);
+        }
+    }
+    let mut claimed = Regions::new();
+    for (lo, hi) in touched.ranges() {
+        let (lo, hi) = ((lo as u64) << 28, (hi as u64) << 28);
+        let s = maps.partition_point(|m| m.at + m.len <= lo);
+        let e = s + maps[s..].partition_point(|m| m.at < hi);
+        let mut block = |words: &mut Vec<u32>, l1: usize| -> Option<usize> {
+            // A region with no block that now gets one: the block numbers after it move.
+            if words[l1] == 0 {
+                return None;
+            }
+            claimed.set(l1);
+            Some(LEVEL_1 + words[l1] as usize * BLOCK)
+        };
+        if !addr::walk_regions(&maps[s..e], pairs, first, keep_blocks, find, next, (lo, hi), words, &mut block) {
+            return Err(3);
+        }
+    }
+    // A region that had a block and was given none: the block numbers after it move too.
+    if touched.iter().any(|l1| words[l1] != 0 && !claimed.has(l1)) {
+        return Err(4);
+    }
+    for l1 in touched.iter() {
+        let block = b.words[l1] as usize;
+        if block != 0 {
+            b.named[block] = named_in(&b.words, block, first);
+        }
+    }
+    Ok((walked, regions, guarded))
+}
+
+/// [`named_in`] for every block of `words`, by block number.
+fn named_by_block(words: &[u32], first: u32) -> Vec<Vec<u32>> {
+    (0..(words.len() - LEVEL_1) / BLOCK).map(|block| named_in(words, block, first)).collect()
+}
+
+/// The pairs block `block` of `words` names (1-based, in order, each once): a run's pages are
+/// next to each other, so its pair comes in runs of the same entry.
+fn named_in(words: &[u32], block: usize, first: u32) -> Vec<u32> {
+    let mut named: Vec<u32> = Vec::new();
+    let mut last = None;
+    for &w in words[LEVEL_1 + block * BLOCK..][..BLOCK].iter().step_by(2) {
+        if last == Some(w) {
+            continue;
+        }
+        last = Some(w);
+        if w > first && (w - first).is_multiple_of(2) {
+            named.push((w - first) / 2);
+        }
+    }
+    named.sort_unstable();
+    named.dedup();
+    named
+}
+
+/// The pool pages of runs in one list and not in the other: one bit a page,
+/// by pool (the pools with a change only).
+fn changed_pool_pages(old: &[(usize, Vec<(u64, u64)>)], by_page: &ByPage<'_>) -> Vec<(usize, Vec<u64>)> {
+    let now: HashMap<usize, &[(u64, u64)]> = by_page.runs().collect();
+    let mut out: Vec<(usize, Vec<u64>)> = Vec::new();
+    let mut mark = |pool: usize, (from, size): (u64, u64)| {
+        let at = match out.iter().position(|(p, _)| *p == pool) {
+            Some(at) => at,
+            None => {
+                out.push((pool, Vec::new()));
+                out.len() - 1
+            }
+        };
+        let bits = &mut out[at].1;
+        let (a, z) = ((from / PAGE) as usize, (from + size).div_ceil(PAGE) as usize);
+        if bits.len() * 64 < z {
+            bits.resize(z.div_ceil(64), 0);
+        }
+        (a..z).for_each(|p| bits[p / 64] |= 1 << (p % 64));
+    };
+    for (pool, was) in old {
+        let is = now.get(pool).copied().unwrap_or(&[]);
+        if was[..] != *is {
+            differ(was, is, &mut |r| mark(*pool, r));
+        }
+    }
+    for (&pool, is) in &now {
+        if !old.iter().any(|(p, _)| *p == pool) {
+            is.iter().for_each(|&r| mark(pool, r));
+        }
+    }
+    out
+}
+
+/// Calls `each` with every run of `was` not in `is` and of `is` not in `was` (both in order).
+fn differ(was: &[(u64, u64)], is: &[(u64, u64)], each: &mut dyn FnMut((u64, u64))) {
+    let (mut i, mut j) = (0, 0);
+    while i < was.len() || j < is.len() {
+        match (was.get(i), is.get(j)) {
+            (Some(o), Some(n)) if o == n => (i, j) = (i + 1, j + 1),
+            (Some(&o), Some(&n)) if o <= n => {
+                each(o);
+                i += 1;
+            }
+            (Some(_), Some(&n)) => {
+                each(n);
+                j += 1;
+            }
+            (Some(&o), None) => {
+                each(o);
+                i += 1;
+            }
+            (None, Some(&n)) => {
+                each(n);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+}
+
+/// The regions of the title pages of mapping `m` whose pool pages are marked in `pages`.
+fn touch_mapping(m: &Mapping, pages: &[u64], touched: &mut Regions) {
+    let p0 = (m.offset / PAGE) as usize;
+    let p1 = ((m.offset + m.len).div_ceil(PAGE) as usize).min(pages.len() * 64);
+    let mut p = p0;
+    while p < p1 {
+        let word = pages[p / 64] >> (p % 64);
+        if word == 0 {
+            p = (p / 64 + 1) * 64;
+            continue;
+        }
+        p += word.trailing_zeros() as usize;
+        if p >= p1 {
+            break;
+        }
+        let at = m.at + (p as u64 * PAGE).saturating_sub(m.offset);
+        // The page before too: a mapping off the pool's page grid shows two pool pages in one.
+        touched.span(at.saturating_sub(PAGE).max(m.at), (at + 2 * PAGE).min(m.at + m.len));
+        p += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::regions::ByPage;
+
+    fn map(at: u64, len: u64, pool: usize, offset: u64) -> Mapping {
+        Mapping { at, len, pool, base: 0x7000_0000 + pool * (1 << 30), pool_len: 4 << 30, offset }
+    }
+
+    /// A step: the GPU's mappings, and each pool's runs.
+    type Step = (Vec<Mapping>, Vec<(usize, Vec<(u64, u64)>)>);
+
+    /// The patcher's words and pairs against the whole table's with pairs of their own, through a
+    /// series of mappings and runs.
+    fn same(steps: &[Step]) -> Counts {
+        let (mut whole_pairs, mut patch_pairs) = (Pairs::chunked(64 << 20), Pairs::chunked(64 << 20));
+        let mut p = Patcher::default();
+        for (n, (maps, runs)) in steps.iter().enumerate() {
+            let by_page = ByPage::new(runs.iter().map(|(pool, r)| (*pool, 4u64 << 30, &r[..])));
+            // The host frees the pairs of runs that went before each build.
+            let has = |k: &addr::PairKey| Pairs::region(k).is_none_or(|(from, size)| runs.iter().any(|(pool, r)| *pool == k.pool && r.contains(&(from, size))));
+            whole_pairs.release_where(|k, _, _| has(k));
+            patch_pairs.release_where(|k, _, _| has(k));
+            let want = addr::build_regions_skipping(maps, &mut whole_pairs, 1000, true, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
+            let got = p.build(maps, &by_page, &mut patch_pairs, 1000, true, false);
+            assert!(want[..] == *got, "step {n}: the patched table differs");
+            assert_eq!(whole_pairs.keys, patch_pairs.keys, "step {n}: the pairs differ");
+        }
+        p.counts
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_new_run_in_one_region_patches_that_region() {
+        let maps = vec![map(0x10_0000_0000, 64 * MIB, 1, 0), map(0x20_0000_0000, 64 * MIB, 1, 64 * MIB)];
+        let before = vec![(1, vec![(0, 4 * MIB)])];
+        let after = vec![(1, vec![(0, 4 * MIB), (64 * MIB, 8 * MIB)])];
+        let c = same(&[(maps.clone(), before), (maps, after)]);
+        assert_eq!((c.patched, c.whole, c.walked), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_run_that_goes_frees_its_pair_and_the_slot_goes_to_the_next() {
+        let maps = vec![map(0x10_0000_0000, 64 * MIB, 1, 0), map(0x20_0000_0000, 64 * MIB, 1, 64 * MIB)];
+        let c = same(&[
+            (maps.clone(), vec![(1, vec![(0, 4 * MIB), (64 * MIB, 8 * MIB)])]),
+            (maps.clone(), vec![(1, vec![(64 * MIB, 8 * MIB)])]),
+            (maps, vec![(1, vec![(16 * MIB, 4 * MIB), (64 * MIB, 8 * MIB)])]),
+        ]);
+        assert_eq!(c.patched, 2);
+    }
+
+    #[test]
+    fn a_mapping_moved_within_its_regions_patches_them() {
+        let a = vec![map(0x10_0000_0000, 64 * MIB, 1, 0), map(0x20_0000_0000, 64 * MIB, 2, 0)];
+        let b = vec![map(0x10_0000_0000, 32 * MIB, 1, 0), map(0x20_0000_0000, 64 * MIB, 2, 0)];
+        let runs = vec![(1, vec![(0, 64 * MIB)]), (2, vec![(0, 64 * MIB)])];
+        let c = same(&[(a, runs.clone()), (b, runs)]);
+        assert_eq!((c.patched, c.walked), (1, 1));
+    }
+
+    #[test]
+    fn a_region_that_gains_or_loses_its_block_is_built_whole() {
+        let a = vec![map(0x10_0000_0000, 64 * MIB, 1, 0)];
+        let b = vec![map(0x10_0000_0000, 64 * MIB, 1, 0), map(0x30_0000_0000, 64 * MIB, 1, 64 * MIB)];
+        let runs = vec![(1, vec![(0, 128 * MIB)])];
+        let c = same(&[(a.clone(), runs.clone()), (b, runs.clone()), (a, runs)]);
+        assert_eq!((c.patched, c.whole), (0, 3));
+    }
+
+    #[test]
+    fn nothing_changed_copies_the_table() {
+        let maps = vec![map(0x10_0000_0000, 64 * MIB, 1, 0)];
+        let runs = vec![(1, vec![(0, 64 * MIB)])];
+        let c = same(&[(maps.clone(), runs.clone()), (maps, runs)]);
+        assert_eq!((c.patched, c.walked), (1, 0));
+    }
+
+    #[test]
+    fn a_mapping_off_the_page_grid_patches_the_page_before_too() {
+        let maps = vec![map(0x10_0FFF_8000, 64 * MIB, 1, 0x8000)];
+        let c = same(&[(maps.clone(), vec![(1, vec![(0, 32 * MIB)])]), (maps, vec![(1, vec![(0, 16 * MIB), (16 * MIB, 16 * MIB)])])]);
+        assert_eq!(c.whole, 1);
+    }
+}

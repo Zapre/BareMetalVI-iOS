@@ -199,6 +199,11 @@ impl<'a> ByPage<'a> {
         Some((runs, n))
     }
 
+    /// Each pool's runs, in order: what [`Self::find`] and [`Self::next_start`] answer from.
+    pub fn runs(&self) -> impl Iterator<Item = (usize, &'a [(u64, u64)])> + '_ {
+        self.pools.iter().map(|(&pool, p)| (pool, p.runs))
+    }
+
     /// [`Regions::find`].
     pub fn find(&self, pool: usize, at: u64) -> Option<(u64, u64)> {
         let (runs, n) = self.before(pool, at)?;

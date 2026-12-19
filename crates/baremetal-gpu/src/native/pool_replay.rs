@@ -1968,6 +1968,99 @@ mod tests {
         r.header.chunk.max(2 * PAGE)
     }
 
+    /// M1's PR2 over a phone's trace (`BAREMETAL_POOL_REPLAY=<trace>`, cut ones up to their last
+    /// whole record; `BAREMETAL_POOL_REPLAY_POLICY`, the phone's by default): at every follow, the
+    /// table of the GPU's mappings and the runs the policy has, built whole and patched from the
+    /// last one (`table_patch`), each with pairs of its own that live on as the host's do (the
+    /// pairs of runs that went are freed before each build, `free_idle_pairs`): the same words and
+    /// the same pairs every time. Prints how many were patched, the regions they walked, and the
+    /// time of both.
+    #[test]
+    #[ignore]
+    fn a_patched_page_table_is_the_whole_ones() {
+        use super::super::addr::{self, Mapping, Pairs};
+        use super::super::table_patch::Patcher;
+        use std::time::Instant;
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let policy = std::env::var("BAREMETAL_POOL_REPLAY_POLICY").unwrap_or_else(|_| "phone:idle=512,loading,longest=4m".into());
+        let file = std::fs::File::open(&path).expect("open the trace");
+        let (h, recs, cut) = pool_trace::read_cut(std::io::BufReader::new(file), true).expect("read the trace");
+        let mut r = Replay::new(h, Policy::parse(&policy).unwrap());
+        let (mut gpu, mut cpu, mut lens) = (TitleMap::default(), TitleMap::default(), HashMap::new());
+        // As many pairs as the host asks for when views go by page (a test process has the default).
+        addr::reserve(addr::PAIRS_BY_PAGE);
+        let (mut whole_pairs, mut patch_pairs) = (Pairs::chunked(h_chunk(&r)), Pairs::chunked(h_chunk(&r)));
+        let mut patcher = Patcher::default();
+        let (mut follows, mut last_frame, mut whole_ns, mut patch_ns) = (0u64, 0u64, 0u128, 0u128);
+        for rec in &recs {
+            match *rec {
+                Record::Map { title_at, len, pool, offset, gpu: for_gpu, .. } => {
+                    let (to, from) = if for_gpu { (&mut gpu, &mut cpu) } else { (&mut cpu, &mut gpu) };
+                    from.cut(title_at, title_at + len);
+                    to.map(title_at, len, pool, offset);
+                }
+                Record::Unmap { title_at, len, .. } => {
+                    gpu.cut(title_at, title_at + len);
+                    cpu.cut(title_at, title_at + len);
+                }
+                _ => {}
+            }
+            let Record::Follow { frame, pools, .. } = rec else {
+                r.record(rec);
+                continue;
+            };
+            for p in pools {
+                lens.insert(p.id as usize, p.len);
+            }
+            r.record(rec);
+            follows += 1;
+            last_frame = *frame;
+            let maps: Vec<Mapping> = gpu
+                .0
+                .iter()
+                .filter_map(|(&at, &(end, pool, offset))| {
+                    let pool = pool? as usize;
+                    Some(Mapping { at, len: end - at, pool, base: 0x7000_0000 + pool * (1 << 30), pool_len: *lens.get(&pool)?, offset })
+                })
+                .collect();
+            let has = |k: &addr::PairKey| Pairs::region(k).is_none_or(|(from, size)| r.runs.has(k.pool, from, size));
+            whole_pairs.release_where(|k, _, _| has(k));
+            patch_pairs.release_where(|k, _, _| has(k));
+            let by_page = r.runs.by_page();
+            let t = Instant::now();
+            let want = addr::build_regions_skipping(&maps, &mut whole_pairs, 1000, true, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
+            whole_ns += t.elapsed().as_nanos();
+            let t = Instant::now();
+            let got = patcher.build(&maps, &by_page, &mut patch_pairs, 1000, true, false);
+            patch_ns += t.elapsed().as_nanos();
+            if want[..] != *got {
+                let at = want.iter().zip(got.iter()).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
+                panic!("follow {follows} (frame {frame}): the patched table differs at word {at} ({} words whole, {} patched)", want.len(), got.len());
+            }
+            assert!(whole_pairs.keys == patch_pairs.keys, "follow {follows} (frame {frame}): the pairs differ");
+        }
+        let c = patcher.counts;
+        println!(
+            "{follows} follows to frame {last_frame}{}: {} tables patched (walked {} regions, {} for the guard alone, of {} with a block, {:.1}%), {} built whole; whole {:.2} ms, patched {:.2} ms a table on average",
+            if cut { " (trace cut)" } else { "" },
+            c.patched,
+            c.walked,
+            c.guarded,
+            c.regions,
+            100.0 * c.walked as f64 / c.regions.max(1) as f64,
+            c.whole,
+            whole_ns as f64 / 1e6 / follows.max(1) as f64,
+            patch_ns as f64 / 1e6 / follows.max(1) as f64,
+        );
+        for (n, why) in c.why.iter().zip(super::super::table_patch::WHY) {
+            println!("  built whole {n}: {why}");
+        }
+        assert!(follows > 0, "the trace has follows");
+    }
+
     /// Where `page_tables_of_a_trace` leaves its last table's mappings and runs (game data: it
     /// stays on the machine, outside the tree).
     fn snapshot_path() -> std::path::PathBuf {
