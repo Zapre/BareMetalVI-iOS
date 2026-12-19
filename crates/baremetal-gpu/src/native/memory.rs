@@ -371,6 +371,25 @@ impl PoolTable {
         self.with_linear_mapping(addr, len, |pool, ptr, _| (pool.clone(), ptr))
     }
 
+    /// Where address `addr` lies, without waiting: `None` while the table is busy (the stall
+    /// reporter asks while a stuck thread may hold its lock); `Some(None)` outside every pool;
+    /// else the pool and the byte offset of `addr` in it, whether `addr` is a title address a
+    /// mapping shows or lies in the pool's own mapping (what the host's buffers wrap).
+    pub fn try_resolve(&self, addr: u64) -> Option<Option<(PoolInfo, u64)>> {
+        let g = match self.inner.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let Ok(addr) = usize::try_from(addr) else { return Some(None) };
+        if let Some((&at, m)) = g.maps.range(..=addr).next_back()
+            && addr - at < m.len
+        {
+            return Some(g.pools.get(&m.pool).map(|p| (p.clone(), (m.offset + (addr - at)) as u64)));
+        }
+        Some(g.pools.values().find(|p| addr >= p.base && addr - p.base < p.len).map(|p| (p.clone(), (addr - p.base) as u64)))
+    }
+
     /// Runs with the mapped pool held stable against observer changes. The mapping version
     /// changes when any byte in the range is remapped, even to the same physical pages.
     pub(super) fn with_linear_mapping<T>(
@@ -990,6 +1009,27 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    /// The stall reporter's lookup: a title address a mapping shows and an address in a pool's own
+    /// mapping both give the pool and offset; anything else is no pool; a held table is busy.
+    #[test]
+    fn an_address_resolves_to_its_pool_without_waiting() {
+        let t = PoolTable::default();
+        let p = pool(2);
+        t.pool_created(&p);
+        t.mapped(0x7000_0000, 0x2_0000, &p, 0x4_0000);
+        let at = |a: u64| t.try_resolve(a).expect("not busy").map(|(info, offset)| (info.id, offset));
+        assert_eq!(at(0x7000_0000), Some((2, 0x4_0000)));
+        assert_eq!(at(0x7001_fff8), Some((2, 0x5_fff8)));
+        assert_eq!(at(0x7002_0000), None, "past the mapping");
+        assert_eq!(at(0x6fff_fff8), None);
+        assert_eq!(at(p.base as u64 + 0x123), Some((2, 0x123)), "the pool's own mapping");
+        assert_eq!(at((p.base + p.len) as u64), None);
+        let held = t.inner.lock().unwrap();
+        assert!(t.try_resolve(0x7000_0000).is_none(), "busy: no wait");
+        drop(held);
+        assert!(t.try_resolve(0x7000_0000).is_some());
     }
 
     /// Pages of a pool mapped at a second title address are found with their overlap; the new
