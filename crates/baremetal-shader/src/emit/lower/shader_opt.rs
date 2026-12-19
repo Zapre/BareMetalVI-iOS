@@ -170,14 +170,36 @@ impl Lower<'_> {
     ///
     /// A call a dword reads dword `k` at `addr + 4k`, wrapping at 32 bits; the host's bounds
     /// check of a call of four adds in 64 bits, per channel. So each group of four is one call
-    /// only where its offset, `addr + 4 * first` as the per-dword reads add it, is a constant
-    /// whose bytes all lie below 2^32; anywhere else (an offset computed at run time, or one
-    /// that wraps) its dwords are read a call each, as without the switch. Channels past a
-    /// view's end read zero, as single dwords there do.
+    /// only where no dword's offset can wrap; elsewhere its dwords are read a call each, as
+    /// without the switch. Channels past a view's end read zero, as single dwords there do. A
+    /// group's offsets cannot wrap where:
+    /// - `addr` is a constant and the group's bytes, from `addr + 4 * first` as the per-dword
+    ///   reads add it, lie below 2^32;
+    /// - `addr` is computed and its largest value plus the group's last dword's `4k` is below
+    ///   2^32, or its low bits are zero (8-byte aligned for two dwords, 16 for three or four:
+    ///   the group starts at least that far below 2^32), as far as [`Module::u32_bounds`] can
+    ///   tell (adapted from VODKA's wrap-safe chunks, `raw_buffer_load_dwords`);
+    /// - the access is title memory (`tail` is given exactly for those, and `addr` is then
+    ///   [`Self::memory`]'s offset in its first page's view): the host maps a page only into a
+    ///   view that holds it whole (`baremetal-gpu`'s `addr.rs`; a view's size is 32 bits), so
+    ///   the offset of every dword on that page lies inside the view, below 2^32; a dword on the
+    ///   next page is taken from the tail's page, whatever the call read for it; an unmapped
+    ///   page's null view reads zero at any offset.
+    ///
+    /// [`Module::u32_bounds`]: crate::emit::bitcode::Module::u32_bounds
     pub(super) fn wide_dwords(&mut self, h: V, addr: V, count: u32, tail: Option<Tail>) -> Vec<V> {
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let base = self.s.m.int_value(addr).map(|x| x as u32);
+        let (max, zeros) = self.s.m.u32_bounds(addr);
+        let fits = |first: u32, n: u32| match base {
+            Some(b) => u64::from(b.wrapping_add(4 * first)) + u64::from(4 * n) <= 1 << 32,
+            None => {
+                tail.is_some()
+                    || u64::from(max) + u64::from(4 * (first + n - 1)) <= u64::from(u32::MAX)
+                    || zeros >= if n <= 2 { 3 } else { 4 }
+            }
+        };
         let mut out = Vec::with_capacity(count as usize);
         let read = |l: &mut Self, out: &mut Vec<V>, a: V, n: u32| {
             let mask = l.s.m.i8((1u8 << n) - 1);
@@ -196,8 +218,7 @@ impl Lower<'_> {
         };
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let start = base.map(|b| b.wrapping_add(4 * first));
-            if start.is_some_and(|s| u64::from(s) + u64::from(4 * n) <= 1 << 32) {
+            if fits(first, n) {
                 let a = match first {
                     0 => addr,
                     _ => {
