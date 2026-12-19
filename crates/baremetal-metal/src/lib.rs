@@ -18,6 +18,8 @@ pub mod disk;
 #[cfg(target_vendor = "apple")]
 pub mod device_report;
 #[cfg(target_vendor = "apple")]
+mod ro_alias_probe;
+#[cfg(target_vendor = "apple")]
 pub mod frame_time;
 #[cfg(target_vendor = "apple")]
 pub mod gfx;

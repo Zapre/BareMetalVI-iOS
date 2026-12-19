@@ -638,6 +638,8 @@ impl Metal {
                 "metal: residency of what descriptor heaps name (BAREMETAL_METAL_RESIDENCY_SETS: 0, heap or 1)"
             );
         });
+        // Whether a read-only alias of a pool's file can be wrapped and stays clean (one line).
+        crate::ro_alias_probe::start();
         // Pipelines put off past a frame's budget compile side by side (`within`); Metal's
         // default is two at a time. macOS 13.3.
         if dev.respondsToSelector(objc2::sel!(setShouldMaximizeConcurrentCompilation:)) {
