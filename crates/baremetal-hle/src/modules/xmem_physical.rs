@@ -342,14 +342,14 @@ fn pager_found(physical: &mut Physical) -> bool {
     if *size != len || slice.index != 0 || slice.pool.info.len < len || slice.pool.backs {
         return off("the pager's view does not show one whole pool of physical pages");
     }
-    if !slice.pool.info.file_backed {
-        return off("the pool is not a file (BAREMETAL_POOL_BACKING)");
-    }
-    let tried = mem::give_back_works();
+    // A file pool's pages go as holes in its file; an anonymous one's (`file-below`) are killed,
+    // where a small anonymous pool showed that takes them out of the footprint.
+    let tried = if slice.pool.info.file_backed { mem::give_back_works() } else { mem::give_back_works_anon() };
     if let Err(seen) = &tried
         && !asked.forced
     {
-        return off(&format!("tried on a small pool, {seen}"));
+        let kind = if slice.pool.info.file_backed { "pool" } else { "anonymous pool" };
+        return off(&format!("tried on a small {kind}, {seen}"));
     }
     physical.pager = Some(Pager {
         pool: slice.pool.clone(),
@@ -367,7 +367,7 @@ fn pager_found(physical: &mut Physical) -> bool {
     GIVE_BACK.store(GIVE_BACK_ON, Ordering::Relaxed);
     give_back::started();
     tracing::info!(
-        "streamed memory: pages the title's pager lets go are given back to the system {} s later, as holes in the pool's file (BAREMETAL_STREAM_GIVE_BACK; 0 = they stay); pool of {} MiB; tried on a small pool: {}",
+        "streamed memory: pages the title's pager lets go are given back to the system {} s later, as holes in the pool's file or, for an anonymous pool, killed (BAREMETAL_STREAM_GIVE_BACK; 0 = they stay); pool of {} MiB; tried on a small pool: {}",
         asked.grace_ms / 1000,
         len >> 20,
         match &tried {

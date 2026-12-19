@@ -662,6 +662,8 @@ const MINCORE_INCORE: u8 = 0x1;
 const MINCORE_PAGED_OUT: u8 = 0x20;
 /// `madvise`: zero the pages, giving up what backs them where the system can (XNU 10002 on).
 const MADV_ZERO: i32 = 11;
+/// `msync`'s flag that drops the pages of the range, leaving it mapped (`<sys/mman.h>`).
+const MS_KILLPAGES: i32 = 0x4;
 
 /// `fcntl`: gives a range of a file back to the file system; it then reads as zeros (APFS).
 const F_PUNCHHOLE: i32 = 99;
@@ -986,6 +988,52 @@ pub fn try_give_back(dir: &std::path::Path) -> Result<String, String> {
         return Err(format!("{in_memory} of 4 pages given back read as zeros but stayed in memory"));
     }
     Ok("pages given back leave memory and read as zeros, their neighbours keep their bytes".into())
+}
+
+/// [`try_give_back`] for an anonymous pool (`BAREMETAL_POOL_BACKING=file-below:<MiB>` makes the
+/// title's stream pool one): a pool of 256 pages (4 MiB, so that other threads' allocations while
+/// it looks cannot hide the drop), mapped a second time as the title maps a pool's pages again,
+/// all written; 128 of them given back. They must read as zeros through both
+/// mappings, their neighbours keep their bytes, and the process's footprint (what the system's
+/// limit counts) come down by at least three quarters of them. Launch 1797686752 ended at the
+/// limit with 3.9 GB of the anonymous stream pool touched for a use of 1.8 GB.
+pub fn try_give_back_anon() -> Result<String, String> {
+    let page = KERNEL_PAGE;
+    let pool = PagePool::new_anonymous(256 * page).map_err(|e| e.to_string())?;
+    let base = pool.mapping.base;
+    // SAFETY: a second mapping of the pool's whole entry, unmapped below.
+    let view = unsafe { pool.map(0, 256 * page, None, Protect::READ_WRITE) }.map_err(|e| format!("a second mapping: {e}"))? as usize;
+    let all = |at: usize, i: usize, byte: u8| {
+        // SAFETY: a page of one of the two mappings, read-write, ours alone.
+        unsafe { std::slice::from_raw_parts((at + i * page) as *const u8, page) }.iter().all(|&b| b == byte)
+    };
+    // SAFETY: the pool's own mapping of 64 pages.
+    unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, 256 * page) };
+    let before = footprint();
+    let given = pool.give_back(64 * page, 128 * page).map_err(|e| format!("msync(MS_KILLPAGES): {e}"));
+    let after = footprint();
+    let result = given.and_then(|()| {
+        let freed = before.saturating_sub(after);
+        if !(64..192).all(|i| all(base, i, 0) && all(view, i, 0)) {
+            return Err("pages given back do not read as zeros through both mappings".into());
+        }
+        if !((0..64).chain(192..256)).all(|i| all(base, i, 0x5a) && all(view, i, 0x5a)) {
+            return Err("pages beside the ones given back lost their bytes".into());
+        }
+        if before == 0 || freed < 96 * page {
+            return Err(format!("the footprint came down by {} KiB, not about {} KiB", freed >> 10, (128 * page) >> 10));
+        }
+        Ok(format!("pages given back leave the footprint ({} KiB of {} KiB) and read as zeros through both mappings, their neighbours keep their bytes", freed >> 10, (128 * page) >> 10))
+    });
+    // SAFETY: the second mapping made above.
+    unsafe { unmap(view as *mut u8, 256 * page) }.ok();
+    result
+}
+
+/// [`try_give_back_anon`], once.
+pub fn give_back_works_anon() -> Result<String, String> {
+    static WORKS: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    WORKS.get_or_init(try_give_back_anon).clone()
 }
 
 /// Whether [`PagePool::give_back`] does what it is for on this system ([`try_give_back`] in the
@@ -1426,9 +1474,6 @@ impl PagePool {
     /// caller's promise is that nobody needs their bytes.
     pub fn give_back(&self, offset: usize, len: usize) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        let Some(file) = &self.file else {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "not a file-backed pool"));
-        };
         let whole = offset.is_multiple_of(KERNEL_PAGE) && len.is_multiple_of(KERNEL_PAGE);
         if !whole || offset.checked_add(len).is_none_or(|end| end > self.mapping.len) {
             return Err(io::Error::other("not whole pages inside the page pool"));
@@ -1436,6 +1481,17 @@ impl PagePool {
         if len == 0 {
             return Ok(());
         }
+        let Some(file) = &self.file else {
+            // Anonymous memory has no file to make a hole in: its pages are killed instead
+            // (`msync(MS_KILLPAGES)`), resident and compressed alike, and the next touch reads
+            // zeros. The kernel does so for a memory entry several mappings share (as a pool's is)
+            // only where no copy of it was made; [`give_back_works_anon`] tries it first.
+            // SAFETY: whole pages of the pool's own mapping; their bytes are the caller's to lose.
+            if unsafe { msync((self.mapping.base + offset) as *mut _, len, MS_KILLPAGES) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        };
         let hole = PunchHole {
             flags: 0,
             reserved: 0,
@@ -1758,6 +1814,17 @@ mod tests {
         assert_eq!(PoolBacking::of(from, mib(3977)), PoolBacking::File);
         assert_eq!(PoolBacking::of(PoolBacking::file_from(Some("file")).unwrap(), mib(3977)), PoolBacking::File);
         assert_eq!(PoolBacking::of(None, mib(64)), PoolBacking::Anonymous);
+    }
+
+    /// An anonymous pool's pages given back read as zeros through both of its mappings, and their
+    /// neighbours keep their bytes; whether the footprint comes down is the probe's to say on the
+    /// device (the only error this host may give).
+    #[test]
+    fn an_anonymous_pool_gives_pages_back_as_zeros() {
+        match try_give_back_anon() {
+            Ok(_) => {}
+            Err(e) => assert!(e.starts_with("the footprint came down by"), "{e}"),
+        }
     }
 
     /// A flush of a file-backed pool's dirty page returns at once and leaves its bytes.
