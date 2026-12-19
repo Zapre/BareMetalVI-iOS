@@ -1048,24 +1048,24 @@ impl Decoder {
                 }
             }
             // Quantisation step (16-bit samples: 90 * 16 >> 4).
+            // A step at either end of its range goes on in 5-bit groups, each
+            // added in the step's direction, until a group short of 31. A group
+            // that ends exactly at the frame's end is read, and frame bits that
+            // run out end the extension with the groups read so far: the 6-bit
+            // step was counted a second time there (VODKA #1020).
             let mut quant_step = 90;
-            let mut step = b.signed(6);
+            let step = b.signed(6);
             quant_step += step;
             if step == -32 || step == 31 {
-                let negative = step == -32;
                 let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
+                while b.pos + 5 <= b.end {
+                    let group = b.read(5) as i32;
+                    quant += group;
+                    if group != 31 {
                         break;
                     }
-                    quant += 31;
                 }
-                quant_step += if negative {
-                    -(quant + step)
-                } else {
-                    quant + step
-                };
+                quant_step += if step < 0 { -quant } else { quant };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1208,6 +1208,40 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quantisation step a mono subframe header with the given step
+    /// fields (value, width) ends with; the frame ends after the fields.
+    fn quant_step_of(fields: &[(u32, u32)]) -> i32 {
+        let mut decoder = Decoder::new(1, 48_000);
+        decoder.ch[0].num_subframes = 1;
+        decoder.ch[0].subframe_len[0] = FRAME_SAMPLES;
+        // No fill, no reserved bit, coefficients sent, all vector coefficients.
+        let header = [(0, 1), (0, 1), (1, 1), (0, 1)];
+        let mut data = vec![0u8; 16];
+        let mut end = 0;
+        for &(value, width) in header.iter().chain(fields) {
+            put_bits(&mut data, end, width, value);
+            end += width as usize;
+        }
+        let mut b = Bits { data: &data, pos: 0, end };
+        let _ = decoder.subframe(&mut b);
+        decoder.ch[0].quant_step
+    }
+
+    #[test]
+    fn quant_step_extensions_at_the_frame_end() {
+        // No bits left for an extension: the step alone, counted once.
+        assert_eq!(quant_step_of(&[(0b10_0000, 6)]), 90 - 32);
+        assert_eq!(quant_step_of(&[(0b01_1111, 6)]), 90 + 31);
+        // A group that ends exactly at the frame's end is read.
+        assert_eq!(quant_step_of(&[(0b10_0000, 6), (1, 5)]), 90 - 32 - 1);
+        // A group of 31 and then too few bits: 31 once.
+        assert_eq!(quant_step_of(&[(0b01_1111, 6), (31, 5)]), 90 + 31 + 31);
+        assert_eq!(quant_step_of(&[(0b10_0000, 6), (31, 5), (0, 4)]), 90 - 32 - 31);
+        // Groups that end short of 31, with bits to spare.
+        assert_eq!(quant_step_of(&[(0b10_0000, 6), (31, 5), (5, 5), (0, 8)]), 90 - 32 - 31 - 5);
+        assert_eq!(quant_step_of(&[(0b01_1111, 6), (31, 5), (5, 5), (0, 8)]), 90 + 31 + 31 + 5);
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
