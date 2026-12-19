@@ -1,5 +1,5 @@
-//! A probe, once a process, of whether Metal wraps a read-only mapping of a file without a copy, and
-//! whether the GPU reading such a page leaves it clean.
+//! A probe, once a process, of whether Metal wraps a read-only alias of a file-backed pool without a
+//! copy, and whether the GPU reading such a page leaves it clean.
 //!
 //! The title's pools are shared mappings of temporary files (`BAREMETAL_POOL_BACKING=file`), and the
 //! host wraps their pages without a copy. World entry hangs with Metal's submit thread
@@ -7,22 +7,30 @@
 //! those files. Guess (research-iogpu-stall.md, from XNU's source): IOGPU wires its buffers
 //! read/write; `vm_object_iopl_request` marks every page it wires dirty, so a page the GPU only
 //! reads must be written back to its file before it can be reclaimed, and a later wiring sleeps on
-//! that write-back. A read-only wiring would not dirty it. If Metal wraps a read-only alias of a
-//! pool's file, and the GPU's reading of it leaves the page clean, the pages the GPU only reads
-//! (most of the stream pool) can be wrapped so, at no memory cost.
+//! that write-back. A read-only wiring would not dirty it.
 //!
 //! Three pages, one each:
-//! - `rw`: the read/write shared mapping of a file, as pools are wrapped today;
-//! - `alias`: a read-only mapping of the same file, beside the read/write one;
-//! - `ro`: a second file mapped read-only only.
+//! - `alias`: a page of a file-backed pool ([`PagePool::new_file_backed`], as the title's are) seen
+//!   through a read-only mapping of the pool's memory entry
+//!   ([`baremetal_platform::mem::map_entry_read_only`]): what a read-only alias of a pool would be;
+//! - `ro`: a file opened read-only and mapped read-only (the most protection read too);
+//! - `rw`: another page of the same pool through the pool's own read/write mapping, as pools are
+//!   wrapped today: the control.
 //!
-//! Each is filled through the file and flushed, so it starts clean. It is then wrapped without a
-//! copy and read by a blit. One line says whether Metal made the buffer, whether the blit completed
-//! with the file's bytes, and what `mincore` said of the page (modified or not, by this mapping or
-//! another) before wrapping, once wrapped, and after the blit. On its own thread, with a time limit:
-//! nothing waits for it.
+//! Each starts clean (written through the file or the pool, then flushed). It is wrapped without a
+//! copy and read by a compute pass (a blit if no kernel could be made) into a buffer of Metal's own.
+//! One line says, for each: whether Metal made the buffer, whether the pass completed with the
+//! page's bytes, what `mincore` said of the page (`-` clean, `M` modified through this mapping, `O`
+//! through another) before wrapping, once wrapped and after the pass, and how many KiB the process
+//! wrote to storage when the page was flushed afterwards (`msync`): a page the wiring dirtied is
+//! written then. On its own thread, each pass with a time limit: nothing waits for it.
+//!
+//! If `rw` turns `M` and is written when flushed while `alias` stays `-` with nothing written, a
+//! read-only alias of the pools' pages the GPU only reads is the cure the guess says.
 
+use baremetal_platform::mem::PagePool;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::fmt::Write as _;
 use std::os::fd::AsRawFd;
@@ -31,8 +39,12 @@ use std::os::fd::AsRawFd;
 const MODIFIED: u8 = 0x4;
 const MODIFIED_OTHER: u8 = 0x10;
 
-/// How long a blit may take before the probe calls it stuck.
-const BLIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a pass may take before the probe calls it stuck.
+const PASS_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The kernel that reads the page: one word a thread.
+const READ_KERNEL: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+    kernel void read_page(device const uint* page [[buffer(0)]], device uint* out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = page[i]; }\n";
 
 /// Starts the probe once a process, on a thread of its own (not in tests).
 pub(crate) fn start() {
@@ -53,7 +65,7 @@ pub(crate) fn start() {
 fn modified(at: *const u8, page: usize) -> char {
     let mut v = [0u8; 1];
     // SAFETY: `at` is a mapped page; `v` holds one byte per page.
-    if unsafe { libc::mincore(at.cast(), page, v.as_mut_ptr().cast()) } != 0 {
+    if unsafe { libc::mincore(at.cast_mut().cast(), page, v.as_mut_ptr().cast()) } != 0 {
         return '?';
     }
     match (v[0] & MODIFIED != 0, v[0] & MODIFIED_OTHER != 0) {
@@ -63,59 +75,114 @@ fn modified(at: *const u8, page: usize) -> char {
     }
 }
 
-/// A file of `pages` pages, page `i` filled with `fill + i`, flushed so its pages are clean.
-fn file(path: &std::path::Path, page: usize, pages: usize, fill: u8) -> std::io::Result<std::fs::File> {
-    let bytes: Vec<u8> = (0..pages).flat_map(|i| std::iter::repeat_n(fill.wrapping_add(i as u8), page)).collect();
-    std::fs::write(path, &bytes)?;
-    let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
-    f.sync_all()?;
-    Ok(f)
+/// Bytes the process has written to storage so far (0 if the system will not say).
+fn written() -> u64 {
+    baremetal_platform::mem::disk_io().map_or(0, |io| io.bytes_written)
 }
 
-fn map(f: &std::fs::File, len: usize, prot: i32) -> Option<*mut u8> {
-    // SAFETY: a plain shared mapping of an open file, unmapped by the caller.
-    let at = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, f.as_raw_fd(), 0) };
-    (at != libc::MAP_FAILED).then_some(at.cast())
+/// How the probe reads a page on the GPU.
+enum Reader {
+    Compute(objc2::rc::Retained<ProtocolObject<dyn MTLComputePipelineState>>),
+    /// No kernel could be made (why): a blit reads it instead.
+    Blit(String),
 }
 
-/// One case: wrap the page at `at` (bytes `expect`), read it by a blit, say what became of it.
-fn case(dev: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLCommandQueue>, at: *mut u8, page: usize, expect: u8) -> String {
+impl Reader {
+    fn new(dev: &ProtocolObject<dyn MTLDevice>) -> Reader {
+        let made = (|| -> Result<_, String> {
+            let lib = dev
+                .newLibraryWithSource_options_error(&NSString::from_str(READ_KERNEL), None)
+                .map_err(|e| e.localizedDescription().to_string())?;
+            let f = lib.newFunctionWithName(&NSString::from_str("read_page")).ok_or("no function")?;
+            dev.newComputePipelineStateWithFunction_error(&f).map_err(|e| e.localizedDescription().to_string())
+        })();
+        made.map_or_else(Reader::Blit, Reader::Compute)
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Reader::Compute(_) => "a compute pass".into(),
+            Reader::Blit(why) => format!("a blit (no kernel: {why})"),
+        }
+    }
+
+    /// Encodes the read of `page` bytes of `buf` into `out`.
+    fn encode(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, buf: &ProtocolObject<dyn MTLBuffer>, out: &ProtocolObject<dyn MTLBuffer>, page: usize) -> Result<(), String> {
+        match self {
+            Reader::Compute(pipeline) => {
+                let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                e.setComputePipelineState(pipeline);
+                // SAFETY: both buffers hold `page` bytes, which the kernel reads and writes a word at a time.
+                unsafe {
+                    e.setBuffer_offset_atIndex(Some(buf), 0, 0);
+                    e.setBuffer_offset_atIndex(Some(out), 0, 1);
+                }
+                let words = page / 4;
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize { width: words.div_ceil(64), height: 1, depth: 1 },
+                    MTLSize { width: 64, height: 1, depth: 1 },
+                );
+                e.endEncoding();
+            }
+            Reader::Blit(_) => {
+                let e = cb.blitCommandEncoder().ok_or("no blit encoder")?;
+                // SAFETY: both ranges lie inside their buffers.
+                unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(buf, 0, out, 0, page) };
+                e.endEncoding();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One case: wrap the page at `at` (every byte `expect`), read it on the GPU, say what became of it.
+/// `flush` is a writable or read-only mapping of the same page, flushed afterwards to count what a
+/// dirty page costs.
+fn case(dev: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLCommandQueue>, reader: &Reader, at: *const u8, flush: *const u8, page: usize, expect: u8) -> String {
     // The CPU reads it first, so it is in memory and clean.
     // SAFETY: a mapped page.
     let first = unsafe { at.read_volatile() };
     let before = modified(at, page);
+    let start = written();
     // SAFETY: the page stays mapped until after the buffer is released (the caller unmaps it).
-    let made = std::ptr::NonNull::new(at.cast()).and_then(|p| unsafe {
+    let made = std::ptr::NonNull::new(at.cast_mut().cast()).and_then(|p| unsafe {
         dev.newBufferWithBytesNoCopy_length_options_deallocator(p, page, MTLResourceOptions::StorageModeShared, None)
     });
     let Some(buf) = made else {
-        return format!("made=no (Metal refused it); modified before {before}");
+        return format!("made=no (Metal refused it), modified before {before}");
     };
     let wrapped = modified(at, page);
-    let Some(copy) = dev.newBufferWithLength_options(page, MTLResourceOptions::StorageModeShared) else {
-        return "no buffer to copy into".into();
+    let Some(out) = dev.newBufferWithLength_options(page, MTLResourceOptions::StorageModeShared) else {
+        return "made=yes, no buffer to read into".into();
     };
-    let Some(cb) = queue.commandBuffer() else { return "no command buffer".into() };
-    let Some(e) = cb.blitCommandEncoder() else { return "no blit encoder".into() };
-    // SAFETY: both ranges lie inside their buffers.
-    unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&buf, 0, &copy, 0, page) };
-    e.endEncoding();
+    let Some(cb) = queue.commandBuffer() else { return "made=yes, no command buffer".into() };
+    if let Err(why) = reader.encode(&cb, &buf, &out, page) {
+        return format!("made=yes, {why}");
+    }
     cb.commit();
     let since = std::time::Instant::now();
-    while !matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error) && since.elapsed() < BLIT_LIMIT {
+    while !matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error) && since.elapsed() < PASS_LIMIT {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let blit = match cb.status() {
+    let pass = match cb.status() {
         MTLCommandBufferStatus::Completed => "completed".to_owned(),
         MTLCommandBufferStatus::Error => format!("failed ({})", cb.error().map_or_else(String::new, |e| e.localizedDescription().to_string())),
-        s => format!("not done after {} s ({s:?})", BLIT_LIMIT.as_secs()),
+        s => format!("not done after {} s ({s:?})", PASS_LIMIT.as_secs()),
     };
-    // SAFETY: the copy holds `page` bytes, read once the blit completed (zeros otherwise).
-    let data = unsafe { std::slice::from_raw_parts(copy.contents().as_ptr().cast::<u8>(), page) };
-    let ok = first == expect && data.iter().all(|&b| b == expect);
+    let done = cb.status() == MTLCommandBufferStatus::Completed;
+    // SAFETY: `out` holds `page` bytes, read once the pass completed.
+    let data = done && first == expect && unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), page) }.iter().all(|&b| b == expect);
     let after = modified(at, page);
     drop(buf);
-    format!("made=yes blit={blit} data={} modified before/wrapped/after={before}/{wrapped}/{after}", if ok { "ok" } else { "wrong" })
+    let released = modified(at, page);
+    // SAFETY: a mapped page of the caller's; a flush only writes it to its file if it is dirty.
+    let synced = unsafe { libc::msync(flush.cast_mut().cast(), page, libc::MS_SYNC) } == 0;
+    let kib = written().saturating_sub(start) >> 10;
+    format!(
+        "made=yes pass={pass} data={} modified before/wrapped/after/released={before}/{wrapped}/{after}/{released} written_when_flushed={}",
+        if data { "ok" } else { "wrong" },
+        if synced { format!("{kib} KiB") } else { "? (msync failed)".into() }
+    )
 }
 
 /// The probe (module docs), its files in `dir`. Returns the line to log.
@@ -123,32 +190,51 @@ pub(crate) fn run(dir: &std::path::Path) -> String {
     let Some(dev) = MTLCreateSystemDefaultDevice() else { return "no Metal device".into() };
     let Some(queue) = dev.newCommandQueue() else { return "no command queue".into() };
     crate::metal::queue_made();
-    // SAFETY: sysconf has no preconditions.
-    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(16384).max(4096);
-    let pid = std::process::id();
-    let (p1, p2) = (dir.join(format!("baremetal-ro-probe-{pid}-1")), dir.join(format!("baremetal-ro-probe-{pid}-2")));
-    let mut out = format!("page {page}: ");
+    let reader = Reader::new(&dev);
+    // A pool's page: the kernel's (16 KiB), whatever the CPU's page.
+    let page = 0x4000usize;
+    let ro_path = dir.join(format!("baremetal-ro-probe-{}", std::process::id()));
+    let mut out = format!("page {page}, read by {}: ", reader.name());
     let result = (|| -> Result<(), String> {
-        let f1 = file(&p1, page, 2, 0x31).map_err(|e| format!("no file: {e}"))?;
-        let f2 = file(&p2, page, 1, 0x61).map_err(|e| format!("no file: {e}"))?;
-        let rw = map(&f1, 2 * page, libc::PROT_READ | libc::PROT_WRITE).ok_or("no read/write mapping")?;
-        let alias = map(&f1, 2 * page, libc::PROT_READ).ok_or("no read-only alias")?;
-        let ro = map(&f2, page, libc::PROT_READ).ok_or("no read-only mapping")?;
-        // The read-only ones first: the read/write case may dirty its page, a page of its own.
-        // SAFETY: page 1 of the alias's two.
-        let _ = write!(out, "alias: {}; ", case(&dev, &queue, unsafe { alias.add(page) }, page, 0x32));
-        let _ = write!(out, "ro: {}; ", case(&dev, &queue, ro, page, 0x61));
-        let _ = write!(out, "rw: {}", case(&dev, &queue, rw, page, 0x31));
+        // A pool of two pages, as the title's: page 0 for `rw`, page 1 for `alias`.
+        let pool = PagePool::new_file_backed(2 * page, dir).map_err(|e| format!("no file-backed pool: {e}"))?;
+        let base = pool.base().ok_or("no pool mapping")?;
+        // SAFETY: the pool's own mapping, two pages long.
+        unsafe {
+            std::ptr::write_bytes(base, 0x31, page);
+            std::ptr::write_bytes(base.add(page), 0x32, page);
+            if libc::msync(base.cast(), 2 * page, libc::MS_SYNC) != 0 {
+                return Err(format!("flushing the pool: {}", std::io::Error::last_os_error()));
+            }
+        }
+        // SAFETY: the pool's entry, which `pool` keeps until after the alias is unmapped below.
+        let alias = unsafe { baremetal_platform::mem::map_entry_read_only(pool.memory_entry(), 2 * page) }.map_err(|e| format!("no read-only alias: {e}"))?;
+        std::fs::write(&ro_path, vec![0x61u8; page]).map_err(|e| format!("no file: {e}"))?;
+        let ro_file = std::fs::File::open(&ro_path).map_err(|e| format!("no file: {e}"))?;
+        ro_file.sync_all().map_err(|e| format!("no flush: {e}"))?;
+        // SAFETY: a plain read-only shared mapping of a file opened for reading.
+        let ro = unsafe { libc::mmap(std::ptr::null_mut(), page, libc::PROT_READ, libc::MAP_SHARED, ro_file.as_raw_fd(), 0) };
+        if ro == libc::MAP_FAILED {
+            // SAFETY: the alias made above.
+            unsafe { baremetal_platform::mem::unmap(alias.cast_mut(), 2 * page) }.ok();
+            return Err(format!("no read-only mapping: {}", std::io::Error::last_os_error()));
+        }
+        let ro = ro.cast::<u8>().cast_const();
+        // The read-only ones first: `rw` may dirty its own page, which is not theirs.
+        // SAFETY: page 1 of the alias's two, and of the pool's own mapping.
+        let (alias_page, own_page) = unsafe { (alias.add(page), base.add(page).cast_const()) };
+        let _ = write!(out, "alias: {}; ", case(&dev, &queue, &reader, alias_page, own_page, page, 0x32));
+        let _ = write!(out, "ro: {}; ", case(&dev, &queue, &reader, ro, ro, page, 0x61));
+        let _ = write!(out, "rw: {}", case(&dev, &queue, &reader, base.cast_const(), base.cast_const(), page, 0x31));
         // SAFETY: the mappings made above; their buffers are gone.
         unsafe {
-            libc::munmap(rw.cast(), 2 * page);
-            libc::munmap(alias.cast(), 2 * page);
-            libc::munmap(ro.cast(), page);
+            libc::munmap(ro.cast_mut().cast(), page);
+            baremetal_platform::mem::unmap(alias.cast_mut(), 2 * page).ok();
         }
+        drop(pool);
         Ok(())
     })();
-    let _ = std::fs::remove_file(&p1);
-    let _ = std::fs::remove_file(&p2);
+    let _ = std::fs::remove_file(&ro_path);
     if let Err(e) = result {
         let _ = write!(out, "{e}");
     }

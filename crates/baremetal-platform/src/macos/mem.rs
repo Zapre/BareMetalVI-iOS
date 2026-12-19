@@ -1490,6 +1490,33 @@ impl PagePool {
     }
 }
 
+/// Maps all `len` bytes of memory entry `entry` (a pool's, [`PagePool::memory_entry`]) once more,
+/// read-only: the protection and the most it may ever have are both read, so nothing can write the
+/// pages through it, and the kernel need not take a wiring of it for writing. Above 4 GiB where
+/// there is room, as a pool's own mapping. Undone with [`unmap`].
+///
+/// For the GPU side's read-only alias of a pool (`baremetal_metal`'s probe: whether Metal wraps it
+/// without a copy and whether its reads leave the pages clean).
+///
+/// # Safety
+/// `entry` must be a memory entry of at least `len` bytes that the caller keeps.
+pub unsafe fn map_entry_read_only(entry: u32, len: usize) -> io::Result<*const u8> {
+    let try_map = |at: u64, flags: i32, mask: u64| -> io::Result<*const u8> {
+        let mut addr = at;
+        // SAFETY: maps the caller's entry at a free place (FIXED without OVERWRITE fails if taken).
+        check("mach_vm_map", unsafe {
+            mach_vm_map(task(), &mut addr, len as u64, mask, flags, entry, 0, 0, VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE)
+        })?;
+        Ok(addr as *const u8)
+    };
+    if let Some(high) = free_gap(1 << 32, 1 << 46, len, KERNEL_PAGE)
+        && let Ok(p) = try_map(high as u64, VM_FLAGS_FIXED, 0)
+    {
+        return Ok(p);
+    }
+    try_map(0, VM_FLAGS_ANYWHERE, KERNEL_PAGE as u64 - 1)
+}
+
 /// Bytes of a pool, writable in place (see [`PagePool::window`]).
 #[derive(Debug)]
 pub struct Window {
@@ -1569,6 +1596,26 @@ mod tests {
         assert_eq!(ZeroMethod::of(Some("skip"), Drop), SkipUntouched);
         assert_eq!(ZeroMethod::of(Some("skip"), Write), Write);
         assert_eq!(ZeroMethod::of(Some("drop"), Write), Write);
+    }
+
+    /// A read-only alias shows what the pool's own mapping writes, and nothing may make it writable.
+    #[test]
+    fn a_read_only_alias_of_a_pool_shows_its_writes_and_stays_read_only() {
+        let pool = PagePool::new_anonymous(2 * KERNEL_PAGE).unwrap();
+        let base = pool.base().unwrap();
+        // SAFETY: the pool's entry, kept by `pool` past the unmap below.
+        let alias = unsafe { map_entry_read_only(pool.memory_entry(), 2 * KERNEL_PAGE) }.unwrap();
+        assert_ne!(alias, base.cast_const());
+        // SAFETY: inside the pool's own mapping and the alias.
+        unsafe {
+            base.add(KERNEL_PAGE + 5).write(0x7A);
+            assert_eq!(alias.add(KERNEL_PAGE + 5).read_volatile(), 0x7A);
+        }
+        // SAFETY: the alias's own range; asking for write must fail (its most protection is read).
+        let r = unsafe { mach_vm_protect(task(), alias as u64, KERNEL_PAGE as u64, 0, VM_PROT_READ | VM_PROT_WRITE) };
+        assert_ne!(r, 0, "a read-only alias was made writable");
+        // SAFETY: the alias made above, not used afterwards.
+        unsafe { unmap(alias.cast_mut(), 2 * KERNEL_PAGE) }.unwrap();
     }
 
     #[test]
