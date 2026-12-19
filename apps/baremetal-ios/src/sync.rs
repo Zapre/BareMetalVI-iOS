@@ -77,6 +77,69 @@ const UP_RESUME: u64 = 4 << 20;
 const UP_STILL: Duration = Duration::from_secs(30);
 /// Where the uploads of such files stand, across launches.
 const UPLOADS: &str = ".sync-uploads";
+/// The pipeline archives a pull brought from the PC (a name a line): the upload lane leaves them
+/// alone, as the PC had them already.
+const ARCHIVES_PULLED: &str = ".sync-archives-pulled";
+/// Where the Metal pipeline archives are, under the data root.
+const ARCHIVE_DIR: &str = "library-cache";
+
+/// A Metal pipeline archive a run wrote, relative to the data root:
+/// `library-cache/pipelines-<8 hex>-<secs>-<pid>-<seq>[-<write>].metalarchive`
+/// (`baremetal_metal::archive`). Each is written once, whole, and named by the run and the write,
+/// so the PC keeps them across installs (each install's container starts empty): they go up by
+/// the lane and come back with a pull. Not the old shared `pipelines-<gpu>.metalarchive`.
+pub fn is_pipeline_archive(name: &str) -> bool {
+    archive_secs(name).is_some()
+}
+
+/// The `<secs>` of a pipeline archive's name (when its run began), or `None` for another name.
+fn archive_secs(name: &str) -> Option<u64> {
+    let rest = name
+        .strip_prefix(ARCHIVE_DIR)?
+        .strip_prefix("/pipelines-")?
+        .strip_suffix(".metalarchive")?;
+    let mut parts = rest.split('-');
+    let gpu = parts.next()?;
+    if gpu.len() != 8 || !gpu.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let numbers: Vec<&str> = parts.collect();
+    let digits = |p: &&str| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit());
+    if !(3..=4).contains(&numbers.len()) || !numbers.iter().all(digits) {
+        return None;
+    }
+    numbers[0].parse().ok()
+}
+
+/// A pipeline archive just pulled: dated when its run began, as the phone's own would be (the
+/// archive loader keeps the newest by their dates, and the PC by their names), and listed in
+/// [`ARCHIVES_PULLED`] so the lane does not send it back.
+fn settle_pulled_archives(root: &Path, changed: &[String]) {
+    let mut new = Vec::new();
+    for name in changed {
+        let Some(secs) = archive_secs(name) else {
+            continue;
+        };
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        if let Ok(f) = std::fs::File::options().write(true).open(root.join(name)) {
+            let _ = f.set_modified(at);
+        }
+        new.push(name.as_str());
+    }
+    if new.is_empty() {
+        return;
+    }
+    // Those the archive loader has deleted since are dropped from the list.
+    let list = root.join(ARCHIVES_PULLED);
+    let old = std::fs::read_to_string(&list).unwrap_or_default();
+    let mut names: std::collections::BTreeSet<&str> =
+        old.lines().filter(|n| root.join(n).is_file()).collect();
+    names.extend(new);
+    let _ = std::fs::write(
+        &list,
+        names.iter().map(|n| format!("{n}\n")).collect::<String>(),
+    );
+}
 /// The big-file lane ([`Lane`]): connections at once, the first piece, the least and the most a
 /// piece may be (sized to the link: a piece faster than a quarter of [`LANE_AIM`] doubles the next,
 /// one slower than it halves them), and how long one call sends before it looks again.
@@ -866,6 +929,11 @@ impl Link {
                 .ok()
                 .filter(|m| m.is_file())
                 .map(|m| m.len());
+            if on_disk.is_some() && is_pipeline_archive(&entry.path) {
+                // A pipeline archive here is never replaced: named by its run and write, it is
+                // the PC's copy of this one, which the phone made or fetched before.
+                continue;
+            }
             if on_disk != Some(entry.size) {
                 needed.push(i);
             } else if index
@@ -1111,6 +1179,7 @@ impl Link {
             pulled.changed.push(entry.path.clone());
         }
         write_index(&root.join(INDEX), &index);
+        settle_pulled_archives(root, &pulled.changed);
         Ok(())
     }
 
@@ -1376,6 +1445,16 @@ impl Link {
         }
         let mut found = Vec::new();
         walk(&root.join("logs"), &mut found);
+        // The pipeline archives this phone wrote (`is_pipeline_archive`), not those a pull brought.
+        let pulled = std::fs::read_to_string(root.join(ARCHIVES_PULLED)).unwrap_or_default();
+        let pulled: std::collections::HashSet<&str> = pulled.lines().collect();
+        if let Ok(listing) = std::fs::read_dir(root.join(ARCHIVE_DIR)) {
+            found.extend(listing.flatten().map(|e| e.path()).filter(|p| {
+                p.is_file()
+                    && relative(root, p)
+                        .is_some_and(|n| is_pipeline_archive(&n) && !pulled.contains(n.as_str()))
+            }));
+        }
         found.sort();
         let (mut files, mut bytes) = (0usize, 0u64);
         for path in found {
@@ -1390,7 +1469,11 @@ impl Link {
                 continue;
             }
             let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-            if len < lane.resume_min && !lane.big.contains_key(&name) && !is_dump(&name) {
+            if len < lane.resume_min
+                && !lane.big.contains_key(&name)
+                && !is_dump(&name)
+                && !is_pipeline_archive(&name)
+            {
                 continue;
             }
             if lane.seen.insert(name.clone())
@@ -3510,6 +3593,79 @@ third
         assert_eq!(resent, 0, "nothing of what the PC had went again");
         let sum = format!("sha256 {}  size {}\n", hex(&sha256(&[&whole])), whole.len());
         assert_eq!(stored("1/logs/pool-1.bmpt.sha256").unwrap(), sum.as_bytes());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pipeline_archives_are_known_by_their_names() {
+        let ok = "library-cache/pipelines-0a1b2c3d-1766200000-412-7.metalarchive";
+        assert_eq!(archive_secs(ok), Some(1_766_200_000));
+        assert!(is_pipeline_archive(
+            "library-cache/pipelines-0a1b2c3d-1-2-3-4.metalarchive"
+        ));
+        for bad in [
+            "library-cache/pipelines-0a1b2c3d.metalarchive",
+            "library-cache/pipelines-0a1b2c3d-1-2.metalarchive",
+            "library-cache/pipelines-0a1b2c3d-1-2-3-4-5.metalarchive",
+            "library-cache/pipelines-0a1b2c3-1-2-3.metalarchive",
+            "library-cache/pipelines-0a1b2c3x-1-2-3.metalarchive",
+            "library-cache/pipelines-0a1b2c3d-1-2-x.metalarchive",
+            "library-cache/once-0a1b2c3d-1-2-3.metalarchive",
+            "library-cache/sub/pipelines-0a1b2c3d-1-2-3.metalarchive",
+            "logs/pipelines-0a1b2c3d-1-2-3.metalarchive",
+            "library-cache/pipelines-0a1b2c3d-1-2-3.metalarchive.part",
+        ] {
+            assert!(!is_pipeline_archive(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pipeline_archives_come_from_the_pc_dated_and_only_the_phones_own_go_up() {
+        let name = |run: u64| format!("library-cache/pipelines-0a1b2c3d-{run}-9-0.metalarchive");
+        let (pulled_big, pulled_small, mine, both) =
+            (name(1000), name(1001), name(2000), name(3000));
+        let pc = pc(
+            vec![
+                (pulled_big.clone(), data(1, (2 << 20) + 5)),
+                (pulled_small.clone(), data(2, 900)),
+                (both.clone(), data(3, 4000)),
+            ],
+            0,
+        );
+        let root = folder("archives");
+        std::fs::create_dir_all(root.join(ARCHIVE_DIR)).unwrap();
+        // One the phone wrote and the PC lacks, one it wrote that the PC lists otherwise.
+        std::fs::write(root.join(&mine), data(4, 3000)).unwrap();
+        std::fs::write(root.join(&both), data(5, 5000)).unwrap();
+        let mut pulled = Pulled::default();
+        pc.link().pull(&root, 4, &mut pulled, &mut |_| {}).unwrap();
+        assert_eq!(pulled.fetched, 2, "the phone's own archive is not replaced");
+        assert_eq!(std::fs::read(root.join(&both)).unwrap(), data(5, 5000));
+        for (n, secs) in [(&pulled_big, 1000), (&pulled_small, 1001)] {
+            let at = std::fs::metadata(root.join(n)).unwrap().modified().unwrap();
+            assert_eq!(at, std::time::UNIX_EPOCH + Duration::from_secs(secs), "{n}");
+        }
+        let list = std::fs::read_to_string(root.join(ARCHIVES_PULLED)).unwrap();
+        assert_eq!(list, format!("{pulled_big}\n{pulled_small}\n"));
+        // The lane sends the phone's two, whatever their size, and none of those pulled.
+        let mut link = pc.link();
+        let mut lane = Lane::default()
+            .with(2, 64 << 10, Duration::from_secs(5))
+            .with_resume(1 << 20, Duration::ZERO)
+            .with_settle(Duration::ZERO);
+        lane_until_done(&mut link, &root, "1", &mut lane);
+        let stored = |key: &str| pc.stored.lock().unwrap().get(key).cloned();
+        assert_eq!(stored(&format!("1/{mine}")).unwrap(), data(4, 3000));
+        assert_eq!(stored(&format!("1/{both}")).unwrap(), data(5, 5000));
+        assert!(stored(&format!("1/{mine}.sha256")).is_some());
+        assert_eq!(stored(&format!("1/{pulled_big}")), None);
+        assert_eq!(stored(&format!("1/{pulled_small}")), None);
+        // A file the loader deleted leaves the list at the next pull that brings one.
+        std::fs::remove_file(root.join(&pulled_small)).unwrap();
+        std::fs::write(root.join(name(4000)), b"x").unwrap();
+        settle_pulled_archives(&root, &[name(4000)]);
+        let list = std::fs::read_to_string(root.join(ARCHIVES_PULLED)).unwrap();
+        assert_eq!(list, format!("{pulled_big}\n{}\n", name(4000)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
