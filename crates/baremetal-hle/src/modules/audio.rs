@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -411,6 +411,8 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// When the voice ran out of input, while it waits for a refill ([`DRY_HOLD`]).
+    dry_since: Option<Instant>,
     trace: Trace,
 }
 
@@ -525,6 +527,7 @@ impl Xma {
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -689,29 +692,62 @@ fn fill_block(context: Context, voice: &mut Voice) -> bool {
     true
 }
 
-/// Decodes the next frame of the current input into `voice.pcm`; false
-/// when there is nothing left to decode.
-fn decode(context: Context, voice: &mut Voice) -> bool {
+/// How long a voice whose inputs ran out waits for the title to refill one
+/// before it plays out its tail and ends (#416). The title refills late while
+/// its threads are held up, and a voice that ended at once went silent until
+/// the title enabled it again.
+const DRY_HOLD: Duration = Duration::from_millis(50);
+
+/// The error status of a voice out of input, and the error bit.
+fn mark_input_invalid(context: Context) {
+    context.set_field(2, 26, 6, INPUT_INVALID | 1 << 5);
+}
+
+/// Out of input: the status says so at once, and the decoder keeps its
+/// overlap and the samples short of a block for [`DRY_HOLD`]. Then the tail
+/// is played and the voice ends; input that comes later starts it again.
+/// False while there is nothing more to write.
+fn run_dry(context: Context, voice: &mut Voice) -> bool {
     if voice.ended {
         return false;
     }
+    let since = *voice.dry_since.get_or_insert_with(|| {
+        mark_input_invalid(context);
+        Instant::now()
+    });
+    if since.elapsed() < DRY_HOLD {
+        return false;
+    }
+    voice.dry_since = None;
+    if let Some(decoder) = &mut voice.decoder {
+        let mut tail = Vec::new();
+        decoder.flush(&mut tail);
+        voice.pcm.extend(tail);
+    }
+    voice.ended = true;
+    voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
+    mark_input_invalid(context);
+    !voice.pcm.is_empty()
+}
+
+/// Decodes the next frame of the current input into `voice.pcm`; false
+/// when there is nothing left to decode.
+fn decode(context: Context, voice: &mut Voice) -> bool {
+    let valid = context.field(0, 20, 2);
+    if valid == 0 {
+        return run_dry(context, voice);
+    }
+    if voice.dry_since.take().is_some() || voice.ended {
+        // Refilled: the voice goes on, from where it was or after its end.
+        voice.ended = false;
+        voice.trace.ended_ms = None;
+        if context.field(2, 26, 5) == INPUT_INVALID {
+            context.set_field(2, 26, 6, 0);
+        }
+    }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
-    let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
-        if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
-            }
-            voice.ended = true;
-            voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
-            context.set_field(2, 26, 5, INPUT_INVALID);
-            context.set_field(2, 31, 1, 1);
-            return !voice.pcm.is_empty();
-        }
         current = 1 - current;
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
@@ -730,8 +766,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = xma::read_frame(data, at) else {
-        // This input is used up.
+        // This input is used up. The title's refill of the same input starts
+        // from its first packet, not past its end.
         context.set_field(0, 20 + current, 1, 0);
+        context.set_field(2, 0, 26, 0);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
@@ -1427,6 +1465,10 @@ mod tests {
                 break;
             }
         }
+        // The tail comes once the hold for a refill has run out.
+        std::thread::sleep(DRY_HOLD + Duration::from_millis(10));
+        submit(ADVANCE_XMA_READ, &[1, 4]);
+        xma().pump();
         // Six frames and the flushed tail: 3,328 samples, 26 blocks.
         let produced = |x: &Xma| lock(&x.voices[1]).as_ref().map(|v| v.trace.produced);
         assert_eq!(produced(&xma()), Some(26 * SAMPLES_PER_BLOCK));
@@ -1595,6 +1637,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1789,6 +1832,7 @@ mod tests {
             pcm: VecDeque::from(vec![0x1234i16; SAMPLES_PER_BLOCK]),
             skip: 0,
             ended: true,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1932,5 +1976,69 @@ mod tests {
         release(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
         assert_eq!(answer, Ok(S_OK), "the XMA command waited for the state lock");
+    }
+
+    /// A voice whose input ran out goes on when the title refills it within
+    /// [`DRY_HOLD`]; without a refill it ends after the hold.
+    #[test]
+    fn a_late_refill_continues_the_voice() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 31 * 0x100, 0x100, 2), S_OK);
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Two packets in input 0, a ring of 31 blocks, writable, 48 kHz mono.
+        context.set(0, 2 | 1 << 20 | 31 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        context.set(5, input_apu);
+        context.set(7, output_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            dry_since: None,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        pump(context, &mut voice);
+        let first = voice.trace.produced;
+        assert!(first > 0);
+        assert_eq!(context.field(0, 20, 2), 0, "the input is used up");
+        assert_eq!(context.field(2, 26, 6), INPUT_INVALID | 1 << 5, "the title is told at once");
+        assert!(!voice.ended && voice.dry_since.is_some());
+
+        // The title refills input 0 late, but within the hold.
+        context.set_field(0, 20, 1, 1);
+        pump(context, &mut voice);
+        assert!(voice.trace.produced > first, "the refill was not decoded");
+        assert!(!voice.ended);
+
+        // No refill now: the hold runs out and the voice ends.
+        context.set_field(0, 27, 5, 0);
+        context.set_field(9, 0, 5, 30);
+        context.set_field(1, 31, 1, 1);
+        pump(context, &mut voice);
+        assert!(!voice.ended, "ended before the hold ran out");
+        std::thread::sleep(DRY_HOLD + Duration::from_millis(10));
+        pump(context, &mut voice);
+        assert!(voice.ended);
+        ApuFree(input);
+        ApuFree(output);
     }
 }
