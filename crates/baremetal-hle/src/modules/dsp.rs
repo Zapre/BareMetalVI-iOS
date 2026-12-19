@@ -9,15 +9,15 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed from the title's own impulse
-//! response: the hardware takes it already in its own partitioned
-//! frequency-domain layout, which is not known, so `StreamDesc::ir` is not
-//! read. With `BAREMETAL_GUESS_DSP=1`, a convolution stream instead gets a
-//! short synthetic decaying-noise tail (see `synthetic_ir`), carried across
-//! blocks so it does not reset at every block boundary; this is a CPU
-//! fallback approximation of reverb coloration, not the title's actual
-//! effect, and without the variable set the output is silence as before.
-//! Other block transforms stay silent either way: their shape is unknown.
+//! A mono convolution of 1024-frame blocks, the only kind the title
+//! activates (it connects with one channel at most), is computed from the
+//! title's own impulse response ([`ConsoleConvolver`]). The response is in
+//! the coprocessor's partitioned frequency-domain layout; the layout is the
+//! one the VODKA fork read off the title's assets, not checked here against
+//! a console. Other convolutions get, with `BAREMETAL_GUESS_DSP=1`, a short
+//! synthetic decaying-noise tail (see `synthetic_ir`), carried across blocks;
+//! without it they are silence. Other block transforms stay silent either
+//! way: their shape is unknown.
 //!
 //! With `BAREMETAL_DUMP_DSP=<dir>` set at activation, each stream's own
 //! impulse response is captured to `<dir>/stream<n>_ir.f32` and every
@@ -27,10 +27,9 @@
 //! files are the title's own audio data: never commit, attach or post them,
 //! as for the shader dumps; each stream's block and output capture stops at
 //! 64 MiB.
-// shortcut: convolution streams get one fixed synthetic decay instead of the
-// title's impulse response, behind BAREMETAL_GUESS_DSP=1 since it is unverified
-// against a real run; other transform kinds stay silent regardless. Upgrade
-// once the hardware's partitioned IR layout is documented.
+// shortcut: stereo and 512-frame convolutions get one fixed synthetic decay
+// instead of the title's impulse response, behind BAREMETAL_GUESS_DSP=1 (the
+// title activates none); other transform kinds stay silent regardless.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -94,6 +93,8 @@ pub struct Stream {
     /// Uniformly partitioned overlap-save FFT convolver for `CONVOLUTION`
     /// streams (preallocated at activation, zero allocations per block).
     convolver: Option<PartitionedConvolver>,
+    /// The title's own convolution, for the streams it can do.
+    console: Option<ConsoleConvolver>,
     /// Capture directory and stream number when `BAREMETAL_DUMP_DSP` is set.
     dump: Option<(PathBuf, u32, std::cell::Cell<u64>)>,
     status: Box<Status>,
@@ -337,6 +338,126 @@ impl FftPlan {
                 c.re *= scale;
                 c.im *= scale;
             }
+        }
+    }
+}
+
+/// Frames per block of the convolutions computed from the title's response.
+const CONSOLE_BLOCK: usize = 1024;
+const CONSOLE_FFT: usize = 2 * CONSOLE_BLOCK;
+/// The first word of the partition after a response's last one.
+const IR_END: u32 = 0xFFFF_ACE1;
+
+/// The coprocessor's convolution of mono 1024-frame blocks with the title's
+/// impulse response, as the title stores it: partitions of 2048 floats, the
+/// spectrum's bins 0-1023 as interleaved (re, im) pairs, and after the last
+/// one a partition that starts with [`IR_END`]. A block's 2048-point spectrum,
+/// of its samples followed by as many zeros, is kept in a ring; each output
+/// block is the second half of the inverse transform of the sum, over the
+/// partitions, of partition `p` times the spectrum of the input `p` blocks
+/// back (bin 1024 zero, the upper bins the conjugates of the lower), twice
+/// the usual inverse scale, under a gain ramp from the command's first gain
+/// to its second. The hardware reads the response from title memory while
+/// it runs (its own memory, given at connect, is far smaller), so it is read
+/// in place here too, and the title keeps it while the stream is active.
+struct ConsoleConvolver {
+    ir: *const f32,
+    /// Partitions with a bin not zero: the others add nothing.
+    live: Vec<bool>,
+    /// Input spectra (bins 0-1023), the newest at `head`.
+    ring: Vec<Complex>,
+    ring_live: Vec<bool>,
+    head: usize,
+    plan: FftPlan,
+    buf: Vec<Complex>,
+}
+
+impl ConsoleConvolver {
+    /// For a stream of the shape it computes, with a response of at least one
+    /// partition before its end.
+    fn new(desc: &StreamDesc) -> Option<ConsoleConvolver> {
+        let (kind, channels, frames, ir, floats) = (desc.kind, desc.channels, desc.frames, desc.ir, desc.ir_floats);
+        if kind != CONVOLUTION || channels != 1 || frames as usize != CONSOLE_BLOCK || ir.is_null() {
+            return None;
+        }
+        let mut partitions = floats as usize / CONSOLE_FFT;
+        // SAFETY: the title's response holds `ir_floats` floats.
+        let spectra = unsafe { std::slice::from_raw_parts(ir, partitions * CONSOLE_FFT) };
+        if partitions > 0 && spectra[(partitions - 1) * CONSOLE_FFT].to_bits() == IR_END {
+            partitions -= 1;
+        }
+        if partitions == 0 {
+            return None;
+        }
+        let live = spectra.chunks_exact(CONSOLE_FFT).take(partitions).map(|p| p.iter().any(|&v| v != 0.0)).collect();
+        Some(ConsoleConvolver {
+            ir,
+            live,
+            ring: vec![Complex::default(); partitions * CONSOLE_BLOCK],
+            ring_live: vec![false; partitions],
+            head: 0,
+            plan: FftPlan::new(CONSOLE_FFT),
+            buf: vec![Complex::default(); CONSOLE_FFT],
+        })
+    }
+
+    fn partitions(&self) -> usize {
+        self.live.len()
+    }
+
+    /// Takes the next input block (non-finite samples as zeros, so one never
+    /// stays in the ring for the whole response).
+    fn load(&mut self, sample: impl Fn(usize) -> f32) {
+        let mut any = false;
+        for i in 0..CONSOLE_BLOCK {
+            let s = sample(i);
+            let s = if s.is_finite() { s } else { 0.0 };
+            any |= s != 0.0;
+            self.buf[i] = Complex::new(s, 0.0);
+        }
+        let slot = &mut self.ring[self.head * CONSOLE_BLOCK..(self.head + 1) * CONSOLE_BLOCK];
+        if any {
+            self.buf[CONSOLE_BLOCK..].fill(Complex::default());
+            self.plan.transform(&mut self.buf, false);
+            slot.copy_from_slice(&self.buf[..CONSOLE_BLOCK]);
+        } else {
+            slot.fill(Complex::default());
+        }
+        self.ring_live[self.head] = any;
+    }
+
+    /// Writes the output block for the block [`Self::load`] took.
+    fn finish(&mut self, gains: [f32; 2], mut write: impl FnMut(usize, f32)) {
+        let n = self.partitions();
+        self.buf.fill(Complex::default());
+        let mut any = false;
+        for p in 0..n {
+            let r = (self.head + n - p) % n;
+            if !self.live[p] || !self.ring_live[r] {
+                continue;
+            }
+            any = true;
+            // SAFETY: partition `p` of the response, which the title keeps while the stream is active.
+            let h = unsafe { std::slice::from_raw_parts(self.ir.add(p * CONSOLE_FFT), CONSOLE_FFT) };
+            let x = &self.ring[r * CONSOLE_BLOCK..(r + 1) * CONSOLE_BLOCK];
+            for ((acc, &x), h) in self.buf.iter_mut().zip(x).zip(h.as_chunks::<2>().0) {
+                *acc = acc.add(x.mul(Complex::new(h[0], h[1])));
+            }
+        }
+        self.head = (self.head + 1) % n;
+        if !any {
+            (0..CONSOLE_BLOCK).for_each(|i| write(i, 0.0));
+            return;
+        }
+        self.buf[CONSOLE_BLOCK] = Complex::default();
+        for b in 1..CONSOLE_BLOCK {
+            let c = self.buf[b];
+            self.buf[CONSOLE_FFT - b] = Complex::new(c.re, -c.im);
+        }
+        self.plan.transform(&mut self.buf, true);
+        let step = (gains[1] - gains[0]) / CONSOLE_BLOCK as f32;
+        for i in 0..CONSOLE_BLOCK {
+            write(i, self.buf[CONSOLE_BLOCK + i].re * 2.0 * (gains[0] + step * i as f32));
         }
     }
 }
@@ -638,7 +759,11 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let convolver = (kind == CONVOLUTION).then(|| {
+    let console = ConsoleConvolver::new(desc);
+    if let Some(c) = &console {
+        tracing::info!(partitions = c.partitions(), "audio DSP: a convolution with the title's impulse response");
+    }
+    let convolver = (kind == CONVOLUTION && console.is_none()).then(|| {
         let ir = synthetic_ir(TAPS);
         PartitionedConvolver::new(frames as usize, channels as usize, &ir)
     });
@@ -648,6 +773,7 @@ pub extern "system" fn XDspActivate(
         channels: desc.channels,
         kind,
         convolver,
+        console,
         dump,
         status: Box::new(Status {
             submitted: 0,
@@ -676,7 +802,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: a convolution stream with an input gets
+/// Completes the command at once: a mono 1024-frame convolution is computed
+/// from the title's response, another convolution stream with an input gets
 /// the synthetic reverb tail (see module docs); everything else stays
 /// silence.
 pub extern "system" fn XDspSubmitCommand(
@@ -700,7 +827,16 @@ pub extern "system" fn XDspSubmitCommand(
         dump_block(dir, *n, written, command.gains, input);
     }
     if !command.output.is_null() {
-        if guess_dsp()
+        if let Some(console) = stream.console.as_mut() {
+            if command.input.is_null() {
+                console.load(|_| 0.0);
+            } else {
+                // SAFETY: the title's input block, read before the output (which may be the same) is written.
+                console.load(|i| unsafe { command.input.add(i).read() });
+            }
+            // SAFETY: the title's output block of `samples` floats.
+            console.finish(command.gains, |i, v| unsafe { command.output.add(i).write(v) });
+        } else if guess_dsp()
             && stream.kind == CONVOLUTION
             && !command.input.is_null()
             && let Some(convolver) = stream.convolver.as_mut()
@@ -1072,5 +1208,102 @@ mod tests {
             conv_ip.process_in_place(&mut buf_ip, gains);
             assert_eq!(out_oop, buf_ip);
         }
+    }
+
+    /// A response in the console's layout: `partitions` of seeded noise in
+    /// bins 0-1023, then the end marker.
+    fn console_ir(partitions: usize, seed: &mut u32) -> Vec<f32> {
+        let mut noise = || {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (*seed as i32) as f32 / 2_147_483_648.0
+        };
+        let mut ir: Vec<f32> = (0..partitions * CONSOLE_FFT).map(|_| noise()).collect();
+        ir.push(f32::from_bits(IR_END));
+        ir.extend(std::iter::repeat_n(0.0, CONSOLE_FFT - 1));
+        ir
+    }
+
+    /// The convolution computes what its layout defines: each partition is
+    /// the half spectrum of a real filter, applied to the input blocks
+    /// zero-padded to twice their length, the output the second half.
+    #[test]
+    fn the_title_response_convolution_matches_its_definition() {
+        const PARTITIONS: usize = 3;
+        let mut seed = 7;
+        let ir = console_ir(PARTITIONS, &mut seed);
+        let desc = StreamDesc { kind: CONVOLUTION, options: 0, frames: 1024, channels: 1, ir_floats: ir.len() as u32, ir: ir.as_ptr() };
+        let mut conv = ConsoleConvolver::new(&desc).expect("the title's shape");
+        assert_eq!(conv.partitions(), PARTITIONS, "the end marker is no partition");
+        // Each partition's filter: the inverse transform of its spectrum
+        // completed as a real signal's, with bin 1024 zero.
+        let n = CONSOLE_FFT;
+        let filters: Vec<Vec<f64>> = (0..PARTITIONS)
+            .map(|p| {
+                let h = &ir[p * n..(p + 1) * n];
+                let bin = |b: usize| -> (f64, f64) {
+                    match b {
+                        b if b < CONSOLE_BLOCK => (f64::from(h[2 * b]), f64::from(h[2 * b + 1])),
+                        CONSOLE_BLOCK => (0.0, 0.0),
+                        b => (f64::from(h[2 * (n - b)]), -f64::from(h[2 * (n - b) + 1])),
+                    }
+                };
+                (0..n)
+                    .map(|m| {
+                        (0..n).map(|b| {
+                            let (re, im) = bin(b);
+                            let a = 2.0 * std::f64::consts::PI * (b * m) as f64 / n as f64;
+                            re * a.cos() - im * a.sin()
+                        }).sum::<f64>() / n as f64
+                    })
+                    .collect()
+            })
+            .collect();
+        let blocks: Vec<Vec<f32>> = (0..3)
+            .map(|_| (0..CONSOLE_BLOCK).map(|_| { seed = seed.wrapping_mul(22_695_477).wrapping_add(1); (seed >> 9) as f32 / 8_388_608.0 - 1.0 }).collect())
+            .collect();
+        let gains = [0.5f32, 1.5];
+        for (t, block) in blocks.iter().enumerate() {
+            conv.load(|i| block[i]);
+            let mut out = vec![0f32; CONSOLE_BLOCK];
+            conv.finish(gains, |i, v| out[i] = v);
+            for (k, &got) in out.iter().enumerate() {
+                let mut want = 0.0;
+                for (p, g) in filters.iter().enumerate().take(t + 1) {
+                    for (j, &x) in blocks[t - p].iter().enumerate() {
+                        want += f64::from(x) * g[(CONSOLE_BLOCK + k + n - j) % n];
+                    }
+                }
+                let gain = f64::from(gains[0]) + (f64::from(gains[1]) - f64::from(gains[0])) * k as f64 / CONSOLE_BLOCK as f64;
+                let want = 2.0 * want * gain;
+                assert!((f64::from(got) - want).abs() < 2e-3 * (1.0 + want.abs()), "block {t} sample {k}: {got} against {want}");
+            }
+        }
+    }
+
+    /// The title's mono 1024-frame convolution sounds without the guess
+    /// switch; a non-finite input sample counts as silence.
+    #[test]
+    fn the_titles_convolution_is_computed_from_its_response() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 1, &mut dsp), S_OK);
+        let ir = console_ir(3, &mut 11);
+        let desc = StreamDesc { kind: CONVOLUTION, options: 0, frames: 0x400, channels: 1, ir_floats: ir.len() as u32, ir: ir.as_ptr() };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let mut block = vec![0.25f32; 0x400];
+        block[3] = f32::NAN;
+        let mut output = vec![0f32; 0x400];
+        let command = Command { gains: [1.0, 1.0], input: block.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        assert!(output.iter().all(|v| v.is_finite()));
+        assert!(output.iter().any(|&v| v != 0.0), "the reverb is silent");
+        // In place, as the title may submit it.
+        let command = Command { gains: [1.0, 1.0], input: block.as_ptr(), output: block.as_mut_ptr(), reserved: 0 };
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        assert!(block.iter().all(|v| v.is_finite()) && block.iter().any(|&v| v != 0.25));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }
