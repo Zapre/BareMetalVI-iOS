@@ -353,6 +353,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     buffer_follow: buffer_epoch::Mode,
     buffers_epoch: Cell<u64>,
     buffer_keys: RefCell<std::collections::HashSet<usize>>,
+    /// `BAREMETAL_REMIRROR=ranges`: the mappings changed since a generation, kept for the next look (`buffer_epoch`).
+    range_log: RefCell<buffer_epoch::RangeLog>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -1011,6 +1013,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffer_follow: buffer_epoch::Mode::now(),
             buffers_epoch: Cell::new(0),
             buffer_keys: RefCell::default(),
+            range_log: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -3003,7 +3006,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_buffer: false,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
-            follows: self.follows(view),
+            follows: self.follows(view, memory),
         }
     }
 
@@ -3903,7 +3906,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
                 }
-                heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, key));
+                heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, key, addr, size));
                 self.count_quick(record, None, constant);
                 Some(Ok(true))
             }

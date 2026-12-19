@@ -207,7 +207,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         images.of.remove(&index);
                     }
                     pending.remove(&index);
-                    mirrored.insert(index, self.quick_stamp(record, memory, epoch, key));
+                    mirrored.insert(index, self.quick_stamp(record, memory, epoch, key, addr, size));
                     self.count_quick(record, None, constant);
                 }
                 Quick::Nothing { kind: reason, .. }
@@ -376,6 +376,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         memory: u64,
         epoch: u64,
         key: Option<usize>,
+        addr: u64,
+        size: u32,
     ) -> MirrorStamp {
         MirrorStamp {
             record,
@@ -384,7 +386,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_buffer: true,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
-            follows: self.follows_quick(key),
+            follows: self.follows_quick(key, addr, u64::from(size), memory),
         }
     }
 }
@@ -422,7 +424,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let words = b
                     .words
                     .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
-                (words, Some(self.quick_stamp(record, memory, epoch, key)))
+                (words, Some(self.quick_stamp(record, memory, epoch, key, addr, size)))
             }
             Quick::Nothing { kind, .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>

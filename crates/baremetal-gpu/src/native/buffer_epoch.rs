@@ -21,6 +21,14 @@
 //!
 //! **`buffers-verify`** decides as before and counts the stamps `buffers` would have kept. Both say a line every
 //! [`SAY_EVERY_S`] seconds.
+//!
+//! **`ranges`** (`ranges-verify`; M1's PR4, step 2), besides all of `buffers`: a buffer or constant view follows the
+//! pool table only over its own title range. Its mirror shows the pool bytes under `[addr, addr + size)` (a window
+//! or a span over the pool), so a mapping changed anywhere else leaves it as it was. When the pool table's
+//! generation moved, the stamp holds if no change logged since the generation it was last proven at
+//! (`PoolTable::changed_since`, merged and sorted) meets its range, and it is then proven at the new one. A log that
+//! no longer reaches back mirrors it again, as before. The title maps and unmaps memory all through play, most of it
+//! nowhere near the views a table holds.
 
 use super::*;
 
@@ -33,6 +41,10 @@ pub(super) enum Mode {
     On,
     /// `buffers-verify`.
     Verify,
+    /// `ranges`: `buffers`, and buffer views follow the pool table over their own range.
+    Ranges,
+    /// `ranges-verify`.
+    RangesVerify,
 }
 
 impl Mode {
@@ -41,8 +53,20 @@ impl Mode {
         match value.map(str::trim) {
             Some("buffers") => Mode::On,
             Some("buffers-verify") => Mode::Verify,
+            Some("ranges") => Mode::Ranges,
+            Some("ranges-verify") => Mode::RangesVerify,
             _ => Mode::Off,
         }
+    }
+
+    /// Whether stamps are kept by the rule (not only counted).
+    fn keeps(self) -> bool {
+        matches!(self, Mode::On | Mode::Ranges)
+    }
+
+    /// Whether buffer views follow the pool table over their own range.
+    fn ranges(self) -> bool {
+        matches!(self, Mode::Ranges | Mode::RangesVerify)
     }
 
     pub(super) fn now() -> Mode {
@@ -51,15 +75,20 @@ impl Mode {
 }
 
 /// What a mirror stamp follows besides its record (and, but for samplers, the pool table).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Follows {
     /// The resource it names, else every resource (the resources epoch): as before.
     Resources,
-    /// The buffers, from their epoch when the stamp was made.
-    Buffers(u64),
+    /// The buffers, from their epoch when the stamp was made (`at`); under `ranges`, the pool table over the view's
+    /// title range `[start, end)`, proven up to generation `proven`.
+    Buffers { at: u64, start: u64, end: u64, proven: Cell<u64> },
     /// Nothing: a sampler.
     Nothing,
 }
+
+/// The merged title ranges whose mappings changed after a generation, up to another: `(from, to, ranges)`, `None` in
+/// the ranges when the log no longer reached back.
+pub(super) type RangeLog = Option<(u64, u64, Option<Vec<(usize, usize)>>)>;
 
 /// Seconds between the lines.
 const SAY_EVERY_S: u64 = 10;
@@ -68,47 +97,81 @@ const SAY_EVERY_S: u64 = 10;
 static KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    /// What a stamp for `view` follows.
-    pub(super) fn follows(&self, view: &crate::descriptor::View) -> Follows {
+    /// What a stamp for `view`, made at the pool table's generation `memory`, follows.
+    pub(super) fn follows(&self, view: &crate::descriptor::View, memory: u64) -> Follows {
         use crate::descriptor::View;
         if self.buffer_follow == Mode::Off {
             return Follows::Resources;
         }
+        let buffer = |view: &View| {
+            // These two decode from their own record: no resource is read.
+            match crate::native::descriptors::decode(view, &HashMap::<usize, Res<()>>::new()) {
+                Some(crate::native::descriptors::Decoded::Buffer { addr, size }) => self.buffers(addr, u64::from(size), memory),
+                _ => Follows::Resources,
+            }
+        };
         match view {
-            View::Constant(..) => Follows::Buffers(self.buffers_epoch.get()),
-            View::Placed(_, res, _) if res[0] == 1 => Follows::Buffers(self.buffers_epoch.get()),
+            View::Constant(..) => buffer(view),
+            View::Placed(_, res, _) if res[0] == 1 => buffer(view),
             View::Sampler(..) | View::ConsoleSampler(..) => Follows::Nothing,
             _ => Follows::Resources,
         }
     }
 
-    /// What a quick buffer stamp follows: one naming no buffer object (`key`) is a constant or memory view.
-    pub(super) fn follows_quick(&self, key: Option<usize>) -> Follows {
+    /// What a quick buffer stamp over `[addr, addr + size)` follows: one naming no buffer object (`key`) is a
+    /// constant or memory view.
+    pub(super) fn follows_quick(&self, key: Option<usize>, addr: u64, size: u64, memory: u64) -> Follows {
         if self.buffer_follow == Mode::Off || key.is_some() {
             Follows::Resources
         } else {
-            Follows::Buffers(self.buffers_epoch.get())
+            self.buffers(addr, size, memory)
         }
+    }
+
+    fn buffers(&self, addr: u64, size: u64, memory: u64) -> Follows {
+        Follows::Buffers { at: self.buffers_epoch.get(), start: addr, end: addr.saturating_add(size.max(1)), proven: Cell::new(memory) }
+    }
+
+    /// Whether no change of the pool table's mappings logged after generation `from` (up to `to`, the generation now)
+    /// meets `[start, end)`; false when the log no longer reaches back. The merged changes are kept for the next look
+    /// from the same generation.
+    fn range_unchanged(&self, from: u64, to: u64, start: u64, end: u64) -> bool {
+        let mut log = self.range_log.borrow_mut();
+        if !matches!(&*log, Some((f, t, _)) if *f == from && *t == to) {
+            *log = Some((from, to, self.memory.changed_since(from)));
+        }
+        let Some((_, _, Some(ranges))) = &*log else { return false };
+        let first = ranges.partition_point(|&(_, b)| b as u64 <= start);
+        ranges.get(first).is_none_or(|&(a, _)| a as u64 >= end)
     }
 
     /// Whether `stamp` is current by what it follows, at the pool table's `memory` and resources `epoch`; `None`: as
     /// before (the resources). Under `buffers-verify` it answers as before and counts what `buffers` would have kept.
     pub(super) fn follows_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> Option<bool> {
-        let (mode, follows) = (self.buffer_follow, stamp.follows);
-        if mode == Mode::Off || follows == Follows::Resources {
+        let mode = self.buffer_follow;
+        if mode == Mode::Off || stamp.follows == Follows::Resources {
             return None;
         }
         // These name no single resource: before, the stamp held while the pool table and the resources epoch did.
         let before = stamp.memory == memory && stamp.epoch.get() == epoch;
-        let (by_rule, kind) = match follows {
-            Follows::Buffers(at) => (stamp.memory == memory && (stamp.epoch.get() == epoch || at == self.buffers_epoch.get()), 0),
+        let (by_rule, kind) = match &stamp.follows {
+            Follows::Buffers { at, start, end, proven } => {
+                let mapped = stamp.memory == memory
+                    || (mode.ranges() && (proven.get() == memory || self.range_unchanged(proven.get(), memory, *start, *end)));
+                let held = mapped && (stamp.epoch.get() == epoch || *at == self.buffers_epoch.get());
+                if held && mode.keeps() {
+                    // Proven at this generation: the next look starts from here.
+                    proven.set(memory);
+                }
+                (held, 0)
+            }
             _ => (true, 1),
         };
         if by_rule && !before {
             KEPT[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             say(mode);
         }
-        Some(if mode == Mode::On {
+        Some(if mode.keeps() {
             // Its buffers as they were: the next look takes the quick way while the epoch stays.
             if by_rule {
                 stamp.epoch.set(epoch);
@@ -144,9 +207,14 @@ fn say(mode: Mode) {
         tracing::info!(
             buffers,
             samplers,
-            "address-only heap entries {} mirrored again by the resources epoch alone ({}): buffer and constant views {buffers}, samplers {samplers}",
-            if mode == Mode::On { "not" } else { "that would not have been" },
-            if mode == Mode::On { "BAREMETAL_REMIRROR=buffers" } else { "BAREMETAL_REMIRROR=buffers-verify; they were" },
+            "address-only heap entries {} mirrored again by the resources epoch or the pool table alone ({}): buffer and constant views {buffers}, samplers {samplers}",
+            if mode.keeps() { "not" } else { "that would not have been" },
+            match mode {
+                Mode::On => "BAREMETAL_REMIRROR=buffers",
+                Mode::Ranges => "BAREMETAL_REMIRROR=ranges",
+                Mode::RangesVerify => "BAREMETAL_REMIRROR=ranges-verify; they were",
+                _ => "BAREMETAL_REMIRROR=buffers-verify; they were",
+            },
         );
     }
 }
@@ -250,6 +318,68 @@ mod tests {
         assert_eq!(entries(&hosts[0].2), entries(&hosts[1].2), "the samplers (quick {quick})");
     }
 
+    /// Under `ranges`, a mapping changed outside every view's title range mirrors none again, one changed inside a
+    /// view's range mirrors that view (and no sampler), and a texture none; the heaps end as a host's that follows
+    /// every resource and the whole pool table. By the quick buffer path and the general one.
+    #[test]
+    fn under_ranges_views_follow_their_own_range() {
+        for quick in [true, false] {
+            let hosts: Vec<_> = [Mode::Off, Mode::Ranges].into_iter().map(|mode| host_as(mode, quick)).collect();
+            let writes = |step: &dyn Fn(&NativeHost<Recording>)| -> Vec<u64> {
+                hosts.iter().map(|(h, heap, samplers, ..)| {
+                    step(h);
+                    mirror_all(h, heap, samplers)
+                }).collect()
+            };
+            writes(&|_| {});
+            let other = PoolInfo { id: 2, base: 0x3100_0000, len: 1 << 16, memory_entry: None };
+            let w = writes(&|h| h.memory.mapped(0x7800_0000, 1 << 16, &other, 0));
+            assert!(w[0] > 0 && w[1] == 0, "outside every view (quick {quick}): {w:?}");
+            let w = writes(&|h| h.memory.unmapped(0x7800_0000, 1 << 16));
+            assert!(w[0] > 0 && w[1] == 0, "taken away outside (quick {quick}): {w:?}");
+            // kept stamps are proven at the generation now
+            let (h, heap, ..) = &hosts[1];
+            let proven = |i: usize| match &heap.mirrored.borrow()[&i].follows {
+                Follows::Buffers { proven, .. } => proven.get(),
+                other => panic!("{other:?}"),
+            };
+            assert!((0..N).all(|i| proven(i) == h.memory.generation()), "proven now (quick {quick})");
+            // inside entry 1's range (it ends where entry 2's starts): that view only
+            let w = writes(&|h| h.memory.mapped(POOL_AT as usize + 256, 256, &other, 0));
+            assert!(w[1] > 0 && w[1] < w[0], "inside one view (quick {quick}): {w:?}");
+            let anew: Vec<usize> = (0..N).filter(|i| heap.mirrored.borrow()[i].memory == h.memory.generation()).collect();
+            assert_eq!(anew, vec![1], "only entry 1 mirrored again (quick {quick})");
+            let w = writes(&|h| {
+                let t = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+                h.register_texture(0xbeef, &t);
+            });
+            assert!(w[0] > 0 && w[1] == 0, "a texture (quick {quick}): {w:?}");
+            let entries = |heap: &NativeHeap<Recording>| (0..N).map(|i| heap.heap.borrow().get(&i).copied()).collect::<Vec<_>>();
+            assert_eq!(entries(&hosts[0].1), entries(&hosts[1].1), "the views (quick {quick})");
+            assert_eq!(entries(&hosts[0].2), entries(&hosts[1].2), "the samplers (quick {quick})");
+        }
+    }
+
+    /// `ranges-verify` mirrors again as before after a mapping changed elsewhere, and counts what `ranges` would
+    /// have kept.
+    #[test]
+    fn ranges_verify_mirrors_as_before_and_counts() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (off, verify) = (host(Mode::Off), host(Mode::RangesVerify));
+        let kept = || KEPT[0].load(Relaxed) + KEPT[1].load(Relaxed);
+        for (h, heap, samplers, ..) in [&off, &verify] {
+            mirror_all(h, heap, samplers);
+        }
+        let before = kept();
+        let other = PoolInfo { id: 2, base: 0x3100_0000, len: 1 << 16, memory_entry: None };
+        let w: Vec<u64> = [&off, &verify].into_iter().map(|(h, heap, samplers, ..)| {
+            h.memory.mapped(0x7800_0000, 1 << 16, &other, 0);
+            mirror_all(h, heap, samplers)
+        }).collect();
+        assert_eq!(w[0], w[1], "as before");
+        assert!(kept() >= before + 2 * N as u64, "counted: {}", kept() - before);
+    }
+
     /// `buffers-verify` mirrors again as before, and counts what `buffers` would have kept.
     #[test]
     fn verify_mirrors_as_before_and_counts() {
@@ -293,6 +423,8 @@ mod tests {
     fn the_switch_names_buffers_and_buffers_verify_only() {
         assert_eq!(Mode::of(Some("buffers")), Mode::On);
         assert_eq!(Mode::of(Some(" buffers-verify ")), Mode::Verify);
+        assert_eq!(Mode::of(Some("ranges")), Mode::Ranges);
+        assert_eq!(Mode::of(Some("ranges-verify")), Mode::RangesVerify);
         for other in [None, Some(""), Some("0"), Some("1"), Some("on"), Some("buffer")] {
             assert_eq!(Mode::of(other), Mode::Off, "{other:?}");
         }

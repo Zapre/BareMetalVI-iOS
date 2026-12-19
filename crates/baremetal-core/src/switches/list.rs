@@ -491,7 +491,7 @@ super::switches! {
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
-        "0: a texture made again isn't shown again by the entries that showed it; buffers(-verify): buffer views follow buffers";
+        "0: a texture made again isn't shown again by entries showing it; buffers|ranges(-verify): see native/buffer_epoch.rs";
     COMPUTE_WAIT_S: Int = "120 on iOS, else off", Gpu, Experimental, Value,
         "Seconds a compute pipeline may hold its frame to be made, so its dispatch is not dropped; 0 = the frame's budget";
     DRAW_WAIT_S: Int = "10", Gpu, Experimental, Value,
