@@ -16,6 +16,54 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const PAGE: usize = 4096;
 
+/// Read-only texture entries by heap slot. Buffer and null writes also clear
+/// this flag, often tens of thousands of times between presentations. Keep
+/// empty heaps allocation-free and allocate 512 bytes per touched page.
+pub(crate) struct ReadOnly {
+    pages: Vec<Option<Box<[u64; PAGE / 64]>>>,
+    slots: usize,
+    count: usize,
+}
+
+impl ReadOnly {
+    pub(crate) fn new(slots: usize) -> Self {
+        Self { pages: Vec::new(), slots, count: 0 }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn insert(&mut self, index: usize) -> bool {
+        debug_assert!(index < self.slots);
+        if self.pages.is_empty() {
+            self.pages.resize_with(self.slots.div_ceil(PAGE), || None);
+        }
+        let page = self.pages[index / PAGE].get_or_insert_with(|| Box::new([0; PAGE / 64]));
+        let word = &mut page[index % PAGE / 64];
+        let bit = 1u64 << (index % 64);
+        let changed = *word & bit == 0;
+        *word |= bit;
+        self.count += usize::from(changed);
+        changed
+    }
+
+    pub(crate) fn remove(&mut self, &index: &usize) -> bool {
+        let Some(Some(page)) = self.pages.get_mut(index / PAGE) else { return false };
+        let word = &mut page[index % PAGE / 64];
+        let bit = 1u64 << (index % 64);
+        if *word & bit == 0 { return false; }
+        *word &= !bit;
+        self.count -= 1;
+        true
+    }
+
+    pub(crate) fn contains(&self, &index: &usize) -> bool {
+        self.pages.get(index / PAGE).and_then(Option::as_ref)
+            .is_some_and(|p| p[index % PAGE / 64] & (1u64 << (index % 64)) != 0)
+    }
+}
+
 /// Pages and their bytes made by every live heap (`BAREMETAL_TRACE_MEMORY`).
 static PAGES: AtomicUsize = AtomicUsize::new(0);
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -606,6 +654,37 @@ mod tests {
     use super::*;
     use crate::residency::{reconcile, replace};
     use std::{collections::{HashMap, HashSet}, rc::Rc};
+
+    #[test]
+    fn read_only_flags_match_per_slot_membership_across_sparse_pages() {
+        let size = PAGE * 233 + 93;
+        let mut slots = ReadOnly::new(size);
+        let mut reference = HashSet::new();
+        assert!(!slots.remove(&(size - 1)));
+        assert!(slots.pages.is_empty());
+        assert!(slots.insert(size - 1));
+        assert_eq!(slots.pages.iter().flatten().count(), 1);
+        reference.insert(size - 1);
+        let mut state = 103u32;
+        for _ in 0..50_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let i = ((state >> 8) as usize) % size;
+            for index in [i, i / 2048, 0, 63, 64, PAGE - 1, PAGE, size - 1] {
+                if state & 2 == 0 {
+                    assert_eq!(slots.insert(index), reference.insert(index));
+                } else {
+                    assert_eq!(slots.remove(&index), reference.remove(&index));
+                }
+                assert_eq!(slots.contains(&index), reference.contains(&index));
+                assert_eq!(slots.count, reference.len());
+            }
+        }
+        for i in 0..size {
+            assert_eq!(slots.remove(&i), reference.remove(&i));
+        }
+        assert!(slots.is_empty());
+        assert!(!slots.contains(&size));
+    }
 
     /// The old maps and the dense state under the same random writes: counts after every write,
     /// the adds and removes of every commit, and the committed membership.

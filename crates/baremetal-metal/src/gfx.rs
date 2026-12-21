@@ -251,7 +251,7 @@ pub struct Heap {
     alloc_counts: RefCell<FastMap<usize, (usize, Res)>>,
     /// Entries naming a texture shaders cannot write (no `ShaderWrite` usage): a bounded pass
     /// names those `Read` only ([`Heap::with_slices`], [`emit_scoped_ranges`]).
-    read_only: RefCell<FastSet<usize>>,
+    read_only: RefCell<crate::dense::ReadOnly>,
     /// Without sets, cached contiguous read-only and writable allocation lists for unbounded
     /// passes, rebuilt when `slices_dirty`.
     alloc_slices: RefCell<(Vec<RawRes>, Vec<RawRes>)>,
@@ -1704,7 +1704,7 @@ impl Metal {
             refs: RefCell::default(),
             typed_views: Cell::new(0),
             alloc_counts: RefCell::default(),
-            read_only: RefCell::default(),
+            read_only: RefCell::new(crate::dense::ReadOnly::new(count)),
             alloc_slices: RefCell::default(),
             slices_dirty: Cell::new(false),
             requested: set.is_some() && self.request_residency,
