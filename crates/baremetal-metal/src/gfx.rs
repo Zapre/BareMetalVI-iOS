@@ -6124,7 +6124,10 @@ impl Metal {
                 }
             }
             let gf = match order {
-                Some(o) if o.single.is_some() => {
+                // Both chains wait before the gate and before drawing. Advance
+                // the same fence between those waits. Waves need a separate
+                // dependency inside the current wave.
+                Some(o) if o.one().is_some() => {
                     o.update_compute(&c);
                     None
                 }
