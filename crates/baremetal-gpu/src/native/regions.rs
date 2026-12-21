@@ -23,6 +23,7 @@
 //! which the page table shows too; it goes when no command asked for it for a while and none
 //! of its pages is one the GPU can reach.
 
+use baremetal_core::fast_hash::FxHashMap;
 use std::collections::HashMap;
 
 /// A title page: what the page table has an entry for.
@@ -80,8 +81,51 @@ pub fn by_mapping(value: Option<&str>, default: bool) -> bool {
 /// (the title maps its streaming pool whole for the GPU, and pages of it again, one by one,
 /// into the address space it made for the CPU).
 pub fn reachable(pieces: &[Piece]) -> HashMap<usize, Vec<u64>> {
+    // When every CPU-only piece touches just one page, the CPU minimum is
+    // either one or absent. A short GPU mapping always wins. A longer GPU
+    // mapping wins only outside the CPU mask. Count unaligned endpoints too.
+    if pieces.iter().any(|p| p.cpu_only && p.len > PAGE - p.offset % PAGE) {
+        return reachable_by_length(pieces);
+    }
+    const SHORT: usize = 0;
+    const LONG: usize = 1;
+    const CPU: usize = 2;
+    let mut masks: FxHashMap<usize, Vec<[u64; 3]>> = FxHashMap::default();
+    // Adjacent virtual addresses often belong to the same physical pool.
+    // A later group can still OR more pages into that pool in any order.
+    for group in pieces.chunk_by(|a, b| a.pool == b.pool) {
+        let words = masks.entry(group[0].pool).or_default();
+        for p in group.iter().filter(|p| p.len != 0) {
+            let first = p.offset / PAGE;
+            let last = (p.offset + (p.len - 1)) / PAGE;
+            let (lo, hi) = ((first / 64) as usize, (last / 64) as usize);
+            if words.len() <= hi {
+                words.resize(hi + 1, [0; 3]);
+            }
+            let index = if p.cpu_only { CPU } else if last - first + 1 < SPECIFIC { SHORT } else { LONG };
+            let left = u64::MAX << (first % 64);
+            let right = u64::MAX >> (63 - last % 64);
+            if lo == hi {
+                words[lo][index] |= left & right;
+            } else {
+                words[lo][index] |= left;
+                words[hi][index] |= right;
+                for w in &mut words[lo + 1..hi] {
+                    w[index] = u64::MAX;
+                }
+            }
+        }
+    }
+    masks.into_iter().filter(|(_, words)| !words.is_empty()).map(|(pool, words)| {
+        let bits = words.into_iter().map(|w| w[SHORT] | (w[LONG] & !w[CPU])).collect();
+        (pool, bits)
+    }).collect()
+}
+
+/// Multi-page CPU-only mappings need the actual minimum length at each page.
+fn reachable_by_length(pieces: &[Piece]) -> HashMap<usize, Vec<u64>> {
     // Per page: the pages of the shortest mapping for the GPU and for the CPU only (0: none).
-    let mut least: HashMap<usize, Vec<[u32; 2]>> = HashMap::new();
+    let mut least: FxHashMap<usize, Vec<[u32; 2]>> = FxHashMap::default();
     for p in pieces.iter().filter(|p| p.len != 0) {
         let (first, end) = (p.offset / PAGE, (p.offset + p.len).div_ceil(PAGE));
         let pages = least.entry(p.pool).or_default();
@@ -628,6 +672,57 @@ mod tests {
 
     fn pages(bits: &[u64]) -> Vec<u64> {
         (0..bits.len() as u64 * 64).filter(|&p| bit(bits, p)).collect()
+    }
+
+    #[test]
+    fn reach_masks_match_lengths_for_thresholds_word_edges_and_disjoint_groups() {
+        let mut maps = vec![piece(9, 999 * PAGE, 0, true), piece(7, 5 * PAGE, 0, false)];
+        assert_eq!(reachable(&maps), reachable_by_length(&maps));
+        assert_eq!(reachable(&[]), reachable_by_length(&[]));
+        for start in [0, 1, 62, 63, 64, 65, 126, 127, 128, 190] {
+            for len in [1, 2, 62, 63, 64, 65, 127, 128, 129, 194] {
+                for skip in [0, PAGE / 4, PAGE - 1] {
+                    let at = start * PAGE + skip;
+                    maps.truncate(2);
+                    maps.push(piece(1, at, len * PAGE, false));
+                    maps.push(piece(2, 256 * PAGE + 20, 3, true));
+                    for page in [start, start + 1, start + len / 2, start + len - 1, start + len] {
+                        maps.push(piece(1, page * PAGE + skip, PAGE - skip, true));
+                    }
+                    assert_eq!(reachable(&maps), reachable_by_length(&maps));
+                    maps.push(piece(1, at, PAGE, false));
+                    maps.reverse();
+                    assert_eq!(reachable(&maps), reachable_by_length(&maps));
+                    maps.reverse();
+                    // A two-byte interval crossing a boundary is already two pages.
+                    maps.push(piece(1, at - skip + PAGE - 1, 2, true));
+                    assert_eq!(reachable(&maps), reachable_by_length(&maps));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reach_masks_match_many_overlapping_mappings_in_arbitrary_order() {
+        let mut seed = 1729u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 24
+        };
+        for _ in 0..100 {
+            let mut maps = Vec::new();
+            for _ in 0..1024 {
+                let pool = (next() % 9) as usize;
+                let offset = next() % (2000 * PAGE);
+                let cpu = next() % 3 != 0;
+                let len = if cpu { next() % (PAGE - offset % PAGE + 1) } else { next() % (255 * PAGE) };
+                maps.push(piece(pool, offset, len, cpu));
+            }
+            let expected = reachable_by_length(&maps);
+            assert_eq!(reachable(&maps), expected);
+            maps.sort_unstable_by_key(|m| m.pool);
+            assert_eq!(reachable(&maps), expected);
+        }
     }
 
     /// The title maps a pool whole for the GPU and single pages of it again for the CPU: those
