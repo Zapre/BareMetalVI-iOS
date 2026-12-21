@@ -245,8 +245,10 @@ pub(crate) struct RunsIdle {
     stamp: u64,
     /// The frame the runs were last followed.
     looked: u64,
-    /// The title's count of texture pages, as the runs were last followed with.
+    /// The texture page map's generation, even when the number of pages hasn't changed.
     counted: u64,
+    /// Bytes represented by each bit of a pool's live chunks.
+    chunk: u64,
     /// Pages a sweep found marked while idle with no run over them, by pool, until the runs follow.
     back: Vec<(usize, u64)>,
     /// The pool table's generation the runs were last followed at ([`Self::mapped_since`]).
@@ -282,6 +284,14 @@ pub(crate) struct Keeper<'a> {
 }
 
 impl Keeper<'_> {
+    /// Visibility before idle filtering, as computed by this follow's look at the pool.
+    /// Without idle tracking, or past the pool (e.g. an old run of a larger pool),
+    /// the caller must evaluate the original visibility predicate.
+    pub fn shown(&self, page: u64) -> Option<bool> {
+        let p = self.pages?;
+        (page < p.first.len() as u64).then(|| bit(&p.shown, page))
+    }
+
     /// Whether page `page` is not idle (always, with the switch off).
     pub fn keeps(&self, page: u64) -> bool {
         self.pages
@@ -331,6 +341,7 @@ impl RunsIdle {
             stamp: 0,
             looked: 0,
             counted: 0,
+            chunk: 0,
             back: Vec::new(),
             generation: None,
             counts: Counts::default(),
@@ -464,16 +475,21 @@ impl RunsIdle {
         (self.frames / 4).max(LOOK_EVERY)
     }
 
-    /// The runs are followed in frame `frame`, with the title's count of texture pages at `counted`
-    /// (`BAREMETAL_POOL_TEXTURE_PAGES`), over `pools`, the pools there are, `(id, base, length)`.
+    /// The runs are followed in frame `frame`, with texture page generation `counted` and `chunk`
+    /// bytes per live bit, over `pools`, the pools there are, `(id, base, length)`.
     /// What is known of other pools goes.
-    pub fn begin(&mut self, frame: u64, counted: u64, pools: &[(usize, usize, u64)]) {
+    pub fn begin(&mut self, frame: u64, counted: u64, chunk: u64, pools: &[(usize, usize, u64)]) {
         if !self.on() {
             return;
         }
         self.looked = self.now(frame);
         self.counted = counted;
+        let resized = std::mem::replace(&mut self.chunk, chunk) != chunk;
         self.pools.retain(|id, p| {
+            // The same live bits can now refer to different pages.
+            if resized {
+                p.looked = false;
+            }
             pools
                 .iter()
                 .any(|&(i, base, len)| i == *id && base == p.base && len == p.len)
@@ -786,10 +802,25 @@ mod tests {
     /// Pool 7, of 16 pages.
     const POOL: (usize, usize, u64) = (7, 0x1000_0000, 16 * PAGE);
 
+    #[test]
+    fn shown_falls_back_without_tracking_or_outside_the_actual_page_count() {
+        let mut off = RunsIdle::new(None);
+        off.begin(1, 0, PAGE, &[POOL]);
+        let k = off.pool(POOL, &[1], None, &|_| panic!(), 1);
+        assert_eq!(k.shown(0), None);
+        let mut on = RunsIdle::new(Some(FRAMES));
+        on.begin(1, 0, PAGE, &[POOL]);
+        let k = on.pool(POOL, &[1], None, &|_| true, 1);
+        assert_eq!(k.shown(0), Some(true));
+        assert_eq!(k.shown(15), Some(false));
+        assert_eq!(k.shown(16), None, "not the padding in the last word");
+        assert_eq!(k.shown(u64::MAX), None);
+    }
+
     /// The runs of [`POOL`] are followed in frame `frame`, the GPU reaching the pages of `reach`, of
     /// which `shown` would have runs.
     fn looked(idle: &mut RunsIdle, frame: u64, reach: u64, shown: &dyn Fn(u64) -> bool) {
-        idle.begin(frame, 0, &[POOL]);
+        idle.begin(frame, 0, PAGE, &[POOL]);
         idle.pool(POOL, &[reach], None, shown, frame);
     }
 
@@ -993,7 +1024,7 @@ mod tests {
         idle.marked(7, 4 * PAGE, false, late + 1);
         let follow = |idle: &mut RunsIdle, frame: u64, over: bool| {
             idle.wired(over);
-            idle.begin(frame, 0, &[POOL]);
+            idle.begin(frame, 0, PAGE, &[POOL]);
             let k = idle.pool(POOL, &[0xff], None, &|p| p < 8, frame);
             (k.keeps(3), k.keeps(4))
         };
@@ -1010,12 +1041,12 @@ mod tests {
         looked(&mut idle, 50, 0x0f, &|p| p < 4);
         idle.wired(true);
         let late = 10_000;
-        idle.begin(late, 0, &[POOL]);
+        idle.begin(late, 0, PAGE, &[POOL]);
         assert!(!idle.pool(POOL, &[0xff], None, &|p| p < 8, late).keeps(6), "shown anew under pressure: no grace");
         let mut calm = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
         looked(&mut calm, 50, 0x0f, &|p| p < 4);
         calm.wired(false);
-        calm.begin(late, 0, &[POOL]);
+        calm.begin(late, 0, PAGE, &[POOL]);
         assert!(calm.pool(POOL, &[0xff], None, &|p| p < 8, late).keeps(6), "shown anew: its grace");
     }
 
@@ -1093,7 +1124,7 @@ mod tests {
         looked(&mut idle, 500, 0xff, &|p| first_eight(p) && p != 5);
         assert_eq!(idle.pools[&7].first[5], 50);
         // Where the chunks with data changed, every page is.
-        idle.begin(600, 0, &[POOL]);
+        idle.begin(600, 0, PAGE, &[POOL]);
         idle.pool(
             POOL,
             &[0xff],
@@ -1103,7 +1134,7 @@ mod tests {
         );
         assert_eq!(idle.pools[&7].first[5], NEVER);
         // And where the texture pages did.
-        idle.begin(700, 1, &[POOL]);
+        idle.begin(700, 1, PAGE, &[POOL]);
         idle.pool(POOL, &[0xff], Some(&[1]), &first_eight, 700);
         assert_eq!(idle.pools[&7].first[5], 700);
     }
@@ -1117,7 +1148,7 @@ mod tests {
         let mut idle = RunsIdle::new(Some(FRAMES));
         // A pool of 4 MiB whose page 12 the GPU cannot reach.
         let pool = (7, 0x1000_0000, 64 * PAGE);
-        idle.begin(0, 0, &[pool]);
+        idle.begin(0, 0, PAGE, &[pool]);
         idle.pool(pool, &[u64::MAX], None, &|p| p != 12, 0);
         let late = 1 + frames;
         assert!(!idle.marked(7, 2 * PAGE, true, late), "a run holds it");
@@ -1143,7 +1174,7 @@ mod tests {
         assert_eq!(idle.stamp(), stamp + 2);
         // They did: pages 5 and 6 are in a run of two pages, page 20 in one of its own; of the runs
         // that went, one with a page the GPU reaches was let go, one with none was not.
-        idle.begin(late + 9, 0, &[pool]);
+        idle.begin(late + 9, 0, PAGE, &[pool]);
         let went = [(0, 2 * PAGE), (12 * PAGE, PAGE)];
         let find = |at: u64| match at / PAGE {
             5 | 6 => Some((5 * PAGE, 2 * PAGE)),
@@ -1225,11 +1256,11 @@ mod tests {
         looked(&mut idle, 0, 0xffff, &|_| true);
         assert!(idle.marked(7, PAGE, false, 1000));
         let anew = (7, 0x2000_0000, 16 * PAGE);
-        idle.begin(1001, 0, &[anew]);
+        idle.begin(1001, 0, PAGE, &[anew]);
         assert!(idle.pools.is_empty() && idle.back.is_empty());
         idle.pool(anew, &[0xffff], None, &|_| true, 1001);
         assert!(keeps(&idle, 1001 + u64::from(FRAMES), 1), "a new grace");
-        idle.begin(1002, 0, &[]);
+        idle.begin(1002, 0, PAGE, &[]);
         assert!(idle.pools.is_empty());
     }
 
@@ -1242,7 +1273,7 @@ mod tests {
         shown: &dyn Fn(u64) -> bool,
         frame: u64,
     ) -> Vec<(u64, u64)> {
-        idle.begin(frame, 0, &[POOL]);
+        idle.begin(frame, 0, PAGE, &[POOL]);
         let keeper = idle.pool(POOL, &[0xffff], None, shown, frame);
         let kept = |p: u64| shown(p) && keeper.keeps(p);
         let went = runs.collect(7, &kept, frame);

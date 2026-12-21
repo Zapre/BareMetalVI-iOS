@@ -24,7 +24,8 @@ pub(crate) struct PoolIn<'a> {
 /// What `follow_pools` is given.
 pub(crate) struct FollowInputs<'a> {
     pub frame: u64,
-    /// The title's count of the pages only sampled textures lie on (`texture_pages`).
+    /// Generation of the texture page map. The host advances this whenever the bits
+    /// change, including when the same number of pages is now in different places.
     pub counted: u64,
     /// Pipelines bound for the first time so far (`pipeline::first_bound`).
     pub first_bound: u64,
@@ -81,8 +82,13 @@ pub(crate) fn longest_cap() -> Option<u64> {
 /// then for each pool the runs of pages no longer shown go and runs are made over the pages shown
 /// that none holds. Returns the runs that went, `(pool, from, length)` in bytes of the pool.
 pub(crate) fn follow_pools(idle: &mut RunsIdle, runs: &mut Regions, inp: &FollowInputs, opts: &FollowOpts) -> Vec<(usize, usize, usize)> {
+    follow_with::<true>(idle, runs, inp, opts)
+}
+
+// Tests compare the same follow to one that asks the original predicate on every page.
+fn follow_with<const USE_SHOWN: bool>(idle: &mut RunsIdle, runs: &mut Regions, inp: &FollowInputs, opts: &FollowOpts) -> Vec<(usize, usize, usize)> {
     let pools: Vec<(usize, usize, u64)> = inp.pools.iter().map(|p| (p.id, p.base, p.len)).collect();
-    idle.begin(inp.frame, inp.counted, &pools);
+    idle.begin(inp.frame, inp.counted, inp.chunk, &pools);
     idle.first_binds(inp.first_bound, inp.frame);
     idle.wired(inp.wired_over);
     idle.mapped_since(inp.generation, inp.frame, inp.changed, inp.pool_ranges, inp.over);
@@ -103,7 +109,12 @@ pub(crate) fn follow_pools(idle: &mut RunsIdle, runs: &mut Regions, inp: &Follow
         let keeper = idle.pool((pool, base, len), reach, alive, &shown, inp.frame);
         // `BAREMETAL_POOL_RUNS_IDLE_STREAM_ONLY=1`: only the stream pool's pages go.
         let drops = !opts.stream_only || opts.stream == Some(pool);
-        let kept = |page: u64| shown(page) && (!drops || keeper.keeps(page));
+        let kept = |page: u64| {
+            // RunsIdle already checked reach, live chunks and texture pages when it
+            // updated grace. Reuse only visibility. Idle and stream policy still apply.
+            let visible = if USE_SHOWN { keeper.shown(page) } else { None };
+            visible.unwrap_or_else(|| shown(page)) && (!drops || keeper.keeps(page))
+        };
         if opts.recut {
             gone.extend(runs.recut(pool, &texture, inp.frame).into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
         }
@@ -144,6 +155,87 @@ mod tests {
     }
 
     const OPTS: FollowOpts = FollowOpts { stream_only: false, stream: None, keep_runs: false, recut: false, longest_cap: None };
+
+    #[test]
+    fn visibility_is_reused_until_the_live_layout_or_texture_map_changes() {
+        let mut runs = Regions::new(0, 600);
+        let mut idle = RunsIdle::new(Some(32));
+        let calls = std::cell::Cell::new(0);
+        let mut step = |frame, chunk, counted, excluded, recut| {
+            calls.set(0);
+            let inp = FollowInputs {
+                frame, counted, chunk, first_bound: 0, generation: 1,
+                pools: vec![PoolIn {
+                    id: 7, base: 0x1000_0000, len: 8 * PAGE, reach: &[0xff], alive: Some(&[1]), paged: false,
+                }],
+                texture: &|_, page| {
+                    calls.set(calls.get() + 1);
+                    page == excluded
+                },
+                changed: &|_| Some(Vec::new()),
+                pool_ranges: &|_, _| Vec::new(),
+                over: &|_, _| Vec::new(),
+                wired_over: false,
+            };
+            follow_pools(&mut idle, &mut runs, &inp, &FollowOpts { recut, ..OPTS });
+            (0..8).filter(|p| runs.find(7, p * PAGE).is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(step(1, 2 * PAGE, 1, 1, false), [0]);
+        assert_eq!(calls.get(), 2, "cover must not repeat the look");
+        assert_eq!(step(2, 2 * PAGE, 1, 1, false), [0]);
+        assert_eq!(calls.get(), 0, "no lookups on a stable follow");
+        // The live bitmap is still [1] but now includes two more pages.
+        assert_eq!(step(3, 4 * PAGE, 1, 1, false), [0, 2, 3]);
+        // Both maps exclude exactly one page. Recut must split the existing run at the new exclusion.
+        assert_eq!(step(4, 4 * PAGE, 2, 2, true), [0, 1, 3]);
+    }
+
+    #[test]
+    fn cached_and_recomputed_visibility_make_identical_runs() {
+        for frames in [None, Some(32)] {
+            let idle = || RunsIdle::new(frames).graceless_when_wired(true);
+            let (mut current, mut reference) = (idle(), idle());
+            let (mut runs, mut other) = (Regions::new(PAGE, 12), Regions::new(PAGE, 12));
+            for n in 0u64..192 {
+                let frame = n * 9 + 1;
+                let counted = n / 7;
+                let reach = [0x55ff_ccaa_3355_aaffu64.rotate_left((n / 4) as u32), u64::MAX, 0x3];
+                let alive = [0x7788_efffu64.rotate_right((n / 12) as u32), 1];
+                let len = if n % 29 < 10 { 130 * PAGE } else { 65 * PAGE + 1 };
+                let inp = FollowInputs {
+                    frame, counted, first_bound: 0, generation: n + 1,
+                    chunk: PAGE << ((n / 5) % 5),
+                    pools: vec![
+                        PoolIn { id: 7, base: 0x1000_0000, len, reach: &reach, alive: (n % 17 != 0).then_some(&alive), paged: false },
+                        PoolIn { id: 9, base: 0x2000_0000, len: 66 * PAGE, reach: &reach[..2], alive: None, paged: true },
+                    ],
+                    texture: &|pool, page| (page + pool as u64 + counted).is_multiple_of(11),
+                    changed: &|_| Some(Vec::new()),
+                    pool_ranges: &|_, _| Vec::new(),
+                    over: &|_, _| Vec::new(),
+                    wired_over: n % 13 == 0,
+                };
+                let opts = FollowOpts {
+                    stream: Some(7), stream_only: n % 3 == 0, keep_runs: n % 23 == 0,
+                    recut: n % 7 == 0, longest_cap: Some(4 * PAGE),
+                };
+                let gone = follow_pools(&mut current, &mut runs, &inp, &opts);
+                let expected = follow_with::<false>(&mut reference, &mut other, &inp, &opts);
+                assert_eq!(gone, expected, "frame {frame}, idle {frames:?}");
+                assert_eq!(runs.census(), other.census());
+                assert_eq!(runs.generation(), other.generation());
+                for id in [7, 9] {
+                    for page in 0..130 {
+                        assert_eq!(runs.find(id, page * PAGE), other.find(id, page * PAGE));
+                    }
+                    let at = (n * 13 % 65) * PAGE;
+                    current.asked(id, at, frame);
+                    reference.asked(id, at, frame);
+                    assert_eq!(current.wrote(id, at), reference.wrote(id, at));
+                }
+            }
+        }
+    }
 
     /// The reached pages get a run and keep it while nothing goes idle; with drops, the run goes
     /// once its pages are idle; kept to the stream pool, another pool's run stays.
