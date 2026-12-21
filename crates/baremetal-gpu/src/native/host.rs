@@ -653,6 +653,7 @@ fn mapped_pools(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
 
 /// With views by page: what one generation of the mapping list says of the pools' pages.
 pub(crate) struct PageView {
+    visibility: u64,
     /// The title pages of each pool the GPU can reach ([`super::regions::reachable`]).
     pub(crate) reach: std::collections::HashMap<usize, Vec<u64>>,
     /// The mappings a page table is made of: all but those the title made for the CPU only
@@ -2864,6 +2865,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pairs: Default::default(),
             guest: Default::default(),
             table: Default::default(),
+            table_visibility: Cell::new(0),
             strides: Default::default(),
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -5305,6 +5307,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if let Some((g, t)) = &*heap.table.borrow()
             && *g == self.table_stamp(self.memory.generation())
+            && heap.table_visibility.get() == self.table_visibility()
         {
             return Ok(t.clone());
         }
@@ -5338,8 +5341,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // page in the table, as on the console no shader reaches it; a chunk of nothing but
             // such memory gets no view, and its pages are the system's to move out.
             let for_gpu: Vec<Mapping>;
+            let mut visibility = 0;
             let maps: &[Mapping] = if graphics_pairs() {
-                for_gpu = maps.iter().filter(|m| super::cpu_kind::gpu_access(m.at) != Some(false)).copied().collect();
+                let (revision, cpu) = super::cpu_kind::cpu_only_snapshot(maps.iter().map(|m| m.at));
+                visibility = revision;
+                for_gpu = maps.iter().zip(cpu).filter_map(|(m, hidden)| (!hidden).then_some(*m)).collect();
                 &for_gpu
             } else {
                 &maps
@@ -5348,6 +5354,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
             table.write(&words);
             *heap.table.borrow_mut() = Some((stamp, table.clone()));
+            heap.table_visibility.set(visibility);
             return Ok(table);
         }
         if self.memory_table_fast == super::command_verify::PrepMode::On {
@@ -5423,8 +5430,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What the mapping list of generation `generation` says of the pools' pages, made once a
     /// generation: which pages the GPU can reach, and the mappings a page table is made of.
     pub(crate) fn page_view(&self, generation: u64, maps: &[Mapping]) -> Rc<PageView> {
+        // `BAREMETAL_POOL_PAGES_HIDE`: which pages go without a view (both kinds unless set).
+        let (hide_cpu, hide_free) = pages_hidden();
         if let Some((key, view)) = &*self.page_view.borrow()
             && *key == (generation, super::give_back::pager_generation())
+            && view.visibility == if hide_cpu { super::cpu_kind::revision() } else { 0 }
         {
             return view.clone();
         }
@@ -5432,9 +5442,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Cache the generation returned under the same lock as these ranges.
         let (views_changed, views) = super::give_back::pager_views();
         let made_for = (generation, views_changed);
-        // `BAREMETAL_POOL_PAGES_HIDE`: which pages go without a view (both kinds unless set).
-        let (hide_cpu, hide_free) = pages_hidden();
-        let cpu_only = if hide_cpu { super::cpu_kind::cpu_only(maps.iter().map(|m| m.at)) } else { vec![false; maps.len()] };
+        let (visibility, cpu_only) = if hide_cpu {
+            super::cpu_kind::cpu_only_snapshot(maps.iter().map(|m| m.at))
+        } else {
+            (0, vec![false; maps.len()])
+        };
         let views = if hide_free { views } else { Vec::new() };
         let (mut pieces, mut for_gpu, mut paged) = (Vec::with_capacity(maps.len()), Vec::with_capacity(maps.len()), std::collections::HashSet::new());
         for (m, &cpu_only) in maps.iter().zip(&cpu_only) {
@@ -5449,7 +5461,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for_gpu.push(*m);
             }
         }
-        let view = Rc::new(PageView { reach: super::regions::reachable(&pieces), for_gpu, paged });
+        let view = Rc::new(PageView { visibility, reach: super::regions::reachable(&pieces), for_gpu, paged });
         *self.page_view.borrow_mut() = Some((made_for, view.clone()));
         view
     }
@@ -5933,6 +5945,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         })
     }
 
+    fn table_visibility(&self) -> u64 {
+        let filtered = if self.regions.is_some() { pages_hidden().0 } else { self.live.is_some() && graphics_pairs() };
+        if filtered { super::cpu_kind::revision() } else { 0 }
+    }
+
     /// What a page table is stamped with: the pool table's generation, and with chunks the
     /// generation of what is live, so that a chunk that became live makes the table stale.
     fn table_stamp(&self, generation: u64) -> u64 {
@@ -6067,6 +6084,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pairs: Default::default(),
             guest: Default::default(),
             table: Default::default(),
+            table_visibility: Cell::new(0),
             strides: Default::default(),
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),

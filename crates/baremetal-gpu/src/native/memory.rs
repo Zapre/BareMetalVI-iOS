@@ -402,11 +402,15 @@ impl Inner {
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     fn changes_after(&self, since: u64) -> Option<Vec<(usize, usize)>> {
+        self.changes_with(since, Vec::new())
+    }
+
+    fn changes_with(&self, since: u64, mut r: Vec<(usize, usize)>) -> Option<Vec<(usize, usize)>> {
         if since < self.changes_floor {
             return None;
         }
         let from = self.changes.partition_point(|c| c.0 <= since);
-        let mut r: Vec<(usize, usize)> = self.changes.range(from..).map(|c| (c.1, c.2)).collect();
+        r.extend(self.changes.range(from..).map(|c| (c.1, c.2)));
         r.sort_unstable();
         // Merge in the snapshot itself. dedup_by keeps its second argument, so a chain of
         // adjacent or overlapping changes extends the same range while the pool lock is held.
@@ -902,9 +906,9 @@ impl PoolTable {
     /// a second range back after changing the first, making a sequence of
     /// independent reads match a table which was never current during the check.
     /// Visibility checks run only after this has released the pool lock.
-    pub(super) fn gpu_changes_since(&self, since: u64) -> Option<ChangedMappings> {
+    pub(super) fn gpu_changes_since(&self, since: u64, protection: Vec<(usize, usize)>) -> Option<ChangedMappings> {
         let g = self.lock();
-        let ranges = g.changes_after(since)?;
+        let ranges = g.changes_with(since, protection)?;
         // Adjacent page remaps merge into one range. Reserve a bounded hint
         // for that case without sizing an allocation from an arbitrary span.
         let capacity = match ranges.as_slice() {
@@ -1842,7 +1846,7 @@ mod tests {
         t.pool_created(&PoolInfo { base: p.base + 0x1000, ..p });
         assert!(t.changed_since(generation).is_none());
         assert!(t.changed_over(cursor, 0x10000, 0x11000).is_none());
-        assert!(t.gpu_changes_since(generation).is_none());
+        assert!(t.gpu_changes_since(generation, Vec::new()).is_none());
         assert!(t.changes(&mut cursor).is_none());
         assert_eq!(t.changes(&mut cursor), Some(vec![]));
         // Expiring an entry older than the replacement must not lower the floor.
@@ -1929,7 +1933,7 @@ mod tests {
                     t.mapped(at, len, &pools[pick(3)], pick(120) * PAGE);
                 }
             }
-            let changes = t.gpu_changes_since(prior).unwrap();
+            let changes = t.gpu_changes_since(prior, Vec::new()).unwrap();
             let (generation, full) = t.gpu_mappings();
             assert_eq!(changes.generation, generation);
             for &(at, end) in &changes.ranges {

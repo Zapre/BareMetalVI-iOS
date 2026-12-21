@@ -260,7 +260,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         // Why not, as the first part that refused: the stamp's parts, the log, a mapping the GPU was shown that is no
         // longer as it was, a mapping the GPU would be shown that the view didn't have.
-        let changes = (same_parts && built.checked != 0).then(|| self.memory.gpu_changes_since(built.checked)).flatten();
+        let previous = heap.table_visibility.get();
+        let mut visibility = previous;
+        let changes = if same_parts && built.checked != 0 {
+            crate::native::cpu_kind::changes_since(previous).and_then(|(current, ranges)| {
+                visibility = current;
+                self.memory.gpu_changes_since(built.checked, ranges)
+            })
+        } else {
+            None
+        };
         let refused = if !same_parts {
             Some(0)
         } else {
@@ -290,12 +299,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // A missing history can mean the backing pool was replaced without
         // a mapping edit. Even an in-submission table must be rechecked then.
-        let in_submission = by_submission && same_parts && changes.is_some() && built.submission == self.submissions.get();
+        // A visibility change between two mapping checks can make a mixed
+        // snapshot look valid. Never certify it, even for runs-submission.
+        // Publish only a stamp taken before the final check. Logging after it
+        // can let other threads advance the pager or the live generation.
+        let stamp = changes.as_ref().map(|s| self.table_stamp(s.generation));
+        let stable = visibility == crate::native::cpu_kind::revision() && built.parts == self.stamp_parts();
+        let in_submission = by_submission && stable && previous == visibility
+            && same_parts && changes.is_some() && built.submission == self.submissions.get();
         if mode == Runs::Verify {
-            built.early = refused.is_none() || in_submission;
+            built.early = stable && (refused.is_none() || in_submission);
             return None;
         }
-        if refused.is_some() {
+        if !stable || refused.is_some() {
             if !in_submission {
                 return None;
             }
@@ -310,7 +326,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         say(mode, Placed::Early, false);
         let mut current = heap.table.borrow_mut();
         let (at, table) = current.as_mut()?;
-        *at = self.table_stamp(generation);
+        *at = stamp?;
+        heap.table_visibility.set(visibility);
         Some(table.clone())
     }
 
@@ -334,6 +351,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut current = heap.table.borrow_mut();
         let (at, table) = current.as_mut()?;
         *at = stamp;
+        heap.table_visibility.set(inputs.view.visibility);
         Some(table.clone())
     }
 
@@ -432,6 +450,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `table` is `heap`'s, built from `inputs`; none known (or `off`, which has no use for them): none kept.
     fn note_inputs(&self, mode: Runs, heap: &NativeHeap<B>, inputs: Option<TableInputs>, table: &Rc<Pages<B>>) {
+        if let Some(inputs) = &inputs {
+            heap.table_visibility.set(inputs.view.visibility);
+        }
         let Some(inputs) = inputs.filter(|_| mode != Runs::Off) else {
             self.memory_table_inputs.borrow_mut().remove(&heap.start);
             return;
@@ -628,7 +649,7 @@ mod tests {
     }
 
     fn view(offset: u64) -> Rc<PageView> {
-        Rc::new(PageView { reach: Default::default(), for_gpu: vec![mapping(0), mapping(offset)], paged: Default::default() })
+        Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: vec![mapping(0), mapping(offset)], paged: Default::default() })
     }
 
     /// Under `runs`, inputs that built the heap's table give it back unbuilt at the new stamp, also from a view made
@@ -707,7 +728,7 @@ mod tests {
     fn view_now(h: &NativeHost<Recording>) -> Rc<PageView> {
         let (generation, maps) = h.mapping_list();
         let for_gpu = maps.iter().copied().filter(|m| m.at < CPU_AT).collect();
-        let view = Rc::new(PageView { reach: Default::default(), for_gpu, paged: Default::default() });
+        let view = Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu, paged: Default::default() });
         *h.page_view.borrow_mut() = Some(((generation, 0), view.clone()));
         view
     }
@@ -966,7 +987,7 @@ mod tests {
                         if reused { kept += 1; } else if same { fallback += 1; } else { different += 1; }
                     }
                     if !reused {
-                        let view = Rc::new(PageView { reach: Default::default(), for_gpu: full.clone(), paged: Default::default() });
+                        let view = Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: full.clone(), paged: Default::default() });
                         *h.page_view.borrow_mut() = Some(((generation, 0), view.clone()));
                         let inputs = h.table_inputs(&heap, &view, false);
                         h.place_runs_table_as(Runs::On, &heap, &words(1), h.table_stamp(generation), Some(inputs)).unwrap();
@@ -1081,6 +1102,139 @@ mod tests {
         assert!(h.cpu_only_changes_keep_as(Runs::Verify, false, &heap, &cpu_only).is_none());
         let _ = build(&h, &heap, Runs::Verify, &words(3));
         assert_eq!(DIFFERED.load(Relaxed), before + 1, "other words after a change only for the CPU");
+    }
+
+    /// This uses the process-global xmem registry. Set POOL_PAIRS=pages
+    /// and MEMORY_TABLE_FAST=runs-patch and run only these tests.
+    #[test]
+    #[ignore = "isolated process, real CPU protection records"]
+    fn protection_only_update_rechecks_the_cached_view_and_table() {
+        use crate::native::cpu_kind::{self, Kind, Said};
+        const SIZE: usize = 1 << 16;
+        let (mut h, heap) = by_page_host();
+        h.live = Some(std::sync::Arc::new(crate::native::live::Live::new(1 << 26, true)));
+        let record = |at, n, flags| cpu_kind::record(at, n, Kind::Cached, Said::Protect(flags));
+        record(CPU_AT, 2 * SIZE as u64, 4);
+        assert!(pages_hidden().0 && Runs::now() == Runs::On);
+        assert!(cpu_kind::cpu_only_through(CPU_AT, CPU_AT));
+        for i in 0..2 {
+            h.memory.mapped(CPU_AT as usize + i * SIZE, SIZE, &pool(1), i * SIZE);
+        }
+        let (generation, maps) = h.mapping_list();
+        let shown = || h.page_view(generation, &maps).for_gpu.len();
+        let table_mappings = || h.memory_table_inputs.borrow()[&heap.start].inputs.view.for_gpu.len();
+        h.memory_table(&heap).unwrap();
+        assert_eq!((shown(), table_mappings()), (0, 0));
+        // Change a reservation without moving either physical page.
+        record(CPU_AT, 2 * SIZE as u64, 0x2004);
+        assert_eq!(h.memory.generation(), generation);
+        h.memory_table(&heap).unwrap();
+        assert_eq!((shown(), table_mappings()), (2, 2), "CPU to GPU");
+        record(CPU_AT + SIZE as u64, SIZE as u64, 4);
+        h.memory_table(&heap).unwrap();
+        assert_eq!((shown(), table_mappings()), (1, 1), "a nested CPU-only range");
+        record(CPU_AT, SIZE as u64, 4);
+        h.memory_table(&heap).unwrap();
+        assert_eq!((shown(), table_mappings()), (0, 0), "GPU to CPU");
+        record(CPU_AT + SIZE as u64, SIZE as u64, 0x2004);
+        h.memory_table(&heap).unwrap();
+        assert_eq!((shown(), table_mappings()), (1, 1), "GPU access restored");
+        // Identical records must leave the current view usable.
+        let prior = h.page_view(generation, &maps);
+        record(CPU_AT + SIZE as u64, SIZE as u64, 0x2004);
+        h.memory_table(&heap).unwrap();
+        assert!(Rc::ptr_eq(&prior, &h.page_view(generation, &maps)));
+    }
+
+    #[test]
+    #[ignore = "isolated process, real CPU protection records"]
+    fn protection_only_update_racing_a_recheck_cannot_certify_the_table() {
+        use crate::native::cpu_kind::{self, Kind, Said};
+        let (h, heap) = by_page_host();
+        let page = 1 << 16;
+        let at = GPU_AT + (1 << 26);
+        let record = |a, flags| cpu_kind::record(a, page, Kind::Cached, Said::Protect(flags));
+        record(at, 0x2004);
+        h.memory.mapped(at as usize, page as usize, &pool(1), 0);
+        let original = build(&h, &heap, Runs::On, &words(1));
+        // An unrelated allocation does not invalidate the same words.
+        record(at + page * 10, 4);
+        let kept = h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_kind::cpu_only_through).unwrap();
+        assert!(Rc::ptr_eq(&kept, &original));
+        let checked = heap.table_visibility.get();
+        // Force a recheck covering this page and change its access mid-comparison.
+        record(at, 0x4004);
+        let raced = std::cell::Cell::new(false);
+        let result = h.cpu_only_changes_keep_as(Runs::On, true, &heap, &|a, b| {
+            let hidden = cpu_kind::cpu_only_through(a, b);
+            assert!(!hidden);
+            record(at, 4);
+            raced.set(true);
+            hidden
+        });
+        assert!(raced.get() && result.is_none());
+        assert_eq!(heap.table_visibility.get(), checked);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, true, &heap, &cpu_kind::cpu_only_through).is_none());
+    }
+
+    #[test]
+    #[ignore = "isolated process, real CPU protection records"]
+    fn protection_only_update_matches_full_rebuild_after_overlaps_and_history_loss() {
+        use crate::native::cpu_kind::{self, Kind, Said};
+        const SIZE: u64 = 1 << 16;
+        const AT: u64 = GPU_AT + (1 << 29);
+        let (mut h, heap) = by_page_host();
+        h.live = Some(std::sync::Arc::new(crate::native::live::Live::new(1 << 26, true)));
+        h.runs_by_mapping = true;
+        let record = |i: u64, n, flags| cpu_kind::record(AT + i * SIZE, n * SIZE, Kind::Cached, Said::Protect(flags));
+        record(0, 32, 0x2004);
+        let mut expected = [true; 32];
+        let mut ranges = std::collections::BTreeMap::from([(0u64, (32u64, true))]);
+        for i in 0..32 {
+            h.memory.mapped((AT + i * SIZE) as usize, SIZE as usize, &pool(1), (i * SIZE) as usize);
+        }
+        let check = |expected: &[bool]| {
+            let got = h.memory_table(&heap).unwrap();
+            // Rebuild from the physical list and an independent protection oracle.
+            let full: Vec<_> = h.memory.gpu_mappings().1.into_iter()
+                .filter(|m| expected[((m.at - AT) / SIZE) as usize]).collect();
+            assert_eq!(h.memory_table_inputs.borrow()[&heap.start].inputs.view.for_gpu, full);
+            let mut c = h.contract.borrow_mut();
+            let runs = h.regions.as_ref().unwrap().borrow();
+            let by_page = runs.by_page();
+            let rebuilt = addr::build_regions_skipping(&full, &mut c.pairs, heap.count as u32,
+                h.runs_idle.borrow().on(), &|p, a| by_page.find(p, a), &|p, a| by_page.next_start(p, a));
+            assert!(got.words_equal(&rebuilt));
+            for (i, &gpu) in expected.iter().enumerate() {
+                assert_eq!(addr::lookup(&rebuilt, AT + i as u64 * SIZE).is_some(), gpu, "page {i}");
+            }
+        };
+        check(&expected);
+        let mut rng = 314159u64;
+        for step in 0..128 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let start = 1 + (rng >> 32) % 31;
+            let n = 1 + (rng >> 24) % 12;
+            let gpu = rng >> 63 != 0;
+            ranges.insert(start, (n, gpu));
+            record(start, n, if gpu { 0x2004 } else { 4 });
+            if step % 5 == 0 {
+                let i = (rng >> 19) % 32;
+                h.memory.mapped((AT + i * SIZE) as usize, SIZE as usize, &pool(1), (step * SIZE) as usize);
+            }
+            for (i, item) in expected.iter_mut().enumerate() {
+                let page = i as u64;
+                *item = ranges.range(..=page).rev().find(|(a, (n, _))| **a + *n > page).unwrap().1.1;
+            }
+            check(&expected);
+        }
+        record(0, 1, 4);
+        expected[0] = false;
+        for i in 100..1200 {
+            record(i, 1, 4);
+        }
+        assert!(h.cpu_only_changes_keep_as(Runs::On, true, &heap, &cpu_kind::cpu_only_through).is_none());
+        check(&expected);
     }
 
     /// A phone's case on the PC: 20,000 mappings for the GPU and 20,000 for the CPU only, then 200 changes of a

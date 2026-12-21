@@ -21,7 +21,8 @@
 //! probe, memory the GPU may only read no copy-back. Values are printed raw; which bit is which
 //! GPU access is not assumed here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// The CPU's mapping of a range.
@@ -81,18 +82,38 @@ struct Kept {
     ranges: Ranges,
     pieces: Pieces,
     dirty: bool,
+    revision: u64,
+    recent: VecDeque<(u64, u64)>,
 }
 
 impl Kept {
     const fn new() -> Self {
-        Self { ranges: Ranges::new(), pieces: Vec::new(), dirty: false }
+        Self { ranges: Ranges::new(), pieces: Vec::new(), dirty: false, revision: 0, recent: VecDeque::new() }
     }
 
     fn record(&mut self, addr: u64, len: u64, kind: Kind, said: Said) {
         let item = (len, kind, said);
-        if self.ranges.insert(addr, item) != Some(item) {
-            self.dirty = true;
+        let old = self.ranges.insert(addr, item);
+        if old == Some(item) {
+            return;
         }
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        // Shortening a reservation can expose an older, enclosing range.
+        // Include the old tail even when the new access flags are identical.
+        let span = old.map_or(len, |(prior, ..)| prior.max(len));
+        if self.recent.len() == HISTORY {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((addr, addr.saturating_add(span)));
+    }
+
+    fn changes(&self, since: u64) -> Option<Vec<(usize, usize)>> {
+        let n = usize::try_from(self.revision.checked_sub(since)?).ok()?;
+        let first = self.recent.len().checked_sub(n)?;
+        self.recent.range(first..).map(|&(a, b)| {
+            Some((usize::try_from(a).ok()?, usize::try_from(b).ok()?))
+        }).collect()
     }
 
     fn pieces(&mut self) -> &Pieces {
@@ -104,7 +125,24 @@ impl Kept {
     }
 }
 
+// Recording a virtual allocation can follow the physical mapping notification
+// or change protection without a new mapping. Keep these histories separate.
+const HISTORY: usize = 1024;
 static RANGES: Mutex<Kept> = Mutex::new(Kept::new());
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
+
+/// No work for an unchanged revision. Missing history requires a full page view.
+pub(super) fn changes_since(since: u64) -> Option<(u64, Vec<(usize, usize)>)> {
+    if revision() == since {
+        return Some((since, Vec::new()));
+    }
+    let kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    Some((kept.revision, kept.changes(since)?))
+}
 
 /// The ranges are never forgotten. Walking back over expired allocations once
 /// cost 15.1 s inside a single page_view call. Keep the lookup index flat and
@@ -231,7 +269,13 @@ fn through(pieces: &Pieces, at: u64, end: u64) -> bool {
 /// For each address of `addrs`, whether the title mapped the range that holds it for the CPU
 /// only ([`gpu_access`] says `Some(false)`): one look at the ranges for a whole mapping list.
 pub fn cpu_only(addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
-    with_pieces(|pieces| cpu_only_in(pieces, addrs))
+    cpu_only_snapshot(addrs).1
+}
+
+/// The version belongs to the exact classification under the same lock.
+pub(super) fn cpu_only_snapshot(addrs: impl IntoIterator<Item = u64>) -> (u64, Vec<bool>) {
+    let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    (kept.revision, cpu_only_in(kept.pieces(), addrs))
 }
 
 // Mapping starts normally arrive in order. Advance through adjacent pieces once. Seek again
@@ -289,6 +333,7 @@ pub fn record(addr: u64, len: u64, kind: Kind, said: Said) {
     if len != 0 && on() {
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
         kept.record(addr, len, kind, said);
+        REVISION.store(kept.revision, Ordering::Release);
     }
 }
 
@@ -376,6 +421,24 @@ mod tests {
             kept.record(start, len, Kind::Cached, said);
             assert!(!kept.dirty);
         }
+    }
+
+    #[test]
+    fn protection_history_covers_replacements_and_refuses_missing_updates() {
+        let mut kept = Kept::new();
+        let cpu = Said::Protect(4);
+        kept.record(10, 60, Kind::Cached, cpu);
+        kept.record(10, 5, Kind::Cached, cpu);
+        kept.record(10, 5, Kind::Cached, cpu);
+        assert_eq!(kept.revision, 2);
+        assert_eq!(kept.changes(1).unwrap(), [(10, 70)]);
+        assert!(kept.changes(3).is_none());
+        for n in 0..HISTORY {
+            kept.record(100 + n as u64, 1, Kind::Cached, cpu);
+        }
+        assert_eq!(kept.changes(2).unwrap().len(), HISTORY);
+        assert!(kept.changes(1).is_none());
+        assert!(kept.changes(kept.revision).unwrap().is_empty());
     }
 
     #[test]
