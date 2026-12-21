@@ -86,7 +86,7 @@ pub fn decode(src: &[u8], size_hint: usize) -> R<Vec<u8>> {
 fn lzma2(src: &[u8], out: &mut Vec<u8>) -> R<usize> {
     let mut at = 0;
     let mut lzma: Option<Lzma> = None;
-    let base = out.len();
+    let mut base = out.len();
     loop {
         let control = *src.get(at).ok_or(XzError("truncated chunk"))?;
         at += 1;
@@ -94,6 +94,11 @@ fn lzma2(src: &[u8], out: &mut Vec<u8>) -> R<usize> {
             return Ok(at);
         }
         let be16 = |at: usize| -> R<usize> { Ok(((*src.get(at).ok_or(XzError("truncated chunk"))? as usize) << 8) | *src.get(at + 1).ok_or(XzError("truncated chunk"))? as usize) };
+        // The dictionary can restart inside a block. Both the first literal's
+        // context and the match distance bound are relative to the new start.
+        if control == 1 || control >= 0xe0 {
+            base = out.len();
+        }
         if control < 0x80 {
             if control > 2 {
                 return Err(XzError("bad chunk"));
@@ -374,15 +379,7 @@ impl Lzma {
             if out.len() + len > end {
                 return Err(XzError("match past the chunk"));
             }
-            let from = out.len() - dist;
-            if dist >= len {
-                out.extend_from_within(from..from + len);
-            } else {
-                for i in 0..len {
-                    let b = out[from + i];
-                    out.push(b);
-                }
-            }
+            copy_match(out, dist, len);
         }
         rc.normalize();
         if rc.at > src.len() {
@@ -391,5 +388,59 @@ impl Lzma {
         self.state = state;
         self.reps = [rep0, rep1, rep2, rep3];
         Ok(())
+    }
+}
+
+/// The caller checked the dictionary and the remaining chunk length. For overlapping
+/// copies, every completed copy extends the pattern available at its original start.
+#[inline]
+fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
+    let from = out.len() - dist;
+    if dist >= len {
+        out.extend_from_within(from..from + len);
+    } else if dist == 1 {
+        out.resize(out.len() + len, out[from]);
+    } else {
+        let mut left = len;
+        while left != 0 {
+            let n = left.min(out.len() - from);
+            out.extend_from_within(from..from + n);
+            left -= n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dictionary_reset_forgets_the_previous_literal_context() {
+        // An uncompressed byte followed by a new dictionary. The second
+        // chunk is Python FORMAT_RAW LZMA2 of the repeated text below.
+        let src = [
+            0x01, 0x00, 0x00, 0xf0, 0xe0, 0x01, 0x3f, 0x00, 0x10, 0x5d, 0x00, 0x30, 0x98, 0x88,
+            0x90, 0x7c, 0x14, 0xe6, 0x72, 0x39, 0x7f, 0x67, 0x75, 0x56, 0xeb, 0xf8, 0x00, 0x00,
+        ];
+        let mut out = vec![5];
+        assert_eq!(lzma2(&src, &mut out), Ok(src.len()));
+        assert_eq!(out[..2], [5, 0xf0]);
+        assert_eq!(out[2..], b"abc\0xyz\0".repeat(40));
+    }
+
+    #[test]
+    fn repeated_matches_agree_with_bytewise_expansion() {
+        let history: Vec<u8> = (0..320).map(|x| (x * 17 + x / 7) as u8).collect();
+        for len in 2..=273 {
+            for dist in 1..=history.len() {
+                let mut expected = history.clone();
+                let mut actual = history.clone();
+                for _ in 0..len {
+                    expected.push(expected[expected.len() - dist]);
+                }
+                copy_match(&mut actual, dist, len);
+                assert_eq!(actual, expected, "length {len}, distance {dist}");
+            }
+        }
     }
 }
