@@ -53,7 +53,27 @@ impl Access {
     }
 }
 
+#[inline]
 pub(super) fn conflicts(prior: &[Access], next: &[Access]) -> bool {
+    // A wave can name an entire pool. Compare read-only spans only with
+    // writers, but keep the immediate conflict and small-list paths cheap.
+    if prior.len() >= 8 && next.len() >= 8 {
+        if prior[0].conflicts(next[0]) {
+            return true;
+        }
+        let reads_against = |reads: &[Access], other: &[Access]| {
+            other
+                .iter()
+                .any(|w| w.writes && reads.iter().any(|r| r.conflicts(*w)))
+        };
+        if !prior.iter().any(|p| p.writes) {
+            return reads_against(prior, next);
+        }
+        // Don't scan a long next list up front for a short prior wave.
+        if next.len() <= prior.len() && !next.iter().any(|n| n.writes) {
+            return reads_against(next, prior);
+        }
+    }
     next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
 }
 
@@ -107,6 +127,118 @@ mod tests {
             end,
             writes,
             pool_pairs,
+        }
+    }
+
+    fn all_pairs(prior: &[Access], next: &[Access]) -> bool {
+        next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
+    }
+
+    #[test]
+    fn long_reads_find_first_and_last_writers_in_either_list() {
+        let read = span(100, 200, false, true);
+        let reads = [read; 80];
+        let mut mixed = reads;
+        assert!(!conflicts(&reads, &mixed));
+        for at in [0, 1, 79] {
+            for (start, end, hit) in [(0, 100, false), (200, 201, false), (199, 201, true)] {
+                mixed[at] = span(start, end, true, false);
+                assert_eq!(conflicts(&reads, &mixed), hit);
+                assert_eq!(conflicts(&mixed, &reads), hit);
+                assert_eq!(conflicts(&mixed[..8], &reads), hit && at < 8);
+            }
+            mixed[at] = read;
+        }
+        mixed[0].writes = true;
+        assert!(conflicts(&mixed, &mixed));
+    }
+
+    #[test]
+    fn read_filter_matches_all_pairs_across_wave_sizes() {
+        let mut seed = 0x1048_b41cu32;
+        let mut rand = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            u64::from(seed >> 8)
+        };
+        let mut wave = |read_only: bool, base: u64| {
+            let len = [0, 1, 7, 8, 9, 32, 80, 160][rand() as usize % 8];
+            (0..len)
+                .map(|_| {
+                    let start = base + rand() % 4096;
+                    let end = start.saturating_add(rand() % 48);
+                    span(start, end, !read_only && rand() % 8 == 0, rand() % 2 == 0)
+                })
+                .collect::<Vec<_>>()
+        };
+        for case in 0..4096 {
+            let base = if case & 4 == 0 { 0 } else { u64::MAX - 4095 };
+            let a = wave(case & 1 != 0, base);
+            let b = wave(case & 2 != 0, if case & 8 == 0 { base } else { 8192 });
+            let expected = all_pairs(&a, &b);
+            assert_eq!(conflicts(&a, &b), expected, "case {case}");
+            assert_eq!(conflicts(&b, &a), expected, "reversed case {case}");
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU time of synthetic span comparisons, without Metal"]
+    fn measure_read_filter() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn time(
+            a: &[Access],
+            b: &[Access],
+            iterations: usize,
+            check: impl Fn(&[Access], &[Access]) -> bool,
+        ) -> f64 {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                black_box(check(black_box(a), black_box(b)));
+            }
+            start.elapsed().as_nanos() as f64 / iterations as f64
+        }
+
+        for (m, n) in [(2, 4), (8, 8), (80, 80), (640, 80)] {
+            for case in ["reads", "waw", "late", "sparse", "mixed"] {
+                let list = |len: usize, right: bool| {
+                    (0..len)
+                        .map(|i| {
+                            let disjoint = right && matches!(case, "sparse" | "mixed");
+                            let start = i as u64 * 128 + if disjoint { 1_000_000 } else { 0 };
+                            let writes = match case {
+                                "waw" => true,
+                                "late" => right && i + 1 == len,
+                                "sparse" => right && i % 16 == 0,
+                                "mixed" => i % 3 == 2,
+                                _ => false,
+                            };
+                            span(start, start + 80, writes, true)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let (a, b) = (list(m, false), list(n, true));
+                assert_eq!(conflicts(&a, &b), all_pairs(&a, &b));
+                let ns = time(&a, &b, 400, all_pairs);
+                let count = ((750_000.0 / ns) as usize).clamp(64, 300_000);
+                let mut times = [[0.0; 11]; 2];
+                for i in 0..11 {
+                    for which in [i % 2, 1 - i % 2] {
+                        times[which][i] = if which == 0 {
+                            time(&a, &b, count, all_pairs)
+                        } else {
+                            time(&a, &b, count, conflicts)
+                        };
+                    }
+                }
+                for row in &mut times {
+                    row.sort_by(f64::total_cmp);
+                }
+                println!(
+                    "{m}x{n} {case} all={:.1}ns filtered={:.1}ns",
+                    times[0][5], times[1][5]
+                );
+            }
         }
     }
 
