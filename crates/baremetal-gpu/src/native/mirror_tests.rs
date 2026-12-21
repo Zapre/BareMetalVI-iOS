@@ -5128,7 +5128,7 @@ fn idle_pair_membership_tracks_runs_appends_and_slot_reuse() {
     let key = |pool| Pairs::region_key(pool, pool * 0x10_0000, PAGE, 0, PAGE);
     let keys = || h.contract.borrow().pairs.keys.clone();
     let pair = |pool| h.contract.borrow_mut().pairs.pair(key(pool));
-    let tick = |frame| h.free_idle_pairs_at(frame);
+    let tick = |frame| h.free_idle_pairs_at(|| frame);
 
     h.backend.work.set(Some((7, 6)));
     assert_eq!(pair(1), Some(1));

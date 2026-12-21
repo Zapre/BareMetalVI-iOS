@@ -5223,10 +5223,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ///
     /// Where a view is over a run of pages, the same for the pairs of runs that are gone.
     fn free_idle_pairs(&self) {
-        self.free_idle_pairs_at(crate::frame::current());
+        self.free_idle_pairs_at(crate::frame::current);
     }
 
-    fn free_idle_pairs_at(&self, frame: u64) {
+    fn free_idle_pairs_at(&self, frame: impl FnOnce() -> u64) {
         let by_use = self.live.as_ref().filter(|l| l.uses());
         if by_use.is_none() && self.regions.is_none() {
             return;
@@ -5243,7 +5243,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let done = |m| self.backend.work_done(m);
             let free = if stamp.is_some() && self.idled_runs.get() == stamp {
                 drop(runs);
-                self.idling.borrow_mut().poll(frame, mark, done)
+                self.idling.borrow_mut().poll(frame(), mark, done)
             } else {
                 let views = by_use.filter(|_| runs.is_none()).map(|live| live.views());
                 let shown = |pool: usize, c: u64| {
@@ -5259,7 +5259,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }).copied().collect();
                 drop(runs);
                 self.idled_runs.set(stamp);
-                self.idling.borrow_mut().step(&gone, frame, mark, done)
+                self.idling.borrow_mut().step(&gone, frame(), mark, done)
             };
             if free.is_empty() { return; }
             (c.pairs.release_keys(&free), c.heap.clone())
