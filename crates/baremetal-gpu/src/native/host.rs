@@ -164,11 +164,12 @@ struct PoolHits<Buf> {
     /// Each with the signature of its mapping ([`super::memory::PoolTable::signature`]), which
     /// is that of every view the mapping holds; `None` if not asked for.
     hits: [Option<PoolWay<Buf>>; POOL_WAYS],
+    pages: super::pool_hit::Index,
 }
 const POOL_WAYS: usize = 4;
 impl<Buf> Default for PoolHits<Buf> {
     fn default() -> Self {
-        Self { generation: u64::MAX, hits: Default::default() }
+        Self { generation: u64::MAX, hits: Default::default(), pages: Default::default() }
     }
 }
 type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
@@ -1549,7 +1550,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let of_mapping = self.pool_mapping_signature(&m, generation);
         let mut last = self.last_pool.borrow_mut();
         if last.generation != generation {
-            *last = PoolHits { generation, hits: Default::default() };
+            last.generation = generation;
+            last.hits = Default::default();
+        }
+        if self.dense_entries && self.regions.is_some() && self.pool_map_signature == mirror_cache::PrepMode::On {
+            last.pages.put(generation, addr, m);
         }
         last.hits[..ways].rotate_right(1);
         last.hits[0] = Some((m, buf.clone(), of_mapping, self.backend.buffer_range(&buf)));
@@ -5541,8 +5546,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[allow(clippy::too_many_arguments)]
     fn run_for(&self, regions: &RefCell<super::regions::Regions>, id: usize, base: usize, len: u64, at: u64, size: u64, root: bool) -> (u64, u64) {
         if let Some(run) = regions.borrow().held(id, at, size) {
-            self.runs_idle.borrow_mut().asked(id, at, crate::frame::current());
-            super::pool_trace_sink::ask(id, at, size, root);
+            self.note_held_run(id, at, size, root);
             return run;
         }
         let frame = crate::frame::current();
@@ -5554,6 +5558,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.runs_idle.borrow_mut().asked(id, at, frame);
         super::pool_trace_sink::ask(id, at, size, root);
         run
+    }
+
+    #[inline]
+    fn note_held_run(&self, id: usize, at: u64, size: u64, root: bool) {
+        self.runs_idle.borrow_mut().asked(id, at, crate::frame::current());
+        super::pool_trace_sink::ask(id, at, size, root);
     }
 
     /// [`Self::memory_table`] where a view is over a run of pages: the table of the runs

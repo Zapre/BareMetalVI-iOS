@@ -16,6 +16,40 @@
 //! does not say a buffer's range, only where the pool is one buffer. Plain data, so a test on any
 //! host replays it.
 
+use super::addr::{Mapping, PAGE};
+
+/// Second chance after the four most recent buffers. These are mappings only.
+/// In particular this cannot pin a buffer after a run is retired. Generation is
+/// per slot so one changed mapping need not clear the array in every heap scan.
+#[derive(Default)]
+pub(super) struct Index {
+    pages: Box<[Option<(u64, Mapping)>]>,
+}
+
+impl Index {
+    const SLOTS: usize = 128;
+
+    #[inline]
+    fn slot(addr: u64) -> usize {
+        let page = (addr / PAGE) as usize;
+        (page ^ (page >> 8) ^ (page >> 16)) & (Self::SLOTS - 1)
+    }
+
+    #[inline]
+    pub(super) fn put(&mut self, generation: u64, addr: u64, mapping: Mapping) {
+        if self.pages.is_empty() {
+            self.pages = vec![None; Self::SLOTS].into_boxed_slice();
+        }
+        self.pages[Self::slot(addr)] = Some((generation, mapping));
+    }
+
+    #[inline]
+    pub(super) fn get(&self, generation: u64, addr: u64, end: u64) -> Option<Mapping> {
+        let &(stamp, m) = self.pages.get(Self::slot(addr))?.as_ref()?;
+        (stamp == generation && m.at <= addr && addr < end && end <= m.at.saturating_add(m.len)).then_some(m)
+    }
+}
+
 /// Whether a buffer that shows `held` (`(first byte, length)` in the host's address space; `None`:
 /// the backend does not say) may show the `len` bytes at `ptr`; `one_buffer`: the pool the mapping
 /// lies in is shown through one buffer, which then holds every view of it.

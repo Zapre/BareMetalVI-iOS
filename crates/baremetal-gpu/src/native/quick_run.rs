@@ -163,6 +163,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } => {
                     let Some(buffer) =
                         self.quick_buffer(record, addr, size, &pool, cache.as_deref())
+                            .or_else(|| self.quick_page(addr, size, &mut pool, true))
                     else {
                         // Let the ordered path drain releases or resolve a new pool or span
                         // once these borrows have been dropped.
@@ -332,6 +333,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
         })
     }
 
+    /// A miss in the four recent buffers need not end the batch. Reuse only a
+    /// mapping. Ask the live run list for the exact buffer the ordered path would
+    /// select now. A retired or split run, an unallocated window, a spanning view
+    /// or a signature at a mapping edge still takes the ordered path.
+    fn quick_page(
+        &self,
+        addr: u64,
+        size: u32,
+        pool: &mut PoolHits<B::Buffer>,
+        apply: bool,
+    ) -> Option<Buffer<B::Buffer>> {
+        let regions = self.regions.as_ref()?;
+        if !self.dense_entries || self.entry_mode.get() != EntryMode::Off
+            || self.quick_buffer_cleanup == PrepMode::Verify
+            || self.pool_map_signature != PrepMode::On || size == 0
+        {
+            return None;
+        }
+        let generation = self.memory.generation();
+        if generation != self.release_generation.get() || pool.generation != generation {
+            return None;
+        }
+        let size = u64::from(size);
+        let m = pool.pages.get(generation, addr, addr.checked_add(size)?)?;
+        let sig = if self.follow_pool_views {
+            let (base, end) = Self::alias_range(addr, size)?;
+            if m.at > base || end > m.at.saturating_add(m.len) {
+                return None;
+            }
+            Some(PoolTable::single_mapping_signature(&m))
+        } else {
+            None
+        };
+        let off = m.offset.checked_add(addr - m.at)?;
+        if off.checked_add(size)? > m.pool_len {
+            return None;
+        }
+        let (from, bytes) = regions.borrow().held(m.pool, off, size)?;
+        if bytes > self.longest as u64 {
+            return None;
+        }
+        let buf = self.windows.borrow().get(&(m.pool, from as usize, bytes as usize))?.clone();
+        let ptr = m.base.checked_add(off as usize)?;
+        let held = self.backend.buffer_range(&buf);
+        if !crate::native::pool_hit::holds(held, false, ptr, size as usize) {
+            return None;
+        }
+        if apply {
+            // Same bookkeeping as run_for's held case and resolve_pool_followed.
+            // Prediction must leave the real resolution untouched.
+            self.note_held_run(m.pool, off, size, false);
+            pool.hits.rotate_right(1);
+            pool.hits[0] = Some((m, buf.clone(), sig, held));
+        }
+        Some(Buffer { buf, ptr: ptr as *const u8, sig, words: None, pool_way: Some(0) })
+    }
+
     fn count_quick_resolution(&self, ticket_hit: bool) {
         if ticket_hit {
             self.entry_hits.set(self.entry_hits.get() + 1);
@@ -414,13 +472,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } => {
                 let cache =
                     (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
-                let b = self.quick_buffer(
-                    record,
-                    addr,
-                    size,
-                    &self.last_pool.borrow(),
-                    cache.as_deref(),
-                )?;
+                let mut pool = self.last_pool.borrow_mut();
+                let b = self.quick_buffer(record, addr, size, &pool, cache.as_deref())
+                    .or_else(|| self.quick_page(addr, size, &mut pool, false))?;
                 let words = b
                     .words
                     .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
@@ -506,6 +560,72 @@ mod tests {
     /// reader gave it to every view of the mapping, with a GPU address outside it for the others
     /// (builds up to 202612170033); it takes it only for a view the buffer holds, and leaves the rest
     /// to the ordered resolver, whose buffer it then finds as another way of the list.
+    #[test]
+    fn the_page_index_rechecks_live_runs_without_pinning_a_buffer() {
+        const BASE: usize = 0x7000_0000;
+        const PAGE: usize = 65536;
+        let mut h = NativeHost::new(Recording::default());
+        h.window = PAGE;
+        h.entry_mode.set(EntryMode::Off);
+        h.dense_entries = true;
+        h.quick_buffer_cleanup = PrepMode::On;
+        h.pool_map_signature = PrepMode::On;
+        h.follow_pool_views = true;
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 16 * PAGE, memory_entry: None };
+        let mut regions = crate::native::regions::Regions::new(0, RUN_IDLE);
+        regions.cover(pool.id, pool.len as u64, PAGE as u64, &|_| true);
+        h.regions = Some(RefCell::new(regions));
+        for i in 0..8 {
+            h.memory.mapped(BASE + 2 * i * PAGE, PAGE, &pool, i * PAGE);
+        }
+        h.forget_released();
+        let at = BASE as u64 + 32;
+        let (first, ptr, sig) = h.resolve_pool_followed(at, 32).unwrap().unwrap();
+        for i in 1..8 {
+            h.resolve_pool_cached(at + (2 * i * PAGE) as u64, 32).unwrap().unwrap();
+        }
+        // The first mapping is out of the recent list. Prediction is read-only.
+        let recent = || h.quick_buffer([0; 12], at, 32, &h.last_pool.borrow(), None);
+        let page = |addr, size, apply| h.quick_page(addr, size, &mut h.last_pool.borrow_mut(), apply);
+        assert!(recent().is_none());
+        let predicted = page(at, 32, false).expect("the index finds the live window");
+        assert_eq!((predicted.ptr, predicted.sig), (ptr, sig));
+        assert!(Rc::ptr_eq(&predicted.buf, &first));
+        drop(predicted);
+        assert!(recent().is_none());
+        assert!(page(at, PAGE as u32, false).is_none(), "crosses the gap");
+        assert!(page(at, 0, false).is_none());
+        assert!(page(u64::MAX - 8, 32, false).is_none());
+        // Neither a missing window nor a retired run may be reused. The mapping did not change.
+        let key = (pool.id, 0, PAGE);
+        let old = h.windows.borrow_mut().remove(&key).unwrap();
+        assert!(page(at, 32, true).is_none());
+        let weak = Rc::downgrade(&old);
+        drop((old, first));
+        assert!(weak.upgrade().is_none(), "the index has no buffer owners");
+        let (replacement, _) = h.resolve_pool_cached(at, 32).unwrap().unwrap();
+        for i in 1..8 {
+            h.resolve_pool_cached(at + (2 * i * PAGE) as u64, 32).unwrap().unwrap();
+        }
+        let found = page(at, 32, true).unwrap();
+        assert!(Rc::ptr_eq(&found.buf, &replacement));
+        assert!(Rc::ptr_eq(&recent().unwrap().buf, &replacement));
+        h.regions.as_ref().unwrap().borrow_mut().collect(pool.id, &|_| false, RUN_IDLE + 1);
+        assert!(page(at, 32, true).is_none(), "no current run");
+        h.regions.as_ref().unwrap().borrow_mut().cover(pool.id, pool.len as u64, PAGE as u64, &|_| true);
+        assert!(page(at, 32, false).is_some());
+        h.memory.mapped(BASE, PAGE, &pool, 8 * PAGE);
+        assert!(page(at, 32, false).is_none(), "new generation");
+        h.forget_released();
+        h.resolve_pool_cached(at + (2 * PAGE) as u64, 32).unwrap().unwrap();
+        assert!(page(at, 32, false).is_none(), "old page in a new generation");
+        let (_, moved) = h.resolve_pool_cached(at, 32).unwrap().unwrap();
+        assert_eq!(moved as usize, pool.base + 8 * PAGE + 32);
+        h.memory.pool_released(&pool);
+        h.forget_released();
+        assert!(page(at, 32, false).is_none());
+    }
+
     #[test]
     fn the_quick_reader_takes_a_remembered_buffer_only_for_a_view_it_holds() {
         const MIB: usize = 1 << 20;
