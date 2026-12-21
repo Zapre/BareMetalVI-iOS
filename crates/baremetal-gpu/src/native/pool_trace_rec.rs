@@ -303,6 +303,7 @@ mod tests {
             texture,
             changed: &|_| Some(Vec::new()),
             pool_ranges: &|_, _| Vec::new(),
+            over: &|_, _| Vec::new(),
             wired_over: false,
         }
     }

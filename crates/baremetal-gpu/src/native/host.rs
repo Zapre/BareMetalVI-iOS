@@ -5458,6 +5458,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 texture: &texture,
                 changed: &|since| self.memory.changed_since(since),
                 pool_ranges: &|at, n| self.memory.pool_ranges(at, n),
+                over: &|start, end| self.memory.mappings_over(start as usize, end as usize),
                 wired_over: super::textures::shrink::wired_past_ceiling(),
             };
             let opts = super::follow::FollowOpts {

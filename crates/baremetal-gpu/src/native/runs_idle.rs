@@ -41,7 +41,7 @@
 //! mirrored again (`gone_runs`).
 
 use super::regions::{PAGE, bit};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// A page not shown at the last look ([`Pool::first`]).
 const NEVER: u64 = u64::MAX;
@@ -204,6 +204,8 @@ struct Counts {
     pages: u64,
     /// Follows with no grace for pages shown anew or remapped ([`RunsIdle::wired`]).
     graceless: u64,
+    /// Changed title ranges found remapped as they were ([`RunsIdle::remaps_keep_age`]).
+    same: u64,
 }
 
 /// Pages a sweep must find marked for the frames after it to count ([`Clock::Drawn`]): a loading
@@ -259,6 +261,16 @@ pub(crate) struct RunsIdle {
     /// the frames' lookups marked under 140 MiB), which the GPU wires, and the phone paged.
     graceless: bool,
     pressed: bool,
+    /// `BAREMETAL_POOL_RUNS_IDLE=<frames>,same`: a changed title range whose mappings are as they
+    /// were at the follow before (`seen`, by address: length, pool, offset) keeps its pages' age.
+    /// The title unmaps and maps its GPU memory again just as it was, frame after frame: each time,
+    /// every page under it started its grace again and never went (launch 1797696052: 4.4 GB of
+    /// runs while lookups marked 51 MiB; 0237 with `,wired`: 3.1 GB let go and made again each
+    /// frame, until the kernel stopped taking command buffers).
+    same_keeps: bool,
+    seen: BTreeMap<usize, (usize, usize, usize)>,
+    /// Ranges found remapped as they were since the start (the line's count is since the last line).
+    same_total: u64,
 }
 
 /// Whether pages of one pool may be shown, for [`super::regions::Regions::collect`] and `cover`.
@@ -324,7 +336,41 @@ impl RunsIdle {
             counts: Counts::default(),
             graceless: false,
             pressed: false,
+            same_keeps: false,
+            seen: BTreeMap::new(),
+            same_total: 0,
         }
+    }
+
+    /// Title ranges found remapped as they were so far ([`Self::remaps_keep_age`]).
+    pub fn remaps_kept(&self) -> u64 {
+        self.same_total
+    }
+
+    /// [`Self::same_keeps`], as `BAREMETAL_POOL_RUNS_IDLE`'s `,same` asks.
+    pub fn remaps_keep_age(mut self, on: bool) -> RunsIdle {
+        self.same_keeps = on;
+        self
+    }
+
+    /// Whether the mappings over title range `[start, end)` are now (`now`, whole mappings in
+    /// address order) as they were at the follow before, and what was seen there becomes `now`.
+    fn remapped_as_it_was(&mut self, start: usize, end: usize, now: &[(usize, usize, usize, usize)]) -> bool {
+        let before = self.seen.range(..start).next_back().filter(|&(&at, &(len, _, _))| at + len > start).map(|(&at, _)| at);
+        let was: Vec<(usize, usize, usize, usize)> = before
+            .into_iter()
+            .chain(self.seen.range(start..end).map(|(&at, _)| at))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|at| {
+                let (len, pool, offset) = self.seen.remove(&at).expect("listed");
+                (at, len, pool, offset)
+            })
+            .collect();
+        for &(at, len, pool, offset) in now {
+            self.seen.insert(at, (len, pool, offset));
+        }
+        !now.is_empty() && was == now
     }
 
     /// [`Self::graceless`], as `BAREMETAL_POOL_RUNS_IDLE`'s `,wired` asks.
@@ -361,6 +407,7 @@ impl RunsIdle {
         use baremetal_core::switches::{POOL_RUNS_CUT_AT_WORLD, POOL_RUNS_IDLE_BURST, POOL_RUNS_IDLE_LOADING};
         RunsIdle::with(frames.filter(|_| pages), POOL_RUNS_IDLE_LOADING.on(), POOL_RUNS_CUT_AT_WORLD.on(), POOL_RUNS_IDLE_BURST.on())
             .graceless_when_wired(baremetal_core::pool_runs::graceless_when_wired())
+            .remaps_keep_age(baremetal_core::pool_runs::remaps_keep_age())
     }
 
     /// A policy of `frames` (`None`: off) as the switches would make it, for the host and for a
@@ -446,6 +493,7 @@ impl RunsIdle {
         frame: u64,
         changed: &dyn Fn(u64) -> Option<Vec<(usize, usize)>>,
         pages: &dyn Fn(u64, u64) -> Vec<(usize, u64, u64)>,
+        over: &dyn Fn(u64, u64) -> Vec<(usize, usize, usize, usize)>,
     ) {
         if !self.on() {
             return;
@@ -462,9 +510,17 @@ impl RunsIdle {
             for p in self.pools.values_mut() {
                 p.regrace(0, p.len, frame);
             }
+            // What the mappings were is not known past the log: every range is seen anew.
+            self.seen.clear();
             return;
         };
         for (start, end) in ranges {
+            // Remapped just as it was: the pages' age, and what the GPU wrote there, stay.
+            if self.same_keeps && self.remapped_as_it_was(start, end, &over(start as u64, end as u64)) {
+                self.counts.same += 1;
+                self.same_total += 1;
+                continue;
+            }
             for (pool, offset, n) in pages(start as u64, (end - start) as u64) {
                 if let Some(p) = self.pools.get_mut(&pool) {
                     p.regrace(offset, n, frame);
@@ -710,6 +766,7 @@ impl RunsIdle {
 fn line(c: &Counts, frames: u64) -> String {
     let mib = |b: u64| b >> 20;
     let graceless = if c.graceless > 0 { format!("; {} follows with no grace (wired past its ceiling)", c.graceless) } else { String::new() };
+    let graceless = if c.same > 0 { format!("{graceless}; {} ranges remapped as they were kept their age", c.same) } else { graceless };
     format!(
         "pool runs idle {frames} frames: let go {} runs ({} MiB), made again {} runs ({} MiB) for {} pages marked with no run{graceless}, since the last line (BAREMETAL_POOL_RUNS_IDLE)",
         c.dropped,
@@ -878,8 +935,8 @@ mod tests {
         assert!(keeps(&idle, late, 3), "written: never idle");
         assert!(!keeps(&idle, late, 2), "only read: idle");
         // A mapping change over page 3: the title's page again, its grace starts anew.
-        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
-        idle.mapped_since(2, late, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &|_, _| vec![(7, 3 * PAGE, PAGE)]);
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new(), &|_, _| Vec::new());
+        idle.mapped_since(2, late, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &|_, _| vec![(7, 3 * PAGE, PAGE)], &|_, _| Vec::new());
         assert_eq!(idle.written_pages(), 0);
         assert!(keeps(&idle, late + frames, 3));
         assert!(!keeps(&idle, late + frames + 1, 3));
@@ -894,12 +951,12 @@ mod tests {
         let frames = u64::from(FRAMES);
         let late = 10_000;
         let remap = |idle: &mut RunsIdle, generation: u64, frame: u64, page: u64| {
-            idle.mapped_since(generation, frame, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &move |_, _| vec![(7, page * PAGE, PAGE)]);
+            idle.mapped_since(generation, frame, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &move |_, _| vec![(7, page * PAGE, PAGE)], &|_, _| Vec::new());
         };
         for (graceless, over, kept) in [(true, true, false), (true, false, true), (false, true, true)] {
             let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(graceless);
             looked(&mut idle, 50, 0xff, &|p| p < 8);
-            idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+            idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new(), &|_, _| Vec::new());
             idle.wired(over);
             remap(&mut idle, 2, late, 3);
             assert_eq!(keeps(&idle, late + 1, 3), kept, "graceless {graceless}, over {over}");
@@ -908,7 +965,7 @@ mod tests {
         // A mark after the remap keeps it as any mark does.
         let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
         looked(&mut idle, 50, 0xff, &|p| p < 8);
-        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new(), &|_, _| Vec::new());
         idle.wired(true);
         remap(&mut idle, 2, late, 3);
         idle.marked(7, 3 * PAGE, false, late + 2);
@@ -916,7 +973,7 @@ mod tests {
         // Written by the GPU before: kept until the next remap, which then takes the bit with it.
         let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
         looked(&mut idle, 50, 0xff, &|p| p < 8);
-        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new(), &|_, _| Vec::new());
         assert!(idle.wrote(7, 5 * PAGE));
         idle.wired(true);
         remap(&mut idle, 2, late, 4);
@@ -929,10 +986,10 @@ mod tests {
     fn grace_given_before_the_pressure_goes_when_it_comes() {
         let mut idle = RunsIdle::new(Some(FRAMES)).graceless_when_wired(true);
         looked(&mut idle, 50, 0xff, &|p| p < 8);
-        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new());
+        idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new(), &|_, _| Vec::new());
         let late = 10_000;
         idle.wired(false);
-        idle.mapped_since(2, late, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &|_, _| vec![(7, 3 * PAGE, 2 * PAGE)]);
+        idle.mapped_since(2, late, &|_| Some(vec![(0x7000_0000, 0x7001_0000)]), &|_, _| vec![(7, 3 * PAGE, 2 * PAGE)], &|_, _| Vec::new());
         idle.marked(7, 4 * PAGE, false, late + 1);
         let follow = |idle: &mut RunsIdle, frame: u64, over: bool| {
             idle.wired(over);
@@ -960,6 +1017,29 @@ mod tests {
         calm.wired(false);
         calm.begin(late, 0, &[POOL]);
         assert!(calm.pool(POOL, &[0xff], None, &|p| p < 8, late).keeps(6), "shown anew: its grace");
+    }
+
+    /// `,same`: a range remapped just as it was keeps its pages' age; remapped otherwise, or
+    /// without the setting, its grace starts again.
+    #[test]
+    fn a_range_remapped_as_it_was_keeps_its_age() {
+        let frames = u64::from(FRAMES);
+        let range = (0x7000_0000usize, 0x7001_0000usize);
+        let page3 = |offset: u64| vec![(0x7000_0000usize, 0x1_0000usize, 7usize, offset as usize)];
+        let (first, late, later) = (200, 10_000, 20_000);
+        for on in [true, false] {
+            let mut idle = RunsIdle::new(Some(FRAMES)).remaps_keep_age(on);
+            looked(&mut idle, 50, 0xff, &|p| p < 8);
+            idle.mapped_since(1, 100, &|_| Some(Vec::new()), &|_, _| Vec::new(), &|_, _| Vec::new());
+            idle.mapped_since(2, first, &|_| Some(vec![range]), &|_, _| vec![(7, 3 * PAGE, PAGE)], &|_, _| page3(3 * PAGE));
+            assert!(keeps(&idle, first + frames, 3), "first seen: its grace");
+            idle.mapped_since(3, late, &|_| Some(vec![range]), &|_, _| vec![(7, 3 * PAGE, PAGE)], &|_, _| page3(3 * PAGE));
+            assert_eq!(keeps(&idle, late + 1, 3), !on, "remapped as it was (setting {on})");
+            assert_eq!(idle.counts.same, u64::from(on));
+            // Another pool page under the range: a change, so a grace.
+            idle.mapped_since(4, later, &|_| Some(vec![range]), &|_, _| vec![(7, 4 * PAGE, PAGE)], &|_, _| page3(4 * PAGE));
+            assert!(keeps(&idle, later + 1, 4), "remapped otherwise (setting {on})");
+        }
     }
 
     /// Off (and measure), every page is kept, nothing is noted and the stamp stays.
@@ -1079,7 +1159,8 @@ mod tests {
                 back: 2,
                 back_bytes: 3 * PAGE,
                 pages: 2,
-                graceless: 0
+                graceless: 0,
+                same: 0
             }
         );
         idle.swept(late + 10);
@@ -1108,13 +1189,13 @@ mod tests {
             vec![(7, 3 * PAGE, n), (9, 0, n)]
         };
         let never = |_: u64| -> Option<Vec<(usize, usize)>> { panic!("not asked") };
-        idle.mapped_since(10, 50, &never, &pages);
-        idle.mapped_since(10, 60, &never, &pages);
-        idle.mapped_since(12, 150, &changed, &pages);
+        idle.mapped_since(10, 50, &never, &pages, &|_, _| Vec::new());
+        idle.mapped_since(10, 60, &never, &pages, &|_, _| Vec::new());
+        idle.mapped_since(12, 150, &changed, &pages, &|_, _| Vec::new());
         assert!(keeps(&idle, 250, 3) && keeps(&idle, 250, 4) && !keeps(&idle, 251, 4));
         assert!(!keeps(&idle, frames + 1, 5), "not under the range");
         // The log no longer reaches back: every page.
-        idle.mapped_since(14, 300, &|_| None, &pages);
+        idle.mapped_since(14, 300, &|_| None, &pages, &|_, _| Vec::new());
         assert!(keeps(&idle, 400, 0) && keeps(&idle, 400, 15) && !keeps(&idle, 401, 15));
     }
 
