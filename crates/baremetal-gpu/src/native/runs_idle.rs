@@ -292,6 +292,11 @@ impl Keeper<'_> {
         (page < p.first.len() as u64).then(|| bit(&p.shown, page))
     }
 
+    /// The complete visibility map for the current pool, before idle filtering.
+    pub fn shown_words(&self, len: u64) -> Option<&[u64]> {
+        self.pages.filter(|p| p.len == len).map(|p| p.shown.as_slice())
+    }
+
     /// Whether page `page` is not idle (always, with the switch off).
     pub fn keeps(&self, page: u64) -> bool {
         self.pages
@@ -808,6 +813,7 @@ mod tests {
         off.begin(1, 0, PAGE, &[POOL]);
         let k = off.pool(POOL, &[1], None, &|_| panic!(), 1);
         assert_eq!(k.shown(0), None);
+        assert_eq!(k.shown_words(POOL.2), None);
         let mut on = RunsIdle::new(Some(FRAMES));
         on.begin(1, 0, PAGE, &[POOL]);
         let k = on.pool(POOL, &[1], None, &|_| true, 1);
@@ -815,6 +821,8 @@ mod tests {
         assert_eq!(k.shown(15), Some(false));
         assert_eq!(k.shown(16), None, "not the padding in the last word");
         assert_eq!(k.shown(u64::MAX), None);
+        assert_eq!(k.shown_words(POOL.2), Some(&[1][..]));
+        assert_eq!(k.shown_words(POOL.2 + 1), None, "another pool size");
     }
 
     /// The runs of [`POOL`] are followed in frame `frame`, the GPU reaching the pages of `reach`, of

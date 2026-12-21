@@ -242,6 +242,16 @@ impl Regions {
     /// Makes runs for the pages of pool `pool` (`len` bytes) that `shown` says the GPU can
     /// reach and no run holds, none longer than `longest` bytes. Returns how many it made.
     pub fn cover(&mut self, pool: usize, len: u64, longest: u64, shown: &dyn Fn(u64) -> bool) -> usize {
+        self.cover_selected(pool, len, longest, None, shown)
+    }
+
+    /// As `cover`, with the visibility bits the idle tracker just computed. A visible
+    /// page still needs the current idle decision before it can get a run.
+    pub(crate) fn cover_visible(&mut self, pool: usize, len: u64, longest: u64, words: &[u64], keep: impl Fn(u64) -> bool) -> usize {
+        self.cover_selected(pool, len, longest, Some(words), keep)
+    }
+
+    fn cover_selected(&mut self, pool: usize, len: u64, longest: u64, words: Option<&[u64]>, keep: impl Fn(u64) -> bool) -> usize {
         let gap = self.gap;
         let longest = longest.clamp(PAGE, LONGEST);
         let p = self.pools.entry(pool).or_default();
@@ -249,29 +259,20 @@ impl Regions {
         p.longest = longest;
         let pages = len.div_ceil(PAGE);
         let mut added: Vec<(u64, u64)> = Vec::new();
-        // The run being gathered: its first page and the page after its last.
-        let mut run: Option<(u64, u64)> = None;
-        let mut close = |run: &mut Option<(u64, u64)>| {
-            if let Some((first, end)) = run.take() {
-                added.push((first * PAGE, (end * PAGE).min(len) - first * PAGE));
-            }
-        };
-        let (mut next, mut page) = (0usize, 0u64);
-        while page < pages {
-            if let Some(&(from, n)) = p.main.get(next) {
-                let (first, end) = (from / PAGE, (from + n).div_ceil(PAGE));
-                if page >= end {
-                    next += 1;
-                    continue;
+        // Each gap is independent. A held run always closes a pending run, even if
+        // no visibility bit is set on the pages it holds.
+        let mut cover_gap = |mut page: u64, stop: u64| {
+            // The run being gathered: its first page and the page after its last.
+            let mut run: Option<(u64, u64)> = None;
+            let mut close = |run: &mut Option<(u64, u64)>| {
+                if let Some((first, end)) = run.take() {
+                    added.push((first * PAGE, (end * PAGE).min(len) - first * PAGE));
                 }
-                if page >= first {
-                    close(&mut run);
-                    page = end;
-                    next += 1;
-                    continue;
+            };
+            let mut consider = |page: u64| {
+                if !keep(page) {
+                    return;
                 }
-            }
-            if shown(page) {
                 match run {
                     Some((first, end)) if page - end <= gap && (page + 1 - first) * PAGE <= longest => run = Some((first, page + 1)),
                     _ => {
@@ -279,10 +280,47 @@ impl Regions {
                         run = Some((page, page + 1));
                     }
                 }
+            };
+            if let Some(words) = words {
+                // Fragmented pools often have just one hidden page between held runs.
+                if page + 1 == stop && !bit(words, page) {
+                    return;
+                }
+                // Mask off both ends of the gap and the final word's padding.
+                while page < stop {
+                    let base = page & !63;
+                    let end = (base + 64).min(stop);
+                    let mut candidates = words[(page / 64) as usize]
+                        & (u64::MAX << (page % 64))
+                        & (u64::MAX >> (base + 64 - end));
+                    while candidates != 0 {
+                        consider(base + u64::from(candidates.trailing_zeros()));
+                        candidates &= candidates - 1;
+                    }
+                    page = end;
+                }
+            } else {
+                while page < stop {
+                    consider(page);
+                    page += 1;
+                }
             }
-            page += 1;
+            close(&mut run);
+        };
+        let mut page = 0;
+        for &(from, n) in &p.main {
+            if page >= pages {
+                break;
+            }
+            let first = (from / PAGE).min(pages);
+            if page < first {
+                cover_gap(page, first);
+            }
+            page = page.max((from + n).div_ceil(PAGE));
         }
-        close(&mut run);
+        if page < pages {
+            cover_gap(page, pages);
+        }
         let made = added.len();
         if made != 0 {
             p.main.extend(added);
@@ -648,6 +686,61 @@ mod tests {
         let c = r.census();
         assert_eq!((c.runs, c.bytes), (4, 11 * PAGE));
         assert_eq!(r.beyond(7, &second), PAGE, "page 3, in the first run's gap");
+    }
+
+    #[test]
+    fn visible_pages_skip_hidden_and_held_bits_without_bridging_existing_runs() {
+        let len = 130 * PAGE + 9;
+        let mut r = Regions::new(128 * PAGE, 600);
+        r.hold(7, len, 64 * PAGE, 2 * PAGE, 1);
+        // Visible at 63, already held at 65, idle at 66, visible at 127 and 130.
+        // The top bit of the last word is padding. The large gap allowance must
+        // never let the two additions cross the existing run.
+        let words = [1 << 63, (1 << 63) | 6, (1 << 63) | 4];
+        let asked = std::cell::RefCell::new(Vec::new());
+        assert_eq!(r.cover_visible(7, len, LONGEST, &words, |page| {
+            asked.borrow_mut().push(page);
+            page != 66
+        }), 2);
+        assert_eq!(asked.take(), [63, 66, 127, 130]);
+        assert_eq!(r.pools[&7].main, [(63 * PAGE, PAGE), (64 * PAGE, 2 * PAGE), (127 * PAGE, 3 * PAGE + 9)]);
+        assert_eq!(r.cover_visible(7, len, LONGEST, &[0; 3], |_| panic!()), 0);
+    }
+
+    #[test]
+    fn bitmap_and_scalar_coverage_agree_across_word_boundaries() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for pages in [0u64, 1, 2, 63, 64, 65, 127, 128, 129, 511] {
+            for _ in 0..32 {
+                let len = (pages * PAGE).saturating_sub(next() % PAGE);
+                let gap = (next() % 10) * PAGE;
+                let mut scalar = Regions::new(gap, 5);
+                let mut masked = Regions::new(gap, 5);
+                for frame in 0..8 {
+                    let longest = (next() % 80) * PAGE;
+                    let words: Vec<_> = (0..pages.div_ceil(64)).map(|_| next()).collect();
+                    let keep = |page: u64| !(page + frame).is_multiple_of(3);
+                    let shown = |page| bit(&words, page) && keep(page);
+                    if len > 0 {
+                        let at = next() % len;
+                        let n = 1 + next() % (5 * PAGE);
+                        assert_eq!(scalar.hold(7, len, at, n, frame), masked.hold(7, len, at, n, frame));
+                    }
+                    assert_eq!(scalar.collect(7, &shown, frame), masked.collect(7, &shown, frame));
+                    let added = scalar.cover(7, len, longest, &shown);
+                    assert_eq!(masked.cover_visible(7, len, longest, &words, keep), added);
+                    assert_eq!(scalar.pools[&7].main, masked.pools[&7].main);
+                    assert_eq!(scalar.census(), masked.census());
+                    assert_eq!(scalar.generation(), masked.generation());
+                }
+            }
+        }
     }
 
     /// A pool's bytes in runs are its own runs' and no other pool's.

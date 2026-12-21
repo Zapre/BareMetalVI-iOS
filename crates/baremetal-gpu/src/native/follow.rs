@@ -123,7 +123,11 @@ fn follow_with<const USE_SHOWN: bool>(idle: &mut RunsIdle, runs: &mut Regions, i
         let own = own - runs.runs_in(pool);
         let longest = if p.paged { regions::LONGEST_PAGED } else { regions::LONGEST };
         let longest = opts.longest_cap.map_or(longest, |cap| longest.min(cap));
-        runs.cover(pool, len, longest, &kept);
+        if USE_SHOWN && let Some(words) = keeper.shown_words(len) {
+            runs.cover_visible(pool, len, longest, words, |page| !drops || keeper.keeps(page));
+        } else {
+            runs.cover(pool, len, longest, &kept);
+        }
         idle.followed(pool, &went[..own], &shown, &|at| runs.find(pool, at));
         gone.extend(went.into_iter().map(|(from, n)| (pool, from as usize, n as usize)));
     }
