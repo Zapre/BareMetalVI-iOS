@@ -1650,13 +1650,23 @@ impl<S: Source> Pack<S> {
             let dst = &mut out[(pos - offset) as usize..][..n];
             match e.codec {
                 RAW => self.src.read_at(e.at + a as u64, dst)?,
+                // A stream rebuilt for a decoded request cannot reproduce its original compressed
+                // bytes. A previous sparse build may already have the exact original range on disk.
+                // Only accept a complete checked local range. Never send this case to a live source.
+                DROPPED | XZ | BLOCK if (e.codec == DROPPED || e.flags & LOSSY != 0)
+                    && self.more.as_ref().is_some_and(|m| m.local_only) => {
+                    let more = self.more.as_ref().expect("local overlay");
+                    more.read(self.original_size, e.orig, e_end, pos, dst).map_err(|error| match error {
+                        Error::Absent { .. } => Error::NoOriginal { offset: e.orig },
+                        other => other,
+                    })?;
+                }
                 XZ | BLOCK => match (self.original_zlib(i, e), &self.more) {
                     (Ok(z), _) => dst.copy_from_slice(&z[a..a + n]),
                     // No compressor to rebuild the stream with: its original bytes are looked for where a range
                     // the pack does not hold is looked for (the overlays, then the source), cut to this stream.
                     // The title reads plain here what the recorded runs asked for as a zlib request, which no
-                    // pack build can know. Never for a LOSSY entry (that is NoOriginal above: there are no
-                    // original bytes to stand in for it).
+                    // pack build can know. A lossy entry never uses this fetch path.
                     (Err(Error::NeedsDeflater { .. }), Some(more)) => more.read(self.original_size, e.orig, e_end, pos, dst).map_err(|error| match error {
                         Error::Absent { .. } => Error::NeedsDeflater { offset: e.orig },
                         other => other,
@@ -1697,8 +1707,7 @@ impl<S: Source> Pack<S> {
                     }
                 }
                 DROPPED => return Err(Error::NoOriginal { offset: e.orig }),
-                // the only place a miss is served from the overlay or fetched: the range is one the pack does not
-                // hold at all, so the bytes that answer it are the original file's and nothing else's
+                // The sparse pack holds no data here. Only original bytes may fill the gap.
                 ABSENT => match &self.more {
                     Some(more) => more.read(self.original_size, e.orig, e.orig + e.osz as u64, pos, dst)?,
                     None => return Err(Error::Absent { offset: pos }),
@@ -2364,6 +2373,38 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|l| l.len() == 8 && l[4].parse::<u64>().is_ok() && l[7].parse::<u64>().is_ok()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offline_plain_reads_use_only_checked_original_bytes_of_rebuilt_streams() {
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("offline-original");
+        let path = dir.join("s.gpk.more");
+        let name = "offline-original";
+        let open = |local| {
+            let mut bytes = sparse();
+            let table = u64_at(&bytes, 24) as usize;
+            bytes[table + 5 * 32 + 29] |= LOSSY;
+            let mut pack = Pack::open(bytes).unwrap().keep_misses(name, path.clone());
+            pack.more.as_mut().unwrap().local_only = local;
+            pack
+        };
+        let data: Vec<u8> = (165_900..166_100).map(byte_at).collect();
+        let mut overlay = overlay_of(167_000, &[(165_900, data)]);
+        std::fs::write(&path, &overlay).unwrap();
+        set_miss_source(Box::new(FromOrigin));
+        // A plain read crossing from DROPPED into lossy XZ. Neither can be recompressed.
+        reads_right(&open(true), 165_900, 200);
+        assert!(matches!(open(false).read_plain(165_900, &mut [0; 200]), Err(Error::NoOriginal { .. })));
+        assert!(matches!(open(true).read_plain(165_899, &mut [0; 201]), Err(Error::NoOriginal { .. })));
+        assert!(matches!(open(true).read_plain(166_100, &mut [0; 1]), Err(Error::NoOriginal { .. })));
+        *overlay.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &overlay).unwrap();
+        assert!(matches!(open(true).read_plain(165_950, &mut [0; 1]), Err(Error::NoOriginal { .. })));
+        assert!(asked(name).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), overlay);
+        clear_miss_source();
         let _ = std::fs::remove_dir_all(dir);
     }
 
