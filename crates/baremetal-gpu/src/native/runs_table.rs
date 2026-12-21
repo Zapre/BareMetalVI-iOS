@@ -79,7 +79,7 @@
 //! longer as it was, or a new mapping the GPU would be shown.
 //!
 //! **What the GPU is shown, compared** (since 0147's bursts). The early look compares, over each logged change, the
-//! mappings the table's view showed the GPU there with those it would show now (`PoolTable::mappings_over`, those
+//! mappings the table's view showed the GPU there with those it would show now (`PoolTable::gpu_changes_since`, those
 //! the CPU only has left out by the same rule as `page_view`). The same lets a range the title unmapped and mapped
 //! again as it was keep the table, besides changes the CPU only has.
 //! - In 1797661288's page-table storms, 15 frames of 7.6-24 s held 68% of gameplay. Each frame built 1,000-3,300
@@ -248,7 +248,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if mode == Runs::Off || self.regions.is_none() || !pages_hidden().0 {
             return None;
         }
-        let generation = self.memory.generation();
         let mut known = self.memory_table_inputs.borrow_mut();
         let built = known.get_mut(&heap.start)?;
         let same_parts = {
@@ -261,32 +260,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         // Why not, as the first part that refused: the stamp's parts, the log, a mapping the GPU was shown that is no
         // longer as it was, a mapping the GPU would be shown that the view didn't have.
+        let changes = (same_parts && built.checked != 0).then(|| self.memory.gpu_changes_since(built.checked)).flatten();
         let refused = if !same_parts {
             Some(0)
         } else {
-            match (built.checked != 0).then(|| self.memory.changed_since(built.checked)).flatten() {
+            match &changes {
                 None => Some(1),
-                Some(ranges) => {
+                Some(snapshot) => {
                     let shown = &built.inputs.view.for_gpu;
-                    ranges.iter().find_map(|&(at, end)| {
-                        // What the view showed the GPU over the change, whole mappings, against what it would show
-                        // now: every mapping that meets the change, but those the CPU only has, decided at the
-                        // mapping's start as `page_view` does. `end` included on both sides: a mapping the change
-                        // cut goes on from `end`, decided anew there, and one that starts there untouched is on both.
-                        // The same means the title unmapped and mapped again as it was, or changed only what the CPU
-                        // has (in 0147's bursts, most changes "over the GPU's" built unchanged tables).
-                        // The log cannot prove an inclusive end the half-open lookup cannot represent.
-                        let Some(past) = end.checked_add(1) else { return Some(1) };
+                    snapshot.ranges.iter().find_map(|&(at, end)| {
+                        // Compare whole mappings, including the backing pool's base and length.
+                        // The visibility lookup can take another lock. The snapshot holds none.
                         let first = shown.partition_point(|m| m.at + m.len <= at as u64);
-                        let was = shown[first..].iter()
-                            .take_while(|m| m.at <= end as u64)
-                            .map(|m| (m.at, m.len, m.pool, m.offset));
-                        // Only the pool snapshot needs storage. Its lock is released before cpu_only
-                        // looks up a range, and equality can stop at the first differing mapping.
-                        let now = self.memory.mappings_over(at, past)
-                            .into_iter()
-                            .filter(|&(m_at, ..)| !cpu_only(m_at as u64, m_at as u64))
-                            .map(|(m_at, len, pool, offset)| (m_at as u64, len as u64, pool, offset as u64));
+                        let was = shown[first..].iter().take_while(|m| m.at <= end as u64);
+                        let now = snapshot.over(at as u64, end as u64).filter(|m| !cpu_only(m.at, m.at));
                         if was.eq(now) {
                             None
                         } else if shown.get(first).is_some_and(|m| m.at <= end as u64) {
@@ -315,6 +302,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             say(mode, Placed::Submission, false);
             return heap.table.borrow().as_ref().map(|(_, table)| table.clone());
         }
+        let generation = changes?.generation;
         (built.checked, built.submission) = (generation, self.submissions.get());
         drop(known);
         say(mode, Placed::Early, false);
@@ -850,6 +838,121 @@ mod tests {
         h.memory.unmapped(at, 3 * PAGE);
         h.memory.mapped(at, PAGE, &gpu, 0);
         assert!(keep().is_none(), "a matching prefix with missing mappings");
+    }
+
+    #[test]
+    fn a_remap_between_range_checks_cannot_mix_pool_generations() {
+        const PAGE: usize = 1 << 16;
+        let (h, heap) = by_page_host();
+        let gpu = pool(1);
+        let a = GPU_AT as usize;
+        let b = a + 3 * PAGE;
+        h.memory.mapped(a, PAGE, &gpu, 0);
+        h.memory.mapped(b, PAGE, &gpu, PAGE);
+        let _ = build(&h, &heap, Runs::On, &words(1));
+        let checked = h.memory.generation();
+        h.memory.mapped(a, PAGE, &gpu, 0);
+        h.memory.mapped(b, PAGE, &gpu, 2 * PAGE);
+        let raced = std::cell::Cell::new(false);
+        let keep = h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|at, _| {
+            // Change A first, then restore B. No snapshot since the check began
+            // has both old offsets. The callback must run outside the pool lock.
+            if at == a as u64 && !raced.replace(true) {
+                assert!(h.memory.try_resolve(at).is_some());
+                h.memory.mapped(a, PAGE, &gpu, 3 * PAGE);
+                h.memory.mapped(b, PAGE, &gpu, PAGE);
+            }
+            false
+        });
+        assert!(raced.get());
+        assert!(keep.is_none(), "the two ranges never matched in the same generation");
+        assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, checked);
+        h.memory.mapped(a, PAGE, &gpu, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).is_some());
+    }
+
+    #[test]
+    fn a_reused_pool_number_must_still_match_the_backing_mapping() {
+        let (h, heap) = by_page_host();
+        let gpu = pool(1);
+        let at = GPU_AT as usize;
+        h.memory.mapped(at, 1 << 16, &gpu, 0);
+        let _ = build(&h, &heap, Runs::On, &words(1));
+        h.memory.pool_released(&gpu);
+        let replacement = PoolInfo { base: gpu.base + (1 << 25), ..gpu };
+        h.memory.mapped(at, 1 << 16, &replacement, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).is_none());
+    }
+
+    /// Replay the busiest full-follow frame in recorder order. Compare the
+    /// incremental decision with *all* visible mappings on every follow, leaving
+    /// the other inputs fixed. A follow is logged after its pool snapshot, so
+    /// this exercises real mapping churn, not the phone's precise interleaving.
+    #[test]
+    #[ignore]
+    fn mapping_proof_of_a_trace() {
+        use crate::native::pool_trace::{self, Record};
+        use std::collections::BTreeMap;
+        let Ok(path) = std::env::var("BAREMETAL_POOL_REPLAY") else {
+            eprintln!("BAREMETAL_POOL_REPLAY is not set");
+            return;
+        };
+        let file = std::io::BufReader::new(std::fs::File::open(path).expect("open the trace"));
+        let (_, records, cut) = pool_trace::read_cut(file, true).expect("read the trace");
+        let mut counts = BTreeMap::<u64, usize>::new();
+        for record in &records {
+            if let Record::Follow { frame, .. } = record {
+                *counts.entry(*frame).or_default() += 1;
+            }
+        }
+        let (&target, &total) = counts.iter().max_by_key(|(_, n)| **n).expect("need full follows");
+        let (h, heap) = by_page_host();
+        let mut previous = None;
+        let (mut seen, mut changes, mut kept, mut fallback, mut different) = (0, 0, 0, 0, 0);
+        let mut elapsed = std::time::Duration::ZERO;
+        for event in &records {
+            match *event {
+                Record::Map { frame, title_at, len, pool, offset, gpu } => {
+                    // Project visible mappings when recorded. A hidden mapping
+                    // removes any previously visible part of the same range.
+                    changes += usize::from(frame == target);
+                    if let (true, Some(id)) = (gpu, pool) {
+                        let p = PoolInfo { id: id as usize, base: 0, len: 1 << 40, memory_entry: None };
+                        h.memory.mapped(title_at as usize, len as usize, &p, offset as usize);
+                    } else {
+                        h.memory.unmapped(title_at as usize, len as usize);
+                    }
+                }
+                Record::Unmap { frame, title_at, len } => {
+                    changes += usize::from(frame == target);
+                    h.memory.unmapped(title_at as usize, len as usize);
+                }
+                Record::Follow { frame, .. } if frame == target => {
+                    let t = std::time::Instant::now();
+                    let reused = h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| false).is_some();
+                    elapsed += t.elapsed();
+                    let (generation, full) = h.memory.gpu_mappings();
+                    let same = previous.as_ref() == Some(&full);
+                    assert!(!reused || same, "stale table at follow {seen}");
+                    if seen > 0 {
+                        if reused { kept += 1; } else if same { fallback += 1; } else { different += 1; }
+                    }
+                    if !reused {
+                        let view = Rc::new(PageView { reach: Default::default(), for_gpu: full.clone(), paged: Default::default() });
+                        *h.page_view.borrow_mut() = Some(((generation, 0), view.clone()));
+                        let inputs = h.table_inputs(&heap, &view, false);
+                        h.place_runs_table_as(Runs::On, &heap, &words(1), h.table_stamp(generation), Some(inputs)).unwrap();
+                    }
+                    assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, generation);
+                    previous = Some(full);
+                    seen += 1;
+                    if seen == total { break; }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen, total);
+        eprintln!("frame={target} cut={cut} changes_through_last_follow={changes} follows={total} kept={kept} same_but_fallback={fallback} different={different} check_us={}", elapsed.as_micros());
     }
 
     #[test]

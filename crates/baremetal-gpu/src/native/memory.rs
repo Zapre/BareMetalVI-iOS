@@ -450,6 +450,23 @@ impl Inner {
     }
 }
 
+/// The mappings touching the changes since a table was checked. The ranges,
+/// generation and whole mappings are from one hold of the pool lock.
+pub(super) struct ChangedMappings {
+    pub generation: u64,
+    pub ranges: Vec<(usize, usize)>,
+    maps: Vec<super::addr::Mapping>,
+}
+
+impl ChangedMappings {
+    /// Include a mapping starting exactly at the end of a cut. Its new start
+    /// can change which CPU protection applies to it.
+    pub fn over(&self, at: u64, end: u64) -> impl Iterator<Item = &super::addr::Mapping> {
+        let first = self.maps.partition_point(|m| m.at + m.len <= at);
+        self.maps[first..].iter().take_while(move |m| m.at <= end)
+    }
+}
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
@@ -844,6 +861,46 @@ impl PoolTable {
             pool_len: pool.len as u64,
             offset: m.offset as u64,
         })
+    }
+
+    /// Snapshot the log and its mappings together. A writer can otherwise map
+    /// a second range back after changing the first, making a sequence of
+    /// independent reads match a table which was never current during the check.
+    /// Visibility checks run only after this has released the pool lock.
+    pub(super) fn gpu_changes_since(&self, since: u64) -> Option<ChangedMappings> {
+        let g = self.lock();
+        let ranges = g.changes_after(since)?;
+        // Adjacent page remaps merge into one range. Reserve a bounded hint
+        // for that case without sizing an allocation from an arbitrary span.
+        let capacity = match ranges.as_slice() {
+            [(start, end)] => ((end - start) / super::addr::PAGE as usize).clamp(1, 128),
+            _ => ranges.len(),
+        };
+        let mut maps = Vec::with_capacity(capacity);
+        let mut last = None;
+        let mut backing: Option<&PoolInfo> = None;
+        for &(at, end) in &ranges {
+            let past = end.checked_add(1)?;
+            let before = g.maps.range(..at).next_back().filter(|&(&s, m)| s + m.len > at);
+            for (&start, m) in before.into_iter().chain(g.maps.range(at..past)) {
+                // A long mapping can meet several changes. Ranges are sorted.
+                if last == Some(start) { continue; }
+                if backing.is_none_or(|p| p.id != m.pool) {
+                    backing = g.pools.get(&m.pool);
+                }
+                let Some(pool) = backing else { continue };
+                maps.push(super::addr::Mapping {
+                    at: start as u64,
+                    len: m.len as u64,
+                    pool: pool.id,
+                    base: pool.base,
+                    pool_len: pool.len as u64,
+                    offset: m.offset as u64,
+                });
+                last = Some(start);
+            }
+        }
+        Some(ChangedMappings { generation: g.generation, ranges, maps })
     }
 
     /// Build the GPU's ordered snapshot in one allocation. Most consecutive virtual pages
@@ -1563,6 +1620,40 @@ mod tests {
         t.pool_released(&q);
         assert_eq!(t.mapped_len(0x5000, 0x2000), 0);
         assert_eq!(t.mapped_len(0x2000, 0x1000), 0x1000);
+    }
+
+    #[test]
+    fn changed_mapping_snapshots_match_full_views_after_splits_and_joins() {
+        const PAGE: usize = 1 << 16;
+        let t = PoolTable::default();
+        let base = 0x4000_0000;
+        let pools = [pool(1), pool(2), pool(3)];
+        t.mapped(base, 128 * PAGE, &pools[0], 0);
+        let mut seed = 1u32;
+        let mut pick = |n| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as usize >> 8) % n
+        };
+        for _ in 0..200 {
+            let prior = t.generation();
+            for _ in 0..1 + pick(16) {
+                let at = base + pick(120) * PAGE;
+                let len = (1 + pick(8)) * PAGE;
+                if pick(4) == 0 {
+                    t.unmapped(at, len);
+                } else {
+                    t.mapped(at, len, &pools[pick(3)], pick(120) * PAGE);
+                }
+            }
+            let changes = t.gpu_changes_since(prior).unwrap();
+            let (generation, full) = t.gpu_mappings();
+            assert_eq!(changes.generation, generation);
+            for &(at, end) in &changes.ranges {
+                let (lo, hi) = (at as u64, end as u64);
+                let expected = full.iter().filter(|m| m.at + m.len > lo && m.at <= hi);
+                assert!(changes.over(lo, hi).eq(expected));
+            }
+        }
     }
 
     #[test]
