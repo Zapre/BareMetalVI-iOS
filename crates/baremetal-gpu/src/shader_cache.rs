@@ -640,6 +640,36 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
+    #[test]
+    #[ignore = "changes process-wide cache state, run in isolation"]
+    fn prewarm_reserves_on_corrupt_map_repair_only() {
+        use crate::native::shaders::{translate_guarded, translation_options};
+        use std::sync::atomic::AtomicUsize;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let map = root.path().join("map");
+        let cache = Cache::open(dir.join("translated")).unwrap();
+        let input = b"generated invalid container";
+        let settings = translation_options(input).1;
+        let (name, bytes) = map_entry(input, &settings, |_| Ok(shader()));
+        let file = map.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(NATIVE.set(cache).is_ok());
+        assert!(MAP.set(TranslationMap::open(map, Some(&dir))).is_ok());
+        let calls = AtomicUsize::new(0);
+        let reserve = || calls.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(translate_guarded(input, reserve), (Ok(shader()), true));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        std::fs::write(&file, &bytes[..9]).unwrap();
+        assert!(native_present(input, &settings));
+        let (error, hit) = translate_guarded(input, reserve);
+        assert!(error.is_err() && !hit);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(translate_guarded(input, reserve), (error, true));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
     fn write_packed(root: &Path, key: &baremetal_pipeline::CacheKey, value: &[u8]) {
         let mut row = blake3::Hash::from_hex(key.to_hex()).unwrap().as_bytes().to_vec();
         row.extend(64u64.to_le_bytes());

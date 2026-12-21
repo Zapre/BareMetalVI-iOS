@@ -253,11 +253,12 @@ fn translate_one(file: &std::path::Path, gate: &Gate, compute: &Mutex<Vec<(Strin
     if super::shaders::cached_here(&container) {
         return 0;
     }
-    // In the map (it is not in the phone's own cache): read, not translated, so no gate.
-    let mapped = super::shaders::cached(&container);
-    let short = baremetal_platform::mem::available().is_some_and(|b| (b as u64) < SHORT);
-    let _taken = (!mapped).then(|| gate.take(NEED, short));
-    let (made, cached) = super::shaders::translate_with_cache_status(&container);
+    // A missing or damaged entry is only certain after a validated
+    // lookup. Reserve memory at that point, for every converter attempt.
+    let (made, cached) = super::shaders::translate_guarded(&container, || {
+        let short = baremetal_platform::mem::available().is_some_and(|b| (b as u64) < SHORT);
+        gate.take(NEED, short)
+    });
     match made {
         Ok(h) => {
             if h.stage == HwStage::Cs

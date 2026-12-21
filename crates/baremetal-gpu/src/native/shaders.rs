@@ -83,11 +83,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
 
 /// A translation and whether it came from a valid cache entry. A repaired entry is a miss.
 pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    translate_guarded(container, || ())
+}
+
+/// Acquire the prewarm memory reservation only once a real translation
+/// starts, including repair of a map entry that looked present on disk.
+pub(crate) fn translate_guarded<G>(
+    container: &[u8],
+    reserve: impl Fn() -> G + Send + Sync,
+) -> (Result<HostShader, String>, bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let translated = AtomicBool::new(false);
     let result = translate_cached_on_miss(container, options(), || {
         translated.store(true, Ordering::Relaxed);
+        reserve()
     });
     (result, !translated.load(Ordering::Relaxed))
 }
@@ -188,19 +198,19 @@ fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> 
     translate_cached_on_miss(container, o, || {})
 }
 
-fn translate_cached_on_miss(
+fn translate_cached_on_miss<G>(
     container: &[u8],
     o: Options,
-    on_miss: impl Fn() + Send + Sync,
+    on_miss: impl Fn() -> G + Send + Sync,
 ) -> Result<HostShader, String> {
     let (o, text) = keyed_options(container, o);
     let translate = |c: &[u8]| {
-        on_miss();
+        let _reservation = on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     return crate::shader_cache::native_shader(container, &text, translate);
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(not(any(target_vendor = "apple", test)))]
     {
         let _ = text;
         translate(container)
