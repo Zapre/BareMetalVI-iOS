@@ -35,6 +35,26 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "build.rs passes it to env! at compile time",
     ),
     (
+        "BAREMETAL_IOS_BUILD",
+        "build_ipa.py passes the build identifier to option_env! at compile time",
+    ),
+    (
+        "BAREMETAL_IOS_LOCAL_ONLY",
+        "build_ipa.py passes the offline build mode to option_env! at compile time",
+    ),
+    (
+        "BAREMETAL_IOS_TRANSFER_KEY",
+        "build_ipa.py passes the link key to option_env! at compile time",
+    ),
+    (
+        "BAREMETAL_IOS_SERVER",
+        "build_ipa.py passes the server name to option_env! at compile time",
+    ),
+    (
+        "BAREMETAL_IOS_SERVER_FALLBACK",
+        "build_ipa.py passes the fallback address to option_env! at compile time",
+    ),
+    (
         "BAREMETAL_EMBEDDED_SETTINGS",
         "a C preprocessor define build.rs passes to launcher_settings.m, not an environment variable",
     ),

@@ -36,10 +36,13 @@ python tools/ios/build_ipa.py --target-dir D:\port\ios\bmvi\target --out D:\port
 
 | Option | Effect |
 |---|---|
+| `--offline` | Force local reads. Skip key files and server discovery, disable PC transfers and use read-only local overlays. The required data must already be available locally. |
 | `--lift DIR` | every lifted dylib of DIR goes to `Frameworks/`, flat. DIR may be the lift folder itself (`rt/librt.dylib`, `<stem>/lib<stem>.dylib`) or a flat `--dist` folder |
 | `--data NAME=DIR` | DIR is shipped as `data/NAME` in the bundle; at first launch the app copies it to `Documents/NAME` (a clone on the phone: no time, no extra space). Repeat a NAME to merge folders |
 | `--blob-mb N` | adds `Frameworks/libblob.dylib`, N MiB of generated NOP code, for the check "does the phone accept and page an image as large as the main executable's lift". Leave it out once the real lift is in the bundle |
 | `--features F`, `-j N` | passed to cargo |
+
+The builder discards inherited link settings. Without `--offline`, the selected key file enables the link if it exists. A missing file leaves the link disabled. Run `python -B -m unittest discover -s tools/ios -p test_build_ipa.py` to check all three modes without packaging the app.
 
 Use your own `--target-dir` when several people share this working copy: cargo holds a lock on
 the target folder for the whole build.
