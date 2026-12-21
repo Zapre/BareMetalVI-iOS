@@ -1287,8 +1287,8 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
         // A packed stream: the pack holds its decoded bytes (zlib requests), or rebuilds them (a texture level the
         // pack dropped, whatever the request's codec). Other requests read their source through `read_into`.
         let stored = file.pack.as_ref().and_then(|pack| match pack.entry_at(request.offset)?.1.codec {
-            super::gpk::DROPPED => Some(pack.decoded(request.offset)),
-            super::gpk::XZ | super::gpk::BLOCK if bc == 0 => Some(pack.decoded(request.offset)),
+            super::gpk::DROPPED => Some(pack.decoded_view(request.offset)),
+            super::gpk::XZ | super::gpk::BLOCK if bc == 0 => Some(pack.decoded_view(request.offset)),
             _ => None,
         });
         if let Some(decoded) = stored {

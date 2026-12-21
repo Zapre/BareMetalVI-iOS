@@ -72,6 +72,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "gpk/textures.rs"]
 mod textures;
+#[path = "gpk/shared.rs"]
+mod shared;
 #[path = "gpk/wait.rs"]
 pub mod wait;
 #[path = "gpk/xz.rs"]
@@ -1089,6 +1091,7 @@ fn next_pack_id() -> u64 {
 }
 
 pub struct Pack<S: Source> {
+    shared: shared::Shared,
     src: S,
     /// This pack in the store of decoded data.
     id: u64,
@@ -1111,6 +1114,36 @@ pub struct Pack<S: Source> {
     deflater: Option<Deflater>,
     /// Where ranges this (sparse) pack does not hold come from and are kept ([`Pack::keep_misses`]).
     more: Option<More>,
+}
+
+/// Backing stays alive until the caller copies the bytes into its own destination.
+/// Blocks can be shared even when the requested ranges differ.
+pub(crate) enum Decoded {
+    Stream(Arc<Vec<u8>>),
+    Block(Arc<Vec<u8>>, std::ops::Range<usize>),
+    Private(Vec<u8>),
+}
+
+impl std::ops::Deref for Decoded {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Stream(v) => v,
+            Self::Block(v, range) => &v[range.clone()],
+            Self::Private(v) => v,
+        }
+    }
+}
+
+impl Decoded {
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Stream(v) => Arc::unwrap_or_clone(v),
+            Self::Block(v, range) => v[range].to_vec(),
+            Self::Private(v) => v,
+        }
+    }
 }
 
 impl<S: Source> Drop for Pack<S> {
@@ -1347,7 +1380,7 @@ impl<S: Source> Pack<S> {
             });
             dropped.shrink_to_fit();
         }
-        Ok(Pack { src, id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None })
+        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None })
     }
 
     /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
@@ -1479,13 +1512,19 @@ impl<S: Source> Pack<S> {
         if len == 0 {
             return Err(Error::Absent { offset: at });
         }
-        let d = xz::decode(&self.read(at, len as usize)?, dsz as usize)?;
-        if d.len() != dsz as usize {
-            return bad("block of another size");
-        }
-        let d = Arc::new(d);
-        keep(key, &d);
-        Ok(d)
+        self.shared.run(shared::Unit::Block(i), || {
+            // Another reader may have finished between our cache miss and registration.
+            if let Some(hit) = kept().items.get(&key).map(|(_, v)| v.clone()) {
+                return Ok(hit);
+            }
+            let d = xz::decode(&self.read(at, len as usize)?, dsz as usize)?;
+            if d.len() != dsz as usize {
+                return bad("block of another size");
+            }
+            let d = Arc::new(d);
+            keep(key, &d);
+            Ok(d)
+        })
     }
 
     /// An XZ/BLOCK entry's bytes as stored (PRDX not undone).
@@ -1518,10 +1557,26 @@ impl<S: Source> Pack<S> {
     /// The decoded bytes of the stream that starts at `offset`: a stored stream (XZ, BLOCK) or a dropped texture
     /// level's stream (rebuilt). `None`: no such stream starts there (RAW/CHUNKED data: read it plain and decode).
     pub fn decoded(&self, offset: u64) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.decoded_view(offset)?.map(Decoded::into_vec))
+    }
+
+    /// DirectStorage consumes the immutable result immediately. Keep the public owned API
+    /// for callers that change the output or hold it for longer than a copy.
+    pub(crate) fn decoded_view(&self, offset: u64) -> Result<Option<Decoded>, Error> {
         let Some((_, e)) = self.find(offset)? else { return Ok(None) };
         match e.codec {
-            XZ | BLOCK => self.exact(e).map(Some),
-            DROPPED => self.rebuilt(offset, e).map(Some),
+            // Reverse PRDX before publishing, never on another reader's buffer.
+            XZ => self.shared.run(shared::Unit::Stream(e.orig), || self.exact(e).map(Arc::new))
+                .map(|bytes| Some(Decoded::Stream(bytes))),
+            BLOCK if e.flags & PRDX == 0 => {
+                let block = self.block(e.at as u32)?;
+                let lo = e.len as usize;
+                let hi = lo.checked_add(e.dsz as usize).filter(|&hi| hi <= block.len())
+                    .ok_or_else(|| Error::Format("stream outside its block".into()))?;
+                Ok(Some(Decoded::Block(block, lo..hi)))
+            }
+            BLOCK => self.exact(e).map(|bytes| Some(Decoded::Private(bytes))),
+            DROPPED => self.rebuilt(offset, e).map(|bytes| Some(Decoded::Private(bytes))),
             // a range the pack does not hold: with an overlay it is read plain like RAW data (and may be fetched)
             ABSENT if self.more.is_none() => Err(Error::Absent { offset }),
             _ => Ok(None),
@@ -1531,7 +1586,7 @@ impl<S: Source> Pack<S> {
     /// A DirectStorage zlib request: the stream at `offset` (`source_size` compressed bytes) decoded into `out`.
     /// Returns the bytes written.
     pub fn zlib_request(&self, offset: u64, source_size: u32, out: &mut [u8]) -> Result<usize, Error> {
-        if let Some(d) = self.decoded(offset)? {
+        if let Some(d) = self.decoded_view(offset)? {
             let n = d.len().min(out.len());
             out[..n].copy_from_slice(&d[..n]);
             return Ok(n);
@@ -1917,6 +1972,9 @@ impl Pack<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod shared_tests {
+        include!("gpk/shared_tests.rs");
+    }
 
     #[test]
     fn a_marker_gives_the_pack_size_only_when_it_records_one() {
