@@ -78,6 +78,18 @@ pub fn decode(src: &[u8], size_hint: usize) -> R<Vec<u8>> {
         at += (used + 3) & !3;
         at += check_len;
     }
+    // The first zero only starts the index. Require a complete index and matching
+    // stream footer before publishing a decoded result. Stream padding is optional.
+    let mut tail = &src[at..];
+    while let Some(rest) = tail.strip_suffix(&[0; 4]) { tail = rest; }
+    if tail.len() < 20 || !tail.ends_with(b"YZ") {
+        return Err(XzError("missing stream footer"));
+    }
+    let footer = &tail[tail.len() - 12..];
+    let words = u32::from_le_bytes(footer[4..8].try_into().unwrap());
+    if (u64::from(words) + 1) * 4 != (tail.len() - 12) as u64 || footer[8..10] != src[6..8] {
+        return Err(XzError("inconsistent stream footer"));
+    }
     Ok(out)
 }
 
@@ -382,8 +394,8 @@ impl Lzma {
             copy_match(out, dist, len);
         }
         rc.normalize();
-        if rc.at > src.len() {
-            return Err(XzError("chunk data ends early"));
+        if rc.at != src.len() || rc.code != 0 {
+            return Err(XzError("invalid range coder termination"));
         }
         self.state = state;
         self.reps = [rep0, rep1, rep2, rep3];
@@ -413,6 +425,28 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoded_prefix_does_not_prove_the_stream_is_complete() {
+        // Python lzma.compress(b'A' * 64, preset=3, check=lzma.CHECK_NONE).
+        let src = [
+            253, 55, 122, 88, 90, 0, 0, 0, 255, 18, 217, 65, 2, 0, 33, 1, 20, 0, 0, 0, 255, 231,
+            236, 9, 224, 0, 63, 0, 6, 93, 0, 32, 238, 86, 0, 0, 0, 0, 0, 0, 0, 1, 26, 64,
+            96, 14, 119, 230, 6, 114, 158, 122, 1, 0, 0, 0, 0, 0, 89, 90,
+        ];
+        assert_eq!(decode(&src, 64).unwrap(), [b'A'; 64]);
+        for end in 0..src.len() {
+            assert!(decode(&src[..end], 64).is_err(), "end {end}");
+        }
+        let mut padded = src.to_vec();
+        padded.extend([0; 8]);
+        assert_eq!(decode(&padded, 64).unwrap(), [b'A'; 64]);
+        for i in [36, src.len() - 8, src.len() - 4] {
+            let mut broken = src;
+            broken[i] ^= 1;
+            assert!(decode(&broken, 64).is_err(), "changed {i}");
+        }
+    }
 
     #[test]
     fn a_dictionary_reset_forgets_the_previous_literal_context() {

@@ -29,7 +29,8 @@ impl Source for Delay {
         self.data.size()
     }
     fn read_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
-        if at == 48 {
+        // The body starts at 48. An independently read first chunk starts at 52.
+        if at == 48 || at == 52 {
             self.reads.fetch_add(1, SeqCst);
             until(|| !self.paused.load(SeqCst));
             if self.failed.load(SeqCst) {
@@ -59,6 +60,29 @@ fn pack(fail: bool) -> Pack<Delay> {
         failed: AtomicBool::new(fail),
     })
     .unwrap()
+}
+
+#[test]
+fn one_compressed_chunk_takes_one_positioned_read() {
+    let expected = b"abcdefgh".repeat(32);
+    let deflated = miniz_oxide::deflate::compress_to_vec(&expected, 6);
+    for (method, packed) in [(1u32, deflated.as_slice()), (2, DATA.as_slice())] {
+        let word = (method << 30) | packed.len() as u32;
+        let data = [&word.to_le_bytes()[..], packed].concat();
+        let rows = [(256, 256, 48, data.len() as u32, CHUNKED, 12)];
+        let p = Pack::open(Delay {
+            data: pack_of(&data, &rows, None), reads: AtomicUsize::new(0),
+            paused: AtomicBool::new(false), failed: AtomicBool::new(false),
+        }).unwrap();
+        let mut out = [0; 181];
+        assert!(p.read_plain(47, &mut out).unwrap());
+        assert_eq!(out, expected[47..228]);
+        assert_eq!(p.src.reads.load(SeqCst), 1);
+        let mut broken = data;
+        broken[..4].copy_from_slice(&(word + 1).to_le_bytes());
+        let p = Pack::open(pack_of(&broken, &rows, None)).unwrap();
+        assert!(matches!(p.read_plain(0, &mut out), Err(Error::Format(_))));
+    }
 }
 
 #[test]

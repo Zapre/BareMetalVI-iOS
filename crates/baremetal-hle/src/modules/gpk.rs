@@ -1786,7 +1786,11 @@ impl<S: Source> Pack<S> {
         }
         let size = 1usize << e.shift;
         let count = (e.dsz as usize).div_ceil(size);
-        let table = self.read(e.at, 4 * (k + 1))?;
+        // A single compressed chunk has its length word immediately before its
+        // data. Read both together, bounded by the usual 256 KiB chunk size.
+        // Stored chunks still read straight into the vector retained by the cache.
+        let joined = count == 1 && e.len <= 256 * 1024 + 4 && u64::from(e.len) < u64::from(e.dsz) + 4;
+        let table = self.read(e.at, if joined { e.len as usize } else { 4 * (k + 1) })?;
         let word = |j: usize| u32_at(&table, 4 * j);
         let before: u64 = (0..k).map(|j| (word(j) & 0x3FFF_FFFF) as u64).sum();
         let (stored, method) = ((word(k) & 0x3FFF_FFFF) as usize, word(k) >> 30);
@@ -1794,12 +1798,16 @@ impl<S: Source> Pack<S> {
         if 4 * count as u64 + before + stored as u64 > e.len as u64 {
             return bad("chunk outside its entry");
         }
-        let raw = self.read(e.at + 4 * count as u64 + before, stored)?;
+        let (raw, start) = if joined {
+            (table, 4)
+        } else {
+            (self.read(e.at + 4 * count as u64 + before, stored)?, 0)
+        };
         let d = match method {
-            0 => raw,
-            1 => inflate(false, &raw, want)?,
-            2 => xz::decode(&raw, want)?,
-            _ => return bad("chunk method"),
+            0 if !joined => raw,
+            1 => inflate(false, &raw[start..start + stored], want)?,
+            2 => xz::decode(&raw[start..start + stored], want)?,
+            _ => return bad("chunk method or length"),
         };
         if d.len() != want {
             return bad("chunk of another size");
@@ -1858,6 +1866,15 @@ impl<S: Source> Pack<S> {
                     (Err(error), _) => return Err(error),
                 },
                 CHUNKED => {
+                    // Check the row before shifting, reading its directory or filling any
+                    // padding. Only a declared replacement can have a short image.
+                    if !(1..32).contains(&e.shift) || e.dsz > e.osz
+                        || (e.dsz != e.osz && e.flags & REPLACED == 0)
+                        || 4 * u64::from(e.dsz).div_ceil(1 << e.shift) > u64::from(e.len)
+                        || e.at.checked_add(u64::from(e.len)).is_none()
+                    {
+                        return bad("invalid chunk layout");
+                    }
                     exact &= e.flags & REPLACED == 0;
                     let have = (e.dsz as usize).saturating_sub(a).min(n);
                     dst[have..].fill(0);
@@ -2253,6 +2270,27 @@ mod tests {
     /// The store of decoded data is one for all packs and bounded in bytes: reads give the same bytes with any
     /// budget, what is held never exceeds it, the least recently used chunk goes first, and a closed pack leaves
     /// nothing behind.
+    #[test]
+    fn malformed_chunk_geometry_cannot_shift_or_pad_plain_data() {
+        let data = [1, 0, 0, 0, 42];
+        for (decoded, at, length, shift) in [
+            (1, 48, 5, 12), (5, 48, 5, 12), (4, 48, 5, 0), (4, 48, 5, 64),
+            (4, 48, 3, 12), (4, 48, 5, 1), (4, u64::MAX, 5, 12),
+        ] {
+            let bytes = pack_of(&data, &[(4, decoded, at, length, CHUNKED, shift)], None);
+            let p = Pack::open(bytes).unwrap();
+            let mut target = [9u8; 4];
+            assert!(matches!(p.read_plain(0, &mut target), Err(Error::Format(_))));
+            assert_eq!(target, [9; 4]);
+        }
+        let mut bytes = pack_of(&data, &[(4, 1, 48, 5, CHUNKED, 12)], None);
+        bytes[48 + data.len() + 29] = REPLACED;
+        let p = Pack::open(bytes).unwrap();
+        let mut target = [9u8; 4];
+        assert!(!p.read_plain(0, &mut target).unwrap());
+        assert_eq!(target, [42, 0, 0, 0]);
+    }
+
     #[test]
     fn decoded_data_kept_stays_within_the_budget() {
         let _one = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
