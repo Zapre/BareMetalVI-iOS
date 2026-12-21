@@ -168,7 +168,7 @@ impl PoolNow {
 }
 
 /// A buffer over pool memory: its bytes, and whether work used it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Buf {
     bytes: u64,
     used: bool,
@@ -611,7 +611,27 @@ impl Replay {
             } else {
                 self.runs.hold(pool, len, at, size, frame);
             }
-            self.sync_bufs();
+            // A single command can add only one main run, at the page
+            // containing its start. Other ranges made by hold/reach are extra
+            // runs and counted separately in row(). Only a follow can remove
+            // main runs, so avoid searching all pools again for every command.
+            // Keep full reconciliation for a request outside the pool.
+            let page = at / PAGE * PAGE;
+            if at >= len || size == 0 {
+                self.sync_bufs();
+            } else if let Some((from, n)) = self.runs.find(pool, page) {
+                match self.bufs.entry((pool, from)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        if entry.get().0 != n {
+                            self.sync_bufs();
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        self.summary.made += 1;
+                        entry.insert((n, Buf { bytes: n, used: false, named: false }));
+                    }
+                }
+            }
         }
         self.idle.asked(pool, at, frame);
         self.use_page(pool, at);
@@ -1535,6 +1555,31 @@ mod tests {
             w.record(r).unwrap();
         }
         pool_trace::read(&w.into_inner()[..]).unwrap()
+    }
+
+    #[test]
+    fn command_additions_already_match_a_full_reconciliation() {
+        let (header, recs) = made_up();
+        let mut replay = Replay::new(header, Policy::parse("test:idle=32,longest=4m").unwrap());
+        replay.record(&recs[0]);
+        // Age out runs. Include both overlapping extra runs and ordinary main runs.
+        replay.follow(300, Some(&[]));
+        let mut seed = 17_u64;
+        for i in 0..600 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let pool = 1 + i % 2;
+            let len = MB64 / pool;
+            let at = seed % len;
+            let size = (1 + (seed >> 32) % (40 * PAGE)).min(len - at);
+            replay.ask(301 + i, pool as usize, at, size, i % 3 == 0);
+            let before = (replay.bufs.clone(), replay.gone.len(), replay.summary.made);
+            replay.sync_bufs();
+            assert_eq!((&replay.bufs, replay.gone.len(), replay.summary.made), (&before.0, before.1, before.2));
+            if i % 37 == 0 {
+                replay.follow(301 + i, Some(&[]));
+            }
+        }
+        assert!(replay.summary.made > 0);
     }
 
     #[test]
