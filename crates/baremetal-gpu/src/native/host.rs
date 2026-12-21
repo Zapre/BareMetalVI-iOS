@@ -658,7 +658,7 @@ pub(crate) struct PageView {
     pub(crate) reach: std::collections::HashMap<usize, Vec<u64>>,
     /// The mappings a page table is made of: all but those the title made for the CPU only
     /// and a pager's own view of its pool ([`super::give_back::pager_view`]).
-    for_gpu: Vec<Mapping>,
+    for_gpu: Rc<Vec<Mapping>>,
     /// The pools a pager of the title hands the pages of out and takes them back: a page of
     /// one that only the pager's view shows is free, and its runs are short.
     paged: std::collections::HashSet<usize>,
@@ -5461,7 +5461,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for_gpu.push(*m);
             }
         }
-        let view = Rc::new(PageView { visibility, reach: super::regions::reachable(&pieces), for_gpu, paged });
+        // The patcher can retain this filtered list after the view itself goes away.
+        // Avoid keeping the full reservation for a mostly hidden mapping list.
+        if for_gpu.len() < for_gpu.capacity() / 2 {
+            for_gpu.shrink_to_fit();
+        }
+        let view = Rc::new(PageView { visibility, reach: super::regions::reachable(&pieces), for_gpu: Rc::new(for_gpu), paged });
         *self.page_view.borrow_mut() = Some((made_for, view.clone()));
         view
     }

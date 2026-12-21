@@ -25,6 +25,7 @@
 use super::addr::{self, BLOCK, LEVEL_1, Mapping, PAGE, Pairs, pair_index};
 use super::regions::ByPage;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Tables kept to patch from, one per heap (its `first`), the oldest going first.
 const KEPT: usize = 4;
@@ -100,7 +101,9 @@ struct Built {
     words: Vec<u32>,
     /// By block number: the pairs its entries name (1-based, in order, each once).
     named: Vec<Vec<u32>>,
-    maps: Vec<Mapping>,
+    /// Immutable list from the filtered page view. The unfiltered mapping
+    /// snapshot remains independent so the host can keep updating it in place.
+    maps: Rc<Vec<Mapping>>,
     runs: Vec<(usize, Vec<(u64, u64)>)>,
     /// The pairs' epoch after it, and whether a new key found no pair then.
     epoch: u64,
@@ -118,7 +121,7 @@ impl Patcher {
     /// The words [`addr::build_regions_skipping`] makes of `maps` and the runs of `by_page`,
     /// patched from the last table of the heap whose pairs start at `first` where that gives the
     /// same words. With `verify`, the whole table too: its words are the ones returned.
-    pub fn build(&mut self, maps: &[Mapping], by_page: &ByPage<'_>, pairs: &mut Pairs, first: u32, keep_blocks: bool, verify: bool) -> &[u32] {
+    pub fn build(&mut self, maps: &Rc<Vec<Mapping>>, by_page: &ByPage<'_>, pairs: &mut Pairs, first: u32, keep_blocks: bool, verify: bool) -> &[u32] {
         let find = |pool: usize, at: u64| by_page.find(pool, at);
         let next = |pool: usize, at: u64| by_page.next_start(pool, at);
         let at = self.kept.iter().position(|b| b.first == first);
@@ -166,8 +169,7 @@ impl Patcher {
             }
         }
         (b.first, b.keep_blocks) = (first, keep_blocks);
-        b.maps.clear();
-        b.maps.extend_from_slice(maps);
+        b.maps = Rc::clone(maps);
         b.runs.clear();
         b.runs.extend(by_page.runs().map(|(pool, runs)| (pool, runs.to_vec())));
         (b.epoch, b.full) = (pairs.epoch, pairs.full());
@@ -243,25 +245,11 @@ impl Regions {
     }
 }
 
-/// Patches `b`'s words in place: returns the regions walked again, those with a block, and those
-/// walked for the guard alone; where it cannot be, why ([`WHY`]: the caller builds the table whole,
-/// `b`'s words are lost).
-#[allow(clippy::too_many_arguments)]
-fn patch(
-    b: &mut Built,
-    maps: &[Mapping],
-    by_page: &ByPage<'_>,
-    pairs: &mut Pairs,
-    first: u32,
-    keep_blocks: bool,
-    find: &dyn Fn(usize, u64) -> Option<(u64, u64)>,
-    next: &dyn Fn(usize, u64) -> Option<u64>,
-) -> Result<(u64, u64, u64), usize> {
-    let mut touched = Regions::new();
-    // Mappings in one list and not in the other (both by address, none over another).
+/// Mappings in one list and not in the other (both by address, none over another).
+fn touch_changed_mappings(old: &[Mapping], maps: &[Mapping], touched: &mut Regions) {
     let (mut i, mut j) = (0, 0);
-    while i < b.maps.len() || j < maps.len() {
-        match (b.maps.get(i), maps.get(j)) {
+    while i < old.len() || j < maps.len() {
+        match (old.get(i), maps.get(j)) {
             (Some(o), Some(n)) if o == n => (i, j) = (i + 1, j + 1),
             (Some(o), Some(n)) if o.at < n.at => {
                 touched.span(o.at, o.at + o.len);
@@ -287,10 +275,32 @@ fn patch(
             (None, None) => break,
         }
     }
+}
+
+/// Patches `b`'s words in place: returns the regions walked again, those with a block, and those
+/// walked for the guard alone; where it cannot be, why ([`WHY`]: the caller builds the table whole,
+/// `b`'s words are lost).
+#[allow(clippy::too_many_arguments)]
+fn patch(
+    b: &mut Built,
+    maps: &Rc<Vec<Mapping>>,
+    by_page: &ByPage<'_>,
+    pairs: &mut Pairs,
+    first: u32,
+    keep_blocks: bool,
+    find: &dyn Fn(usize, u64) -> Option<(u64, u64)>,
+    next: &dyn Fn(usize, u64) -> Option<u64>,
+) -> Result<(u64, u64, u64), usize> {
+    let mut touched = Regions::new();
+    // The same live snapshot proves only the mappings. Runs and pair slots
+    // can still change independently while that snapshot remains current.
+    if !Rc::ptr_eq(&b.maps, maps) {
+        touch_changed_mappings(&b.maps, maps, &mut touched);
+    }
     // Runs in one list and not in the other: the regions of every title page that shows them.
     let changed = changed_pool_pages(&b.runs, by_page);
     if !changed.is_empty() {
-        for m in maps {
+        for m in maps.iter() {
             if let Some((_, pages)) = changed.iter().find(|(pool, _)| *pool == m.pool) {
                 touch_mapping(m, pages, &mut touched);
             }
@@ -487,7 +497,7 @@ mod tests {
             whole_pairs.release_where(|k, _, _| has(k));
             patch_pairs.release_where(|k, _, _| has(k));
             let want = addr::build_regions_skipping(maps, &mut whole_pairs, 1000, true, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
-            let got = p.build(maps, &by_page, &mut patch_pairs, 1000, true, false);
+            let got = p.build(&Rc::new(maps.clone()), &by_page, &mut patch_pairs, 1000, true, false);
             assert!(want[..] == *got, "step {n}: the patched table differs");
             assert_eq!(whole_pairs.keys, patch_pairs.keys, "step {n}: the pairs differ");
         }
@@ -548,6 +558,64 @@ mod tests {
         let runs = vec![(1, vec![(0, 64 * MIB)])];
         let c = same(&[(maps.clone(), runs.clone()), (maps, runs)]);
         assert_eq!((c.patched, c.walked), (1, 0));
+    }
+
+    #[test]
+    fn shared_mappings_still_check_runs_and_reassigned_pairs() {
+        let va = 0x10_0000_0000;
+        let mut maps = Rc::new(vec![map(va, 2 * PAGE, 1, 0)]);
+        let mut p = Patcher::default();
+        let mut whole = Pairs::chunked(64 * MIB);
+        let mut patched = Pairs::chunked(64 * MIB);
+        let check = |p: &mut Patcher, maps: &Rc<Vec<Mapping>>, runs: &[(u64, u64)],
+                     whole: &mut Pairs, patched: &mut Pairs| {
+            let by_page = ByPage::new(std::iter::once((1, 4 * PAGE, runs)));
+            let want = addr::build_regions_skipping(maps, whole, 1000, true,
+                &|id, at| by_page.find(id, at), &|id, at| by_page.next_start(id, at));
+            assert_eq!(p.build(maps, &by_page, patched, 1000, true, false), want);
+            assert_eq!(whole.keys, patched.keys);
+            assert_eq!(whole.epoch, patched.epoch);
+            assert!(Rc::ptr_eq(&p.kept[0].maps, maps));
+        };
+        check(&mut p, &maps, &[(0, PAGE)], &mut whole, &mut patched);
+        let runs = [(0, PAGE), (PAGE, PAGE)];
+        check(&mut p, &maps, &runs, &mut whole, &mut patched);
+        assert_eq!((p.counts.patched, p.counts.walked), (1, 1));
+        // Another heap took the first slot. Both runs are unchanged.
+        for pairs in [&mut whole, &mut patched] {
+            let first = pairs.keys[0].unwrap();
+            assert_eq!(pairs.release_keys(&[first]), [1]);
+            assert_eq!(pairs.pair(Pairs::region_key(2, 0, PAGE, 0, PAGE)), Some(1));
+        }
+        check(&mut p, &maps, &runs, &mut whole, &mut patched);
+        assert_eq!((p.counts.patched, p.counts.guarded), (2, 1));
+        // Equal contents need no patch. A later edit must compare with the
+        // original snapshot even though the caller uses copy-on-write.
+        let old = Rc::downgrade(&maps);
+        maps = Rc::new(maps.as_ref().clone());
+        check(&mut p, &maps, &runs, &mut whole, &mut patched);
+        assert!(old.upgrade().is_none());
+        assert_eq!((p.counts.patched, p.counts.walked), (3, 2));
+        Rc::make_mut(&mut maps)[0].offset = PAGE;
+        check(&mut p, &maps, &runs, &mut whole, &mut patched);
+        assert_eq!((p.counts.patched, p.counts.walked), (4, 3));
+    }
+
+    #[test]
+    fn patch_history_releases_evicted_mapping_lists() {
+        let mut p = Patcher::default();
+        let mut pairs = Pairs::chunked(64 * MIB);
+        let by_page = ByPage::new(std::iter::once((1, PAGE, &[(0, PAGE)][..])));
+        let mut weak = Vec::new();
+        for i in 0..=KEPT {
+            let maps = Rc::new(vec![map(0x10_0000_0000, PAGE, 1, 0)]);
+            weak.push(Rc::downgrade(&maps));
+            p.build(&maps, &by_page, &mut pairs, 1000 + i as u32, true, false);
+        }
+        assert!(weak[0].upgrade().is_none());
+        assert!(weak[1..].iter().all(|w| w.strong_count() == 1));
+        drop(p);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
     }
 
     #[test]

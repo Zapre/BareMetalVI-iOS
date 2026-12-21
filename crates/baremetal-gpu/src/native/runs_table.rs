@@ -649,7 +649,7 @@ mod tests {
     }
 
     fn view(offset: u64) -> Rc<PageView> {
-        Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: vec![mapping(0), mapping(offset)], paged: Default::default() })
+        Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: Rc::new(vec![mapping(0), mapping(offset)]), paged: Default::default() })
     }
 
     /// Under `runs`, inputs that built the heap's table give it back unbuilt at the new stamp, also from a view made
@@ -728,7 +728,7 @@ mod tests {
     fn view_now(h: &NativeHost<Recording>) -> Rc<PageView> {
         let (generation, maps) = h.mapping_list();
         let for_gpu = maps.iter().copied().filter(|m| m.at < CPU_AT).collect();
-        let view = Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu, paged: Default::default() });
+        let view = Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: Rc::new(for_gpu), paged: Default::default() });
         *h.page_view.borrow_mut() = Some(((generation, 0), view.clone()));
         view
     }
@@ -987,7 +987,7 @@ mod tests {
                         if reused { kept += 1; } else if same { fallback += 1; } else { different += 1; }
                     }
                     if !reused {
-                        let view = Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: full.clone(), paged: Default::default() });
+                        let view = Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: Rc::new(full.clone()), paged: Default::default() });
                         *h.page_view.borrow_mut() = Some(((generation, 0), view.clone()));
                         let inputs = h.table_inputs(&heap, &view, false);
                         h.place_runs_table_as(Runs::On, &heap, &words(1), h.table_stamp(generation), Some(inputs)).unwrap();
@@ -1125,6 +1125,7 @@ mod tests {
         let table_mappings = || h.memory_table_inputs.borrow()[&heap.start].inputs.view.for_gpu.len();
         h.memory_table(&heap).unwrap();
         assert_eq!((shown(), table_mappings()), (0, 0));
+        assert_eq!(h.page_view(generation, &maps).for_gpu.capacity(), 0, "all mappings hidden");
         // Change a reservation without moving either physical page.
         record(CPU_AT, 2 * SIZE as u64, 0x2004);
         assert_eq!(h.memory.generation(), generation);
@@ -1198,7 +1199,7 @@ mod tests {
             // Rebuild from the physical list and an independent protection oracle.
             let full: Vec<_> = h.memory.gpu_mappings().1.into_iter()
                 .filter(|m| expected[((m.at - AT) / SIZE) as usize]).collect();
-            assert_eq!(h.memory_table_inputs.borrow()[&heap.start].inputs.view.for_gpu, full);
+            assert_eq!(h.memory_table_inputs.borrow()[&heap.start].inputs.view.for_gpu.as_slice(), full);
             let mut c = h.contract.borrow_mut();
             let runs = h.regions.as_ref().unwrap().borrow();
             let by_page = runs.by_page();

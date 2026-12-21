@@ -2184,6 +2184,10 @@ mod tests {
         addr::reserve(addr::PAIRS_BY_PAGE);
         let (mut whole_pairs, mut patch_pairs) = (Pairs::chunked(h_chunk(&r)), Pairs::chunked(h_chunk(&r)));
         let mut patcher = Patcher::default();
+        // The host keeps the previous view in memory_table_inputs until it
+        // publishes the next table. As before, retiring a mapping list is
+        // outside the timer for the patch itself.
+        let mut prior_inputs = None;
         let (mut follows, mut last_frame, mut whole_ns, mut patch_ns) = (0u64, 0u64, 0u128, 0u128);
         for rec in &recs {
             match *rec {
@@ -2219,6 +2223,7 @@ mod tests {
             let has = |k: &addr::PairKey| Pairs::region(k).is_none_or(|(from, size)| r.runs.has(k.pool, from, size));
             whole_pairs.release_where(|k, _, _| has(k));
             patch_pairs.release_where(|k, _, _| has(k));
+            let maps = std::rc::Rc::new(maps);
             let by_page = r.runs.by_page();
             let t = Instant::now();
             let want = addr::build_regions_skipping(&maps, &mut whole_pairs, 1000, true, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
@@ -2231,6 +2236,8 @@ mod tests {
                 panic!("follow {follows} (frame {frame}): the patched table differs at word {at} ({} words whole, {} patched)", want.len(), got.len());
             }
             assert!(whole_pairs.keys == patch_pairs.keys, "follow {follows} (frame {frame}): the pairs differ");
+            assert_eq!(whole_pairs.epoch, patch_pairs.epoch, "follow {follows} (frame {frame}): the pair epochs differ");
+            drop(prior_inputs.replace(maps));
         }
         let c = patcher.counts;
         println!(
