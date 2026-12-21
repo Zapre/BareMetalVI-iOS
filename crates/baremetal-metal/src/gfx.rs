@@ -572,14 +572,6 @@ impl Heap {
         }
     }
 
-    /// The allocation entry `index` names, if any.
-    fn entry_resource(&self, index: usize) -> Option<RawRes> {
-        match &self.dense {
-            Some(dense) => dense.borrow().get(index).map(|(_, r, _)| NonNull::from(ProtocolObject::from_ref(&**r))),
-            None => self.refs.borrow().get(&index).map(|r| NonNull::from(ProtocolObject::from_ref(&*r.0))),
-        }
-    }
-
     /// Whether the set holds allocation `id` as of its last commit.
     fn held(&self, id: usize) -> bool {
         match &self.dense {
@@ -591,9 +583,13 @@ impl Heap {
     /// The allocation entry `index` names, if a pass that reaches it must name it: any, without a
     /// set; with one, only an allocation the set does not hold (left out by its limit).
     fn entry_to_name(&self, index: usize) -> Option<RawRes> {
-        let raw = self.entry_resource(index)?;
+        if let Some(dense) = &self.dense {
+            return dense.borrow().to_name(index, self.set.is_some())
+                .map(|r| NonNull::from(ProtocolObject::from_ref(&**r)));
+        }
+        let raw: RawRes = self.refs.borrow().get(&index).map(|r| NonNull::from(ProtocolObject::from_ref(&*r.0)))?;
         let key = raw.as_ptr().cast::<()>() as usize;
-        (self.set.is_none() || !self.held(key)).then_some(raw)
+        (self.set.is_none() || !self.in_set.borrow().contains(&key)).then_some(raw)
     }
 
     /// Whether a pass that reaches this heap names anything itself: always without a set; with

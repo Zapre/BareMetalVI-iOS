@@ -284,6 +284,16 @@ impl<R, V> Dense<R, V> {
         Some((a.key, &a.resource, slot.view.as_ref()))
     }
 
+    /// A scoped pass names the allocation unless the heap's set already holds it.
+    /// The slot directly indexes the same allocation that `committed(key)` would
+    /// find by hashing the resource pointer. Read its current membership here.
+    #[inline]
+    pub(crate) fn to_name(&self, index: usize, has_set: bool) -> Option<&R> {
+        let slot = self.slot(index)?;
+        let a = self.allocations[slot.allocation as usize].as_ref()?;
+        (!has_set || !a.committed).then_some(&a.resource)
+    }
+
     /// Whether entry `index` names allocation `key` with no view: the raw-buffer rewrite.
     #[inline]
     pub fn is_raw(&self, index: usize, key: usize) -> bool {
@@ -656,6 +666,42 @@ mod tests {
     use std::{collections::{HashMap, HashSet}, rc::Rc};
 
     #[test]
+    fn scoped_entries_follow_allocation_membership_through_reuse_and_pressure() {
+        let mut d = Dense::<usize, usize>::new(3 * PAGE + 1, true);
+        let check = |d: &Dense<usize, usize>| {
+            for i in [0, 1, PAGE - 1, PAGE, 2 * PAGE, 3 * PAGE, 3 * PAGE + 1, usize::MAX] {
+                for has_set in [false, true] {
+                    let old = d.get(i).and_then(|(key, r, _)| (!has_set || !d.committed(key)).then_some(r));
+                    assert_eq!(d.to_name(i, has_set), old, "slot {i}, set {has_set}");
+                }
+            }
+        };
+        check(&d);
+        d.set(0, Some(7), || 70, None);
+        d.set(PAGE, Some(7), || unreachable!(), Some(33));
+        d.set(3 * PAGE, Some(9), || 90, None);
+        check(&d);
+        d.reconcile(|_| {}, |_| {});
+        d.finish_commit();
+        check(&d);
+        d.set(0, Some(8), || 80, None);
+        d.set(PAGE, None, || unreachable!(), None);
+        check(&d);
+        // A reference restored before the commit still uses the committed allocation.
+        d.set(1, Some(7), || unreachable!(), Some(44));
+        check(&d);
+        d.set(1, None, || unreachable!(), None);
+        d.reconcile(|_| {}, |_| {});
+        d.finish_commit();
+        d.set(PAGE - 1, Some(7), || 71, None);
+        assert_eq!(d.to_name(PAGE - 1, true), Some(&71));
+        check(&d);
+        d.shed_to(80, Some(170), |r| *r as u64, |_| {});
+        assert_eq!(d.to_name(3 * PAGE, true), Some(&90));
+        check(&d);
+    }
+
+    #[test]
     fn read_only_flags_match_per_slot_membership_across_sparse_pages() {
         let size = PAGE * 233 + 93;
         let mut slots = ReadOnly::new(size);
@@ -704,6 +750,58 @@ mod tests {
             dense.set(index, Some(key), || Rc::new(key), view);
         }
         dense
+    }
+
+    /// Compare the slot lookup only, before grouping resources or calling Metal.
+    #[test]
+    #[ignore = "synthetic scoped residency timing"]
+    fn scoped_membership_timing() {
+        use std::{hint::black_box, time::Instant};
+        let mut d = heap(824_000, 34_000, 9);
+        let indices: Vec<_> = (0..4096).flat_map(|i| {
+            let start = (i * 12577) % (824_000 - 16);
+            start..start + 16
+        }).collect();
+        for (has_set, budget) in [(false, 0), (true, 17_000), (true, 34_000)] {
+            if has_set {
+                let limit = SetLimit { bytes: budget, step: u64::MAX, floor: 0 };
+                d.reconcile_within(limit, None, |_| 1, |_| 0, |_| {}, |_| {});
+                d.finish_commit();
+                // Even an uncapped heap needs scoped declarations while new entries
+                // await publication. A fully committed clean heap bypasses this scan.
+                if budget == 34_000 {
+                    for (n, &i) in indices.iter().step_by(512).enumerate() {
+                        let key = 34_001 + n;
+                        d.set(i, Some(key), || Rc::new(key), None);
+                    }
+                }
+            }
+            let scan = |direct, out: &mut Vec<usize>| {
+                out.clear();
+                for &i in black_box(&indices) {
+                    let named = if direct {
+                        d.to_name(i, has_set)
+                    } else {
+                        d.get(i).and_then(|(key, r, _)| (!has_set || !d.committed(key)).then_some(r))
+                    };
+                    if let Some(r) = named { out.push(**r); }
+                }
+            };
+            let mut expected = Vec::new();
+            scan(false, &mut expected);
+            let mut actual = Vec::with_capacity(indices.len());
+            let mut times = [vec![], vec![]];
+            for trial in 0..21 {
+                for which in [trial % 2, 1 - trial % 2] {
+                    let start = Instant::now();
+                    scan(which == 1, &mut actual);
+                    times[which].push(start.elapsed().as_nanos());
+                    assert_eq!(actual, expected);
+                }
+            }
+            let [old, direct] = times.map(|mut v| { v.sort_unstable(); v[10] });
+            eprintln!("scoped: budget={budget} slots={} named={} old_ns={old} direct_ns={direct}", indices.len(), expected.len());
+        }
     }
 
     /// No limit from 32 GiB, as before; below it three eighths of the memory, 64 MiB a commit.
@@ -814,6 +912,9 @@ mod tests {
             let named: HashSet<usize> = dense.iter().map(|(_, key, ..)| key).collect();
             let mut outside = HashSet::new();
             dense.each_outside(|key, _| assert!(outside.insert(key)));
+            for (index, key, resource, _) in dense.iter() {
+                assert_eq!(dense.to_name(index, true), outside.contains(&key).then_some(resource));
+            }
             assert!(metal.is_disjoint(&outside), "round {round}: named twice");
             assert_eq!(metal.union(&outside).copied().collect::<HashSet<_>>(), named, "round {round}: one missed");
             assert!(metal.iter().all(|&k| dense.committed(k)) && outside.iter().all(|&k| !dense.committed(k)));
