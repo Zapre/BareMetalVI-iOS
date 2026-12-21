@@ -8,7 +8,7 @@
 //!
 //! What 'Clean' may remove is only data that is ours and stale:
 //! - translation folders of other builds than this app's (the runtime cannot read them), and in
-//!   this build's folder the files the PC's list does not name (a set the PC served before);
+//!   this build's folder loose files absent from the PC's loose list. Its packed map stays;
 //! - shader libraries the PC's list does not name, but only when that list names most of the
 //!   libraries here: a PC that serves a part of its cache lists few, and the rest are still read;
 //! - traces and dumps in `logs/` that are on the PC and verified there by their hash, and MetricKit
@@ -217,6 +217,17 @@ fn old_native_entry(path: &str, active: &str) -> bool {
 
 /// Check again at removal. The automatic title-temp pass only uses the stricter never().
 pub fn allowed_in_clean(path: &str, build: &str) -> bool {
+    // A PC serving loose translations need not know about the phone's packed map.
+    // Retire entries.bmc only when it belongs to a known different translator.
+    if let Some((folder, name)) = path
+        .strip_prefix("Documents/translations/")
+        .and_then(|tail| tail.split_once('/'))
+        && name.eq_ignore_ascii_case("entries.bmc")
+    {
+        return is_build_folder(build)
+            && is_build_folder(folder)
+            && !folder.eq_ignore_ascii_case(build);
+    }
     old_native_entry(path, build) || !never(path)
 }
 
@@ -288,18 +299,22 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
             ),
         });
     }
-    // This build's translations: does the PC's list name any?
+    // Loose translations live under a shard directory. A list with only entries.bmc
+    // says nothing about individual keys or whether the phone has that map yet.
     let current = format!("translations/{}/", ctx.build);
-    let current_listed = ctx
-        .listed
-        .is_some_and(|l| l.iter().any(|p| p.starts_with(&current)));
-    if !current_listed
+    let loose_listed = ctx.listed.is_some_and(|l| {
+        l.iter().any(|p| {
+            p.strip_prefix(&current)
+                .is_some_and(|name| name.contains('/'))
+        })
+    });
+    if !loose_listed
         && entries
             .iter()
             .any(|e| e.path.starts_with(&format!("Documents/{current}")))
     {
         notes.push(format!(
-            "clean: translations/{} is left alone: the PC's list names nothing in it (Sync first)",
+            "clean: keeping translations/{} because the PC lists no loose translations for this build",
             ctx.build
         ));
     }
@@ -350,7 +365,7 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
                 } else if folder != ctx.build {
                     Some(WHY_OTHER_BUILD)
                 } else {
-                    (current_listed && ctx.listed.is_some_and(|l| !l.contains(&rest)))
+                    (loose_listed && ctx.listed.is_some_and(|l| !l.contains(&rest)))
                         .then_some(WHY_OLD_SET)
                 }
             } else if rest
@@ -710,10 +725,58 @@ mod tests {
         );
         assert!(
             p.1.iter()
-                .any(|n| n.contains("is left alone: the PC's list names nothing in it")),
+                .any(|n| n.contains("the PC lists no loose translations for this build")),
             "{:#?}",
             p.1
         );
+    }
+
+    #[test]
+    fn reconnect_cannot_retire_the_active_packed_map() {
+        let packed = format!("translations/{BUILD}/entries.bmc");
+        let active = format!("Documents/{packed}");
+        let old = format!("Documents/translations/{OLD_BUILD}/entries.bmc");
+        let loose = format!("translations/{BUILD}/ab/{}", "0".repeat(62));
+        let entries = [e(&active, 123, TEMP_AGE), e(&old, 456, TEMP_AGE)];
+        for listed in [
+            None,
+            Some(vec![]),
+            Some(vec![loose.clone()]),
+            Some(vec![packed.clone()]),
+            Some(vec![loose, packed]),
+        ] {
+            let mut s = set(&[]);
+            s.listed = listed.map(|names| names.into_iter().collect());
+            assert_eq!(
+                removed(&s.plan(&entries)),
+                [(old.as_str(), WHY_OTHER_BUILD)]
+            );
+        }
+        // Check the removal guard again with each build active, including after an upgrade.
+        assert!(!allowed_in_clean(&active, BUILD));
+        assert!(!allowed_in_clean(&active, &BUILD.to_ascii_uppercase()));
+        assert!(!allowed_in_clean(&active, ""));
+        assert!(allowed_in_clean(&old, BUILD));
+        assert!(!allowed_in_clean(&old, OLD_BUILD));
+        assert!(allowed_in_clean(&active, OLD_BUILD));
+        assert!(!allowed_in_clean(
+            "Documents/library-cache/entries.bmc",
+            BUILD
+        ));
+    }
+
+    #[test]
+    fn a_packed_only_manifest_does_not_list_the_loose_fallback_keys() {
+        let packed = format!("translations/{BUILD}/entries.bmc");
+        let loose = format!("Documents/translations/{BUILD}/ab/{}", "1".repeat(62));
+        let entries = [
+            e(&loose, 100, TEMP_AGE),
+            e(&format!("Documents/{packed}"), 200, TEMP_AGE),
+        ];
+        let s = set(&[packed]);
+        assert!(s.plan(&entries).0.is_empty());
+        // The PC's manifest may be newer than the files on the phone.
+        assert!(s.plan(&entries[..1]).0.is_empty());
     }
 
     #[test]
