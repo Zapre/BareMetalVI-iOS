@@ -4971,7 +4971,7 @@ impl Metal {
         }).transpose()?;
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
-            s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
+            s.blit(crate::pass_timing::blit_key(n))
         });
         let e = Encoding(
             match &timed {
@@ -5775,9 +5775,8 @@ impl Metal {
         }
         let barriers = ComputeBarriers::new(mode, &active, batch_gates || concurrent);
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
-            let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
-            s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
+            let key = crate::pass_timing::compute_key(&active, batch_gates || concurrent, |k| self.pipe_name(k));
+            s.compute(key, dispatch_type)
         });
         let e = Encoding(
             match &timed {
@@ -6198,7 +6197,8 @@ impl Metal {
         if let Some(s) = self.samples.borrow_mut().as_mut() {
             let ids = crate::pass_timing::tally(rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
-            s.render(&desc, crate::pass_timing::key("render", "draws", rp.draws.len(), &pipes));
+            let key = crate::pass_timing::render_key(rp.draws.len(), &pipes, (!targetless).then_some(rt_size));
+            s.render(&desc, key);
         }
         let e = Encoding(cb.renderCommandEncoderWithDescriptor(&desc).ok_or_else(|| {
             // Metal refuses an encoder whose attachments disagree (size, sample count, format

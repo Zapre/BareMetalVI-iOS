@@ -12,6 +12,9 @@
 //! command buffers not sampled. A `pass timing by program` line follows: every timed pass's time
 //! added to its programs (a pass of several programs is shared among them by dispatch or draw
 //! count, an estimate), the longest first, with the share of the passes' time they hold.
+//! A third line, `pass workload`, groups every resolved pass by kind, rendering extent or
+//! compute work. Each field is a pass count and GPU milliseconds for the same reporting window.
+//! Each axis partitions the whole of its pass kind. Adding across axes would count it twice.
 //!
 //! A device without timestamp counters at stage boundaries logs that once and times nothing. A
 //! submission split into pieces (`BAREMETAL_PASSES_PER_BUFFER`), one whose sample buffer could not
@@ -21,6 +24,7 @@
 //! clocks (`sampleTimestamps:gpuTimestamp:`), taken when timing starts and again at each line.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,9 +51,116 @@ fn asked_value(v: Option<&str>) -> bool {
     v.is_some_and(|v| !matches!(v.trim(), "" | "0"))
 }
 
+/// Facts already available at encode time. A render extent is the intersection Metal renders
+/// into, even if the attachments are different sizes. None denotes a pass without attachments.
+/// Neither the viewport nor the number of fragments shaded follows from the extent.
+#[derive(Clone, Copy)]
+enum Work {
+    Render(Option<(usize, usize)>),
+    Compute(Compute),
+    Blit,
+}
+
+/// Counts submitted dispatches. Indirect records can be gated off on the GPU. A missing
+/// buffer-only proof leaves access unknown. The barrier count covers the final boundaries
+/// between dispatches, excluding internal gate synchronization and encoder fences.
+#[derive(Clone, Copy, Default)]
+struct Compute {
+    dispatches: usize,
+    indirect: usize,
+    buffers: usize,
+    barriers: usize,
+}
+
+impl Compute {
+    fn record(&mut self, indirect: bool, buffer_only: bool, barrier: bool) {
+        self.dispatches += 1;
+        self.indirect += usize::from(indirect);
+        self.buffers += usize::from(buffer_only);
+        self.barriers += usize::from(barrier);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bin {
+    passes: u64,
+    ticks: u64,
+}
+
+impl Bin {
+    fn add(&mut self, ticks: u64) {
+        self.passes += 1;
+        self.ticks += ticks;
+    }
+}
+
+/// Fixed bins avoid changing the existing top-pass keys, ranking or sample count.
+#[derive(Default)]
+struct Breakdown {
+    kind: [Bin; 3],
+    extent: [Bin; 8],
+    dispatches: [Bin; 5],
+    arguments: [Bin; 3],
+    access: [Bin; 3],
+    barriers: [Bin; 5],
+}
+
+impl Breakdown {
+    fn add(&mut self, work: Work, ticks: u64) {
+        match work {
+            Work::Render(size) => {
+                self.kind[0].add(ticks);
+                let bin = match size {
+                    Some((640, 360)) => 0,
+                    Some((1280, 720)) => 1,
+                    Some((1920, 1080)) => 2,
+                    Some((3840, 2160)) => 3,
+                    Some((2048, 2048)) => 4,
+                    Some((4096, 4096)) => 5,
+                    Some(_) => 6,
+                    None => 7,
+                };
+                self.extent[bin].add(ticks);
+            }
+            Work::Compute(c) => {
+                self.kind[1].add(ticks);
+                let n = c.dispatches;
+                let composition = |k| if k == 0 { 0 } else if k == n { 1 } else { 2 };
+                self.dispatches[[4, 32, 127, 512].partition_point(|&limit| n > limit)].add(ticks);
+                self.arguments[composition(c.indirect)].add(ticks);
+                self.access[composition(c.buffers)].add(ticks);
+                self.barriers[[0, 4, 32, 127].partition_point(|&limit| c.barriers > limit)].add(ticks);
+            }
+            Work::Blit => self.kind[2].add(ticks),
+        }
+    }
+
+    fn report(&self, ns_per_tick: f64) -> String {
+        fn axis<const N: usize>(out: &mut String, name: &str, bins: &[Bin; N], labels: [&str; N], unit: f64) {
+            for (bin, label) in bins.iter().zip(labels) {
+                if bin.passes != 0 {
+                    let ms = bin.ticks as f64 * unit;
+                    let _ = write!(out, " {name}.{label}={}/{ms:.3}", bin.passes);
+                }
+            }
+        }
+        let unit = ns_per_tick / 1e6;
+        let mut out = String::from("passes/ms");
+        axis(&mut out, "kind", &self.kind, ["render", "compute", "blit"], unit);
+        let sizes = ["640x360", "1280x720", "1920x1080", "3840x2160", "2048x2048", "4096x4096", "other", "targetless"];
+        axis(&mut out, "extent", &self.extent, sizes, unit);
+        axis(&mut out, "dispatches", &self.dispatches, ["1-4", "5-32", "33-127", "128-512", "513+"], unit);
+        axis(&mut out, "args", &self.arguments, ["direct", "indirect", "mixed"], unit);
+        axis(&mut out, "access", &self.access, ["unknown", "buffers", "mixed"], unit);
+        axis(&mut out, "barriers", &self.barriers, ["0", "1-4", "5-32", "33-127", "128+"], unit);
+        out
+    }
+}
+
 /// What the timed passes added up to since the last line.
 #[derive(Default)]
 pub(crate) struct Totals {
+    breakdown: Breakdown,
     /// Per key: passes seen, GPU ticks.
     passes: HashMap<String, (u64, u64)>,
     /// Per program: dispatches or draws, GPU ticks (its share of each pass).
@@ -66,6 +177,7 @@ pub(crate) struct Totals {
 impl Totals {
     /// Adds one timed pass of `ticks`.
     fn add(&mut self, key: &Key, ticks: u64) {
+        self.breakdown.add(key.work, ticks);
         let e = self.passes.entry(key.text.clone()).or_default();
         e.0 += 1;
         e.1 += ticks;
@@ -289,10 +401,12 @@ impl Sink {
         }
         let ns_per_tick = ns_per_tick(self.start, clocks(&self.dev));
         let (line, programs) = report(&t, ns_per_tick);
+        let breakdown = t.breakdown.report(ns_per_tick);
         *t = Totals { since: Some(Instant::now()), ..Totals::default() };
         drop(t);
         tracing::info!("pass timing: {line}");
         tracing::info!("pass timing by program: {programs}");
+        tracing::info!("pass workload: {breakdown}");
     }
 
     /// Counts a command buffer not sampled (one the GPU failed).
@@ -348,12 +462,41 @@ fn report(t: &Totals, ns_per_tick: f64) -> (String, String) {
 pub(crate) struct Key {
     text: String,
     programs: Vec<(String, usize)>,
+    work: Work,
 }
 
-/// The key of a pass: its pipelines' names (or addresses), each once with its count, and what it
-/// holds in all (`what`: "dispatches", "draws", "ops"). A pass of no pipeline (a blit, a render
-/// pass that only clears) is filed under its kind as a program.
-pub(crate) fn key(kind: &str, what: &str, count: usize, pipes: &[(String, usize)]) -> Key {
+pub(crate) fn blit_key(ops: usize) -> Key {
+    key(Work::Blit, ops, &[])
+}
+
+pub(crate) fn render_key(draws: usize, pipes: &[(String, usize)], extent: Option<(usize, usize)>) -> Key {
+    key(Work::Render(extent), draws, pipes)
+}
+
+/// Reuse the existing pipeline tally traversal. The caller has already planned the dispatches
+/// and their barriers. No new Metal queries, encoder splits or indirect-buffer reads.
+pub(crate) fn compute_key(
+    active: &[(&crate::backend::Dispatch<'_, crate::metal::Metal>, crate::backend::BarrierBefore)],
+    barriers_enabled: bool,
+    pipe_name: impl Fn(usize) -> String,
+) -> Key {
+    let mut c = Compute::default();
+    let ids = tally(active.iter().map(|(d, before)| {
+        c.record(d.indirect.is_some(), d.heap_access.buffer_only, barriers_enabled && before.is_set());
+        Retained::as_ptr(&d.pipeline.0) as *const u8 as usize
+    }));
+    let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (pipe_name(k), n)).collect();
+    key(Work::Compute(c), c.dispatches, &pipes)
+}
+
+/// Preserve the original text keys. A blit or a render pass that only clears is filed under
+/// its kind as a program.
+fn key(work: Work, count: usize, pipes: &[(String, usize)]) -> Key {
+    let (kind, what) = match work {
+        Work::Render(_) => ("render", "draws"),
+        Work::Compute(_) => ("compute", "dispatches"),
+        Work::Blit => ("blit", "ops"),
+    };
     let mut k = format!("{kind} {count} {what}");
     for (name, n) in pipes.iter().take(4) {
         k.push_str(&format!(" {name}x{n}"));
@@ -362,7 +505,7 @@ pub(crate) fn key(kind: &str, what: &str, count: usize, pipes: &[(String, usize)
         k.push_str(&format!(" +{}", pipes.len() - 4));
     }
     let programs = if pipes.is_empty() { vec![(format!("{kind} (no pipeline)"), 1)] } else { pipes.to_vec() };
-    Key { text: k, programs }
+    Key { text: k, programs, work }
 }
 
 /// Counts the distinct values of `ids`, in first-seen order.
@@ -381,6 +524,11 @@ pub(crate) fn tally(ids: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
 mod tests {
     use super::*;
 
+    fn direct(dispatches: usize, pipes: &[(String, usize)]) -> Key {
+        let c = Compute { dispatches, ..Compute::default() };
+        key(Work::Compute(c), dispatches, pipes)
+    }
+
     #[test]
     fn the_switch_is_on_for_any_value_but_zero() {
         assert!(!asked_value(None), "unset is off");
@@ -395,10 +543,10 @@ mod tests {
     #[test]
     fn the_report_ranks_passes_by_time_and_shares_the_buffers_time() {
         let mut t = Totals::default();
-        let slow = key("compute", "dispatches", 1, &[("slow".into(), 1)]);
+        let slow = direct(1, &[("slow".into(), 1)]);
         t.add(&slow, 1_500_000);
         t.add(&slow, 1_500_000);
-        t.add(&key("blit", "ops", 1, &[]), 1_000_000);
+        t.add(&blit_key(1), 1_000_000);
         t.buffers = (0.008, 2);
         t.unsampled = 3;
         let (line, _) = report(&t, 1.0);
@@ -415,9 +563,9 @@ mod tests {
     fn every_pass_adds_to_its_programs_shared_by_count() {
         let mut t = Totals::default();
         // 4 ms over 3 dispatches of a and 1 of b; then 2 ms of b alone; then a 1 ms blit.
-        t.add(&key("compute", "dispatches", 4, &[("a".into(), 3), ("b".into(), 1)]), 4_000_000);
-        t.add(&key("compute", "dispatches", 2, &[("b".into(), 2)]), 2_000_000);
-        t.add(&key("blit", "ops", 5, &[]), 1_000_000);
+        t.add(&direct(4, &[("a".into(), 3), ("b".into(), 1)]), 4_000_000);
+        t.add(&direct(2, &[("b".into(), 2)]), 2_000_000);
+        t.add(&blit_key(5), 1_000_000);
         let (_, by) = report(&t, 1.0);
         assert!(
             by.starts_with("3 programs; the top 3 hold 100% of 7.0 ms; 57% is from passes of several programs"),
@@ -434,7 +582,57 @@ mod tests {
         let t = tally([5, 7, 5, 5].into_iter());
         assert_eq!(t, vec![(5, 3), (7, 1)]);
         let pipes: Vec<(String, usize)> = t.iter().map(|&(k, n)| (format!("p{k}"), n)).collect();
-        assert_eq!(key("render", "draws", 4, &pipes).text, "render 4 draws p5x3 p7x1");
+        assert_eq!(render_key(4, &pipes, None).text, "render 4 draws p5x3 p7x1");
+    }
+
+    #[test]
+    fn extents_partition_render_ticks_without_fragmenting_legacy_keys() {
+        let mut t = Totals::default();
+        for size in [(640, 360), (1280, 720), (1920, 1080), (3840, 2160), (2048, 2048), (4096, 4096), (853, 480)] {
+            t.add(&render_key(0, &[], Some(size)), 500_000);
+        }
+        t.add(&render_key(0, &[], None), 1_000_000);
+        t.add(&blit_key(2), 250_000);
+        assert_eq!(t.passes["render 0 draws"], (8, 4_500_000));
+        assert_eq!(t.passes.len(), 2);
+        assert_eq!(t.breakdown.report(2.0), concat!(
+            "passes/ms kind.render=8/9.000 kind.blit=1/0.500",
+            " extent.640x360=1/1.000 extent.1280x720=1/1.000 extent.1920x1080=1/1.000",
+            " extent.3840x2160=1/1.000 extent.2048x2048=1/1.000 extent.4096x4096=1/1.000",
+            " extent.other=1/1.000 extent.targetless=1/2.000",
+        ));
+    }
+
+    #[test]
+    fn unknown_or_mixed_access_never_counts_as_buffer_only() {
+        let mut t = Totals::default();
+        let mut c = Compute::default();
+        c.record(true, true, false);
+        t.add(&key(Work::Compute(c), 1, &[]), 1_000_000);
+        c.record(false, false, true);
+        t.add(&key(Work::Compute(c), 2, &[]), 2_000_000);
+        t.add(&direct(2, &[]), 3_000_000);
+        assert_eq!(t.breakdown.report(1.0), concat!(
+            "passes/ms kind.compute=3/6.000 dispatches.1-4=3/6.000",
+            " args.direct=1/3.000 args.indirect=1/1.000 args.mixed=1/2.000",
+            " access.unknown=1/3.000 access.buffers=1/1.000 access.mixed=1/2.000",
+            " barriers.0=2/4.000 barriers.1-4=1/2.000",
+        ));
+    }
+
+    #[test]
+    fn compute_axes_each_account_for_every_sample_once_at_cutoffs() {
+        let mut b = Breakdown::default();
+        for (dispatches, barriers) in [(1, 0), (4, 1), (5, 4), (32, 5), (33, 32), (127, 33), (128, 127), (512, 128), (513, 512)] {
+            b.add(Work::Compute(Compute { dispatches, barriers, ..Compute::default() }), 100);
+        }
+        for axis in [&b.kind[..], &b.dispatches, &b.arguments, &b.access, &b.barriers] {
+            assert_eq!(axis.iter().map(|v| v.passes).sum::<u64>(), 9);
+            assert_eq!(axis.iter().map(|v| v.ticks).sum::<u64>(), 900);
+        }
+        assert_eq!(b.dispatches.map(|v| v.passes), [2, 2, 2, 2, 1]);
+        assert_eq!(b.barriers.map(|v| v.passes), [1, 2, 2, 2, 2]);
+        assert_eq!(Breakdown::default().report(1.0), "passes/ms");
     }
 
     #[test]
