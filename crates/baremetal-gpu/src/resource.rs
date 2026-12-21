@@ -144,6 +144,10 @@ pub fn kit_layout(layout: u32) {
 /// gives it (`baremetal-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    texture_layout_for(desc, crate::console::current().texture_pipes())
+}
+
+fn texture_layout_for(desc: &ResourceDesc, pipes: texture::PipeConfig) -> Option<texture::Texture> {
     use texture::{Dimension, Swizzle, TextureDesc};
     #[cfg(test)]
     LAYOUTS_BUILT.with(|n| n.set(n.get() + 1));
@@ -178,7 +182,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
             samples: desc.sample_count.max(1),
             swizzle,
         },
-        crate::console::current().texture_pipes(),
+        pipes,
     )
     .ok()
 }
@@ -1208,8 +1212,74 @@ pub(crate) fn buffer_base(this: This) -> Option<(u64, u64, bool)> {
     })
 }
 
+// Placed views can repeat one layout at many addresses under the title lock.
+// Keep only format data. The caller always supplies the current address.
+#[cfg(any(target_vendor = "apple", test))]
+const NATIVE_SLOTS: usize = 32;
+
+#[cfg(any(target_vendor = "apple", test))]
+struct NativeLayout {
+    desc: ResourceDesc,
+    pipes: texture::PipeConfig,
+    texture: texture::Texture,
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+struct LayoutSlot {
+    seen: u64,
+    kept: Option<NativeLayout>,
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+thread_local! {
+    static NATIVE_LAYOUTS: std::cell::RefCell<[LayoutSlot; NATIVE_SLOTS]> =
+        const { std::cell::RefCell::new([const { LayoutSlot { seen: 0, kept: None } }; NATIVE_SLOTS]) };
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+fn first_plane(t: &texture::Texture) -> Option<(texture::Layout, usize)> {
+    Some((t.planes.first()?.layout.clone(), usize::try_from(t.size).ok()?))
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+fn native_layout(desc: &ResourceDesc, pipes: texture::PipeConfig) -> Option<(texture::Layout, usize)> {
+    // A direct map bounds both lookup and retention. The full fields determine
+    // equality, including the pipe configuration used to build the XOR tables.
+    let key = desc.width ^ (u64::from(desc.height) << 16) ^ (u64::from(desc.format) << 32)
+        ^ (u64::from(desc.layout) << 40) ^ (u64::from(desc.flags) << 52);
+    let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - NATIVE_SLOTS.ilog2())) as usize;
+    let mut keep = false;
+    if let Ok(Some(pair)) = NATIVE_LAYOUTS.try_with(|cache| {
+        let entry = &mut cache.try_borrow_mut().ok()?[slot];
+        if let Some(hit) = &entry.kept
+            && hit.desc == *desc && hit.pipes == pipes
+        {
+            return first_plane(&hit.texture);
+        }
+        keep = entry.seen == key;
+        entry.seen = key;
+        None
+    }) {
+        kit_layout(desc.layout);
+        return Some(pair);
+    }
+    // No borrow while building a layout, reporting diagnostics or releasing
+    // an evicted texture. Failed descriptors are never kept.
+    let texture = texture_layout_for(desc, pipes)?;
+    if !keep {
+        // A single visit can move the plane out directly. Only pay for a
+        // clone on a repeated shape, leaving a hot layout in place meanwhile.
+        return Some((texture.planes.into_iter().next()?.layout, usize::try_from(texture.size).ok()?));
+    }
+    let pair = first_plane(&texture)?;
+    let _ = NATIVE_LAYOUTS.try_with(|cache| {
+        cache.try_borrow_mut().ok()?[slot].kept.replace(NativeLayout { desc: *desc, pipes, texture })
+    });
+    Some(pair)
+}
+
 /// A title texture's description and memory for the native host.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", test))]
 fn native_info(desc: &ResourceDesc, memory: *const u8) -> Option<crate::native::textures::TextureInfo> {
     use baremetal_formats::texture::Dimension;
     const TEXTURE_1D: u32 = 2;
@@ -1220,7 +1290,7 @@ fn native_info(desc: &ResourceDesc, memory: *const u8) -> Option<crate::native::
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    let layout = texture_layout(desc)?;
+    let (layout, size) = native_layout(desc, crate::console::current().texture_pipes())?;
     Some(crate::native::textures::TextureInfo {
         dimension,
         format: desc.format,
@@ -1228,9 +1298,9 @@ fn native_info(desc: &ResourceDesc, memory: *const u8) -> Option<crate::native::
         height: desc.height,
         depth_or_layers: u32::from(desc.depth_or_array_size),
         flags: desc.flags,
-        layout: layout.planes.first()?.layout.clone(),
+        layout,
         memory,
-        size: usize::try_from(layout.size).ok()?,
+        size,
     })
 }
 
@@ -1291,7 +1361,7 @@ thread_local! {
 
 /// The texture of resource description `words` placed at `address` (a view of memory the title
 /// laid out itself).
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", test))]
 pub(crate) fn placed_info(address: u64, words: &[u32; 14]) -> Option<crate::native::textures::TextureInfo> {
     // Words 1 and 13 are padding (stack bytes in the title's records).
     let mut words = *words;
@@ -2120,6 +2190,107 @@ mod tests {
         };
         let texture = texture_layout(&desc).unwrap();
         assert_eq!(texture.planes[0].layout.offset(0, 21, 57, 0), Ok(0x4554));
+    }
+
+    #[test]
+    fn native_layout_reuses_only_description_and_reattaches_memory() {
+        let pixels = [0u8; 2];
+        let mut words = [3, 41, 0, 0, 256, 0, 128, 1 | (6 << 16), 28, 1, 0, 0, 0, 73];
+        placed_info(pixels.as_ptr() as u64, &words).unwrap();
+        let first = placed_info(pixels.as_ptr() as u64, &words).unwrap();
+        let built = LAYOUTS_BUILT.get();
+        // Padding and the backing address change independently of the layout.
+        (words[1], words[13]) = (0xdead, 0xbeef);
+        let second = placed_info(pixels[1..].as_ptr() as u64, &words).unwrap();
+        assert_eq!(first.layout, second.layout);
+        assert_eq!(first.memory, pixels.as_ptr());
+        assert_eq!(second.memory, pixels[1..].as_ptr());
+        assert_eq!(LAYOUTS_BUILT.get(), built);
+        let desc = texture(256, 128, 28, 6);
+        let from_resource = native_info(&desc, std::ptr::null()).unwrap();
+        assert!(from_resource.memory.is_null());
+        assert_eq!(from_resource.layout, first.layout);
+        assert_eq!(LAYOUTS_BUILT.get(), built);
+        std::thread::spawn(move || {
+            let before = LAYOUTS_BUILT.get();
+            assert!(native_info(&desc, std::ptr::null()).is_some());
+            assert_eq!(LAYOUTS_BUILT.get() - before, 1);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn native_layout_matches_fresh_builds_across_pipes_and_collisions() {
+        let x = texture::PipeConfig::SERIES_X;
+        let s = texture::PipeConfig::SERIES_S;
+        let d = ResourceDesc { layout: 0x11b, ..texture(256, 256, 41, 1) };
+        for pipes in [x, s, x] {
+            for desc in [
+                d, ResourceDesc { depth_or_array_size: 6, ..d },
+                ResourceDesc { sample_count: 4, ..d }, d,
+                ResourceDesc { flags: 2, ..texture(320, 180, 45, 1) },
+                ResourceDesc { dimension: 4, depth_or_array_size: 8, ..texture(32, 32, 28, 3) },
+                ResourceDesc { dimension: 2, ..texture(128, 1, 28, 0) },
+                texture(512, 512, 98, 10),
+            ] {
+                let fresh = first_plane(&texture_layout_for(&desc, pipes).unwrap()).unwrap();
+                assert_eq!(native_layout(&desc, pipes).unwrap(), fresh);
+                assert_eq!(native_layout(&desc, pipes).unwrap(), fresh);
+                let built = LAYOUTS_BUILT.get();
+                assert_eq!(native_layout(&desc, pipes).unwrap(), fresh);
+                assert_eq!(LAYOUTS_BUILT.get(), built);
+            }
+            // Keep the same descriptor hot across the pipe change.
+            assert_eq!(native_layout(&d, pipes), texture_layout_for(&d, pipes).as_ref().and_then(first_plane));
+        }
+        for layout in [2, 3, 0x1000, 0x700] {
+            let bad = ResourceDesc { layout, ..d };
+            let built = LAYOUTS_BUILT.get();
+            for _ in 0..2 {
+                assert!(native_layout(&bad, s).is_none());
+            }
+            assert_eq!(LAYOUTS_BUILT.get() - built, 2);
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing of repeated and cold layout queries"]
+    fn benchmark_native_layout() {
+        use std::{hint::black_box, time::Instant};
+        const N: usize = 200_000;
+        for (name, distinct) in [("one", 1), ("eight", 8), ("cold", N)] {
+            let descriptions: Vec<_> = (0..distinct).map(|i| {
+                let mut d = texture(128 + (i % 1024) as u64, 128 + (i / 1024) as u32, 28, 7);
+                if i % 2 == 0 { d.layout = 0x11b; }
+                d
+            }).collect();
+            let timed = |cached: bool| {
+                NATIVE_LAYOUTS.with(|cache| {
+                    *cache.borrow_mut() = [const { LayoutSlot { seen: 0, kept: None } }; NATIVE_SLOTS];
+                });
+                let builds = LAYOUTS_BUILT.get();
+                let start = Instant::now();
+                for i in 0..N {
+                    let d = black_box(&descriptions[i % distinct]);
+                    let pipes = crate::console::current().texture_pipes();
+                    let pair = if cached {
+                        native_layout(d, pipes)
+                    } else {
+                        texture_layout_for(d, pipes).as_ref().and_then(first_plane)
+                    };
+                    black_box(pair.unwrap());
+                }
+                (start.elapsed().as_nanos() / N as u128, LAYOUTS_BUILT.get() - builds)
+            };
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            for pass in 0..7 {
+                if pass % 2 == 0 { old.push(timed(false)); }
+                new.push(timed(true));
+                if pass % 2 == 1 { old.push(timed(false)); }
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            eprintln!("{name} (ns, builds/{N}): {:?} -> {:?}", old[3], new[3]);
+        }
     }
 
     #[test]

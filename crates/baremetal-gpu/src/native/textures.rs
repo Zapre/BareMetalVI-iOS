@@ -2027,14 +2027,39 @@ fn apply_probe<B: ResourceBackend>(
 /// The key of a texture a view names by address and description (no resource object): a number no
 /// object address has (the top bit is set).
 pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
-    let mut h = blake3::Hasher::new();
-    h.update(&address.to_le_bytes());
-    for (i, w) in description.iter().enumerate() {
-        // Words 1 and 13 are padding (stack bytes in the title's records).
-        h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
+    // The complete key fits in 64 bytes. Preserve the little-endian encoding
+    // while skipping the title's two uninitialized padding words.
+    let mut bytes = [0_u8; 64];
+    bytes[..8].copy_from_slice(&address.to_le_bytes());
+    for (index, word) in description.iter().enumerate() {
+        if index != 1 && index != 13 {
+            let start = 8 + index * 4;
+            bytes[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        }
     }
-    let b = h.finalize();
+    let b = blake3::hash(&bytes);
     (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+}
+
+#[cfg(test)]
+#[test]
+fn placed_keys_keep_the_existing_byte_order_and_padding() {
+    for i in 0..4096_u64 {
+        let address = i.wrapping_mul(0x0102_0304_0506_0708);
+        let mut desc = std::array::from_fn(|j| address.rotate_left(j as u32) as u32);
+        let mut existing = blake3::Hasher::new();
+        existing.update(&address.to_le_bytes());
+        for (j, &word) in desc.iter().enumerate() {
+            let word = if j == 1 || j == 13 { 0 } else { word };
+            existing.update(&word.to_le_bytes());
+        }
+        let digest = existing.finalize();
+        let expected = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) | 1 << 63;
+        assert_eq!(placed_key(address, &desc), expected as usize);
+        desc[1] ^= u32::MAX;
+        desc[13] ^= u32::MAX;
+        assert_eq!(placed_key(address, &desc), expected as usize);
+    }
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
