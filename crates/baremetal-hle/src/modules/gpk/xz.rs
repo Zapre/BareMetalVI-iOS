@@ -35,6 +35,20 @@ fn varint(d: &[u8], at: &mut usize) -> R<u64> {
 
 /// Decodes a whole .xz stream; `size_hint` is the expected decoded size (the buffer grows if it is wrong).
 pub fn decode(src: &[u8], size_hint: usize) -> R<Vec<u8>> {
+    decode_stream(src, size_hint, usize::MAX)
+}
+
+/// Decode a pack entry of known length. Check each chunk against the remaining
+/// space across all blocks before appending any bytes from it.
+pub fn decode_bounded(src: &[u8], expected: usize) -> R<Vec<u8>> {
+    let out = decode_stream(src, expected, expected)?;
+    if out.len() != expected {
+        return Err(XzError("decoded stream shorter than expected"));
+    }
+    Ok(out)
+}
+
+fn decode_stream(src: &[u8], size_hint: usize, limit: usize) -> R<Vec<u8>> {
     if src.len() < 12 || src[..6] != [0xFD, b'7', b'z', b'X', b'Z', 0] {
         return Err(XzError("not an xz stream"));
     }
@@ -45,7 +59,8 @@ pub fn decode(src: &[u8], size_hint: usize) -> R<Vec<u8>> {
         10 => 32,
         _ => return Err(XzError("unknown check")),
     };
-    let mut out = Vec::with_capacity(size_hint);
+    let mut out = Vec::new();
+    out.try_reserve_exact(size_hint).map_err(|_| XzError("cannot allocate output"))?;
     let mut at = 12;
     loop {
         let first = *src.get(at).ok_or(XzError("truncated"))?;
@@ -68,13 +83,12 @@ pub fn decode(src: &[u8], size_hint: usize) -> R<Vec<u8>> {
         if varint(header, &mut p)? != 0x21 {
             return Err(XzError("filter is not LZMA2"));
         }
-        let props = varint(header, &mut p)? as usize;
-        p += props;
-        if p > header_len - 4 {
+        let props = varint(header, &mut p)?;
+        if p > header_len - 4 || props > (header_len - 4 - p) as u64 {
             return Err(XzError("bad block header"));
         }
         at += header_len;
-        let used = lzma2(&src[at..], &mut out)?;
+        let used = lzma2(&src[at..], &mut out, limit)?;
         at += (used + 3) & !3;
         at += check_len;
     }
@@ -95,7 +109,7 @@ pub fn decode(src: &[u8], size_hint: usize) -> R<Vec<u8>> {
 
 /// Decodes LZMA2 chunks from `src` onto the end of `out` (earlier bytes of `out` are not referenced: every
 /// block starts with a dictionary reset). Returns the bytes of `src` used, including the end marker.
-fn lzma2(src: &[u8], out: &mut Vec<u8>) -> R<usize> {
+fn lzma2(src: &[u8], out: &mut Vec<u8>, limit: usize) -> R<usize> {
     let mut at = 0;
     let mut lzma: Option<Lzma> = None;
     let mut base = out.len();
@@ -117,11 +131,17 @@ fn lzma2(src: &[u8], out: &mut Vec<u8>) -> R<usize> {
             }
             let n = be16(at)? + 1;
             at += 2;
+            if n > limit.saturating_sub(out.len()) {
+                return Err(XzError("chunk exceeds output limit"));
+            }
             out.extend_from_slice(src.get(at..at + n).ok_or(XzError("truncated chunk"))?);
             at += n;
             continue;
         }
         let unpacked = (((control & 0x1F) as usize) << 16 | be16(at)?) + 1;
+        if unpacked > limit.saturating_sub(out.len()) {
+            return Err(XzError("chunk exceeds output limit"));
+        }
         let packed = be16(at + 2)? + 1;
         at += 4;
         let reset = (control >> 5) & 3;
@@ -427,6 +447,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounded_decode_requires_the_exact_size_and_hints_still_allow_growth() {
+        // Python lzma.compress(b'abc', preset=3, check=lzma.CHECK_NONE), a raw chunk.
+        let src = [
+            253, 55, 122, 88, 90, 0, 0, 0, 255, 18, 217, 65, 2, 0, 33, 1, 20, 0, 0, 0, 255, 231,
+            236, 9, 1, 0, 2, 97, 98, 99, 0, 0, 0, 1, 19, 3, 3, 165, 96, 216, 6, 114, 158, 122, 1,
+            0, 0, 0, 0, 0, 89, 90,
+        ];
+        assert_eq!(decode(&src, 0).unwrap(), b"abc");
+        assert_eq!(decode(&src, 10).unwrap(), b"abc");
+        assert_eq!(decode_bounded(&src, 3).unwrap(), b"abc");
+        assert_eq!(decode_bounded(&src, 2), Err(XzError("chunk exceeds output limit")));
+        assert_eq!(decode_bounded(&src, 4), Err(XzError("decoded stream shorter than expected")));
+        assert!(decode_bounded(&src, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn oversized_chunks_are_rejected_before_appending_or_starting_the_decoder() {
+        let mut out = vec![9];
+        // The first raw chunk fits, the next would overrun by one byte.
+        let raw = [1, 0, 0, 8, 2, 0, 1, 7, 6, 0];
+        assert_eq!(lzma2(&raw, &mut out, 3), Err(XzError("chunk exceeds output limit")));
+        assert_eq!(out, [9, 8]);
+        // A fresh block starts with a dictionary reset and declares two output
+        // bytes. Even a truncated header must hit the bound before LZMA setup.
+        assert_eq!(lzma2(&[0xe0, 0, 1], &mut out, 3), Err(XzError("chunk exceeds output limit")));
+        assert_eq!(out, [9, 8]);
+    }
+
+    #[test]
+    fn oversized_property_lengths_do_not_wrap_into_the_header() {
+        let mut src = vec![0xfd, b'7', b'z', b'X', b'Z', 0, 0, 0, 0, 0, 0, 0];
+        src.extend([3, 0, 0x21, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0]);
+        assert_eq!(decode_bounded(&src, 0), Err(XzError("bad block header")));
+    }
+
+    #[test]
     fn a_decoded_prefix_does_not_prove_the_stream_is_complete() {
         // Python lzma.compress(b'A' * 64, preset=3, check=lzma.CHECK_NONE).
         let src = [
@@ -435,6 +491,9 @@ mod tests {
             96, 14, 119, 230, 6, 114, 158, 122, 1, 0, 0, 0, 0, 0, 89, 90,
         ];
         assert_eq!(decode(&src, 64).unwrap(), [b'A'; 64]);
+        assert_eq!(decode_bounded(&src, 64).unwrap(), [b'A'; 64]);
+        assert_eq!(decode_bounded(&src, 63), Err(XzError("chunk exceeds output limit")));
+        assert!(decode_bounded(&src, 65).is_err());
         for end in 0..src.len() {
             assert!(decode(&src[..end], 64).is_err(), "end {end}");
         }
@@ -457,7 +516,7 @@ mod tests {
             0x90, 0x7c, 0x14, 0xe6, 0x72, 0x39, 0x7f, 0x67, 0x75, 0x56, 0xeb, 0xf8, 0x00, 0x00,
         ];
         let mut out = vec![5];
-        assert_eq!(lzma2(&src, &mut out), Ok(src.len()));
+        assert_eq!(lzma2(&src, &mut out, 322), Ok(src.len()));
         assert_eq!(out[..2], [5, 0xf0]);
         assert_eq!(out[2..], b"abc\0xyz\0".repeat(40));
     }
