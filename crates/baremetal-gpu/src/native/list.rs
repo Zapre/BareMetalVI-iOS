@@ -297,6 +297,30 @@ impl TitleViews {
         self.held += 1;
     }
 
+    /// Pages reached by [first, last] in a two-MiB window, in bytes relative to its start.
+    /// A view shorter than one MiB can cross into the next bucket, but no farther.
+    #[inline]
+    fn page_bits(first: u64, last: u64) -> u128 {
+        (u128::MAX << (first / Self::PAGE)) & (u128::MAX >> (127 - (last / Self::PAGE).min(127)))
+    }
+
+    /// Discard stale slots during the walk, as a write can move a view between buckets.
+    fn scan_bucket(
+        entries: &Entries<TitleView>,
+        mib: u64,
+        list: &mut Vec<usize>,
+        found: &mut Vec<usize>,
+        reaches: impl Fn(u64, u64) -> bool,
+    ) {
+        list.retain(|&i| match entries.get(&i) {
+            Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
+                if reaches(addr, len) { found.push(i); }
+                true
+            }
+            _ => false,
+        });
+    }
+
     /// The entries, in index order and once each, whose view may touch one of `changes` (sorted
     /// title ranges `(start, end)`): every large one, and the small ones whose wrap range (rounded
     /// out to host pages) can reach a change. The caller tests each exactly.
@@ -323,19 +347,51 @@ impl TitleViews {
         self.large.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| !Self::is_small(a, l)));
         let mut found = self.large.clone();
         let mut dropped = before - self.large.len();
+        // Every short view starts in the bucket holding a changed page or the one before.
+        // Collect all changes touching those two MiB before scanning a bucket. Fragmented
+        // mappings then visit each list just once, without sorting unrelated short views.
+        let mut next = 0;
+        let mut from = 0;
         for &(a, b) in changes {
-            // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
-            let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
-            let hi = (b as u64).saturating_add(Self::PAGE);
-            for (&mib, list) in self.small.range_mut(lo >> 20..=hi >> 20) {
-                let before = list.len();
-                list.retain(|&i| match entries.get(&i) {
-                    Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
-                        if (lo..hi).contains(&addr) { found.push(i); }
-                        true
+            if a >= b { continue; }
+            let lo = ((a as u64 >> 20).saturating_sub(1)).max(next);
+            let hi = (b as u64 - 1) >> 20;
+            if lo > hi { continue; }
+            next = hi + 1;
+            for (&mib, list) in self.small.range_mut(lo..=hi) {
+                let base = mib << 20;
+                while from < changes.len() && changes[from].1 as u64 <= base {
+                    from += 1;
+                }
+                let mut changed = 0;
+                for &(start, end) in &changes[from..] {
+                    let first = (start as u64).saturating_sub(base);
+                    if first >= 2 * Self::SMALL { break; }
+                    if start < end && end as u64 > base {
+                        changed |= Self::page_bits(first, end as u64 - 1 - base);
                     }
-                    _ => false,
-                });
+                }
+                let before = list.len();
+                if changed as u64 == u64::MAX {
+                    // Every starting page is affected, regardless of where the view ends.
+                    Self::scan_bucket(entries, mib, list, &mut found, |_, _| true);
+                } else if changed != 0 {
+                    let first = changed.trailing_zeros();
+                    let end = 128 - changed.leading_zeros();
+                    if changed.count_ones() == end - first {
+                        // A single run of changed pages only needs two address comparisons.
+                        let lo = base + u64::from(first) * Self::PAGE;
+                        let hi = base + u64::from(end) * Self::PAGE;
+                        Self::scan_bucket(entries, mib, list, &mut found, |addr, len| {
+                            addr < hi && addr + len > lo
+                        });
+                    } else {
+                        Self::scan_bucket(entries, mib, list, &mut found, |addr, len| {
+                            let first = addr - base;
+                            Self::page_bits(first, first + len - 1) & changed != 0
+                        });
+                    }
+                }
                 dropped += before - list.len();
             }
         }
@@ -3339,6 +3395,77 @@ mod slot_owner_tests {
 #[cfg(test)]
 mod title_view_tests {
     use super::TitleViews;
+
+    #[test]
+    fn a_fragmented_change_keeps_exact_page_hits_across_bucket_edges() {
+        let mib = TitleViews::SMALL;
+        let page = TitleViews::PAGE;
+        for dense in [true, false] {
+            let mut views = TitleViews::new(512, dense);
+            for i in 0..256 {
+                let addr = i as u64 * page + page - 1;
+                views.insert(i, (addr, 1, None));
+            }
+            // Starts on page 63. Includes page 127, the last bit of the first window.
+            views.insert(256, (mib - 1, mib - 1, None));
+            views.insert(257, (3 * mib - 1, 2, None));
+            views.insert(258, (mib - 1, mib, None));
+            views.insert(259, (u64::MAX - 1, 9, None));
+            views.insert(260, (0, 1, None));
+            let changes = [(1, 2), (64 * page, 64 * page + 1), (127 * page, 128 * page),
+                (192 * page, 192 * page + 1)];
+            let changes = changes.map(|(a, b)| (a as usize, b as usize));
+            assert_eq!(views.near(&changes), [0, 64, 127, 192, 256, 257, 258, 259, 260]);
+            views.remove(&64);
+            views.insert(127, (3 * mib + 17, 4, None));
+            views.insert(127, (3 * mib + 19, 4, Some(1)));
+            views.insert(256, (mib - 1, 1, None));
+            assert_eq!(views.near(&changes), [0, 127, 192, 257, 258, 259, 260]);
+            let end = 2 * mib as usize;
+            assert_eq!(views.near(&[(end, end + 1)]), [128, 258, 259, 260]);
+            assert_eq!(views.near(&[]), [258, 259, 260]);
+        }
+    }
+
+    #[test]
+    fn changed_page_masks_agree_with_a_full_walk_after_repeated_moves() {
+        let page = TitleViews::PAGE;
+        let mib = TitleViews::SMALL;
+        let mut state = 13u64;
+        let mut rand = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 13
+        };
+        for dense in [true, false] {
+            let mut views = TitleViews::new(1024, dense);
+            for round in 0..192 {
+                for _ in 0..128 {
+                    let i = rand() as usize % 1024;
+                    if rand() % 8 == 0 {
+                        views.remove(&i);
+                    } else {
+                        let a = rand() % (32 * mib);
+                        let len = rand() % (mib + 7 * page);
+                        views.insert(i, (a, len, Some(round)));
+                    }
+                }
+                let mut changes = Vec::new();
+                let mut start = (rand() % mib) as usize;
+                while start < (34 * mib) as usize {
+                    let end = start + (rand() % (mib * 3) + 1) as usize;
+                    changes.push((start, end));
+                    start = end + (rand() % (mib * 2) + 1) as usize;
+                }
+                let expected: Vec<_> = views.iter().filter_map(|(i, &(addr, len, _))| {
+                    if !TitleViews::is_small(addr, len) { return Some(i); }
+                    let first = addr & !(page - 1);
+                    let end = (addr + len).next_multiple_of(page);
+                    changes.iter().any(|&(a, b)| (a as u64) < end && first < b as u64).then_some(i)
+                }).collect();
+                assert_eq!(views.near(&changes), expected, "round {round}, dense {dense}");
+            }
+        }
+    }
 
     /// The address index follows inserts, removes and moves: a range query finds the live views
     /// near it and every large one, never an entry removed or moved away.
