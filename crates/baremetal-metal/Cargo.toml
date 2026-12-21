@@ -13,6 +13,8 @@ baremetal-platform.workspace = true
 baremetal-backend.workspace = true
 baremetal-shader.workspace = true
 blake3.workspace = true
+crc32fast.workspace = true
+miniz_oxide.workspace = true
 tracing.workspace = true
 # The mesh tests make a cache folder of their own (feature `selftest`).
 tempfile = { workspace = true, optional = true }

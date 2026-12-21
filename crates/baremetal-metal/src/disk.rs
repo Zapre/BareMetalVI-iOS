@@ -136,13 +136,15 @@ fn is_seedable_entry(name: &str) -> bool {
 
 /// The folder a host without a converter reads its libraries from ([`use_prebuilt`]).
 static PREBUILT: OnceLock<PathBuf> = OnceLock::new();
+static PACKED: OnceLock<Option<crate::packed_cache::PackedCache>> = OnceLock::new();
 
 /// Libraries are read from `dir` from now on, whatever [`use_dir`] named before or names later:
 /// a host without a converter ([`crate::msc::Msc::prebuilt`]) has them nowhere else. The native
 /// host names its own cache folder at start-up, before the backend is made; were that one kept,
 /// a phone would find no library at all and drop every draw.
 pub fn use_prebuilt(dir: PathBuf) {
-    let _ = PREBUILT.set(dir);
+    let path = PREBUILT.get_or_init(|| dir);
+    PACKED.get_or_init(|| crate::packed_cache::PackedCache::in_dir(path));
 }
 
 /// The folder, if libraries are kept.
@@ -179,7 +181,20 @@ pub fn key(parts: &[&[u8]]) -> String {
 /// The payload stored under `key` in `dir`; `None` if there is none or it is damaged. Counted
 /// in [`counts`].
 pub fn read(dir: &Path, key: &str) -> Option<Vec<u8>> {
+    if PREBUILT.get().is_some_and(|p| p == dir)
+        && let Some(pack) = PACKED.get().and_then(Option::as_ref)
+        && let Some(bytes) = pack.read(key)
+        && let Some(payload) = checked_payload(&bytes)
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Some(payload.to_vec());
+    }
     read_at(dir, key, SystemTime::now())
+}
+
+fn checked_payload(bytes: &[u8]) -> Option<&[u8]> {
+    let (sum, payload) = bytes.strip_prefix(MAGIC.as_slice())?.split_at_checked(32)?;
+    (blake3::hash(payload).as_bytes() == sum).then_some(payload)
 }
 
 fn read_at(dir: &Path, key: &str, now: SystemTime) -> Option<Vec<u8>> {
@@ -188,9 +203,7 @@ fn read_at(dir: &Path, key: &str, now: SystemTime) -> Option<Vec<u8>> {
     let found = file.as_mut().and_then(|f| {
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes).ok()?;
-        let rest = bytes.strip_prefix(MAGIC.as_slice())?;
-        let (sum, payload) = rest.split_at_checked(32)?;
-        (blake3::hash(payload).as_bytes() == sum).then(|| payload.to_vec())
+        checked_payload(&bytes).map(<[u8]>::to_vec)
     });
     if found.is_some()
         && is_library_name(key)

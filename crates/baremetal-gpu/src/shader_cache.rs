@@ -41,6 +41,7 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// This translator's folder of the translation map (module docs), if there is a map.
 static MAP: OnceLock<PathBuf> = OnceLock::new();
+static PACKED_MAP: OnceLock<Option<baremetal_metal::packed_cache::PackedCache>> = OnceLock::new();
 /// Entries taken from the map into the cache since the start.
 static MAP_HITS: AtomicU64 = AtomicU64::new(0);
 
@@ -104,7 +105,8 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             if let Some(root) = &map_root {
                 let map = root.join(build_folder());
                 tracing::info!(dir = %map.display(), there = map.is_dir(), "translations made on the PC, read before translating (the translation map)");
-                let _ = MAP.set(map);
+                let path = MAP.get_or_init(|| map);
+                PACKED_MAP.get_or_init(|| baremetal_metal::packed_cache::PackedCache::in_dir(path));
             }
             let _ = std::fs::write(dir.join(LAST_USED), TREE);
             #[cfg(target_vendor = "apple")]
@@ -267,7 +269,19 @@ pub fn native_shader(
         return translate(container);
     };
     let started = std::time::Instant::now();
-    let (made, hit) = cached(cache, &native_key(settings), container, translate);
+    // An immutable map already stores this entry. Decode it directly instead of
+    // writing a second, expanded copy to Library/Caches on the first bind.
+    let packed = PACKED_MAP.get().and_then(Option::as_ref).and_then(|p| {
+        let bytes = p.read(&lookup_key(container, settings).to_hex())?;
+        decode(unseal(&bytes)?)
+    });
+    let (made, hit) = if let Some(shader) = packed {
+        MAP_HITS.fetch_add(1, Ordering::Relaxed);
+        HITS.fetch_add(1, Ordering::Relaxed);
+        (shader, true)
+    } else {
+        cached(cache, &native_key(settings), container, translate)
+    };
     let ms = started.elapsed().as_millis();
     if ms >= 20 {
         let (hash, stage) = translation_names(container, &made);
@@ -295,12 +309,18 @@ pub fn native_present_here(container: &[u8], settings: &str) -> bool {
     native_present_in(container, settings, false)
 }
 
-fn native_present_in(container: &[u8], settings: &str, map: bool) -> bool {
-    let Some(cache) = NATIVE.get() else { return false };
+fn lookup_key(container: &[u8], settings: &str) -> baremetal_pipeline::CacheKey {
     let converter = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
     let input = [&native_key(settings)[..], container].concat();
-    let key = baremetal_pipeline::CacheKey::new(&converter, &input);
-    cache.path_for(&key).is_file() || (map && map_path(&key).is_some_and(|p| p.is_file()))
+    baremetal_pipeline::CacheKey::new(&converter, &input)
+}
+
+fn native_present_in(container: &[u8], settings: &str, map: bool) -> bool {
+    let Some(cache) = NATIVE.get() else { return false };
+    let key = lookup_key(container, settings);
+    cache.path_for(&key).is_file()
+        || (map && (PACKED_MAP.get().and_then(Option::as_ref).is_some_and(|p| p.contains(&key.to_hex()))
+            || map_path(&key).is_some_and(|p| p.is_file())))
 }
 
 /// Shaders found in the cache and translated since the start (both hosts). The slow-translation

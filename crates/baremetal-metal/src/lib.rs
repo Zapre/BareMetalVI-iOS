@@ -17,6 +17,7 @@ mod residency;
 #[cfg(any(target_vendor = "apple", test))]
 mod dense;
 pub mod disk;
+pub mod packed_cache;
 #[cfg(target_vendor = "apple")]
 pub mod device_report;
 #[cfg(target_vendor = "apple")]
