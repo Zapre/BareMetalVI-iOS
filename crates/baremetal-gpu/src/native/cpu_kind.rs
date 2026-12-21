@@ -74,63 +74,93 @@ impl std::fmt::Display for Said {
 
 /// `start -> (length, kind, what the title said)`.
 type Ranges = BTreeMap<u64, (u64, Kind, Said)>;
-/// What holds each address, in pieces that don't overlap: `start -> (end, kind, what the title said)`.
-type Pieces = BTreeMap<u64, (u64, Kind, Said)>;
+/// Ordered disjoint pieces. Each start names the exclusive end, kind and original flags.
+type Pieces = Vec<(u64, (u64, Kind, Said))>;
 
-/// The ranges the title made, and the pieces made from them at the first look after a change ([`pieces_of`]).
 struct Kept {
     ranges: Ranges,
-    pieces: Option<Pieces>,
+    pieces: Pieces,
+    dirty: bool,
 }
 
-static RANGES: Mutex<Kept> = Mutex::new(Kept { ranges: BTreeMap::new(), pieces: None });
+impl Kept {
+    const fn new() -> Self {
+        Self { ranges: Ranges::new(), pieces: Vec::new(), dirty: false }
+    }
 
-/// `f` over the pieces, made again first if a range was recorded since the last look.
-///
-/// A look used to go from the address back over the starts below it to the first range that
-/// holds it. The ranges are never forgotten, so ranges that ended before the address piled up
-/// under it. In 1797691267, after 4,700 frames, one `page_view` spent 15.1 s in it under the
-/// title lock: a look for each of thousands of mappings. A piece is one look in a tree.
-fn with_pieces<R>(f: impl FnOnce(&Pieces) -> R) -> R {
-    let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let kept = &mut *kept;
-    f(kept.pieces.get_or_insert_with(|| pieces_of(&kept.ranges)))
-}
-
-/// What holds each address, as [`lookup`] finds it: of the ranges that hold it, the one with the
-/// greatest start (a commit inside a reservation starts at or after it). A sweep over the starts
-/// and ends in order, with the ranges holding the point by start and their ends in a heap.
-fn pieces_of(ranges: &Ranges) -> Pieces {
-    use std::cmp::Reverse;
-    let mut points: Vec<u64> = ranges.iter().flat_map(|(&s, &(len, ..))| [s, s.saturating_add(len)]).collect();
-    points.sort_unstable();
-    points.dedup();
-    let (mut holding, mut ends) = (BTreeMap::new(), std::collections::BinaryHeap::new());
-    let (mut starts, mut out) = (ranges.iter().peekable(), BTreeMap::new());
-    for (i, &p) in points.iter().enumerate() {
-        while let Some(&Reverse((end, start))) = ends.peek() {
-            if end > p {
-                break;
-            }
-            ends.pop();
-            holding.remove(&start);
-        }
-        while let Some(&(&s, &(len, kind, said))) = starts.peek().filter(|e| *e.0 == p) {
-            let end = s.saturating_add(len);
-            holding.insert(s, (end, kind, said));
-            ends.push(Reverse((end, s)));
-            starts.next();
-        }
-        if let (Some(&next), Some((_, &(_, kind, said)))) = (points.get(i + 1), holding.last_key_value()) {
-            out.insert(p, (next, kind, said));
+    fn record(&mut self, addr: u64, len: u64, kind: Kind, said: Said) {
+        let item = (len, kind, said);
+        if self.ranges.insert(addr, item) != Some(item) {
+            self.dirty = true;
         }
     }
-    out
+
+    fn pieces(&mut self) -> &Pieces {
+        if self.dirty {
+            rebuild(&self.ranges, &mut self.pieces);
+            self.dirty = false;
+        }
+        &self.pieces
+    }
 }
 
-/// What the piece that holds `addr` says, if one does.
+static RANGES: Mutex<Kept> = Mutex::new(Kept::new());
+
+/// The ranges are never forgotten. Walking back over expired allocations once
+/// cost 15.1 s inside a single page_view call. Keep the lookup index flat and
+/// reuse its allocation while holding the same lock as the original records.
+fn with_pieces<R>(f: impl FnOnce(&Pieces) -> R) -> R {
+    let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    f(kept.pieces())
+}
+
+/// Greatest containing start wins. A later range hides its predecessors until
+/// it ends. Only predecessors extending beyond that end can ever reappear.
+/// Each range goes onto the stack once and comes off at most once.
+fn rebuild(ranges: &Ranges, out: &mut Pieces) {
+    out.clear();
+    out.reserve(ranges.len());
+    let mut stack: Vec<(u64, Kind, Said)> = Vec::new();
+    let mut cursor = 0;
+    for (&start, &(len, kind, said)) in ranges {
+        let end = start.saturating_add(len);
+        if start == end {
+            continue;
+        }
+        while let Some(&(until, k, s)) = stack.last() {
+            let stop = start.min(until);
+            if cursor < stop {
+                out.push((cursor, (stop, k, s)));
+                cursor = stop;
+            }
+            if until > start {
+                break;
+            }
+            stack.pop();
+        }
+        while stack.last().is_some_and(|&(until, ..)| until <= end) {
+            stack.pop();
+        }
+        stack.push((end, kind, said));
+        cursor = start;
+    }
+    while let Some(piece) = stack.pop() {
+        out.push((cursor, piece));
+        cursor = piece.0;
+    }
+}
+
+#[cfg(test)]
+fn pieces_of(ranges: &Ranges) -> Pieces {
+    let mut pieces = Pieces::new();
+    rebuild(ranges, &mut pieces);
+    pieces
+}
+
 fn held(pieces: &Pieces, addr: u64) -> Option<(Kind, Said)> {
-    pieces.range(..=addr).next_back().filter(|(_, (end, ..))| addr < *end).map(|(_, &(_, kind, said))| (kind, said))
+    let i = pieces.partition_point(|&(start, _)| start <= addr);
+    let (_, (end, kind, said)) = pieces[i.checked_sub(1)?];
+    (addr < end).then_some((kind, said))
 }
 
 fn on() -> bool {
@@ -184,20 +214,18 @@ pub fn cpu_only_through(at: u64, end: u64) -> bool {
 }
 
 fn through(pieces: &Pieces, at: u64, end: u64) -> bool {
-    // From piece to piece, with no gap: each must be the CPU's only.
+    let first = pieces.partition_point(|&(_, (until, ..))| until <= at);
     let mut x = at;
-    loop {
-        let Some((_, &(piece_end, _, said))) = pieces.range(..=x).next_back().filter(|(_, (e, ..))| x < *e) else {
-            return false;
-        };
-        if reaches_gpu(said) != Some(false) {
+    for &(start, (until, _, said)) in &pieces[first..] {
+        if start > x || reaches_gpu(said) != Some(false) {
             return false;
         }
-        if piece_end > end {
+        if until > end {
             return true;
         }
-        x = piece_end;
+        x = until;
     }
+    false
 }
 
 /// For each address of `addrs`, whether the title mapped the range that holds it for the CPU
@@ -209,30 +237,20 @@ pub fn cpu_only(addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
 // Mapping starts normally arrive in order. Advance through adjacent pieces once. Seek again
 // after a large gap or a reversal, bounding the work even for sparse or unordered queries.
 fn cpu_only_in(pieces: &Pieces, addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
-    use std::ops::Bound::{Excluded, Unbounded};
-    let mut it = pieces.range(..);
-    let mut next = it.next();
-    let mut current = None;
-    let mut previous = 0;
+    let mut next: usize = 0;
     addrs.into_iter().map(|addr| {
-        if next.is_some_and(|(&start, _)| start <= addr) || addr < previous {
-            if addr >= previous {
-                for _ in 0..4 {
-                    if next.is_none_or(|(&start, _)| start > addr) {
-                        break;
-                    }
-                    current = next;
-                    next = it.next();
-                }
-            }
-            if addr < previous || next.is_some_and(|(&start, _)| start <= addr) {
-                current = pieces.range(..=addr).next_back();
-                it = pieces.range((Excluded(addr), Unbounded));
-                next = it.next();
+        if next > 0 && pieces[next - 1].0 > addr {
+            next = pieces[..next].partition_point(|&(start, _)| start <= addr);
+        } else if pieces.get(next).is_some_and(|&(start, _)| start <= addr) {
+            next += 1;
+            if pieces.get(next).is_some_and(|&(start, _)| start <= addr) {
+                next += pieces[next..].partition_point(|&(start, _)| start <= addr);
             }
         }
-        previous = addr;
-        current.is_some_and(|(_, &(end, _, said))| addr < end && reaches_gpu(said) == Some(false))
+        next > 0 && {
+            let (_, (end, _, said)) = pieces[next - 1];
+            addr < end && reaches_gpu(said) == Some(false)
+        }
     }).collect()
 }
 
@@ -263,8 +281,7 @@ pub fn trace_on() -> bool {
 pub fn record(addr: u64, len: u64, kind: Kind, said: Said) {
     if len != 0 && on() {
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        kept.ranges.insert(addr, (len, kind, said));
-        kept.pieces = None;
+        kept.record(addr, len, kind, said);
     }
 }
 
@@ -324,6 +341,45 @@ pub fn rows<S: std::fmt::Display>(rows: &[(S, usize, u64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_and_nested_tails_restore_the_right_visibility() {
+        let mut kept = Kept::new();
+        let (cpu, gpu, reserved) = (Said::Protect(4), Said::Protect(0x2004), Said::Protect(1));
+        for (start, len, said) in [
+            (0, 128, cpu), (4, 72, gpu), (9, 30, reserved), (24, 24, cpu),
+            (36, 40, gpu), (39, 6, cpu), (40, 2, reserved), (4, 1, cpu),
+            (9, 2, gpu), (48, 80, gpu), (0, 61, reserved), (128, 4, cpu),
+        ] {
+            kept.record(start, len, Kind::Cached, said);
+            assert!(kept.dirty);
+            kept.record(start, len, Kind::Cached, said);
+            assert!(kept.dirty, "a duplicate must not cancel another pending update");
+            let expected: Vec<_> = (0..144).map(|x| lookup(&kept.ranges, x)).collect();
+            let pieces = kept.pieces();
+            assert!(pieces.windows(2).all(|w| (w[0].1).0 <= w[1].0));
+            for (a, &item) in expected.iter().enumerate() {
+                assert_eq!(held(pieces, a as u64), item);
+                let mut all_cpu = true;
+                for (b, &v) in expected.iter().enumerate().skip(a) {
+                    all_cpu &= v.is_some_and(|(_, s)| reaches_gpu(s) == Some(false));
+                    assert_eq!(through(pieces, a as u64, b as u64), all_cpu);
+                }
+            }
+            kept.record(start, len, Kind::Cached, said);
+            assert!(!kept.dirty);
+        }
+    }
+
+    #[test]
+    fn saturated_end_excludes_the_last_address() {
+        let mut kept = Kept::new();
+        let item = (Kind::Cached, Said::MemType(3));
+        kept.record(u64::MAX - 10, 30, item.0, item.1);
+        kept.record(u64::MAX, 4, Kind::Uncached, Said::Protect(4));
+        assert_eq!(held(kept.pieces(), u64::MAX - 1), Some(item));
+        assert_eq!(held(kept.pieces(), u64::MAX), None);
+    }
 
     #[test]
     fn bulk_access_matches_independent_lookups_across_gaps_and_reversals() {
