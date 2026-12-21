@@ -80,7 +80,8 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
-pub(crate) fn current() -> u64 {
+/// Fault reports need the same counter as submission logs without taking the title lock.
+pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 

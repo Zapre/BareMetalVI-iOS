@@ -61,6 +61,31 @@ pub unsafe fn call(f: usize, args: &[u64]) -> u64 {
 #[cfg(target_vendor = "apple")]
 pub(crate) use arm64::{call_win64, host_callbacks, is_title_code, stub_for};
 
+/// A recovered guest IP can identify a call or a function entry even when
+/// the fault happened elsewhere. Only a recorded spill identifies the instruction.
+#[cfg(any(target_vendor = "apple", test))]
+fn spill_source(kind: baremetal_core::fault_frame::Kind) -> (&'static str, bool) {
+    use baremetal_core::fault_frame::Kind;
+    match kind {
+        Kind::Recorded => ("recorded", false),
+        Kind::AtCall => ("at_call", true),
+        Kind::AfterCall => ("after_call", true),
+        Kind::AfterInlinedCall => ("after_inlined_call", true),
+        Kind::Entry => ("entry", true),
+        Kind::EntryUnsure => ("entry_unsure", true),
+    }
+}
+
+/// Position within a native symbol, independent of the image's load address.
+/// A missing or invalid symbol address must never expose the absolute PC.
+#[cfg(any(target_vendor = "apple", test))]
+fn symbol_offset(pc: u64, symbol: u64) -> Option<u32> {
+    if symbol == 0 {
+        return None;
+    }
+    u32::try_from(pc.checked_sub(symbol)?).ok()
+}
+
 /// The arm64 host: title code is recompiled (`baremetal-rt`) and runs in this process. There is no GS
 /// to swap and no argument remapping in a bridge stub: the runtime marshals a lifted call into one of
 /// our functions from its signature string ([`crate::abi`]), and enters lifted code with `rt_call_guest`.
@@ -69,10 +94,15 @@ pub mod arm64 {
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     use baremetal_loader::native::teb;
 
     use crate::abi;
+
+    static FAULT_SEQ: AtomicU64 = AtomicU64::new(1);
+    static HOOK_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
@@ -113,6 +143,7 @@ pub mod arm64 {
         baremetal_loader::native::guest::install(call_win64);
         baremetal_loader::native::guest::install_resume(resume_context);
         baremetal_loader::native::guest::install_callback_frame(callback_frame);
+        HOOK_START.get_or_init(Instant::now);
         baremetal_rt::install_fault_hook(on_fault);
     }
 
@@ -253,8 +284,8 @@ pub mod arm64 {
     }
 
     /// The RVA of the lifted function (`f_<rva>`, or the body `fb_<rva>` of one with landing pads) holding
-    /// the host instruction at `pc`.
-    fn lifted_function_at(pc: u64) -> Option<u32> {
+    /// the host instruction at `pc`, and its byte offset in that native symbol when known.
+    fn lifted_function_at(pc: u64) -> Option<(u32, Option<u32>)> {
         let mut info = DlInfo {
             file: std::ptr::null(),
             base: std::ptr::null_mut(),
@@ -270,7 +301,8 @@ pub mod arm64 {
         };
         let name = name.trim_start_matches('_');
         let hex = name.strip_prefix("fb_").or_else(|| name.strip_prefix("f_"))?;
-        u32::from_str_radix(hex, 16).ok()
+        let rva = u32::from_str_radix(hex, 16).ok()?;
+        Some((rva, super::symbol_offset(pc, info.address as u64)))
     }
 
     /// Whether `address` is in an image of the title and the bytes before it are a call instruction: a return
@@ -293,20 +325,26 @@ pub mod arm64 {
     /// (`baremetal_core::fault_frame` chooses). A function that faults after its prologue and before any call
     /// unwinds as if at entry.
     unsafe extern "C" fn on_fault(f: *const baremetal_rt::Fault) {
+        // rt_host.c enters this hook after a signal handler returns or directly for #DE.
+        // Sample before unwinding. Concurrent threads can finish logging in a different order.
+        let fault_seq = FAULT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let frame = baremetal_gpu::frame::current();
+        let hook_us = HOOK_START.get().map(|start| start.elapsed().as_micros() as u64);
         // SAFETY: the runtime's record, and the Cpu it names.
         let (fault, run) = unsafe { (&*f, &*(*f).run) };
         // An integer divide error the lifted code found itself (`rt_de`: SIGFPE with FPE_INTDIV or FPE_INTOVF): the
         // registers were spilled right before and `addr` is the instruction, so the context is exact.
         let divide = fault.signo == 8 && matches!(fault.code, 1 | 2);
-        let (rip, sp) = if divide {
-            (fault.addr, run.r[reg::RSP])
+        let (rip, sp, (ip_source, ip_fallback), native_offset) = if divide {
+            (fault.addr, run.r[reg::RSP], ("divide", false), None)
         } else {
-            let Some((base, begin)) = baremetal_rt::image_of_pc(fault.pc)
-                .and_then(|base| Some((base, base + lifted_function_at(fault.pc)? as usize)))
+            let Some((base, (rva, offset))) = baremetal_rt::image_of_pc(fault.pc)
+                .and_then(|base| lifted_function_at(fault.pc).map(|location| (base, location)))
             else {
                 eprintln!("baremetal: fault at host {:#x} outside any lifted function", fault.pc);
                 std::process::abort();
             };
+            let begin = base + rva as usize;
             let end = baremetal_loader::native::seh::unwind::lookup(begin).map_or(begin, |(_, e)| {
                 // SAFETY: an entry of an image we mapped.
                 base + unsafe { (*e).end } as usize
@@ -330,7 +368,7 @@ pub mod arm64 {
                     spill.below_rsp,
                 );
             }
-            (rip, sp)
+            (rip, sp, super::spill_source(kind), offset)
         };
         let mut ctx = context_of(run, rip, sp);
         let (code, write) = match fault.signo {
@@ -347,6 +385,11 @@ pub mod arm64 {
             rec.number_parameters = 2;
             rec.information[..2].copy_from_slice(&[write, fault.addr as usize]);
         }
+        tracing::warn!(
+            fault_seq, hook_us, frame, tid = ?std::thread::current().id(),
+            code = format_args!("{code:#010x}"), ip_source, ip_fallback, native_offset,
+            "lifted fault before exception dispatch"
+        );
         // SAFETY: a context on this thread's guest stack, valid until the thread resumes.
         unsafe { baremetal_loader::native::seh::raise_record(&raw mut ctx, &raw mut rec) }
     }
@@ -816,6 +859,32 @@ pub mod arm64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fault_report_distinguishes_recorded_ips_from_recovered_frames() {
+        use baremetal_core::fault_frame::Kind;
+        assert_eq!(super::spill_source(Kind::Recorded), ("recorded", false));
+        for (kind, name) in [
+            (Kind::AtCall, "at_call"),
+            (Kind::AfterCall, "after_call"),
+            (Kind::AfterInlinedCall, "after_inlined_call"),
+            (Kind::Entry, "entry"),
+            (Kind::EntryUnsure, "entry_unsure"),
+        ] {
+            assert_eq!(super::spill_source(kind), (name, true));
+        }
+    }
+
+    #[test]
+    fn fault_report_uses_only_valid_relative_native_offsets() {
+        for base in [0x1000, 0x1_0000_1000] {
+            assert_eq!(super::symbol_offset(base, base), Some(0));
+            assert_eq!(super::symbol_offset(base + 24, base), Some(24));
+            assert_eq!(super::symbol_offset(base - 4, base), None);
+            assert_eq!(super::symbol_offset(base, 0), None);
+            assert_eq!(super::symbol_offset(base + (1 << 32), base), None);
+        }
+    }
+
     /// Before loading a title, an object keeps the host table that Rust callers use directly.
     #[cfg(target_vendor = "apple")]
     #[test]
