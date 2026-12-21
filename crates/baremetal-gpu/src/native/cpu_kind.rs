@@ -203,7 +203,37 @@ fn through(pieces: &Pieces, at: u64, end: u64) -> bool {
 /// For each address of `addrs`, whether the title mapped the range that holds it for the CPU
 /// only ([`gpu_access`] says `Some(false)`): one look at the ranges for a whole mapping list.
 pub fn cpu_only(addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
-    with_pieces(|pieces| addrs.into_iter().map(|addr| held(pieces, addr).and_then(|(_, s)| reaches_gpu(s)) == Some(false)).collect())
+    with_pieces(|pieces| cpu_only_in(pieces, addrs))
+}
+
+// Mapping starts normally arrive in order. Advance through adjacent pieces once. Seek again
+// after a large gap or a reversal, bounding the work even for sparse or unordered queries.
+fn cpu_only_in(pieces: &Pieces, addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let mut it = pieces.range(..);
+    let mut next = it.next();
+    let mut current = None;
+    let mut previous = 0;
+    addrs.into_iter().map(|addr| {
+        if next.is_some_and(|(&start, _)| start <= addr) || addr < previous {
+            if addr >= previous {
+                for _ in 0..4 {
+                    if next.is_none_or(|(&start, _)| start > addr) {
+                        break;
+                    }
+                    current = next;
+                    next = it.next();
+                }
+            }
+            if addr < previous || next.is_some_and(|(&start, _)| start <= addr) {
+                current = pieces.range(..=addr).next_back();
+                it = pieces.range((Excluded(addr), Unbounded));
+                next = it.next();
+            }
+        }
+        previous = addr;
+        current.is_some_and(|(_, &(end, _, said))| addr < end && reaches_gpu(said) == Some(false))
+    }).collect()
 }
 
 /// For the memory trace: of `items` (address, bytes), the bytes the title mapped for the GPU,
@@ -294,6 +324,50 @@ pub fn rows<S: std::fmt::Display>(rows: &[(S, usize, u64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_access_matches_independent_lookups_across_gaps_and_reversals() {
+        let old = |pieces: &Pieces, a| held(pieces, a).and_then(|(_, s)| reaches_gpu(s)) == Some(false);
+        let mut ranges = Ranges::new();
+        for i in 0..512u64 {
+            let access = match i % 4 {
+                0 => Said::Protect(4),
+                1 => Said::Protect(0x2004),
+                2 => Said::MemType(1),
+                _ => Said::Protect(0x801),
+            };
+            ranges.insert(i * 16, (1 + (i * 37) % 49, Kind::Cached, access));
+        }
+        ranges.insert(u64::MAX - 7, (18, Kind::Cached, Said::Protect(4)));
+        let pieces = pieces_of(&ranges);
+        let queries: Vec<u64> = (0..8300).chain((0..8300).rev().step_by(9))
+            .chain((0..1024).map(|n| n * 539 % 8257))
+            .chain([0, 0, 512, u64::MAX - 1, u64::MAX, u64::MAX, 0]).collect();
+        assert_eq!(cpu_only_in(&pieces, queries.iter().copied()), queries.iter().map(|&a| old(&pieces, a)).collect::<Vec<_>>());
+        assert_eq!(cpu_only_in(&Pieces::new(), [3, 1, 0]), [false; 3]);
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark for classification of ordered mapping starts"]
+    fn bulk_access_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for stride in [1, 256, 50_000] {
+            let pieces: Pieces = (0..40_000u64).step_by(stride).map(|i|
+                (i, (i + stride as u64, Kind::Cached, Said::Protect(if i % 3 == 0 {4} else {0x2004})))
+            ).collect();
+            let old = || (0..40_000).map(|a| held(&pieces, a).and_then(|(_, s)| reaches_gpu(s)) == Some(false)).collect::<Vec<_>>();
+            let new = || cpu_only_in(&pieces, 0..40_000);
+            assert_eq!(old(), new());
+            let mut times = [vec![], vec![]];
+            for n in 0..82 {
+                let start = Instant::now();
+                black_box(if n % 2 == 0 { old() } else { new() });
+                times[n % 2].push(start.elapsed().as_nanos());
+            }
+            for t in &mut times { t.sort_unstable(); }
+            println!("visibility 40000 starts, stride {stride}, ns old {} new {}", times[0][20], times[1][20]);
+        }
+    }
 
     fn through_ranges(ranges: &Ranges, at: u64, end: u64) -> bool {
         through(&pieces_of(ranges), at, end)

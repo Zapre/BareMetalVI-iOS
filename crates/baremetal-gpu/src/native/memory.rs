@@ -846,6 +846,29 @@ impl PoolTable {
         })
     }
 
+    /// Build the GPU's ordered snapshot in one allocation. Most consecutive virtual pages
+    /// use the same pool. Its metadata is stable while the table is locked.
+    pub(super) fn gpu_mappings(&self) -> (u64, Vec<super::addr::Mapping>) {
+        let g = self.lock();
+        let mut out = Vec::with_capacity(g.maps.len());
+        let mut last: Option<&PoolInfo> = None;
+        for (&at, m) in &g.maps {
+            if last.is_none_or(|p| p.id != m.pool) {
+                last = g.pools.get(&m.pool);
+            }
+            let Some(pool) = last else { continue };
+            out.push(super::addr::Mapping {
+                at: at as u64,
+                len: m.len as u64,
+                pool: pool.id,
+                base: pool.base,
+                pool_len: pool.len as u64,
+                offset: m.offset as u64,
+            });
+        }
+        (g.generation, out)
+    }
+
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
         let g = self.lock();

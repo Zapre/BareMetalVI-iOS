@@ -423,7 +423,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// New small and large wraps since the alias cache was last trimmed.
     new_aliases: Cell<[usize; 2]>,
     /// The pool table's mappings as [`Self::mapping_list`] last read them, and their generation.
-    maps: RefCell<Option<(u64, Rc<[Mapping]>)>>,
+    maps: RefCell<Option<(u64, Rc<Vec<Mapping>>)>>,
     /// Pools released whose buffers went, not yet taken by [`Self::released_pools`].
     released: RefCell<Vec<usize>>,
     /// Released pools whose buffers and memory are kept until the work submitted before the host
@@ -617,6 +617,21 @@ pub(super) type SpanRef = ((usize, usize), u64);
 /// The longest title range one span buffer covers.
 const SPAN_LIMIT: usize = 1 << 30;
 const IDLE_SPANS: usize = 64;
+
+/// One entry per mapped pool, in the order expected by the live scan. Consecutive
+/// mappings of one pool are common enough to collapse before allocating and sorting.
+fn mapped_pools(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
+    let mut pools = Vec::new();
+    for m in maps {
+        let pool = (m.pool, m.base, m.pool_len);
+        if pools.last() != Some(&pool) {
+            pools.push(pool);
+        }
+    }
+    pools.sort_unstable();
+    pools.dedup();
+    pools
+}
 
 /// With views by page: what one generation of the mapping list says of the pools' pages.
 pub(crate) struct PageView {
@@ -5269,9 +5284,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // With chunks: a view only where a chunk holds data. What is live is read once, with the
         // stamp taken before it: a chunk that becomes live meanwhile makes this table stale.
         if let Some(live) = &self.live {
-            let mut pools: Vec<(usize, usize, u64)> = maps.iter().map(|m| (m.pool, m.base, m.pool_len)).collect();
-            pools.sort_unstable();
-            pools.dedup();
+            let pools = mapped_pools(&maps);
             let anew = live.sync(pools.into_iter());
             if !anew.is_empty() {
                 self.marked.borrow_mut().retain(|k| !anew.contains(&k.0));
@@ -5407,9 +5420,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn follow_runs(&self) -> Option<(Rc<PageView>, u64)> {
         let (live, regions) = (self.live.as_ref()?, self.regions.as_ref()?);
         let (generation, maps) = self.mapping_list();
-        let mut pools: Vec<(usize, usize, u64)> = maps.iter().map(|m| (m.pool, m.base, m.pool_len)).collect();
-        pools.sort_unstable();
-        pools.dedup();
+        let pools = mapped_pools(&maps);
         let anew = live.sync(pools.iter().copied());
         if !anew.is_empty() {
             self.marked.borrow_mut().retain(|k| !anew.contains(&k.0));
@@ -5889,24 +5900,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The pool table in title-address order, and its generation: made again only
     /// when the pool table changed.
-    pub(crate) fn mapping_list(&self) -> (u64, Rc<[Mapping]>) {
+    pub(crate) fn mapping_list(&self) -> (u64, Rc<Vec<Mapping>>) {
         if let Some((g, maps)) = &*self.maps.borrow()
             && *g == self.memory.generation()
         {
             return (*g, maps.clone());
         }
-        let (generation, mappings) = self.memory.mappings();
-        let maps: Rc<[Mapping]> = mappings
-            .iter()
-            .map(|(at, len, pool, offset)| Mapping {
-                at: *at as u64,
-                len: *len as u64,
-                pool: pool.id,
-                base: pool.base,
-                pool_len: pool.len as u64,
-                offset: *offset as u64,
-            })
-            .collect();
+        let (generation, mappings) = self.memory.gpu_mappings();
+        let maps = Rc::new(mappings);
         *self.maps.borrow_mut() = Some((generation, maps.clone()));
         (generation, maps)
     }
@@ -8228,8 +8229,79 @@ mod tests {
         assert_eq!(table_check_count(3, Some(&vs), 16), 19);
     }
 
+    fn previous_snapshot(t: &super::super::memory::PoolTable) -> (u64, Rc<[Mapping]>, Vec<(usize, usize, u64)>) {
+        let (generation, raw) = t.mappings();
+        let maps: Rc<[Mapping]> = raw.iter().map(|(at, len, pool, offset)| Mapping {
+            at: *at as u64, len: *len as u64, pool: pool.id,
+            base: pool.base, pool_len: pool.len as u64, offset: *offset as u64,
+        }).collect();
+        let mut pools: Vec<_> = maps.iter().map(|m| (m.pool, m.base, m.pool_len)).collect();
+        pools.sort_unstable();
+        pools.dedup();
+        (generation, maps, pools)
+    }
+
+    #[test]
+    fn direct_gpu_snapshot_matches_old_results_and_preserves_prior_generations() {
+        use super::super::memory::{PoolInfo, PoolObserver, PoolTable};
+        let table = PoolTable::default();
+        let check = || {
+            let (g, expected, pools) = previous_snapshot(&table);
+            let (generation, actual) = table.gpu_mappings();
+            assert_eq!(generation, g);
+            assert_eq!(actual.as_slice(), &*expected);
+            assert_eq!(mapped_pools(&actual), pools);
+        };
+        check();
+        let pool = |id| PoolInfo { id, base: 0x1000_0000 * id, len: 0x10_0000, memory_entry: None };
+        for i in 0..256 {
+            table.mapped(0x7000_0000 + i * 256, 192, &pool(1 + i % 3), i * 256);
+        }
+        check();
+        let (_, saved) = table.gpu_mappings();
+        table.mapped(0x7000_0010, 0x7810, &pool(4), 0);
+        table.unmapped(0x7000_00f0, 32);
+        check();
+        table.pool_released(&pool(2));
+        check();
+        assert_eq!(saved.len(), 256);
+        assert_eq!(saved[1].pool, 2);
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark comparing the same mapping snapshots"]
+    fn bulk_mapping_benchmark() {
+        use super::super::memory::{PoolInfo, PoolObserver, PoolTable};
+        use std::{hint::black_box, time::Instant};
+        for stride in [1, 256, 50_000] {
+            let table = PoolTable::default();
+            for i in 0..40_000usize {
+                let id = 1 + i / stride % 16;
+                let pool = PoolInfo { id, base: 0x1000_0000 * id, len: 0x1000_0000, memory_entry: None };
+                table.mapped(0x7000_0000 + i * 4096, 4096, &pool, i * 4096);
+            }
+            let old = || previous_snapshot(&table);
+            let new = || {
+                let (g, maps) = table.gpu_mappings();
+                let maps = Rc::new(maps);
+                let pools = mapped_pools(&maps);
+                (g, maps, pools)
+            };
+            let (a, b, c) = old();
+            let (d, e, f) = new();
+            assert_eq!((a, &b[..], c), (d, &e[..], f));
+            let mut times = [vec![], vec![]];
+            for n in 0..82 {
+                let start = Instant::now();
+                if n % 2 == 0 { black_box(old()); } else { black_box(new()); }
+                times[n % 2].push(start.elapsed().as_nanos());
+            }
+            for t in &mut times { t.sort_unstable(); }
+            println!("snapshot 40000 mappings, stride {stride}, ns old {} new {}", times[0][20], times[1][20]);
+        }
+    }
+
     /// The mappings are read from the pool table once per generation, not at every root view.
-    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_mapping_list_is_read_again_only_when_the_pool_table_changes() {
         use super::super::memory::{PoolInfo, PoolObserver};

@@ -1398,7 +1398,7 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
 
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
-    maps: Rc<[crate::native::addr::Mapping]>,
+    maps: Rc<Vec<crate::native::addr::Mapping>>,
     map_cache: [(u64, u64, usize, usize, u64, u64); 4],
     buf: Vec<u8>,
     /// Scratch of a bound table's span: its records and the buffers they name.
@@ -1443,17 +1443,17 @@ pub(crate) struct BufRec {
 
 impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     pub(crate) fn new(memory: std::sync::Arc<PoolTable>) -> Self {
-        Self::new_fast_with_maps(memory, false, Rc::from([]))
+        Self::new_fast_with_maps(memory, false, Rc::default())
     }
 
     pub(crate) fn new_fast(memory: std::sync::Arc<PoolTable>, fast: bool) -> Self {
-        Self::new_fast_with_maps(memory, fast, Rc::from([]))
+        Self::new_fast_with_maps(memory, fast, Rc::default())
     }
 
     pub(crate) fn new_fast_with_maps(
         memory: std::sync::Arc<PoolTable>,
         fast: bool,
-        maps: Rc<[crate::native::addr::Mapping]>,
+        maps: Rc<Vec<crate::native::addr::Mapping>>,
     ) -> Self {
         Self {
             memory,
@@ -1482,14 +1482,14 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     pub(crate) fn clear_reuse(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
-        self.clear_reuse_with_maps(memory, fast, Rc::from([]));
+        self.clear_reuse_with_maps(memory, fast, Rc::default());
     }
 
     pub(crate) fn clear_reuse_with_maps(
         &mut self,
         memory: std::sync::Arc<PoolTable>,
         fast: bool,
-        maps: Rc<[crate::native::addr::Mapping]>,
+        maps: Rc<Vec<crate::native::addr::Mapping>>,
     ) {
         self.memory = memory;
         self.maps = maps;
@@ -2320,7 +2320,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn take_bake_scan_scratch(&mut self, fast: bool) -> HeapDrawScan<B> {
         let memory = self.host.memory();
-        let maps = if fast { self.host.mapping_list().1 } else { Rc::from([]) };
+        let maps = if fast { self.host.mapping_list().1 } else { Rc::default() };
         match self.bake_scan_scratch.take() {
             Some(mut s) => {
                 s.clear_reuse_with_maps(memory, fast, maps);
@@ -2478,7 +2478,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             .take()
             .unwrap_or_else(|| HeapDrawScan::new_fast(self.host.memory(), false));
         let sub_fast = scan_fast_mode() == FastMode::On;
-        let sub_maps = if sub_fast { self.host.mapping_list().1 } else { Rc::from([]) };
+        let sub_maps = if sub_fast { self.host.mapping_list().1 } else { Rc::default() };
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse_with_maps(self.host.memory(), sub_fast, sub_maps.clone());
