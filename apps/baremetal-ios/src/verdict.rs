@@ -30,12 +30,46 @@ pub struct Previous {
     closed: Option<String>,
     alive: Option<String>,
     gpu_stopped: Option<String>,
+    offline_refused: u64,
 }
 
 fn field(record: &str, name: &str) -> Option<u64> {
     record
         .split_whitespace()
         .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+}
+
+/// The tail may lose early errors, while the display counter can miss the
+/// end of a run. Both describe the same reads. DirectStorage can report
+/// each failure again, so only count the original offline pack errors.
+fn offline_refused(run: &str) -> u64 {
+    let mut errors = 0u64;
+    let mut peak = 0u64;
+    // The first line is the launch banner or an unknown fragment where
+    // the bounded read began. A kill can leave the last line incomplete.
+    for line in run.split_inclusive('\n').skip(1) {
+        let Some(line) = line.strip_suffix('\n') else { break };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(gap) = line.strip_prefix("ERROR gpk: required range is missing offline archive=") {
+            if let Some((name, range)) = gap.rsplit_once(" offset=")
+                && !name.is_empty()
+                && let Some((offset, bytes)) = range.split_once(" bytes=")
+                && let (Ok(at), Ok(n)) = (offset.parse::<u64>(), bytes.parse::<u64>())
+                && n != 0 && at.checked_add(n).is_some()
+            {
+                errors += 1;
+            }
+        } else if line.starts_with("display_window unix=") && field(line, "unix").is_some() {
+            // The offline decision cannot change within a launch.
+            if line.ends_with(" offline=false") {
+                return 0;
+            }
+            if line.ends_with(" offline=true") {
+                peak = peak.max(field(line, "refused").unwrap_or(0));
+            }
+        }
+    }
+    errors.max(peak)
 }
 
 fn cut(line: &str) -> String {
@@ -62,6 +96,7 @@ impl Previous {
                 .collect()
         };
         Previous {
+            offline_refused: offline_refused(run),
             fatal: starting("FATAL:").into_iter().take(8).collect(),
             // Anywhere in a line: other threads' lines run into it. Not this module's own lines,
             // which quote the words (a run's log begins with the verdict on the run before it).
@@ -76,6 +111,15 @@ impl Previous {
                 .map(|s| cut(s.lines().next().unwrap_or("")))
                 .filter(|s| !s.is_empty()),
         }
+    }
+
+    /// Historical evidence only. Independent of the crash verdict and boot checks.
+    pub fn offline_advisory(&self) -> Option<(u64, String)> {
+        let n = self.offline_refused;
+        (n > 0).then(|| {
+            let noun = if n == 1 { "read" } else { "reads" };
+            (n, format!("The previous offline run had at least {n} missing {noun}. Local files may have changed since then."))
+        })
     }
 
     /// The verdict, as log lines. `unfinished` is the stage the run was in when it ended.
@@ -162,6 +206,68 @@ mod tests {
         "=== baremetal-ios 0.1.0 (202612170033-B, lift B) started, unix time 1797432000 ===";
     const ALIVE_SPARE: &str = "unix=1797432300 footprint_mb=4174 available_mb=2481 warnings=0 last_warning=0 foreground=1";
     const STOP: &str = "GPU stopped at t=103.3 s (a command buffer hung): the run is over";
+
+    const GAP: &str = "ERROR gpk: required range is missing offline archive=sample offset=12 bytes=4";
+    const FAILED: &str = "ERROR dstorage: request failed offset=12 source_size=4";
+    const WINDOW: &str = "display_window unix=42 count=1 refused=4 fetched=0 shader_fetches=0 offline=true";
+
+    fn evidence(tail: &str) -> Option<(u64, String)> {
+        Previous::read(tail, None, None).offline_advisory()
+    }
+
+    #[test]
+    fn historical_gaps_are_a_lower_bound_independent_of_the_crash_verdict() {
+        let mut tail = format!("{START}\n");
+        for i in 0..33 {
+            tail.push_str(&format!("{GAP}\n{FAILED}\n"));
+            if i == 3 {
+                tail.push_str(&format!("{WINDOW}\n"));
+            }
+        }
+        let previous = Previous::read(&tail, None, None);
+        assert_eq!(previous.lines(None), Previous::default().lines(None));
+        let (count, note) = previous.offline_advisory().unwrap();
+        assert_eq!(count, 33);
+        assert!(note.contains("previous offline run had at least 33 missing reads"));
+        assert!(!note.contains("crash"));
+        assert_eq!(evidence(&format!("{START}\n{FAILED}\n")), None);
+    }
+
+    #[test]
+    fn the_counter_can_outlive_early_errors_but_is_not_additive() {
+        let tail = format!("{START}\n{GAP}\n{WINDOW}\n{WINDOW}\n{GAP}\n");
+        assert_eq!(evidence(&tail).unwrap().0, 4);
+        assert!(evidence(&format!("{START}\n{GAP}\n")).unwrap().1.contains("1 missing read."));
+        let connected = WINDOW.replace("offline=true", "offline=false");
+        assert_eq!(evidence(&format!("{tail}{START}\n{connected}\n")), None);
+        assert_eq!(evidence(&format!("{tail}{connected}\n")), None);
+    }
+
+    #[test]
+    fn offline_evidence_does_not_replay_across_launches() {
+        let first = format!("{START}\n{GAP}\n{WINDOW}\n");
+        let note = evidence(&first).unwrap().1;
+        assert_eq!(evidence(&format!("{first}{START}\n{note}\nLAST RUN: {GAP}\nLAST RUN: {WINDOW}\n")), None);
+        assert_eq!(evidence(&format!("{first}{START}\n{GAP}\n")).unwrap().0, 1);
+        assert_eq!(evidence(&format!("{first}{START}")), None);
+    }
+
+    #[test]
+    fn discard_incomplete_tail_edges_and_malformed_records() {
+        // The tail can start with the intact-looking suffix of a quoted line.
+        assert_eq!(evidence(&format!("{GAP}\n{WINDOW}")), None);
+        assert_eq!(evidence(&format!("cut here\n{GAP}\r\n{WINDOW}")).unwrap().0, 1);
+        assert_eq!(evidence(&format!("cut here\n{WINDOW}\n{GAP}")).unwrap().0, 4);
+        let bad = [
+            GAP.replace("bytes=4", "bytes=0"),
+            GAP.replace("offset=12", "offset=18446744073709551615"),
+            GAP.replace("bytes=4", "bytes="),
+            WINDOW.replace("refused=4", "refused=invalid"),
+            WINDOW.replace("offline=true", "offline=trueish"),
+            WINDOW.replace("unix=42", "unix=oops"),
+        ];
+        assert_eq!(evidence(&format!("{START}\n{}\n", bad.join("\n"))), None);
+    }
 
     /// The end of a log as an unhandled exception in the title leaves it (the shape of the phone's
     /// logs; the values are made up): the loader's line, fault lines, then the abort's last words.

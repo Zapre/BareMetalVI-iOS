@@ -93,6 +93,10 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     for line in previous.lines(unfinished.as_deref()) {
         logln!("{line}");
     }
+    if crate::data::offline() && let Some((count, note)) = previous.offline_advisory() {
+        crate::status::previous_missing_reads(count);
+        logln!("{note}");
+    }
     if unfinished.is_some() {
         LAST_RUN_UNFINISHED.store(true, Ordering::SeqCst);
     }

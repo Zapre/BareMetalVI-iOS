@@ -11,7 +11,7 @@
 //! a second on the main thread; the same timer draws the log at its low rate while a title has the
 //! screen.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
@@ -21,6 +21,12 @@ use objc2_foundation::NSString;
 static LABEL: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 static STARTED: AtomicBool = AtomicBool::new(false);
 static WARNINGS: AtomicU32 = AtomicU32::new(0);
+static PREVIOUS_MISSING: AtomicU64 = AtomicU64::new(0);
+
+/// Keep last launch's evidence visible while the log scrolls during startup.
+pub(crate) fn previous_missing_reads(count: u64) {
+    PREVIOUS_MISSING.store(count, Ordering::Relaxed);
+}
 
 unsafe extern "C" {
     fn host_page_size(host: libc::mach_port_t, bytes: *mut libc::vm_size_t) -> libc::kern_return_t;
@@ -76,11 +82,23 @@ pub fn text() -> String {
     // The second line: the lift in this build, then the link to the PC. What is wrong with it
     // comes first (a long line loses its end); then what the PC supplied: reads the packs lacked
     // (and those it could not give) and shader libraries the cache lacked.
-    let rate = crate::lastrun::fps().map_or(String::new(), |fps| format!("{fps:.1} fps   "));
+    let fps = crate::lastrun::fps();
+    let rate = fps.map_or(String::new(), |fps| format!("{fps:.1} fps   "));
     let link = match crate::miss::trouble() {
         _ if crate::data::offline() => {
             let refused = baremetal_hle::modules::gpk::miss_use().refused;
-            if refused == 0 { "   Offline".to_owned() } else { format!("   Offline   {refused} missing reads") }
+            let previous = PREVIOUS_MISSING.load(Ordering::Relaxed);
+            if previous != 0 && (fps.is_some() || refused != 0) {
+                PREVIOUS_MISSING.store(0, Ordering::Relaxed);
+            }
+            if refused != 0 {
+                format!("   Offline   {refused} missing reads")
+            } else if previous != 0 && fps.is_none() {
+                let noun = if previous == 1 { "read" } else { "reads" };
+                format!("   Offline   Last run had ≥{previous} missing {noun}")
+            } else {
+                "   Offline".to_owned()
+            }
         }
         Some(trouble) => format!("   {trouble}"),
         None if crate::miss::registered() => "   PC ok".to_owned(),
