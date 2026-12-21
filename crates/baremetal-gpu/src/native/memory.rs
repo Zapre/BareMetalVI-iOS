@@ -386,14 +386,14 @@ impl Inner {
         let from = self.changes.partition_point(|c| c.0 <= since);
         let mut r: Vec<(usize, usize)> = self.changes.range(from..).map(|c| (c.1, c.2)).collect();
         r.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(r.len());
-        for (a, b) in r {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        Some(merged)
+        // Merge in the snapshot itself. dedup_by keeps its second argument, so a chain of
+        // adjacent or overlapping changes extends the same range while the pool lock is held.
+        r.dedup_by(|next, last| {
+            if next.0 > last.1 { return false; }
+            last.1 = last.1.max(next.1);
+            true
+        });
+        Some(r)
     }
 
     /// Whether the log says no mapping over `[start, end)` changed after generation `since`:
@@ -1487,6 +1487,19 @@ mod tests {
         t.mapped(0x40000, 0x1000, &pool, 0x2000);
         assert_eq!(t.changed_since(g), Some(vec![(0x20000, 0x21800), (0x40000, 0x41000)]));
         assert_eq!(t.changed_since(t.generation()), Some(vec![]));
+    }
+
+    #[test]
+    fn changes_merge_duplicate_nested_and_bridging_ranges_without_losing_a_gap() {
+        let t = PoolTable::default();
+        let mut cursor = t.cursor();
+        // Out of order, with one byte between the first two merged ranges.
+        for (start, end) in [(8, 12), (21, 22), (3, 9), (3, 9), (4, 5), (12, 20), (2, 3), (25, 30), (25, 27)] {
+            t.unmapped(start, end - start);
+        }
+        assert_eq!(t.changes(&mut cursor), Some(vec![(2, 20), (21, 22), (25, 30)]));
+        t.unmapped(20, 1);
+        assert_eq!(t.changes(&mut cursor), Some(vec![(20, 21)]));
     }
 
     #[test]

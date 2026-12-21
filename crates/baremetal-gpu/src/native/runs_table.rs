@@ -275,19 +275,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         // cut goes on from `end`, decided anew there, and one that starts there untouched is on both.
                         // The same means the title unmapped and mapped again as it was, or changed only what the CPU
                         // has (in 0147's bursts, most changes "over the GPU's" built unchanged tables).
+                        // The log cannot prove an inclusive end the half-open lookup cannot represent.
+                        let Some(past) = end.checked_add(1) else { return Some(1) };
                         let first = shown.partition_point(|m| m.at + m.len <= at as u64);
-                        let was: Vec<_> = shown[first..].iter().take_while(|m| m.at <= end as u64).map(|m| (m.at, m.len, m.pool, m.offset)).collect();
-                        let now: Vec<_> = self
-                            .memory
-                            .mappings_over(at, end + 1)
+                        let was = shown[first..].iter()
+                            .take_while(|m| m.at <= end as u64)
+                            .map(|m| (m.at, m.len, m.pool, m.offset));
+                        // Only the pool snapshot needs storage. Its lock is released before cpu_only
+                        // looks up a range, and equality can stop at the first differing mapping.
+                        let now = self.memory.mappings_over(at, past)
                             .into_iter()
                             .filter(|&(m_at, ..)| !cpu_only(m_at as u64, m_at as u64))
-                            .map(|(m_at, len, pool, offset)| (m_at as u64, len as u64, pool, offset as u64))
-                            .collect();
-                        match (was == now, was.is_empty()) {
-                            (true, _) => None,
-                            (false, false) => Some(2),
-                            (false, true) => Some(3),
+                            .map(|(m_at, len, pool, offset)| (m_at as u64, len as u64, pool, offset as u64));
+                        if was.eq(now) {
+                            None
+                        } else if shown.get(first).is_some_and(|m| m.at <= end as u64) {
+                            Some(2)
+                        } else {
+                            Some(3)
                         }
                     })
                 }
@@ -809,6 +814,90 @@ mod tests {
         let _ = build(&h, &heap, Runs::On, &words(3));
         h.memory.unmapped(GPU_AT as usize + (2 << 20), 1 << 16);
         assert!(keep().is_none(), "a mapping the GPU was shown, taken away");
+    }
+
+    #[test]
+    fn repeated_remaps_keep_whole_lists_and_refuse_a_different_tail() {
+        const PAGE: usize = 1 << 16;
+        let (h, heap) = by_page_host();
+        let (gpu, cpu) = (pool(1), pool(2));
+        let at = GPU_AT as usize;
+        for i in 0..4 {
+            h.memory.mapped(at + i * PAGE, PAGE, &gpu, i * PAGE);
+        }
+        let table = build(&h, &heap, Runs::On, &words(1));
+        let keep = || h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|a, b| {
+            assert!(h.memory.try_resolve(a).is_some(), "pool lock held during CPU range lookup");
+            cpu_only(a, b)
+        });
+        for round in 0..32 {
+            // The last GPU mapping starts exactly at the end of the merged change.
+            for i in [2, 0, 1, 1] {
+                h.memory.unmapped(at + i * PAGE, PAGE);
+                h.memory.mapped(at + i * PAGE, PAGE, &gpu, i * PAGE);
+            }
+            h.memory.mapped(CPU_AT as usize, PAGE, &cpu, round * PAGE);
+            assert!(keep().is_some_and(|t| Rc::ptr_eq(&t, &table)));
+            assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, h.memory.generation());
+        }
+        let checked = h.memory.generation();
+        h.memory.mapped(at, PAGE, &gpu, 0);
+        h.memory.mapped(at + PAGE, PAGE, &gpu, 2 * PAGE);
+        assert!(keep().is_none(), "only the first mapping still matches");
+        assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, checked);
+        h.memory.mapped(at + PAGE, PAGE, &gpu, PAGE);
+        assert!(keep().is_some());
+        h.memory.unmapped(at, 3 * PAGE);
+        h.memory.mapped(at, PAGE, &gpu, 0);
+        assert!(keep().is_none(), "a matching prefix with missing mappings");
+    }
+
+    #[test]
+    fn a_change_ending_at_the_address_limit_requires_a_full_check() {
+        let (h, heap) = by_page_host();
+        h.memory.mapped(GPU_AT as usize, 1 << 16, &pool(1), 0);
+        let _ = build(&h, &heap, Runs::On, &words(1));
+        let checked = h.memory.generation();
+        h.memory.unmapped(usize::MAX - 1, 1);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).is_none());
+        assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, checked);
+    }
+
+    /// Time just the early comparison. Verify leaves the checked generation in place, so each
+    /// timed call sees the same log and same pool without counting the cost of changing them.
+    #[test]
+    #[ignore]
+    fn repeated_remaps_early_look_benchmark() {
+        const PAGE: usize = 1 << 16;
+        for (ranges, adjacent, iterations) in [(1, 1, 50_000), (32, 1, 2_000), (1, 128, 1_000)] {
+            let (h, heap) = by_page_host();
+            let gpu = pool(1);
+            let remap = || {
+                for i in 0..ranges {
+                    for j in 0..adjacent {
+                        let offset = (i * (adjacent + 1) + j) * PAGE;
+                        h.memory.mapped(GPU_AT as usize + offset, PAGE, &gpu, offset);
+                    }
+                }
+            };
+            remap();
+            let _ = build(&h, &heap, Runs::On, &words(1));
+            remap();
+            let check = || {
+                assert!(h.cpu_only_changes_keep_as(Runs::Verify, false, &heap, &cpu_only).is_none());
+            };
+            check();
+            assert!(h.memory_table_inputs.borrow()[&heap.start].early);
+            let mut samples = [0u128; 11];
+            for elapsed in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations { check(); }
+                *elapsed = start.elapsed().as_nanos() / iterations;
+            }
+            samples.sort_unstable();
+            assert!(h.memory_table_inputs.borrow()[&heap.start].early);
+            println!("{ranges} ranges of {adjacent} mappings, median {} ns/comparison", samples[5]);
+        }
     }
 
     /// `runs-submission`: within the submission, a table made, kept or found right in it stays while only the pool
