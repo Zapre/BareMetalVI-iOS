@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 // Synthetic CHECK_NONE stream for "abcdefgh" repeated 32 times.
-const DATA: [u8; 72] = [
+pub(super) const DATA: [u8; 72] = [
     253, 55, 122, 88, 90, 0, 0, 0, 255, 18, 217, 65, 2, 0, 33, 1, 22, 0, 0, 0, 116, 47, 229, 163,
     224, 0, 255, 0, 14, 93, 0, 48, 152, 136, 152, 62, 203, 226, 111, 59, 62, 59, 120, 168, 0, 0, 0,
     0, 0, 1, 34, 128, 2, 0, 0, 0, 249, 8, 222, 146, 168, 0, 10, 252, 2, 0, 0, 0, 0, 0, 89, 90,

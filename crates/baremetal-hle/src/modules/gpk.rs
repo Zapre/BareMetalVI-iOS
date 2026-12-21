@@ -74,6 +74,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod textures;
 #[path = "gpk/shared.rs"]
 mod shared;
+#[path = "gpk/views.rs"]
+mod views;
 #[path = "gpk/wait.rs"]
 pub mod wait;
 #[path = "gpk/xz.rs"]
@@ -654,6 +656,8 @@ struct Piece {
 
 struct MoreState {
     loaded: bool,
+    /// An incomplete index, partial conflict or discarded record cannot prove a clean hole.
+    uncertain: bool,
     /// Shared with the reads, which read it with the state unlocked ([`More::read_parts`]).
     file: Option<Arc<std::fs::File>>,
     /// `<pack>.gpk.add`, if there is one: only ever read.
@@ -704,6 +708,7 @@ struct More {
     /// `path` with `add` for `more`.
     add_path: std::path::PathBuf,
     state: Mutex<MoreState>,
+    views: OnceLock<Option<Box<views::Directory>>>,
     arrived: std::sync::Condvar,
 }
 
@@ -733,15 +738,24 @@ fn uncovered(pieces: &[Piece], a: u64, b: u64) -> Vec<(u64, u64)> {
 impl More {
     fn new(archive: String, path: std::path::PathBuf) -> More {
         let add_path = path.with_extension("add");
-        More { archive, path, add_path, local_only: LOCAL_OVERLAYS.get().is_some(), state: Mutex::new(MoreState { loaded: false, file: None, added: None, extra: None, end: MORE_HEAD, pieces: Vec::new(), in_flight: Vec::new(), stuck: 0, said: false, listed: std::collections::HashSet::new() }), arrived: std::sync::Condvar::new() }
+        More {
+            archive, path, add_path, local_only: LOCAL_OVERLAYS.get().is_some(), views: OnceLock::new(),
+            state: Mutex::new(MoreState {
+                loaded: false, uncertain: false, file: None, added: None, extra: None, end: MORE_HEAD,
+                pieces: Vec::new(), in_flight: Vec::new(), stuck: 0, said: false,
+                listed: std::collections::HashSet::new(),
+            }),
+            arrived: std::sync::Condvar::new(),
+        }
     }
 
     /// Walks an overlay file's records by their heads from behind its header and takes them as pieces; returns
     /// where the last whole record ends.
     fn walk(
-        file: &std::fs::File, len: u64, original_size: u64, pieces: &mut Vec<Piece>, source: OverlayFile,
+        file: &std::fs::File, len: u64, original_size: u64, st: &mut MoreState, source: OverlayFile,
         mut partial: Option<&mut Vec<Piece>>,
     ) -> u64 {
+        let pieces = &mut st.pieces;
         let mut at = MORE_HEAD;
         let mut rec = [0u8; MORE_RECORD];
         while at + MORE_RECORD as u64 <= len && Source::read_at(file, at, &mut rec).is_ok() {
@@ -756,24 +770,30 @@ impl More {
                 if gaps == [(offset, end)] {
                     let k = pieces.partition_point(|p| p.offset < offset);
                     pieces.insert(k, piece);
-                } else if !gaps.is_empty() && u64::from(n) <= MISS_STEP && let Some(later) = partial.as_deref_mut() {
-                    // Do not displace an accepted record. Revisit only partial local fetches
-                    // after all three files have had their usual priority.
-                    later.push(piece);
+                } else if !gaps.is_empty() {
+                    st.uncertain = true;
+                    if u64::from(n) <= MISS_STEP && let Some(later) = partial.as_deref_mut() {
+                        // Revisit partial local fetches only after all three files have loaded.
+                        later.push(piece);
+                    }
                 }
+            } else {
+                st.uncertain = true;
             }
             at += MORE_RECORD as u64 + n as u64;
         }
+        st.uncertain |= at != len;
         at
     }
 
     /// Open an immutable supplemental file. Never truncate it or take a record that overlaps
     /// an earlier source, even if only part of that record would overlap.
-    fn supplement(path: &std::path::Path, original_size: u64, pieces: &mut Vec<Piece>, source: OverlayFile) -> Option<Arc<std::fs::File>> {
+    fn supplement(path: &std::path::Path, original_size: u64, st: &mut MoreState, source: OverlayFile) -> Option<Arc<std::fs::File>> {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) => {
                 if error.kind() != std::io::ErrorKind::NotFound {
+                    st.uncertain = true;
                     tracing::warn!(overlay = %path.display(), %error, "gpk: cannot open supplement");
                 }
                 return None;
@@ -782,16 +802,17 @@ impl More {
         let mut head = [0u8; MORE_HEAD as usize];
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         if len < MORE_HEAD || Source::read_at(&file, 0, &mut head).is_err() || &head[..8] != MORE_MAGIC || u64_at(&head, 8) != original_size {
+            st.uncertain = true;
             tracing::warn!(overlay = %path.display(), "gpk: invalid or unrelated supplement ignored");
             return None;
         }
-        let before = pieces.len();
-        let end = Self::walk(&file, len, original_size, pieces, source, None);
+        let before = st.pieces.len();
+        let end = Self::walk(&file, len, original_size, st, source, None);
         if end < len {
             tracing::warn!(overlay = %path.display(), left = len - end, "gpk: ignoring incomplete supplement tail");
         }
-        tracing::info!(overlay = %path.display(), ranges = pieces.len() - before,
-            bytes = pieces.iter().filter(|p| p.source == source).map(|p| p.len as u64).sum::<u64>(),
+        tracing::info!(overlay = %path.display(), ranges = st.pieces.len() - before,
+            bytes = st.pieces.iter().filter(|p| p.source == source).map(|p| p.len as u64).sum::<u64>(),
             "gpk: ranges added on the PC are served beside the pack");
         Some(Arc::new(file))
     }
@@ -803,11 +824,11 @@ impl More {
             return;
         }
         st.loaded = true;
-        st.added = Self::supplement(&self.add_path, original_size, &mut st.pieces, OverlayFile::Add);
+        st.added = Self::supplement(&self.add_path, original_size, st, OverlayFile::Add);
         let mut partial = Vec::new();
         self.load_more(st, original_size, self.local_only.then_some(&mut partial));
         if self.local_only {
-            st.extra = Self::supplement(&self.path.with_extension("extra"), original_size, &mut st.pieces, OverlayFile::Extra);
+            st.extra = Self::supplement(&self.path.with_extension("extra"), original_size, st, OverlayFile::Extra);
             for piece in partial {
                 Self::recover_edges(st, piece);
             }
@@ -864,6 +885,7 @@ impl More {
             Ok(f) => f,
             Err(error) if self.local_only => {
                 if error.kind() != std::io::ErrorKind::NotFound {
+                    st.uncertain = true;
                     tracing::warn!(overlay = %self.path.display(), %error, "gpk: offline overlay cannot be read");
                 }
                 return;
@@ -877,6 +899,7 @@ impl More {
         let ours = len >= MORE_HEAD && Source::read_at(&file, 0, &mut head).is_ok() && &head[..8] == MORE_MAGIC && u64_at(&head, 8) == original_size;
         if !ours {
             if self.local_only {
+                st.uncertain = true;
                 tracing::warn!(overlay = %self.path.display(), "gpk: ignoring unrelated or incomplete overlay offline");
                 return;
             }
@@ -891,7 +914,7 @@ impl More {
             }
         } else {
             let before = st.pieces.len();
-            let at = Self::walk(&file, len, original_size, &mut st.pieces, OverlayFile::More, partial);
+            let at = Self::walk(&file, len, original_size, st, OverlayFile::More, partial);
             st.end = at;
             if at < len && self.local_only {
                 tracing::warn!(overlay = %self.path.display(), skipped = len - at, "gpk: ignoring torn tail offline");
@@ -1015,6 +1038,7 @@ impl More {
                         return Ok(());
                     }
                     Err(Some(p)) => {
+                        st.uncertain = true;
                         tracing::error!(archive = %self.archive, overlay = ?p.source, offset = p.offset, len = p.len, "gpk: a range in the overlay failed its check and was discarded from the index");
                         if let Some(k) = Self::find(&st, &p) {
                             st.pieces.remove(k);
@@ -1498,6 +1522,7 @@ impl<S: Source> Pack<S> {
     pub fn index_bytes(&self) -> usize {
         let pages: usize = self.pages.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, rows)| rows.len() * std::mem::size_of::<Entry>()).sum();
         self.firsts.capacity() * 8 + pages + self.blocks.capacity() * 16 + self.tex_rows.capacity() * 4 + self.dropped.capacity() * 16
+            + self.more.as_ref().and_then(|m| m.views.get()).and_then(Option::as_ref).map_or(0, |v| v.index_bytes())
     }
 
     /// Texture `k` of the texture table, read from the pack.
@@ -1576,10 +1601,7 @@ impl<S: Source> Pack<S> {
             if let Some(hit) = kept().items.get(&key).map(|(_, v)| v.clone()) {
                 return Ok(hit);
             }
-            let d = xz::decode(&self.read(at, len as usize)?, dsz as usize)?;
-            if d.len() != dsz as usize {
-                return bad("block of another size");
-            }
+            let d = xz::decode_bounded(&self.read(at, len as usize)?, dsz as usize)?;
             let d = Arc::new(d);
             keep(key, &d);
             Ok(d)
@@ -1589,13 +1611,7 @@ impl<S: Source> Pack<S> {
     /// An XZ/BLOCK entry's bytes as stored (PRDX not undone).
     fn stored(&self, e: Entry) -> Result<Vec<u8>, Error> {
         match e.codec {
-            XZ => {
-                let d = xz::decode(&self.read(e.at, e.len as usize)?, e.dsz as usize)?;
-                if d.len() != e.dsz as usize {
-                    return bad(format!("stream at {:#x} decodes to another size", e.orig));
-                }
-                Ok(d)
-            }
+            XZ => Ok(xz::decode_bounded(&self.read(e.at, e.len as usize)?, e.dsz as usize)?),
             BLOCK => {
                 let b = self.block(e.at as u32)?;
                 b.get(e.len as usize..e.len as usize + e.dsz as usize).map(<[u8]>::to_vec).ok_or_else(|| Error::Format("stream outside its block".into()))
@@ -1633,7 +1649,11 @@ impl<S: Source> Pack<S> {
         &self, offset: u64, source_size: u32, capacity: usize, zlib: bool,
     ) -> Result<Option<Decoded>, Error> {
         // The file scheduler retries an unreadable index through ordinary source I/O.
-        let Some((_, e)) = self.entry_at(offset) else { return Ok(None) };
+        let Ok(Some((_, e))) = self.row_before(offset) else { return Ok(None) };
+        if e.codec == ABSENT && zlib {
+            return self.local_view(e, offset, source_size, capacity);
+        }
+        if e.orig != offset { return Ok(None); }
         self.request_entry(e, source_size, capacity, zlib)
     }
 
@@ -1674,11 +1694,16 @@ impl<S: Source> Pack<S> {
     /// A DirectStorage zlib request: the stream at `offset` (`source_size` compressed bytes) decoded into `out`.
     /// Returns the bytes written.
     pub fn zlib_request(&self, offset: u64, source_size: u32, out: &mut [u8]) -> Result<usize, Error> {
-        if let Some((_, e)) = self.find(offset)? {
-            if e.codec == ABSENT && self.more.is_none() {
-                return Err(Error::Absent { offset });
-            }
-            if let Some(d) = self.request_entry(e, source_size, out.len(), true)? {
+        if let Some((_, e)) = self.row_before(offset)? {
+            let stored = if e.codec == ABSENT {
+                if self.more.is_none() && e.orig == offset { return Err(Error::Absent { offset }); }
+                self.local_view(e, offset, source_size, out.len())?
+            } else if e.orig == offset {
+                self.request_entry(e, source_size, out.len(), true)?
+            } else {
+                None
+            };
+            if let Some(d) = stored {
                 let n = d.len().min(out.len());
                 out[..n].copy_from_slice(&d[..n]);
                 return Ok(n);
@@ -2084,6 +2109,9 @@ mod tests {
     use super::*;
     mod shared_tests {
         include!("gpk/shared_tests.rs");
+    }
+    mod view_tests {
+        include!("gpk/view_tests.rs");
     }
 
     #[test]
