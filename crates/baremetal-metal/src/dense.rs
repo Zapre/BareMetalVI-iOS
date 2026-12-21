@@ -217,6 +217,36 @@ pub(crate) struct Change {
     pub retired: bool,
 }
 
+/// Slab IDs that have live entries but no published membership. During a
+/// deferred commit only a small fraction of the heap usually needs naming.
+/// One bit per slab ID, ordered like the original allocation walk.
+#[derive(Default)]
+struct Outside {
+    words: Vec<u64>,
+    count: usize,
+}
+
+impl Outside {
+    fn insert(&mut self, id: u32) {
+        let word = id as usize / 64;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (id % 64);
+        debug_assert_eq!(self.words[word] & mask, 0);
+        self.words[word] |= mask;
+        self.count += 1;
+    }
+
+    fn remove(&mut self, id: u32) {
+        let word = &mut self.words[id as usize / 64];
+        let mask = 1u64 << (id % 64);
+        debug_assert_ne!(*word & mask, 0);
+        *word &= !mask;
+        self.count -= 1;
+    }
+}
+
 pub(crate) struct Dense<R, V> {
     pages: Vec<Option<Box<[Slot<V>]>>>,
     len: usize,
@@ -227,6 +257,7 @@ pub(crate) struct Dense<R, V> {
     suffix: Vec<usize>,
     /// Slot 0 is never used: id 0 means "names nothing".
     allocations: Vec<Option<Allocation<R>>>,
+    outside: std::cell::OnceCell<Outside>,
     free: Vec<u32>,
     ids: HashMap<usize, u32>,
     recent: [u32; RECENT],
@@ -259,6 +290,7 @@ impl<R, V> Dense<R, V> {
             boundary: len,
             suffix: Vec::new(),
             allocations: vec![None],
+            outside: std::cell::OnceCell::new(),
             free: Vec::new(),
             ids: HashMap::default(),
             recent: [0; RECENT],
@@ -476,6 +508,9 @@ impl<R, V> Dense<R, V> {
                     self.retired -= 1;
                     self.live += 1;
                     change.added = true;
+                    if !a.committed && let Some(outside) = self.outside.get_mut() {
+                        outside.insert(new_id);
+                    }
                 }
                 a.count += 1;
             }
@@ -486,6 +521,9 @@ impl<R, V> Dense<R, V> {
                     self.retired += 1;
                     self.live -= 1;
                     change.retired = true;
+                    if !a.committed && let Some(outside) = self.outside.get_mut() {
+                        outside.remove(old_id);
+                    }
                 }
             }
             if index >= self.boundary {
@@ -580,6 +618,9 @@ impl<R, V> Dense<R, V> {
             if room && limit.step != 0 && (r.adds == 0 || added.saturating_add(bytes) <= limit.step) {
                 add(&a.resource);
                 a.committed = true;
+                if let Some(outside) = self.outside.get_mut() {
+                    outside.remove(id);
+                }
                 r.adds += 1;
                 r.bytes += bytes;
                 added += bytes;
@@ -618,6 +659,9 @@ impl<R, V> Dense<R, V> {
             let a = self.allocations[id as usize].as_mut().expect("a member");
             remove(&a.resource);
             a.committed = false;
+            if let Some(outside) = self.outside.get_mut() {
+                outside.insert(id);
+            }
             bytes = bytes.saturating_sub(bytes_of);
             left += 1;
             gone += bytes_of;
@@ -633,7 +677,34 @@ impl<R, V> Dense<R, V> {
     /// Each allocation entries name that the set does not hold (left out by the limit, or named
     /// since the last reconciliation): what a pass that reaches it names itself.
     pub fn each_outside(&self, mut f: impl FnMut(usize, &R)) {
-        self.allocations.iter().flatten().filter(|a| a.count != 0 && !a.committed).for_each(|a| f(a.key, &a.resource));
+        // Scoped passes and heaps without a residency set need no index.
+        // Start tracking only when an unbounded pass first needs the list.
+        let outside = self.outside.get_or_init(|| {
+            let mut set = Outside::default();
+            for (id, a) in self.allocations.iter().enumerate() {
+                if a.as_ref().is_some_and(|a| a.count != 0 && !a.committed) {
+                    set.insert(id as u32);
+                }
+            }
+            set
+        });
+        if outside.count > self.allocations.len() / 4 {
+            self.allocations.iter().flatten().filter(|a| a.count != 0 && !a.committed).for_each(|a| f(a.key, &a.resource));
+            return;
+        }
+        if outside.count == 0 {
+            return;
+        }
+        for (word, &bits) in outside.words.iter().enumerate() {
+            let mut remaining = bits;
+            while remaining != 0 {
+                let id = 64 * word + remaining.trailing_zeros() as usize;
+                let a = self.allocations[id].as_ref().expect("live allocation outside the set");
+                debug_assert!(a.count != 0 && !a.committed);
+                f(a.key, &a.resource);
+                remaining &= remaining - 1;
+            }
+        }
     }
 
     /// The reconciled membership is published (or had no difference): the heap lets its retired
@@ -750,6 +821,91 @@ mod tests {
             dense.set(index, Some(key), || Rc::new(key), view);
         }
         dense
+    }
+
+    #[test]
+    fn outside_index_matches_ordered_walk_across_pending_edits_and_reused_ids() {
+        let mut d = Dense::<usize, ()>::new(3072, true);
+        let check = |d: &Dense<usize, ()>| {
+            let reference: Vec<_> = d.allocations.iter().enumerate().filter_map(|(i, a)| {
+                let a = a.as_ref()?;
+                (a.count != 0 && !a.committed).then_some((i, a.key, a.resource))
+            }).collect();
+            let mut actual = Vec::new();
+            d.each_outside(|key, resource| actual.push((key, *resource)));
+            assert_eq!(actual, reference.iter().map(|&(_, k, r)| (k, r)).collect::<Vec<_>>());
+            let outside = d.outside.get().unwrap();
+            assert_eq!(outside.count, reference.len());
+            let bits: usize = outside.words.iter().map(|w| w.count_ones() as usize).sum();
+            assert_eq!(bits, reference.len());
+            for &(i, _, _) in &reference {
+                assert_ne!(outside.words[i / 64] & (1 << (i % 64)), 0);
+            }
+        };
+        for i in 0..3072 {
+            let key = i % 2048;
+            d.set(i, Some(key), || key * 7, None);
+        }
+        assert!(d.outside.get().is_none());
+        check(&d);
+        d.reconcile(|_| {}, |_| {});
+        d.finish_commit();
+        check(&d);
+        let mut seed = 1021u64;
+        for round in 0..120 {
+            for _ in 0..128 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let index = (seed >> 32) as usize % 3072;
+                let k = seed as usize % 2551;
+                d.set(index, (k % 5 != 0).then_some(k), || k * 7, None);
+            }
+            check(&d);
+            if round % 4 == 0 {
+                d.shed_to(1360, None, |_| 1, |_| {});
+                check(&d);
+            }
+            let limit = SetLimit { bytes: 2048, step: if round % 3 == 0 { 0 } else { 256 }, floor: 0 };
+            d.reconcile_within(limit, None, |_| 1, |_| 0, |_| {}, |_| {});
+            check(&d);
+            d.finish_commit();
+            check(&d);
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic unbounded residency timing"]
+    fn outside_membership_timing() {
+        use std::{hint::black_box, time::Instant};
+        let mut d = heap(824_000, 34_000, 1021);
+        for count in [34_000, 17_000, 4096, 512, 128, 8, 0] {
+            let limit = SetLimit { bytes: 34_000 - count, step: u64::MAX, floor: 0 };
+            d.reconcile_within(limit, None, |_| 1, |_| 0, |_| {}, |_| {});
+            d.finish_commit();
+            let mut baseline = Vec::new();
+            let mut candidate = Vec::new();
+            let mut times = [vec![], vec![]];
+            for trial in 0..23 {
+                for which in [trial % 2, 1 - trial % 2] {
+                    let out = if which == 0 { &mut baseline } else { &mut candidate };
+                    let start = Instant::now();
+                    for _ in 0..32 {
+                        out.clear();
+                        let d = black_box(&d);
+                        if which == 0 {
+                            d.allocations.iter().flatten().filter(|a| a.count != 0 && !a.committed)
+                                .for_each(|a| out.push(a.key));
+                        } else {
+                            d.each_outside(|key, _| out.push(key));
+                        }
+                        black_box(&*out);
+                    }
+                    if trial >= 2 { times[which].push(start.elapsed().as_nanos() / 32); }
+                }
+                assert_eq!(baseline, candidate);
+            }
+            let [old, new] = times.map(|mut v| { v.sort_unstable(); v[10] });
+            eprintln!("unbounded: live={} outside={} old_ns={old} new_ns={new}", d.live(), candidate.len());
+        }
     }
 
     /// Compare the slot lookup only, before grouping resources or calling Metal.
