@@ -5606,15 +5606,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `-patch`: only the regions whose mappings or runs changed are walked again (`table_patch`); the words stay the
         // patcher's, read from here on.
         let mut patcher = self.table_patch.borrow_mut();
-        let whole: Vec<u32>;
+        let mut scratch;
         let words: &[u32] = {
             let mut c = self.contract.borrow_mut();
             let runs = self.regions.as_ref().expect("views by page").borrow();
             let by_page = runs.by_page();
             match super::table_patch::Mode::now() {
                 super::table_patch::Mode::Off => {
-                    whole = addr::build_regions_skipping(&view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
-                    &whole
+                    scratch = self.memory_table_scratch.borrow_mut();
+                    addr::build_regions_skipping_into(
+                        &view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks,
+                        &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at), &mut scratch,
+                    );
+                    &scratch
                 }
                 mode => patcher.build(&view.for_gpu, &by_page, &mut c.pairs, heap.count as u32, keep_blocks, mode == super::table_patch::Mode::Verify),
             }

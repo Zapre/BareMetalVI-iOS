@@ -172,15 +172,14 @@ impl<'a> ByPage<'a> {
                 let pages = runs.last().map_or(0, |r| r.0 + r.1).max(len).div_ceil(PAGE);
                 let paged = runs.iter().all(|r| r.0 % PAGE == 0) && runs.len() < u32::MAX as usize && pages < 1 << 32;
                 let starts = paged.then(|| {
-                    let mut i = 0;
-                    (0..pages)
-                        .map(|page| {
-                            while runs.get(i).is_some_and(|r| r.0 <= page * PAGE) {
-                                i += 1;
-                            }
-                            i as u32
-                        })
-                        .collect()
+                    // Fill between successive starts. From the last start to the
+                    // end of the pool, before() already defaults to runs.len().
+                    let last = runs.last().map_or(0, |r| r.0 / PAGE);
+                    let mut counts = Vec::with_capacity(last as usize);
+                    for (i, &(start, _)) in runs.iter().enumerate() {
+                        counts.resize((start / PAGE) as usize, i as u32);
+                    }
+                    counts
                 });
                 (pool, PoolPages { runs, starts })
             })

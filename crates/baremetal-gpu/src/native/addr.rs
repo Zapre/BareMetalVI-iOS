@@ -473,33 +473,50 @@ pub fn build_regions_skipping(
     pairs: &mut Pairs,
     first: u32,
     keep_blocks: bool,
-    run: &dyn Fn(usize, u64) -> Option<(u64, u64)>,
-    next: &dyn Fn(usize, u64) -> Option<u64>,
+    run: &(impl Fn(usize, u64) -> Option<(u64, u64)> + ?Sized),
+    next: &(impl Fn(usize, u64) -> Option<u64> + ?Sized),
 ) -> Vec<u32> {
-    let null = pair_index(first, 0);
-    let empty: Vec<u32> = [null, 0].repeat(BLOCK / 2);
-    // Room for a block for each 256 MiB region a mapping reaches, made once.
-    let mut reached = [0u64; LEVEL_1 / 64];
-    for m in maps {
-        let end = ((m.at + m.len) & !(PAGE - 1)).min(1 << 40);
-        let from = m.at.next_multiple_of(PAGE);
-        if from < end {
-            (from >> 28..=(end - PAGE) >> 28).for_each(|l1| reached[(l1 / 64) as usize] |= 1 << (l1 % 64));
+    let mut words = Vec::new();
+    build_regions_skipping_into(maps, pairs, first, keep_blocks, run, next, &mut words);
+    words
+}
+
+/// The same full build into the host's reusable CPU scratch space. No words
+/// from the old table survive, including the null block and its heap index.
+pub(super) fn build_regions_skipping_into(
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    keep_blocks: bool,
+    run: &(impl Fn(usize, u64) -> Option<(u64, u64)> + ?Sized),
+    next: &(impl Fn(usize, u64) -> Option<u64> + ?Sized),
+    words: &mut Vec<u32>,
+) {
+    words.clear();
+    // Pre-size the first build. Subsequent builds reuse the allocation and
+    // extend it as necessary without a preliminary walk over all mappings.
+    if words.capacity() == 0 {
+        let mut reached = [0u64; LEVEL_1 / 64];
+        for m in maps {
+            let end = ((m.at + m.len) & !(PAGE - 1)).min(1 << 40);
+            let from = m.at.next_multiple_of(PAGE);
+            if from < end {
+                (from >> 28..=(end - PAGE) >> 28).for_each(|l1| reached[(l1 / 64) as usize] |= 1 << (l1 % 64));
+            }
         }
+        let blocks: usize = reached.iter().map(|w| w.count_ones() as usize).sum();
+        words.reserve_exact(LEVEL_1 + (1 + blocks) * BLOCK);
     }
-    let blocks: usize = reached.iter().map(|w| w.count_ones() as usize).sum();
-    let mut words = Vec::with_capacity(LEVEL_1 + (1 + blocks) * BLOCK);
-    words.resize(LEVEL_1, 0);
-    words.extend_from_slice(&empty);
+    words.resize(LEVEL_1 + BLOCK, 0);
+    words[LEVEL_1..].as_chunks_mut::<2>().0.fill([pair_index(first, 0), 0]);
     let mut block = |words: &mut Vec<u32>, l1: usize| -> Option<usize> {
         if words[l1] == 0 {
             words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
-            words.extend_from_slice(&empty);
+            words.extend_from_within(LEVEL_1..LEVEL_1 + BLOCK);
         }
         Some(LEVEL_1 + words[l1] as usize * BLOCK)
     };
-    walk_regions(maps, pairs, first, keep_blocks, run, next, (0, 1 << 40), &mut words, &mut block);
-    words
+    walk_regions(maps, pairs, first, keep_blocks, run, next, (0, 1 << 40), words, &mut block);
 }
 
 /// The walk of [`build_regions_skipping`] over the pages of `maps` in `[lo, hi)` (`span`): the
@@ -514,17 +531,31 @@ pub(super) fn walk_regions(
     pairs: &mut Pairs,
     first: u32,
     keep_blocks: bool,
-    run: &dyn Fn(usize, u64) -> Option<(u64, u64)>,
-    next: &dyn Fn(usize, u64) -> Option<u64>,
+    run: &(impl Fn(usize, u64) -> Option<(u64, u64)> + ?Sized),
+    next: &(impl Fn(usize, u64) -> Option<u64> + ?Sized),
     (lo, hi): (u64, u64),
     words: &mut Vec<u32>,
-    block: &mut dyn FnMut(&mut Vec<u32>, usize) -> Option<usize>,
+    block: &mut impl FnMut(&mut Vec<u32>, usize) -> Option<usize>,
 ) -> bool {
     let mut last: Option<(usize, u64, u64, Option<u32>)> = None;
-    for m in maps {
+    let mut remaining = maps;
+    while let Some((m, tail)) = remaining.split_first() {
+        remaining = tail;
+        // Adjacent mappings of contiguous bytes can share the walk. A split
+        // inside a page must remain a split: neither side maps the full page.
+        let mut end_at = m.at + m.len;
+        while let Some((next, rest)) = remaining.split_first() {
+            if next.at != end_at || end_at % PAGE != 0 || next.pool != m.pool || next.base != m.base
+                || next.pool_len != m.pool_len || m.offset.checked_add(end_at - m.at) != Some(next.offset)
+            {
+                break;
+            }
+            end_at += next.len;
+            remaining = rest;
+        }
         // Addresses of 40 bits only, and pages wholly in the pool: the bytes in the pool grow
         // with the page, so the first page past either ends the mapping's pages.
-        let end = ((m.at + m.len) & !(PAGE - 1)).min(1 << 40).min(hi);
+        let end = (end_at & !(PAGE - 1)).min(1 << 40).min(hi);
         let mut page = m.at.next_multiple_of(PAGE).max(lo);
         while page < end {
             let pool_at = m.offset + (page - m.at);
@@ -1356,6 +1387,36 @@ mod tests {
                 assert!(got == want, "round {round}, keep {keep}: {maps:x?} {runs:x?}");
                 assert_eq!(skipped.keys, walked.keys, "round {round}, keep {keep}");
             }
+        }
+    }
+
+    #[test]
+    fn an_in_place_page_table_clears_old_blocks_and_respects_partial_page_splits() {
+        let pool_len = 128 * PAGE;
+        let title = (1 << 28) - 8 * PAGE;
+        let contiguous: Vec<_> = (0..32).map(|i| map(title + i * PAGE, PAGE, 1, pool_len, i * PAGE)).collect();
+        let edges = [
+            map(title, PAGE / 2, 1, pool_len, 0),
+            map(title + PAGE / 2, PAGE / 2, 1, pool_len, PAGE / 2),
+            map(title + PAGE, PAGE, 1, pool_len, PAGE),
+            map(title + 2 * PAGE, PAGE, 1, pool_len, 6 * PAGE),
+            map(title + 3 * PAGE, PAGE, 2, pool_len, 7 * PAGE),
+        ];
+        let runs = [(1, 0, 4 * PAGE), (1, 9 * PAGE, 10 * PAGE), (2, 0, 20 * PAGE)];
+        let find = |p, a| find_in(&runs, p, a);
+        let next = |p, a| next_in(&runs, p, a);
+        let mut scratch = Vec::new();
+        let (mut old, mut new) = (Pairs::default(), Pairs::default());
+        for (i, maps) in [&contiguous[..], &edges, &[], &contiguous[..8], &edges, &contiguous].into_iter().enumerate() {
+            scratch.fill(0xDead_Beef);
+            let first = FIRST + 16 * i as u32;
+            let keep = i % 2 == 0;
+            let reference = build_regions_keeping(maps, &mut old, first, keep, &find);
+            build_regions_skipping_into(maps, &mut new, first, keep, &find, &next, &mut scratch);
+            assert!(scratch == reference, "stale or merged word on iteration {i}");
+            assert_eq!(old.keys, new.keys);
+            assert_eq!(old.epoch, new.epoch);
+            assert_eq!(old.release(1), new.release(1));
         }
     }
 
