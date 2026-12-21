@@ -1079,12 +1079,14 @@ fn storage_report() {
     // The connected report walks all files and prunes previously uploaded crash data.
     // Neither the long walk nor automatic removal belongs on the offline launch path.
     if crate::data::offline() {
-        if let Some(bytes) = crate::data::free_bytes() {
-            logln!(
-                "storage: {:.1} GiB available. Offline launch skips automatic cleanup.",
-                bytes as f64 / 1073741824.0
-            );
-        }
+        // Record both estimates in the same launch. Reclaimable space
+        // can make the important-use estimate much higher than statfs.
+        let free = crate::data::free_both();
+        let gb = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |b| format!("{:.2} GB", b as f64 / 1e9));
+        logln!(
+            "storage: immediately free {}, available for important use {}. Offline launch skips automatic cleanup.",
+            gb(free.file_system), gb(free.important)
+        );
         return;
     }
     let started = std::time::Instant::now();

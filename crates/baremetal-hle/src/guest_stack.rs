@@ -237,6 +237,13 @@ pub(crate) unsafe fn named(addr: u64) -> Option<(&'static [u8], Option<Symbol>)>
     }
 }
 
+/// The interrupted PC is exact. The saved LR and caller records point
+/// past each ARM64 call, sometimes at the first byte of the next symbol.
+/// Adjust only symbol lookup. The raw register dump stays unchanged.
+fn symbol_pc(pc: u64, index: usize, address: u64) -> u64 {
+    if index == 0 && pc != 0 { address } else { address.saturating_sub(4) }
+}
+
 /// Writes the stack of the thread this runs on, which a signal interrupted at `pc` with link register `lr` and
 /// frame pointer `fp`.
 unsafe fn write_stack(signal: &str, pc: u64, lr: u64, fp: u64) {
@@ -274,7 +281,7 @@ unsafe fn write_stack(signal: &str, pc: u64, lr: u64, fp: u64) {
     let mut lines = 0;
     for (i, &a) in frames[..n].iter().enumerate() {
         // SAFETY: see `named`.
-        let Some((file, symbol)) = (unsafe { named(a) }) else {
+        let Some((file, symbol)) = (unsafe { named(symbol_pc(pc, i, a)) }) else {
             continue;
         };
         let guest = symbol.and_then(|(s, off)| lifted_rva(s).map(|rva| (rva, s, off)));
@@ -317,9 +324,9 @@ unsafe fn write_stack(signal: &str, pc: u64, lr: u64, fp: u64) {
     line.text("guest stack: guest calls, innermost first:");
     let mut image: &[u8] = b"";
     let mut any = false;
-    for &a in &frames[..n] {
+    for (i, &a) in frames[..n].iter().enumerate() {
         // SAFETY: see `named`.
-        let Some((file, Some((s, _)))) = (unsafe { named(a) }) else {
+        let Some((file, Some((s, _)))) = (unsafe { named(symbol_pc(pc, i, a)) }) else {
             continue;
         };
         let Some(rva) = lifted_rva(s) else { continue };
@@ -402,6 +409,15 @@ pub fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_returns_are_named_at_the_call_site_even_when_the_pc_was_missing() {
+        let boundary = 0x41c4;
+        assert_eq!(symbol_pc(boundary, 0, boundary), boundary);
+        assert_eq!(symbol_pc(boundary, 1, boundary), 0x41c0);
+        assert_eq!(symbol_pc(0, 0, boundary), 0x41c0);
+        assert_eq!(symbol_pc(1, 3, 2), 0);
+    }
 
     #[test]
     fn a_lifted_symbol_gives_its_guest_address() {

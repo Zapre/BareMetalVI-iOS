@@ -267,7 +267,11 @@ pub fn start_metrics() {
         take_payloads("diagnostics", msg_send![manager, pastDiagnosticPayloads]);
         take_payloads("metrics", msg_send![manager, pastPayloads]);
     }
-    cap_reports();
+    // Previous sync receipts can still exist on an offline installation.
+    // Leave local diagnostics intact until the user asks for cleanup.
+    if !crate::data::offline() {
+        cap_reports();
+    }
 }
 
 /// The names of the MetricKit reports saved so far (`Documents/.metrickit-seen`, a name a line).
