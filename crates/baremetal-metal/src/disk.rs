@@ -385,6 +385,25 @@ pub fn crashed(key: &[u8]) -> bool {
     dir().is_some_and(|d| crashed_in(d, key))
 }
 
+/// The iOS app owns its cache. Its directory is installed once and the
+/// in-process refusal list only grows. Take the stamp BEFORE the worker's
+/// normal disk check. A new refusal or late directory setup requires a
+/// fresh check. Never apply this shortcut to an untested pipeline.
+#[cfg(any(target_vendor = "apple", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CrashStamp(bool, usize);
+
+#[cfg(any(target_vendor = "apple", test))]
+impl CrashStamp {
+    pub fn capture() -> Self {
+        Self(dir().is_some(), CRASHED_NOW.lock().unwrap_or_else(|e| e.into_inner()).len())
+    }
+
+    pub fn recheck(self, read: impl FnOnce() -> bool) -> bool {
+        (self != Self::capture() || cfg!(target_os = "macos")) && read()
+    }
+}
+
 /// Runs in which Metal's compiler service must have gone away under a pipeline before later
 /// runs refuse it. One on a Mac, where the service going away is the pipeline's doing and
 /// costs about 30 s of retries each time. Two on a phone: there the system also ends the
@@ -509,7 +528,12 @@ mod tests {
         use_dir(d.path().to_path_buf());
         assert!(cfg!(not(target_vendor = "apple")) || !os_build().is_empty());
         assert!(!crashed(b"pipeline a"));
+        let warm = CrashStamp::capture();
+        assert!(!warm.recheck(|| crashed(b"pipeline a")));
         remember_crash(b"pipeline a");
+        assert_ne!(warm, CrashStamp::capture());
+        assert!(warm.recheck(|| crashed(b"pipeline a")));
+        assert!(!warm.recheck(|| crashed(b"pipeline b")));
         assert!(crashed(b"pipeline a"));
         assert!(!crashed(b"pipeline b"));
     }

@@ -4126,7 +4126,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, twin_copies], metal_mb) = with_title(|t| {
         let h = &t.host;
         #[cfg(target_vendor = "apple")]
-        h.backend.report_warm_compute();
+        h.backend.report_warm_compute(baremetal_platform::mem::available());
         (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64, h.twin_copies()], baremetal_backend::backend::ComputeBackend::allocated_bytes(&h.backend) >> 20)
     })
     .unwrap_or_default();

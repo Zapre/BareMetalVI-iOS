@@ -126,7 +126,7 @@ fn warm_one(warmer: &baremetal_metal::metal::ComputeWarmer, file: &Path) -> Opti
         return None;
     }
     let layout = super::list::Binding::of(&shader).layout();
-    Some(warmer.warm(&shader.dxil, layout.as_ref()))
+    Some(warmer.warm_with_room(&shader.dxil, layout.as_ref(), baremetal_platform::mem::available))
 }
 
 #[cfg(test)]

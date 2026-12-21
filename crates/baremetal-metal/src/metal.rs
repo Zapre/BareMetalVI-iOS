@@ -1281,7 +1281,7 @@ impl Compiler {
 
 // Same transfer as the result channel in within_until. Only owned, finished
 // Metal pipeline states cross threads. The compiler and device stay paired.
-type WarmStates = crate::ready_compute::Ready<crate::archive::Sendable<ComputeState>>;
+type WarmStates = crate::ready_compute::Ready<(crate::archive::Sendable<ComputeState>, crate::disk::CrashStamp)>;
 
 /// A separate worker fills the binary archive. The first dispatch may also
 /// take its finished pipeline directly. Never register pending warm-up work
@@ -1308,8 +1308,11 @@ impl Metal {
     }
 
     /// Called alongside the periodic native draw totals, outside timing loops.
-    pub fn report_warm_compute(&self) {
+    pub fn report_warm_compute(&self, room: Option<usize>) {
         let Some(ready) = self.warm_compute.get() else { return };
+        if !ready.stopped() {
+            ready.check_room(room);
+        }
         let c = ready.counts();
         if self.warm_last.replace(c) != c {
             tracing::info!(
@@ -1337,10 +1340,11 @@ impl Metal {
         {
             self.relieve_warm_compute(crate::pool_relief::wired_excess().is_some());
             let pending = self.compiling.borrow().contains_key(&key);
-            if let Some(state) = ready.take(key, pending) {
-                // A compiler crash may have been recorded since warm-up.
-                let crash = crash_key(dxil, self.msc()?.target_key());
-                if crate::disk::crashed(crash.as_bytes()) {
+            if let Some((state, checked)) = ready.take(key, pending) {
+                // Warm-up already checked this exact pipeline. Avoid a file
+                // lookup under the title lock while the refusal list is unchanged.
+                let msc = self.msc()?;
+                if checked.recheck(|| crate::disk::crashed(crash_key(dxil, msc.target_key()).as_bytes())) {
                     return Err("Metal's compiler crashed on it on an earlier run".into());
                 }
                 let pipeline = Pipeline(state.0, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked));
@@ -1378,9 +1382,17 @@ impl ComputeWarmer {
     /// Makes the compute pipeline of `dxil` with `layout`, from the archive or compiled (then
     /// added to it), within the plain compile deadline.
     pub fn warm(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<(), String> {
+        self.warm_with_room(dxil, layout, || None)
+    }
+
+    /// Sample the process headroom after state creation, before admission.
+    pub fn warm_with_room(
+        &self, dxil: &[u8], layout: Option<&RootLayout>, room: impl FnOnce() -> Option<usize>,
+    ) -> Result<(), String> {
         // The worker is long lived. Drain temporary Metal and Foundation
         // objects on every iteration. Only the retained state can escape.
         objc2::rc::autoreleasepool(|_| {
+            let checked = crate::disk::CrashStamp::capture();
             let state = self.0.compute(dxil, layout, crate::archive::compile_deadline(std::time::Duration::ZERO))?;
             if let Some(ready) = self.1.upgrade()
                 && !ready.stopped()
@@ -1388,7 +1400,7 @@ impl ComputeWarmer {
                 if crate::pressure::relief_asked_so_far() != 0 || crate::pool_relief::wired_excess().is_some() {
                     ready.stop();
                 } else {
-                    ready.offer(compile_key(dxil, layout), crate::archive::Sendable(state));
+                    ready.offer(compile_key(dxil, layout), (crate::archive::Sendable(state), checked), room());
                 }
             }
             Ok(())
