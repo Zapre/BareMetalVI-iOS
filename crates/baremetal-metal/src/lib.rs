@@ -31,6 +31,8 @@ pub(crate) mod pool_relief;
 pub mod frame_time;
 #[cfg(target_vendor = "apple")]
 pub mod gfx;
+#[cfg(any(target_vendor = "apple", test))]
+mod gate_trace;
 #[cfg(target_vendor = "apple")]
 pub mod mem;
 #[cfg(target_vendor = "apple")]

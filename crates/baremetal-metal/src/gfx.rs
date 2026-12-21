@@ -7,6 +7,7 @@
 
 use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
 use crate::frame_time::{self, Metric, Timer};
+use crate::gate_trace::{GATE_STRIDE, Gates, Status as GateStatus};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
@@ -3382,7 +3383,7 @@ impl GraphicsBackend for Metal {
         if let Some((s, l, enc)) = &tinfo {
             IN_FLIGHT.lock().unwrap().insert(*s, (std::time::Instant::now(), format!("{l} | {enc}")));
             crate::flight_watch::committed(*s, enc);
-            GATED.lock().unwrap().insert(*s, std::mem::take(&mut *self.trace_args.borrow_mut()));
+            GATED.insert(*s, std::mem::take(&mut *self.trace_args.borrow_mut()));
         }
         // The handler is installed before commit, but latency must start at commit, not before
         // allocating/copying the block. This shared timestamp exists only with tracing enabled.
@@ -3418,13 +3419,14 @@ impl GraphicsBackend for Metal {
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
                 crate::flight_watch::ended(*s);
-                let args = gated_args(*s, true);
+                let failed = done.error().is_some();
+                let args = gated_args(*s, GateStatus::Complete { details: failed });
                 // What the indirect records of a failed command buffer asked for, as the GPU read
                 // them: the failure line names the faulted pass, this what its draws were run with.
-                if done.error().is_some() && !args.is_empty() {
+                if failed && !args.is_empty() {
                     tracing::warn!("metal: the indirect records of failed command buffer #{s} as the GPU read them:{args}");
                 }
-                if done.error().is_none()
+                if !failed
                     && let Some(t) = started
                     && t.elapsed().as_secs_f64() > 1.0
                     && TRACE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100
@@ -3694,7 +3696,7 @@ impl Metal {
         let tinfo = tinfo.map(|(d, args)| {
             IN_FLIGHT.lock().unwrap().insert(serial, (std::time::Instant::now(), d.clone()));
             crate::flight_watch::committed(serial, &d);
-            GATED.lock().unwrap().insert(serial, args);
+            GATED.insert(serial, args);
             d
         });
         let committed = frame_time::enabled().then(|| {
@@ -3725,8 +3727,9 @@ impl Metal {
                 let started = IN_FLIGHT.lock().unwrap().remove(&serial).map(|(t, _)| t);
                 crate::flight_watch::ended(serial);
                 let secs = started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                let args = gated_args(serial, true);
-                if (error.is_some() || secs > 1.0)
+                let details = error.is_some() || secs > 1.0;
+                let args = gated_args(serial, GateStatus::Complete { details });
+                if details
                     && TRACE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100
                 {
                     tracing::warn!(
@@ -4776,39 +4779,26 @@ static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::I
 /// Tracing: the gate buffers of a command buffer's indirect dispatches and draws (pipeline name or
 /// the draw's place in its pass, contents address, words), by serial. The command buffer keeps
 /// the buffers alive while it is in flight.
-static GATED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<(String, usize, usize)>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static GATED: Gates = Gates::new();
 
-/// The group counts the GPU gave command buffer `serial`'s indirect dispatches, as its gates
-/// wrote them (zeros for a gate that has not run); `forget` when the command buffer has landed.
-fn gated_args(serial: u64, forget: bool) -> String {
-    let mut gated = GATED.lock().unwrap();
-    let args = if forget { gated.remove(&serial) } else { gated.get(&serial).cloned() };
-    let mut out = String::new();
-    for (name, at, words) in args.unwrap_or_default() {
-        // SAFETY: a shared buffer of twice `words` words (what the gate ran, then what the record
-        // asked for), alive while its command buffer is in flight; a landed one is read in its
-        // completion handler, before Metal releases it.
-        let w: Vec<u32> = (0..2 * words).map(|k| unsafe { (at as *const u32).add(k).read_unaligned() }).collect();
-        let (ran, asked) = w.split_at(words);
-        out.push_str(&format!(" | gpu read {name} {asked:?}"));
-        // A record past what the gate runs, which ran nothing (not one its count buffer left
-        // out, or a rectangle list's, rewritten): each pipeline's first few.
-        let total = |n: &[u32]| n.iter().map(|g| u64::from(*g)).fold(1u128, |a, g| a * u128::from(g));
-        let past = match words {
-            3 => total(asked) > 1 << 22,
-            _ => asked[1] > 1 << 20 || total(&asked[..2]) > 1 << 26,
-        };
-        if past && ran.iter().all(|x| *x == 0) {
-            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-            let mut seen = SEEN.lock().unwrap();
-            if seen.iter().filter(|n| **n == name).count() < 4 {
-                seen.push(name.clone());
-                tracing::warn!("metal: an indirect record past the most the gate runs ran nothing: {name} {asked:?}");
+/// Completed command buffers can release the record lock before readback.
+/// The in-flight reporter borrows its records under that lock until the last read.
+fn gated_args(serial: u64, status: GateStatus) -> String {
+    GATED.report(
+        serial,
+        status,
+        |at, data| {
+            for (k, word) in data.iter_mut().enumerate() {
+                // SAFETY: the gate encoder checked the record size against GATE_STRIDE.
+                // The completion handler keeps the shared gate buffers alive until
+                // it returns. An in-flight reader holds the lock the handler needs.
+                *word = unsafe { (at as *const u32).add(k).read_unaligned() };
             }
-        }
-    }
-    out
+        },
+        |name, asked| {
+            tracing::warn!("metal: an indirect record past the most the gate runs ran nothing: {name} {asked:?}");
+        },
+    )
 }
 static REPORTED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -4834,7 +4824,7 @@ pub fn report_in_flight() -> usize {
         if REPORTED.lock().unwrap().insert(s)
             && FLIGHT_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100
         {
-            tracing::warn!("metal: command buffer in flight for {secs:.1}s: {d}{}", gated_args(s, false));
+            tracing::warn!("metal: command buffer in flight for {secs:.1}s: {d}{}", gated_args(s, GateStatus::InFlight));
         }
     }
     count
@@ -5513,10 +5503,6 @@ fn mesh_groups_max() -> u32 {
         baremetal_core::switches::MESH_GROUPS_MAX.var().ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0)
     })
 }
-
-/// Bytes between two records' words in what [`Metal::encode_gates`] writes: the five words a
-/// record runs at most, then as many for what it asked for.
-const GATE_STRIDE: usize = 40;
 
 impl Metal {
     fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
