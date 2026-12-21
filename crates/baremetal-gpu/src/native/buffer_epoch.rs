@@ -86,9 +86,43 @@ pub(crate) enum Follows {
     Nothing,
 }
 
-/// The merged title ranges whose mappings changed after a generation, up to another: `(from, to, ranges)`, `None` in
-/// the ranges when the log no longer reached back.
-pub(super) type RangeLog = Option<(u64, u64, Option<Vec<(usize, usize)>>)>;
+#[derive(Default)]
+struct History {
+    from: u64,
+    /// None when the change log no longer reached back to this generation.
+    ranges: Option<Vec<(usize, usize)>>,
+}
+
+/// Interleaved descriptors may have last been checked at different generations. Reuse only
+/// exact (from, to) snapshots. Changing the target generation invalidates every slot together.
+#[derive(Default)]
+pub(super) struct RangeLog {
+    to: u64,
+    recent: [History; 4],
+    used: usize,
+    next: usize,
+}
+
+impl RangeLog {
+    fn ranges(&mut self, from: u64, to: u64, read: impl FnOnce() -> Option<Vec<(usize, usize)>>) -> Option<&[(usize, usize)]> {
+        if self.to != to {
+            self.to = to;
+            self.used = 0;
+            self.next = 0;
+        }
+        let slot = match self.recent[..self.used].iter().position(|h| h.from == from) {
+            Some(i) => i,
+            None => {
+                let i = self.next;
+                self.recent[i] = History { from, ranges: read() };
+                self.next = (i + 1) % self.recent.len();
+                self.used = (self.used + 1).min(self.recent.len());
+                i
+            }
+        };
+        self.recent[slot].ranges.as_deref()
+    }
+}
 
 /// Seconds between the lines.
 const SAY_EVERY_S: u64 = 10;
@@ -137,10 +171,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// from the same generation.
     fn range_unchanged(&self, from: u64, to: u64, start: u64, end: u64) -> bool {
         let mut log = self.range_log.borrow_mut();
-        if !matches!(&*log, Some((f, t, _)) if *f == from && *t == to) {
-            *log = Some((from, to, self.memory.changed_since(from)));
-        }
-        let Some((_, _, Some(ranges))) = &*log else { return false };
+        let Some(ranges) = log.ranges(from, to, || self.memory.changed_since(from)) else { return false };
         let first = ranges.partition_point(|&(_, b)| b as u64 <= start);
         ranges.get(first).is_none_or(|&(a, _)| a as u64 >= end)
     }
@@ -271,6 +302,103 @@ mod tests {
             h.mirror(samplers.start + (i * 32) as u64).unwrap();
         }
         h.backend.writes.get() - before
+    }
+
+    #[test]
+    fn range_history_reuses_only_exact_pairs_and_preserves_missing_history() {
+        let mut log = RangeLog::default();
+        let mut reads = 0;
+        for _ in 0..16 {
+            for from in 0..4 {
+                let expected = (from != 0).then(|| vec![(from as usize, 8)]);
+                let actual = log.ranges(from, 9, || { reads += 1; expected.clone() });
+                assert_eq!(actual, expected.as_deref());
+            }
+        }
+        assert_eq!(reads, 4);
+        // Evict the oldest entry, then require a fresh read for that pair.
+        assert_eq!(log.ranges(4, 9, || Some(vec![])), Some([].as_slice()));
+        assert!(log.ranges(0, 9, || { reads += 1; None }).is_none());
+        assert_eq!(reads, 5);
+        // A later target may have lost even the history available at the previous look.
+        assert!(log.ranges(3, 10, || None).is_none());
+        assert_eq!(log.ranges(2, 10, || Some(vec![(2, 10)])), Some([(2, 10)].as_slice()));
+    }
+
+    #[test]
+    fn interleaved_generations_rewrite_only_views_over_a_remap() {
+        for quick in [false, true] {
+            let (h, heap, samplers, _views, _samplers) = host_as(Mode::Ranges, quick);
+            mirror_all(&h, &heap, &samplers);
+            let before = h.backend.writes.get();
+            // Each neighboring slot has its last proof at a different generation.
+            for j in 0..4 {
+                h.memory.unmapped(0x7800_0000 + j * 4096, 4096);
+                for i in (j..N).step_by(4) {
+                    h.mirror(heap.start + (i * 32) as u64).unwrap();
+                }
+            }
+            assert_eq!(h.backend.writes.get(), before);
+            let replacement = PoolInfo { id: 2, base: 0x3100_0000, len: 1 << 16, memory_entry: None };
+            // Exactly slots 2 and 3. Slots 1 and 4 only touch the changed range.
+            h.memory.mapped(POOL_AT as usize + 512, 512, &replacement, 0);
+            assert_eq!(mirror_all(&h, &heap, &samplers), 2);
+            for i in 0..N {
+                let expected = if (2..4).contains(&i) { replacement.base + (i - 2) * 256 } else { 0x3000_0000 + i * 256 };
+                assert_eq!(heap.heap.borrow()[&i].0, expected, "slot {i}, quick {quick}");
+            }
+            assert_eq!(mirror_all(&h, &heap, &samplers), 0);
+        }
+    }
+
+    /// Real table scans over unchanged views previously proven at one or several generations.
+    /// Restore those proofs before each sample. Only disjoint addresses change in this workload.
+    #[test]
+    #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+    fn mixed_generation_remirror_benchmark() {
+        const COUNT: usize = 4096;
+        let mut h = NativeHost::new(Recording::default());
+        h.buffer_follow = Mode::Ranges;
+        let mut records = vec![0u32; 8 * COUNT];
+        let heap = h.heap(HeapKind::Resource, records.as_mut_ptr() as u64, COUNT).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 256 * COUNT, memory_entry: None };
+        h.memory.mapped(POOL_AT as usize, pool.len, &pool, 0);
+        for i in 0..COUNT {
+            let at = POOL_AT + (i * 256) as u64;
+            crate::descriptor::record(heap.start + (i * 32) as u64, View::Constant(at, 256));
+        }
+        let scan = || {
+            let _scope = h.clean_tables.begin(true);
+            for at in (0..COUNT).step_by(16) {
+                h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], None);
+            }
+        };
+        scan();
+        let writes = h.backend.writes.get();
+        assert_eq!(writes, COUNT as u64);
+        for changes in [8usize, 128] {
+            let first = h.memory.generation();
+            for i in 0..changes {
+                h.memory.unmapped(0x7800_0000 + (i * 37 % changes) * 8192, 4096);
+            }
+            for generations in [1, 2, 4, 8] {
+                let mut times = [0u128; 15];
+                for elapsed in &mut times {
+                    let stamps = heap.mirrored.borrow();
+                    for i in 0..COUNT {
+                        let Follows::Buffers { proven, .. } = &stamps[&i].follows else { panic!("expected a buffer") };
+                        proven.set(first + (i % generations) as u64);
+                    }
+                    drop(stamps);
+                    let before = std::time::Instant::now();
+                    scan();
+                    *elapsed = before.elapsed().as_nanos();
+                    assert_eq!(h.backend.writes.get(), writes);
+                }
+                times.sort_unstable();
+                println!("{COUNT} views, {changes} changes, {generations} generations: median {} us", times[7] / 1000);
+            }
+        }
     }
 
     /// Under `buffers`, a texture made, shrunk or let go mirrors no buffer or constant view and no sampler again, and a
