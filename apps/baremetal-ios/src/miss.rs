@@ -908,7 +908,7 @@ impl Fetcher {
 /// [`Fetcher::fetch`] fails a read). A PC that does not answer now is taken as away from the start
 /// (since 2026-12-19; before, no source was made and such a read failed): a read the pack lacks
 /// waits for it (switching Tailscale on brings it), and a shader library the cache lacks is
-/// refused at once ([`offline_refusal`]). Only a build without a link key has no source.
+/// refused at once ([`offline_refusal`]). An explicit offline launch never creates either source.
 #[cfg(target_os = "ios")]
 pub fn register() {
     use baremetal_hle::modules::gpk;
@@ -922,6 +922,12 @@ pub fn register() {
     }
 
     let Some(mut link) = crate::data::link() else {
+        if crate::data::offline() {
+            crate::logln!(
+                "OFFLINE. Missing ranges fail immediately and missing libraries are logged locally. No PC waits."
+            );
+            return;
+        }
         crate::logln!(
             "miss source: none (this build has no link key): a read the pack lacks fails"
         );

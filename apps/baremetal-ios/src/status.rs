@@ -77,6 +77,7 @@ pub fn text() -> String {
     // comes first (a long line loses its end); then what the PC supplied: reads the packs lacked
     // (and those it could not give) and shader libraries the cache lacked.
     let link = match crate::miss::trouble() {
+        _ if crate::data::offline() => "   Offline".to_owned(),
         Some(trouble) => format!("   {trouble}"),
         None if crate::miss::registered() => "   PC ok".to_owned(),
         None => String::new(),

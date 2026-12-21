@@ -8,6 +8,7 @@
 //! | `Documents/bootpack` | packed title data (GPK2) |
 //! | `Documents/library-cache` | Metal libraries converted on a PC; `missing/` inside it is written here |
 //! | `Documents/baremetal.env`, `baremetal.toml` | switches and config the owner may edit |
+//! | `Documents/offline` | file or folder present at launch disables all PC transfers |
 //! | `<bundle>/Frameworks` | lifted code (signed with the app) |
 //! | `<bundle>/data/<name>` | data shipped in the app; copied to `Documents/<name>` at first launch |
 
@@ -149,10 +150,22 @@ pub fn reapply_environment() -> Vec<String> {
 
 // ---- the link to the PC ----
 
-/// The key shared with the PC's server, baked in at build time (`tools/ios/build_ipa.py`); `None`
-/// in a build made without one, which then has no link.
+/// Read once from the actual container, before startup work. Never infer the network policy
+/// from the temporary fallback used for logging when the container can't be found.
+pub fn mode() -> crate::offline::Mode {
+    static MODE: std::sync::OnceLock<crate::offline::Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        crate::offline::Mode::at_launch(baremetal_core::sandbox::documents().as_deref())
+    })
+}
+
+pub fn offline() -> bool {
+    mode() != crate::offline::Mode::Normal
+}
+
+/// The PC link is unavailable for an offline launch, even in a build with a key.
 pub fn link_key() -> Option<[u8; 32]> {
-    option_env!("BAREMETAL_IOS_TRANSFER_KEY").and_then(crate::sync::key_from_hex)
+    mode().link_key(option_env!("BAREMETAL_IOS_TRANSFER_KEY"))
 }
 
 /// The server's address as the owner set it (`Documents/server.txt`), else the build's default.
@@ -172,7 +185,7 @@ pub fn set_server_setting(text: &str) {
     let _ = std::fs::write(documents().join("server.txt"), format!("{}\n", text.trim()));
 }
 
-/// A link to the PC, or `None` in a build without a key. The build's fallback address (the PC's
+/// A link to the PC, or `None` offline or in a build without a key. The build's fallback address (the PC's
 /// numeric tailnet address) is tried after the name.
 pub fn link() -> Option<crate::sync::Link> {
     let key = link_key()?;

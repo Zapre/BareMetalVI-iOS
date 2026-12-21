@@ -11,6 +11,7 @@
 //! - `metal`, `memcheck`, `lift`: the checks that need no title.
 //! - `sync`: the network link to the PC: data in, logs and shader misses out.
 //! - `miss`: reads the sparse pack lacks, fetched from the PC over the same link while the title runs.
+//! - `offline`: Documents/offline disables the entire PC link for one process, including uploads.
 //! - `crash`: last words on a fatal signal or an exit.
 //! - `storage`: what is kept on the phone by kind, and what of it 'Clean' removes (plain Rust, tested on the PC).
 //! - `lastrun`, `verdict`: what became of the previous run (the verdict is plain Rust, tested on the PC).
@@ -18,6 +19,8 @@
 //! - `thermal`: the phone's thermal state and Low Power Mode in the log.
 //! - `boot`: starting the title (the iOS counterpart of `apps/baremetal/src/native_run.rs`).
 pub mod miss;
+#[cfg(any(target_os = "ios", test))]
+mod offline;
 pub mod storage;
 pub mod sync;
 pub mod verdict;

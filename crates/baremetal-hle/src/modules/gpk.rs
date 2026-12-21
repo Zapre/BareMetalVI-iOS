@@ -398,6 +398,13 @@ pub trait MissSource: Send + Sync {
 }
 
 static MISS_SOURCE: std::sync::RwLock<Option<Arc<dyn MissSource>>> = std::sync::RwLock::new(None);
+static LOCAL_OVERLAYS: OnceLock<()> = OnceLock::new();
+
+/// Call once at startup, before opening any packs. Existing .add and .more records remain
+/// usable, but a missing range fails locally and a torn or foreign overlay is left untouched.
+pub fn use_local_overlays_only() {
+    let _ = LOCAL_OVERLAYS.set(());
+}
 
 /// Sets where ranges a sparse pack does not hold are fetched from. Without one a miss is [`Error::Absent`].
 pub fn set_miss_source(src: Box<dyn MissSource>) {
@@ -683,6 +690,7 @@ struct MoreState {
 struct More {
     archive: String,
     path: std::path::PathBuf,
+    local_only: bool,
     /// `path` with `add` for `more`.
     add_path: std::path::PathBuf,
     state: Mutex<MoreState>,
@@ -715,7 +723,7 @@ fn uncovered(pieces: &[Piece], a: u64, b: u64) -> Vec<(u64, u64)> {
 impl More {
     fn new(archive: String, path: std::path::PathBuf) -> More {
         let add_path = path.with_extension("add");
-        More { archive, path, add_path, state: Mutex::new(MoreState { loaded: false, file: None, added: None, end: MORE_HEAD, pieces: Vec::new(), in_flight: Vec::new(), stuck: 0, said: false, listed: std::collections::HashSet::new() }), arrived: std::sync::Condvar::new() }
+        More { archive, path, add_path, local_only: LOCAL_OVERLAYS.get().is_some(), state: Mutex::new(MoreState { loaded: false, file: None, added: None, end: MORE_HEAD, pieces: Vec::new(), in_flight: Vec::new(), stuck: 0, said: false, listed: std::collections::HashSet::new() }), arrived: std::sync::Condvar::new() }
     }
 
     /// Walks an overlay file's records by their heads from behind its header and takes them as pieces; returns
@@ -759,8 +767,14 @@ impl More {
                 tracing::warn!(overlay = %self.add_path.display(), "gpk: the added overlay is not one of this archive: not used");
             }
         }
-        let file = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.path) {
+        let file = match std::fs::OpenOptions::new().read(true).write(!self.local_only).create(!self.local_only).truncate(false).open(&self.path) {
             Ok(f) => f,
+            Err(error) if self.local_only => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(overlay = %self.path.display(), %error, "gpk: offline overlay cannot be read");
+                }
+                return;
+            }
             Err(error) => {
                 tracing::error!(overlay = %self.path.display(), %error, "gpk: the overlay for fetched ranges cannot be opened: nothing fetched can be kept, so nothing is fetched");
                 return;
@@ -769,6 +783,10 @@ impl More {
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let ours = len >= MORE_HEAD && Source::read_at(&file, 0, &mut head).is_ok() && &head[..8] == MORE_MAGIC && u64_at(&head, 8) == original_size;
         if !ours {
+            if self.local_only {
+                tracing::warn!(overlay = %self.path.display(), "gpk: ignoring unrelated or incomplete overlay offline");
+                return;
+            }
             if len != 0 {
                 tracing::warn!(overlay = %self.path.display(), "gpk: the overlay is not one of this archive: started over");
             }
@@ -782,7 +800,9 @@ impl More {
             let before = st.pieces.len();
             let at = Self::walk(&file, len, original_size, &mut st.pieces, false);
             st.end = at;
-            if at < len {
+            if at < len && self.local_only {
+                tracing::warn!(overlay = %self.path.display(), skipped = len - at, "gpk: ignoring torn tail offline");
+            } else if at < len {
                 tracing::warn!(overlay = %self.path.display(), cut = len - at, "gpk: the overlay ends in a torn record: cut off");
                 let _ = file.set_len(at);
             }
@@ -888,26 +908,32 @@ impl More {
                         }
                         drop(st);
                         if !fetched {
-                            // (listed too: the next pack build wants every range the title read, not only what
-                            // happened to need a fetch of its own)
+                            // Connected runs record hits for the next sparse pack build. Offline runs
+                            // retain only missing ranges for diagnosis, avoiding a write for each hit.
                             FROM_OVERLAY.fetch_add(1, Relaxed);
-                            self.note(pos, dst.len(), "kept", 0, 0);
+                            if !self.local_only {
+                                self.note(pos, dst.len(), "kept", 0, 0);
+                            }
                         }
                         return Ok(());
                     }
                     Err(Some(p)) => {
-                        tracing::error!(overlay = %(if p.added { &self.add_path } else { &self.path }).display(), offset = p.offset, len = p.len, "gpk: a range in the overlay fails its check: forgotten, it will be fetched again");
+                        tracing::error!(overlay = %(if p.added { &self.add_path } else { &self.path }).display(), offset = p.offset, len = p.len, "gpk: a range in the overlay failed its check and was discarded from the index");
                         if let Some(k) = Self::find(&st, &p) {
                             st.pieces.remove(k);
                         }
                     }
+                    Err(None) if self.local_only => return bad(format!("offline overlay read failed in {} at {pos:#x}", self.archive)),
                     Err(None) => {}
                 }
                 continue; // a piece failed its check and is gone: the range has a gap now (or a read failed: again)
             }
-            if st.file.is_none() || miss_source().is_none() {
+            if self.local_only || st.file.is_none() || miss_source().is_none() {
                 drop(st);
                 REFUSED.fetch_add(1, Relaxed);
+                if self.local_only {
+                    tracing::error!(archive = %self.archive, offset = gaps[0].0, bytes = gaps[0].1 - gaps[0].0, "gpk: required range is missing offline");
+                }
                 self.note(pos, dst.len(), "absent", 0, 0);
                 return Err(Error::Absent { offset: gaps[0].0 });
             }
@@ -2338,6 +2364,48 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|l| l.len() == 8 && l[4].parse::<u64>().is_ok() && l[7].parse::<u64>().is_ok()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offline_overlays_never_fetch_create_or_repair() {
+        use std::io::Write;
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("local");
+        let (more, name) = (dir.join("only.gpk.more"), "only.gpk");
+        set_miss_list(dir.join("misses.txt"));
+        // A source deliberately stays registered throughout this test.
+        set_miss_source(Box::new(FromOrigin));
+        let open = |local_only: bool| {
+            let mut p = Pack::open(sparse()).unwrap().keep_misses(name, more.clone());
+            p.more.as_mut().unwrap().local_only = local_only;
+            p
+        };
+        let missing = |p: &Pack<Vec<u8>>| assert!(matches!(p.read_plain(70_000, &mut [0; 8]), Err(Error::Absent { offset: 70_000 })));
+        missing(&open(true));
+        assert!(!more.exists());
+        reads_right(&open(false), 20_000, 100);
+        std::fs::rename(&more, more.with_extension("add")).unwrap();
+        reads_right(&open(true), 20_000, 100);
+        assert!(!more.exists());
+        reads_right(&open(false), 50_000, 100);
+        std::fs::OpenOptions::new().append(true).open(&more).unwrap().write_all(b"torn").unwrap();
+        let before = std::fs::read(&more).unwrap();
+        let p = open(true);
+        reads_right(&p, 20_000, 100);
+        reads_right(&p, 50_000, 100);
+        missing(&p);
+        drop(p);
+        assert_eq!(std::fs::read(&more).unwrap(), before);
+        std::fs::write(&more, b"another archive").unwrap();
+        missing(&open(true));
+        assert_eq!(std::fs::read(&more).unwrap(), b"another archive");
+        assert_eq!(asked(name), [(16_384, 4096), (49_152, 4096)]);
+        clear_miss_source();
+        flush_miss_list();
+        let notes = std::fs::read_to_string(dir.join("misses.txt")).unwrap();
+        assert!(notes.contains(" absent "));
+        assert!(!notes.contains(" kept "));
         let _ = std::fs::remove_dir_all(dir);
     }
 

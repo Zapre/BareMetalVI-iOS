@@ -32,16 +32,38 @@ fn exe_name() -> Result<String, String> {
     }
 }
 
-fn packs_under(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+fn packs_under(dir: &std::path::Path, out: &mut Vec<PathBuf>, missing: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
+        if crate::data::offline() {
+            missing.push(format!(
+                "cannot read local pack directory {}",
+                dir.display()
+            ));
+        }
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            if crate::data::offline() {
+                missing.push(format!("cannot list all files under {}", dir.display()));
+            }
+            continue;
+        };
         let path = entry.path();
         if path.is_dir() {
-            packs_under(&path, out);
+            packs_under(&path, out, missing);
         } else if path.extension().is_some_and(|e| e == "gpk") {
             out.push(path);
+        } else if crate::data::offline()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".gpk.done"))
+            && !path.with_extension("").is_file()
+        {
+            missing.push(format!(
+                "missing local pack {}",
+                path.with_extension("").display()
+            ));
         }
     }
 }
@@ -68,7 +90,29 @@ pub fn missing_pieces() -> Vec<String> {
     // The packed-data reader takes a pack only when its marker (`<pack>.gpk.done`) is beside it: a
     // pack without one looks absent to the title, which then stops at its first archive.
     let mut packs = Vec::new();
-    packs_under(&crate::data::bootpack_dir(), &mut packs);
+    packs_under(&crate::data::bootpack_dir(), &mut packs, &mut missing);
+    if crate::data::offline() {
+        let mut sparse = 0;
+        for path in &packs {
+            let marker = path.with_extension("gpk.done");
+            if !marker.is_file() {
+                continue; // reported below
+            }
+            match std::fs::read_to_string(&marker) {
+                Ok(text) => sparse += usize::from(crate::offline::sparse_marker(&text)),
+                Err(e) => missing.push(format!(
+                    "cannot read local marker {} ({e})",
+                    marker.display()
+                )),
+            }
+        }
+        if sparse > 0 {
+            logln!(
+                "OFFLINE WARNING. {sparse} of {} base packs are sparse. A range missing from both pack and local overlays can stop the title immediately.",
+                packs.len()
+            );
+        }
+    }
     let unmarked: Vec<_> = packs
         .iter()
         .filter(|p| !std::path::Path::new(&format!("{}.done", p.display())).is_file())
@@ -81,9 +125,10 @@ pub fn missing_pieces() -> Vec<String> {
             .unwrap_or_default()
             .to_string_lossy();
         missing.push(format!(
-            "{} of {} packs in Documents/bootpack have no marker file (<pack>.gpk.done), {first} for one: tap Sync",
+            "{} of {} packs in Documents/bootpack have no marker file (<pack>.gpk.done), {first} for one.{}",
             unmarked.len(),
-            packs.len()
+            packs.len(),
+            if crate::data::offline() { " Restore the local markers before Boot." } else { " Tap Sync." }
         ));
     }
     if !crate::data::library_cache()

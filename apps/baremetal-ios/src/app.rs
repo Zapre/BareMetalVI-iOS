@@ -50,6 +50,10 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     // Settings before anything else: the runtime reads its switches from the environment, and the
     // environment may only be changed while this is the only thread.
     let settings = crate::data::apply_environment();
+    let mode = crate::data::mode();
+    if crate::data::offline() {
+        baremetal_hle::modules::gpk::use_local_overlays_only();
+    }
     crate::crash::install();
     // Before the log is opened and the heartbeat starts: both would cover the previous run's traces.
     let previous = crate::lastrun::read_previous();
@@ -68,6 +72,19 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     );
     for line in &settings {
         logln!("{line}");
+    }
+    match mode {
+        crate::offline::Mode::Normal => {}
+        crate::offline::Mode::Local => {
+            logln!(
+                "OFFLINE (Documents/offline). No PC sync, settings fetch, uploads, library requests or range fetches. Remove the marker and relaunch to reconnect."
+            );
+        }
+        crate::offline::Mode::Unavailable(error) => {
+            logln!(
+                "OFFLINE. Cannot check Documents/offline ({error}). All PC transfers disabled for this launch."
+            );
+        }
     }
     let unfinished = crate::log::take_unfinished_stage();
     for line in previous.lines(unfinished.as_deref()) {
@@ -173,8 +190,9 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         crate::pad::start(target);
         crate::status::start(target);
         let status = crate::status::make_label();
+        let sync_button = button("Sync", target, sel!(sync:));
         let stages = stack(&[
-            button("Sync", target, sel!(sync:)),
+            sync_button,
             button("Checks", target, sel!(runChecks:)),
             button("Boot", target, sel!(boot:)),
             button("Log", target, sel!(shareLog:)),
@@ -187,7 +205,14 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         // The PC's address on the private network; Return saves it and syncs.
         let server: *mut AnyObject = msg_send![class!(UITextField), new];
         let _: () = msg_send![server, setTranslatesAutoresizingMaskIntoConstraints: Bool::NO];
-        let _: () = msg_send![server, setText: &*ns(&crate::data::server_setting())];
+        if crate::data::offline() {
+            let _: () = msg_send![sync_button, setEnabled: Bool::NO];
+            let _: () = msg_send![server, setEnabled: Bool::NO];
+            let _: () = msg_send![server, setText: &*ns("Offline • Local files only")];
+        } else {
+            let _: () = msg_send![server, setText: &*ns(&crate::data::server_setting())];
+            SERVER_FIELD.store(server, Ordering::Release);
+        }
         let _: () = msg_send![server, setPlaceholder: &*ns("PC address (port-pc)")];
         let _: () = msg_send![server, setBorderStyle: 3isize];
         let _: () = msg_send![server, setAutocapitalizationType: 0isize];
@@ -198,7 +223,6 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
         let _: () = msg_send![server, setFont: small];
         // Event 1 << 19: editing ended by Return.
         let _: () = msg_send![server, addTarget: target, action: sel!(serverChanged:), forControlEvents: 1usize << 19];
-        SERVER_FIELD.store(server, Ordering::Release);
         // Live keys for the title (the pad's A is Enter, B is Esc), each pressed for a moment, and
         // 'Pad', which shows or hides the on-screen controller (`vpad`) that can be held.
         let keys = stack(&[
@@ -264,9 +288,13 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
     start_uploader();
     if LAST_RUN_UNFINISHED.load(Ordering::SeqCst) {
         // What the last run left goes to the PC by itself; nothing else starts.
-        logln!(
-            "Tap 'Sync', 'Checks' or 'Boot' to go on. The last run's log goes to the PC by itself if the link is up; 'Zip' shares it by hand."
-        );
+        if crate::data::offline() {
+            logln!("Offline. Tap 'Checks' or 'Boot' to continue. Logs stay on the phone.");
+        } else {
+            logln!(
+                "Tap 'Sync', 'Checks' or 'Boot' to go on. The last run's log goes to the PC by itself if the link is up; 'Zip' shares it by hand."
+            );
+        }
         // The storage report all the same: it starts nothing of the title's. As a stage of its
         // own (some seconds): a button tapped meanwhile says that a stage is running.
         if !STARTED.swap(true, Ordering::SeqCst) {
@@ -360,7 +388,13 @@ fn start_stage(stage: Stage) {
 /// The sync stage: fetch from the PC what Documents lacks (packs, shader libraries, settings).
 fn sync() {
     let Some(mut link) = crate::data::link() else {
-        logln!("sync: this build has no link key (built without one): data must be in the bundle");
+        if crate::data::offline() {
+            logln!("sync: skipped for this offline launch");
+        } else {
+            logln!(
+                "sync: this build has no link key (built without one): data must be in the bundle"
+            );
+        }
         return;
     };
     crate::log::stage_begin("sync");
@@ -659,7 +693,7 @@ fn checks(layer: *mut AnyObject, by_hand: bool) -> bool {
     crate::log::stage_end("checks", &outcome);
     if missing.is_empty() {
         logln!(
-            "boot: everything it needs is on the phone. Tap 'Boot'{}.",
+            "boot: basic prerequisites present. This does not verify all data or shaders. Tap 'Boot'{}.",
             if autoboot {
                 " (or wait: Documents/autoboot exists)"
             } else {
@@ -672,9 +706,11 @@ fn checks(layer: *mut AnyObject, by_hand: bool) -> bool {
             logln!("  - {line}");
         }
     }
-    logln!(
-        "Results go to the PC by themselves while the link is up; 'Zip' shares logs and shader misses by hand."
-    );
+    if !crate::data::offline() {
+        logln!(
+            "Results go to the PC by themselves while the link is up; 'Zip' shares logs and shader misses by hand."
+        );
+    }
     failed == 0 && missing.is_empty() && autoboot && !booted
 }
 
@@ -719,7 +755,7 @@ fn launch_checks(layer: *mut AnyObject) -> bool {
     let autoboot = crate::data::documents().join("autoboot").exists();
     if missing.is_empty() {
         logln!(
-            "boot: everything it needs is on the phone. Tap 'Boot'{}.",
+            "boot: basic prerequisites present. This does not verify all data or shaders. Tap 'Boot'{}.",
             if autoboot {
                 " (or wait: Documents/autoboot exists)"
             } else {
@@ -1033,6 +1069,17 @@ fn unix_now() -> u64 {
 /// What the app keeps on the phone, by kind, and the free space: a few lines in the log at every
 /// launch (`storage::report`).
 fn storage_report() {
+    // The connected report walks all files and prunes previously uploaded crash data.
+    // Neither the long walk nor automatic removal belongs on the offline launch path.
+    if crate::data::offline() {
+        if let Some(bytes) = crate::data::free_bytes() {
+            logln!(
+                "storage: {:.1} GiB available. Offline launch skips automatic cleanup.",
+                bytes as f64 / 1073741824.0
+            );
+        }
+        return;
+    }
     let started = std::time::Instant::now();
     let mut entries = crate::data::storage_entries();
     // The title's temp drive is kept to its newest crash log (no title runs now: this is called at
@@ -1099,7 +1146,12 @@ extern "C-unwind" fn clean_action(_this: &AnyObject, _cmd: Sel, _sender: *mut An
 fn clean() {
     let docs = crate::data::documents();
     let entries = crate::data::storage_entries();
-    let listed = crate::sync::kept_paths(&docs);
+    // An older PC manifest may omit data installed locally for offline use.
+    let listed = if crate::data::offline() {
+        None
+    } else {
+        crate::sync::kept_paths(&docs)
+    };
     let (verified, pushed) = (
         crate::sync::verified_uploads(&docs),
         crate::sync::pushed_once(&docs),

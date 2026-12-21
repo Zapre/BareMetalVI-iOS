@@ -492,6 +492,7 @@ fn kind(path: &str) -> (u8, String) {
                 | "phone-defaults.txt"
                 | "server.txt"
                 | "autoboot"
+                | "offline"
                 | "runtime-seeds.txt"
         );
     if !rest.contains('/') && known {
@@ -842,6 +843,7 @@ mod tests {
             "Documents/.sync-manifest",
             "Documents/.sync-uploads",
             "Documents/autoboot",
+            "Documents/offline",
             "Documents/library-cache/PREBUILT",
             "Documents/library-cache/missing/a.dxil",
             "Caches/baremetal/cache/native-shaders/metal/pipelines.archive",
