@@ -7,60 +7,10 @@ use crate::metal::Metal;
 use objc2_metal::MTLBuffer;
 use baremetal_core::fast_hash::HashMap;
 
-const RAW: u16 = 1 << 0;
-const WAW: u16 = 1 << 1;
-const WAR: u16 = 1 << 2;
-const IDENTICAL: u16 = 1 << 3;
-const PARTIAL: u16 = 1 << 4;
-const WHOLE_BUFFER: u16 = 1 << 5;
-const HEAP_UNKNOWN: u16 = 1 << 6;
-const ALL_WRITES: u16 = 1 << 7;
-const RAW_BINDLESS: u16 = 1 << 8;
-const SAME_PIPELINE: u16 = 1 << 9;
-const COVERED_SYNTHETIC: u16 = 1 << 10;
-const COVERED_TITLE: u16 = 1 << 11;
-const EXACT: u16 = 1 << 12;
-const CONSERVATIVE: u16 = 1 << 13;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Access {
-    start: u64,
-    end: u64,
-    writes: bool,
-    pool_pairs: bool,
-}
-
-impl Access {
-    fn conflicts(self, next: Self) -> bool {
-        (self.writes || next.writes) && self.start < next.end && next.start < self.end
-    }
-
-    fn classify(self, next: Self) -> u16 {
-        if !self.conflicts(next) {
-            return 0;
-        }
-        let hazard = match (self.writes, next.writes) {
-            (true, true) => WAW,
-            (true, false) => RAW,
-            _ => WAR,
-        };
-        let shape = if self.start == next.start && self.end == next.end {
-            IDENTICAL
-        } else {
-            PARTIAL
-        };
-        let broad = if self.pool_pairs || next.pool_pairs {
-            WHOLE_BUFFER | CONSERVATIVE
-        } else {
-            0
-        };
-        hazard | shape | broad
-    }
-}
-
-fn conflicts(prior: &[Access], next: &[Access]) -> bool {
-    next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
-}
+use super::alias_ranges;
+#[path = "compute_access.rs"]
+mod access;
+use access::*;
 
 /// The buffer ranges dispatch `d` reaches through its heap, each where it lies in a pool's memory
 /// when a pool's buffer holds it ([`super::alias_ranges`]): two buffers over the same pages must
@@ -68,24 +18,13 @@ fn conflicts(prior: &[Access], next: &[Access]) -> bool {
 fn legacy_accesses(metal: &Metal, d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
     let Some(heap) = d.heaps.resource else { return true };
     let pools = metal.compute_pool_ranges.backing();
-    let compared = |start: u64, end: u64| match &pools {
-        Some(b) => super::alias_ranges::compared(b, start, end),
-        None => (start, end),
-    };
+    let mut visit = collector(out, pools.as_deref());
     if heap.guest.has_active() {
         return heap.guest.for_each_effective_range(
             heap.buf(),
             heap.count,
             d.heap_access.ranges,
-            |start, end, writes, pool_pairs| {
-                let (start, end) = compared(start, end);
-                out.push(Access {
-                    start,
-                    end,
-                    writes,
-                    pool_pairs,
-                });
-            },
+            visit,
         );
     }
     let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
@@ -95,13 +34,7 @@ fn legacy_accesses(metal: &Metal, d: &Dispatch<'_, Metal>, out: &mut Vec<Access>
             let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
             let size = u64::from(metadata as u32);
             if start != 0 && size != 0 {
-                let (start, end) = compared(start, start.saturating_add(size));
-                out.push(Access {
-                    start,
-                    end,
-                    writes: range.writes,
-                    pool_pairs: range.pool_pairs,
-                });
+                visit(start, start.saturating_add(size), range.writes, range.pool_pairs);
             }
         }
     }
@@ -223,11 +156,7 @@ pub(super) fn plan<'d, 'r>(
                 if trace || mode != DependencyMode::Off {
                     let mut flags = 0;
                     if trace {
-                        for a in &wave {
-                            for b in &next {
-                                flags |= a.classify(*b);
-                            }
-                        }
+                        flags = conflict_flags(&wave, &next);
                         if active
                             .last()
                             .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0))

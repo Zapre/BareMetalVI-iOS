@@ -23,6 +23,10 @@ mod split_draws;
 mod release_views;
 #[path = "../src/gfx/order_chain.rs"]
 mod order_chain;
+#[path = "../src/gfx/alias_ranges.rs"]
+mod alias_ranges;
+#[path = "../src/gfx/compute_access.rs"]
+mod compute_access;
 
 /// The whole of views by page as the host puts it together, on a pool laid out as a phone's
 /// run showed the title's streaming pool: mapped whole for the GPU, and its pages mapped again
