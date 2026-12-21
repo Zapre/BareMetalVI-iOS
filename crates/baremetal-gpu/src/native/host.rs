@@ -165,11 +165,23 @@ struct PoolHits<Buf> {
     /// is that of every view the mapping holds; `None` if not asked for.
     hits: [Option<PoolWay<Buf>>; POOL_WAYS],
     pages: super::pool_hit::Index,
+    /// Main page runs can go away without the title changing a single mapping.
+    runs: Option<u64>,
 }
 const POOL_WAYS: usize = 4;
 impl<Buf> Default for PoolHits<Buf> {
     fn default() -> Self {
-        Self { generation: u64::MAX, hits: Default::default(), pages: Default::default() }
+        Self { generation: u64::MAX, hits: Default::default(), pages: Default::default(), runs: None }
+    }
+}
+impl<Buf> PoolHits<Buf> {
+    fn remember(&mut self, ways: usize, runs: Option<u64>, hit: PoolWay<Buf>) {
+        if self.runs != runs {
+            self.hits = Default::default();
+            self.runs = runs;
+        }
+        self.hits[..ways].rotate_right(1);
+        self.hits[0] = Some(hit);
     }
 }
 type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
@@ -1529,6 +1541,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && fits(m)
                         && m.pool_len as usize <= self.longest
                         && self.window == 0
+                        && self.regions.is_none()
                     {
                         let found = (buf.clone(), (m.base as u64 + m.offset + addr - m.at) as *const u8, signature(m, *sig));
                         if i != 0 { last.hits.swap(0, i); }
@@ -1556,8 +1569,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.dense_entries && self.regions.is_some() && self.pool_map_signature == mirror_cache::PrepMode::On {
             last.pages.put(generation, addr, m);
         }
-        last.hits[..ways].rotate_right(1);
-        last.hits[0] = Some((m, buf.clone(), of_mapping, self.backend.buffer_range(&buf)));
+        let held = self.backend.buffer_range(&buf);
+        // A temporary run that spans other runs has its own aging in Regions::hold.
+        // Cache only an exact main run, and only while its topology is unchanged.
+        let runs = self.regions.as_ref().and_then(|r| {
+            let r = r.borrow();
+            let (from, bytes) = r.held(m.pool, m.offset + (addr - m.at), len)?;
+            (held == Some((m.base + from as usize, bytes as usize))).then(|| r.generation())
+        });
+        if self.regions.is_none() || runs.is_some() {
+            last.remember(ways, runs, (m, buf.clone(), of_mapping, held));
+        }
         #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }
         Ok(Some((buf, ptr, signature(&m, of_mapping))))

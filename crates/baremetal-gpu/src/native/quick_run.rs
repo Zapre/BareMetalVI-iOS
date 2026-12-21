@@ -169,10 +169,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         // once these borrows have been dropped.
                         break;
                     };
-                    if let Some(way) = buffer.pool_way
-                        && way != 0
-                    {
-                        pool.hits.swap(0, way);
+                    if let Some(way) = buffer.pool_way {
+                        if way != 0 {
+                            pool.hits.swap(0, way);
+                        }
+                        if pool.runs.is_some() {
+                            let m = &pool.hits[0].as_ref().expect("resolved pool").0;
+                            self.note_held_run(m.pool, m.offset + (addr - m.at), u64::from(size.max(1)), false);
+                        }
                     }
                     self.count_quick_resolution(buffer.pool_way.is_none());
                     if traced {
@@ -279,7 +283,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mapping_first = cache.is_none() || !self.trace_mirrors;
         #[cfg(not(target_vendor = "apple"))]
         let mapping_first = true;
-        if mapping_first && pool.generation == generation {
+        if mapping_first && pool.generation == generation
+            && pool.runs == self.regions.as_ref().map(|r| r.borrow().generation())
+        {
             let end = addr.checked_add(u64::from(size.max(1)))?;
             for (way, hit) in pool.hits.iter().enumerate() {
                 let Some((mapping, buf, sig, held)) = hit else {
@@ -370,22 +376,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if off.checked_add(size)? > m.pool_len {
             return None;
         }
-        let (from, bytes) = regions.borrow().held(m.pool, off, size)?;
+        let regions = regions.borrow();
+        let (from, bytes) = regions.held(m.pool, off, size)?;
         if bytes > self.longest as u64 {
             return None;
         }
         let buf = self.windows.borrow().get(&(m.pool, from as usize, bytes as usize))?.clone();
         let ptr = m.base.checked_add(off as usize)?;
         let held = self.backend.buffer_range(&buf);
-        if !crate::native::pool_hit::holds(held, false, ptr, size as usize) {
+        if held != Some((m.base.checked_add(from as usize)?, bytes as usize))
+            || !crate::native::pool_hit::holds(held, false, ptr, size as usize)
+        {
             return None;
         }
         if apply {
-            // Same bookkeeping as run_for's held case and resolve_pool_followed.
-            // Prediction must leave the real resolution untouched.
-            self.note_held_run(m.pool, off, size, false);
-            pool.hits.rotate_right(1);
-            pool.hits[0] = Some((m, buf.clone(), sig, held));
+            // The batch marks both recent and indexed hits, never a prediction.
+            pool.remember(POOL_WAYS, Some(regions.generation()), (m, buf.clone(), sig, held));
         }
         Some(Buffer { buf, ptr: ptr as *const u8, sig, words: None, pool_way: Some(0) })
     }
@@ -611,8 +617,9 @@ mod tests {
         assert!(Rc::ptr_eq(&found.buf, &replacement));
         assert!(Rc::ptr_eq(&recent().unwrap().buf, &replacement));
         h.regions.as_ref().unwrap().borrow_mut().collect(pool.id, &|_| false, RUN_IDLE + 1);
-        assert!(page(at, 32, true).is_none(), "no current run");
+        assert!(recent().or_else(|| page(at, 32, true)).is_none(), "no current run");
         h.regions.as_ref().unwrap().borrow_mut().cover(pool.id, pool.len as u64, PAGE as u64, &|_| true);
+        assert!(recent().is_none(), "the same run shape was recreated");
         assert!(page(at, 32, false).is_some());
         h.memory.mapped(BASE, PAGE, &pool, 8 * PAGE);
         assert!(page(at, 32, false).is_none(), "new generation");
