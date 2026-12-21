@@ -4,7 +4,7 @@
 
 mod intervals;
 
-use self::intervals::{Totals, Tracker, Window};
+use self::intervals::{QueueTime, Totals, Tracker, Window};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -33,7 +33,7 @@ pub fn enabled() -> bool {
             || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
         if on {
             let _ = ORIGIN.set(Instant::now());
-            intervals().start(host_clock());
+            intervals().start(host_clock(), idle_requested());
         }
         on
     })
@@ -585,13 +585,15 @@ fn probe_is_slow(ns: u64, fastest: u64) -> bool {
     ns.saturating_mul(5) >= fastest.saturating_mul(8)
 }
 
-/// `BAREMETAL_TRACE_FRAME_TIME=2`: where the GPU's idle time
-/// between command buffers goes, appended to the frame line (#23).
-pub fn idle_enabled() -> bool {
+fn idle_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        enabled() && baremetal_core::switches::TRACE_FRAME_TIME.var().is_ok_and(|v| v.trim() == "2")
-    })
+    *ON.get_or_init(|| baremetal_core::switches::TRACE_FRAME_TIME.var().is_ok_and(|v| v.trim() == "2"))
+}
+
+/// `BAREMETAL_TRACE_FRAME_TIME=2`: the callback-based idle split (#23) and delayed
+/// queue attribution over the same complete present windows as `gpu_union`.
+pub fn idle_enabled() -> bool {
+    enabled() && idle_requested()
 }
 
 /// Command buffers completed this frame: `[commit, GPU start, GPU end]` in host seconds.
@@ -767,6 +769,16 @@ impl fmt::Display for FrameLine<'_> {
             if let Some((phase, settled)) = totals.tag {
                 write!(f, " union_phase={phase} union_settled={}", u8::from(settled))?;
             }
+            // The delayed window includes both edges. A command counts as submitted
+            // from just before commit. This measures the app's tracked work only.
+            match totals.queue {
+                QueueTime::Disabled => {}
+                QueueTime::Incomplete => write!(f, " queue_union_complete=0")?,
+                QueueTime::Complete { queued_idle, no_submitted_work } => write!(
+                    f, " queue_union_complete=1 queued_idle={:.1} no_submitted_work={:.1}",
+                    ms(queued_idle), ms(no_submitted_work),
+                )?,
+            }
         }
         Ok(())
     }
@@ -866,6 +878,7 @@ mod tests {
             gpu: 5_000_000,
             overlap: 4_000_000,
             gpu_complete: true,
+            queue: QueueTime::Disabled,
         };
         let line = FrameLine {
             phase: Some(Phase { number: 2, started: now }),
@@ -879,6 +892,33 @@ mod tests {
         assert!(line.ends_with(
             " union_lag=2 union_wall=10.0 cpu_union=8.0 gpu_union=5.0 cpu_gpu_overlap=4.0 gpu_union_complete=1 union_phase=1 union_settled=1"
         ));
+    }
+
+    #[test]
+    fn aligned_idle_is_reported_only_for_complete_windows() {
+        let snapshot = Counters::new().snapshot();
+        let display = |queue| {
+            let unions = Totals {
+                tag: None,
+                wall: 10_000_000,
+                cpu: 8_000_000,
+                gpu: 5_000_000,
+                overlap: 4_000_000,
+                gpu_complete: queue != QueueTime::Incomplete,
+                queue,
+            };
+            FrameLine {
+                phase: None,
+                now: Instant::now(),
+                wall: Duration::from_millis(11),
+                snapshot: &snapshot,
+                unions: Some(&unions),
+            }.to_string()
+        };
+        assert!(display(QueueTime::Disabled).ends_with(" gpu_union_complete=1"));
+        assert!(display(QueueTime::Incomplete).ends_with(" gpu_union_complete=0 queue_union_complete=0"));
+        let complete = display(QueueTime::Complete { queued_idle: 1_500_000, no_submitted_work: 3_500_000 });
+        assert!(complete.ends_with(" gpu_union_complete=1 queue_union_complete=1 queued_idle=1.5 no_submitted_work=3.5"));
     }
 
     #[test]

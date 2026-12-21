@@ -78,6 +78,16 @@ pub(super) struct Totals<T> {
     pub gpu: u64,
     pub overlap: u64,
     pub gpu_complete: bool,
+    pub queue: QueueTime,
+}
+
+/// Time outside the execution spans of all tracked command buffers. An outstanding
+/// submission can be waiting on the driver, scheduling, an event or another queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QueueTime {
+    Disabled,
+    Incomplete,
+    Complete { queued_idle: u64, no_submitted_work: u64 },
 }
 
 /// Keep two presents of callback slack. A long-running command buffer must not delay frame
@@ -88,6 +98,8 @@ pub(super) struct Tracker<T> {
     last: Option<u64>,
     cpu: Union,
     gpu: Union,
+    /// From the start of commit through GPU end, excluding callback delivery latency.
+    outstanding: Option<Union>,
     unknown_gpu: Union,
     active_cpu: BTreeMap<u64, usize>,
     active_gpu: BTreeMap<u64, usize>,
@@ -100,6 +112,7 @@ impl<T> Tracker<T> {
             last: None,
             cpu: Union(Vec::new()),
             gpu: Union(Vec::new()),
+            outstanding: None,
             unknown_gpu: Union(Vec::new()),
             active_cpu: BTreeMap::new(),
             active_gpu: BTreeMap::new(),
@@ -107,8 +120,9 @@ impl<T> Tracker<T> {
         }
     }
 
-    pub(super) fn start(&mut self, clock: u64) {
+    pub(super) fn start(&mut self, clock: u64, track_queue: bool) {
         self.last = Some(clock);
+        self.outstanding = track_queue.then(Union::default);
     }
 
     pub(super) fn cpu_start(&mut self, clock: u64) {
@@ -127,7 +141,14 @@ impl<T> Tracker<T> {
     pub(super) fn gpu_end(&mut self, submitted: u64, callback: u64, execution: Option<Window>) {
         remove(&mut self.active_gpu, submitted);
         match execution {
-            Some(span) if span.start >= submitted && span.end <= callback => self.gpu.insert(span),
+            Some(span) if submitted <= span.start && span.start <= span.end && span.end <= callback => {
+                self.gpu.insert(span);
+                if let Some(outstanding) = &mut self.outstanding {
+                    // Insert the entire interval even for late callbacks. Already reported
+                    // windows stay incomplete, but subsequent windows still clip the tail.
+                    outstanding.insert(Window { start: submitted, end: span.end });
+                }
+            }
             _ => self.unknown_gpu.insert(Window {
                 start: submitted,
                 end: callback,
@@ -154,6 +175,24 @@ impl<T> Tracker<T> {
         let overlap = self.cpu.overlap(&self.gpu, window);
         let gpu_complete = self.active_gpu.range(..window.end).next().is_none()
             && self.unknown_gpu.in_window(window).next().is_none();
+        let queue = match &mut self.outstanding {
+            None => QueueTime::Disabled,
+            Some(outstanding) => {
+                let result = if gpu_complete {
+                    // Every GPU span lies inside its submission. Subtracting the two unions
+                    // excludes all execution, even work executing on another queue.
+                    let submitted: u64 = outstanding.in_window(window).map(Window::duration).sum();
+                    QueueTime::Complete {
+                        queued_idle: submitted - gpu,
+                        no_submitted_work: window.duration() - submitted,
+                    }
+                } else {
+                    QueueTime::Incomplete
+                };
+                outstanding.discard_through(window.end);
+                result
+            }
+        };
         self.cpu.discard_through(window.end);
         self.gpu.discard_through(window.end);
         self.unknown_gpu.discard_through(window.end);
@@ -164,6 +203,7 @@ impl<T> Tracker<T> {
             gpu,
             overlap,
             gpu_complete,
+            queue,
         })
     }
 }
@@ -184,7 +224,7 @@ mod tests {
     #[test]
     fn clips_nested_and_live_cpu_scopes_and_overlapping_gpu_buffers_to_the_same_window() {
         let mut trace = Tracker::new();
-        trace.start(10);
+        trace.start(10, false);
         trace.cpu_start(12);
         trace.cpu_start(13);
         trace.cpu_end(13, 16);
@@ -201,6 +241,7 @@ mod tests {
             (1, 10, 8, 3, 3)
         );
         assert!(first.gpu_complete);
+        assert_eq!(first.queue, QueueTime::Disabled);
         let second = trace.present(50, 4).unwrap();
         assert_eq!(
             (
@@ -217,19 +258,81 @@ mod tests {
     }
 
     #[test]
-    fn marks_unreported_and_invalid_gpu_timestamps_without_delaying_presents() {
+    fn a_late_callback_leaves_the_reported_window_incomplete_but_recovers_the_tail() {
         let mut trace = Tracker::new();
-        trace.start(10);
+        trace.start(10, true);
         trace.gpu_start(15);
         assert!(trace.present(20, ()).is_none());
         assert!(trace.present(30, ()).is_none());
-        assert!(!trace.present(40, ()).unwrap().gpu_complete);
+        assert_eq!(trace.present(40, ()).unwrap().queue, QueueTime::Incomplete);
+        trace.gpu_end(15, 41, Some(Window { start: 33, end: 37 }));
+        // 20..30 was queued throughout. 30..40 saw 3 queued, 4 executing and 3 clear.
+        // Delivery at 41 consumes none of the 40..50 window.
+        for (end, gpu, queued_idle, no_submitted_work) in [(50, 0, 10, 0), (60, 4, 3, 3), (70, 0, 0, 10)] {
+            let totals = trace.present(end, ()).unwrap();
+            assert_eq!(totals.gpu, gpu);
+            assert_eq!(totals.queue, QueueTime::Complete { queued_idle, no_submitted_work });
+        }
+    }
+
+    #[test]
+    fn queued_idle_matches_each_tick_across_overlaps_reordering_and_boundaries() {
+        // The earliest submission starts after several later ones. Two submissions
+        // share a timestamp, one has no execution, and callbacks arrive out of order.
+        let work = [(12, 23, 26, 27), (14, 17, 21, 28), (14, 18, 20, 24), (29, 30, 30, 31), (30, 30, 35, 35)];
+        for width in 10..=25 {
+            let mut trace = Tracker::new();
+            trace.start(10, true);
+            for now in 10..=10 + 5 * width {
+                for &(submitted, start, end, callback) in &work {
+                    if submitted == now {
+                        trace.gpu_start(submitted);
+                    }
+                    if callback == now {
+                        trace.gpu_end(submitted, callback, Some(Window { start, end }));
+                    }
+                }
+                if now == 10 || (now - 10) % width != 0 {
+                    continue;
+                }
+                let Some(totals) = trace.present(now, now) else { continue };
+                let (mut gpu, mut queued_idle, mut no_submitted_work) = (0, 0, 0);
+                for tick in totals.tag - width..totals.tag {
+                    if work.iter().any(|&(_, start, end, _)| start <= tick && tick < end) {
+                        gpu += 1;
+                    } else if work.iter().any(|&(submitted, start, _, _)| submitted <= tick && tick < start) {
+                        queued_idle += 1;
+                    } else {
+                        no_submitted_work += 1;
+                    }
+                }
+                assert_eq!(totals.gpu, gpu);
+                assert_eq!(totals.queue, QueueTime::Complete { queued_idle, no_submitted_work });
+                assert_eq!(totals.wall, gpu + queued_idle + no_submitted_work);
+            }
+        }
+    }
+
+    #[test]
+    fn marks_unreported_and_invalid_gpu_timestamps_without_delaying_presents() {
+        let mut trace = Tracker::new();
+        trace.start(10, true);
+        trace.gpu_start(15);
+        assert!(trace.present(20, ()).is_none());
+        assert!(trace.present(30, ()).is_none());
+        let late = trace.present(40, ()).unwrap();
+        assert!(!late.gpu_complete);
+        assert_eq!(late.queue, QueueTime::Incomplete);
         trace.gpu_end(15, 41, Some(Window { start: 1, end: 2 }));
         trace.gpu_start(44);
         trace.gpu_end(44, 46, None);
-        assert!(!trace.present(50, ()).unwrap().gpu_complete);
-        assert!(!trace.present(60, ()).unwrap().gpu_complete);
-        assert!(!trace.present(70, ()).unwrap().gpu_complete);
-        assert!(trace.present(80, ()).unwrap().gpu_complete);
+        for end in [50, 60, 70] {
+            let invalid = trace.present(end, ()).unwrap();
+            assert!(!invalid.gpu_complete);
+            assert_eq!(invalid.queue, QueueTime::Incomplete);
+        }
+        let recovered = trace.present(80, ()).unwrap();
+        assert!(recovered.gpu_complete);
+        assert_eq!(recovered.queue, QueueTime::Complete { queued_idle: 0, no_submitted_work: 10 });
     }
 }
