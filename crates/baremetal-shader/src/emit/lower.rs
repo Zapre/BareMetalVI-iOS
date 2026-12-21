@@ -9141,6 +9141,14 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
+            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
+            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
+            let c = self.cur;
             let frame_word = frame_seconds_word(
                 self.frame_seconds_at,
                 table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
@@ -9148,15 +9156,6 @@ impl<'a> Lower<'a> {
                 base,
                 count,
             );
-            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call (not a load
-            // one of whose dwords is the host's frame interval, which the dword loop below gives).
-            if count > 1 && frame_word.is_none() && shader_opt::on(shader_opt::WIDE_LOADS) {
-                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
-                    self.write(inst, Reg::S(code + k as u8), x, None);
-                }
-                return Ok(());
-            }
-            let c = self.cur;
             for k in 0..count {
                 if frame_word == Some(k) {
                     let index = self.x.native.layout.iter()
@@ -9715,13 +9714,6 @@ impl<'a> Lower<'a> {
         }
         let tail = self.memory_tail(lo, hi, 4 * count, false);
         let (h, off) = self.memory(lo, hi, 4 * count, false, None);
-        // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-        if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
-            for (k, x) in self.wide_dwords(h, off, count, tail).into_iter().enumerate() {
-                self.write(inst, Reg::S(code + k as u8), x, None);
-            }
-            return Ok(());
-        }
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
@@ -17963,13 +17955,6 @@ impl<'a> Lower<'a> {
                     return Err("a buffer result");
                 };
                 let (h, byte) = self.raw_view(site, src, byte, 4 * count, (11, 0), false, guard)?;
-                // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-                if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
-                    for (k, x) in self.wide_dwords(h, byte, count, None).into_iter().enumerate() {
-                        self.write(inst, Reg::V(reg + k as u8), x, guard);
-                    }
-                    return Ok(());
-                }
                 for k in 0..count {
                     let four = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, byte, four);
