@@ -376,7 +376,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_WATCH` | bool | off | set | diagnostic | Logs watch-dirty uploads of 853x480 format-26 textures and a periodic upload count summary |
 | `BAREMETAL_TRACE_WRITES` | bool | off | set | diagnostic | Warns on every list value write, memory-value wait and ExecuteCommandLists submission |
 | `BAREMETAL_TRACE_XMEM_PROTECT` | bool | off | set, not empty, not 0 | diagnostic | Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection |
-| `BAREMETAL_TWIN_FAST` | enum | off | value | experimental | 1 caches depth-twin texture lookups and sparse heap twin tables; verify compares (#1, expires 2026-12-17) |
+| `BAREMETAL_TWIN_FAST` | enum | off | value | experimental | 1 caches depth-twin texture lookups and scans only bound slots; verify compares (#1, expires 2026-12-17) |
 | `BAREMETAL_UAV_CLEAR_REGIONS` | bool | on | unless 0 | kill switch | 0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge) |
 | `BAREMETAL_UAV_DECLARED_ONLY` | bool | off | number | experimental | A dispatch marks GPU-written only the table entries its shader declares, not at least 16 |
 | `BAREMETAL_UNORDERED_NOW_KB` | int | 1024 | value | experimental | KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16) |

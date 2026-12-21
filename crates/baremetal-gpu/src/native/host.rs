@@ -6771,11 +6771,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn twin_copies_before_fast(&self, cmds: &[&Cmd<B>], cut: &mut [bool], trace: bool) -> Vec<Vec<TwinCopy<B>>> {
-        struct HeapTwinIndex<B: GraphicsBackend> {
-            depth_srvs: Vec<(usize, Rc<Twin<B>>)>,
-            twin_srvs: Vec<(usize, Rc<Twin<B>>)>,
-            twin_uavs: Vec<(usize, Rc<Twin<B>>)>,
-        }
         let twins = self.twins.borrow();
         if !twins.values().any(Option::is_some) {
             return Vec::new();
@@ -6783,7 +6778,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         super::fast_trace::twin_fast_pass(cmds.len());
         let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
-        let mut heap_cache: CacheMap<usize, HeapTwinIndex<B>> = CacheMap::default();
         let mut pre: Vec<Vec<TwinCopy<B>>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
@@ -6858,39 +6852,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if end <= *at {
                     continue;
                 }
-                let idx = heap_cache.entry(Rc::as_ptr(h) as usize).or_insert_with(|| {
-                    let collect = |entries: &super::entries::Entries<usize>| -> Vec<(usize, Rc<Twin<B>>)> {
-                        if entries.is_empty() {
-                            return Vec::new();
-                        }
-                        entries
-                            .iter()
-                            .filter_map(|(i, key)| twins.get(key).and_then(Option::as_ref).map(|t| (i, t.clone())))
-                            .collect()
-                    };
-                    HeapTwinIndex {
-                        depth_srvs: collect(&h.depth_srvs.borrow()),
-                        twin_srvs: collect(&h.twin_srvs.borrow()),
-                        twin_uavs: collect(&h.twin_uavs.borrow()),
+                // Cache texture lookups, but only visit bound descriptor ranges. A ring heap
+                // retains pages after their last slot is cleared. Indexing every allocated page
+                // per submission charges all later frames for the heap's high-water mark.
+                let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
+                h.depth_srvs.borrow().for_each_in(*at..end, |_, key| {
+                    if let Some(t) = of_key(key) {
+                        need(t, twin::DEPTH, false);
                     }
                 });
-                let scan = |vec: &[(usize, Rc<Twin<B>>)], side: u8, writes: bool, need: &mut dyn FnMut(&Rc<Twin<B>>, u8, bool)| {
-                    if vec.is_empty() {
-                        return;
+                h.twin_srvs.borrow().for_each_in(*at..end, |_, key| {
+                    if let Some(t) = of_key(key) {
+                        need(t, twin::TWIN, false);
                     }
-                    let start = vec.partition_point(|&(i, _)| i < *at);
-                    for &(i, ref t) in &vec[start..] {
-                        if i >= end {
-                            break;
-                        }
-                        if !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
-                            need(t, side, writes);
-                        }
+                });
+                h.twin_uavs.borrow().for_each_in(*at..end, |_, key| {
+                    if let Some(t) = of_key(key) {
+                        need(t, twin::TWIN, true);
                     }
-                };
-                scan(&idx.depth_srvs, twin::DEPTH, false, &mut need);
-                scan(&idx.twin_srvs, twin::TWIN, false, &mut need);
-                scan(&idx.twin_uavs, twin::TWIN, true, &mut need);
+                });
             }
             if !out.is_empty() {
                 if trace {
@@ -8405,7 +8385,6 @@ mod tests {
         assert!(h.maps.borrow().is_none());
     }
 
-    #[cfg(target_vendor = "apple")]
     #[test]
     fn twin_copies_before_fast_matches_legacy() {
         let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
@@ -8419,10 +8398,19 @@ mod tests {
         let twin = Rc::new(Twin::new(&h.backend, &depth, &desc).unwrap());
         let plane = twin.planes[0].texture.clone();
         h.twins.borrow_mut().insert(101, Some(twin.clone()));
-        let heap = h.heap(HeapKind::Resource, 0x1000, 32).unwrap();
-        heap.depth_srvs.borrow_mut().insert(2, 101);
-        heap.twin_srvs.borrow_mut().insert(4, 101);
-        heap.twin_uavs.borrow_mut().insert(20, 101);
+        // Cross a page boundary in a sparse heap with old, now-empty pages.
+        let page = crate::descriptor::paged::PAGE;
+        let start = page - 8;
+        let heap = h.heap(HeapKind::Resource, 0x1000, page * 128).unwrap();
+        for i in 2..128 {
+            let index = i * page;
+            heap.twin_uavs.borrow_mut().insert(index, 101);
+            heap.twin_uavs.borrow_mut().remove(&index);
+        }
+        heap.depth_srvs.borrow_mut().insert(start + 2, 101);
+        heap.twin_srvs.borrow_mut().insert(start + 4, 101);
+        heap.twin_uavs.borrow_mut().insert(start + 20, 101);
+        heap.twin_uavs.borrow_mut().insert(start + 25, 101); // Outside both bound ranges.
         let pso = Rc::new(ComputePso {
             pso: (),
             threads: [1, 1, 1],
@@ -8430,7 +8418,7 @@ mod tests {
         });
         let c0 = Cmd::Dispatch {
             pso: pso.clone(),
-            root: vec![Some(Root::Table(heap.clone(), 0))],
+            root: vec![Some(Root::Table(heap.clone(), start))],
             heaps: (Some(heap.clone()), None),
             groups: [1, 1, 1],
             threads: [u32::MAX; 3],
@@ -8453,7 +8441,7 @@ mod tests {
         };
         let c4 = Cmd::Dispatch {
             pso,
-            root: vec![Some(Root::Table(heap, 1))],
+            root: vec![Some(Root::Table(heap, start + 1))],
             heaps: (None, None),
             groups: [1, 1, 1],
             threads: [u32::MAX; 3],
