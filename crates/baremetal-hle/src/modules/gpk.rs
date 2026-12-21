@@ -644,7 +644,7 @@ enum OverlayFile {
 
 /// One range in an overlay: original offset and length, where its bytes are in the file, their CRC, whether
 /// this run has checked it, and which file it is in.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Piece {
     offset: u64,
     len: u32,
@@ -756,6 +756,11 @@ impl More {
         mut partial: Option<&mut Vec<Piece>>,
     ) -> u64 {
         let pieces = &mut st.pieces;
+        // An ordered .extra can fill thousands of holes between .add and .more.
+        // Merge the earlier index as we walk, without sorting the file's records:
+        // their on-disk order decides which one wins a conflict.
+        let prior = if source == OverlayFile::Extra { std::mem::take(pieces) } else { Vec::new() };
+        let mut prior = prior.into_iter().peekable();
         let mut at = MORE_HEAD;
         let mut rec = [0u8; MORE_RECORD];
         while at + MORE_RECORD as u64 <= len && Source::read_at(file, at, &mut rec).is_ok() {
@@ -766,15 +771,24 @@ impl More {
             if n != 0 && offset.checked_add(n as u64).is_some_and(|e| e <= original_size) {
                 let piece = Piece { offset, len: n, at: at + MORE_RECORD as u64, crc: u32_at(&rec, 16), checked: false, source };
                 let end = offset + n as u64;
-                let gaps = uncovered(pieces, offset, end);
-                if gaps == [(offset, end)] {
-                    let k = pieces.partition_point(|p| p.offset < offset);
-                    pieces.insert(k, piece);
-                } else if !gaps.is_empty() {
-                    st.uncertain = true;
-                    if u64::from(n) <= MISS_STEP && let Some(later) = partial.as_deref_mut() {
-                        // Revisit partial local fetches only after all three files have loaded.
-                        later.push(piece);
+                // All earlier records that could overlap this one must be present
+                // before deciding. The remaining suffix starts at or beyond end.
+                while let Some(old) = prior.next_if(|p| p.offset < end) {
+                    pieces.push(old);
+                }
+                if pieces.last().is_none_or(|p| p.offset + u64::from(p.len) <= offset) {
+                    pieces.push(piece);
+                } else {
+                    let gaps = uncovered(pieces, offset, end);
+                    if gaps == [(offset, end)] {
+                        let k = pieces.partition_point(|p| p.offset < offset);
+                        pieces.insert(k, piece);
+                    } else if !gaps.is_empty() {
+                        st.uncertain = true;
+                        if u64::from(n) <= MISS_STEP && let Some(later) = partial.as_deref_mut() {
+                            // Revisit partial local fetches only after all three files have loaded.
+                            later.push(piece);
+                        }
                     }
                 }
             } else {
@@ -782,6 +796,7 @@ impl More {
             }
             at += MORE_RECORD as u64 + n as u64;
         }
+        pieces.extend(prior); // also after a malformed header or torn tail
         st.uncertain |= at != len;
         at
     }
@@ -3122,6 +3137,72 @@ mod tests {
             f.extend_from_slice(data);
         }
         f
+    }
+
+    #[test]
+    fn extra_merge_agrees_with_first_wins_in_file_order() {
+        let dir = scratch("merge");
+        let path = dir.join("a.gpk.extra");
+        for case in 0..48 {
+            let mut more = More::new(String::new(), dir.join("a.gpk.more"));
+            let st = more.state.get_mut().unwrap();
+            let mut covered = [false; 256];
+            for i in 0..16 {
+                let offset = 16 * i + 4;
+                let source = if i % 2 == 0 { OverlayFile::Add } else { OverlayFile::More };
+                st.pieces.push(Piece { offset, len: 4, at: i, crc: 17, checked: i % 3 == 0, source });
+                covered[offset as usize..offset as usize + 4].fill(true);
+            }
+            let mut rows: Vec<_> = (0..12).map(|i| (16 * i, vec![i as u8; 4])).collect();
+            if case % 3 != 0 {
+                // Duplicates, coverage split across earlier pieces, invalid
+                // ranges and a late record preceding an already accepted one.
+                rows.extend([(4, vec![9; 4]), (0, vec![1; 8]), (18, vec![2; 13]),
+                             (u64::MAX, vec![0]), (3, vec![]), (9, vec![5; 2])]);
+            }
+            if case % 3 == 2 {
+                let n = rows.len();
+                for i in 0..n {
+                    rows.swap(i, (i * 7 + case) % n);
+                }
+            }
+            // Independent oracle. A partial conflict rejects the entire row.
+            let mut expected = st.pieces.clone();
+            let mut uncertain = false;
+            let mut end = MORE_HEAD;
+            for &(offset, ref bytes) in &rows {
+                let at = end + MORE_RECORD as u64;
+                end = at + bytes.len() as u64;
+                if bytes.is_empty() || offset.saturating_add(bytes.len() as u64) > 256 {
+                    uncertain = true;
+                    continue;
+                }
+                let span = &mut covered[offset as usize..][..bytes.len()];
+                if span.contains(&true) {
+                    uncertain |= span.contains(&false);
+                } else {
+                    span.fill(true);
+                    expected.push(Piece { offset, len: bytes.len() as u32, at, crc: crc32(bytes),
+                        checked: false, source: OverlayFile::Extra });
+                }
+            }
+            expected.sort_unstable_by_key(|p| p.offset);
+            let mut file = overlay_of(256, &rows);
+            let tail = overlay_of(256, &[(240, vec![11; 4]), (128, vec![3; 4])]);
+            match case % 4 {
+                1 => file.extend(&tail[16..24]),
+                2 => file.extend(&tail[16..42]),
+                3 => { file.extend(&tail[16..]); file[end as usize + 20] ^= 1; }
+                _ => {}
+            }
+            std::fs::write(&path, &file).unwrap();
+            let actual = More::walk(&std::fs::File::open(&path).unwrap(), file.len() as u64,
+                                    256, st, OverlayFile::Extra, None);
+            assert_eq!(actual, end);
+            assert_eq!(st.uncertain, uncertain || file.len() as u64 != end);
+            assert_eq!(st.pieces, expected, "case {case}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `<pack>.gpk.add`, made on the PC, is read like the overlay and before it, without a source, and is never
