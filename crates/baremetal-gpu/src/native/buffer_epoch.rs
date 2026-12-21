@@ -82,6 +82,8 @@ pub(crate) enum Follows {
     /// The buffers, from their epoch when the stamp was made (`at`); under `ranges`, the pool table over the view's
     /// title range `[start, end)`, proven up to generation `proven`.
     Buffers { at: u64, start: u64, end: u64, proven: Cell<u64> },
+    /// An already published read-only texture view. Reuse is limited to its own slot.
+    Sampled { start: u64, end: u64, proven: Cell<u64>, tables: u8 },
     /// Nothing: a sampler.
     Nothing,
 }
@@ -155,6 +157,67 @@ const SAY_EVERY_S: u64 = 10;
 static KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    pub(in crate::native) fn record_sampled_range(&self, key: usize, start: u64, len: u64) {
+        if self.buffer_follow != Mode::Ranges || start == 0 || len == 0 {
+            return;
+        }
+        if let Some(end) = start.checked_add(len) {
+            self.sampled_ranges.borrow_mut().insert(key, (start, end));
+        }
+    }
+
+    /// Only after a successful SRV write. Missing, deferred, cleared or
+    /// unregistered views never acquire a range proof.
+    pub(super) fn follow_sampled(&self, heap: &NativeHeap<B>, stamp: &mut MirrorStamp, resource: usize) {
+        if self.buffer_follow == Mode::Ranges
+            && let Some((key, version)) = stamp.resources
+            && key == resource && version != 0
+            && let Some(&(start, end)) = self.sampled_ranges.borrow().get(&key)
+        {
+            stamp.follows = Follows::Sampled { start, end, proven: Cell::new(stamp.memory), tables: Self::image_tables(heap) };
+        }
+    }
+
+    /// Table creation takes raw records, which may have changed independently
+    /// of the entries published to Metal. A newer table needs a fresh write.
+    pub(super) fn image_tables(heap: &NativeHeap<B>) -> u8 {
+        u8::from(heap.addresses.borrow().is_some()) | (u8::from(heap.strides.borrow().is_some()) << 1)
+    }
+
+    /// Reuse only the existing slot. Cross-slot snapshot replay still goes through
+    /// stamp_current, which requires the original generation for image snapshots.
+    pub(super) fn slot_current(
+        &self, heap: &NativeHeap<B>, index: usize, stamp: &MirrorStamp, memory: u64, epoch: u64,
+        ticket_live: impl FnOnce() -> bool,
+    ) -> bool {
+        if stamp.memory != memory
+            && let Follows::Sampled { start, end, proven, tables } = &stamp.follows
+        {
+            let Some((key, version)) = stamp.resources else { return false };
+            if self.buffer_follow != Mode::Ranges || self.resource_version(key) != version
+                || heap.shown(index) != Some(key) || *tables != Self::image_tables(heap)
+                // A raw record can name a ticket retired by descriptor reclamation.
+                || !ticket_live()
+            {
+                return false;
+            }
+            let from = proven.get();
+            if from != memory && (from > memory || !self.image_log.borrow_mut().unchanged(
+                from, memory, *start..*end, || self.memory.generation(),
+                || self.memory.image_changes(from, memory),
+            )) {
+                return false;
+            }
+            if self.memory.generation() != memory {
+                return false;
+            }
+            proven.set(memory);
+            stamp.epoch.set(epoch);
+            return true;
+        }
+        self.stamp_current(stamp, memory, epoch)
+    }
+
     /// What a stamp for `view`, made at the pool table's generation `memory`, follows.
     pub(super) fn follows(&self, view: &crate::descriptor::View, memory: u64) -> Follows {
         use crate::descriptor::View;
@@ -203,7 +266,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// before (the resources). Under `buffers-verify` it answers as before and counts what `buffers` would have kept.
     pub(super) fn follows_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> Option<bool> {
         let mode = self.buffer_follow;
-        if mode == Mode::Off || stamp.follows == Follows::Resources {
+        if mode == Mode::Off || matches!(stamp.follows, Follows::Resources | Follows::Sampled { .. }) {
             return None;
         }
         // These name no single resource: before, the stamp held while the pool table and the resources epoch did.
@@ -620,6 +683,194 @@ mod tests {
         assert_eq!(Mode::of(Some("ranges-verify")), Mode::RangesVerify);
         for other in [None, Some(""), Some("0"), Some("1"), Some("on"), Some("buffer")] {
             assert_eq!(Mode::of(other), Mode::Off, "{other:?}");
+        }
+    }
+
+    fn sampled(mode: Mode, n: usize, tracked: bool) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>, Vec<u32>, PoolInfo) {
+        let mut h = NativeHost::new(Recording::default());
+        h.buffer_follow = mode;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        let mut records = vec![0u32; 8 * n];
+        let heap = h.heap(HeapKind::Resource, records.as_mut_ptr() as u64, n).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: n << 16, memory_entry: None };
+        h.memory.mapped(POOL_AT as usize, pool.len, &pool, 0);
+        for i in 0..n {
+            let key = 0x41000 + 128 * i;
+            h.register_texture(key, &Rc::new(200 + i));
+            if tracked {
+                h.record_sampled_range(key, POOL_AT + ((i as u64) << 16), 65536);
+            }
+            crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), heap.start + 32 * i as u64);
+        }
+        (h, heap, records, pool)
+    }
+
+    fn scan_images(h: &NativeHost<Recording>, heap: &Rc<NativeHeap<Recording>>) -> u64 {
+        let writes = h.backend.writes.get();
+        for i in (0..heap.count).step_by(16) {
+            h.remirror_tables(&[Some(Root::Table(heap.clone(), i))], None);
+        }
+        h.backend.writes.get() - writes
+    }
+
+    #[test]
+    fn image_stamp_requires_unchanged_mapping_and_resource() {
+        let (h, heap, _records, pool) = sampled(Mode::Ranges, 4, true);
+        assert_eq!(scan_images(&h, &heap), 4);
+        h.memory.unmapped(POOL_AT as usize - 16, 16);
+        h.memory.unmapped(POOL_AT as usize + pool.len, 1);
+        h.register_texture(99, &Rc::new(999));
+        assert_eq!(scan_images(&h, &heap), 0, "adjacent edits and unrelated resource");
+        h.memory.unmapped(POOL_AT as usize + 65535, 2);
+        assert_eq!(scan_images(&h, &heap), 2, "one byte in each image");
+        h.memory.mapped(POOL_AT as usize, pool.len, &pool, 0);
+        assert_eq!(scan_images(&h, &heap), 4, "mapping replacement");
+        let key = 0x41000;
+        h.register_texture(key, &Rc::new(302));
+        h.memory.unmapped(1, 1);
+        assert_eq!(scan_images(&h, &heap), 1);
+        assert_eq!(heap.heap.borrow()[&0], (302, u32::MAX));
+        h.memory.unmapped(1, 1);
+        assert_eq!(scan_images(&h, &heap), 1, "replacement did not inherit the range");
+        h.release_resource(key);
+        h.memory.unmapped(1, 1);
+        scan_images(&h, &heap);
+        assert_eq!(heap.heap.borrow()[&0], (0, 0));
+    }
+
+    #[test]
+    fn image_stamp_rejects_unknown_history_and_reused_pool() {
+        let (h, heap, _records, pool) = sampled(Mode::Ranges, 2, true);
+        assert_eq!(scan_images(&h, &heap), 2);
+        let before = h.memory.generation();
+        for _ in 0..17_000 { h.memory.unmapped(1, 1); }
+        assert!(h.memory.changed_since(before).is_none());
+        assert_eq!(scan_images(&h, &heap), 2);
+        h.memory.pool_created(&PoolInfo { base: 0x6000_0000, ..pool });
+        assert_eq!(scan_images(&h, &heap), 2);
+        h.memory.unmapped(1, 0);
+        assert_eq!(scan_images(&h, &heap), 2);
+        h.set_dropped_levels(0x41000, 1, 1);
+        h.memory.unmapped(1, 1);
+        assert_eq!(scan_images(&h, &heap), 1);
+    }
+
+    #[test]
+    fn a_new_side_table_may_have_seen_different_record_bytes() {
+        let (h, heap, mut records, _) = sampled(Mode::Ranges, 1, true);
+        assert_eq!(scan_images(&h, &heap), 1);
+        let original = records.clone();
+        crate::descriptor::record(heap.start, View::Constant(POOL_AT, 64));
+        let addresses = h.view_addresses(&heap).unwrap();
+        let zero = [0u32; 8];
+        assert!(!addresses.words_equal(&zero));
+        records.copy_from_slice(&original);
+        h.memory.unmapped(1, 1);
+        assert_eq!(scan_images(&h, &heap), 1);
+        assert!(addresses.words_equal(&zero));
+        h.memory.unmapped(1, 1);
+        assert_eq!(scan_images(&h, &heap), 0);
+        let _ = h.view_strides(&heap).unwrap();
+        h.memory.unmapped(1, 1);
+        assert_eq!(scan_images(&h, &heap), 1);
+        h.memory.unmapped(1, 1);
+        let stamps = heap.mirrored.borrow();
+        let s = stamps.get(&0).unwrap();
+        assert!(!h.slot_current(&heap, 0, s, h.memory.generation(), h.resources_epoch.get(), || false));
+        assert!(h.slot_current(&heap, 0, s, h.memory.generation(), h.resources_epoch.get(), || true));
+    }
+
+    #[test]
+    fn replay_in_another_heap_tracks_that_heaps_side_tables() {
+        let (h, heap, records, _) = sampled(Mode::Ranges, 1, true);
+        let _ = h.view_addresses(&heap).unwrap();
+        assert_eq!(scan_images(&h, &heap), 1);
+        let mut copy = records.clone();
+        let target = h.heap(HeapKind::Resource, copy.as_mut_ptr() as u64, 1).unwrap();
+        scan_images(&h, &target);
+        assert_eq!(target.heap.borrow()[&0], (200, u32::MAX));
+        assert!(matches!(
+            target.mirrored.borrow().get(&0).unwrap().follows,
+            Follows::Sampled { tables: 0, .. }
+        ));
+        crate::descriptor::record(target.start, View::Constant(POOL_AT, 64));
+        let addr = h.view_addresses(&target).unwrap();
+        assert!(!addr.words_equal(&[0; 8]));
+        copy.copy_from_slice(&records);
+        h.memory.unmapped(1, 1);
+        assert_eq!(scan_images(&h, &target), 1);
+        assert!(addr.words_equal(&[0; 8]));
+        assert_eq!(scan_images(&h, &heap), 0);
+    }
+
+    #[test]
+    fn sampled_placed_view_cannot_survive_cover_or_eviction() {
+        for covered in [true, false] {
+            let (h, heap, _records, _) = sampled(Mode::Ranges, 1, false);
+            let mut res = [0u32; 14];
+            res[0] = 3;
+            let mut view = [0u32; 16];
+            (view[0], view[1], view[5], view[10]) = (28, 4, 1, POOL_AT as u32);
+            let key = crate::native::textures::placed_key(POOL_AT, &res);
+            h.register_texture(key, &Rc::new(250));
+            h.record_sampled_range(key, POOL_AT, 65536);
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &res, &view, heap.start);
+            assert_eq!(scan_images(&h, &heap), 1);
+            h.memory.unmapped(1, 1);
+            assert_eq!(scan_images(&h, &heap), 0);
+            if covered { h.cover_texture(key); } else { h.evict_texture(key); }
+            h.memory.unmapped(1, 1);
+            scan_images(&h, &heap);
+            assert!(!h.sampled_ranges.borrow().contains_key(&key));
+            assert_eq!(heap.heap.borrow()[&0], (0, 0));
+        }
+    }
+
+    #[test]
+    fn inactive_or_unknown_images_keep_the_full_check() {
+        for (mode, tracked) in [(Mode::Off, true), (Mode::RangesVerify, true), (Mode::Ranges, false)] {
+            let (h, heap, _records, _) = sampled(mode, 3, tracked);
+            h.record_sampled_range(0x41000, 0, 50);
+            h.record_sampled_range(0x41080, 4, 0);
+            h.record_sampled_range(0x41100, u64::MAX, 1);
+            assert_eq!(scan_images(&h, &heap), 3);
+            h.memory.unmapped(1, 1);
+            assert_eq!(scan_images(&h, &heap), 3);
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU benchmark: run alone in release mode"]
+    fn sampled_image_benchmark() {
+        use std::time::Instant;
+        const COUNT: usize = 4096;
+        for edits in [0, 1, 128, COUNT] {
+            let prepare = |tracked| {
+                let fixture = sampled(Mode::Ranges, COUNT, tracked);
+                assert_eq!(scan_images(&fixture.0, &fixture.1), COUNT as u64);
+                fixture
+            };
+            let cases = [prepare(false), prepare(true)];
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..22 {
+                for c in [round % 2, 1 - round % 2] {
+                    let (h, heap, _, pool) = &cases[c];
+                    for i in 0..edits {
+                        let off = ((i * 193 + 17 * round) % COUNT) << 16;
+                        h.memory.mapped(POOL_AT as usize + off, 65536, pool, off);
+                    }
+                    let start = Instant::now();
+                    let writes = scan_images(h, heap);
+                    let elapsed = start.elapsed();
+                    assert_eq!(writes, if edits == 0 { 0 } else if c == 0 { COUNT as u64 } else { edits as u64 });
+                    if round > 0 { times[c].push(elapsed.as_nanos()); }
+                    let values = heap.heap.borrow();
+                    for i in 0..COUNT { assert_eq!(values[&i], (200 + i, u32::MAX)); }
+                }
+            }
+            for values in &mut times { values.sort_unstable(); }
+            println!("images={COUNT} edits={edits} full_ns={} ranges_ns={}", times[0][10], times[1][10]);
         }
     }
 }

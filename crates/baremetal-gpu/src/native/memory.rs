@@ -827,6 +827,15 @@ impl PoolTable {
         self.lock().changes_after(since)
     }
 
+    /// A reused pool id can change the backing allocation without a range edit.
+    pub(super) fn image_changes(&self, since: u64, target: u64) -> Option<Vec<(usize, usize)>> {
+        let g = self.lock();
+        if g.generation != target || since > target || since < g.gpu_snapshot_floor {
+            return None;
+        }
+        g.changes_after(since)
+    }
+
     /// The change log's place now, for [`Self::changes`]. What the log holds: every change of a
     /// mapping (map, unmap, a map over mappings, a pool's mappings at its release). Not in it:
     /// what pages hold (holes the pager's pages were given back as, stores), a pool made (it has

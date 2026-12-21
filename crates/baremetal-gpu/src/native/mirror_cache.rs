@@ -295,7 +295,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tp.set(index, false, false);
             }
         }
-        heap.mark_mirrored(index, (*c.stamp).clone());
+        let mut stamp = (*c.stamp).clone();
+        if let buffer_epoch::Follows::Sampled { tables, .. } = &mut stamp.follows {
+            *tables = Self::image_tables(heap);
+        }
+        heap.mark_mirrored(index, stamp);
         #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         Ok(())

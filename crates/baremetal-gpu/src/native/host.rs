@@ -368,6 +368,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     buffer_keys: RefCell<std::collections::HashSet<usize>>,
     /// `BAREMETAL_REMIRROR=ranges`: the mappings changed since a generation, kept for the next look (`buffer_epoch`).
     range_log: RefCell<buffer_epoch::RangeLog>,
+    /// Ranges of owned sample-only images fully mapped at registration. Remove on version changes.
+    sampled_ranges: RefCell<CacheMap<usize, (u64, u64)>>,
+    image_log: RefCell<buffer_epoch::RangeLog>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -1044,6 +1047,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers_epoch: Cell::new(0),
             buffer_keys: RefCell::default(),
             range_log: RefCell::default(),
+            sampled_ranges: RefCell::default(),
+            image_log: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -2986,6 +2991,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        self.sampled_ranges.borrow_mut().remove(&key);
         self.note_buffer_kind(key);
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
@@ -3827,7 +3833,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let current = match stamps.get(index) {
                 Some(stamp) => {
                     same_record(&stamp.record, &record)
-                        && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                        && self.slot_current(heap, index, stamp, dependencies.memory, dependencies.resources,
+                            || views.get_or_insert_with(crate::descriptor::view_records).get(record).is_ok())
                 }
                 None => same_record(&record, &[0; 12]),
             };
@@ -4351,6 +4358,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, Some(resource));
+                if matches!(view, crate::descriptor::View::Shader(..) | crate::descriptor::View::Placed(false, ..)) {
+                    self.follow_sampled(heap, &mut stamp, resource);
+                }
             }
             Decoded::Sampler { desc, lod_bias } => {
                 let s = self.backend.create_sampler(&desc)?;

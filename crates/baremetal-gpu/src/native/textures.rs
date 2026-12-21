@@ -2239,6 +2239,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.host.register_attachable(key);
         }
         self.host.set_dropped_levels(key, dropped, desc.mips);
+        // Only this branch made an independent image. Shared copies, writable
+        // targets, partial mappings and omitted levels keep the full check.
+        if !owned && !desc.render_target && !desc.unordered_access && !desc.format.is_depth()
+            && !info.render_target() && info.flags & UNORDERED_ACCESS == 0
+            && dropped == 0 && pool_origin.is_some()
+        {
+            self.host.record_sampled_range(key, info.memory as u64, info.size as u64);
+        }
         self.budget.live += host_bytes;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
