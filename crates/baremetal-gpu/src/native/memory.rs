@@ -320,10 +320,9 @@ struct Inner {
     /// ([`PoolTable::changed_since`]); at most [`CHANGES_KEPT`]. `changes_floor`: the generation
     /// from which the log is whole.
     changes: std::collections::VecDeque<(u64, usize, usize)>,
+    /// Empty cuts and pool metadata replacements also advance this floor.
+    /// No half-open range can describe them for an incremental observer.
     changes_floor: u64,
-    /// Pool metadata replacement and empty cuts cannot be described by half-open changes.
-    /// A full GPU mapping snapshot is required across either event.
-    gpu_snapshot_floor: u64,
     /// `range-verify`: each range's [`clipped_signature`] as of its last walk.
     clipped: baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>,
 }
@@ -431,12 +430,13 @@ impl Inner {
 
     fn note_change(&mut self, start: usize, end: usize) {
         if start >= end {
-            self.gpu_snapshot_floor = self.generation;
+            self.changes_floor = self.generation;
         }
         if self.changes.len() == CHANGES_KEPT
             && let Some((g, ..)) = self.changes.pop_front()
         {
-            self.changes_floor = g;
+            // An unlogged change can be newer than the entry aged out here.
+            self.changes_floor = self.changes_floor.max(g);
         }
         self.changes.push_back((self.generation, start, end));
     }
@@ -830,7 +830,7 @@ impl PoolTable {
     /// A reused pool id can change the backing allocation without a range edit.
     pub(super) fn image_changes(&self, since: u64, target: u64) -> Option<Vec<(usize, usize)>> {
         let g = self.lock();
-        if g.generation != target || since > target || since < g.gpu_snapshot_floor {
+        if g.generation != target || since > target {
             return None;
         }
         g.changes_after(since)
@@ -838,8 +838,8 @@ impl PoolTable {
 
     /// The change log's place now, for [`Self::changes`]. What the log holds: every change of a
     /// mapping (map, unmap, a map over mappings, a pool's mappings at its release). Not in it:
-    /// what pages hold (holes the pager's pages were given back as, stores), a pool made (it has
-    /// no mappings yet; the generation moves with no range), and the pool runs.
+    /// what pages hold (holes the pager's pages were given back as, stores), a new pool with no
+    /// mappings yet, and the pool runs. Replacing a live pool's backing invalidates the log.
     pub fn cursor(&self) -> Cursor {
         Cursor(self.lock().generation)
     }
@@ -957,7 +957,7 @@ impl PoolTable {
         let count = g.maps.len();
         // For a large sweep or a small table prefer one ordered walk. A release can
         // log many disjoint changes under a single generation.
-        if since < g.gpu_snapshot_floor || since > g.generation || count < 256 || old.len() < 256
+        if since > g.generation || count < 256 || old.len() < 256
             || g.changes.iter().rev().nth(1024).is_some_and(|c| c.0 > since)
         {
             return None;
@@ -1319,7 +1319,7 @@ impl PoolObserver for PoolTable {
         if let Some(old) = g.pools.insert(pool.id, pool.clone())
             && (old.base != pool.base || old.len != pool.len)
         {
-            g.gpu_snapshot_floor = g.generation;
+            g.changes_floor = g.generation;
         }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
@@ -1830,6 +1830,27 @@ mod tests {
         t.mapped(0x40000, 0x1000, &pool, 0x2000);
         assert_eq!(t.changed_since(g), Some(vec![(0x20000, 0x21800), (0x40000, 0x41000)]));
         assert_eq!(t.changed_since(t.generation()), Some(vec![]));
+    }
+
+    #[test]
+    fn a_replaced_backing_invalidates_all_incremental_mapping_observers() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.mapped(0x10000, 4096, &p, 0);
+        let mut cursor = t.cursor();
+        let generation = t.generation();
+        t.pool_created(&PoolInfo { base: p.base + 0x1000, ..p });
+        assert!(t.changed_since(generation).is_none());
+        assert!(t.changed_over(cursor, 0x10000, 0x11000).is_none());
+        assert!(t.gpu_changes_since(generation).is_none());
+        assert!(t.changes(&mut cursor).is_none());
+        assert_eq!(t.changes(&mut cursor), Some(vec![]));
+        // Expiring an entry older than the replacement must not lower the floor.
+        for n in 0..CHANGES_KEPT {
+            t.unmapped(0x20000 + n, 1);
+        }
+        assert!(t.changed_since(generation).is_none());
+        assert_eq!(t.changes(&mut cursor), Some(vec![(0x20000, 0x20000 + CHANGES_KEPT)]));
     }
 
     #[test]

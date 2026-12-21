@@ -73,7 +73,7 @@
 //!   pairs and `keep_blocks` must be as they were.
 //! - Such a table is not proven right at the new generation. Its stamp doesn't move, so every later look comes back
 //!   here, and the next submission proves it in full or builds it.
-//! - That bounds the storm to a table a submission.
+//! - This bounds the storm to a table a submission while mapping history is complete.
 //!
 //! The 10 s line also says why the early look refused: stamp parts, the change log, a mapping the GPU was shown no
 //! longer as it was, or a new mapping the GPU would be shown.
@@ -288,7 +288,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(why) = refused {
             REFUSED[why].fetch_add(1, Relaxed);
         }
-        let in_submission = by_submission && same_parts && built.submission == self.submissions.get();
+        // A missing history can mean the backing pool was replaced without
+        // a mapping edit. Even an in-submission table must be rechecked then.
+        let in_submission = by_submission && same_parts && changes.is_some() && built.submission == self.submissions.get();
         if mode == Runs::Verify {
             built.early = refused.is_none() || in_submission;
             return None;
@@ -881,6 +883,32 @@ mod tests {
         h.memory.pool_released(&gpu);
         let replacement = PoolInfo { base: gpu.base + (1 << 25), ..gpu };
         h.memory.mapped(at, 1 << 16, &replacement, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).is_none());
+    }
+
+    #[test]
+    fn a_replaced_backing_without_a_map_event_invalidates_the_early_check() {
+        let (h, heap) = by_page_host();
+        let gpu = pool(1);
+        h.memory.mapped(GPU_AT as usize, 1 << 16, &gpu, 0);
+        let _ = build(&h, &heap, Runs::On, &words(1));
+        let checked = h.memory.generation();
+        let old = h.memory.gpu_mappings().1;
+
+        // pool_created can replace metadata without a map/unmap event.
+        let replacement = PoolInfo { base: gpu.base + (1 << 25), ..gpu.clone() };
+        h.memory.pool_created(&replacement);
+        assert_ne!(old, h.memory.gpu_mappings().1);
+        for by_submission in [false, true] {
+            assert!(h.cpu_only_changes_keep_as(Runs::On, by_submission, &heap, &cpu_only).is_none());
+            assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, checked);
+        }
+        // A fresh full build re-establishes the proof on this backing.
+        let fresh = build(&h, &heap, Runs::On, &words(2));
+        h.memory.pool_created(&replacement);
+        let kept = h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).unwrap();
+        assert!(Rc::ptr_eq(&kept, &fresh));
+        h.memory.pool_created(&PoolInfo { len: replacement.len * 2, ..replacement });
         assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).is_none());
     }
 
