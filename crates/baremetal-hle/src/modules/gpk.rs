@@ -738,7 +738,10 @@ impl More {
 
     /// Walks an overlay file's records by their heads from behind its header and takes them as pieces; returns
     /// where the last whole record ends.
-    fn walk(file: &std::fs::File, len: u64, original_size: u64, pieces: &mut Vec<Piece>, source: OverlayFile) -> u64 {
+    fn walk(
+        file: &std::fs::File, len: u64, original_size: u64, pieces: &mut Vec<Piece>, source: OverlayFile,
+        mut partial: Option<&mut Vec<Piece>>,
+    ) -> u64 {
         let mut at = MORE_HEAD;
         let mut rec = [0u8; MORE_RECORD];
         while at + MORE_RECORD as u64 <= len && Source::read_at(file, at, &mut rec).is_ok() {
@@ -746,10 +749,18 @@ impl More {
             if &rec[..4] != b"MORE" || u32_at(&rec, 20) != crc32(&rec[..20]) || at + MORE_RECORD as u64 + n as u64 > len {
                 break; // a torn or foreign tail: not a record
             }
-            // (pieces never overlap when they are written; one that overlaps what is here already is not taken)
-            if n != 0 && offset.checked_add(n as u64).is_some_and(|e| e <= original_size) && uncovered(pieces, offset, offset + n as u64) == [(offset, offset + n as u64)] {
-                let k = pieces.partition_point(|p| p.offset < offset);
-                pieces.insert(k, Piece { offset, len: n, at: at + MORE_RECORD as u64, crc: u32_at(&rec, 16), checked: false, source });
+            if n != 0 && offset.checked_add(n as u64).is_some_and(|e| e <= original_size) {
+                let piece = Piece { offset, len: n, at: at + MORE_RECORD as u64, crc: u32_at(&rec, 16), checked: false, source };
+                let end = offset + n as u64;
+                let gaps = uncovered(pieces, offset, end);
+                if gaps == [(offset, end)] {
+                    let k = pieces.partition_point(|p| p.offset < offset);
+                    pieces.insert(k, piece);
+                } else if !gaps.is_empty() && u64::from(n) <= MISS_STEP && let Some(later) = partial.as_deref_mut() {
+                    // Do not displace an accepted record. Revisit only partial local fetches
+                    // after all three files have had their usual priority.
+                    later.push(piece);
+                }
             }
             at += MORE_RECORD as u64 + n as u64;
         }
@@ -775,7 +786,7 @@ impl More {
             return None;
         }
         let before = pieces.len();
-        let end = Self::walk(&file, len, original_size, pieces, source);
+        let end = Self::walk(&file, len, original_size, pieces, source, None);
         if end < len {
             tracing::warn!(overlay = %path.display(), left = len - end, "gpk: ignoring incomplete supplement tail");
         }
@@ -793,13 +804,61 @@ impl More {
         }
         st.loaded = true;
         st.added = Self::supplement(&self.add_path, original_size, &mut st.pieces, OverlayFile::Add);
-        self.load_more(st, original_size);
+        let mut partial = Vec::new();
+        self.load_more(st, original_size, self.local_only.then_some(&mut partial));
         if self.local_only {
             st.extra = Self::supplement(&self.path.with_extension("extra"), original_size, &mut st.pieces, OverlayFile::Extra);
+            for piece in partial {
+                Self::recover_edges(st, piece);
+            }
         }
     }
 
-    fn load_more(&self, st: &mut MoreState, original_size: u64) {
+    /// An offline fetch can straddle an original range supplied later in .add. Preserve the
+    /// entire active index, including .extra. Use only uncovered portions of a normal-sized
+    /// fetch whose checksum and every byte shared with checked .add records agree. Rejection
+    /// leaves the existing readers and their validation state untouched.
+    fn recover_edges(st: &mut MoreState, piece: Piece) {
+        let (Some(more), Some(added)) = (&st.file, &st.added) else { return };
+        let (start, end) = (piece.offset, piece.offset + u64::from(piece.len));
+        let gaps = uncovered(&st.pieces, start, end);
+        if gaps.is_empty() || gaps == [(start, end)] { return; }
+        let first = st.pieces.partition_point(|p| p.offset + u64::from(p.len) <= start);
+        let overlapping = &st.pieces[first..];
+        let overlaps = &overlapping[..overlapping.partition_point(|p| p.offset < end)];
+        if overlaps.iter().any(|p| p.source != OverlayFile::Add || u64::from(p.len) > MISS_STEP) {
+            return;
+        }
+        let mut fetched = vec![0; piece.len as usize];
+        if Source::read_at(&**more, piece.at, &mut fetched).is_err() || crc32(&fetched) != piece.crc {
+            return;
+        }
+        let mut existing = Vec::new();
+        for p in overlaps {
+            existing.resize(p.len as usize, 0);
+            if Source::read_at(&**added, p.at, &mut existing).is_err() || crc32(&existing) != p.crc {
+                return;
+            }
+            let lo = start.max(p.offset);
+            let hi = end.min(p.offset + u64::from(p.len));
+            if existing[(lo - p.offset) as usize..(hi - p.offset) as usize]
+                != fetched[(lo - start) as usize..(hi - start) as usize]
+            {
+                return;
+            }
+        }
+        for (lo, hi) in gaps {
+            let k = st.pieces.partition_point(|p| p.offset < lo);
+            let part = &fetched[(lo - start) as usize..(hi - start) as usize];
+            // Retain a checksum for the fragment so its first use also validates the disk read.
+            st.pieces.insert(k, Piece {
+                offset: lo, len: part.len() as u32, at: piece.at + (lo - start),
+                crc: crc32(part), checked: false, source: OverlayFile::More,
+            });
+        }
+    }
+
+    fn load_more(&self, st: &mut MoreState, original_size: u64, partial: Option<&mut Vec<Piece>>) {
         let mut head = [0u8; MORE_HEAD as usize];
         let file = match std::fs::OpenOptions::new().read(true).write(!self.local_only).create(!self.local_only).truncate(false).open(&self.path) {
             Ok(f) => f,
@@ -832,7 +891,7 @@ impl More {
             }
         } else {
             let before = st.pieces.len();
-            let at = Self::walk(&file, len, original_size, &mut st.pieces, OverlayFile::More);
+            let at = Self::walk(&file, len, original_size, &mut st.pieces, OverlayFile::More, partial);
             st.end = at;
             if at < len && self.local_only {
                 tracing::warn!(overlay = %self.path.display(), skipped = len - at, "gpk: ignoring torn tail offline");
@@ -2505,6 +2564,93 @@ mod tests {
         assert!(matches!(open(true).read_plain(20_200, &mut [0; 1]), Err(Error::Absent { .. })));
         reads_right(&open(true), 20_000, 200);
         assert_eq!(std::fs::read(&extra).unwrap(), third);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_fetch_edges_require_checksum_and_agreement_with_every_earlier_piece() {
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("edges");
+        let more = dir.join("local.gpk.more");
+        let add = more.with_extension("add");
+        let data = |a, n| (a..a + n).map(byte_at).collect::<Vec<_>>();
+        let open = |local| {
+            let mut p = Pack::open(sparse()).unwrap().keep_misses("edges", more.clone());
+            p.more.as_mut().unwrap().local_only = local;
+            p
+        };
+        let base = 20_000;
+        let fetched = overlay_of(167_000, &[(base, data(base, 4096))]);
+        let earlier = overlay_of(167_000, &[
+            (base + 200, data(base + 200, 500)), (base + 3000, data(base + 3000, 1100)),
+        ]);
+        std::fs::write(&more, &fetched).unwrap();
+        std::fs::write(&add, &earlier).unwrap();
+        reads_right(&open(true), base, 4100);
+        assert_eq!(std::fs::read(&more).unwrap(), fetched);
+        assert_eq!(std::fs::read(&add).unwrap(), earlier);
+        let online = open(false);
+        let overlay = online.more.as_ref().unwrap();
+        let mut st = overlay.state.lock().unwrap();
+        overlay.load(&mut st, 167_000);
+        assert!(st.pieces.iter().all(|p| p.source == OverlayFile::Add));
+        drop(st);
+        drop(online);
+
+        let rejected = || {
+            let p = open(true);
+            assert!(matches!(p.read_plain(base, &mut [0; 10]), Err(Error::Absent { .. })));
+            assert!(matches!(p.read_plain(base + 1000, &mut [0; 10]), Err(Error::Absent { .. })));
+            reads_right(&p, base + 200, 500);
+        };
+        let mut different = data(base, 4096);
+        different[3017] ^= 1;
+        std::fs::write(&more, overlay_of(167_000, &[(base, different)])).unwrap();
+        rejected(); // the second overlap disagrees despite valid checksums
+        let mut bad_fetch = fetched.clone();
+        *bad_fetch.last_mut().unwrap() ^= 1;
+        std::fs::write(&more, bad_fetch).unwrap();
+        rejected();
+        let mut bad_add = earlier.clone();
+        *bad_add.last_mut().unwrap() ^= 1;
+        std::fs::write(&more, &fetched).unwrap();
+        std::fs::write(&add, bad_add).unwrap();
+        rejected(); // damaged outside the shared interval
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_edges_do_not_displace_a_supplement_and_recheck_on_first_read() {
+        let _one = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("edges-priority");
+        let path = dir.join("local.gpk.more");
+        let extra = path.with_extension("extra");
+        let open = || {
+            let mut p = Pack::open(sparse()).unwrap().keep_misses("edges", path.clone());
+            p.more.as_mut().unwrap().local_only = true;
+            p
+        };
+        let fetch = overlay_of(167_000, &[(20_000, (20_000..28_192).map(byte_at).collect())]);
+        let add = overlay_of(167_000, &[(22_000, (22_000..25_000).map(byte_at).collect())]);
+        std::fs::write(&path, &fetch).unwrap();
+        std::fs::write(path.with_extension("add"), &add).unwrap();
+        let p = open();
+        reads_right(&p, 20_000, 5000);
+        let mut changed = fetch.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        assert!(matches!(p.read_plain(25_000, &mut [0; 1]), Err(Error::Absent { .. })));
+        drop(p);
+        std::fs::write(&path, &fetch).unwrap();
+        let third = overlay_of(167_000, &[(25_000, vec![23; 3192])]);
+        std::fs::write(&extra, &third).unwrap();
+        let p = open();
+        let mut data = [0; 4];
+        assert!(p.read_plain(25_000, &mut data).unwrap());
+        assert_eq!(data, [23; 4]);
+        assert!(matches!(p.read_plain(20_000, &mut data), Err(Error::Absent { .. })));
+        assert_eq!(std::fs::read(&extra).unwrap(), third);
+        drop(p);
         let _ = std::fs::remove_dir_all(dir);
     }
 
