@@ -35,6 +35,10 @@ pub struct Metal {
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
     /// by their DXIL and layout.
     compiling: Compiling<(u64, Result<ComputeState, String>)>,
+    /// Only initialized when the background compute worker uses this device.
+    warm_compute: std::cell::OnceCell<std::sync::Arc<WarmStates>>,
+    warm_last: std::cell::Cell<crate::ready_compute::Counts>,
+    warm_used: std::cell::Cell<usize>,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
     pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
@@ -682,6 +686,9 @@ impl Metal {
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
+            warm_compute: Default::default(),
+            warm_last: Default::default(),
+            warm_used: Default::default(),
             compiling_render: Default::default(),
             trace_fails: {
                 since_start();
@@ -1272,16 +1279,45 @@ impl Compiler {
     }
 }
 
-/// Makes compute pipelines from any thread, into the pipeline archive, as a dispatch would
-/// ([`Compiler::compute`]): a later dispatch of the same pipeline then finds it there instead of
-/// compiling it. Not through the `pipeline-compile` threads: a lookup that finds a compile started
-/// by someone else does not wait for it, and a dispatch held for its pipeline would be dropped.
-pub struct ComputeWarmer(Compiler);
+// Same transfer as the result channel in within_until. Only owned, finished
+// Metal pipeline states cross threads. The compiler and device stay paired.
+type WarmStates = crate::ready_compute::Ready<crate::archive::Sendable<ComputeState>>;
+
+/// A separate worker fills the binary archive. The first dispatch may also
+/// take its finished pipeline directly. Never register pending warm-up work
+/// with the foreground compiler or keep the host alive from this worker.
+pub struct ComputeWarmer(Compiler, std::sync::Weak<WarmStates>);
 
 impl Metal {
     /// A [`ComputeWarmer`] for this device, its converter and pipeline archive.
     pub fn compute_warmer(&self) -> Result<ComputeWarmer, String> {
-        Ok(ComputeWarmer(self.compiler()?))
+        let compiler = self.compiler()?;
+        let ready = self.warm_compute.get_or_init(|| std::sync::Arc::new(WarmStates::new()));
+        Ok(ComputeWarmer(compiler, std::sync::Arc::downgrade(ready)))
+    }
+
+    /// Release even when no new shader is being bound. Never run driver
+    /// destructors on the thread delivering an OS memory warning.
+    pub(crate) fn relieve_warm_compute(&self, wired_over: bool) {
+        if let Some(ready) = self.warm_compute.get()
+            && !ready.stopped()
+            && (wired_over || crate::pressure::relief_asked_so_far() != 0)
+        {
+            ready.stop();
+        }
+    }
+
+    /// Called alongside the periodic native draw totals, outside timing loops.
+    pub fn report_warm_compute(&self) {
+        let Some(ready) = self.warm_compute.get() else { return };
+        let c = ready.counts();
+        if self.warm_last.replace(c) != c {
+            tracing::info!(
+                requested = c.requested, admitted = c.admitted, waiting = c.waiting,
+                taken = c.taken, used = self.warm_used.get(), released = c.released,
+                late = c.late, full = c.full, stopped = c.stopped, "metal: warm compute reuse"
+            );
+        }
     }
 
     /// The compute pipeline of `dxil`, converted and compiled on a `pipeline-compile` thread if
@@ -1296,6 +1332,22 @@ impl Metal {
     ) -> Result<Option<Pipeline>, String> {
         let deadline = crate::archive::compile_deadline(wait.max(longest));
         let key = compile_key(dxil, layout);
+        if let Some(ready) = self.warm_compute.get()
+            && !ready.stopped()
+        {
+            self.relieve_warm_compute(crate::pool_relief::wired_excess().is_some());
+            let pending = self.compiling.borrow().contains_key(&key);
+            if let Some(state) = ready.take(key, pending) {
+                // A compiler crash may have been recorded since warm-up.
+                let crash = crash_key(dxil, self.msc()?.target_key());
+                if crate::disk::crashed(crash.as_bytes()) {
+                    return Err("Metal's compiler crashed on it on an earlier run".into());
+                }
+                let pipeline = Pipeline(state.0, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked));
+                self.warm_used.set(self.warm_used.get() + 1);
+                return Ok(Some(pipeline));
+            }
+        }
         // Each job answers with the count of library arrivals as it was when its last try began,
         // having waited up to `fetch_wait` on its thread for a library on its way from the PC.
         let start = || {
@@ -1326,7 +1378,21 @@ impl ComputeWarmer {
     /// Makes the compute pipeline of `dxil` with `layout`, from the archive or compiled (then
     /// added to it), within the plain compile deadline.
     pub fn warm(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<(), String> {
-        self.0.compute(dxil, layout, crate::archive::compile_deadline(std::time::Duration::ZERO)).map(drop)
+        // The worker is long lived. Drain temporary Metal and Foundation
+        // objects on every iteration. Only the retained state can escape.
+        objc2::rc::autoreleasepool(|_| {
+            let state = self.0.compute(dxil, layout, crate::archive::compile_deadline(std::time::Duration::ZERO))?;
+            if let Some(ready) = self.1.upgrade()
+                && !ready.stopped()
+            {
+                if crate::pressure::relief_asked_so_far() != 0 || crate::pool_relief::wired_excess().is_some() {
+                    ready.stop();
+                } else {
+                    ready.offer(compile_key(dxil, layout), crate::archive::Sendable(state));
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1625,6 +1691,11 @@ impl ComputeBackend for Metal {
                 }
             }
         };
+        // Release unused compute states before taking the residency locks.
+        let wired_over = self.pool_relief && crate::pool_relief::wired_excess().is_some();
+        if wired_over {
+            self.relieve_warm_compute(true);
+        }
         let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
             return Err("GPU residency has stopped".into());
         };
@@ -1634,7 +1705,6 @@ impl ComputeBackend for Metal {
         let mut members = self.pool_relief.then(|| crate::pool_relief::MEMBERS.lock().unwrap_or_else(|e| e.into_inner()));
         let submission = members.as_mut().map(|m| {
             let n = m.begin(crate::gfx::work_mark());
-            let wired_over = crate::pool_relief::wired_excess().is_some();
             let due = m.due_window(crate::pressure::relief_asked_so_far(), crate::pressure::gpu_failures_so_far(), wired_over, std::time::Instant::now());
             if let Some(window) = due {
                 let (mut left, mut bytes) = (0usize, 0u64);

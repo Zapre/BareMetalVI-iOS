@@ -60,7 +60,7 @@ pub(crate) fn gpu_out_of_memory() {
 }
 
 /// The host runs low on memory before the system has warned (`hle`'s relief at its threshold).
-/// Only the pool set's relief reads it ([`relief_asked_so_far`], `pool_relief`): texture copies
+/// Pool set relief and unused warm compute states observe it. Texture copies
 /// stay until a real warning. Safe on any thread.
 pub fn running_low() {
     TOTAL.fetch_add(1, Relaxed);

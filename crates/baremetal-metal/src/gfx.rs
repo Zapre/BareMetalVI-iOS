@@ -2986,6 +2986,7 @@ impl GraphicsBackend for Metal {
         }
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
+        self.relieve_warm_compute(false);
         // What the host's mirrors share with this submission, taken before any pass is encoded.
         let prepare::Prepared { guest } = self.prepare_submission(work);
         if self.trace_fails {
