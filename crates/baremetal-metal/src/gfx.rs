@@ -424,7 +424,7 @@ impl Heap {
     /// For each of allocations `ids`, whether an entry below `below` names it, in one look.
     fn named_below(&self, ids: &[usize], below: usize) -> Vec<bool> {
         if let Some(dense) = &self.dense {
-            return dense.borrow().named_below(ids, below);
+            return dense.borrow_mut().named_below(ids, below);
         }
         let mut seen = std::collections::HashSet::new();
         self.each_entry(|index, id| if index < below { seen.insert(id); });

@@ -172,6 +172,11 @@ pub(crate) struct Change {
 pub(crate) struct Dense<R, V> {
     pages: Vec<Option<Box<[Slot<V>]>>>,
     len: usize,
+    /// For each allocation id, how many of its slots lie at or above
+    /// the title boundary. Empty until the first partial query. Keeping
+    /// this separate avoids touching the counts on ordinary title writes.
+    boundary: usize,
+    suffix: Vec<usize>,
     /// Slot 0 is never used: id 0 means "names nothing".
     allocations: Vec<Option<Allocation<R>>>,
     free: Vec<u32>,
@@ -203,6 +208,8 @@ impl<R, V> Dense<R, V> {
         Self {
             pages: std::iter::repeat_with(|| None).take(len.div_ceil(PAGE)).collect(),
             len,
+            boundary: len,
+            suffix: Vec::new(),
             allocations: vec![None],
             free: Vec::new(),
             ids: HashMap::default(),
@@ -269,42 +276,59 @@ impl<R, V> Dense<R, V> {
         found
     }
 
-    /// For each of allocations `keys`, whether an entry below `below` names it: one look at the
-    /// slots for all of them, where asking [`Self::entries_of`] key by key looks at every slot once
-    /// per key (a release round of the phone asked for 600 to 1,000 buffers over 824,000 entries).
-    pub fn named_below(&self, keys: &[usize], below: usize) -> Vec<bool> {
-        let mut named = vec![false; keys.len()];
-        // Allocation id to the keys that ask for it; an id no entry names is not looked for.
-        let mut asked: HashMap<u32, Vec<usize>> = HashMap::default();
-        for (k, key) in keys.iter().enumerate() {
-            if let Some(&id) = self.ids.get(key)
-                && self.allocations[id as usize].as_ref().is_some_and(|a| a.count != 0)
-            {
-                asked.entry(id).or_default().push(k);
+    /// Which allocations an entry in [0, below) names. The title heap ends
+    /// at a stable boundary before the host-only view pairs. Repeated release
+    /// checks at that boundary need only one count per allocation.
+    pub fn named_below(&mut self, keys: &[usize], below: usize) -> Vec<bool> {
+        if below == 0 || self.entries == 0 || keys.is_empty() {
+            return vec![false; keys.len()];
+        }
+        let all = below >= self.len;
+        if !all && below != self.boundary {
+            // A retirement batch may consist entirely of already released
+            // buffers. It cannot require any live entry to be examined.
+            if !keys.iter().any(|key| self.ids.get(key).is_some_and(|&id| {
+                self.allocations[id as usize].as_ref().is_some_and(|a| a.count != 0)
+            })) {
+                return vec![false; keys.len()];
             }
+            self.count_suffix(below);
         }
-        if asked.is_empty() {
-            return named;
-        }
-        let mut wanted = vec![false; self.allocations.len()];
-        asked.keys().for_each(|&id| wanted[id as usize] = true);
-        let mut left = asked.len();
-        let end = below.min(self.len);
-        'pages: for (p, slots) in self.pages.iter().enumerate().take(end.div_ceil(PAGE)) {
-            let Some(slots) = slots else { continue };
-            for slot in slots.iter().take(end - p * PAGE) {
-                let id = slot.allocation as usize;
-                if wanted[id] {
-                    wanted[id] = false;
-                    asked[&(id as u32)].iter().for_each(|&k| named[k] = true);
-                    left -= 1;
-                    if left == 0 {
-                        break 'pages;
-                    }
+        keys.iter().map(|key| {
+            self.ids.get(key).is_some_and(|&id| {
+                let total = self.allocations[id as usize].as_ref().expect("held allocation").count;
+                total > if all { 0 } else { self.suffix[id as usize] }
+            })
+        }).collect()
+    }
+
+    /// Move the split from the nearest known count: the current boundary,
+    /// the empty prefix, or the full heap. Usually only the suffix that
+    /// holds the host's view pairs needs to be walked, once per heap.
+    fn count_suffix(&mut self, below: usize) {
+        self.suffix.resize(self.allocations.len(), 0);
+        let mut from = self.boundary;
+        if from.abs_diff(below) > below.min(self.len - below) {
+            from = if below < self.len - below { 0 } else { self.len };
+            if from == self.len {
+                self.suffix.fill(0);
+            } else {
+                for (n, a) in self.suffix.iter_mut().zip(&self.allocations) {
+                    *n = a.as_ref().map_or(0, |a| a.count);
                 }
             }
         }
-        named
+        let (lo, hi) = (from.min(below), from.max(below));
+        for p in lo / PAGE..hi.div_ceil(PAGE) {
+            let Some(page) = &self.pages[p] else { continue };
+            let base = p * PAGE;
+            for slot in &page[lo.saturating_sub(base)..page.len().min(hi - base)] {
+                if slot.allocation == 0 { continue; }
+                let n = &mut self.suffix[slot.allocation as usize];
+                if from > below { *n += 1; } else { *n -= 1; }
+            }
+        }
+        self.boundary = below;
     }
 
     /// The allocations entries name, with how many name each.
@@ -353,6 +377,7 @@ impl<R, V> Dense<R, V> {
                     None => {
                         let id = u32::try_from(self.allocations.len()).expect("allocation slab fits u32");
                         self.allocations.push(a);
+                        if !self.suffix.is_empty() { self.suffix.push(0); }
                         id
                     }
                 };
@@ -405,6 +430,10 @@ impl<R, V> Dense<R, V> {
                     change.retired = true;
                 }
             }
+            if index >= self.boundary {
+                if new_id != 0 { self.suffix[new_id as usize] += 1; }
+                if old_id != 0 { self.suffix[old_id as usize] -= 1; }
+            }
             self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
         }
         let slot = &mut self.pages[index / PAGE].as_mut().expect("made")[index % PAGE];
@@ -426,6 +455,7 @@ impl<R, V> Dense<R, V> {
     fn release(&mut self, id: u32) -> R {
         let a = self.allocations[id as usize].take().expect("a retired allocation");
         assert!(a.count == 0 && !a.committed, "only an allocation Metal no longer holds is released");
+        debug_assert!(self.suffix.is_empty() || self.suffix[id as usize] == 0);
         self.ids.remove(&a.key);
         self.free.push(id);
         self.retired -= 1;
@@ -925,6 +955,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn named_below_follows_writes_across_the_pair_boundary_and_slab_reuse() {
+        for keep in [false, true] {
+            let mut dense = Dense::<usize, usize>::new(3 * PAGE + 5, keep);
+            let split = 2 * PAGE + 3;
+            let keys = [9, 9, 10, 11, 12, 13];
+            let check = |d: &mut Dense<usize, usize>, limit: usize| {
+                let expected: Vec<_> = keys.iter().map(|&key| {
+                    d.entries_of(&[key]).iter().any(|&i| i < limit)
+                }).collect();
+                assert_eq!(d.named_below(&keys, limit), expected);
+            };
+            for i in [0, split - 1, split, split + 1, 3 * PAGE + 4] {
+                dense.set(i, Some(9), || 9, Some(i));
+            }
+            check(&mut dense, split);
+            for i in [split - 1, 0, split, split + 1, 3 * PAGE + 4] {
+                dense.set(i, None, || unreachable!(), None);
+                check(&mut dense, split);
+            }
+            if keep { dense.finish_commit(); }
+            dense.set(split, Some(10), || 10, None);
+            dense.set(split - 1, Some(11), || 11, None);
+            for limit in [split, usize::MAX, split, 0, 1, PAGE, PAGE + 1, split, split + 1] {
+                check(&mut dense, limit);
+            }
+            let mut seed = 53u32;
+            for n in 0..10_000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let index = seed as usize % dense.len;
+                let key = 9 + (seed >> 25) as usize % 5;
+                let owner = (n % 6 != 0).then_some(key);
+                dense.set(index, owner, || key, (n % 3 == 0).then_some(index));
+                if n % 57 == 0 { check(&mut dense, split); }
+                if n % 317 == 0 { check(&mut dense, index); }
+                if keep && n % 263 == 0 { dense.finish_commit(); }
+            }
+            check(&mut dense, split);
+        }
+    }
+
     /// The phone's release round, timed: about 800 buffers asked for over 824,000 entries naming
     /// 34,000 allocations, key by key as the round asked, then in one look. Run with
     /// `cargo test --release -p baremetal-metal --lib named_below_timing -- --ignored --nocapture`.
@@ -932,7 +1003,7 @@ mod tests {
     #[ignore = "a timing, not a check"]
     fn named_below_timing() {
         let (entries, allocations) = (824_000, 34_000);
-        let dense = heap(entries, allocations, 9);
+        let mut dense = heap(entries, allocations, 9);
         let keys: Vec<usize> = (0..800).map(|k| 1 + (k * 41) % allocations).collect();
         let started = std::time::Instant::now();
         let one_by_one: Vec<bool> = keys.iter().map(|&k| dense.entries_of(&[k]).iter().any(|&i| i < entries)).collect();
