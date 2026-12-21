@@ -3489,7 +3489,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
-        if self.mirror_current(&heap, index, record, memory, epoch) {
+        // Ordered descriptor writes already checked the live record and the guest
+        // claim. Reuse a sampled image only in this exact slot, with its ticket
+        // still live and all mapping, resource and side table checks intact.
+        let current = if expected.is_some() {
+            let stamps = heap.mirrored.borrow();
+            stamps.get(&index).is_some_and(|stamp| {
+                let valid = stamp.record == record
+                    && self.slot_current(&heap, index, stamp, memory, epoch, || {
+                        crate::descriptor::view_records().get(record).is_ok()
+                    });
+                #[cfg(target_vendor = "apple")]
+                if self.trace_mirrors && valid && stamp.memory != memory
+                    && matches!(stamp.follows, buffer_epoch::Follows::Sampled { .. })
+                {
+                    frame_time::count(Metric::SampledWriteReused, 1);
+                }
+                valid
+            })
+        } else {
+            self.mirror_current(&heap, index, record, memory, epoch)
+        };
+        if current {
             #[cfg(target_vendor = "apple")]
             if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
             return Ok(true);

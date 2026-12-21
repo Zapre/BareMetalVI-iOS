@@ -220,6 +220,7 @@ metrics! {
     CacheEvictions => ("cache_evictions", Count),
     MirrorCached => ("mirror_cached", Count),
     MirrorSame => ("mirror_same", Count),
+    SampledWriteReused => ("sampled_write_reused", Count),
     StampRevalidated => ("stamp_revalidated", Count),
     MirrorBuffer => ("mirror_buffer", Count),
     MirrorTyped => ("mirror_typed", Count),

@@ -686,6 +686,76 @@ mod tests {
         }
     }
 
+    fn write_images(h: &NativeHost<Recording>, heap: &NativeHeap<Recording>, ordered: bool) -> u64 {
+        let before = h.backend.writes.get();
+        for i in 0..heap.count {
+            let at = heap.start + i as u64 * 32;
+            let wanted = record_at(at);
+            assert!(h.mirror_expected(at, ordered.then_some(wanted)).unwrap());
+        }
+        h.backend.writes.get() - before
+    }
+
+    #[test]
+    fn ordered_writes_reuse_only_live_unchanged_sampled_images() {
+        let (h, heap, mut records, pool) = sampled(Mode::Ranges, 4, true);
+        assert_eq!(write_images(&h, &heap, true), 4);
+        h.memory.unmapped(POOL_AT as usize + pool.len, 1);
+        assert_eq!(write_images(&h, &heap, true), 0);
+        h.memory.unmapped(POOL_AT as usize + 65535, 2);
+        assert_eq!(write_images(&h, &heap, true), 2);
+        h.memory.unmapped(1, 1);
+        assert_eq!(write_images(&h, &heap, false), 4, "ordinary mirrors remain conservative");
+        let before = record_at(heap.start);
+        records.copy_within(8..16, 0);
+        assert!(!h.mirror_expected(heap.start, Some(before)).unwrap(), "superseded write");
+        h.memory.unmapped(1, 1);
+        assert_eq!(write_images(&h, &heap, true), 1);
+        assert_eq!(heap.heap.borrow()[&0], (201, u32::MAX));
+        let _addresses = h.view_addresses(&heap).unwrap();
+        h.memory.unmapped(1, 1);
+        assert_eq!(write_images(&h, &heap, true), 4, "new side table");
+        h.register_texture(0x41000 + 128, &Rc::new(701));
+        h.memory.unmapped(1, 1);
+        assert_eq!(write_images(&h, &heap, true), 2, "replacement in two slots");
+        assert_eq!(heap.heap.borrow()[&0], (701, u32::MAX));
+        assert_eq!(heap.heap.borrow()[&1], (701, u32::MAX));
+        for _ in 0..17_000 { h.memory.unmapped(1, 1); }
+        assert_eq!(write_images(&h, &heap, true), 4, "expired change history");
+    }
+
+    #[test]
+    #[ignore = "isolated ordered write CPU comparison"]
+    fn ordered_image_write_benchmark() {
+        const N: usize = 4096;
+        for edits in [0, 1, 128, N] {
+            let cases = [false, true].map(|_| {
+                let setup = sampled(Mode::Ranges, N, true);
+                assert_eq!(write_images(&setup.0, &setup.1, true), N as u64);
+                setup
+            });
+            let mut ns = [Vec::new(), Vec::new()];
+            for round in 0..22 {
+                for c in [round % 2, 1 - round % 2] {
+                    let (h, heap, _, pool) = &cases[c];
+                    for i in 0..edits {
+                        let off = ((i * 193 + 17 * round) % N) << 16;
+                        h.memory.mapped(POOL_AT as usize + off, 65536, pool, off);
+                    }
+                    let start = std::time::Instant::now();
+                    let count = write_images(h, heap, c != 0);
+                    let elapsed = start.elapsed().as_nanos();
+                    if round > 0 { ns[c].push(elapsed); }
+                    assert_eq!(count, if edits == 0 { 0 } else if c == 0 { N as u64 } else { edits as u64 });
+                    let actual = heap.heap.borrow();
+                    for i in 0..N { assert_eq!(actual[&i], (200 + i, u32::MAX)); }
+                }
+            }
+            for v in &mut ns { v.sort_unstable(); }
+            println!("writes={N} edits={edits} conservative_ns={} ordered_ns={}", ns[0][10], ns[1][10]);
+        }
+    }
+
     fn sampled(mode: Mode, n: usize, tracked: bool) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>, Vec<u32>, PoolInfo) {
         let mut h = NativeHost::new(Recording::default());
         h.buffer_follow = mode;
