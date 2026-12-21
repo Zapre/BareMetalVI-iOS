@@ -1286,17 +1286,10 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
         let decoding = totals_clock();
         // A packed stream: the pack holds its decoded bytes (zlib requests), or rebuilds them (a texture level the
         // pack dropped, whatever the request's codec). Other requests read their source through `read_into`.
-        let stored = file.pack.as_ref().and_then(|pack| match pack.entry_at(request.offset)?.1.codec {
-            super::gpk::DROPPED => Some(pack.decoded_view(request.offset)),
-            super::gpk::XZ | super::gpk::BLOCK if bc == 0 => Some(pack.decoded_view(request.offset)),
-            _ => None,
-        });
-        if let Some(decoded) = stored {
-            let bytes = match decoded {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => return Err(fail(INVALID_DATA, "pack: no stream at the request's offset")),
-                Err(error) => return Err(fail(INVALID_DATA, &error.to_string())),
-            };
+        if let Some(pack) = &file.pack
+            && let Some(bytes) = pack.request_view(request.offset, request.source_size, size, bc == 0)
+                .map_err(|error| fail(INVALID_DATA, &error.to_string()))?
+        {
             into_destination(request, size, |out| {
                 let n = bytes.len().min(out.len());
                 out[..n].copy_from_slice(&bytes[..n]);
@@ -1921,6 +1914,124 @@ mod tests {
         request.offset = 0;
         execute(&request, Some(&mut buffer)).unwrap();
         assert_eq!(out, plain);
+    }
+
+    /// One synthetic GPK2 row. Both the standalone stream and the one-entry block
+    /// contain the XZ encoding of 64 copies of 'A' (LZMA2, CHECK_NONE).
+    fn packed_zlib_file(codec: u8, original: &[u8], can_rebuild: bool) -> Instance<File> {
+        use super::super::gpk;
+        let xz: &[u8] = &[
+            253, 55, 122, 88, 90, 0, 0, 0, 255, 18, 217, 65, 2, 0, 33, 1, 22, 0, 0, 0, 116, 47,
+            229, 163, 224, 0, 63, 0, 6, 93, 0, 32, 238, 86, 0, 0, 0, 0, 0, 0, 0, 1, 26, 64, 96, 14,
+            119, 230, 6, 114, 158, 122, 1, 0, 0, 0, 0, 0, 89, 90,
+        ];
+        let block = codec == gpk::BLOCK;
+        let table = 48 + xz.len();
+        let mut data = vec![0u8; table + 32];
+        data[..4].copy_from_slice(b"GPK2");
+        data[4] = 2;
+        data[8..16].copy_from_slice(&(original.len() as u64).to_le_bytes());
+        data[16] = 1;
+        data[20] = u8::from(block);
+        data[24..32].copy_from_slice(&(table as u64).to_le_bytes());
+        data[32..40].copy_from_slice(&((table + 32) as u64).to_le_bytes());
+        data[48..table].copy_from_slice(xz);
+        data[table + 8..table + 12].copy_from_slice(&(original.len() as u32).to_le_bytes());
+        data[table + 12] = 64;
+        data[table + 28] = codec;
+        if block {
+            data.extend(48u64.to_le_bytes());
+            data.extend((xz.len() as u32).to_le_bytes());
+            data.extend(64u32.to_le_bytes());
+        } else {
+            data[table + 16] = 48;
+            data[table + 24] = xz.len() as u8;
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &data).unwrap();
+        let mut pack = gpk::Pack::open(file.try_clone().unwrap()).unwrap();
+        if can_rebuild {
+            let source = original.to_vec();
+            pack.set_deflater(move |_| Some(source.clone()));
+        }
+        Instance {
+            base: Object::new("dstorage file", &FILE_VTABLE),
+            refs: AtomicU32::new(1),
+            state: File {
+                file,
+                pack: Some(std::sync::Arc::new(pack)),
+                path: "synthetic".into(),
+                #[cfg(target_vendor = "apple")]
+                cache: None,
+            },
+        }
+    }
+
+    #[test]
+    fn packed_zlib_requires_room_for_the_whole_stream() {
+        use super::super::gpk;
+        let source = miniz_oxide::deflate::compress_to_vec_zlib(&[b'A'; 64], 6);
+        for codec in [gpk::XZ, gpk::BLOCK] {
+            let file = packed_zlib_file(codec, &source, false);
+            let src = std::ptr::from_ref(&file).cast();
+            for size in [0, 63, 64, 77] {
+                let mut out = [0x5a; 77];
+                let req = request(ZLIB, out.as_mut_ptr().cast(), size, src, 0, source.len());
+                let result = execute(&req, None);
+                let mut expected = [0x5a; 77];
+                let ordinary = inflate(&source, &mut expected[..size]).map(drop);
+                assert_eq!(result, ordinary);
+                if size < 64 {
+                    assert_eq!(result, Err(INVALID_DATA));
+                    assert_eq!(out, [0x5a; 77]);
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(out, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_zlib_source_mismatch_reads_the_requested_original_span() {
+        use super::super::gpk;
+        let mut source = miniz_oxide::deflate::compress_to_vec_zlib(&[b'A'; 64], 6);
+        let complete = source.len();
+        source.push(0); // one byte of padding beyond the actual zlib stream
+        for codec in [gpk::XZ, gpk::BLOCK] {
+            let file = packed_zlib_file(codec, &source, true);
+            let src = std::ptr::from_ref(&file).cast();
+            let mut buffer = Vec::new();
+            for n in [complete / 2, complete] {
+                let mut out = [0x5a; 64];
+                let req = request(ZLIB, out.as_mut_ptr().cast(), out.len(), src, 0, n);
+                let result = execute(&req, Some(&mut buffer));
+                assert_eq!(result, inflate(&source[..n], &mut [0; 64]).map(drop));
+                assert_eq!(buffer.get(..n), Some(&source[..n]));
+                if n == complete {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(out, [b'A'; 64]);
+                } else {
+                    assert_eq!(result, Err(INVALID_DATA));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_zlib_does_not_substitute_decoded_data_for_missing_originals() {
+        use super::super::gpk;
+        let source = miniz_oxide::deflate::compress_to_vec_zlib(&[b'A'; 64], 6);
+        for codec in [gpk::XZ, gpk::BLOCK] {
+            let file = packed_zlib_file(codec, &source, false);
+            let src = std::ptr::from_ref(&file).cast();
+            for n in [source.len() - 1, source.len() + 1] {
+                let mut out = [0x5a; 64];
+                let req = request(ZLIB, out.as_mut_ptr().cast(), out.len(), src, 0, n);
+                assert!(execute(&req, None).is_err());
+                assert_eq!(out, [0x5a; 64]);
+            }
+        }
     }
 
     #[test]

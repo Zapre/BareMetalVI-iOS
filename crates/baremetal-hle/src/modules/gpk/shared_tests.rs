@@ -62,6 +62,24 @@ fn pack(fail: bool) -> Pack<Delay> {
 }
 
 #[test]
+fn packed_zlib_matches_complete_requests_without_short_success() {
+    let p = pack(false);
+    p.src.paused.store(false, SeqCst);
+    for (offset, len) in [(0, 128), (256, 256)] {
+        let mut out = [0x55; 300];
+        let size = len as u32;
+        assert!(p.request_view(offset, size, len, false).unwrap().is_none());
+        assert!(p.request_view(offset, size - 1, len, true).unwrap().is_none());
+        assert!(p.request_view(offset, size + 1, len, true).unwrap().is_none());
+        assert!(p.zlib_request(offset, size, &mut out[..len - 1]).is_err());
+        assert_eq!(out, [0x55; 300]);
+        assert_eq!(p.zlib_request(offset, size, &mut out).unwrap(), len);
+        assert_eq!(out[..len], b"abcdefgh".repeat(len / 8));
+        assert!(out[len..].iter().all(|&b| b == 0x55));
+    }
+}
+
+#[test]
 fn overlapping_reads_share_one_decode_even_during_budget_shrink() {
     let _one = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
     for (unit, offset, n) in [

@@ -1623,6 +1623,35 @@ impl<S: Source> Pack<S> {
     /// for callers that change the output or hold it for longer than a copy.
     pub(crate) fn decoded_view(&self, offset: u64) -> Result<Option<Decoded>, Error> {
         let Some((_, e)) = self.find(offset)? else { return Ok(None) };
+        self.decode_entry(e)
+    }
+
+    /// Only a complete, matching zlib span identifies a stored stream. A different
+    /// request must use its original source bytes. Dropped levels are rebuilt for
+    /// either codec. Reuse the same lookup for eligibility and decoding.
+    pub(crate) fn request_view(
+        &self, offset: u64, source_size: u32, capacity: usize, zlib: bool,
+    ) -> Result<Option<Decoded>, Error> {
+        // The file scheduler retries an unreadable index through ordinary source I/O.
+        let Some((_, e)) = self.entry_at(offset) else { return Ok(None) };
+        self.request_entry(e, source_size, capacity, zlib)
+    }
+
+    fn request_entry(
+        &self, e: Entry, source_size: u32, capacity: usize, zlib: bool,
+    ) -> Result<Option<Decoded>, Error> {
+        match e.codec {
+            DROPPED => self.decode_entry(e),
+            XZ | BLOCK if zlib && e.osz == source_size => {
+                if e.dsz as usize > capacity { return bad("zlib destination too small"); }
+                self.decode_entry(e)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn decode_entry(&self, e: Entry) -> Result<Option<Decoded>, Error> {
+        let offset = e.orig;
         match e.codec {
             // Reverse PRDX before publishing, never on another reader's buffer.
             XZ => self.shared.run(shared::Unit::Stream(e.orig), || self.exact(e).map(Arc::new))
@@ -1645,10 +1674,15 @@ impl<S: Source> Pack<S> {
     /// A DirectStorage zlib request: the stream at `offset` (`source_size` compressed bytes) decoded into `out`.
     /// Returns the bytes written.
     pub fn zlib_request(&self, offset: u64, source_size: u32, out: &mut [u8]) -> Result<usize, Error> {
-        if let Some(d) = self.decoded_view(offset)? {
-            let n = d.len().min(out.len());
-            out[..n].copy_from_slice(&d[..n]);
-            return Ok(n);
+        if let Some((_, e)) = self.find(offset)? {
+            if e.codec == ABSENT && self.more.is_none() {
+                return Err(Error::Absent { offset });
+            }
+            if let Some(d) = self.request_entry(e, source_size, out.len(), true)? {
+                let n = d.len().min(out.len());
+                out[..n].copy_from_slice(&d[..n]);
+                return Ok(n);
+            }
         }
         let mut src = vec![0u8; source_size as usize];
         self.read_plain(offset, &mut src)?;
