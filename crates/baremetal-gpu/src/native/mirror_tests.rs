@@ -5024,3 +5024,63 @@ fn a_resource_heap_shows_a_null_texture_of_each_kind_below_its_null_buffers() {
     assert_eq!(*other.heap.borrow(), *heap.heap.borrow());
     assert!(h.backend.take_texture_uploads().is_empty());
 }
+
+/// Exercise the same ordered fallback as a paged heap with more than four active
+/// mappings. Recording uses synthetic addresses and never reads the pool.
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn paged_ring_mirror_benchmark() {
+    use mirror_cache::PrepMode;
+    use std::time::Instant;
+    const N: usize = 65536;
+    const PAGE: usize = 1 << 16;
+    const MAPS: usize = 4096;
+    for active in [1, 12, 512] {
+        let mut samples = Vec::new();
+        let mut h = NativeHost::new(Recording::default());
+        h.quick_run = quick_run::Switch::new(PrepMode::On);
+        h.pool_map_signature = PrepMode::On;
+        h.entry_mode.set(EntryMode::Off);
+        h.quick_buffer_cleanup = PrepMode::On;
+        h.window = 4 << 20;
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: MAPS * PAGE, memory_entry: None };
+        let mut regions = crate::native::regions::Regions::new(0, RUN_IDLE);
+        regions.cover(pool.id, pool.len as u64, 4 << 20, &|_| true);
+        h.regions = Some(RefCell::new(regions));
+        for i in 0..MAPS {
+            h.memory.mapped(0x7000_0000 + 2 * i * PAGE, PAGE, &pool, i * PAGE);
+        }
+        let mut state = 2147483647u64;
+        let addrs: Vec<_> = (0..N).map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let m = ((state as usize % active) * 213) % MAPS;
+            (0x7000_0000 + 2 * m * PAGE + 32 * (i % 1024), pool.base + m * PAGE + 32 * (i % 1024))
+        }).collect();
+        let mut records = vec![0u32; N * 8];
+        let start = records.as_mut_ptr() as u64;
+        for (i, &(at, _)) in addrs.iter().enumerate() {
+            crate::descriptor::record(start + (i * 32) as u64, crate::descriptor::View::Constant(at as u64, 32));
+        }
+        for trial in 0..10 {
+            let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+            let before = Instant::now();
+            for at in (0..N).step_by(NativeHost::<Recording>::TABLE_CHECK) {
+                if at % 2048 == 0 {
+                    h.memory.mapped(0xC000_0000, PAGE, &pool, PAGE);
+                }
+                h.remirror_tables(std::hint::black_box(&[Some(Root::Table(heap.clone(), at))]), None);
+            }
+            if trial > 0 { samples.push(before.elapsed().as_nanos() as f64 / N as f64); }
+            let entries = heap.heap.borrow();
+            for (i, &(_, ptr)) in addrs.iter().enumerate() {
+                assert_eq!(entries[&i], (ptr, 32));
+            }
+            drop(entries);
+            h.drop_heap(start);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("Paged ring active={active} median {:.1} ns/mirror, samples {samples:.1?}", samples[4]);
+    }
+}
