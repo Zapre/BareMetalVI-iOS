@@ -75,8 +75,13 @@
 //!   here, and the next submission proves it in full or builds it.
 //! - That bounds the storm to a table a submission.
 //!
-//! The 10 s line also says why the early look refused: stamp parts, the change log, a change over a mapping the GPU
-//! is shown, or a range not the CPU's only.
+//! The 10 s line also says why the early look refused: stamp parts, the change log, a mapping the GPU was shown no
+//! longer as it was, or a new mapping the GPU would be shown.
+//!
+//! **What the GPU is shown, compared** (since 0147's bursts). The early look compares, over each logged change, the
+//! mappings the table's view showed the GPU there with those it would show now (`PoolTable::mappings_over`, those
+//! the CPU only has left out by the same rule as `page_view`). The same lets a range the title unmapped and mapped
+//! again as it was keep the table, besides changes the CPU only has.
 //! - In 1797661288's page-table storms, 15 frames of 7.6-24 s held 68% of gameplay. Each frame built 1,000-3,300
 //!   tables at about 7 ms, and 99% of the builds were kept as the same words (gpu-gal, 2026-12-19). The stamp moves
 //!   for mapping changes the GPU can't see (the title mapping and unmapping CPU-only ranges, or the same pages again).
@@ -126,8 +131,8 @@ impl Runs {
     }
 }
 
-/// Why the early look refused, counted for the 10 s line: the stamp's parts, the change log, a change over a mapping
-/// the GPU is shown, a range not the CPU's only.
+/// Why the early look refused, counted for the 10 s line: the stamp's parts, the change log, a mapping the GPU was
+/// shown no longer as it was, a new mapping the GPU would be shown.
 static REFUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// A replaced table: the submission it was replaced in, the work mark of its readers once known, the table.
@@ -254,7 +259,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && built.inputs.pairs == (pairs.epoch, pairs.keys.len())
                 && built.inputs.keep_blocks == self.runs_idle.borrow().on()
         };
-        // Why not, as the first part that refused: the stamp's parts, the log, over the GPU's, not the CPU's only.
+        // Why not, as the first part that refused: the stamp's parts, the log, a mapping the GPU was shown that is no
+        // longer as it was, a mapping the GPU would be shown that the view didn't have.
         let refused = if !same_parts {
             Some(0)
         } else {
@@ -263,17 +269,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(ranges) => {
                     let shown = &built.inputs.view.for_gpu;
                     ranges.iter().find_map(|&(at, end)| {
-                        let (at, end) = (at as u64, end as u64);
-                        // The first mapping shown that ends past `at`: it must start at `end` or past it (`end` is
-                        // the change's first byte past it). One starting right there is beside the change, not under
-                        // it: in 0147's bursts most refusals here were such, their tables built unchanged after all.
-                        let first = shown.partition_point(|m| m.at + m.len <= at);
-                        if shown.get(first).is_some_and(|m| m.at < end) {
-                            Some(2)
-                        } else if !cpu_only(at, end) {
-                            Some(3)
-                        } else {
-                            None
+                        // What the view showed the GPU over the change, whole mappings, against what it would show
+                        // now: every mapping that meets the change, but those the CPU only has, decided at the
+                        // mapping's start as `page_view` does. `end` included on both sides: a mapping the change
+                        // cut goes on from `end`, decided anew there, and one that starts there untouched is on both.
+                        // The same means the title unmapped and mapped again as it was, or changed only what the CPU
+                        // has (in 0147's bursts, most changes "over the GPU's" built unchanged tables).
+                        let first = shown.partition_point(|m| m.at + m.len <= at as u64);
+                        let was: Vec<_> = shown[first..].iter().take_while(|m| m.at <= end as u64).map(|m| (m.at, m.len, m.pool, m.offset)).collect();
+                        let now: Vec<_> = self
+                            .memory
+                            .mappings_over(at, end + 1)
+                            .into_iter()
+                            .filter(|&(m_at, ..)| !cpu_only(m_at as u64, m_at as u64))
+                            .map(|(m_at, len, pool, offset)| (m_at as u64, len as u64, pool, offset as u64))
+                            .collect();
+                        match (was == now, was.is_empty()) {
+                            (true, _) => None,
+                            (false, false) => Some(2),
+                            (false, true) => Some(3),
                         }
                     })
                 }
@@ -474,7 +488,7 @@ fn say(mode: Runs, would: Placed, differs: bool) {
             refused_log = log,
             refused_gpu = gpu,
             refused_not_cpu = not_cpu,
-            "memory tables over runs ({}): {} since the last line: within the submission {submission} (only the pool table's generation moved), only mappings for the CPU changed {early} (no follow, no build), inputs unchanged {unchanged} (no build; of these, words differed {differed}), kept {kept} (same words), into a retired buffer {reused}, new buffers {made}; the early look refused for stamp parts {parts}, the change log {log}, a change over a mapping the GPU is shown {gpu}, a range not the CPU's only {not_cpu}",
+            "memory tables over runs ({}): {} since the last line: within the submission {submission} (only the pool table's generation moved), what the GPU is shown as it was {early} (no follow, no build), inputs unchanged {unchanged} (no build; of these, words differed {differed}), kept {kept} (same words), into a retired buffer {reused}, new buffers {made}; the early look refused for stamp parts {parts}, the change log {log}, a mapping the GPU was shown not as it was {gpu}, a new mapping the GPU would be shown {not_cpu}",
             if mode == Runs::On { "BAREMETAL_MEMORY_TABLE_FAST=runs or runs-submission" } else { "runs-verify: what runs would have done; all were built, into new buffers" },
             kept + reused + made + unchanged + early + submission
         );
@@ -745,16 +759,21 @@ mod tests {
         assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| true).is_none(), "over a mapping the GPU is shown");
         assert!(keep(Runs::On).is_none(), "over the GPU's");
         let _ = build(&h, &heap, Runs::On, &words(2));
-        // right beside the mapping shown, before and after it: not over it; one byte into it: over it
+        // right beside the mappings shown (the GPU's over [GPU_AT, + 1 MiB), the CPU's around it), before and after
+        // them: not over them; one byte into them: over them
+        let around = |at: u64, _: u64| !(GPU_AT..GPU_AT + (1 << 20)).contains(&at);
         h.memory.mapped(GPU_AT as usize - (1 << 16), 1 << 16, &cpu, 0);
         h.memory.mapped(GPU_AT as usize + (1 << 20), 1 << 16, &cpu, 0);
-        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| true).is_some(), "beside the mapping shown");
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &around).is_some(), "beside the mappings shown");
         h.memory.mapped(GPU_AT as usize - (1 << 16), (1 << 16) + 1, &cpu, 0);
-        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| true).is_none(), "one byte over it");
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &around).is_none(), "one byte over them");
         let _ = build(&h, &heap, Runs::On, &words(2));
-        // a range the CPU-only ranges hold, but not through its end
-        h.memory.mapped(CPU_AT as usize + (1 << 30) - (1 << 16), 1 << 16, &cpu, 0);
-        assert!(keep(Runs::On).is_none(), "not the CPU's only through its end");
+        // a mapping the CPU only has, cut by a change: what goes on past the change starts at its end, where the GPU
+        // is shown what lies (past the CPU's ranges)
+        h.memory.mapped(CPU_AT as usize + (1 << 30) - (2 << 16), 3 << 16, &cpu, 0);
+        let _ = build(&h, &heap, Runs::On, &words(2));
+        h.memory.mapped(CPU_AT as usize + (1 << 30) - (1 << 16), 1 << 16, &cpu, 1 << 20);
+        assert!(keep(Runs::On).is_none(), "the cut mapping goes on where the GPU is shown");
         let _ = build(&h, &heap, Runs::On, &words(2));
         // the runs changed meanwhile
         h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
@@ -765,6 +784,31 @@ mod tests {
         h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
         heap.table.borrow_mut().replace((0, Rc::new(Pages::new(&h.backend, 64).unwrap())));
         assert!(keep(Runs::On).is_none(), "not the table it was right for");
+    }
+
+    /// A mapping the GPU is shown, unmapped and mapped again as it was, keeps the table with no follow, as a mapping
+    /// the CPU only has does. Mapped again elsewhere in its pool, or a new mapping the GPU would be shown, builds.
+    #[test]
+    fn a_mapping_unmapped_and_mapped_again_as_it_was_keeps_the_table() {
+        let (h, heap) = by_page_host();
+        let (gpu, cpu) = (pool(1), pool(2));
+        h.memory.mapped(GPU_AT as usize, 1 << 20, &gpu, 0);
+        let a = build(&h, &heap, Runs::On, &words(1));
+        let keep = || h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only);
+        h.memory.unmapped(GPU_AT as usize, 1 << 20);
+        h.memory.mapped(GPU_AT as usize, 1 << 20, &gpu, 0);
+        assert!(keep().is_some_and(|t| Rc::ptr_eq(&t, &a)), "mapped again as it was");
+        h.memory.mapped(CPU_AT as usize, 1 << 16, &cpu, 0);
+        assert!(keep().is_some(), "a mapping the CPU only has");
+        h.memory.unmapped(GPU_AT as usize, 1 << 20);
+        h.memory.mapped(GPU_AT as usize, 1 << 20, &gpu, 1 << 16);
+        assert!(keep().is_none(), "mapped again elsewhere in its pool");
+        let _ = build(&h, &heap, Runs::On, &words(2));
+        h.memory.mapped(GPU_AT as usize + (2 << 20), 1 << 16, &gpu, 0);
+        assert!(keep().is_none(), "a new mapping the GPU would be shown");
+        let _ = build(&h, &heap, Runs::On, &words(3));
+        h.memory.unmapped(GPU_AT as usize + (2 << 20), 1 << 16);
+        assert!(keep().is_none(), "a mapping the GPU was shown, taken away");
     }
 
     /// `runs-submission`: within the submission, a table made, kept or found right in it stays while only the pool
