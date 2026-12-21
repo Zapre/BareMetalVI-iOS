@@ -76,8 +76,12 @@ pub fn text() -> String {
     // The second line: the lift in this build, then the link to the PC. What is wrong with it
     // comes first (a long line loses its end); then what the PC supplied: reads the packs lacked
     // (and those it could not give) and shader libraries the cache lacked.
+    let rate = crate::lastrun::fps().map_or(String::new(), |fps| format!("{fps:.1} fps   "));
     let link = match crate::miss::trouble() {
-        _ if crate::data::offline() => "   Offline".to_owned(),
+        _ if crate::data::offline() => {
+            let refused = baremetal_hle::modules::gpk::miss_use().refused;
+            if refused == 0 { "   Offline".to_owned() } else { format!("   Offline   {refused} missing reads") }
+        }
         Some(trouble) => format!("   {trouble}"),
         None if crate::miss::registered() => "   PC ok".to_owned(),
         None => String::new(),
@@ -100,7 +104,7 @@ pub fn text() -> String {
     // the part that is lost.
     let waiting = reads_waiting().map_or(String::new(), |line| format!("{line}   "));
     format!(
-        "{stopped}app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}\n{waiting}{stage}lift {}{link}{misses}{shaders}",
+        "{stopped}{rate}app {footprint} MB   left {left} MB   phone wired {wired} MB   warnings {warnings}\n{waiting}{stage}lift {}{link}{misses}{shaders}",
         crate::data::lift_name()
     )
 }
@@ -143,6 +147,7 @@ extern "C-unwind" fn status_tick(_this: &AnyObject, _cmd: Sel, _timer: *mut AnyO
             unsafe {
                 let _: () = msg_send![label, setText: &*NSString::from_str(&text())];
                 let color: *mut AnyObject = if crate::miss::trouble().is_some()
+                    || (crate::data::offline() && baremetal_hle::modules::gpk::miss_use().refused > 0)
                     || gpu_stopped().is_some()
                     || reads_waiting().is_some()
                 {

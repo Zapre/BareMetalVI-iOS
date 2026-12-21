@@ -167,7 +167,11 @@ pub fn reapply_environment() -> Vec<String> {
 pub fn mode() -> crate::offline::Mode {
     static MODE: std::sync::OnceLock<crate::offline::Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        crate::offline::Mode::at_launch(baremetal_core::sandbox::documents().as_deref())
+        if option_env!("BAREMETAL_IOS_LOCAL_ONLY") == Some("1") {
+            crate::offline::Mode::Local
+        } else {
+            crate::offline::Mode::at_launch(baremetal_core::sandbox::documents().as_deref())
+        }
     })
 }
 

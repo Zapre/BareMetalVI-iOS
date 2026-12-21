@@ -20,6 +20,8 @@
 //! - `boot`: starting the title (the iOS counterpart of `apps/baremetal/src/native_run.rs`).
 pub mod miss;
 #[cfg(any(target_os = "ios", test))]
+mod display_rate;
+#[cfg(any(target_os = "ios", test))]
 mod offline;
 pub mod storage;
 pub mod sync;

@@ -214,6 +214,7 @@ def main():
     ap.add_argument("--data", action="append", default=[], metavar="NAME=DIR",
                     help="ship DIR as data/NAME in the bundle; the app copies it to Documents/NAME (repeatable, merges)")
     ap.add_argument("--blob-mb", type=int, default=0, help="add Frameworks/libblob.dylib: this many MiB of generated code")
+    ap.add_argument("--offline", action="store_true", help="build without a transfer key and always use read-only local overlays")
     ap.add_argument("--link-key", type=Path, default=Path(r"D:\port\ios\transfer\key.txt"),
                     help="key file shared with transfer_server.py (never in the repository)")
     ap.add_argument("--server", default="port-pc", help="the PC's name on the private network, optionally :port")
@@ -233,7 +234,13 @@ def main():
     env = ios_env.env()
     build_id = time.strftime("%Y%m%d%H%M")
     env["BAREMETAL_IOS_BUILD"] = build_id
-    if a.link_key.is_file():
+    env.pop("BAREMETAL_IOS_LOCAL_ONLY", None)
+    if a.offline:
+        for variable in ("BAREMETAL_IOS_TRANSFER_KEY", "BAREMETAL_IOS_SERVER", "BAREMETAL_IOS_SERVER_FALLBACK"):
+            env.pop(variable, None)
+        env["BAREMETAL_IOS_LOCAL_ONLY"] = "1"
+        print("link disabled for this offline build")
+    elif a.link_key.is_file():
         key = a.link_key.read_text().strip()
         if len(key) != 64 or any(c not in "0123456789abcdefABCDEF" for c in key):
             sys.exit(f"{a.link_key}: expected 64 hex digits")

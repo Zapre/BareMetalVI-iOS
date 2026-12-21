@@ -28,6 +28,13 @@ use crate::logln;
 static WARNINGS: AtomicU32 = AtomicU32::new(0);
 static LAST_WARNING: AtomicU64 = AtomicU64::new(0);
 static FOREGROUND: AtomicBool = AtomicBool::new(true);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static FPS_TENTHS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub fn fps() -> Option<f64> {
+    let n = FPS_TENTHS.load(Ordering::Relaxed);
+    (n != u64::MAX).then_some(n as f64 / 10.0)
+}
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -47,6 +54,10 @@ pub fn note_memory_warning() {
 
 /// The app came to the front or left it.
 pub fn set_foreground(front: bool) {
+    if !front {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+        FPS_TENTHS.store(u64::MAX, Ordering::Relaxed);
+    }
     FOREGROUND.store(front, Ordering::Relaxed);
 }
 
@@ -62,6 +73,7 @@ pub fn start_heartbeat() {
             return;
         };
         let mut stop_noted = false;
+        let mut meter = crate::display_rate::Meter::default();
         loop {
             // A GPU stop, once: the next launch's verdict names it (`read_previous`).
             if !stop_noted && let Some(line) = baremetal_metal::revoked::stopped_line() {
@@ -72,6 +84,19 @@ pub fn start_heartbeat() {
             let available = baremetal_platform::mem::available().map_or(0, |b| b as u64 >> 20);
             // One record of fixed length at the start of the file: a kill between two writes
             // leaves the one before whole.
+            let front = FOREGROUND.load(Ordering::Relaxed);
+            let display = baremetal_metal::display_stats::totals();
+            let uninterrupted = !INTERRUPTED.swap(false, Ordering::Relaxed) && front;
+            if let Some((count, elapsed)) = meter.sample(std::time::Instant::now(), display.shown, uninterrupted) {
+                let rate = count as f64 / elapsed.as_secs_f64();
+                FPS_TENTHS.store((rate * 10.0).round() as u64, Ordering::Relaxed);
+                let io = baremetal_hle::modules::gpk::miss_use();
+                logln!(
+                    "display_window unix={} count={count} elapsed_ms={} fps={rate:.2} shown={} discarded={} gaps50={} gaps100={} local_hits={} refused={} fetched={} shader_fetches={} offline={}",
+                    now(), elapsed.as_millis(), display.shown, display.discarded, display.over_50_ms,
+                    display.over_100_ms, io.from_overlay, io.refused, io.fetches, crate::miss::libraries(), crate::data::offline()
+                );
+            }
             let record = format!(
                 "unix={} footprint_mb={footprint} available_mb={available} warnings={} last_warning={} foreground={}",
                 now(),

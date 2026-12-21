@@ -447,10 +447,13 @@ impl PresentBackend for Metal {
             e.end();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
-            if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
+            if cfg!(target_os = "ios") || FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
                 let presented = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
                     // SAFETY: Metal gives the callback the drawable it just presented.
-                    if unsafe { shown.as_ref() }.presentedTime() > 0.0 {
+                    let seconds = unsafe { shown.as_ref() }.presentedTime();
+                    #[cfg(target_os = "ios")]
+                    crate::display_stats::DISPLAY.note(seconds);
+                    if seconds > 0.0 && FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
                         FIRST_WINDOW_DRAWABLE.store(DRAWABLE_PRESENTED, Ordering::Relaxed);
                     }
                 });

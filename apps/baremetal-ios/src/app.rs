@@ -75,6 +75,9 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     }
     match mode {
         crate::offline::Mode::Normal => {}
+        crate::offline::Mode::Local if option_env!("BAREMETAL_IOS_LOCAL_ONLY") == Some("1") => {
+            logln!("OFFLINE BUILD. PC connections disabled. Reads use local files only.");
+        }
         crate::offline::Mode::Local => {
             logln!(
                 "OFFLINE (Documents/offline). No PC sync, settings fetch, uploads, library requests or range fetches. Remove the marker and relaunch to reconnect."
