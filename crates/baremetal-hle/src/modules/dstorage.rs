@@ -461,7 +461,11 @@ fn log_pending(this: Array, index: u32, polls: u64) {
         })
         .collect();
     let running = running_reads(&lanes);
-    tracing::warn!(array = ?this, index, polls, staged = lanes.staged, ?state, ?running, "dstorage: a status entry is still pending");
+    let staged = lanes.staged;
+    // The log writer can block on file I/O. Its snapshot owns all the
+    // request details, so let storage workers publish completion first.
+    drop(lanes);
+    tracing::warn!(array = ?this, index, polls, staged, ?state, ?running, "dstorage: a status entry is still pending");
 }
 
 /// The reads running longest (at most 8), oldest first: for how long, on which worker, and what
