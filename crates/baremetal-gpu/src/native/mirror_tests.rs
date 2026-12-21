@@ -5117,3 +5117,56 @@ fn reassigned_slots_name_only_the_current_resources() {
         assert!(!heap.shows_texture(2));
     }
 }
+
+/// Skipping a second search for gone runs never skips a work check. New
+/// slots, revived runs and a recycled slot each invalidate the membership.
+#[test]
+fn idle_pair_membership_tracks_runs_appends_and_slot_reuse() {
+    use crate::native::addr::{PAGE, Pairs};
+    let mut h = NativeHost::new(Recording::default());
+    h.regions = Some(RefCell::new(crate::native::regions::Regions::new(0, RUN_IDLE)));
+    let key = |pool| Pairs::region_key(pool, pool * 0x10_0000, PAGE, 0, PAGE);
+    let keys = || h.contract.borrow().pairs.keys.clone();
+    let pair = |pool| h.contract.borrow_mut().pairs.pair(key(pool));
+    let tick = |frame| h.free_idle_pairs_at(frame);
+
+    h.backend.work.set(Some((7, 6)));
+    assert_eq!(pair(1), Some(1));
+    tick(100);
+    tick(102);
+    assert_eq!(keys(), [Some(key(1))]);
+    // Same run generation and epoch. The new slot still starts waiting.
+    assert_eq!(pair(2), Some(2));
+    tick(102);
+    h.backend.work.set(Some((8, 7)));
+    tick(103);
+    assert_eq!(keys(), [None, Some(key(2))]);
+    // The run returns before its mark can finish.
+    let regions = h.regions.as_ref().unwrap();
+    regions.borrow_mut().cover(2, PAGE, PAGE, &|_| true);
+    tick(104);
+    h.backend.work.set(Some((9, 9)));
+    tick(110);
+    assert_eq!(keys(), [None, Some(key(2))]);
+    assert_eq!(pair(3), Some(1));
+    tick(110);
+    tick(112);
+    assert_eq!(keys(), [None, Some(key(2))]);
+    assert_eq!(pair(4), Some(1));
+    tick(112);
+    tick(113);
+    assert_eq!(keys(), [Some(key(4)), Some(key(2))]);
+    tick(114);
+    assert_eq!(keys(), [None, Some(key(2))]);
+    tick(115);
+    regions.borrow_mut().forget(2);
+    tick(116);
+    h.backend.work.set(Some((11, 10)));
+    tick(118);
+    tick(125);
+    assert_eq!(keys(), [None, Some(key(2))]);
+    h.backend.work.set(Some((12, 11)));
+    tick(126);
+    assert_eq!(keys(), [None, None]);
+    assert_eq!(h.contract.borrow().pairs.epoch, 6);
+}

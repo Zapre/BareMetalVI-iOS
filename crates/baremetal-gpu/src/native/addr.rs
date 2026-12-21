@@ -281,6 +281,21 @@ impl Pairs {
         freed
     }
 
+    /// Release an explicit set of keys without looking through the other
+    /// slots. Duplicate and absent keys have no effect. The change log and
+    /// 1-based results retain the ascending order of release_where.
+    pub(super) fn release_keys(&mut self, keys: &[PairKey]) -> Vec<u32> {
+        let mut freed: Vec<u32> = keys.iter().filter_map(|k| self.index.remove(k).map(|i| i as u32 + 1)).collect();
+        freed.sort_unstable();
+        for &slot in &freed {
+            let i = slot as usize - 1;
+            self.keys[i] = None;
+            self.free.push(std::cmp::Reverse(i));
+            self.changed(i);
+        }
+        freed
+    }
+
     /// Frees the pairs `keep` does not keep (their chunks lost their views): the slots are for
     /// other chunks. `keep` is given a pair's key and the first and last chunk its view lies
     /// over ([`Self::chunks_of`]). Returns the 1-based pair indices that were cleared.
@@ -857,6 +872,19 @@ impl<B: ComputeBackend> Pages<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_pair_releases_match_slot_order_for_duplicates_and_old_keys() {
+        let key = |pool| PairKey { pool, base: 0, len: PAGE, chunk: 0 };
+        let mut pairs = Pairs::default();
+        for pool in 1..=6 { pairs.pair(key(pool)); }
+        assert_eq!(pairs.release_keys(&[key(5), key(2), key(2), key(8)]), [2, 5]);
+        assert_eq!(pairs.changed_since(0).unwrap().collect::<Vec<_>>(), [1, 4]);
+        assert_eq!(pairs.pair(key(9)), Some(2));
+        assert!(pairs.release_keys(&[key(5), key(2)]).is_empty());
+        assert_eq!(pairs.pair(key(2)), Some(5));
+        assert_eq!(pairs.keys[1], Some(key(9)));
+    }
 
     #[test]
     fn a_root_view_is_a_pair_and_an_offset_in_it() {

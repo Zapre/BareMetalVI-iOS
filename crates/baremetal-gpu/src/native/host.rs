@@ -403,6 +403,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// With views by use: the pairs of chunks that lost their views, until the work that may
     /// still name them has finished ([`super::live::Idle`]).
     idling: RefCell<super::live::Idle<addr::PairKey>>,
+    /// Run generation, pair epoch and pair count last checked by free_idle_pairs.
+    idled_runs: Cell<Option<(u64, u64, usize)>>,
     /// `BAREMETAL_POOL_PAIRS=pages`: the runs of the pools' pages that have a view, in place
     /// of whole chunks ([`super::regions`]).
     regions: Option<RefCell<super::regions::Regions>>,
@@ -1058,6 +1060,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             live,
             marked: RefCell::default(),
             idling: RefCell::default(),
+            idled_runs: Cell::new(None),
             runs_idle: RefCell::new(super::runs_idle::RunsIdle::from_switch(regions.is_some())),
             table_patch: RefCell::default(),
             regions,
@@ -5220,47 +5223,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ///
     /// Where a view is over a run of pages, the same for the pairs of runs that are gone.
     fn free_idle_pairs(&self) {
+        self.free_idle_pairs_at(crate::frame::current());
+    }
+
+    fn free_idle_pairs_at(&self, frame: u64) {
         let by_use = self.live.as_ref().filter(|l| l.uses());
         if by_use.is_none() && self.regions.is_none() {
             return;
         }
         self.tick_live();
-        let views = by_use.map(|live| live.views());
-        let shown = |pool: usize, c: u64| {
-            views.as_ref().is_none_or(|v| v.get(&pool).is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0)))
-        };
         let (freed, contract_heap) = {
             let mut c = self.contract.borrow_mut();
             let runs = self.regions.as_ref().map(|r| r.borrow());
-            let gone: Vec<addr::PairKey> = c
-                .pairs
-                .keys
-                .iter()
-                .flatten()
-                .filter(|k| match (&runs, Pairs::region(k)) {
+            // Membership in the run set changes with its generation. A new
+            // pair extends keys or reuses a slot, which advances the epoch.
+            // Take this stamp before releasing any pair below.
+            let stamp = runs.as_ref().map(|r| (r.generation(), c.pairs.epoch, c.pairs.keys.len()));
+            let mark = || self.backend.work_mark();
+            let done = |m| self.backend.work_done(m);
+            let free = if stamp.is_some() && self.idled_runs.get() == stamp {
+                drop(runs);
+                self.idling.borrow_mut().poll(frame, mark, done)
+            } else {
+                let views = by_use.filter(|_| runs.is_none()).map(|live| live.views());
+                let shown = |pool: usize, c: u64| {
+                    views.as_ref().is_none_or(|v| v.get(&pool).is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0)))
+                };
+                let gone: Vec<addr::PairKey> = c.pairs.keys.iter().flatten().filter(|k| match (&runs, Pairs::region(k)) {
                     (Some(runs), Some((from, size))) => !runs.has(k.pool, from, size),
                     (Some(_), None) => false,
                     (None, _) => {
                         let (first, last) = c.pairs.chunks_of(k);
                         !(first..=last).any(|chunk| shown(k.pool, chunk))
                     }
-                })
-                .copied()
-                .collect();
-            drop(runs);
-            let free = self.idling.borrow_mut().step(
-                &gone,
-                crate::frame::current(),
-                || self.backend.work_mark(),
-                |mark| self.backend.work_done(mark),
-            );
-            let freed = if free.is_empty() {
-                Vec::new()
-            } else {
-                let free: std::collections::HashSet<addr::PairKey> = free.into_iter().collect();
-                c.pairs.release_where(|k, _, _| !free.contains(k))
+                }).copied().collect();
+                drop(runs);
+                self.idled_runs.set(stamp);
+                self.idling.borrow_mut().step(&gone, frame, mark, done)
             };
-            (freed, c.heap.clone())
+            if free.is_empty() { return; }
+            (c.pairs.release_keys(&free), c.heap.clone())
         };
         if freed.is_empty() {
             return;

@@ -374,15 +374,25 @@ impl<K: Copy + Eq + std::hash::Hash> Idle<K> {
     /// of the work submitted so far, `done` whether the work before a mark has finished.
     /// Returns the pairs to free now. A pair whose chunk has a view again is forgotten.
     pub fn step(&mut self, gone: &[K], frame: u64, mark: impl Fn() -> Option<u64>, done: impl Fn(u64) -> bool) -> Vec<K> {
-        // By set: where a pair shows a run of pages, hundreds go at once.
-        let now: std::collections::HashSet<K> = gone.iter().copied().collect();
-        self.waiting.retain(|w| now.contains(&w.0));
-        let mut known: std::collections::HashSet<K> = self.waiting.iter().map(|w| w.0).collect();
-        for k in gone {
-            if known.insert(*k) {
-                self.waiting.push((*k, frame, None));
+        // A stable list still needs its work marks polled. Otherwise reconcile
+        // in the old waiting order followed by first appearances in gone.
+        if self.waiting.len() != gone.len() || !self.waiting.iter().map(|w| &w.0).eq(gone) {
+            let mut added: baremetal_core::fast_hash::FxHashSet<K> = gone.iter().copied().collect();
+            self.waiting.retain(|w| added.remove(&w.0));
+            if !added.is_empty() {
+                for k in gone {
+                    if added.remove(k) {
+                        self.waiting.push((*k, frame, None));
+                    }
+                }
             }
         }
+        self.poll(frame, mark, done)
+    }
+
+    /// Continue waiting on exactly the same keys. The clock and GPU completion
+    /// state can advance even if no pair or run changed since the last check.
+    pub(super) fn poll(&mut self, frame: u64, mark: impl Fn() -> Option<u64>, done: impl Fn(u64) -> bool) -> Vec<K> {
         let mut free = Vec::new();
         self.waiting.retain_mut(|(k, seen, marked)| {
             if marked.is_none() && frame >= *seen + Self::FRAMES {
