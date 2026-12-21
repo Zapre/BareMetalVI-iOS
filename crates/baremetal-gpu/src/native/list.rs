@@ -351,48 +351,153 @@ impl std::ops::Deref for TitleViews {
     fn deref(&self) -> &Entries<TitleView> { &self.entries }
 }
 
-/// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
-/// may be stale: an entry counts only while `of` still names the texture).
+/// The title texture each heap entry shows, in both directions. A ring can
+/// reuse one slot for many frames before the texture itself goes away.
 pub struct Shown {
-    pub(super) of: Entries<usize>,
-    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+    pub(super) of: SlotOwners,
     /// The entries cleared when a texture was released, by its object's address.
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
 }
 
 impl Shown {
     pub fn new(count: usize, dense: bool) -> Self {
-        Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
+        Self { of: SlotOwners::new(count, dense), gone: Default::default() }
     }
 }
 
-/// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
-/// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
+/// The host-memory buffer each heap entry shows.
 pub struct OwnShown {
-    pub(super) of: Entries<usize>,
-    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
+    pub(super) of: SlotOwners,
 }
 
 impl OwnShown {
     pub fn new(count: usize, dense: bool) -> Self {
-        Self { of: Entries::new(count, dense), entries: Default::default() }
+        Self { of: SlotOwners::new(count, dense) }
+    }
+}
+
+/// A single slot and a few neighbouring slots are common. Keep them
+/// inline, spilling larger lists into a vector. Order is immaterial here:
+/// release and remirroring sort before writing backend entries.
+enum Holders {
+    Small { used: u8, slots: [usize; 4] },
+    Many(Vec<usize>),
+}
+
+impl Holders {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Small { used, slots } => &slots[..*used as usize],
+            Self::Many(slots) => slots,
+        }
+    }
+
+    fn len(&self) -> usize { self.as_slice().len() }
+
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::Small { used, slots } if (*used as usize) < slots.len() => {
+                slots[*used as usize] = index;
+                *used += 1;
+            }
+            Self::Small { slots, .. } => {
+                let mut v = Vec::with_capacity(slots.len() * 2);
+                v.extend_from_slice(slots);
+                v.push(index);
+                *self = Self::Many(v);
+            }
+            Self::Many(slots) => slots.push(index),
+        }
+    }
+
+    // Move the last slot into the gap. Only its forward position changes.
+    fn swap_remove(&mut self, at: usize) -> Option<usize> {
+        match self {
+            Self::Small { used, slots } => {
+                *used -= 1;
+                slots[at] = slots[*used as usize];
+            }
+            Self::Many(slots) => {
+                slots.swap_remove(at);
+                if slots.capacity() > 256 && slots.len() < slots.capacity() / 8 {
+                    slots.shrink_to_fit();
+                }
+            }
+        }
+        self.as_slice().get(at).copied()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BindingSlot {
+    resource: usize,
+    // One-based so Option<BindingSlot> fits the old Option<usize> slot.
+    position: std::num::NonZeroUsize,
+}
+
+/// Forward slots stay paged. All writes, including quick and guest clears,
+/// also unlink the previous reverse edge. No resource or buffer is retained.
+pub(super) struct SlotOwners {
+    slots: Entries<BindingSlot>,
+    reverse: baremetal_core::fast_hash::FxHashMap<usize, Holders>,
+}
+
+impl SlotOwners {
+    fn new(count: usize, dense: bool) -> Self {
+        Self { slots: Entries::new(count, dense), reverse: Default::default() }
+    }
+
+    pub(super) fn get(&self, index: &usize) -> Option<&usize> { self.slots.get(index).map(|s| &s.resource) }
+    pub(super) fn is_empty(&self) -> bool { self.slots.is_empty() }
+
+    fn unlink(&mut self, old: BindingSlot) {
+        let std::collections::hash_map::Entry::Occupied(mut entry) = self.reverse.entry(old.resource)
+            else { unreachable!("shown entry has an owner") };
+        let slots = entry.get_mut();
+        if slots.len() == 1 {
+            entry.remove();
+        } else if let Some(moved) = slots.swap_remove(old.position.get() - 1) {
+            // The moved entry has the resource and position just vacated.
+            self.slots.insert(moved, old);
+        }
+    }
+
+    pub(super) fn remove(&mut self, index: &usize) {
+        if let Some(old) = self.slots.remove(index) {
+            self.unlink(old);
+        }
+    }
+
+    fn set(&mut self, index: usize, resource: Option<usize>) {
+        let Some(resource) = resource else { return self.remove(&index) };
+        if self.get(&index) == Some(&resource) { return; }
+        let slots = self.reverse.entry(resource).or_insert_with(|| Holders::Small { used: 0, slots: [0; 4] });
+        slots.push(index);
+        let position = std::num::NonZeroUsize::new(slots.len()).expect("just added a slot");
+        if let Some(old) = self.slots.insert(index, BindingSlot { resource, position }) {
+            self.unlink(old);
+        }
+    }
+
+    fn take(&mut self, resource: usize) -> Vec<usize> {
+        let Some(holders) = self.reverse.remove(&resource) else { return Vec::new() };
+        let mut listed = match holders {
+            Holders::Many(v) => v,
+            small => small.as_slice().to_vec(),
+        };
+        listed.sort_unstable();
+        for index in &listed {
+            let old = self.slots.remove(index);
+            debug_assert_eq!(old.map(|s| s.resource), Some(resource));
+        }
+        listed
     }
 }
 
 impl<B: GraphicsBackend> NativeHeap<B> {
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
-        let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
-        match resource {
-            Some(r) => {
-                if of.insert(index, r) != Some(r) {
-                    entries.entry(r).or_default().push(index);
-                }
-            }
-            None => {
-                of.remove(&index);
-            }
-        }
+        self.images.borrow_mut().of.set(index, resource);
     }
 
     pub fn mark_mirrored(&self, index: usize, stamp: super::host::MirrorStamp) {
@@ -407,25 +512,18 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Every entry that shows a title texture, with the texture's key (`BAREMETAL_TRACE_STALE`).
     pub fn shown_entries(&self) -> Vec<(usize, usize)> {
-        self.images.borrow().of.iter().map(|(i, &k)| (i, k)).collect()
+        self.images.borrow().of.slots.iter().map(|(i, slot)| (i, slot.resource)).collect()
     }
 
     /// Whether an entry shows title texture `resource`.
     pub fn shows_texture(&self, resource: usize) -> bool {
-        let Shown { of, entries, .. } = &*self.images.borrow();
-        entries.get(&resource).is_some_and(|e| e.iter().any(|i| of.get(i) == Some(&resource)))
+        self.images.borrow().of.reverse.contains_key(&resource)
     }
 
     /// The entries that show title texture `resource`, which they stop showing.
     pub fn take_entries(&self, resource: usize) -> Vec<usize> {
-        let Shown { of, entries, gone } = &mut *self.images.borrow_mut();
-        let mut listed = entries.remove(&resource).unwrap_or_default();
-        listed.retain(|i| of.get(i) == Some(&resource));
-        listed.sort_unstable();
-        listed.dedup();
-        listed.iter().for_each(|i| {
-            of.remove(i);
-        });
+        let Shown { of, gone } = &mut *self.images.borrow_mut();
+        let listed = of.take(resource);
         if listed.is_empty() {
             gone.remove(&resource);
         } else {
@@ -441,8 +539,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// The entries that show title texture `resource` now.
     pub fn entries_of(&self, resource: usize) -> Vec<usize> {
-        let Shown { of, entries, .. } = &*self.images.borrow();
-        entries.get(&resource).map(|e| e.iter().copied().filter(|i| of.get(i) == Some(&resource)).collect()).unwrap_or_default()
+        self.images.borrow().of.reverse.get(&resource).map(|s| s.as_slice().to_vec()).unwrap_or_default()
     }
 
     /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,
@@ -460,38 +557,18 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Entry `index` now shows host-memory buffer `resource` (`None`: anything else).
     pub fn shows_own(&self, index: usize, resource: Option<usize>) {
-        let mut own = self.own_buffers.borrow_mut();
-        match resource {
-            Some(r) => {
-                if own.of.insert(index, r) != Some(r) {
-                    own.entries.entry(r).or_default().push(index);
-                }
-            }
-            None => {
-                if !own.of.is_empty() {
-                    own.of.remove(&index);
-                }
-            }
-        }
+        self.own_buffers.borrow_mut().of.set(index, resource);
     }
 
     #[cfg(any(target_vendor = "apple", test))]
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(super) fn shows_own_at(&self, index: usize) -> bool {
-        self.own_buffers.borrow().of.contains_key(&index)
+        self.own_buffers.borrow().of.get(&index).is_some()
     }
 
     /// The entries that show host-memory buffer `resource`, which they stop showing.
     pub fn take_own_entries(&self, resource: usize) -> Vec<usize> {
-        let OwnShown { of, entries } = &mut *self.own_buffers.borrow_mut();
-        let mut listed = entries.remove(&resource).unwrap_or_default();
-        listed.retain(|i| of.get(i) == Some(&resource));
-        listed.sort_unstable();
-        listed.dedup();
-        for i in &listed {
-            of.remove(i);
-        }
-        listed
+        self.own_buffers.borrow_mut().of.take(resource)
     }
 }
 
@@ -3201,6 +3278,61 @@ mod cap_tests {
         note_capped(Capped::Mesh, &"first");
         assert!(!note_capped(Capped::Mesh, &"second"));
         assert!(!note_capped(Capped::Mesh, &"third"));
+    }
+}
+
+#[cfg(test)]
+mod slot_owner_tests {
+    use super::{BindingSlot, SlotOwners};
+
+    #[test]
+    fn shared_slots_keep_exact_positions_after_moves_and_clears() {
+        assert_eq!(size_of::<Option<BindingSlot>>(), size_of::<Option<usize>>());
+        for dense in [true, false] {
+            let mut owners = SlotOwners::new(4096, dense);
+            let mut model = vec![None; 4100];
+            for (i, m) in model.iter_mut().enumerate() {
+                *m = Some(0);
+                owners.set(i, *m);
+            }
+            // Start with a large shared list, remove it out of order and
+            // repeatedly move its entries to and from smaller lists.
+            let mut seed = 123u32;
+            for n in 0..40_000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let i = seed as usize % model.len();
+                let r = (seed >> 18) as usize % 257;
+                if n % 53 == 0 {
+                    let mut taken = Vec::new();
+                    for (j, slot) in model.iter_mut().enumerate() {
+                        if *slot == Some(r) {
+                            *slot = None;
+                            taken.push(j);
+                        }
+                    }
+                    assert_eq!(owners.take(r), taken);
+                } else {
+                    model[i] = (n % 7 != 0).then_some(r);
+                    owners.set(i, model[i]);
+                }
+                if n % 977 == 0 {
+                    let mut count = 0;
+                    for (&key, list) in &owners.reverse {
+                        assert!(list.len() > 0);
+                        for (at, &index) in list.as_slice().iter().enumerate() {
+                            assert_eq!(model[index], Some(key));
+                            let slot = owners.slots.get(&index).unwrap();
+                            assert_eq!((slot.resource, slot.position.get()), (key, at + 1));
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, owners.slots.len());
+                    assert_eq!(count, model.iter().flatten().count());
+                }
+            }
+            for key in 0..257 { owners.take(key); }
+            assert!(owners.is_empty() && owners.reverse.is_empty());
+        }
     }
 }
 

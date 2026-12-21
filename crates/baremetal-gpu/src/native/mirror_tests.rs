@@ -5084,3 +5084,36 @@ fn paged_ring_mirror_benchmark() {
         println!("Paged ring active={active} median {:.1} ns/mirror, samples {samples:.1?}", samples[4]);
     }
 }
+
+/// Rebinding a ring slot must not accumulate a history of obsolete references
+/// for a long-lived texture. Clears in the quick and guest paths go through of.
+#[test]
+fn reassigned_slots_name_only_the_current_resources() {
+    for dense in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.dense_entries = dense;
+        let heap = h.heap(HeapKind::Resource, 0x7000_0000, 1024).unwrap();
+        for _ in 0..4096 {
+            heap.shows(12, Some(1));
+            heap.shows(12, Some(2));
+            heap.shows_own(8, Some(3));
+            heap.shows_own(8, Some(4));
+        }
+        assert!(!heap.shows_texture(1));
+        assert_eq!(heap.entries_of(2).len(), 1);
+        assert_eq!(heap.entries_of(2), [12]);
+        assert!(heap.take_own_entries(3).is_empty());
+        assert_eq!(heap.take_own_entries(4), [8]);
+        for i in [9, 13, 14, 8, 250, 300] {
+            heap.shows(i, Some(2));
+        }
+        heap.images.borrow_mut().of.remove(&13);
+        heap.shows(9, Some(1));
+        heap.shows(8, None);
+        assert_eq!(heap.take_entries(2), [12, 14, 250, 300]);
+        assert_eq!(heap.take_gone(2), [12, 14, 250, 300]);
+        assert!(heap.take_gone(2).is_empty());
+        assert_eq!(heap.shown(9), Some(1));
+        assert!(!heap.shows_texture(2));
+    }
+}
