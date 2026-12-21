@@ -337,7 +337,11 @@ impl Archive {
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();
         let mut loaded = Vec::new();
-        let files = archive_files(dir, &prefix, now);
+        // The iOS cache has a single app writer. Collect both sets of names
+        // in one pass, still checking no-load and the budget at load time.
+        // Desktop tools can publish additional files while this opens.
+        let mut stage = cfg!(target_os = "ios").then(Vec::new);
+        let files = archive_files(dir, &prefix, now, stage.as_mut());
         let kept = keep_files(&files, &prefix, max_bytes, max_files);
         for ((file, len), dropped) in files.into_iter().zip(kept) {
             let archive = dropped.is_none().then(|| {
@@ -374,7 +378,10 @@ impl Archive {
         let once_prefix = format!("{}{}", crate::once::PREFIX, &gpu[..8]);
         let (mut once_files, mut once_bytes) = (0u64, 0u64);
         if crate::once::loads(dir) {
-            let files = crate::once::files(dir);
+            let files = match stage {
+                Some(entries) => crate::once::files_from(entries.into_iter()),
+                None => crate::once::files(dir),
+            };
             let sizes: Vec<u64> = files.iter().map(|f| f.1).collect();
             let load = crate::once::to_load(&sizes, crate::once::Limits::of(dir).archive_bytes);
             for ((file, len), _) in files.into_iter().zip(load).filter(|(_, load)| *load) {
@@ -1129,18 +1136,16 @@ fn archive_name_key(name: &str, prefix: &str) -> (u64, u32) {
 /// and the game runs beside it kept replacing each other's pipelines, and the warm's file passed
 /// the old 512 MiB cap, so the next run deleted it and compiled everything cold. Temporary files
 /// left by a run killed while writing are deleted after an hour.
-fn archive_files(dir: &std::path::Path, prefix: &str, now: SystemTime) -> Vec<(std::path::PathBuf, u64)> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
+fn archive_files(
+    dir: &std::path::Path,
+    prefix: &str,
+    now: SystemTime,
+    stage: Option<&mut Vec<std::fs::DirEntry>>,
+) -> Vec<(std::path::PathBuf, u64)> {
+    let mut files: Vec<_> = crate::once::archive_entries(dir, prefix, true, stage)
+        .filter_map(|(name, e)| {
             let meta = e.metadata().ok()?;
             let used = meta.modified().ok()?;
-            if !name.starts_with(prefix) {
-                return None;
-            }
             if name.ends_with(".tmp") {
                 if now.duration_since(used).is_ok_and(|age| age > SCRATCH_KEPT) {
                     let _ = std::fs::remove_file(e.path());
@@ -1148,8 +1153,7 @@ fn archive_files(dir: &std::path::Path, prefix: &str, now: SystemTime) -> Vec<(s
                 return None;
             }
             let (secs, seq) = archive_name_key(&name, prefix);
-            name.ends_with(".metalarchive")
-                .then(|| (used, secs, seq, e.path(), meta.len()))
+            Some((used, secs, seq, e.path(), meta.len()))
         })
         .collect();
     files.sort_by(|a, b| (b.0, b.1, b.2, &b.3).cmp(&(a.0, a.1, a.2, &a.3)));
@@ -1249,6 +1253,32 @@ mod tests {
 
     fn test_device() -> Option<Dev> {
         crate::msc::test_resource(MTLCreateSystemDefaultDevice().ok_or("no Metal device"))
+    }
+
+    #[test]
+    fn run_archive_scan_orders_ties_and_only_removes_old_matching_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "pipelines-aaaa";
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let write = |name: &str, age: u64| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path).unwrap().set_modified(now - Duration::from_secs(age)).unwrap();
+            path
+        };
+        let latest = write("pipelines-aaaa-1-2-0.metalarchive", 0);
+        let a = write("pipelines-aaaa-8-2-9.metalarchive", 2);
+        let b = write("pipelines-aaaa-8-2-10.metalarchive", 2);
+        let legacy = write("pipelines-aaaa.metalarchive", 2);
+        let cutoff = SCRATCH_KEPT.as_secs();
+        let expired = write("pipelines-aaaa.metalarchive.tmp", cutoff + 1);
+        let fresh = write("pipelines-aaaa-1.tmp", cutoff);
+        let unrelated = write("pipelines-bbbb.tmp", cutoff + 1);
+        let backup = write("pipelines-aaaa.metalarchive.bak", cutoff + 1);
+        write("pipelines-bbbb.metalarchive", 0);
+        write("once-aaaa.metalarchive", 0);
+        assert_eq!(archive_files(dir.path(), prefix, now, None), [(latest, 0), (b, 0), (a, 0), (legacy, 0)]);
+        assert!(!expired.exists());
+        assert!(fresh.exists() && unrelated.exists() && backup.exists());
     }
 
     /// [`keep_runs`] for runs of one file each, with these lengths.
@@ -1579,7 +1609,7 @@ mod tests {
         for p in [&legacy, &secs_999, &seq_9, &seq_10] {
             std::fs::File::create(p).unwrap().set_modified(tied).unwrap();
         }
-        let ordered: Vec<_> = archive_files(dir.path(), &prefix, tied).into_iter().map(|(p, _)| p).collect();
+        let ordered: Vec<_> = archive_files(dir.path(), &prefix, tied, None).into_iter().map(|(p, _)| p).collect();
         assert_eq!(ordered, vec![seq_10, seq_9, secs_999, legacy]);
     }
 

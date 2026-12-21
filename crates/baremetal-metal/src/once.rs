@@ -58,16 +58,44 @@ impl Limits {
     }
 }
 
-/// The stage's archive files in `dir` (any GPU's), newest first, with their sizes.
-pub fn files(dir: &Path) -> Vec<(PathBuf, u64)> {
-    let mut found: Vec<_> = std::fs::read_dir(dir)
+/// Both archive lists share a directory with tens of thousands of loose shader libraries
+/// on iOS. Reject unrelated names before requesting metadata for an entry. Only the
+/// per-run archive list also needs the ages of unfinished writes.
+pub(crate) fn archive_entries(
+    dir: &Path,
+    prefix: &str,
+    include_temporary: bool,
+    mut stage: Option<&mut Vec<std::fs::DirEntry>>,
+) -> impl Iterator<Item = (String, std::fs::DirEntry)> {
+    std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| {
+        .filter_map(move |e| {
             let name = e.file_name().into_string().ok()?;
+            if let Some(stage) = stage.as_mut()
+                && name.starts_with(PREFIX) && name.ends_with(".metalarchive")
+            {
+                stage.push(e);
+                return None;
+            }
+            (name.starts_with(prefix)
+                && (name.ends_with(".metalarchive") || (include_temporary && name.ends_with(".tmp"))))
+                .then_some((name, e))
+        })
+}
+
+/// The stage's archive files in `dir` (any GPU's), newest first, with their sizes.
+pub fn files(dir: &Path) -> Vec<(PathBuf, u64)> {
+    files_from(archive_entries(dir, PREFIX, false, None).map(|(_, e)| e))
+}
+
+/// Only query sizes and ages when loading the compile-once set is enabled.
+pub(crate) fn files_from(entries: impl Iterator<Item = std::fs::DirEntry>) -> Vec<(PathBuf, u64)> {
+    let mut found: Vec<_> = entries
+        .filter_map(|e| {
             let meta = e.metadata().ok()?;
-            (name.starts_with(PREFIX) && name.ends_with(".metalarchive")).then(|| (meta.modified().ok(), e.path(), meta.len()))
+            Some((meta.modified().ok(), e.path(), meta.len()))
         })
         .collect();
     found.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
@@ -119,6 +147,48 @@ mod tests {
         assert_eq!(to_load(&[120, 10], 100), [false, true]);
         assert_eq!(to_load(&[10], 0), [false], "a budget of 0 loads none");
         assert!(to_load(&[], 100).is_empty());
+    }
+
+    #[test]
+    fn only_matching_archive_entries_reach_metadata_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        for key in 0..256 {
+            std::fs::write(path.join(format!("{key:064x}")), []).unwrap();
+        }
+        let names = [
+            "once-aaaa-1.metalarchive", "once-bbbb-1.metalarchive",
+            "pipelines-aaaa.metalarchive", "pipelines-aaaa-9-3-1.metalarchive",
+            "pipelines-aaaa-9-3-2.metalarchive.tmp", "pipelines-aaaa.tmp",
+            "pipelines-bbbb.metalarchive", "pipelines-bbbb.tmp", "once-aaaa.tmp",
+            "pipelines-aaaa.metalarchive.bak", "once-aaaa.partial", "entries.bmc",
+        ];
+        let tied = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2000);
+        for name in names {
+            std::fs::File::create(path.join(name)).unwrap().set_modified(tied).unwrap();
+        }
+        let queried = |prefix: &str, tmp| {
+            let mut names: Vec<_> = archive_entries(path, prefix, tmp, None)
+                .map(|(name, e)| {
+                    e.metadata().unwrap();
+                    name
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(queried(PREFIX, false), names[..2]);
+        let mut run = names[2..6].to_vec();
+        run.sort();
+        assert_eq!(queried("pipelines-aaaa", true), run);
+        let mut stage = Vec::new();
+        let mut combined: Vec<_> = archive_entries(path, "pipelines-aaaa", true, Some(&mut stage))
+            .map(|(name, _)| name).collect();
+        combined.sort();
+        assert_eq!(combined, run);
+        assert_eq!(stage.len(), 2);
+        assert_eq!(files_from(stage.into_iter()), files(path));
+        assert_eq!(files(path), [(path.join(names[1]), 0), (path.join(names[0]), 0)]);
     }
 
     #[test]
