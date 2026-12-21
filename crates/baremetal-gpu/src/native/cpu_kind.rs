@@ -237,20 +237,27 @@ pub fn cpu_only(addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
 // Mapping starts normally arrive in order. Advance through adjacent pieces once. Seek again
 // after a large gap or a reversal, bounding the work even for sparse or unordered queries.
 fn cpu_only_in(pieces: &Pieces, addrs: impl IntoIterator<Item = u64>) -> Vec<bool> {
-    let mut next: usize = 0;
+    let mut next = pieces.iter().peekable();
+    let mut current = None;
+    let mut previous = 0;
     addrs.into_iter().map(|addr| {
-        if next > 0 && pieces[next - 1].0 > addr {
-            next = pieces[..next].partition_point(|&(start, _)| start <= addr);
-        } else if pieces.get(next).is_some_and(|&(start, _)| start <= addr) {
-            next += 1;
-            if pieces.get(next).is_some_and(|&(start, _)| start <= addr) {
-                next += pieces[next..].partition_point(|&(start, _)| start <= addr);
+        if addr < previous || next.peek().is_some_and(|p| p.0 <= addr) {
+            if addr >= previous {
+                for _ in 0..5 {
+                    if next.peek().is_none_or(|p| p.0 > addr) {
+                        break;
+                    }
+                    current = next.next();
+                }
+            }
+            if addr < previous || next.peek().is_some_and(|p| p.0 <= addr) {
+                let i = pieces.partition_point(|p| p.0 <= addr);
+                current = pieces[..i].last();
+                next = pieces[i..].iter().peekable();
             }
         }
-        next > 0 && {
-            let (_, (end, _, said)) = pieces[next - 1];
-            addr < end && reaches_gpu(said) == Some(false)
-        }
+        previous = addr;
+        current.is_some_and(|&(_, (end, _, said))| addr < end && reaches_gpu(said) == Some(false))
     }).collect()
 }
 
