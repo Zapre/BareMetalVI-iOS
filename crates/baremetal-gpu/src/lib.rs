@@ -41,9 +41,9 @@ pub mod root;
 pub mod root_trace;
 mod rootser;
 mod sampler;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", test))]
 pub mod shader_cache;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", test))]
 pub mod native_entry;
 #[cfg(target_vendor = "apple")]
 mod prewarm;

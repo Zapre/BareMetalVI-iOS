@@ -119,8 +119,8 @@ pub fn cached(container: &[u8]) -> bool {
     }
 }
 
-/// Whether [`translate`]'s translation is in this host's own disk cache, not only in the
-/// translation map: whether the host has used it before.
+/// Whether this host has used the translation and still has a local source.
+/// A previously used entry can remain in the read-only map on iOS.
 pub fn cached_here(container: &[u8]) -> bool {
     #[cfg(target_vendor = "apple")]
     return crate::shader_cache::native_present_here(container, &translation_options(container).1);

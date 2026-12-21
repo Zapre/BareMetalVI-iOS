@@ -21,10 +21,12 @@
 //! phone's own code and settings (`examples/translation_map.rs`, through [`map_entry`]), into a
 //! folder per translator named as the phone's build folder ([`build_folder`]). The phone reads that
 //! folder (`Documents/translations/<build>` on iOS, `BAREMETAL_TRANSLATION_MAP` elsewhere) before
-//! it translates anything: an entry found there is taken into its own cache as a hit, so a changed
-//! translator costs the phone a sync instead of translating every shader again.
+//! it translates anything. On iOS a valid mapped entry stays in the map. Only its key is
+//! recorded under the build's cache, so the next launch can avoid repeating prewarm work.
 
-use std::path::PathBuf;
+mod map_use;
+use map_use::MapUse;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -40,9 +42,30 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// This translator's folder of the translation map (module docs), if there is a map.
-static MAP: OnceLock<PathBuf> = OnceLock::new();
-static PACKED_MAP: OnceLock<Option<baremetal_metal::packed_cache::PackedCache>> = OnceLock::new();
-/// Entries taken from the map into the cache since the start.
+struct TranslationMap {
+    root: PathBuf,
+    packed: Option<baremetal_metal::packed_cache::PackedCache>,
+    used: Option<MapUse>,
+}
+
+impl TranslationMap {
+    fn open(root: PathBuf, direct: Option<&Path>) -> Self {
+        let packed = baremetal_metal::packed_cache::PackedCache::in_dir(&root);
+        Self { root, packed, used: direct.map(MapUse::new) }
+    }
+
+    fn present(&self, key: &baremetal_pipeline::CacheKey, include_unused: bool) -> bool {
+        if !include_unused && self.used.is_none() {
+            return false;
+        }
+        let hex = key.to_hex();
+        (include_unused || self.used.as_ref().is_some_and(|u| u.contains(&hex)))
+            && (self.packed.as_ref().is_some_and(|p| p.contains(&hex)) || self.root.join(&hex[..2]).join(&hex[2..]).is_file())
+    }
+}
+
+static MAP: OnceLock<TranslationMap> = OnceLock::new();
+/// Valid translations read from a map since the start, including refusals.
 static MAP_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
@@ -105,8 +128,7 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             if let Some(root) = &map_root {
                 let map = root.join(build_folder());
                 tracing::info!(dir = %map.display(), there = map.is_dir(), "translations made on the PC, read before translating (the translation map)");
-                let path = MAP.get_or_init(|| map);
-                PACKED_MAP.get_or_init(|| baremetal_metal::packed_cache::PackedCache::in_dir(path));
+                MAP.get_or_init(|| TranslationMap::open(map, cfg!(target_os = "ios").then_some(dir.as_path())));
             }
             let _ = std::fs::write(dir.join(LAST_USED), TREE);
             #[cfg(target_vendor = "apple")]
@@ -156,25 +178,17 @@ fn prune_map(root: &std::path::Path, current: &str) {
     }
 }
 
-/// Where the map would hold the entry of cache key `key` (as the cache names its own entries).
-fn map_path(key: &baremetal_pipeline::CacheKey) -> Option<PathBuf> {
-    Some(map_path_in(MAP.get()?, key))
-}
-
 /// The entry of `key` under the map folder `map`: named as the cache names its own.
 fn map_path_in(map: &std::path::Path, key: &baremetal_pipeline::CacheKey) -> PathBuf {
     let hex = key.to_hex();
     map.join(&hex[..2]).join(&hex[2..])
 }
 
-/// The map's entry for `key`, if it is there and sound.
-fn from_map(key: &baremetal_pipeline::CacheKey) -> Option<Vec<u8>> {
-    let bytes = from_map_in(MAP.get()?, key)?;
+fn map_hit() {
     let n = MAP_HITS.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
-        tracing::info!(taken = n, "translations taken from the PC's translation map so far");
+        tracing::info!(taken = n, "translations read from the translation map so far");
     }
-    Some(bytes)
 }
 
 fn from_map_in(map: &std::path::Path, key: &baremetal_pipeline::CacheKey) -> Option<Vec<u8>> {
@@ -269,25 +283,57 @@ pub fn native_shader(
         return translate(container);
     };
     let started = std::time::Instant::now();
-    // An immutable map already stores this entry. Decode it directly instead of
-    // writing a second, expanded copy to Library/Caches on the first bind.
-    let packed = PACKED_MAP.get().and_then(Option::as_ref).and_then(|p| {
-        let bytes = p.read(&lookup_key(container, settings).to_hex())?;
-        decode(unseal(&bytes)?)
-    });
-    let (made, hit) = if let Some(shader) = packed {
-        MAP_HITS.fetch_add(1, Ordering::Relaxed);
-        HITS.fetch_add(1, Ordering::Relaxed);
-        (shader, true)
-    } else {
-        cached(cache, &native_key(settings), container, translate)
-    };
+    let (made, hit) = native_cached(cache, MAP.get(), container, settings, translate);
     let ms = started.elapsed().as_millis();
     if ms >= 20 {
         let (hash, stage) = translation_names(container, &made);
         tracing::info!(ms, hit, size = container.len(), hash = %hash, stage = %stage, "native shader translation");
     }
     made
+}
+
+/// Retain the packed, local, loose, translate priority. Validate mapped
+/// entries before recording a use. A decoded refusal is also a cache hit.
+fn native_cached(
+    cache: &Cache,
+    map: Option<&TranslationMap>,
+    container: &[u8],
+    settings: &str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool) {
+    let Some(map) = map else {
+        return cached_importing(cache, &native_key(settings), container, translate, None);
+    };
+    if map.packed.is_some() || map.used.is_some() {
+        let key = lookup_key(container, settings);
+        let packed = map.packed.as_ref().and_then(|p| {
+            let bytes = p.read(&key.to_hex())?;
+            decode(unseal(&bytes)?)
+        });
+        if packed.is_none() && map.used.is_some()
+            && let Some(shader) = std::fs::read(cache.path_for(&key)).ok().and_then(|b| decode(unseal(&b)?))
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return (shader, true);
+        }
+        let mapped = packed.or_else(|| {
+            map.used.as_ref()?;
+            let bytes = std::fs::read(map_path_in(&map.root, &key)).ok()?;
+            decode(unseal(&bytes)?)
+        });
+        if let Some(shader) = mapped {
+            if let Some(used) = &map.used {
+                used.record(&key.to_hex());
+            }
+            map_hit();
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return (shader, true);
+        }
+    }
+    // The direct path already tried the map. A malformed entry must
+    // never get copied through the converter during a repair attempt.
+    let import = map.used.is_none().then_some(map.root.as_path());
+    cached_importing(cache, &native_key(settings), container, translate, import)
 }
 
 /// What the slow-translation line names a translation by: the container's short hash (as the
@@ -303,14 +349,14 @@ pub fn native_present(container: &[u8], settings: &str) -> bool {
     native_present_in(container, settings, true)
 }
 
-/// [`native_present`] in the native host's own cache only, not the translation map: whether this
-/// phone has used the translation before.
+/// Whether this phone has used the translation before and still has a local source.
+/// A previous map use is only a prewarm hint. A real lookup always validates the entry.
 pub fn native_present_here(container: &[u8], settings: &str) -> bool {
     native_present_in(container, settings, false)
 }
 
 fn lookup_key(container: &[u8], settings: &str) -> baremetal_pipeline::CacheKey {
-    let converter = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
+    let converter = Translate { import: None, translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
     let input = [&native_key(settings)[..], container].concat();
     baremetal_pipeline::CacheKey::new(&converter, &input)
 }
@@ -318,9 +364,15 @@ fn lookup_key(container: &[u8], settings: &str) -> baremetal_pipeline::CacheKey 
 fn native_present_in(container: &[u8], settings: &str, map: bool) -> bool {
     let Some(cache) = NATIVE.get() else { return false };
     let key = lookup_key(container, settings);
-    cache.path_for(&key).is_file()
-        || (map && (PACKED_MAP.get().and_then(Option::as_ref).is_some_and(|p| p.contains(&key.to_hex()))
-            || map_path(&key).is_some_and(|p| p.is_file())))
+    has_source(cache, MAP.get(), &key, map)
+}
+
+fn has_source(cache: &Cache, map: Option<&TranslationMap>, key: &baremetal_pipeline::CacheKey, include_unused: bool) -> bool {
+    let local = || cache.path_for(key).is_file();
+    let mapped = || map.is_some_and(|source| source.present(key, include_unused));
+    // For already used map entries, check the known source before asking
+    // the filesystem for a second copy that iOS no longer makes.
+    if include_unused { local() || mapped() } else { mapped() || local() }
 }
 
 /// Shaders found in the cache and translated since the start (both hosts). The slow-translation
@@ -464,12 +516,13 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
 
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation (or refusal) out. `ran` tells a miss from a hit.
-struct Translate<F> {
+struct Translate<'a, F> {
+    import: Option<&'a Path>,
     translate: F,
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
         crate::native_entry::ID
     }
@@ -478,7 +531,10 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         // The translation map's entry, taken into the cache as it is: a hit, not a translation.
-        if let Some(entry) = from_map(&baremetal_pipeline::CacheKey::new(self, input)) {
+        if let Some(root) = self.import
+            && let Some(entry) = from_map_in(root, &baremetal_pipeline::CacheKey::new(self, input))
+        {
+            map_hit();
             return Ok(entry);
         }
         self.ran.store(true, Ordering::Relaxed);
@@ -492,8 +548,19 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
+    cached_importing(cache, build, container, translate, MAP.get().map(|m| m.root.as_path()))
+}
+
+fn cached_importing(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    import: Option<&Path>,
+) -> (Result<HostShader, String>, bool) {
     let input = [&build[..], container].concat();
     let converter = Translate {
+        import,
         translate,
         ran: AtomicBool::new(false),
     };
@@ -537,7 +604,7 @@ mod tests {
         let cache = Cache::open(dir.path().join("translated")).unwrap();
         let settings = "the run's options";
         let (name, entry) = map_entry(b"container", settings, |_| Ok(shader()));
-        let converter = Translate { translate: |_: &[u8]| Ok(shader()), ran: AtomicBool::new(false) };
+        let converter = Translate { import: None, translate: |_: &[u8]| Ok(shader()), ran: AtomicBool::new(false) };
         let key = baremetal_pipeline::CacheKey::new(&converter, &[&native_key(settings)[..], b"container"].concat());
         let own = cache.path_for(&key);
         assert_eq!(own.strip_prefix(dir.path().join("translated")).unwrap(), std::path::Path::new(&name));
@@ -549,6 +616,201 @@ mod tests {
         assert_eq!(decode(unseal(&taken).unwrap()), Some(Ok(shader())));
         std::fs::write(map.join(&name), &entry[..entry.len() - 1]).unwrap();
         assert_eq!(from_map_in(&map, &key), None, "a cut-short entry is not");
+    }
+
+    /// Run alone because the process-wide cache and map are set once at startup.
+    #[test]
+    #[ignore]
+    fn first_local_map_hit_does_not_copy_the_translation() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cache");
+        let map = temp.path().join("map");
+        let cache = Cache::open(dir.join("translated")).unwrap();
+        let (name, bytes) = map_entry(b"input", "options", |_| Ok(shader()));
+        let path = map.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(NATIVE.set(cache).is_ok());
+        assert!(MAP.set(TranslationMap::open(map, Some(&dir))).is_ok());
+        assert!(native_present(b"input", "options"));
+        assert!(!native_present_here(b"input", "options"));
+        assert_eq!(native_shader(b"input", "options", |_| panic!("unnecessary translation")), Ok(shader()));
+        assert!(native_present_here(b"input", "options"));
+        assert!(walk(&dir.join("translated")).is_empty(), "a map hit wrote a second translation");
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    fn write_packed(root: &Path, key: &baremetal_pipeline::CacheKey, value: &[u8]) {
+        let mut row = blake3::Hash::from_hex(key.to_hex()).unwrap().as_bytes().to_vec();
+        row.extend(64u64.to_le_bytes());
+        row.extend((value.len() as u32).to_le_bytes());
+        row.extend((value.len() as u32).to_le_bytes());
+        let mut bytes = b"BMCACHE1".to_vec();
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(baremetal_core::warm::crc32(&row).to_le_bytes());
+        bytes.extend(row);
+        bytes.extend(value);
+        std::fs::write(root.join(baremetal_metal::packed_cache::NAME), bytes).unwrap();
+    }
+
+    #[test]
+    fn local_map_use_survives_restart_but_never_supplies_a_missing_translation() {
+        for packed in [false, true] {
+            for refused in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path().join("build");
+                let root = temp.path().join("map");
+                let cache = Cache::open(dir.join("translated")).unwrap();
+                let key = lookup_key(b"input", "settings");
+                let value = if refused { Err("cached refusal".into()) } else { Ok(shader()) };
+                let bytes = seal(encode(&value));
+                let file = map_path_in(&root, &key);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                if packed {
+                    write_packed(&root, &key, &bytes);
+                } else {
+                    std::fs::write(&file, &bytes).unwrap();
+                }
+                let open = || TranslationMap::open(root.clone(), Some(&dir));
+                {
+                    let map = open();
+                    assert!(map.present(&key, true));
+                    assert!(!map.present(&key, false), "first use still participates in compute warmup");
+                    for _ in 0..3 {
+                        assert_eq!(native_cached(&cache, Some(&map), b"input", "settings", |_| panic!("translated a hit")),
+                            (value.clone(), true));
+                    }
+                    assert!(walk(&dir.join("translated")).is_empty());
+                }
+                {
+                    let map = open();
+                    assert!(map.present(&key, false));
+                    assert!(!map.present(&lookup_key(b"input", "other"), false));
+                    let other = TranslationMap::open(root.clone(), Some(&temp.path().join("other")));
+                    assert!(other.present(&key, true));
+                    assert!(!other.present(&key, false));
+                }
+                assert_eq!(std::fs::metadata(dir.join("map-used-v1")).unwrap().len(), 65);
+                std::fs::remove_file(if packed { root.join(baremetal_metal::packed_cache::NAME) } else { file }).unwrap();
+                let missing = open();
+                assert!(!missing.present(&key, false));
+                assert!(!missing.present(&key, true));
+                assert_eq!(native_cached(&cache, Some(&missing), b"input", "settings", |_| Ok(shader())),
+                    (Ok(shader()), false));
+                assert_eq!(decode(unseal(&std::fs::read(cache.path_for(&key)).unwrap()).unwrap()), Some(Ok(shader())));
+            }
+        }
+    }
+
+    #[test]
+    fn map_priority_and_damaged_entries_fall_back_without_importing_a_bad_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("build");
+        let root = temp.path().join("map");
+        let cache = Cache::open(dir.join("translated")).unwrap();
+        let key = lookup_key(b"input", "settings");
+        let native = cache.path_for(&key);
+        let loose = map_path_in(&root, &key);
+        for file in [&native, &loose] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let sealed = |source: &str| seal(encode(&Err(source.to_owned())));
+        std::fs::write(&native, sealed("native")).unwrap();
+        std::fs::write(&loose, sealed("loose")).unwrap();
+        let read = || native_cached(&cache, Some(&TranslationMap::open(root.clone(), Some(&dir))),
+            b"input", "settings", |_| Ok(shader()));
+        write_packed(&root, &key, &sealed("packed"));
+        assert_eq!(read(), (Err("packed".into()), true));
+        write_packed(&root, &key, b"cut");
+        assert_eq!(read(), (Err("native".into()), true));
+        std::fs::write(&native, b"broken").unwrap();
+        assert_eq!(read(), (Err("loose".into()), true));
+        assert_eq!(std::fs::read(&native).unwrap(), b"broken");
+        std::fs::remove_file(&native).unwrap();
+        // Even a correct outer seal does not establish a decodable translation.
+        let bad = seal(b"unknown format".to_vec());
+        std::fs::write(&loose, &bad).unwrap();
+        assert_eq!(read(), (Ok(shader()), false));
+        assert_eq!(std::fs::read(&loose).unwrap(), bad);
+        assert_eq!(read(), (Ok(shader()), true));
+        assert_eq!(decode(unseal(&std::fs::read(&native).unwrap()).unwrap()), Some(Ok(shader())));
+    }
+
+    #[test]
+    fn legacy_loose_import_and_direct_map_both_reject_a_truncated_entry() {
+        for direct in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("build");
+            let root = temp.path().join("map");
+            let cache = Cache::open(dir.join("translated")).unwrap();
+            let map = TranslationMap::open(root.clone(), direct.then_some(dir.as_path()));
+            for (input, good) in [(b"provided".as_slice(), true), (b"damaged".as_slice(), false)] {
+                let key = lookup_key(input, "settings");
+                let path = map_path_in(&root, &key);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let (_, mut bytes) = map_entry(input, "settings", |_| Ok(shader()));
+                if !good { bytes.pop(); }
+                std::fs::write(&path, bytes).unwrap();
+                let (got, hit) = native_cached(&cache, Some(&map), input, "settings", |_| Err("fallback".into()));
+                assert_eq!(hit, good);
+                assert_eq!(got, if good { Ok(shader()) } else { Err("fallback".into()) });
+                assert_eq!(cache.path_for(&key).is_file(), !good || !direct);
+                assert_eq!(map.present(&key, false), good && direct);
+            }
+        }
+    }
+
+    /// Compare the loose map import and iOS direct paths with identical synthetic
+    /// translations. A fresh native directory for each pass measures first use.
+    #[test]
+    #[ignore]
+    fn generated_map_storage_benchmark() {
+        use std::time::Instant;
+        const N: u32 = 256;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("map");
+        let settings = "synthetic";
+        let make = |i: u32| {
+            let mut h = shader();
+            h.dxil = vec![i as u8; 65536];
+            h
+        };
+        for i in 0..N {
+            let (name, bytes) = map_entry(&i.to_le_bytes(), settings, |_| Ok(make(i)));
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        for round in 0..10 {
+            for direct in [round % 2 == 1, round % 2 == 0] {
+                let local = tempfile::tempdir_in(tmp.path()).unwrap();
+                let dir = local.path();
+                let cache = Cache::open(dir.join("translated")).unwrap();
+                let open = || TranslationMap::open(root.clone(), direct.then_some(dir));
+                let map = open();
+                let start = Instant::now();
+                for i in 0..N {
+                    let (v, hit) = native_cached(&cache, Some(&map), &i.to_le_bytes(), settings, |_| panic!("miss"));
+                    assert!(hit);
+                    assert_eq!(v.unwrap(), make(i));
+                }
+                let elapsed = start.elapsed();
+                drop(map);
+                let start = Instant::now();
+                let reopened = open();
+                for i in 0..N {
+                    let k = lookup_key(&i.to_le_bytes(), settings);
+                    assert!(has_source(&cache, Some(&reopened), &k, false));
+                }
+                let restart = start.elapsed();
+                let files = walk(dir);
+                let bytes: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).sum();
+                if direct { assert_eq!((bytes, files.len()), (65 * u64::from(N), 1)); }
+                else { assert_eq!(files.len(), N as usize); }
+                println!("round={round} direct={direct} us={} prewarm_us={} bytes={bytes} files={}",
+                    elapsed.as_micros(), restart.as_micros(), files.len());
+            }
+        }
     }
 
     fn shader() -> HostShader {
@@ -672,7 +934,7 @@ mod tests {
         };
         let first = Cache::open(dir.path()).unwrap();
         let input = [&native_key(&settings())[..], b"container"].concat();
-        let probe = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
+        let probe = Translate { import: None, translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
         let path = first.path_for(&baremetal_pipeline::CacheKey::new(&probe, &input));
         assert!(!path.is_file());
         assert_eq!(cached(&first, &native_key(&settings()), b"container", translate).1, false);

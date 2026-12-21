@@ -244,8 +244,8 @@ pub fn before_title() {
     tracing::info!(secs = started.elapsed().as_secs(), "shader stage before the title done; starting the title");
 }
 
-/// Puts the translation of the kept container in `file` into the phone's cache, unless it is there:
-/// from the translation map, else translated. Returns the index of its count in [`before_title`].
+/// Prepare a kept container unless the phone has already used a local translation.
+/// Mapped entries remain in the map. Returns the index of the startup counter.
 /// A compute shader new to the phone goes into `compute`.
 #[cfg(target_vendor = "apple")]
 fn translate_one(file: &std::path::Path, gate: &Gate, compute: &Mutex<Vec<(String, HostShader)>>) -> usize {
