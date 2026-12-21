@@ -32,6 +32,8 @@ pub mod frame_time;
 #[cfg(target_vendor = "apple")]
 pub mod gfx;
 #[cfg(any(target_vendor = "apple", test))]
+mod encoder_label;
+#[cfg(any(target_vendor = "apple", test))]
 mod gate_trace;
 #[cfg(target_vendor = "apple")]
 pub mod mem;

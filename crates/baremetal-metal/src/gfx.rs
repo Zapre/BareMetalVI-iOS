@@ -4877,18 +4877,6 @@ fn failure_line(cb: &ProtocolObject<dyn MTLCommandBuffer>, e: &objc2_foundation:
     )
 }
 
-/// Caps an encoder label.
-fn cap_label_str(mut s: String) -> String {
-    if s.len() > 600 {
-        let mut n = 600;
-        while !s.is_char_boundary(n) {
-            n -= 1;
-        }
-        s.truncate(n);
-    }
-    s
-}
-
 #[cfg(test)]
 std::thread_local! {
     /// Tests: which of this thread's next blit passes are refused, as when the command buffer
@@ -4906,10 +4894,13 @@ impl Metal {
     /// The capped label for an encoder, kept for the command buffer's description.
     /// The command buffer's description keeps the whole label when `BAREMETAL_TRACE_COMMITS` logs it
     /// (a capped one hid the end of a 17-dispatch pass, #79).
-    fn cap_label(&self, s: String) -> Retained<objc2_foundation::NSString> {
-        let capped = cap_label_str(s.clone());
-        let n = objc2_foundation::NSString::from_str(&capped);
-        self.trace_enc.borrow_mut().push(if commits_traced() { s } else { capped });
+    fn cap_label(&self, mut s: String) -> Retained<objc2_foundation::NSString> {
+        let limit = s.floor_char_boundary(crate::encoder_label::LIMIT);
+        let n = objc2_foundation::NSString::from_str(&s[..limit]);
+        if !commits_traced() {
+            s.truncate(limit);
+        }
+        self.trace_enc.borrow_mut().push(s);
         n
     }
 
@@ -5888,24 +5879,18 @@ impl Metal {
         }
         if self.trace_fails {
             let names = self.pipe_names.borrow();
-            let mut l = String::from("compute: ");
-            for d in dispatches.iter().filter(|d| runs(d)) {
+            let items = dispatches.iter().filter(|d| runs(d)).map(|d| {
                 let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
-                match names.get(&k) {
-                    Some(n) => l.push_str(n),
-                    None => l.push_str(&format!("{k:#x}")),
-                }
-                match d.indirect {
-                    // The record as title memory holds it now: what earlier command buffers
-                    // left there, not what this one's earlier passes will write.
+                (k, move || match d.indirect {
                     Some((_, title)) => {
-                        // SAFETY: the caller resolved three words at `title` inside the live buffer.
-                        let w: [u32; 3] = unsafe { title.cast::<[u32; 3]>().read_unaligned() };
-                        l.push_str(&format!(" indirect{w:?}; "));
+                        // SAFETY: the caller resolved three words at title inside the live buffer.
+                        // This is still the state visible before commit, not the GPU readback.
+                        crate::encoder_label::Size::Indirect(unsafe { title.cast::<[u32; 3]>().read_unaligned() })
                     }
-                    None => l.push_str(&format!(" {}x{}x{}; ", d.groups[0], d.groups[1], d.groups[2])),
-                }
-            }
+                    None => crate::encoder_label::Size::Direct(d.groups),
+                })
+            });
+            let l = crate::encoder_label::compute(&names, items, commits_traced());
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.end();
@@ -6587,21 +6572,8 @@ impl Metal {
         if self.trace_fails {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
             let names = self.pipe_names.borrow();
-            let mut seen: Vec<(usize, usize)> = Vec::new();
-            for d in &rp.draws {
-                let k = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
-                match seen.iter_mut().find(|(p, _)| *p == k) {
-                    Some((_, n)) => *n += 1,
-                    None => seen.push((k, 1)),
-                }
-            }
-            let mut l = format!("render: {} draws", rp.draws.len());
-            for (k, n) in seen {
-                match names.get(&k) {
-                    Some(name) => l.push_str(&format!("; {name} x{n}")),
-                    None => l.push_str(&format!("; {k:#x} x{n}")),
-                }
-            }
+            let keys = rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
+            let mut l = crate::encoder_label::render(&names, keys, commits_traced());
             // `BAREMETAL_TRACE_SPLIT_DRAWS`: a pass of one draw says which draw it is.
             if let [d] = rp.draws.as_slice()
                 && crate::split_trace::on()
