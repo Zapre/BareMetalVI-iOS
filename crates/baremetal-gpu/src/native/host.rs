@@ -5946,6 +5946,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return (*g, maps.clone());
         }
+        // Only edit an exclusively held snapshot. A concurrent scan may still
+        // need its original addresses and pool offsets.
+        if let Some((generation, maps)) = self.maps.borrow_mut().as_mut()
+            && let Some(old) = Rc::get_mut(maps)
+            && let Some(next) = self.memory.refresh_gpu_mappings(*generation, old)
+        {
+            *generation = next;
+            return (next, maps.clone());
+        }
         let (generation, mappings) = self.memory.gpu_mappings();
         let maps = Rc::new(mappings);
         *self.maps.borrow_mut() = Some((generation, maps.clone()));
@@ -8354,6 +8363,26 @@ mod tests {
         h.memory().mapped(0x7001_0000, 0x1_0000, &pool, 0x1_0000);
         let (g2, c) = h.mapping_list();
         assert!(g2 != g && c.len() == 2);
+    }
+
+    #[test]
+    fn mapping_list_only_updates_an_unshared_snapshot_in_place() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        for i in 0..512 { h.memory().mapped(1024 * i, 1024, &pool, 1024 * i); }
+        let (_, first) = h.mapping_list();
+        h.memory().unmapped(0, 1024);
+        let (_, second) = h.mapping_list();
+        assert_eq!(first[0].at, 0);
+        assert_eq!(second[0].at, 1024);
+        let allocation = second.as_ptr();
+        drop(second);
+        h.memory().mapped(2048, 1024, &pool, 0);
+        let (g, third) = h.mapping_list();
+        assert_eq!(third.as_ptr(), allocation);
+        assert_eq!(third[1].offset, 0);
+        assert_eq!((g, (*third).clone()), h.memory().gpu_mappings());
     }
 
     #[test]

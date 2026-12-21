@@ -321,6 +321,9 @@ struct Inner {
     /// from which the log is whole.
     changes: std::collections::VecDeque<(u64, usize, usize)>,
     changes_floor: u64,
+    /// Pool metadata replacement and empty cuts cannot be described by half-open changes.
+    /// A full GPU mapping snapshot is required across either event.
+    gpu_snapshot_floor: u64,
     /// `range-verify`: each range's [`clipped_signature`] as of its last walk.
     clipped: baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>,
 }
@@ -377,6 +380,26 @@ pub fn range_verify_counts() -> (u64, u64, u64) {
 pub struct Cursor(u64);
 
 impl Inner {
+    fn append_gpu_maps(
+        &self, range: impl std::ops::RangeBounds<usize>, out: &mut Vec<super::addr::Mapping>,
+    ) {
+        let mut last: Option<&PoolInfo> = None;
+        for (&at, m) in self.maps.range(range) {
+            if last.is_none_or(|p| p.id != m.pool) {
+                last = self.pools.get(&m.pool);
+            }
+            let Some(pool) = last else { continue };
+            out.push(super::addr::Mapping {
+                at: at as u64,
+                len: m.len as u64,
+                pool: pool.id,
+                base: pool.base,
+                pool_len: pool.len as u64,
+                offset: m.offset as u64,
+            });
+        }
+    }
+
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     fn changes_after(&self, since: u64) -> Option<Vec<(usize, usize)>> {
@@ -407,6 +430,9 @@ impl Inner {
     }
 
     fn note_change(&mut self, start: usize, end: usize) {
+        if start >= end {
+            self.gpu_snapshot_floor = self.generation;
+        }
         if self.changes.len() == CHANGES_KEPT
             && let Some((g, ..)) = self.changes.pop_front()
         {
@@ -908,22 +934,96 @@ impl PoolTable {
     pub(super) fn gpu_mappings(&self) -> (u64, Vec<super::addr::Mapping>) {
         let g = self.lock();
         let mut out = Vec::with_capacity(g.maps.len());
-        let mut last: Option<&PoolInfo> = None;
-        for (&at, m) in &g.maps {
-            if last.is_none_or(|p| p.id != m.pool) {
-                last = g.pools.get(&m.pool);
-            }
-            let Some(pool) = last else { continue };
-            out.push(super::addr::Mapping {
-                at: at as u64,
-                len: m.len as u64,
-                pool: pool.id,
-                base: pool.base,
-                pool_len: pool.len as u64,
-                offset: m.offset as u64,
-            });
-        }
+        g.append_gpu_maps(.., &mut out);
         (g.generation, out)
+    }
+
+    /// Refresh a previous gpu_mappings snapshot. A cut can change both ends of an
+    /// existing entry, so replace the whole old entry even when only its middle moved.
+    /// Capture the edits at one generation, then copy untouched spans outside the lock.
+    pub(super) fn refresh_gpu_mappings(
+        &self, since: u64, old: &mut Vec<super::addr::Mapping>,
+    ) -> Option<u64> {
+        let g = self.lock();
+        let count = g.maps.len();
+        // For a large sweep or a small table prefer one ordered walk. A release can
+        // log many disjoint changes under a single generation.
+        if since < g.gpu_snapshot_floor || since > g.generation || count < 256 || old.len() < 256
+            || g.changes.iter().rev().nth(1024).is_some_and(|c| c.0 > since)
+        {
+            return None;
+        }
+        let mut windows = g.changes_after(since)?;
+        for (a, b) in &mut windows {
+            let start = old.partition_point(|m| m.at < *a as u64);
+            if start != 0 {
+                let left = old[start - 1];
+                if left.at + left.len > *a as u64 {
+                    *a = left.at as usize;
+                }
+            }
+            let end = old.partition_point(|m| m.at < *b as u64);
+            if end != 0 {
+                let right = old[end - 1];
+                *b = (*b).max((right.at + right.len) as usize);
+            }
+        }
+        // Disjoint cuts through the same old entry now cover the same window.
+        windows.dedup_by(|next, last| {
+            if next.0 > last.1 { return false; }
+            last.1 = last.1.max(next.1);
+            true
+        });
+        struct Edit {
+            // New entries and the contiguous old entries that follow them.
+            incoming: std::ops::Range<usize>,
+            keep: std::ops::Range<usize>,
+            dest: usize,
+        }
+        let mut edits: Vec<Edit> = Vec::with_capacity(windows.len());
+        let mut inserted = Vec::new();
+        let mut removed = 0;
+        for (a, b) in windows {
+            let first = old.partition_point(|m| m.at < a as u64);
+            let end = old.partition_point(|m| m.at < b as u64);
+            if let Some(previous) = edits.last_mut() {
+                previous.keep.end = first;
+            }
+            let start = inserted.len();
+            let dest = first - removed + start;
+            removed += end - first;
+            // Each new mapping logged its entire range. Fragments of old mappings
+            // are contained by the expansion above.
+            g.append_gpu_maps(a..b, &mut inserted);
+            edits.push(Edit { incoming: start..inserted.len(), keep: end..old.len(), dest });
+        }
+        if old.len() - removed + inserted.len() != count {
+            return None;
+        }
+        let generation = g.generation;
+        drop(g);
+        if old.len() < count {
+            if old.capacity() < count {
+                old.reserve_exact(count - old.len() + 1024);
+            }
+            old.resize(count, old[0]);
+        }
+        // Kept spans have the same order in both lists. Left shifts cannot hit a
+        // pending right shift: that span ends even earlier than its destination.
+        // Shift left from the front, right from the back, then fill the holes.
+        for e in &edits {
+            let dest = e.dest + e.incoming.len();
+            if dest < e.keep.start { old.copy_within(e.keep.clone(), dest); }
+        }
+        for e in edits.iter().rev() {
+            let dest = e.dest + e.incoming.len();
+            if dest > e.keep.start { old.copy_within(e.keep.clone(), dest); }
+        }
+        for e in edits {
+            old[e.dest..e.dest + e.incoming.len()].copy_from_slice(&inserted[e.incoming]);
+        }
+        old.truncate(count);
+        Some(generation)
     }
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
@@ -1207,7 +1307,11 @@ impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
         let mut g = self.lock();
         g.generation += 1;
-        g.pools.insert(pool.id, pool.clone());
+        if let Some(old) = g.pools.insert(pool.id, pool.clone())
+            && (old.base != pool.base || old.len != pool.len)
+        {
+            g.gpu_snapshot_floor = g.generation;
+        }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -1281,6 +1385,156 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    #[test]
+    fn incremental_snapshots_preserve_splits_holes_and_pool_identity() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        let q = pool(2);
+        for i in 0..512 {
+            t.mapped(4096 * i, 4096, &p, 4096 * i);
+        }
+        let first = t.gpu_mappings();
+        t.mapped(64, 128, &q, 70);
+        t.unmapped(512, 500);
+        t.mapped(1012, 8, &q, 700);
+        t.unmapped(4100, 3 * 4096);
+        t.mapped(512 * 4096, 4096, &p, 0);
+        let mut maps = first.1.clone();
+        let next = (t.refresh_gpu_mappings(first.0, &mut maps).unwrap(), maps);
+        assert_eq!(next, t.gpu_mappings());
+        assert_eq!((first.1[0].len, first.1.len()), (4096, 512));
+        t.pool_released(&q);
+        t.pool_created(&PoolInfo { base: q.base + 64, ..q.clone() });
+        t.mapped(4100, 300, &q, 4);
+        let mut maps = next.1;
+        let third = (t.refresh_gpu_mappings(next.0, &mut maps).unwrap(), maps.clone());
+        assert_eq!(third, t.gpu_mappings());
+        t.pool_created(&PoolInfo { base: p.base + 32, ..p.clone() });
+        assert!(t.refresh_gpu_mappings(third.0, &mut maps).is_none());
+        let mut latest = t.gpu_mappings();
+        t.unmapped(27, 0);
+        assert!(t.refresh_gpu_mappings(latest.0, &mut latest.1).is_none());
+        for i in 0..=CHANGES_KEPT {
+            t.mapped(2048, 16, &p, i);
+        }
+        assert!(t.refresh_gpu_mappings(latest.0, &mut latest.1).is_none());
+    }
+
+    #[test]
+    fn incremental_snapshots_match_full_walk_after_mixed_edits() {
+        let t = PoolTable::default();
+        let anchor = pool(1);
+        for i in 0..300 {
+            t.mapped(0x100_0000 + 1024 * i, 1024, &anchor, 1024 * i);
+        }
+        let mut state = 2317u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize
+        };
+        let mut prior = t.gpu_mappings();
+        for step in 0..600 {
+            for _ in 0..1 + random() % 60 {
+                let (at, len) = (random() % 0x10_0000, 1 + random() % 8192);
+                let p = pool(2 + random() % 5);
+                match random() % 128 {
+                    0 => t.pool_released(&p),
+                    1..=25 => t.unmapped(at, len),
+                    _ => t.mapped(at, len, &p, random() % 0x10_0000),
+                }
+            }
+            prior.0 = t.refresh_gpu_mappings(prior.0, &mut prior.1).unwrap();
+            assert_eq!(prior, t.gpu_mappings(), "step {step}");
+        }
+    }
+
+    #[test]
+    fn incremental_snapshots_remain_coherent_during_remaps() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        for i in 0..512 { t.mapped(i * 1024, 1024, &p, 0); }
+        let mut prior = t.gpu_mappings();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for offset in 1..=10000 { t.mapped(0, 1024, &p, offset); }
+            });
+            loop {
+                if let Some(g) = t.refresh_gpu_mappings(prior.0, &mut prior.1) {
+                    prior.0 = g;
+                } else {
+                    prior = t.gpu_mappings();
+                }
+                assert_eq!(prior.0, 512 + prior.1[0].offset);
+                assert_eq!(prior.1.len(), 512);
+                if prior.0 == 10512 { break; }
+                std::thread::yield_now();
+            }
+        });
+    }
+
+    /// Replay the mapping events in recorder order. Follows are comparison points,
+    /// independent of when any particular consumer requested the ordered list.
+    #[test]
+    #[ignore = "release comparison on BAREMETAL_POOL_REPLAY mapping metadata"]
+    fn mapping_snapshots_on_pool_trace() {
+        use super::super::pool_trace::{Record, read_cut};
+        use std::time::Instant;
+        let path = std::env::var("BAREMETAL_POOL_REPLAY").expect("set BAREMETAL_POOL_REPLAY");
+        let (_, events, cut) = read_cut(std::fs::File::open(path).unwrap(), true).unwrap();
+        let t = PoolTable::default();
+        let mut prior = t.gpu_mappings();
+        let (mut rebuilt, mut refreshed, mut same, mut peak) = (0, 0, 0, 0);
+        let (mut full_ns, mut update_ns) = (0, 0);
+        let mut order = 0;
+        for event in events {
+            match event {
+                Record::Map { title_at, len, pool: Some(id), offset, .. } => {
+                    let info = PoolInfo { id: id as usize, base: 0, len: 1 << 32, memory_entry: None };
+                    t.mapped(title_at as usize, len as usize, &info, offset as usize);
+                }
+                Record::Unmap { title_at, len, .. } | Record::Map { title_at, len, pool: None, .. } => {
+                    t.unmapped(title_at as usize, len as usize);
+                }
+                Record::Follow { .. } | Record::FollowSame { .. } => {
+                    if t.generation() == prior.0 {
+                        same += 1;
+                        continue;
+                    }
+                    let full = || {
+                        let start = Instant::now();
+                        let result = t.gpu_mappings();
+                        (result, start.elapsed().as_nanos())
+                    };
+                    let mut update = || {
+                        let start = Instant::now();
+                        let next = t.refresh_gpu_mappings(prior.0, &mut prior.1);
+                        if let Some(g) = next {
+                            prior.0 = g;
+                        } else {
+                            prior = t.gpu_mappings();
+                        }
+                        (start.elapsed().as_nanos(), next.is_some())
+                    };
+                    let ((expected, a), (b, hit)) = if order % 2 == 0 {
+                        (full(), update())
+                    } else {
+                        let x = update();
+                        (full(), x)
+                    };
+                    assert_eq!(prior, expected);
+                    peak = peak.max(prior.1.len());
+                    if hit { refreshed += 1; } else { rebuilt += 1; }
+                    order += 1;
+                    full_ns += a;
+                    update_ns += b;
+                }
+                _ => {}
+            }
+        }
+        assert!(refreshed > 0);
+        println!("cut {cut} peak {peak} same {same} refresh {refreshed} rebuild {rebuilt} full ns {full_ns} update ns {update_ns}");
     }
 
     /// A cursor sees each change once: the ranges since it, merged, and nothing the next time; a
