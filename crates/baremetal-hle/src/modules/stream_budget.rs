@@ -123,6 +123,7 @@ unsafe fn known_build(base: usize, len: usize) -> bool {
 
 /// The main image's base if it is the build these offsets are of. `None` until the image is mapped;
 /// `Some(None)` for another build.
+#[cfg(target_vendor = "apple")]
 fn title() -> Option<Option<usize>> {
     static TITLE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     if let Some(known) = TITLE.get() {
@@ -133,6 +134,12 @@ fn title() -> Option<Option<usize>> {
     // SAFETY: the mapped image holds both ends of what is read (asked of the loader's tables).
     let known = image(base + SETTER) == Some(base) && image(base + IMAGE_LEAST - 1) == Some(base) && unsafe { known_build(base, IMAGE_LEAST) };
     Some(*TITLE.get_or_init(|| known.then_some(base)))
+}
+
+// The portable host has no native loader or mapped title to query.
+#[cfg(not(target_vendor = "apple"))]
+fn title() -> Option<Option<usize>> {
+    None
 }
 
 /// The title's image if it is the build these modules know: `None` until it is mapped, `Some(None)` for
@@ -514,6 +521,7 @@ fn relief_asked() -> Option<ReliefAsked> {
 
 /// Starts relief's thread if `BAREMETAL_STREAM_RELIEF` asks for it (module notes above `HOLD_FRAMES`).
 /// Call it once, when the title's image is mapped.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub(crate) fn start_relief() {
     let Some(asked) = relief_asked() else {
         return;

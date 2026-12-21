@@ -23,8 +23,10 @@
 //! The title changes the lists while they are read. A page taken again meanwhile gives a link that is not
 //! one: so a bad link counts only if the page's head and count are the same after the walk as before it.
 
+#[cfg(target_vendor = "apple")]
 use super::command_page_trap::{Asked, Trap};
 use std::collections::HashSet;
+#[cfg(target_vendor = "apple")]
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -157,6 +159,7 @@ pub(super) unsafe fn pool_in(base: usize) -> Option<Pool> {
 }
 
 /// Whether `[at, at + len)` is mapped and readable.
+#[cfg(target_vendor = "apple")]
 pub(super) fn readable(at: u64, len: u64) -> bool {
     use baremetal_platform::mem::{self, Protect};
     let (mut next, end) = (at as usize, (at + len) as usize);
@@ -171,6 +174,7 @@ pub(super) fn readable(at: u64, len: u64) -> bool {
 
 /// The pool once [`watch`] has found it, for [`host_write`]: its address (0 until then), its descriptors, the
 /// page count and a page's size.
+#[cfg(target_vendor = "apple")]
 static KNOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// A write into title memory that goes through the host: `[at, at + len)`, by `what` (a storage read's
@@ -179,6 +183,7 @@ static KNOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// was given back is what covers the nodes of its list. `title` says the bytes are the title's own (its
 /// `memcpy`): those are logged only for a page that is not in use, where the title should not be writing.
 /// One atomic load while the watch is off or the pool not yet known.
+#[cfg(target_vendor = "apple")]
 pub(crate) fn host_write(what: &'static str, at: usize, len: usize, title: bool) {
     let base = KNOWN[0].load(Ordering::Relaxed);
     if base == 0 || len == 0 {
@@ -220,6 +225,7 @@ pub(crate) fn host_write(what: &'static str, at: usize, len: usize, title: bool)
 }
 
 /// The calls the current thread is in, innermost first, named as the stall report names them.
+#[cfg(target_vendor = "apple")]
 pub(crate) fn callers() -> String {
     #[cfg(target_arch = "aarch64")]
     {
@@ -243,6 +249,7 @@ pub(crate) fn callers() -> String {
 
 /// The other title addresses that show the memory of `[at, at + len)`, if there are any: how many 64 KiB
 /// pieces, and the first few as `address also at address`.
+#[cfg(target_vendor = "apple")]
 fn other_views(at: u64, len: u64) -> Option<String> {
     let mut others = Vec::new();
     super::xmem_physical::aliases(at as usize, len as usize, &mut others);
@@ -256,6 +263,7 @@ fn other_views(at: u64, len: u64) -> Option<String> {
 /// Starts the watch if the switch asks for it, and has the GPU side log the value writes into the command
 /// pages if its switch does (`BAREMETAL_TRACE_VALUE_WRITES`: only this module knows where the pages are).
 /// Once; it costs a thread that reads.
+#[cfg(target_vendor = "apple")]
 pub fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -285,6 +293,7 @@ pub fn start() {
     });
 }
 
+#[cfg(target_vendor = "apple")]
 fn watch(every: Option<Duration>, values: bool, asked: Asked) {
     // The title's image, then its pool: both come during the boot.
     let pool = loop {

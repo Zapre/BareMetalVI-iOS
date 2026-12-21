@@ -408,6 +408,7 @@ pub fn start() {
             return;
         };
         // `BAREMETAL_HEAP_OWNERS_KIB`: 1 MiB unless set; a lower size names more owners and walks more stacks.
+        #[cfg(target_vendor = "apple")]
         if let Some(kib) = baremetal_core::switches::HEAP_OWNERS_KIB.var().ok().and_then(|v| v.trim().parse::<usize>().ok()) {
             let from = crate::heap_watch::follow_from(kib.saturating_mul(1024));
             tracing::info!(from_kib = from >> 10, "footprint: heap blocks are followed by the place that asked for them from this size");
