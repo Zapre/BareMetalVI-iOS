@@ -1201,7 +1201,7 @@ fn clean() {
     for removal in &removals {
         // Checked again here, at the last step before a file goes.
         let Some(path) = crate::data::storage_path(&removal.path)
-            .filter(|_| !crate::storage::never(&removal.path))
+            .filter(|_| crate::storage::allowed_in_clean(&removal.path, &build))
         else {
             failed += 1;
             continue;

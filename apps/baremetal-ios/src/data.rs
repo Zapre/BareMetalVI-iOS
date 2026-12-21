@@ -128,6 +128,18 @@ pub fn apply_environment() -> Vec<String> {
             "settings: {name} left unset (the settings file says `unset`)"
         ));
     }
+    if crate::offline::quiet(mode(), docs.join("offline-profile").is_file()) {
+        // SAFETY: the same single-threaded startup window as default_env above.
+        unsafe {
+            for name in crate::offline::CAPTURES {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("BAREMETAL_THREAD_LOAD", "0");
+        }
+        set.push(String::from(
+            "Offline play skips pool, pass, frame and thread profiling. Add Documents/offline-profile before launch to retain the configured diagnostics.",
+        ));
+    }
     set
 }
 
@@ -245,9 +257,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // Never follow a link into a different tree during a cleanup inventory.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
             walk(&path, out);
-        } else {
+        } else if kind.is_file() {
             out.push(path);
         }
     }

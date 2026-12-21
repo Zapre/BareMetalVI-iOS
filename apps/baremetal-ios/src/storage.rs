@@ -34,7 +34,7 @@
 //!
 //! Never: the packs and their overlays (`.gpk.add`, `.gpk.more`, the miss list), the title's saves
 //! (everything under `Documents/baremetal` but that temp folder),
-//! anything under `Caches/` (the Metal pipeline archive and the phone's own translations), the logs
+//! all caches except an older translator's hashed entries in our own native-shaders folder, the logs
 //! themselves, the settings and the sync's records. [`never`] says so for every path and [`plan`]
 //! checks each removal against it.
 
@@ -78,6 +78,7 @@ pub struct Removal {
     pub why: &'static str,
 }
 
+pub const WHY_NATIVE_BUILD: &str = "on-device translations for other shader builds";
 pub const WHY_OTHER_BUILD: &str = "translations of other builds";
 pub const WHY_OLD_SET: &str = "translations the PC no longer lists for this build";
 pub const WHY_LIBRARY: &str = "shader libraries the PC no longer lists";
@@ -194,7 +195,32 @@ fn is_report(path: &str) -> bool {
     path.starts_with("Documents/logs/") && file.starts_with("metrickit-") && file.ends_with(".json")
 }
 
-/// Whether `path` is something 'Clean' never removes, whatever [`plan`]'s rules say.
+/// Only our translation cache's exact build/translated/xx/yyyy... paths. The active build
+/// always stays, as do the shared metal/, linked/, pipeline archives, and unknown files.
+fn old_native_entry(path: &str, active: &str) -> bool {
+    let Some(tail) = path.strip_prefix("Caches/baremetal/cache/native-shaders/") else {
+        return false;
+    };
+    let mut parts = tail.split('/');
+    let (Some(build), Some("translated"), Some(shard), Some(key), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    is_build_folder(active)
+        && is_build_folder(build)
+        && !build.eq_ignore_ascii_case(active)
+        && shard.len() == 2
+        && key.len() == 62
+        && shard.bytes().chain(key.bytes()).all(|b| b.is_ascii_hexdigit())
+}
+
+/// Check again at removal. The automatic title-temp pass only uses the stricter never().
+pub fn allowed_in_clean(path: &str, build: &str) -> bool {
+    old_native_entry(path, build) || !never(path)
+}
+
+/// Default protection for the automatic cleanup and every ordinary Clean candidate.
 pub fn never(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("Documents/") else {
         // Caches: the pipeline archive and the phone's own translations. tmp: only the zip and
@@ -295,7 +321,9 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
         .collect();
 
     for e in entries {
-        let why = if title_temp.contains(&e.path) {
+        let why = if old_native_entry(&e.path, ctx.build) {
+            (e.modified != 0 && age(e) >= TEMP_AGE).then_some(WHY_NATIVE_BUILD)
+        } else if title_temp.contains(&e.path) {
             Some(WHY_TITLE_TEMP)
         } else if e.path == "tmp/baremetal-report.zip" {
             Some(WHY_ZIP)
@@ -349,7 +377,7 @@ pub fn plan(entries: &[Entry], ctx: &Context) -> (Vec<Removal>, Vec<String>) {
         };
         if let Some(why) = why {
             // The rules above name nothing of these; were one changed, this still holds.
-            if !never(&e.path) {
+            if allowed_in_clean(&e.path, ctx.build) {
                 out.push(Removal {
                     path: e.path.clone(),
                     bytes: e.bytes,
@@ -609,6 +637,34 @@ mod tests {
         let mut v: Vec<(&str, &str)> = plan.0.iter().map(|r| (r.path.as_str(), r.why)).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn native_cleanup_is_limited_to_inactive_builds_and_known_cache_keys() {
+        let root = "Caches/baremetal/cache/native-shaders";
+        let key = "9".repeat(62);
+        let old = format!("{root}/{OLD_BUILD}/translated/0b/{key}");
+        let recent = format!("{root}/{OLD_BUILD}/translated/01/{key}");
+        let active = format!("{root}/{BUILD}/translated/0b/{key}");
+        let mut entries = vec![e(&old, 42, TEMP_AGE), e(&recent, 21, TEMP_AGE - 1)];
+        assert!(never(&old));
+        assert!(!allowed_in_clean(&old, ""));
+        assert!(!allowed_in_clean(&old, &OLD_BUILD.to_uppercase()));
+        assert!(allowed_in_clean(&old, BUILD));
+        for path in [
+            active,
+            format!("{root}/metal/translated/0b/{key}"),
+            format!("{root}/{OLD_BUILD}/linked/0b/{key}"),
+            format!("{root}/{OLD_BUILD}/translated/../{key}"),
+            format!("{root}/{OLD_BUILD}/translated/0b/{key}.tmp"),
+            format!("{root}/{OLD_BUILD}/translated/0b/{key}/another"),
+            format!("{root}/{OLD_BUILD}/translated/0b/{}", "x".repeat(62)),
+            format!("Caches/system/{OLD_BUILD}/translated/0b/{key}"),
+        ] {
+            assert!(!allowed_in_clean(&path, BUILD));
+            entries.push(e(&path, 1, TEMP_AGE));
+        }
+        assert_eq!(removed(&set(&[]).plan(&entries)), vec![(old.as_str(), WHY_NATIVE_BUILD)]);
     }
 
     #[test]

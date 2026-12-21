@@ -33,6 +33,25 @@ impl Mode {
     }
 }
 
+/// The connected test profile can write a half-GiB trace and thousands of timing
+/// records. Keep it intact on disk. A second marker lets a developer profile an
+/// offline run without allowing a PC connection.
+pub(crate) fn quiet(mode: Mode, profile_marker: bool) -> bool {
+    mode == Mode::Local && !profile_marker
+}
+
+/// These diagnostics are enabled by presence, numeric value or a path. Remove them
+/// from the process environment, since setting "0" still enables some of them.
+pub(crate) const CAPTURES: &[&str] = &[
+    "BAREMETAL_POOL_TRACE",
+    "BAREMETAL_PASS_TIMING",
+    "BAREMETAL_PASS_TIMING_BY_PROGRAM",
+    "BAREMETAL_TRACE_FRAME_TIME",
+    "BAREMETAL_TRACE_RESIDENCY",
+    "BAREMETAL_TRACE_TITLE_LOCK",
+    "BAREMETAL_TRACE_HELD_WRITES",
+];
+
 /// A sparse builder's .done file records the number of original bytes kept. This is an
 /// advisory only. An unrecognised marker cannot establish that the pack is complete.
 pub(crate) fn sparse_marker(text: &str) -> bool {
@@ -73,6 +92,18 @@ mod tests {
         assert!(matches!(mode(), Mode::Unavailable(_)));
         assert_eq!(mode().link_key(Some(&key)), None);
         assert_eq!(Mode::at_launch(None).link_key(Some(&key)), None);
+    }
+
+    #[test]
+    fn ordinary_offline_play_skips_recording_without_changing_link_policy() {
+        assert!(quiet(Mode::Local, false));
+        assert!(!quiet(Mode::Local, true));
+        assert!(!quiet(Mode::Normal, false));
+        assert!(!quiet(Mode::Normal, true));
+        assert!(CAPTURES.contains(&"BAREMETAL_POOL_TRACE"));
+        assert!(!CAPTURES.contains(&"BAREMETAL_TRACE_GPU_FAILS"));
+        assert!(!CAPTURES.contains(&"BAREMETAL_FAULT_STACK"));
+        assert!(Mode::Local.link_key(Some(&"aa".repeat(32))).is_none());
     }
 
     #[test]
