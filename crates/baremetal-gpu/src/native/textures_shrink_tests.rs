@@ -302,6 +302,38 @@ fn far_over_the_budget_textures_a_draw_or_the_submission_names_stay_whole() {
     assert_eq!(t.textures[&1].dropped, 0);
 }
 
+#[test]
+fn budget_scan_stamps_named_textures_and_protects_held_or_unretired_copies() {
+    let (mut t, _mem) = shown_texture(512, 10);
+    t.set_texture_budget(1);
+    t.cold_heap_evict = true;
+    t.shrink_far_over = 0;
+    let check = |t: &mut Title<Recording>, serial: u64| {
+        t.budget.serial = serial - 1;
+        t.budget.next_check = 0;
+        t.keep_to_budget();
+    };
+    t.budget.named.insert(1, 1);
+    check(&mut t, 400);
+    assert_eq!(t.textures[&1].used, 400);
+    t.budget.named.remove(&1);
+    check(&mut t, 527);
+    assert_eq!(t.textures[&1].dropped, 0, "only 127 idle submissions");
+
+    let held = t.textures[&1].texture.clone();
+    check(&mut t, 528);
+    assert_eq!(t.textures[&1].dropped, 0, "a third owner still holds the copy");
+    drop(held);
+    t.retired_epoch = 4;
+    check(&mut t, 529);
+    assert_eq!(t.textures[&1].dropped, 0, "last named at the retirement boundary");
+    assert_eq!(t.textures[&1].used, 400, "a heap entry alone does not refresh use");
+    t.retired_epoch = 5;
+    check(&mut t, 530);
+    assert_eq!(t.textures[&1].dropped, 1, "eligible for its ordinary tail first");
+    assert!(t.host.texture_in_use(1));
+}
+
 /// Far over the budget, checks come every `FAR_RECHECK` submissions, not every `RECHECK`.
 #[test]
 fn far_over_the_budget_checks_come_sooner() {

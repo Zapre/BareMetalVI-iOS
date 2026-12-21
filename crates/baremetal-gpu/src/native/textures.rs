@@ -5288,33 +5288,45 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
         let (mut candidates, mut cold_heap, mut shrinkable, mut shown) = (Vec::new(), Vec::new(), Vec::new(), 0);
-        let keys: Vec<usize> = self.textures.keys().copied().collect();
-        for key in keys {
-            let t = &self.textures[&key];
-            let named = self.is_named(key);
-            if named {
+        // Visit in map order, retaining only the keys that need a new stamp. No other
+        // texture's eligibility depends on that stamp.
+        let mut named = Vec::new();
+        for (&key, t) in &self.textures {
+            if self.is_named(key) {
                 shown += t.host_bytes;
-                self.textures.get_mut(&key).expect("listed").used = serial;
-            } else if self.evictable(key, t) {
-                candidates.push((key, t.host_bytes, t.used));
-            } else if self.host.texture_in_use(key) {
-                // A shown texture's `used` moves only when a draw the scan sees or a submission's
-                // tables name it: the order in which shown textures are shrunk.
-                shown += t.host_bytes;
-                if self.shrinkable(key, shrink_idle) {
-                    shrinkable.push((key, t.host_bytes, t.used));
-                }
-                if self.cold_heap_evict
-                    && self.holds_only_memory(key, t)
-                    && Rc::strong_count(&t.texture) <= 2
-                    && !self.heap_read_lately(key)
-                    && self.retired_epoch > 0
-                    && t.last_named_epoch < self.retired_epoch
-                    && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
-                {
-                    cold_heap.push((key, t.host_bytes, t.used));
-                }
+                named.push(key);
+                continue;
             }
+            // Share the checks in `evictable` and `shrinkable` with the last resort.
+            // In particular, look through the heaps only once per texture.
+            let in_use = self.host.texture_in_use(key);
+            if in_use {
+                shown += t.host_bytes;
+            }
+            if !self.holds_only_memory(key, t) || Rc::strong_count(&t.texture) > 2 || self.heap_read_lately(key) {
+                continue;
+            }
+            if !in_use {
+                candidates.push((key, t.host_bytes, t.used));
+                continue;
+            }
+            if self.retired_epoch == 0 || t.last_named_epoch >= self.retired_epoch {
+                continue;
+            }
+            let age = serial.saturating_sub(t.used);
+            if age >= shrink_idle
+                && !self.full.contains(&key)
+                && !self.shrunk.contains(&key)
+                && shrink::tail_levels(t.info.layout.mips.len(), t.info.width.max(t.info.height)) > t.dropped
+            {
+                shrinkable.push((key, t.host_bytes, t.used));
+            }
+            if self.cold_heap_evict && age >= COLD_HEAP_IDLE {
+                cold_heap.push((key, t.host_bytes, t.used));
+            }
+        }
+        for key in named {
+            self.textures.get_mut(&key).expect("listed").used = serial;
         }
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
