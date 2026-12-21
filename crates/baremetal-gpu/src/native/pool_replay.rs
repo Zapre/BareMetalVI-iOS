@@ -78,6 +78,13 @@ pub(crate) struct Policy {
     /// `BAREMETAL_POOL_RUNS_IDLE=<frames>,wired` with this ceiling, MiB: while the trace's last
     /// measured wired memory is past it, pages shown anew or remapped get no grace.
     pub wired: Option<u64>,
+    /// `BAREMETAL_POOL_RUNS_IDLE=<frames>,same`: a title range remapped as it was keeps its pages'
+    /// age. Mapping changes are then taken from the trace's own [`Record::Map`] and [`Record::Unmap`]
+    /// (title ranges, as the host's change log gives them), not its follows' pool ranges.
+    pub same: bool,
+    /// Mapping changes from the trace's records as `same` takes them, without its comparison: the
+    /// like-for-like baseline.
+    pub titlemap: bool,
 }
 
 /// Frames a gone run's buffer that no command named stays: the page tables and pairs of the work
@@ -86,11 +93,12 @@ const UNNAMED_GOES_AFTER: u64 = 16;
 
 impl Policy {
     pub fn off() -> Policy {
-        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None, release_unnamed: false, wired: None }
+        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None, release_unnamed: false, wired: None, same: false, titlemap: false }
     }
 
     /// `name:key=value,key,...` with keys `idle=<frames>`, `loading`, `cut`, `burst`, `stream_only`,
-    /// `keep`, `longest=<n>[k|m]`, `gap=<n>[k|m]`, `release=<frames>`, `wired=<MiB>`.
+    /// `keep`, `longest=<n>[k|m]`, `gap=<n>[k|m]`, `release=<frames>`, `wired=<MiB>`, `same`,
+    /// `titlemap`.
     pub fn parse(spec: &str) -> Result<Policy, String> {
         let (name, rest) = spec.split_once(':').unwrap_or((spec, ""));
         let mut p = Policy { name: name.trim().to_string(), ..Policy::off() };
@@ -110,6 +118,8 @@ impl Policy {
             match k {
                 "idle" => p.frames = Some(v.parse().map_err(|e| format!("idle: {e}"))?),
                 "wired" => p.wired = Some(v.parse().map_err(|e| format!("wired: {e}"))?),
+                "same" => p.same = true,
+                "titlemap" => p.titlemap = true,
                 "loading" => p.loading = true,
                 "cut" => p.cut = true,
                 "burst" => p.burst = true,
@@ -235,6 +245,10 @@ pub(crate) struct Summary {
     /// Marks of the trace's own run on pages no run held there (its own misses), and the frame of
     /// the first: where the stream may differ from what a run without them would have done.
     pub capture_misses: u64,
+    /// With `same` or `titlemap`: the changed title ranges the follows were given, and those `same`
+    /// found remapped as they were.
+    pub derived_ranges: u64,
+    pub same_remaps: u64,
     pub first_capture_miss: Option<u64>,
 }
 
@@ -269,11 +283,18 @@ pub(crate) struct Replay {
     pub rows: Vec<Row>,
     /// The wired memory the trace measured last, MiB.
     wired_now: Option<u32>,
+    /// With `same` or `titlemap`: every mapping by title address, and the title ranges a mapping
+    /// change went over since the last follow that saw the table's generation move.
+    maps: TitleMap,
+    touched: Vec<(u64, u64)>,
+    followed_generation: Option<u64>,
 }
 
 impl Replay {
     pub fn new(header: Header, policy: Policy) -> Replay {
-        let idle = RunsIdle::with(policy.frames, policy.loading, policy.cut, policy.burst).graceless_when_wired(policy.wired.is_some());
+        let idle = RunsIdle::with(policy.frames, policy.loading, policy.cut, policy.burst)
+            .graceless_when_wired(policy.wired.is_some())
+            .remaps_keep_age(policy.same);
         let runs = Regions::new(policy.gap, RUN_IDLE);
         Replay {
             copies_spans: 0,
@@ -297,6 +318,9 @@ impl Replay {
             summary: Summary::default(),
             rows: Vec::new(),
             wired_now: None,
+            maps: TitleMap::default(),
+            touched: Vec::new(),
+            followed_generation: None,
         }
     }
 
@@ -339,6 +363,15 @@ impl Replay {
                 self.wired_now = sample.wired_mib.or(self.wired_now);
                 self.row(*sample);
             }
+            // What the title maps does not depend on the policy; `same` and `titlemap` follow it.
+            Record::Map { title_at, len, pool, offset, .. } if self.derived() => {
+                self.maps.map(*title_at, *len, *pool, *offset);
+                self.touched.push((*title_at, title_at + len));
+            }
+            Record::Unmap { title_at, len, .. } if self.derived() => {
+                self.maps.cut(*title_at, title_at + len);
+                self.touched.push((*title_at, title_at + len));
+            }
             // What the title maps and writes does not depend on the policy: `stale` reads them.
             Record::Map { .. } | Record::Unmap { .. } | Record::View { .. } | Record::Write { .. } => {}
         }
@@ -347,7 +380,15 @@ impl Replay {
     /// The runs are followed with the inputs of the last follow of the trace (`mapped`: the pool
     /// ranges a mapping changed over, for a follow of the trace), by `follow::follow_pools`, the code
     /// `NativeHost::follow_runs` runs.
+    /// Whether mapping changes come from the trace's records (`same`, `titlemap`).
+    fn derived(&self) -> bool {
+        self.policy.same || self.policy.titlemap
+    }
+
     fn follow(&mut self, frame: u64, mapped: Option<&[(u64, u64, u64)]>) {
+        if self.derived() {
+            return self.follow_derived(frame);
+        }
         let chunk = self.header.chunk.max(1);
         let ranges: Option<Vec<(usize, u64, u64)>> = mapped.map(|m| m.iter().map(|&(p, o, n)| (p as usize, o, n)).collect());
         let all = mapped.is_none();
@@ -370,11 +411,17 @@ impl Replay {
                 texture: &texture,
                 changed: &changed,
                 pool_ranges: &pool_ranges,
+                over: &|_, _| Vec::new(),
                 wired_over: self.policy.wired.is_some_and(|ceiling| self.wired_now.is_some_and(|w| u64::from(w) > ceiling)),
             };
             let opts = FollowOpts { stream_only: self.policy.stream_only, stream, keep_runs: self.policy.keep_runs, recut: false, longest_cap: self.policy.longest };
             follow_pools(&mut self.idle, &mut self.runs, &inp, &opts)
         };
+        self.after_follow(frame, went);
+    }
+
+    /// What follows a follow: the runs that went, their buffers, the violations that closed.
+    fn after_follow(&mut self, frame: u64, went: Vec<(usize, usize, usize)>) {
         for (pool, from, n) in went {
             self.summary.dropped += 1;
             self.summary.dropped_bytes += n as u64;
@@ -401,6 +448,68 @@ impl Replay {
         if self.policy.release_unnamed {
             self.gone.retain(|&(went, _, b)| b.named || frame.saturating_sub(went) < UNNAMED_GOES_AFTER);
         }
+    }
+
+    /// [`Self::follow`] with the mapping changes the trace's records made since the last follow
+    /// whose generation moved: title ranges (merged, as the host's change log gives them), the pool
+    /// ranges under one, and the mappings over one.
+    fn follow_derived(&mut self, frame: u64) {
+        let moved = self.followed_generation.replace(self.generation) != Some(self.generation);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        if moved {
+            let mut t = std::mem::take(&mut self.touched);
+            t.sort_unstable();
+            for (a, b) in t {
+                match ranges.last_mut() {
+                    Some(last) if a as usize <= last.1 => last.1 = last.1.max(b as usize),
+                    _ => ranges.push((a as usize, b as usize)),
+                }
+            }
+        }
+        let chunk = self.header.chunk.max(1);
+        let stream = self.header.stream_pool.map(|s| s as usize);
+        let went = {
+            let pools = &self.pools;
+            let maps = &self.maps;
+            let texture = |pool: usize, page: u64| pools.iter().any(|p| p.id == pool && bit(&p.textures, page));
+            let changed = |_| Some(ranges.clone());
+            let pool_ranges = |at: u64, len: u64| {
+                maps.pieces(at, at + len)
+                    .into_iter()
+                    .filter_map(|(s, e, pool, off)| {
+                        let (lo, hi) = (s.max(at), e.min(at + len));
+                        Some((pool? as usize, off + (lo - s), hi - lo))
+                    })
+                    .collect()
+            };
+            let over = |start: u64, end: u64| {
+                maps.pieces(start, end)
+                    .into_iter()
+                    .filter_map(|(s, e, pool, off)| Some((s as usize, (e - s) as usize, pool? as usize, off as usize)))
+                    .collect()
+            };
+            let inp = FollowInputs {
+                frame,
+                counted: self.counted,
+                first_bound: self.first_bound,
+                generation: self.generation,
+                chunk,
+                pools: pools
+                    .iter()
+                    .map(|p| PoolIn { id: p.id, base: p.base, len: p.len, reach: &p.reach, alive: p.alive.as_deref(), paged: p.paged })
+                    .collect(),
+                texture: &texture,
+                changed: &changed,
+                pool_ranges: &pool_ranges,
+                over: &over,
+                wired_over: self.policy.wired.is_some_and(|ceiling| self.wired_now.is_some_and(|w| u64::from(w) > ceiling)),
+            };
+            let opts = FollowOpts { stream_only: self.policy.stream_only, stream, keep_runs: self.policy.keep_runs, recut: false, longest_cap: self.policy.longest };
+            follow_pools(&mut self.idle, &mut self.runs, &inp, &opts)
+        };
+        self.summary.derived_ranges += ranges.len() as u64;
+        self.summary.same_remaps = self.idle.remaps_kept();
+        self.after_follow(frame, went);
     }
 
     /// The run buffers follow the runs there are now.
@@ -611,6 +720,9 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
             s.straddles,
             s.first_straddle.map_or("-".to_string(), |f| f.to_string())
         );
+        if p.same || p.titlemap {
+            let _ = writeln!(out, "  mapping changes from the trace's records: {} title ranges, {} remapped as they were", s.derived_ranges, s.same_remaps);
+        }
         if rows {
             let _ = writeln!(out, "  ranges past a run's end by 200 frames: {:?}", s.straddles_by_frame);
         }
@@ -771,6 +883,19 @@ impl TitleMap {
     fn map(&mut self, at: u64, len: u64, pool: Option<u64>, offset: u64) {
         self.cut(at, at + len);
         self.0.insert(at, (at + len, pool, offset));
+    }
+
+    /// The mappings that meet `[at, end)`, whole, in address order: `(start, end, pool, offset)`.
+    fn pieces(&self, at: u64, end: u64) -> Vec<(u64, u64, Option<u64>, u64)> {
+        let first = self.0.range(..at).next_back().filter(|(_, (e, _, _))| *e > at).map(|(&s, _)| s);
+        first
+            .into_iter()
+            .chain(self.0.range(at..end).map(|(&s, _)| s))
+            .map(|s| {
+                let (e, pool, off) = self.0[&s];
+                (s, e, pool, off)
+            })
+            .collect()
     }
 
     /// The pool and offset title address `at` lies over now; `None`: not mapped.
@@ -1522,7 +1647,9 @@ mod tests {
                 gap: 64 << 10,
                 release_after: Some(16),
                 release_unnamed: true,
-                wired: None
+                wired: None,
+                same: false,
+                titlemap: false
             }
         );
         assert!(Policy::parse("x:bogus").is_err());

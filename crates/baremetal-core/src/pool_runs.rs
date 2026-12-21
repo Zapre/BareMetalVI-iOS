@@ -31,9 +31,14 @@ pub enum RunsIdle {
 pub const FRAMES: std::ops::RangeInclusive<u32> = 2..=100_000;
 
 /// `off`, `0`, empty or unset for [`RunsIdle::Off`]; `measure`; or a number of frames in [`FRAMES`]. Any
-/// of them may end in `,wired` ([`graceless_when_wired`]).
+/// of them may be followed by `,wired` ([`graceless_when_wired`]) and `,same` ([`remaps_keep_age`]).
 pub fn parse(raw: Option<&str>) -> Result<RunsIdle, String> {
-    match raw.map(|v| strip_wired(v).0) {
+    let raw = match raw.map(tokens) {
+        Some(Err(bad)) => return Err(format!("BAREMETAL_POOL_RUNS_IDLE: `{bad}` is not wired or same; off")),
+        Some(Ok((v, _, _))) => Some(v),
+        None => None,
+    };
+    match raw {
         None | Some("" | "off" | "0") => Ok(RunsIdle::Off),
         Some("measure") => Ok(RunsIdle::Measure),
         Some(n) => match n.parse::<u32>() {
@@ -47,13 +52,20 @@ pub fn parse(raw: Option<&str>) -> Result<RunsIdle, String> {
     }
 }
 
-/// The value without its `,wired` part, and whether it had one.
-fn strip_wired(raw: &str) -> (&str, bool) {
-    let v = raw.trim();
-    match v.strip_suffix(",wired") {
-        Some(rest) => (rest.trim(), true),
-        None => (v, false),
+/// The value before its first comma, and whether `wired` and `same` follow it; `Err` names a word
+/// that is neither.
+fn tokens(raw: &str) -> Result<(&str, bool, bool), &str> {
+    let mut parts = raw.split(',').map(str::trim);
+    let head = parts.next().unwrap_or("");
+    let (mut wired, mut same) = (false, false);
+    for t in parts {
+        match t {
+            "wired" => wired = true,
+            "same" => same = true,
+            other => return Err(other),
+        }
     }
+    Ok((head, wired, same))
 }
 
 /// `BAREMETAL_POOL_RUNS_IDLE=<frames>,wired`: while the phone's wired memory is past its ceiling
@@ -61,7 +73,15 @@ fn strip_wired(raw: &str) -> (&str, bool) {
 /// grace (the GPU side's `runs_idle`). Read once.
 pub fn graceless_when_wired() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switches::POOL_RUNS_IDLE.var().ok().is_some_and(|v| strip_wired(&v).1))
+    *ON.get_or_init(|| switches::POOL_RUNS_IDLE.var().ok().is_some_and(|v| tokens(&v).is_ok_and(|t| t.1)))
+}
+
+/// `BAREMETAL_POOL_RUNS_IDLE=<frames>,same`: a title range unmapped and mapped again as it was (the
+/// same pool pages at the same addresses) keeps its pages' age instead of starting their grace
+/// again (the GPU side's `runs_idle`). Read once.
+pub fn remaps_keep_age() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switches::POOL_RUNS_IDLE.var().ok().is_some_and(|v| tokens(&v).is_ok_and(|t| t.2)))
 }
 
 /// What the switch asks for in this process, read once. `Err` says why the value is not one: the caller
@@ -144,11 +164,13 @@ mod tests {
         assert_eq!(parse(Some(" 60 ")), Ok(RunsIdle::Drop { frames: 60 }));
         assert_eq!(parse(Some("2")), Ok(RunsIdle::Drop { frames: 2 }));
         assert_eq!(parse(Some("100000")), Ok(RunsIdle::Drop { frames: 100_000 }));
-        for bad in ["1", "100001", "-5", "on", "60f", "measure:8", "32,wire", "wired"] {
+        for bad in ["1", "100001", "-5", "on", "60f", "measure:8", "32,wire", "wired", "32,same,x"] {
             assert!(parse(Some(bad)).is_err(), "{bad}");
         }
         assert_eq!(parse(Some(" 32,wired ")), Ok(RunsIdle::Drop { frames: 32 }));
-        assert_eq!((strip_wired("32,wired"), strip_wired(" 32 ")), (("32", true), ("32", false)));
+        assert_eq!(parse(Some("32, same ,wired")), Ok(RunsIdle::Drop { frames: 32 }));
+        assert_eq!((tokens("32,wired"), tokens(" 32 ")), (Ok(("32", true, false)), Ok(("32", false, false))));
+        assert_eq!(tokens("32,same,wired"), Ok(("32", true, true)));
     }
 
     #[test]

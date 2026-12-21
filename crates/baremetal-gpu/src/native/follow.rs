@@ -41,6 +41,9 @@ pub(crate) struct FollowInputs<'a> {
     /// (`PoolTable::pool_ranges`).
     pub changed: &'a dyn Fn(u64) -> Option<Vec<(usize, usize)>>,
     pub pool_ranges: &'a dyn Fn(u64, u64) -> Vec<(usize, u64, u64)>,
+    /// The mappings over a title range `[start, end)`, whole, in address order, as `(address,
+    /// length, pool, offset)` (`PoolTable::mappings_over`), for [`RunsIdle`]'s `,same`.
+    pub over: &'a dyn Fn(u64, u64) -> Vec<(usize, usize, usize, usize)>,
     /// The phone's wired memory is past its ceiling (`BAREMETAL_TEXTURE_WIRED_CEILING_MB`;
     /// [`RunsIdle::wired`]).
     pub wired_over: bool,
@@ -82,7 +85,7 @@ pub(crate) fn follow_pools(idle: &mut RunsIdle, runs: &mut Regions, inp: &Follow
     idle.begin(inp.frame, inp.counted, &pools);
     idle.first_binds(inp.first_bound, inp.frame);
     idle.wired(inp.wired_over);
-    idle.mapped_since(inp.generation, inp.frame, inp.changed, inp.pool_ranges);
+    idle.mapped_since(inp.generation, inp.frame, inp.changed, inp.pool_ranges, inp.over);
     let mut gone = Vec::new();
     for p in &inp.pools {
         let (pool, base, len, reach, alive) = (p.id, p.base, p.len, p.reach, p.alive);
@@ -134,6 +137,7 @@ mod tests {
             texture: &|_, _| false,
             changed: &|_| Some(Vec::new()),
             pool_ranges: &|_, _| Vec::new(),
+            over: &|_, _| Vec::new(),
             wired_over: false,
         };
         follow_pools(idle, runs, &inp, opts)

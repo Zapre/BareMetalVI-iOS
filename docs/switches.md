@@ -264,7 +264,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_POOL_RUNS_IDLE_STREAM_ONLY` | bool | off | number | experimental | With POOL_RUNS_IDLE=&lt;frames&gt;: only the stream pool's idle runs go (what the GPU only reads), no other pool's |
 | `BAREMETAL_POOL_RUNS_LONGEST_MB` | int | unset | value | experimental | MiB a run of pool pages may be at most, below the pool's own: a used run is wired whole; unset or 0: none |
 | `BAREMETAL_POOL_TRACE` | string | unset | value | diagnostic | File the pool runs' policy inputs go to, for a replay on a PC; relative: under Documents (logs/pool); ,cap=&lt;MiB&gt; |
-| `BAREMETAL_POOL_RUNS_IDLE` | string | off | value | experimental | With POOL_PAIRS=pages, shaders mark runs they reach: measure; &lt;frames&gt; lets go runs unmarked that long; ,wired: no grace |
+| `BAREMETAL_POOL_RUNS_IDLE` | string | off | value | experimental | POOL_PAIRS=pages: shaders mark runs (measure); &lt;frames&gt; lets runs unmarked that long go; ,wired no grace; ,same remaps |
 | `BAREMETAL_POOL_WINDOW_MB` | int | auto | value | experimental | MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS |
 | `BAREMETAL_PRESENT_DELAY_MS` | int | unset | value | diagnostic | Milliseconds to sleep at every present, to tell frame-driven from time-driven triggers; non-number means 0 |
 | `BAREMETAL_PRESENT_PLANE` | int | unset | value | diagnostic | Index (from 0) of the only display plane to show, which disables plane compositing |
