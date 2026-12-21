@@ -93,8 +93,8 @@ struct History {
     ranges: Option<Vec<(usize, usize)>>,
 }
 
-/// Interleaved descriptors may have last been checked at different generations. Reuse only
-/// exact (from, to) snapshots. Changing the target generation invalidates every slot together.
+/// Interleaved descriptors may have last been checked at different generations. Keep four
+/// exact (from, to) histories. Changing the target generation invalidates every slot together.
 #[derive(Default)]
 pub(super) struct RangeLog {
     to: u64,
@@ -104,7 +104,18 @@ pub(super) struct RangeLog {
 }
 
 impl RangeLog {
-    fn ranges(&mut self, from: u64, to: u64, read: impl FnOnce() -> Option<Vec<(usize, usize)>>) -> Option<&[(usize, usize)]> {
+    fn unchanged(
+        &mut self,
+        from: u64,
+        to: u64,
+        view: std::ops::Range<u64>,
+        current: impl FnOnce() -> u64,
+        read: impl FnOnce() -> Option<Vec<(usize, usize)>>,
+    ) -> bool {
+        let disjoint = |ranges: &[(usize, usize)]| {
+            let first = ranges.partition_point(|&(_, b)| b as u64 <= view.start);
+            ranges.get(first).is_none_or(|&(a, _)| a as u64 >= view.end)
+        };
         if self.to != to {
             self.to = to;
             self.used = 0;
@@ -113,6 +124,19 @@ impl RangeLog {
         let slot = match self.recent[..self.used].iter().position(|h| h.from == from) {
             Some(i) => i,
             None => {
+                // On overflow, a complete history from an earlier proof includes every
+                // change since this one. Only disjointness proves the answer. An overlap
+                // could predate this proof, so still read the exact log in that case.
+                // Recheck the published target before extending reuse to a different pair.
+                if self.used == self.recent.len() && from < to
+                    && let Some(ranges) = self.recent.iter()
+                        .filter(|h| h.from < from && h.ranges.is_some())
+                        .max_by_key(|h| h.from)
+                        .and_then(|h| h.ranges.as_deref())
+                    && disjoint(ranges) && current() == to
+                {
+                    return true;
+                }
                 let i = self.next;
                 self.recent[i] = History { from, ranges: read() };
                 self.next = (i + 1) % self.recent.len();
@@ -120,7 +144,7 @@ impl RangeLog {
                 i
             }
         };
-        self.recent[slot].ranges.as_deref()
+        self.recent[slot].ranges.as_deref().is_some_and(disjoint)
     }
 }
 
@@ -170,10 +194,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// meets `[start, end)`; false when the log no longer reaches back. The merged changes are kept for the next look
     /// from the same generation.
     fn range_unchanged(&self, from: u64, to: u64, start: u64, end: u64) -> bool {
-        let mut log = self.range_log.borrow_mut();
-        let Some(ranges) = log.ranges(from, to, || self.memory.changed_since(from)) else { return false };
-        let first = ranges.partition_point(|&(_, b)| b as u64 <= start);
-        ranges.get(first).is_none_or(|&(a, _)| a as u64 >= end)
+        self.range_log.borrow_mut().unchanged(
+            from, to, start..end, || self.memory.generation(), || self.memory.changed_since(from),
+        )
     }
 
     /// Whether `stamp` is current by what it follows, at the pool table's `memory` and resources `epoch`; `None`: as
@@ -187,9 +210,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let before = stamp.memory == memory && stamp.epoch.get() == epoch;
         let (by_rule, kind) = match &stamp.follows {
             Follows::Buffers { at, start, end, proven } => {
-                let mapped = stamp.memory == memory
-                    || (mode.ranges() && (proven.get() == memory || self.range_unchanged(proven.get(), memory, *start, *end)));
-                let held = mapped && (stamp.epoch.get() == epoch || *at == self.buffers_epoch.get());
+                // A changed buffer already requires a rewrite. Avoid acquiring the pool lock
+                // or evicting a useful history when a mapping proof cannot change that.
+                let held = (stamp.epoch.get() == epoch || *at == self.buffers_epoch.get())
+                    && (stamp.memory == memory || (mode.ranges() && (proven.get() == memory
+                        || self.range_unchanged(proven.get(), memory, *start, *end))));
                 if held && mode.keeps() {
                     // Proven at this generation: the next look starts from here.
                     proven.set(memory);
@@ -305,24 +330,64 @@ mod tests {
     }
 
     #[test]
-    fn range_history_reuses_only_exact_pairs_and_preserves_missing_history() {
+    fn range_history_reuses_exact_pairs_and_preserves_missing_history() {
         let mut log = RangeLog::default();
         let mut reads = 0;
         for _ in 0..16 {
             for from in 0..4 {
                 let expected = (from != 0).then(|| vec![(from as usize, 8)]);
-                let actual = log.ranges(from, 9, || { reads += 1; expected.clone() });
-                assert_eq!(actual, expected.as_deref());
+                let clean = log.unchanged(from, 9, 8..9, || 9, || { reads += 1; expected.clone() });
+                assert_eq!(clean, from != 0);
+                assert_eq!(log.recent[from as usize].ranges, expected);
             }
         }
         assert_eq!(reads, 4);
         // Evict the oldest entry, then require a fresh read for that pair.
-        assert_eq!(log.ranges(4, 9, || Some(vec![])), Some([].as_slice()));
-        assert!(log.ranges(0, 9, || { reads += 1; None }).is_none());
+        assert!(log.unchanged(4, 9, 4..5, || 9, || Some(vec![])));
+        assert!(!log.unchanged(0, 9, 4..5, || 9, || { reads += 1; None }));
         assert_eq!(reads, 5);
         // A later target may have lost even the history available at the previous look.
-        assert!(log.ranges(3, 10, || None).is_none());
-        assert_eq!(log.ranges(2, 10, || Some(vec![(2, 10)])), Some([(2, 10)].as_slice()));
+        assert!(!log.unchanged(3, 10, 8..9, || 10, || None));
+        assert!(!log.unchanged(2, 10, 8..9, || 10, || Some(vec![(2, 10)])));
+    }
+
+    #[test]
+    fn earlier_history_proves_disjoint_views_without_evicting_exact_pairs() {
+        let mut log = RangeLog::default();
+        let mut reads = 0;
+        let mut checks = 0;
+        for i in 0..4096 {
+            let from = i % 8;
+            let view = if i % 2 == 0 { 8..12 } else { 16..20 };
+            assert!(log.unchanged(from, 9, view, || { checks += 1; 9 }, || {
+                reads += 1;
+                Some(vec![(12, 16)])
+            }));
+        }
+        assert_eq!(reads, 4);
+        assert_eq!(checks, 2048);
+        assert_eq!(log.recent.each_ref().map(|h| h.from), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn earlier_history_requires_complete_coverage_and_a_current_target() {
+        let mut log = RangeLog::default();
+        // The older history is missing. Three complete, newer histories cannot
+        // rule out the change at generation 3.
+        for from in [0, 3, 4, 5] {
+            let _ = log.unchanged(from, 9, 8..12, || 9, || (from != 0).then(Vec::new));
+        }
+        assert!(!log.unchanged(2, 9, 8..12, || 9, || Some(vec![(10, 12)])));
+        // An earlier overlap need not be in the requested interval.
+        assert!(log.unchanged(1, 10, 10..12, || 10, || Some(vec![(12, 14)])));
+        for from in 2..5 {
+            assert!(!log.unchanged(from, 10, 12..13, || 10, || Some(vec![(12, 14)])));
+        }
+        assert!(log.unchanged(6, 10, 12..13, || 10, || Some(vec![])));
+        // A new publication since the caller sampled the target requires an exact read.
+        assert!(!log.unchanged(7, 10, 8..12, || 11, || Some(vec![(9, 10)])));
+        // The target changes and the log no longer reaches the old proof.
+        assert!(!log.unchanged(8, 11, 8..12, || 11, || None));
     }
 
     #[test]
