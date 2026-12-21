@@ -5384,13 +5384,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What the mapping list of generation `generation` says of the pools' pages, made once a
     /// generation: which pages the GPU can reach, and the mappings a page table is made of.
     pub(crate) fn page_view(&self, generation: u64, maps: &[Mapping]) -> Rc<PageView> {
-        let (views_changed, views) = super::give_back::pager_views();
-        let made_for = (generation, views_changed);
         if let Some((key, view)) = &*self.page_view.borrow()
-            && *key == made_for
+            && *key == (generation, super::give_back::pager_generation())
         {
             return view.clone();
         }
+        // A concurrent registration may have advanced the stamp since the probe.
+        // Cache the generation returned under the same lock as these ranges.
+        let (views_changed, views) = super::give_back::pager_views();
+        let made_for = (generation, views_changed);
         // `BAREMETAL_POOL_PAGES_HIDE`: which pages go without a view (both kinds unless set).
         let (hide_cpu, hide_free) = pages_hidden();
         let cpu_only = if hide_cpu { super::cpu_kind::cpu_only(maps.iter().map(|m| m.at)) } else { vec![false; maps.len()] };
@@ -5525,7 +5527,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let counted = if super::texture_pages::on() { self.texture_pages_counted.get() << 52 } else { 0 };
         // With `BAREMETAL_POOL_RUNS_IDLE=<frames>`, a page asked back or the time to look again.
         let counted = counted.wrapping_add(self.runs_idle.borrow().stamp() << 24);
-        self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (super::give_back::pager_views().0 << 40)).wrapping_add(counted).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (super::give_back::pager_generation() << 40)).wrapping_add(counted).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
     }
 
     /// With views over runs of pages: the run that holds `[at, at + size)` of pool `id` for a

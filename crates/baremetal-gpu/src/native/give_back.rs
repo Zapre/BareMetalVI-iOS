@@ -40,8 +40,14 @@ pub fn pager_view(at: u64, len: u64) {
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     if len != 0 && !views.contains(&(at, len)) {
         views.push((at, len));
-        VIEWS_CHANGED.fetch_add(1, Ordering::Relaxed);
+        VIEWS_CHANGED.fetch_add(1, Ordering::Release);
     }
+}
+
+/// Check a cached page view without locking and cloning the ranges on every draw.
+/// A new range is published while still holding the snapshot lock.
+pub(super) fn pager_generation() -> u64 {
+    VIEWS_CHANGED.load(Ordering::Acquire)
 }
 
 /// The pagers' views ([`pager_view`]), and a number that changes when one is added.
@@ -451,6 +457,23 @@ mod tests {
         let waited = waiter.join().unwrap();
         assert!(waited >= std::time::Duration::from_millis(50) && waited < HOLE_WAIT, "{waited:?}");
         buffer.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn pager_generation_identifies_the_locked_snapshot() {
+        // Above any usable title address. The registry only grows.
+        let at = u64::MAX - 0x1000;
+        let before = pager_generation();
+        pager_view(at, 0);
+        assert_eq!(pager_generation(), before);
+        pager_view(at, 0x1000);
+        let published = pager_generation();
+        assert_eq!(published, before + 1);
+        let (generation, views) = pager_views();
+        assert_eq!(generation, published);
+        assert!(in_a_view(&views, at));
+        pager_view(at, 0x1000);
+        assert_eq!(pager_generation(), published);
     }
 
     #[test]
