@@ -126,8 +126,9 @@ pub struct Pairs {
     /// Where in `keys` each key is: with a pair for every run of pages there are thousands,
     /// and a page table asks for each of them.
     index: baremetal_core::fast_hash::HashMap<PairKey, usize>,
-    /// Slots of `keys` that are free again.
-    free: Vec<usize>,
+    /// Use the lowest vacant slot as before, even after thousands are released
+    /// together. Repeatedly scanning the free list made a refill quadratic.
+    free: std::collections::BinaryHeap<std::cmp::Reverse<usize>>,
     /// The slot each change of `epoch` was to, the oldest kept first, and the epoch before it:
     /// with thousands of pairs a heap writes again the ones that changed, not all of them.
     changes: std::collections::VecDeque<usize>,
@@ -212,11 +213,8 @@ impl Pairs {
         let n = match self.index.get(&key) {
             Some(&n) => n,
             None => {
-                // The lowest free slot, as before there was a list of them.
-                let lowest = self.free.iter().enumerate().min_by_key(|&(_, &slot)| slot).map(|(at, _)| at);
-                let n = match lowest {
-                    Some(at) => {
-                        let n = self.free.swap_remove(at);
+                let n = match self.free.pop() {
+                    Some(std::cmp::Reverse(n)) => {
                         self.keys[n] = Some(key);
                         self.changed(n);
                         n
@@ -265,7 +263,7 @@ impl Pairs {
     /// Slot `n`, which held `key`, is free.
     fn freed(&mut self, n: usize, key: PairKey) {
         self.index.remove(&key);
-        self.free.push(n);
+        self.free.push(std::cmp::Reverse(n));
     }
 
     /// Pool `pool` was released: its pairs are free for other pools.
@@ -288,9 +286,10 @@ impl Pairs {
     /// over ([`Self::chunks_of`]). Returns the 1-based pair indices that were cleared.
     pub fn release_where(&mut self, keep: impl Fn(&PairKey, u64, u64) -> bool) -> Vec<u32> {
         let mut freed = Vec::new();
-        let over: Vec<Option<(u64, u64)>> = self.keys.iter().map(|k| k.as_ref().map(|k| self.chunks_of(k))).collect();
         for idx in 0..self.keys.len() {
-            if let Some(k) = self.keys[idx].filter(|k| over[idx].is_some_and(|(first, last)| !keep(k, first, last))) {
+            let Some(k) = self.keys[idx] else { continue };
+            let (first, last) = self.chunks_of(&k);
+            if !keep(&k, first, last) {
                 self.keys[idx] = None;
                 self.freed(idx, k);
                 self.changed(idx);
@@ -1026,6 +1025,25 @@ mod tests {
         // The last pair's entry may be the one just below the host's null texture views, no further.
         let most = baremetal_shader::emit::NULL_TEXTURE_VIEWS as usize - reserved();
         assert!(fits(most) && !fits(most + 1));
+    }
+
+    #[test]
+    fn recycled_pairs_take_the_lowest_slot_and_publish_in_order() {
+        let mut pairs = Pairs::default();
+        let key = |pool| Pairs::region_key(pool, 0x2000_0000, 16 * PAGE, PAGE, PAGE);
+        for i in 1..=10 {
+            assert_eq!(pairs.pair(key(i)), Some(i as u32));
+        }
+        let epoch = pairs.epoch;
+        assert_eq!(pairs.release(8), vec![8]);
+        assert_eq!(pairs.release_where(|k, _, _| k.pool % 3 != 0), vec![3, 6, 9]);
+        assert_eq!(pairs.release(2), vec![2]);
+        for (pool, slot) in (11..).zip([2, 3, 6, 8, 9]) {
+            assert_eq!(pairs.pair(key(pool)), Some(slot));
+            assert_eq!(pairs.pair(key(pool)), Some(slot));
+        }
+        assert_eq!(pairs.keys.len(), 10);
+        assert_eq!(pairs.changed_since(epoch).unwrap().collect::<Vec<_>>(), [7, 2, 5, 8, 1, 1, 2, 5, 7, 8]);
     }
 
     #[test]
