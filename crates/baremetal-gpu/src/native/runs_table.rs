@@ -264,9 +264,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let shown = &built.inputs.view.for_gpu;
                     ranges.iter().find_map(|&(at, end)| {
                         let (at, end) = (at as u64, end as u64);
-                        // The first mapping shown that ends past `at`: it must start past `end`.
+                        // The first mapping shown that ends past `at`: it must start at `end` or past it (`end` is
+                        // the change's first byte past it). One starting right there is beside the change, not under
+                        // it: in 0147's bursts most refusals here were such, their tables built unchanged after all.
                         let first = shown.partition_point(|m| m.at + m.len <= at);
-                        if shown.get(first).is_some_and(|m| m.at <= end) {
+                        if shown.get(first).is_some_and(|m| m.at < end) {
                             Some(2)
                         } else if !cpu_only(at, end) {
                             Some(3)
@@ -742,6 +744,13 @@ mod tests {
         h.memory.mapped(GPU_AT as usize + (1 << 19), 1 << 16, &cpu, 0);
         assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| true).is_none(), "over a mapping the GPU is shown");
         assert!(keep(Runs::On).is_none(), "over the GPU's");
+        let _ = build(&h, &heap, Runs::On, &words(2));
+        // right beside the mapping shown, before and after it: not over it; one byte into it: over it
+        h.memory.mapped(GPU_AT as usize - (1 << 16), 1 << 16, &cpu, 0);
+        h.memory.mapped(GPU_AT as usize + (1 << 20), 1 << 16, &cpu, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| true).is_some(), "beside the mapping shown");
+        h.memory.mapped(GPU_AT as usize - (1 << 16), (1 << 16) + 1, &cpu, 0);
+        assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &|_, _| true).is_none(), "one byte over it");
         let _ = build(&h, &heap, Runs::On, &words(2));
         // a range the CPU-only ranges hold, but not through its end
         h.memory.mapped(CPU_AT as usize + (1 << 30) - (1 << 16), 1 << 16, &cpu, 0);

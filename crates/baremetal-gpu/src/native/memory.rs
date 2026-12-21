@@ -554,6 +554,27 @@ impl PoolTable {
             .collect()
     }
 
+    /// Every mapping that meets title bytes `[start, end)`, whole (not cut to the range), in address
+    /// order: `(address, length, pool id, offset in the pool)`, as [`Self::mappings`] lists them (a
+    /// mapping of a pool not known is left out); none joined to the next, unlike [`Self::pool_ranges`].
+    /// One touching the range only at an edge is not in it. For a caller that compares the mappings
+    /// over a changed range with those a view had there (cpu-frame's early keep): a range unmapped
+    /// and mapped again as it was.
+    pub fn mappings_over(&self, start: usize, end: usize) -> Vec<(usize, usize, usize, usize)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let g = self.lock();
+        // Mappings do not overlap: only the last one that starts before `start` can reach into it.
+        let before = g.maps.range(..start).next_back().filter(|&(&at, m)| at + m.len > start);
+        before
+            .into_iter()
+            .chain(g.maps.range(start..end))
+            .filter(|(_, m)| g.pools.contains_key(&m.pool))
+            .map(|(&at, m)| (at, m.len, m.pool, m.offset))
+            .collect()
+    }
+
     /// Mapped `(pool.id, offset, len)` chunks covering `[addr, addr + len)`, coalescing adjacent
     /// contiguous chunks in the same pool. Unmapped gaps are skipped cleanly.
     pub fn pool_ranges(&self, addr: u64, len: u64) -> Vec<(usize, u64, u64)> {
@@ -1725,6 +1746,29 @@ mod signature_timing {
                 (2, (2 * PAGE) as u64, PAGE as u64),
             ]
         );
+    }
+
+    /// `mappings_over`: each mapping that meets the range, whole and not joined, in address order;
+    /// one that only touches an edge is not; an empty range has none; a released pool's are gone.
+    #[test]
+    fn the_mappings_over_a_range_are_whole_and_apart() {
+        let t = PoolTable::default();
+        let p1 = PoolInfo { id: 1, base: 0x1000_0000, len: 4 * PAGE, memory_entry: None };
+        let p2 = PoolInfo { id: 2, base: 0x2000_0000, len: 4 * PAGE, memory_entry: None };
+        t.pool_created(&p1);
+        t.pool_created(&p2);
+        let at = 0x10_0000;
+        t.mapped(at, PAGE, &p1, 0);
+        t.mapped(at + PAGE, PAGE, &p1, PAGE);
+        t.mapped(at + 3 * PAGE, PAGE, &p2, 2 * PAGE);
+        let (a, b, c) = ((at, PAGE, 1, 0), (at + PAGE, PAGE, 1, PAGE), (at + 3 * PAGE, PAGE, 2, 2 * PAGE));
+        assert_eq!(t.mappings_over(at + 0x1000, at + PAGE + 1), vec![a, b], "both, whole and apart");
+        assert_eq!(t.mappings_over(at + 2 * PAGE, at + 3 * PAGE), vec![], "the gap, touching both edges");
+        assert_eq!(t.mappings_over(at - PAGE, at + 5 * PAGE), vec![a, b, c]);
+        assert_eq!(t.mappings_over(at + 3 * PAGE + PAGE - 1, at + 9 * PAGE), vec![c], "its last byte");
+        assert_eq!(t.mappings_over(at + PAGE, at + PAGE), vec![], "an empty range");
+        t.pool_released(&p2);
+        assert_eq!(t.mappings_over(at, at + 5 * PAGE), vec![a, b], "a released pool's mapping is not listed");
     }
 }
 
