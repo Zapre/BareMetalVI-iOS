@@ -53,6 +53,10 @@ super::switches! {
         "Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
+    TITLE_VALUES: List = "unset", Host, Experimental, Value,
+        "Numbers held in the title's own data: names (sun_min=1e9,rt_off=1) or @<hex offset>:<f32|i32|u32|u8>=<n>; off = none";
+    TITLE_VALUES_FILE: String = "title-values.txt in Documents on iOS, else unset", Host, Experimental, Value,
+        "File with more of them, read again in play when it changes; an item in it wins over the switch's; off = no file";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
