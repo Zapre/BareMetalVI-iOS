@@ -34,7 +34,7 @@ fn main() {
     }
     let lead = number(4, 1.0) * mean(&times);
 
-    let (mut line, mut pacer) = (Timeline::new(number(5, 0.5), 4.0), Pacer::new(30.0));
+    let (mut line, mut pacer) = (Timeline::new(30.0, number(5, 0.5), 4.0), Pacer::new(30.0));
     let (mut at, mut title) = (1.0, 0.0);
     let frames: Vec<(f64, f64, f64)> = times
         .iter()

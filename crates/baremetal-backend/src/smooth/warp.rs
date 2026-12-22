@@ -86,6 +86,16 @@ impl Warp {
         }
     }
 
+    /// As the shaders take it (`Carry`): the rows, then the fourth column for things that go along
+    /// with the camera and `ahead`.
+    pub fn words(&self) -> [f32; 16] {
+        let mut words = [0.0; 16];
+        words[..12].copy_from_slice(self.rows.as_flattened());
+        words[12..15].copy_from_slice(&self.along);
+        words[15] = self.ahead;
+        words
+    }
+
     /// Where the camera carries the point `p` of `flow`, without its own movement, and its distance
     /// there over its distance now.
     pub fn camera(&self, p: [f32; 2], flow: Flow) -> ([f32; 2], f32) {
