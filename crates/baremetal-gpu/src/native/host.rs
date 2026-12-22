@@ -349,6 +349,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     pool_map_signature: mirror_cache::PrepMode,
     descriptor_batch: descriptor_batch::Mode,
     guest_mode: PrepMode,
+    guest_page_limit: u32,
     guest_stale: RefCell<Vec<usize>>,
     guest_clear: RefCell<Vec<usize>>,
     table_clean: bool,
@@ -1054,6 +1055,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_mode: crate::descriptor::guest_mode(),
             #[cfg(not(target_vendor = "apple"))]
             guest_mode: PrepMode::Off,
+            guest_page_limit: guest_descriptors::page_limit(baremetal_core::switches::GUEST_PAGE_LIMIT.var().ok().as_deref()),
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
@@ -3683,7 +3685,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 if let Some(guest_state) = guest_state.as_deref_mut() {
                     let claim = match guest {
-                        Some(slot) => guest_state.claim_slot(*index, slot, self.guest_mode),
+                        Some(slot) => guest_state.claim_slot(*index, slot, self.guest_mode, self.guest_page_limit),
                         None => {
                             let tag =
                                 u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
@@ -3922,7 +3924,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (record, _, guest) = record_of(index);
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 let claim = match guest {
-                    Some(slot) => guest_state.claim_slot(index, slot, self.guest_mode),
+                    Some(slot) => guest_state.claim_slot(index, slot, self.guest_mode, self.guest_page_limit),
                     None => {
                         let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
                         guest_state.claim_non_guest(index, tag, self.guest_mode)

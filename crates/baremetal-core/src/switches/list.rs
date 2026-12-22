@@ -342,6 +342,8 @@ super::switches! {
     // Expires 14 days after merge (#46).
     GUEST_DESCRIPTORS: Enum = "0", Gpu, Experimental, Value,
         "1: buffer views carry their console descriptor in the heap slot for a GPU pass; verify: check with the CPU mirror (#46)";
+    GUEST_PAGE_LIMIT: Int = "0", Gpu, Experimental, Value,
+        "With GUEST_DESCRIPTORS=1 keep larger buffer views on CPU. Count 64 KiB pages touched, 1 to 2048. Zero disables the limit";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
     EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,

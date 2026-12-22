@@ -5684,3 +5684,44 @@ fn idle_pair_membership_tracks_runs_appends_and_slot_reuse() {
     assert_eq!(keys(), [None, None]);
     assert_eq!(h.contract.borrow().pairs.epoch, 6);
 }
+
+#[test]
+fn wide_guest_view_takes_the_cpu_path_and_narrow_replacement_reclaims_the_slot() {
+    use baremetal_backend::guest_descriptor::checked_words;
+    use crate::descriptor::{View, record_with_guest};
+    const PAGE: usize = 65536;
+    const BASE: usize = 0x2800_0000;
+    let mut host = NativeHost::new(Recording::default());
+    host.guest_mode = PrepMode::On;
+    host.guest_page_limit = 1;
+    host.fast_buffers = true;
+    host.dense_entries = true;
+    let pool = PoolInfo { id: 10, base: 0x3800_0000, len: PAGE * 2, memory_entry: None };
+    host.memory.mapped(BASE, 2 * PAGE, &pool, 0);
+    let mut records = [0u32; 8];
+    let heap = host.heap(HeapKind::Resource, records.as_mut_ptr() as u64, 1).unwrap();
+    heap.records.set(super::super::list::Records::Owned);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let mut write = |offset: usize| {
+        let at = (BASE + offset) as u64;
+        record_with_guest(heap.start, View::Constant(at, PAGE as u32), false);
+        let words = super::super::descriptors::constant_words(at, PAGE as u32);
+        records[3..].copy_from_slice(&checked_words(words));
+    };
+    write(0);
+    host.remirror_tables(&roots, None);
+    assert!(!heap.mirrored.borrow().contains_key(&0));
+    write(16);
+    host.remirror_tables(&roots, None);
+    assert_eq!(heap.heap.borrow()[&0], (pool.base + 16, PAGE as u32));
+    assert!(heap.mirrored.borrow().contains_key(&0));
+    write(PAGE);
+    host.remirror_tables(&roots, None);
+    assert!(!heap.mirrored.borrow().contains_key(&0));
+    assert!(!heap.title_views.borrow().contains_key(&0));
+    write(32);
+    let ticket = record_at(heap.start);
+    assert!(host.mirror_expected(heap.start, Some(ticket)).unwrap());
+    assert_eq!(heap.heap.borrow()[&0], (pool.base + 32, PAGE as u32));
+    std::hint::black_box(records);
+}

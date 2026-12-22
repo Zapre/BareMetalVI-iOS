@@ -88,6 +88,22 @@ pub(in crate::native) struct GuestHeap {
     generation: Option<u64>,
 }
 
+pub(super) fn page_limit(value: Option<&str>) -> u32 {
+    value.and_then(|s| s.trim().parse().ok()).filter(|n| (1..=2048).contains(n)).unwrap_or(0)
+}
+
+/// Match the compact kernel's 40-bit directory and its walk from the first
+/// through the last 64 KiB page, including a partial page at either end.
+/// No mapping is inferred here. The kernel still verifies every selected page.
+#[inline]
+fn within_limit(slot: &Slot, limit: u32) -> bool {
+    let (start, len) = view_range(slot);
+    if start == 0 || len == 0 || len > u64::from(u32::MAX) { return false; }
+    // view_range supplies a 48-bit address, so this addition cannot wrap.
+    let end = start + len;
+    end <= 1 << 40 && ((end - 1) >> 16) - (start >> 16) < u64::from(limit)
+}
+
 impl GuestHeap {
     #[inline]
     pub(super) fn mark_dirty(&mut self, index: usize) {
@@ -151,10 +167,13 @@ impl GuestHeap {
     }
 
     #[inline]
-    pub(super) fn claim_slot(&mut self, index: usize, slot: Slot, mode: PrepMode) -> GuestClaim {
+    pub(super) fn claim_slot(&mut self, index: usize, slot: Slot, mode: PrepMode, limit: u32) -> GuestClaim {
         let tag = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
         let check = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]);
         if tag != VIEW_TAG || check == 0 {
+            return self.claim_non_guest(index, tag, mode);
+        }
+        if limit != 0 && mode == PrepMode::On && !within_limit(&slot, limit) {
             return self.claim_non_guest(index, tag, mode);
         }
         if self.fallback_count != 0 && self.fallback_bits.contains(index) {
@@ -298,7 +317,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let claim = {
             let mut guest = heap.guest.borrow_mut();
             let claim = match slot {
-                Some(slot) => guest.claim_slot(index, slot, self.guest_mode),
+                Some(slot) => guest.claim_slot(index, slot, self.guest_mode, self.guest_page_limit),
                 None => {
                     let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
                     guest.claim_non_guest(index, tag, self.guest_mode)
@@ -783,5 +802,66 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let _ = self.mirror_record(heap, index, record, memory, epoch);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod page_limit_tests {
+    use super::*;
+    use baremetal_backend::guest_descriptor::{buffer_dword3, buffer_words, checked_words, CONSTANT_DWORD3};
+
+    fn slot(at: u64, records: u32, stride: u32, kind: u32) -> Slot {
+        let mut out = [0; 32];
+        out[..4].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        let tail = checked_words(buffer_words(at, stride, records, kind));
+        for (dst, word) in out[12..].chunks_exact_mut(4).zip(tail) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn count_inclusive_pages_and_kernel_bounds() {
+        const P: u32 = 64 * 1024;
+        assert_eq!(page_limit(Some(" 64 ")), 64);
+        assert_eq!(page_limit(Some("2048")), 2048);
+        for bad in [None, Some("0"), Some("abc"), Some("2049"), Some("-2")] {
+            assert_eq!(page_limit(bad), 0);
+        }
+        let raw = |a, len| slot(a, len, 0, buffer_dword3(true));
+        for (start, len, ok) in [
+            (0, 32, false), (1, 0, false), (65536, 64*P, true), (65537, 64*P, false),
+            (65535, 63*P + 1, true), (65535, 63*P + 2, false),
+            ((1<<40)-16, 16, true), ((1<<40)-16, 17, false),
+        ] {
+            assert_eq!(within_limit(&raw(start, len), 64), ok, "{start} {len}");
+        }
+        assert!(within_limit(&raw(65536, P * 2048), 2048));
+        assert!(!within_limit(&raw(65537, P * 2048), 2048));
+        assert!(!within_limit(&slot(1, u32::MAX, 4, buffer_dword3(false)), 2048));
+        for (stride, kind, unit) in [(16, CONSTANT_DWORD3, 16), (32, buffer_dword3(false), 32)] {
+            assert!(within_limit(&slot(65536, P / unit, stride, kind), 1));
+            assert!(!within_limit(&slot(65537, P / unit, stride, kind), 1));
+        }
+    }
+
+    #[test]
+    fn over_limit_view_is_a_cpu_record_and_releases_previous_guest_ownership() {
+        let mut heap = GuestHeap::default();
+        let a = slot(65536, 65536, 0, buffer_dword3(true));
+        let b = slot(65537, 65536, 0, buffer_dword3(true));
+        assert!(heap.claim_slot(3, a, PrepMode::On, 1) == GuestClaim::Guest);
+        assert!(heap.guest_dirty.contains(3));
+        assert!(heap.claim_slot(3, b, PrepMode::On, 1) == GuestClaim::Cpu);
+        assert!(!heap.active.contains(3) && !heap.guest_dirty.contains(3));
+        assert_eq!(heap.active_count, 0);
+        assert!(heap.claim_slot(3, b, PrepMode::On, 0) == GuestClaim::Guest);
+        assert!(heap.claim_slot(3, b, PrepMode::On, 1) == GuestClaim::Cpu);
+        assert!(heap.claim_slot(3, a, PrepMode::On, 1) == GuestClaim::Guest);
+        assert_eq!(heap.active_count, 1);
+        assert_eq!(heap.last[3], a);
+        let mut verify = GuestHeap::default();
+        assert!(verify.claim_slot(1, b, PrepMode::Verify, 1) == GuestClaim::Cpu);
+        assert!(verify.guest_dirty.contains(1), "verification still sees the original workload");
     }
 }
