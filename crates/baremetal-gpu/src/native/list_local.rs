@@ -2201,9 +2201,9 @@ mod tests {
         };
         let (kept, graphics) = install_recording_pipelines();
         let out = crate::pipeline::test_compute(b"list_local left out") as usize;
-        crate::pipeline::test_leave_out(out as This, super::super::skips::Reason::Listed);
-        crate::pipeline::test_leave_out(graphics as This, super::super::skips::Reason::Listed);
-        crate::pipeline::test_leave_out(kept as This, super::super::skips::Reason::NoHits);
+        crate::pipeline::test_leave_out(out as This, super::super::skips::LISTED);
+        crate::pipeline::test_leave_out(graphics as This, super::super::skips::LISTED);
+        crate::pipeline::test_leave_out(kept as This, super::super::skips::NO_HITS);
         let list = crate::list::new_for_native_test();
         let (before, address) = (super::super::skips::listed(), list as usize);
         run_while_title_held(move || {

@@ -725,7 +725,7 @@ struct Pipeline {
     builder_copy: bool,
     /// Why its commands are left out, if they are.
     #[cfg(any(test, target_vendor = "apple"))]
-    skip: Option<crate::native::skips::Reason>,
+    skip: crate::native::skips::Reasons,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// Its graphics state, for the native host (streams only).
@@ -767,12 +767,12 @@ pub(crate) fn native_stages(
     Some((stages, p.graphics.as_deref().cloned()))
 }
 
-/// Why the commands of pipeline `this` are left out, if they are ([`crate::native::skips`]):
+/// Why the commands of pipeline `this` are left out, 0 if they are not ([`crate::native::skips`]):
 /// asked for each command a list records.
 #[cfg(any(test, target_vendor = "apple"))]
 #[inline]
-pub(crate) fn skip(this: This) -> Option<crate::native::skips::Reason> {
-    if this.is_null() { None } else { pipeline(this).skip }
+pub(crate) fn skip(this: This) -> crate::native::skips::Reasons {
+    if this.is_null() { 0 } else { pipeline(this).skip }
 }
 
 /// The owned stages of a described mesh pipeline whose linked result still needs preparation.
@@ -879,7 +879,7 @@ pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
             } else {
                 tracing::warn!(
                     hash,
-                    "BAREMETAL_SKIP_PIPELINES expects 16-digit shader hashes"
+                    "BAREMETAL_SKIP_PIPELINES and BAREMETAL_SKIP_GROUPS expect 16-digit shader hashes"
                 );
                 None
             }
@@ -1514,11 +1514,11 @@ pub(crate) fn test_compute(code: &[u8]) -> This {
     out
 }
 
-/// Leaves the commands of `this` out for `reason`, as the switches would have when it was made.
+/// Leaves the commands of `this` out for `reasons`, as the switches would have when it was made.
 #[cfg(all(test, target_vendor = "apple"))]
-pub(crate) fn test_leave_out(this: This, reason: crate::native::skips::Reason) {
+pub(crate) fn test_leave_out(this: This, reasons: crate::native::skips::Reasons) {
     // SAFETY: a test's own pipeline, which no list records with yet.
-    unsafe { (*this.cast::<Pipeline>().cast_mut()).skip = Some(reason) };
+    unsafe { (*this.cast::<Pipeline>().cast_mut()).skip = reasons };
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1834,7 +1834,7 @@ mod tests {
         ));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
         // No switch names their shaders, and no pipeline is bound at null.
-        assert_eq!((skip(p), skip(std::ptr::null())), (None, None));
+        assert_eq!((skip(p), skip(std::ptr::null())), (0, 0));
     }
 
     /// The stream layout the title builds (title+0x86f090): root
