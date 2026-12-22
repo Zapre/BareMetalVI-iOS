@@ -12,6 +12,7 @@
 use super::dispatch_how::How;
 use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
+use super::skips::Kind;
 use super::state::Graphics;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
@@ -805,8 +806,8 @@ const FAST_ALL: u8 = 63;
 /// whether it is on. The locked path runs that switch's hook for each command of that work; the
 /// list-local path runs none. `BAREMETAL_TRACE_FLOW_SNAP` needs `BAREMETAL_TRACE_FLOW`'s capture,
 /// so it is that row. `BAREMETAL_UPSCALER=9`'s hooks only see FidelityFX's programs, which
-/// `list_local::try_dispatch` sends to the locked path alone (`metalfx::takes_lock`), and
-/// `BAREMETAL_SKIP_PIPELINES` only a listed pipeline's commands (`skipped_pipeline`).
+/// `list_local::try_dispatch` sends to the locked path alone (`metalfx::takes_lock`), and what
+/// `BAREMETAL_SKIP_PIPELINES` leaves out is left out on either path (`super::skips`).
 pub(super) type FastOff = (&'static str, u8, fn() -> bool);
 pub(super) const FAST_RECORDING_OFF: [FastOff; 15] = [
     ("BAREMETAL_LIST_LOCAL=0 or BAREMETAL_LIST_BINDS_LOCAL=0", FAST_ALL, || !super::list_local::enabled()),
@@ -864,8 +865,8 @@ fn each_switch_sends_only_its_work_through_the_locked_path() {
     assert!(only("BAREMETAL_TRACE_DISPATCH_FLAGS", FAST_ALL & !FAST_INDIRECT_DISPATCH).is_empty());
     assert!(only("BAREMETAL_TRACE_RECORD_WRITERS", FAST_DRAW | FAST_THREADS | FAST_MESH | FAST_INDIRECT_DRAW).is_empty());
     assert!(only("BAREMETAL_TRACE_RECTS", FAST_DISPATCH | FAST_THREADS | FAST_MESH | FAST_INDIRECT_DISPATCH).is_empty());
-    // Removed: MetalFX sends only FidelityFX's programs through the locked path, and a skipped
-    // pipeline's commands go there from the list-local paths (`list_local::skipped_here`).
+    // Removed: MetalFX sends only FidelityFX's programs through the locked path, and the
+    // list-local paths leave a skipped pipeline's commands out themselves (`skips::left_out`).
     assert!(FAST_RECORDING_OFF.iter().all(|c| !c.0.contains("UPSCALER") && !c.0.contains("SKIP_PIPELINES")));
     assert!(fast_recording_off(&FAST_RECORDING_OFF, FAST_ALL, |_| false).is_empty());
 }
@@ -4087,13 +4088,13 @@ pub(super) static TEXTURE_COPIES_DROPPED: std::sync::atomic::AtomicU64 = std::sy
 /// Presents whose resource had no host texture.
 static NO_TEXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `(draws recorded, draws handed to the host list, draws dropped for want of a host pipeline,
-/// presents that found no host texture)`, for the frame log.
+/// `(draws recorded, draws handed to the host list, draws dropped for want of a host pipeline or
+/// by a skip list, presents that found no host texture)`, for the frame log.
 pub(crate) fn draw_counts() -> (u64, u64, u64, u64) {
     (
         RECORDED.load(Ordering::Relaxed),
         ENCODED.load(Ordering::Relaxed),
-        DROPPED.load(Ordering::Relaxed),
+        DROPPED.load(Ordering::Relaxed) + super::skips::listed(),
         NO_TEXTURE.load(Ordering::Relaxed),
     )
 }
@@ -4127,8 +4128,9 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let footprint_mb = 0usize;
     tracing::info!(frame, recorded, encoded, no_pipeline, put_off, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, capped_dispatch, capped_draw, capped_mesh, "native draws so far");
     let totals = DROP_TOTALS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if !totals.is_empty() {
-        let by: Vec<String> = totals.iter().map(|(what, why, n)| format!("{n} {what}{}{why}", if why.is_empty() { "" } else { ": " })).collect();
+    let mut by: Vec<String> = totals.iter().map(|(what, why, n)| format!("{n} {what}{}{why}", if why.is_empty() { "" } else { ": " })).collect();
+    by.extend(super::skips::totals());
+    if !by.is_empty() {
         tracing::info!(frame, "dropped work by reason so far: {}", by.join("; "));
     }
     if let Some(n) = super::host::heap_set_trace()
@@ -4573,17 +4575,20 @@ fn debug_fill_input(t: &mut MetalTitle, l: &MetalList) {
     baremetal_backend::resources::ResourceBackend::upload_texture(&t.host.backend, &tex, 0, 0, &vec![*byte; row * h], row, row * h);
 }
 
+/// Makes `pso` the render pipeline of a new title pipeline, and returns that pipeline: an object,
+/// as a list's commands look at the flags of the pipeline they run.
 #[cfg(test)]
 pub(crate) fn install_test_render_pipeline(
-    key: usize,
     pso: Rc<<Metal as baremetal_backend::resources::GraphicsBackend>::RenderPipeline>,
-) {
+) -> usize {
+    let key = crate::pipeline::test_compute(b"a test's render pipeline") as usize;
     with_title(|t| {
         let made = Pipe::Render(pso, None);
         super::list_local::forget_pipeline(key);
         super::list_local::publish_direct_pipe(t, key, &made);
         t.pipelines.insert(key, made);
     });
+    key
 }
 
 #[derive(Clone, Copy)]
@@ -4633,7 +4638,12 @@ fn with_compute_dispatch(
             }
             return None;
         }
-        if !skipped_pipeline_hashes().is_empty() && skipped_dispatch(t, l, how) {
+        let left_out = if how == How::Indirect { Kind::IndirectDispatch } else { Kind::Dispatch };
+        if let Some(why) = super::skips::left_out(l.pipeline, left_out) {
+            note_left_out(why);
+            if pass_on() {
+                pass_note(t, l, &format!("dispatch {how}"), why, true, 1);
+            }
             return None;
         }
         let lookup_started = (how == How::Indirect && lock_traced()).then(std::time::Instant::now);
@@ -4882,10 +4892,9 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         use super::title::MeshRefusal;
         // The skip switches name mesh pipelines too (`graphics_inner` is not this path's): a
         // mesh draw of a listed shader was recorded and ran while the log said the list was in
-        // effect. Either switch takes recording off the list-local path, so this is every mesh
-        // draw of one.
-        if skipped_pipeline(l.pipeline) {
-            dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
+        // effect.
+        if let Some(why) = super::skips::left_out(l.pipeline, Kind::Draw) {
+            note_left_out(why);
             trace_drop(l);
             return None;
         }
@@ -6013,33 +6022,12 @@ fn stage_hashes(pipeline: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn skipped_pipeline_hashes() -> &'static [String] {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| {
-        crate::pipeline::parse_skip_hashes(&std::env::var("BAREMETAL_SKIP_PIPELINES").unwrap_or_default())
-    })
-}
-
-/// `BAREMETAL_SKIP_PIPELINES=<hash>[,<hash>...]` (debugging): whether title pipeline `pipeline`
-/// has a shader of one of the listed 16-digit hashes, so that its draws and dispatches are
-/// dropped (to see which work makes a fault in the picture). Read once; off when unset. The
-/// list-local paths send such a pipeline's commands here, to the locked paths that drop them.
-pub(super) fn skipped_pipeline(pipeline: usize) -> bool {
-    let hashes = skipped_pipeline_hashes();
-    !hashes.is_empty() && crate::pipeline::has_shader_of(pipeline as This, hashes)
-}
-
-/// A dispatch of a pipeline `BAREMETAL_SKIP_PIPELINES` lists: counted as dropped and noted in the
-/// pass trace. Returns whether it was skipped.
-fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: How) -> bool {
-    if !skipped_pipeline(l.pipeline) {
-        return false;
-    }
-    dropped("a dispatch skipped by BAREMETAL_SKIP_PIPELINES");
+/// A command [`super::skips`] leaves out for `why`, for the frame's drop reasons and the pass trace.
+fn note_left_out(why: &'static str) {
     if pass_on() {
-        pass_note(t, l, &format!("dispatch {how}"), "skipped by BAREMETAL_SKIP_PIPELINES", true, 1);
+        LAST_WHY.with(|w| w.set(why));
     }
-    true
+    trace_reason(why);
 }
 
 /// `DispatchX` with thread counts (`crate::list::dispatch_x`). Without the translation for
@@ -6465,8 +6453,8 @@ fn cold_work_is_taken_once_and_asks_for_one_more_round() {
 }
 
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, records: u32) -> Option<bool> {
-    if skipped_pipeline(l.pipeline) {
-        dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
+    if let Some(why) = super::skips::left_out(l.pipeline, Kind::Draw) {
+        note_left_out(why);
         trace_drop(l);
         return None;
     }

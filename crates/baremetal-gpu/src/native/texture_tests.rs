@@ -2487,7 +2487,7 @@ fn a_dispatch_mesh_x_with_an_argument_address_draws_nothing() {
     for (i, flags) in [0u64, 1].into_iter().enumerate() {
         let before = glue::MESH_DROPPED[1].load(std::sync::atomic::Ordering::Relaxed);
         // DispatchMeshX(x, flags, indirect arguments, payload).
-        let got = mesh_dispatch_into(&pool, 0x2000 * i, 0xDEAD_BEE8, |list| {
+        let got = mesh_dispatch_into(&pool, 0x2000 * i, |list| {
             slot::<extern "system" fn(This, u32, u64, u64, u64)>(list, 0x310)(list, 1, flags, pool.va(records), 0)
         });
         assert!(got.iter().all(|p| *p == [0; 4]), "flags {flags}: {:?}", &got[..2]);
@@ -2510,8 +2510,7 @@ fn a_dispatch_mesh_x_record_draws_the_groups_its_first_word_holds() {
         crate::native::title::Pipe::Render(pso, _) => pso,
         _ => panic!("no mesh pipeline"),
     };
-    let pipe_key = 0xDEAD_BEE8usize;
-    glue::install_test_render_pipeline(pipe_key, pso);
+    let pipe_key = glue::install_test_render_pipeline(pso);
     let heap = crate::descriptor::test_heap(false, 4);
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     let records = 0x8000;
@@ -2551,7 +2550,7 @@ fn a_dispatch_mesh_x_record_draws_the_groups_its_first_word_holds() {
 /// A list with a mesh pipeline (one triangle covering the target, red) bound and a 16x16 RGBA8
 /// target at `pool` offset `at`, after `call` records its mesh dispatch through the method table;
 /// the target's pixels once the list ran.
-fn mesh_dispatch_into(pool: &Pool, at: usize, pipe_key: usize, call: impl FnOnce(This)) -> Vec<[u8; 4]> {
+fn mesh_dispatch_into(pool: &Pool, at: usize, call: impl FnOnce(This)) -> Vec<[u8; 4]> {
     use super::mesh_tests::{RED, TRIANGLE, translate};
     use baremetal_shader::native::HwStage;
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
@@ -2560,7 +2559,7 @@ fn mesh_dispatch_into(pool: &Pool, at: usize, pipe_key: usize, call: impl FnOnce
         crate::native::title::Pipe::Render(pso, _) => pso,
         _ => panic!("no mesh pipeline"),
     };
-    glue::install_test_render_pipeline(pipe_key, pso);
+    let pipe_key = glue::install_test_render_pipeline(pso);
     let heap = crate::descriptor::test_heap(false, 4);
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     let rt = crate::resource::test_texture_at(pool.va(at), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
@@ -2582,7 +2581,7 @@ fn a_direct_dispatch_mesh_x_draws_its_groups() {
     for (i, (x, want)) in [(1u32, red), (0, [0; 4])].into_iter().enumerate() {
         let before = glue::MESH_DROPPED[0].load(std::sync::atomic::Ordering::Relaxed);
         // DispatchMeshX(x, flags, indirect arguments, payload), no arguments.
-        let got = mesh_dispatch_into(&pool, 0x2000 * i, 0xDEAD_BEF1, |list| {
+        let got = mesh_dispatch_into(&pool, 0x2000 * i, |list| {
             slot::<extern "system" fn(This, u32, u64, u64, u64)>(list, 0x310)(list, x, 0, 0, 0)
         });
         assert!(got.iter().all(|p| *p == want), "x {x}: {:?}", &got[..2]);
@@ -2594,7 +2593,7 @@ fn a_direct_dispatch_mesh_x_draws_its_groups() {
 #[test]
 fn a_direct_dispatch_mesh_draws_its_groups() {
     let Some(pool) = pool(9218, 4) else { return };
-    let got = mesh_dispatch_into(&pool, 0, 0xDEAD_BEF2, |list| {
+    let got = mesh_dispatch_into(&pool, 0, |list| {
         slot::<extern "system" fn(This, u32, u32, u32)>(list, 0x3f8)(list, 1, 1, 1)
     });
     assert!(got.iter().all(|p| *p == [255, 128, 128, 255]), "{:?}", &got[..2]);
@@ -2614,8 +2613,7 @@ fn a_drawn_target_is_not_filled_from_title_memory_again() {
         crate::native::title::Pipe::Render(pso, _) => pso,
         _ => panic!("no mesh pipeline"),
     };
-    let pipe_key = 0xDEAD_BEE9usize;
-    glue::install_test_render_pipeline(pipe_key, pso);
+    let pipe_key = glue::install_test_render_pipeline(pso);
     let heap = crate::descriptor::test_heap(false, 4);
     let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
     let rt = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
