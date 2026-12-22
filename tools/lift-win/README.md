@@ -218,6 +218,25 @@ every path must reach `dmb ish` before a load, a store, a call, a return or an i
 compiler's own reloads from the native stack frame and GOT loads may come first). It also counts the atomics
 by mnemonic and the exclusive loads and stores (none: no load-linked loop).
 
+## Cheaper loops for the title's sound mixer: `sound_patch.py`
+
+The title's mixer makes a block of 256 samples 187.5 times a second at any frame rate. Its inner loops (filters, reverbs,
+resampling, adding voices to buses, loudness meters) are a third of a core of the thread's load on the phone.
+`sound_patch.py` writes six changed units:
+
+```
+python tools\lift-win\sound_patch.py --units <units> [--units <other patched units>] <lift input>\<stem>.exe <patched>
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units ... --units <patched>
+python tools\lift-win\check\sound_check.py <units> <patched> <lift input>\<stem>.exe <check folder> --runtime <folder with rt.h>
+```
+
+`sound_patch.h` holds the code. In 13 functions the float helpers leave out the test for NaN and the accesses are plain,
+with one barrier before each call and return; five loops are written by hand in the title's order of operations. Results
+have the same bits, except that a NaN can have another sign or payload. Nothing changes in a lift the tool was not run
+for. It takes the lifter's units or `tighten.py`'s and checks a digest of the title's functions the changes were derived
+from. `check/sound_check.py` compares the functions before and after on this PC over random and sound-like inputs;
+`--time` gives the time of a call on this PC.
+
 ## An entry probe in a few lifted functions: `probe.py`
 
 `probe.py` makes a dist folder in which a few lifted functions log their guest registers, and memory reached from
