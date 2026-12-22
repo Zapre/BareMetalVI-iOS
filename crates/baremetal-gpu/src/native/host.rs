@@ -2333,7 +2333,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // table's change log, `PoolTable::changed_since`); every view when the log does not reach
         // back that far. Measured before: this look ran about 5 times a world frame over ~800,000
         // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock. The views
-        // are found through the heap's address index (`TitleViews::near`), not by walking all.
+        // are found through the heap's address index (`TitleViews::near_moved`), not by walking all.
         let changed = if self.follow_changed { self.memory.changed_since(since) } else { None };
         let touches = |range: (u64, u64)| match &changed {
             None => true,
@@ -2364,6 +2364,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut visited = 0u64;
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
+            let candidates = changed.as_ref().map(|c| views.near_moved(c, |addr, len| {
+                // Use the same per-look result for this range across heaps
+                // and for the entries that still need a rewrite below.
+                let range = Self::alias_range(addr, len)?;
+                *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len))
+            }));
+            // FollowVisited counts the unique entries reaching the ordered
+            // pass after near_moved has excluded unchanged short views.
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
                 let now = match Self::alias_range(addr, len) {
@@ -2375,8 +2383,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 (now != was).then_some((index, addr, len, was, now))
             };
-            let moved: Vec<_> = match &changed {
-                Some(c) => views.near(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
+            let moved: Vec<_> = match candidates {
+                Some(indices) => indices.into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
                 None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
             };
             drop(views);

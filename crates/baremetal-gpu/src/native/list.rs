@@ -233,7 +233,7 @@ pub type TitleView = (u64, u64, Option<u64>);
 /// without walking all of them (up to ~800,000 in a world run). The mirror path writes these
 /// entries for nearly every remirror, so a write only notes a new entry or a change of bucket
 /// (`moved`), and nothing on a remove: the index is brought up to date by the next look
-/// ([`Self::near`]), which also drops the indices it finds stale. An ordered index kept by every
+/// ([`Self::near_moved`]), which also drops the indices it finds stale. An ordered index kept by every
 /// write cost ~35 times a bare [`Entries`] write and made each remirror slower (PR #220).
 pub struct TitleViews {
     entries: Entries<TitleView>,
@@ -357,11 +357,12 @@ impl TitleViews {
         mib: u64,
         list: &mut Vec<usize>,
         found: &mut Vec<usize>,
+        keep: &mut impl FnMut(TitleView) -> bool,
         reaches: impl Fn(u64, u64) -> bool,
     ) {
         list.retain(|&i| match entries.get(&i) {
-            Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
-                if reaches(addr, len) { found.push(i); }
+            Some(&v @ (addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
+                if reaches(addr, len) && keep(v) { found.push(i); }
                 true
             }
             _ => false,
@@ -371,7 +372,46 @@ impl TitleViews {
     /// The entries, in index order and once each, whose view may touch one of `changes` (sorted
     /// title ranges `(start, end)`): every large one, and exactly those small ones whose wrap
     /// range (rounded out to host pages) intersects a change. The caller checks the large ones.
+    #[cfg(test)]
     pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
+        self.near_where(changes, |_| true)
+    }
+
+    /// Check short views with the address and signature already in hand.
+    /// Exclude an entry before sorting and looking it up a second time
+    /// only when that exact range has the same signature. Preserve the
+    /// original ordering for every rewrite.
+    pub(super) fn near_moved(
+        &mut self,
+        changes: &[(usize, usize)],
+        mut signature: impl FnMut(u64, u64) -> Option<u64>,
+    ) -> Vec<usize> {
+        // A bucket spans 64 starting pages. Both ends must match, even
+        // when the next bucket reuses the same slot. No reuse across looks.
+        let mut cache = [(u64::MAX, 0, None); 64];
+        let mut misses = 0;
+        self.near_where(changes, |(addr, len, was)| {
+            // After a wholesale remap, let the ordered pass do the rest.
+            if misses == 64 {
+                return true;
+            }
+            // is_small guarantees a nonempty range without overflow.
+            let page = addr / Self::PAGE;
+            let last = (addr + len - 1) / Self::PAGE;
+            let entry = &mut cache[(page + 17 * (last - page)) as usize % 64];
+            if (entry.0, entry.1) != (page, last) {
+                *entry = (page, last, signature(addr, len));
+            }
+            if entry.2 == was {
+                misses = 0;
+                return false;
+            }
+            misses += 1;
+            true
+        })
+    }
+
+    fn near_where(&mut self, changes: &[(usize, usize)], mut keep: impl FnMut(TitleView) -> bool) -> Vec<usize> {
         let mut moved = std::mem::take(&mut self.moved);
         if !self.rebuild {
             Self::ordered_unique(&mut moved);
@@ -420,7 +460,7 @@ impl TitleViews {
                 let before = list.len();
                 if changed as u64 == u64::MAX {
                     // Every starting page is affected, regardless of where the view ends.
-                    Self::scan_bucket(entries, mib, list, &mut found, |_, _| true);
+                    Self::scan_bucket(entries, mib, list, &mut found, &mut keep, |_, _| true);
                 } else if changed != 0 {
                     let first = changed.trailing_zeros();
                     let end = 128 - changed.leading_zeros();
@@ -428,11 +468,11 @@ impl TitleViews {
                         // A single run of changed pages only needs two address comparisons.
                         let lo = base + u64::from(first) * Self::PAGE;
                         let hi = base + u64::from(end) * Self::PAGE;
-                        Self::scan_bucket(entries, mib, list, &mut found, |addr, len| {
+                        Self::scan_bucket(entries, mib, list, &mut found, &mut keep, |addr, len| {
                             addr < hi && addr + len > lo
                         });
                     } else {
-                        Self::scan_bucket(entries, mib, list, &mut found, |addr, len| {
+                        Self::scan_bucket(entries, mib, list, &mut found, &mut keep, |addr, len| {
                             let first = addr - base;
                             Self::page_bits(first, first + len - 1) & changed != 0
                         });
@@ -3459,6 +3499,42 @@ mod title_view_tests {
                 slots.extend([usize::MAX, 0, usize::MAX, 1]);
                 check(slots);
             }
+        }
+    }
+
+    #[test]
+    fn page_comparisons_preserve_changes_gaps_and_mixed_ranges() {
+        let (mib, page) = (TitleViews::SMALL, TitleViews::PAGE);
+        let changes = [(0, 4 * mib as usize)];
+        for dense in [true, false] {
+            let mut views = TitleViews::new(12, dense);
+            for (i, entry) in [
+                (1, page - 1, Some(0)),       // First page through its last byte.
+                (mib + 1, 8, Some(1)),        // Same cache slot, different page.
+                (mib + 3, 8, Some(2)),        // Same page, different signature.
+                (mib + 8, page - 8, Some(1)),
+                (mib + page, 8, None),        // Still a gap.
+                (mib + page, 16, Some(1)),    // Newly unmapped.
+                (2 * mib - 1, 2, Some(2)),    // Crosses a page boundary.
+                (2 * mib + 1, 8, None),       // Newly mapped.
+                (2 * mib, 1, Some(2)),
+                (mib, mib, Some(1)),          // Large view.
+                (0, 3, None),                 // Invalid range.
+            ].into_iter().enumerate() {
+                views.insert(i, entry);
+            }
+            let mut calls = 0;
+            let result = views.near_moved(&changes, |addr, len| {
+                calls += 1;
+                assert!(addr != 0 && len < mib);
+                (addr != mib + page).then_some(addr / mib)
+            });
+            assert_eq!(calls, 5);
+            assert_eq!(result, [2, 5, 6, 7, 9, 10]);
+            views.remove(&2);
+            views.insert(3, (mib + page, 2, None));
+            assert_eq!(views.near_moved(&changes, |_, _| None), [0, 1, 5, 6, 8, 9, 10]);
+            assert_eq!(views.near(&changes), [0, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
     }
 
