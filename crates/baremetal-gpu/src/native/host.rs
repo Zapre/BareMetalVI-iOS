@@ -2273,7 +2273,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The whole 16 KiB host pages a wrap of `[addr, addr + len)` covers (the alignment the
     /// no-copy wrap needs, also under Rosetta's 4 KiB pages), as `(start, end)`.
     fn alias_range(addr: u64, len: u64) -> Option<(u64, u64)> {
-        const PAGE: u64 = 1 << 14;
+        const PAGE: u64 = super::list::TitleViews::PAGE;
         if addr == 0 || len == 0 {
             return None;
         }
@@ -2358,7 +2358,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
                 let now = match Self::alias_range(addr, len) {
-                    Some(range) if !touches(range) => return None,
+                    // For small views near() already tested this exact 16 KiB page span.
+                    // Large views still need a range query. A full walk has no filter.
+                    Some(range) if !super::list::TitleViews::is_small(addr, len) && !touches(range) => return None,
                     Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                     None => None,
                 };

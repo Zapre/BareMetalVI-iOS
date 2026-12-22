@@ -254,7 +254,7 @@ pub struct TitleViews {
 impl TitleViews {
     const SMALL: u64 = 1 << 20;
     /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
-    const PAGE: u64 = 1 << 14;
+    pub(super) const PAGE: u64 = 1 << 14;
     /// Slack over the entry count before `moved` or `held` count as too long.
     const SLACK: usize = 4096;
 
@@ -270,7 +270,8 @@ impl TitleViews {
     }
 
     /// Whether `(addr, len)` is kept in `small`: short, and with a wrap range that cannot overflow.
-    fn is_small(addr: u64, len: u64) -> bool {
+    #[inline]
+    pub(super) fn is_small(addr: u64, len: u64) -> bool {
         addr != 0 && len != 0 && len < Self::SMALL && addr < u64::MAX - 2 * Self::SMALL
     }
 
@@ -368,8 +369,8 @@ impl TitleViews {
     }
 
     /// The entries, in index order and once each, whose view may touch one of `changes` (sorted
-    /// title ranges `(start, end)`): every large one, and the small ones whose wrap range (rounded
-    /// out to host pages) can reach a change. The caller tests each exactly.
+    /// title ranges `(start, end)`): every large one, and exactly those small ones whose wrap
+    /// range (rounded out to host pages) intersects a change. The caller checks the large ones.
     pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
         let mut moved = std::mem::take(&mut self.moved);
         if !self.rebuild {
@@ -3526,6 +3527,34 @@ mod title_view_tests {
             let end = 2 * mib as usize;
             assert_eq!(views.near(&[(end, end + 1)]), [128, 258, 259, 260]);
             assert_eq!(views.near(&[]), [258, 259, 260]);
+        }
+    }
+
+    #[test]
+    fn near_matches_alias_pages_at_both_edges_of_a_bucket() {
+        let page = TitleViews::PAGE;
+        let m = TitleViews::SMALL;
+        let base = 4 * m;
+        for dense in [true, false] {
+            let mut views = TitleViews::new(1024, dense);
+            let mut expected_ranges = Vec::new();
+            for offset in [0, 1, page - 1, page, m - page, m - 1] {
+                for n in [1, page - 1, page, page + 1, m - 1] {
+                    let addr = base + offset;
+                    assert!(TitleViews::is_small(addr, n));
+                    views.insert(expected_ranges.len(), (addr, n, None));
+                    expected_ranges.push((addr & !(page - 1), (addr + n).next_multiple_of(page)));
+                }
+            }
+            for i in 0..=128 {
+                let edge = base + i * page;
+                for (a, b) in [(edge - 1, edge), (edge, edge + 1), (edge - 1, edge + 1)] {
+                    let expected: Vec<_> = expected_ranges.iter().enumerate()
+                        .filter_map(|(index, &(lo, hi))| (lo < b && a < hi).then_some(index))
+                        .collect();
+                    assert_eq!(views.near(&[(a as usize, b as usize)]), expected);
+                }
+            }
         }
     }
 
