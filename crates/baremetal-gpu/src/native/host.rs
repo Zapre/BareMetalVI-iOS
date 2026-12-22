@@ -1003,6 +1003,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let gap = baremetal_core::switches::POOL_PAGES_GAP_KB.var().ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
             RefCell::new(super::regions::Regions::new(gap << 10, RUN_IDLE))
         });
+        let runs_idle = super::runs_idle::RunsIdle::from_switch(regions.is_some());
+        if runs_idle.on() {
+            memory.track_idle_edits();
+        }
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -1075,7 +1079,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             marked: RefCell::default(),
             idling: RefCell::default(),
             idled_runs: Cell::new(None),
-            runs_idle: RefCell::new(super::runs_idle::RunsIdle::from_switch(regions.is_some())),
+            runs_idle: RefCell::new(runs_idle),
             table_patch: RefCell::default(),
             regions,
             gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on()).configured(baremetal_core::switches::POOL_RELEASE_REWRITE.var_os().as_deref())),
@@ -5558,7 +5562,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 chunk,
                 pools,
                 texture: &texture,
-                changed: &|since| self.memory.changed_since(since),
+                changed: &|since| self.memory.idle_changes(since, generation),
                 pool_ranges: &|at, n| self.memory.pool_ranges(at, n),
                 over: &|start, end| self.memory.mappings_over(start as usize, end as usize),
                 wired_over: super::textures::shrink::wired_past_ceiling(),

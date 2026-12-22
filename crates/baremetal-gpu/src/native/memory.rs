@@ -323,11 +323,46 @@ struct Inner {
     /// Empty cuts and pool metadata replacements also advance this floor.
     /// No half-open range can describe them for an incremental observer.
     changes_floor: u64,
+    /// The idle observer may be skipped for longer than the shared change log.
+    /// Only remember evictions newer than its last consumed snapshot.
+    idle_spill: Option<IdleSpill>,
     /// `range-verify`: each range's [`clipped_signature`] as of its last walk.
     clipped: baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>,
 }
 
 const CHANGES_KEPT: usize = 16_384;
+
+/// The idle observer asks for the union of edits, irrespective of their
+/// order. For any exact span the newest eviction is sufficient to decide
+/// whether that span was touched after the requested generation. Do not
+/// use this for historical snapshots or to approve reuse of a GPU table.
+#[derive(Default)]
+struct IdleSpill {
+    floor: u64,
+    latest: baremetal_core::fast_hash::HashMap<(usize, usize), u64>,
+}
+
+impl IdleSpill {
+    const LIMIT: usize = 65_536;
+
+    fn reset(&mut self, generation: u64) {
+        self.floor = self.floor.max(generation);
+        self.latest.clear();
+    }
+
+    fn evicted(&mut self, generation: u64, start: usize, end: usize) {
+        if generation <= self.floor {
+            return;
+        }
+        // A release can name many ranges at a single generation. If the
+        // limit is exceeded discard the entire generation, never part of it.
+        if start >= end || (self.latest.len() >= Self::LIMIT && !self.latest.contains_key(&(start, end))) {
+            self.reset(generation);
+        } else {
+            self.latest.insert((start, end), generation);
+        }
+    }
+}
 
 /// The most logged changes [`Inner::unchanged_since`] tests a range against; past it the range is
 /// taken as changed (its signature walked again, as before the log was used).
@@ -435,10 +470,12 @@ impl Inner {
     fn note_change(&mut self, start: usize, end: usize) {
         if start >= end {
             self.changes_floor = self.generation;
+            if let Some(s) = &mut self.idle_spill { s.reset(self.generation); }
         }
         if self.changes.len() == CHANGES_KEPT
-            && let Some((g, ..)) = self.changes.pop_front()
+            && let Some((g, a, b)) = self.changes.pop_front()
         {
+            if let Some(s) = &mut self.idle_spill { s.evicted(g, a, b); }
             // An unlogged change can be newer than the entry aged out here.
             self.changes_floor = self.changes_floor.max(g);
         }
@@ -829,6 +866,50 @@ impl PoolTable {
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
         self.lock().changes_after(since)
+    }
+
+    /// Begin tracking at a known boundary. An earlier consumer of this
+    /// table may already be watching it, so do not reset an active log.
+    pub(super) fn track_idle_edits(&self) {
+        let mut g = self.lock();
+        let floor = g.generation;
+        g.idle_spill.get_or_insert_with(|| IdleSpill { floor, ..Default::default() });
+    }
+
+    /// Like changed_since, including edits made after the mapping snapshot
+    /// was taken. Retire no later than the observed snapshot: a concurrent
+    /// writer's edits must still be reported at the next follow.
+    pub(super) fn idle_changes(&self, since: u64, observed: u64) -> Option<Vec<(usize, usize)>> {
+        let mut g = self.lock();
+        if since > observed || observed > g.generation {
+            return None;
+        }
+        let expired = since < g.changes_floor;
+        let result = if expired {
+            g.idle_spill.as_ref().filter(|s| since >= s.floor).map(|s| {
+                // Include the retained part of a multi-range generation
+                // even if its first ranges have already been evicted.
+                s.latest.iter().filter_map(|(&span, &at)| (at > since).then_some(span))
+                    .chain(g.changes.iter().filter_map(|&(at, a, b)| (at > since).then_some((a, b))))
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            g.changes_after(since)
+        };
+        if observed >= g.changes_floor && let Some(s) = &mut g.idle_spill {
+            s.reset(observed);
+        }
+        drop(g);
+        let mut edits = result?;
+        if expired {
+            super::runs_idle::merge_edits(&mut edits);
+            static RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = RECOVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(n, since, observed, ranges = edits.len(), "idle pages: recovered evicted mapping changes");
+            }
+        }
+        Some(edits)
     }
 
     /// Copy just the interval a fast table check already observed. A writer
@@ -1337,6 +1418,8 @@ impl PoolObserver for PoolTable {
             && (old.base != pool.base || old.len != pool.len)
         {
             g.changes_floor = g.generation;
+            let generation = g.generation;
+            if let Some(s) = &mut g.idle_spill { s.reset(generation); }
         }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
@@ -1411,6 +1494,88 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    #[test]
+    fn idle_spill_is_exact_across_multiple_evictions_and_concurrent_edits() {
+        let t = PoolTable::default();
+        t.track_idle_edits();
+        let start = t.generation();
+        t.unmapped(11, 1);
+        let since = t.generation();
+        let mut expected = Vec::new();
+        for i in 0..(4 * CHANGES_KEPT) {
+            let a = 128 + 16 * ((i * 113) % 2049);
+            let len = 1 + (i * 5) % 20;
+            expected.push((a, a + len));
+            t.unmapped(a, len);
+        }
+        let snapshot = t.generation();
+        t.unmapped(51, 3);
+        expected.push((51, 54));
+        super::super::runs_idle::merge_edits(&mut expected);
+        assert!(t.changed_since(since).is_none());
+        assert_eq!(t.idle_changes(since, snapshot), Some(expected));
+        assert_eq!(t.idle_changes(snapshot, t.generation()), Some(vec![(51, 54)]));
+        assert!(t.idle_changes(start, t.generation()).is_none());
+        assert!(t.changed_since(since).is_none());
+    }
+
+    #[test]
+    fn delayed_idle_follow_keeps_its_evicted_tail_for_the_next_observer() {
+        let t = PoolTable::default();
+        t.track_idle_edits();
+        let before = t.generation();
+        t.unmapped(100, 32);
+        let snapshot = t.generation();
+        for n in 0..(2 * CHANGES_KEPT) {
+            t.unmapped(if n % 2 == 0 { 40 } else { 80 }, 1);
+        }
+        assert!(t.changed_since(snapshot).is_none());
+        assert_eq!(t.idle_changes(before, snapshot), Some(vec![(40, 41), (80, 81), (100, 132)]));
+        assert_eq!(t.idle_changes(snapshot, t.generation()), Some(vec![(40, 41), (80, 81)]));
+        assert!(t.idle_edits(snapshot, t.generation()).is_none(), "intermediate checks still need exact history");
+    }
+
+    #[test]
+    fn idle_spill_fails_closed_across_unknown_edits_and_capacity_loss() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        t.track_idle_edits();
+        let first = t.generation();
+        for i in 0..=CHANGES_KEPT {
+            t.unmapped(128 + (i % 2049) * 16, 1);
+        }
+        t.pool_created(&PoolInfo { base: p.base + 16, ..p });
+        assert!(t.idle_changes(first, t.generation()).is_none());
+        let second = t.generation();
+        t.unmapped(1, 0);
+        assert!(t.idle_changes(second, t.generation()).is_none());
+        let third = t.generation();
+        for i in 0..=(CHANGES_KEPT + IdleSpill::LIMIT) {
+            t.unmapped(2 * i, 1);
+        }
+        assert!(t.idle_changes(third, t.generation()).is_none());
+        let fourth = t.generation();
+        t.unmapped(77, 2);
+        assert_eq!(t.idle_changes(fourth, t.generation()), Some(vec![(77, 79)]));
+    }
+
+    #[test]
+    fn idle_spill_keeps_both_sides_of_a_partially_evicted_release() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.track_idle_edits();
+        t.mapped(10, 1, &p, 0);
+        t.mapped(90, 1, &p, 1);
+        let since = t.generation();
+        t.pool_released(&p);
+        for _ in 0..CHANGES_KEPT - 1 {
+            t.unmapped(70, 3);
+        }
+        assert!(t.changed_since(since).is_none());
+        assert_eq!(t.idle_changes(since, t.generation()), Some(vec![(10, 11), (70, 73), (90, 91)]));
     }
 
     #[test]

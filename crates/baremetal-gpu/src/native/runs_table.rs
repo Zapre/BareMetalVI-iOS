@@ -946,6 +946,11 @@ mod tests {
     // sequence of early keeps ages out the idle tracker's change log, its
     // fallback touches *every* page, including this cold 3 GiB.
     fn cold_pool(h: &NativeHost<Recording>, frame: u64) -> u64 {
+        cold_observer(h, frame, true)
+    }
+
+    fn cold_observer(h: &NativeHost<Recording>, frame: u64, recover: bool) -> u64 {
+        if frame == 0 && recover { h.memory.track_idle_edits(); }
         use crate::native::addr::PAGE;
         let pool = (usize::MAX, 0, 3 << 30);
         let pages = pool.2 / PAGE;
@@ -957,12 +962,45 @@ mod tests {
         idle.begin(frame, 0, PAGE, &[pool]);
         idle.mapped_since(
             h.memory.generation(), frame,
-            &|since| h.memory.changed_since(since),
+            &|since| if recover {
+                h.memory.idle_changes(since, h.memory.generation())
+            } else {
+                h.memory.changed_since(since)
+            },
             &|at, len| h.memory.pool_ranges(at, len),
             &|a, b| h.memory.mappings_over(a as usize, b as usize),
         );
         let keeper = idle.pool(pool, &reach, None, &|_| true, frame);
         (0..pages).filter(|&page| keeper.keeps(page)).count() as u64 * PAGE
+    }
+
+    #[test]
+    fn a_burst_without_a_single_table_check_does_not_wake_the_cold_pool() {
+        for recover in [false, true] {
+            let (h, _) = by_page_host();
+            assert_eq!(cold_observer(&h, 0, recover), 3 << 30);
+            for n in 0..459_100 {
+                h.memory.unmapped(GPU_AT as usize + (n % 79) * 65536, 65536);
+            }
+            let cold = cold_observer(&h, 128, recover);
+            assert_eq!(cold, if recover { 0 } else { 3 << 30 });
+        }
+    }
+
+    #[test]
+    fn a_fragmented_burst_too_large_for_checkpoints_keeps_unrelated_pages_idle() {
+        for recover in [false, true] {
+            let (h, _) = by_page_host();
+            assert_eq!(cold_observer(&h, 0, recover), 3 << 30);
+            for _ in 0..6 {
+                for n in 0..4096 {
+                    h.memory.unmapped(GPU_AT as usize + n * 131072, 65536);
+                }
+                h.runs_idle.borrow_mut().checkpoint(h.memory.generation(), |a, b| h.memory.idle_edits(a, b));
+            }
+            let cold = cold_observer(&h, 128, recover);
+            assert_eq!(cold, if recover { 0 } else { 3 << 30 });
+        }
     }
 
     #[test]

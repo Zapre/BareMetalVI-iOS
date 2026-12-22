@@ -837,7 +837,7 @@ impl RunsIdle {
 }
 
 /// The same sorted, disjoint half-open intervals as a single log read.
-fn merge_edits(ranges: &mut Vec<(usize, usize)>) {
+pub(super) fn merge_edits(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, last| {
         if next.0 > last.1 { return false; }
