@@ -36,7 +36,7 @@ const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 mod attachments;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod bake;
@@ -218,7 +218,7 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// GPU copies skipped because a level they name was left off the host texture
 /// (`BAREMETAL_TEXTURE_DROP_TOP_MIP`), and textures given all their levels for a copy instead
 /// ([`Title::full_levels`]) with their bytes in title memory.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(super) static LEVEL_COPIES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// A title texture as the title made it: its description and where its memory is.
@@ -1437,7 +1437,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// them; once left to the scanner, their first frames showed green for a second or two).
     blank: bool,
     /// Render-target views already made, kept so the same attachment keeps its identity.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     target_views: Vec<(ViewDesc, Rc<B::Texture>)>,
     /// The GPU wrote it (a copy, draw, clear or dispatch): its host texture holds what title
     /// memory does not, and is never filled from that memory again.
@@ -1519,7 +1519,7 @@ fn awaits_first_write(info: &TextureInfo) -> bool {
 }
 
 /// The other format of an sRGB pair.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 fn srgb_twin(f: Format) -> Option<Format> {
     Some(match f {
         Format::Rgba8Unorm => Format::Rgba8UnormSrgb,
@@ -2391,7 +2391,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 skipped: 0,
                 partial,
                 blank: false,
-                #[cfg(target_vendor = "apple")]
+                #[cfg(any(test, target_vendor = "apple"))]
                 target_views: Vec::new(),
                 gpu_written: owned,
                 barrier_owned: owned,
@@ -2452,6 +2452,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The key whose copy title texture `key` uses: its own, or the identical copy it shares.
     pub(super) fn owner_of(&self, key: usize) -> usize {
         self.copies_of.get(&key).map_or(key, |&(owner, _)| owner)
+    }
+
+    /// The host texture under `key` changes or goes: recording threads resolve the target sets
+    /// that name it under the lock again ([`super::off_lock`]).
+    fn attachment_changes(&self, _key: usize) {
+        #[cfg(any(test, target_vendor = "apple"))]
+        if let Some(published) = &self.published {
+            published.forget(_key);
+        }
     }
 
     /// The format of the host texture of title texture `key`.
@@ -2760,7 +2769,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// showed the old one, their entries are written again, and it is filled from title memory
     /// at the next submission, before the copy runs. `false` (nothing done, the copy is skipped
     /// as before) for a texture the GPU has written already: its levels are not in title memory.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn full_levels(&mut self, key: usize) -> bool {
         let owner = self.owner_of(key);
         let owner = self.sharing_object(owner).unwrap_or(owner);
@@ -2797,7 +2806,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         { t.write_watch = Default::default(); }
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.partial, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, false, 0, 0);
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         t.target_views.clear();
         let size = t.info.size as u64;
         self.hot_keys.retain(|&k| k != owner);
@@ -2809,6 +2818,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == owner).map(|(&k, _)| k));
         keys.extend(self.shared.get(&owner).into_iter().flatten().map(|&(_, k, _)| k));
         for k in keys {
+            self.attachment_changes(k);
             self.full.insert(k);
             self.host.register_texture(k, &tex);
             self.host.set_dropped_levels(k, 0, desc.mips);
@@ -2826,7 +2836,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// the host texture was made without, which the copy then skips (counted, and logged for
     /// the first few). When possible, the host texture is remade with every level
     /// ([`Self::full_levels`]).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn copy_level(&mut self, key: usize, mip: usize) -> Option<usize> {
         self.realize(key);
         let dropped = self.host.dropped_count(key);
@@ -2882,6 +2892,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        self.attachment_changes(key);
         self.host.forget_policy_range(key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
@@ -2964,6 +2975,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if share && t.gpu_written && is_placed_key(first) && !is_placed_key(key) {
                     follow = Some(first);
                 }
+                self.attachment_changes(first);
                 self.textures.insert(first, t);
                 if !heirs.is_empty() {
                     for &(_, k, _) in &heirs {
@@ -2987,6 +2999,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if t.dropped > t.info.dropped_levels() {
                     self.trimmed.insert(placed);
                 }
+                self.attachment_changes(placed);
                 self.textures.insert(placed, t);
                 if !heirs.is_empty() {
                     for &(_, k, _) in &heirs {
@@ -3767,7 +3780,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
         t.partial = dropped > floor;
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         t.target_views.clear();
         self.hot_keys.retain(|&k| k != key);
         self.blank_keys.retain(|&k| k != key);
@@ -3777,6 +3790,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
         keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
         for k in keys {
+            self.attachment_changes(k);
             self.host.register_texture(k, &new_tex);
             self.host.set_dropped_levels(k, dropped, desc.mips);
             self.host.remirror_shown(k);

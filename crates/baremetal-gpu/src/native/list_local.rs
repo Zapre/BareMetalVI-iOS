@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
 use baremetal_metal::metal::Metal;
@@ -25,7 +25,9 @@ use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
 };
-use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
+use super::off_lock::{self, ClearTo, Published, TitleOwned};
+use super::title::{why, MeshRefusal, Pipe, TargetFormats};
+use crate::descriptor::RtvRecord;
 use crate::object::This;
 
 type MetalRenderPipeline = <Metal as GraphicsBackend>::RenderPipeline;
@@ -37,6 +39,31 @@ pub(super) fn enabled() -> bool {
         std::env::var("BAREMETAL_LIST_LOCAL").as_deref() != Ok("0")
             && std::env::var("BAREMETAL_LIST_BINDS_LOCAL").as_deref() != Ok("0")
     })
+}
+
+/// `BAREMETAL_LIST_BINDS_LOCAL=targets`: `OMSetRenderTargets` and the clears name the sets the lock
+/// resolved before ([`off_lock`]) and do not take it. Not with the switches that change what the
+/// lock resolves.
+fn publishes_targets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        use baremetal_core::switches::{DEBUG_NO_DEPTH_ATTACH, DSV_SUBRESOURCES, LIST_BINDS_LOCAL, RTV_VIEWS};
+        let resolves_as_shipped = DSV_SUBRESOURCES.on() && RTV_VIEWS.on() && !DEBUG_NO_DEPTH_ATTACH.on();
+        enabled() && LIST_BINDS_LOCAL.names("targets") && resolves_as_shipped
+    })
+}
+
+/// Whether a call may use a published set now: the pass trace's notes read the title.
+fn targets_off_lock() -> bool {
+    publishes_targets() && !super::pass_on()
+}
+
+/// The target sets recording threads find without the lock.
+static PUBLISHED_TARGETS: LazyLock<Arc<Published<Metal>>> = LazyLock::new(Default::default);
+
+/// Where the title publishes and forgets them, if it does.
+pub(super) fn published_targets() -> Option<Arc<Published<Metal>>> {
+    publishes_targets().then(|| PUBLISHED_TARGETS.clone())
 }
 
 /// Whether list-local recording may take `work` (`glue::FAST_*`). With
@@ -98,6 +125,7 @@ enum Retired {
     Render(Rc<MetalRenderPipeline>),
     Binding(Rc<Binding>),
     Root(Root<Metal>),
+    Targets(Rc<Targets<Metal>>),
 }
 
 // SAFETY: `Retired` values are moved by value into `RETIRED` without cloning, dropping, or
@@ -123,6 +151,9 @@ fn retire_render(rc: Rc<MetalRenderPipeline>) {
 fn retire_binding(rc: Rc<Binding>) {
     retire(Retired::Binding(rc));
 }
+pub(super) fn retire_targets(rc: Rc<Targets<Metal>>) {
+    retire(Retired::Targets(rc));
+}
 
 pub(super) fn retire_list(list: MetalList) {
     retire(Retired::List(Box::new(list)));
@@ -143,47 +174,6 @@ pub(super) fn drain_retired() {
             std::mem::take(&mut *q)
         };
         drop(batch);
-    }
-}
-
-/// Wraps a `Title`-owned `Rc<T>` behind an atomic `Arc` so worker threads can retain and drop
-/// references without touching `Rc`'s non-atomic count outside `TITLE`.
-pub(crate) struct TitleOwned<T> {
-    inner: Option<Rc<T>>,
-    retire: fn(Rc<T>),
-}
-
-// SAFETY: `inner` is private and only accessed through `new`/`get`, which by convention on the
-// native host are called only while holding `TITLE` (`PUBLISHED_*` never stores standalone test or
-// `offline` `Title` instances). Outside `TITLE`, worker threads only clone/drop `Arc<TitleOwned<T>>`;
-// `Drop` moves `Rc<T>` by value to `RETIRED` without touching `Rc`'s refcount or `T`.
-unsafe impl<T> Send for TitleOwned<T> {}
-// SAFETY: Shared references `&TitleOwned<T>` only expose `inner` when the caller follows the
-// `TITLE`-held convention above, serialising all `Rc` accesses onto the `TITLE` holder.
-unsafe impl<T> Sync for TitleOwned<T> {}
-
-impl<T> TitleOwned<T> {
-    fn new<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
-        _locked: &Title<P>,
-        rc: Rc<T>,
-        retire: fn(Rc<T>),
-    ) -> Arc<Self> {
-        Arc::new(Self { inner: Some(rc), retire })
-    }
-
-    fn get<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
-        &self,
-        _locked: &Title<P>,
-    ) -> &Rc<T> {
-        self.inner.as_ref().expect("live until Drop")
-    }
-}
-
-impl<T> Drop for TitleOwned<T> {
-    fn drop(&mut self) {
-        if let Some(rc) = self.inner.take() {
-            (self.retire)(rc);
-        }
     }
 }
 
@@ -339,6 +329,7 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
 }
 
 pub(super) fn reset_all() {
+    PUBLISHED_TARGETS.clear();
     {
         let mut heaps = PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.clear();
@@ -525,6 +516,8 @@ enum FastCmd {
         compute: Option<AmbientCompute>,
         targets: u32,
     },
+    /// A clear of the one attachment of target set `set`.
+    Clear { set: u32, to: ClearTo },
 }
 
 type RenderPipeEntry<B> = (Arc<TitleOwned<<B as GraphicsBackend>::RenderPipeline>>, Option<Arc<TitleOwned<Binding>>>);
@@ -550,8 +543,6 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     last_compute_roots: Option<(u64, u64, Span)>,
     last_graphics_roots: Option<(u64, u64, Span)>,
     last_vertex: Option<(u64, Span)>,
-    target_sets: Vec<Targets<B>>,
-    current_targets: u32,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd)>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`) under this stamp;
@@ -582,8 +573,6 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             last_compute_roots: None,
             last_graphics_roots: None,
             last_vertex: None,
-            target_sets: Vec::new(),
-            current_targets: u32::MAX,
             cmds: Vec::new(),
             taken: None,
         }
@@ -939,7 +928,8 @@ impl FastState<Metal> {
 }
 
 impl FastCmd {
-    fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Option<Cmd<Metal>> {
+    fn to_cmd(&self, l: &MetalList, t: &MetalTitle) -> Option<Cmd<Metal>> {
+        let fast = &l.fast;
         Some(match self {
             FastCmd::Dispatch {
                 pso,
@@ -981,10 +971,9 @@ impl FastCmd {
                     topology: *topology,
                     root: fast.resolve_roots_span(t, *roots),
                     heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
-                    targets: if *targets == u32::MAX {
-                        Targets { color: Vec::new(), depth: None }
-                    } else {
-                        fast.target_sets[*targets as usize].clone()
+                    targets: match l.sets.get(t, *targets) {
+                        Some(set) => set.clone(),
+                        None => Targets { color: Vec::new(), depth: None },
                     },
                     vertex: fast.resolve_vertex_span(*vertex),
                     index: *index,
@@ -996,28 +985,29 @@ impl FastCmd {
                 }
             }
             FastCmd::Ambient { role, compute, targets } => {
-                return ambient_cmd(fast, t, *role, *compute, *targets);
+                return ambient_cmd(l, t, *role, *compute, *targets);
             }
+            FastCmd::Clear { set, to } => return to.cmd(l.sets.get(t, *set)?),
         })
     }
 }
 
 /// The `Cmd::Ambient` `ambient::after` would have appended after the recorded dispatch or draw.
 fn ambient_cmd(
-    fast: &FastState<Metal>,
+    l: &MetalList,
     t: &MetalTitle,
     role: super::ambient::Role,
     compute: Option<AmbientCompute>,
     targets: u32,
 ) -> Option<Cmd<Metal>> {
-    let pso = compute.map(|c| fast.compute_pipes[c.0 as usize].get(t).clone());
+    let pso = compute.map(|c| l.fast.compute_pipes[c.0 as usize].get(t).clone());
     let request = super::ambient::request(role, pso.as_deref())?;
     if request.stage.is_sky() {
-        let sky = fast.target_sets.get(targets as usize)?.color.first()?.clone();
+        let sky = l.sets.get(t, targets)?.color.first()?.clone();
         return Some(Cmd::Ambient { request, root: Vec::new(), sky: Some(sky) });
     }
     let (_, roots) = compute?;
-    let root = fast.resolve_roots_span(t, roots);
+    let root = l.fast.resolve_roots_span(t, roots);
     Some(Cmd::Ambient { request, root, sky: None })
 }
 
@@ -1051,7 +1041,7 @@ fn ambient_sky(l: &mut MetalList) {
     }
     let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
     let (seg, pos) = (l.done.len(), l.list.cmds_len());
-    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.fast.current_targets }));
+    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.sets.current() }));
 }
 
 /// Builds submission segments directly from `l` under `TITLE` without mutating `l` or double-cloning.
@@ -1066,7 +1056,7 @@ pub(super) fn build_segments(
     if l.done.is_empty() && l.list.cmds_len() == 0 {
         let mut cmds = Vec::with_capacity(l.fast.cmds.len());
         for (_, _, fcmd) in &l.fast.cmds {
-            if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+            if let Some(cmd) = fcmd.to_cmd(l, t) {
                 cmds.push(cmd);
             }
         }
@@ -1075,7 +1065,7 @@ pub(super) fn build_segments(
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in &l.fast.cmds {
-        if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+        if let Some(cmd) = fcmd.to_cmd(l, t) {
             by_seg[(*seg).min(done_len)].push((*pos, cmd));
         }
     }
@@ -1304,24 +1294,39 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     t.finish_heap_draw_scan(scan);
 }
 
-/// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
-pub(super) fn sync_targets(l: &mut MetalList) {
-    if !enabled() {
-        return;
+/// `OMSetRenderTargets` without `TITLE`. `false` when a view has no published set yet, or a slot
+/// has no view.
+pub(super) fn try_targets(this: This, color: &[Option<RtvRecord>], depth: Option<&RtvRecord>) -> bool {
+    if !targets_off_lock() {
+        return false;
     }
-    let cur = l.list.current_targets();
-    if cur.color.is_empty() && cur.depth.is_none() {
-        l.fast.current_targets = u32::MAX;
-    } else if l.fast.target_sets.last().is_none_or(|prev| !prev.same(cur)) {
-        l.fast.target_sets.push(l.list.clone_targets());
-        l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
-    } else {
-        l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
+    let Some(views) = off_lock::view_words(color, depth) else { return false };
+    let set = PUBLISHED_TARGETS.get(&views);
+    if set.is_none() && !views.is_empty() {
+        return false;
     }
+    glue::with_plain_list_inner(this, |l| off_lock::bind(l, set.as_deref()));
+    true
+}
+
+/// A clear without `TITLE`. `false` when its view was not resolved before.
+pub(super) fn try_clear(this: This, view: &RtvRecord, to: ClearTo) -> bool {
+    if !targets_off_lock() {
+        return false;
+    }
+    let Some(set) = PUBLISHED_TARGETS.get(&[view.words()]) else { return false };
+    glue::with_plain_list_inner(this, |l| {
+        glue::trace_bump(view.resource as usize, 1);
+        let (seg, pos) = (l.done.len(), l.list.cmds_len());
+        let set = l.sets.keep(&set);
+        l.fast.cmds.push((seg, pos, FastCmd::Clear { set, to }));
+    });
+    true
 }
 
 /// Materializes pending list-local binds and commands into `l.done` and `l.list` under `TITLE`.
 pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
+    l.sets.catch_up(t, &mut l.list);
     if let Some(pair) = l.fast.bound_heaps {
         let (res, samp) = FastState::resolve_heaps(&l.fast.heaps, t, pair);
         l.list.set_heaps(res.as_ref(), samp.as_ref());
@@ -1345,7 +1350,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in pending {
-        let Some(cmd) = fcmd.to_cmd(&l.fast, t) else { continue };
+        let Some(cmd) = fcmd.to_cmd(l, t) else { continue };
         let target_seg = seg.min(done_len);
         by_seg[target_seg].push((pos, cmd));
     }
@@ -1379,7 +1384,7 @@ pub(super) fn dematerialize_state(t: &MetalTitle, l: &mut MetalList) {
         let h_slot = l.fast.intern_heap_rc(t, rc);
         l.fast.set_table(false, slot, Some((h_slot, idx)));
     }
-    sync_targets(l);
+    l.sets.follow(t, &l.list, retire_targets);
 }
 
 pub(super) fn set_root_constants(l: &mut MetalList, compute: bool, slot: usize, offset: usize, words: &[u32]) {
@@ -1625,7 +1630,7 @@ pub(super) fn try_dispatch_mesh(
                             topology: Topology::Triangles,
                             roots,
                             heaps,
-                            targets: l.fast.current_targets,
+                            targets: l.sets.current(),
                             vertex,
                             index,
                             state,
@@ -1771,7 +1776,7 @@ pub(super) fn try_draw_instanced(
                         topology: r.topology,
                         roots,
                         heaps,
-                        targets: l.fast.current_targets,
+                        targets: l.sets.current(),
                         vertex,
                         index,
                         state,
@@ -1828,7 +1833,7 @@ pub(super) fn try_draw_indexed(
                                 topology: r.topology,
                                 roots,
                                 heaps,
-                                targets: l.fast.current_targets,
+                                targets: l.sets.current(),
                                 vertex,
                                 index,
                                 state,
@@ -1871,7 +1876,7 @@ pub(super) fn try_draw_indexed(
                             topology: r.topology,
                             roots,
                             heaps,
-                            targets: l.fast.current_targets,
+                            targets: l.sets.current(),
                             vertex,
                             index,
                             state,
@@ -2010,7 +2015,7 @@ pub(super) fn try_indirect_draw(
                             topology: r.topology,
                             roots,
                             heaps,
-                            targets: l.fast.current_targets,
+                            targets: l.sets.current(),
                             vertex,
                             index,
                             state,

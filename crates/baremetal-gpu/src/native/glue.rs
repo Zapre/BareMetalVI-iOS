@@ -11,6 +11,7 @@
 
 use super::dispatch_how::How;
 use super::memory::{PoolObserver, PoolTable};
+use super::off_lock;
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::submit_queue::{Fifo, Forgotten, Handed, Kept, Queued, Stamp};
@@ -600,6 +601,7 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
                 let mut title = Title::new(metal, pools().clone());
                 title.set_texture_budget(budget);
                 super::list_local::reset_all();
+                title.published = super::list_local::published_targets();
                 *guard = Some(Shared(title));
                 TITLE_READY.store(true, Ordering::Release);
                 start_timer();
@@ -1584,7 +1586,7 @@ pub(super) fn mark_targets_drawn(keys: &[usize]) {
 
 /// Counts texture `key` for the frame trace: `which` 0 drawn or copied into, 1 cleared, 2 a draw
 /// into it dropped. Drawn and cleared, it is also the GPU's from the next submission on ([`DREW`]).
-fn trace_bump(key: usize, which: usize) {
+pub(super) fn trace_bump(key: usize, which: usize) {
     if which < 2 {
         DREW.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
     }
@@ -2674,45 +2676,16 @@ pub(crate) fn texture_created(res: This) {
 
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
+    let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+    let depth_view = crate::descriptor::dsv_record(depth);
+    if super::list_local::try_targets(this, &views, depth_view.as_ref()) {
+        return;
+    }
     with_list_raw_kind(Metric::HoldListTargets, this, |t, l| {
-        let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
-        let depth_view = crate::descriptor::dsv_record(depth);
-        let depth_key = depth_view.map(|r| r.resource as usize);
-        let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
-        let depth = if subresources {
-            depth_view.and_then(|record| t.depth_target_of(record))
-        } else {
-            depth_key.and_then(|key| t.texture_of(key).zip(t.format_of(key)))
-        };
-        l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
-        // A view the host cannot make keeps its slot: binding the rest would move every later
-        // target down one, and `SV_TargetN` would write a surface this pass does not own.
-        let made: Option<Vec<_>> = views
-            .iter()
-            .map(|slot| slot.and_then(|r| t.target_of(r)))
-            .collect();
-        let Some(made) = made.filter(|_| !subresources || depth_view.is_none() || depth.is_some()) else {
-            l.targets_ready = false;
-            l.targets = TargetFormats::default();
-            l.target_keys.clear();
-            l.list.set_render_targets(&[], None);
-            super::list_local::sync_targets(l);
+        let retire = super::list_local::enabled().then_some(super::list_local::retire_targets as _);
+        if !off_lock::bind_under_lock(t, l, &views, depth_view, retire) {
             warn_once("a render target the host cannot make; the passes that use it are refused");
-            return;
-        };
-        l.targets_ready = true;
-        l.targets = TargetFormats {
-            color: made.iter().map(|(_, format)| *format).collect(),
-            depth: depth.as_ref().map(|(_, format)| *format),
-        };
-        let color: Vec<_> = made.into_iter().map(|(texture, _)| texture).collect();
-        // Debugging: no depth attachment at all.
-        let drop_depth = env_set!("BAREMETAL_DEBUG_NO_DEPTH_ATTACH");
-        if drop_depth {
-            l.targets.depth = None;
         }
-        l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth).map(|(texture, _)| texture));
-        super::list_local::sync_targets(l);
     });
 }
 
@@ -2796,10 +2769,12 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.
 pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate::list::Rect]) {
+    let Some(record) = crate::descriptor::rtv_record(handle) else { return };
+    if super::list_local::try_clear(this, &record, off_lock::ClearTo::color(color, rects)) {
+        return;
+    }
     with_list_raw_kind(Metric::HoldListClearRtv, this, |t, l| {
-        if let Some(record) = crate::descriptor::rtv_record(handle)
-            && let Some((texture, _)) = t.target_of(record)
-        {
+        if let Some(texture) = off_lock::color_to_clear(t, record, super::list_local::retire_targets) {
             trace_bump(record.resource as usize, 1);
             if pass_on() {
                 pass_note_op(l, &format!("clear-rtv {color:?} rects={}", rects.len()), None, Some(record.resource as usize));
@@ -2841,22 +2816,17 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     {
         return;
     }
+    let planes = ((flags & 1 != 0).then_some(depth), (flags & 2 != 0).then_some(stencil));
+    if super::list_local::try_clear(this, &record, off_lock::ClearTo::Depth(planes.0, planes.1)) {
+        return;
+    }
     with_list_raw_kind(Metric::HoldListClearDsv, this, |t, l| {
-        let tex = if subresources {
-            t.depth_target_of(record).map(|(texture, _)| texture)
-        } else {
-            t.texture_of(record.resource as usize)
-        };
-        if let Some(tex) = tex {
+        if let Some(tex) = off_lock::depth_to_clear(t, record, super::list_local::retire_targets) {
             trace_bump(record.resource as usize, 1);
             if pass_on() {
                 pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));
             }
-            l.list.clear_depth_stencil(
-                &tex,
-                (flags & 1 != 0).then_some(depth),
-                (flags & 2 != 0).then_some(stencil),
-            );
+            l.list.clear_depth_stencil(&tex, planes.0, planes.1);
         }
     });
 }

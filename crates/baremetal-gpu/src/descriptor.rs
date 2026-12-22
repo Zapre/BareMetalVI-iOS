@@ -105,7 +105,7 @@ impl RtvRecord {
     }
 
     /// The mip and array range named by a single-sampled depth attachment.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn native_dsv_subresource(
         &self,
         dimension: baremetal_formats::texture::Dimension,
@@ -136,15 +136,25 @@ impl RtvRecord {
         if self.described == 0 { 3 } else { !self.desc[2] & 3 }
     }
 
+    /// The record as words, a key by value: its kind, whether it is described, the resource (low
+    /// half first) and the description.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(crate) fn words(&self) -> [u32; 10] {
+        let at = self.resource as u64;
+        let mut words = [self.tag, self.described, at as u32, (at >> 32) as u32, 0, 0, 0, 0, 0, 0];
+        words[4..].copy_from_slice(&self.desc);
+        words
+    }
+
     /// The format the view names (0: the resource's own).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn format(&self) -> u32 {
         if self.described == 0 { 0 } else { self.desc[0] }
     }
 
     /// The mip and slice range a native color attachment can represent. A null description keeps
     /// the existing base attachment. Explicit views must select supported subresources.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn native_rtv_subresource(
         &self,
         dimension: baremetal_formats::texture::Dimension,

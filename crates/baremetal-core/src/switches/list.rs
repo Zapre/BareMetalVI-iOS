@@ -363,7 +363,7 @@ super::switches! {
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 records binds under the title lock again instead of in the list-local path";
+        "0 records binds under the title lock again; targets: target binds and clears too leave it, 2027-01-06";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores list recording under the title lock instead of the list-local path";
     LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,

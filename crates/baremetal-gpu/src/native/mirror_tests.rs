@@ -75,7 +75,7 @@ impl Recording {
     }
 
     /// The texture a view was made of, or the texture itself.
-    fn whole(&self, t: usize) -> usize {
+    pub(in crate::native) fn whole(&self, t: usize) -> usize {
         match t & (1usize << 63) {
             0 => t,
             _ => self.views.borrow().get((t & !(1usize << 63)) - 1).map_or(t, |v| v.0),

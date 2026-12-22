@@ -123,6 +123,8 @@ pub mod list;
 pub(crate) mod list_local;
 pub mod memory;
 pub use memory::{set_pool_release_hook, watch_value_writes, what_covers};
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) mod off_lock;
 #[cfg(target_vendor = "apple")]
 pub mod offline;
 #[cfg(target_vendor = "apple")]

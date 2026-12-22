@@ -2627,14 +2627,15 @@ impl<B: GraphicsBackend> NativeList<B> {
         std::mem::take(&mut self.state.heaps)
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn current_targets(&self) -> &Targets<B> {
         &self.state.targets
     }
 
-    #[cfg(target_vendor = "apple")]
-    pub(super) fn clone_targets(&self) -> Targets<B> {
-        self.state.targets.clone()
+    /// `OMSetRenderTargets` with a set made before; `None` binds no attachment.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) fn set_targets(&mut self, targets: Option<Targets<B>>) {
+        self.state.targets = targets.unwrap_or(Targets { color: Vec::new(), depth: None });
     }
 
     #[cfg(target_vendor = "apple")]
@@ -2666,12 +2667,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn cmds_len(&self) -> usize {
         self.cmds.len()
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
         if insertions.is_empty() {
             return;
@@ -2693,6 +2694,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             merged.push(cmd);
         }
         self.cmds = merged;
+        #[cfg(target_vendor = "apple")]
         self.heap_work.set(None);
     }
 
