@@ -42,6 +42,11 @@ const BUILD: (u32, u32) = (0x6AF7_83D4, 0xB06_D000);
 /// renderer (+0xcba630), after the targets a reset makes too, and takes it away with the renderer: with one
 /// here the title draws a world, and those targets exist.
 const PHASES: usize = 0x983_C0E0;
+/// Where the title keeps its sound mixer. It makes it once and keeps it until it quits (+0x1e73fea).
+const MIXER: usize = 0xA92_4088;
+/// How much of the pool of streamed textures and geometry is handed out, and the pool's size, in bytes.
+const POOL_USED: usize = 0x98D_26D8;
+const POOL_SIZE: usize = 0x71B_FAC8;
 /// The title's device object. Its first word points at its methods.
 const DEVICE: usize = 0x75D_E450;
 const METHODS: usize = 0x61E_CC90;

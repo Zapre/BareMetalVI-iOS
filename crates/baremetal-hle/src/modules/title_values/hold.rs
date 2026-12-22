@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
-use super::PHASES;
 use super::table::{Item, Kind, Place, Rule, parse, put};
+use super::{MIXER, PHASES, POOL_SIZE, POOL_USED};
 
 /// In the manager: the list of the phases (eight bytes each) and how many there are.
 const LIST: usize = 0;
@@ -19,6 +19,22 @@ const COUNTS: std::ops::RangeInclusive<u16> = 30..=60;
 const KIND: usize = 8;
 /// Frames to wait after a walk over the phases that found nothing.
 const WALK_AGAIN: u32 = 120;
+/// In the mixer: how many buses it has room for (always [`BUSES`]), how many there are, and where they lie.
+/// It makes that room once (+0x43a646a), and a bus is added but none taken away (+0x180e3b7).
+const ROOM: usize = 0x10;
+const BUSES: u32 = 0x84;
+const BUS: usize = 0x820;
+/// In a bus: its loudness meter, if it has one. The mixer's own thread makes it when it is asked to
+/// (+0x7b9ef); no place in the title asks it to take one away again (+0x7ba3a).
+const METER: usize = 0x7B0;
+/// In a meter: two pairs of the number of channels it measures. Its maker writes 16 to all four
+/// (+0x56a3fda on), nothing else writes them, and with 0 in the second or the fourth it measures none.
+const CHANNELS: [usize; 2] = [0x8D80, 0x9890];
+const CHANNEL_COUNT: u32 = 16;
+/// Frames between two looks for meters: the title makes them at its start and at a load.
+const METERS_AGAIN: u32 = 60;
+/// The title counts the use of its pool of streamed memory in pages of this size.
+const PAGE: u64 = 0x1_0000;
 /// What the sun shadows are off with, and for how many frames, before a cascade is left out: in such a frame
 /// the title clears the whole shadow map (+0xd299f0; it may have two, one for every other frame), and the
 /// part of a cascade that is left out is not cleared any more (+0x111c5b9): its last picture would stay.
@@ -33,24 +49,26 @@ pub(super) type SafeRead = fn(usize, &mut [u8]) -> bool;
 ///
 /// # Safety
 /// `at` is a mapped place of that kind, aligned.
-unsafe fn read(kind: Kind, at: usize) -> u32 {
+unsafe fn read(kind: Kind, at: usize) -> u64 {
     // SAFETY: the caller's place.
     unsafe {
         match kind {
-            Kind::U8 => u32::from(AtomicU8::from_ptr(at as *mut u8).load(Relaxed)),
-            _ => AtomicU32::from_ptr(at as *mut u32).load(Relaxed),
+            Kind::U8 => u64::from(AtomicU8::from_ptr(at as *mut u8).load(Relaxed)),
+            Kind::U64 => AtomicU64::from_ptr(at as *mut u64).load(Relaxed),
+            _ => u64::from(AtomicU32::from_ptr(at as *mut u32).load(Relaxed)),
         }
     }
 }
 
 /// # Safety
 /// As [`read`], and writable.
-unsafe fn write(kind: Kind, at: usize, bits: u32) {
+unsafe fn write(kind: Kind, at: usize, bits: u64) {
     // SAFETY: the caller's place.
     unsafe {
         match kind {
             Kind::U8 => AtomicU8::from_ptr(at as *mut u8).store(bits as u8, Relaxed),
-            _ => AtomicU32::from_ptr(at as *mut u32).store(bits, Relaxed),
+            Kind::U64 => AtomicU64::from_ptr(at as *mut u64).store(bits, Relaxed),
+            _ => AtomicU32::from_ptr(at as *mut u32).store(bits as u32, Relaxed),
         }
     }
 }
@@ -84,7 +102,7 @@ impl Found {
             && unsafe {
                 word(manager + LIST) == self.list
                     && word(self.list + self.index * 8) == self.phase
-                    && read(Kind::U32, self.phase + KIND) == self.kind
+                    && read(Kind::U32, self.phase + KIND) == u64::from(self.kind)
             }
     }
 }
@@ -184,15 +202,22 @@ impl Phases {
     }
 }
 
+/// The title's pool of streamed memory: the bytes handed out, and its size.
+#[derive(Clone, Copy)]
+struct Pool {
+    used: u64,
+    size: u64,
+}
+
 /// One value being held.
 struct Held {
     item: Item,
     /// Where it was last looked at: 0 before the first time, elsewhere once the title makes its phases anew.
     at: usize,
     /// The title's own value there: what it had before our first write, or wrote since.
-    own: u32,
+    own: u64,
     /// What we wrote there last. Any other value is the title's.
-    ours: Option<u32>,
+    ours: Option<u64>,
     /// How often the title has put another value in place of ours.
     again: u32,
 }
@@ -209,17 +234,18 @@ impl Held {
     }
 
     /// The item's value.
-    fn asked(&self) -> u32 {
+    fn asked(&self) -> u64 {
         self.item.bits.unwrap_or(self.own)
     }
 
     /// The value to have there: the item's, as far as its rule lets it take the place of the title's own.
-    fn wanted(&self) -> u32 {
+    fn wanted(&self) -> u64 {
         let (kind, own, asked) = (self.item.kind, self.own, self.asked());
         match self.item.rule {
             Rule::Lower if kind.number(asked) >= kind.number(own) => own,
             Rule::Targets if own != 1 => own,
             Rule::Mask => own & asked,
+            Rule::Budget => own.max(asked / PAGE * PAGE),
             _ => asked,
         }
     }
@@ -228,13 +254,20 @@ impl Held {
     ///
     /// # Safety
     /// `at` is where the item's place is now: mapped, writable and aligned.
-    unsafe fn hold(&mut self, at: usize) -> Left {
-        if at != self.at {
+    unsafe fn hold(&mut self, at: usize, pool: Pool) -> Left {
+        let first = at != self.at;
+        if first {
             // The first look, or a new phase: what was there before it is gone with the old one.
             (self.at, self.ours) = (at, None);
         }
         // SAFETY: the caller's place.
         let now = unsafe { read(self.item.kind, at) };
+        if self.item.rule == Rule::Budget {
+            // SAFETY: as above.
+            let bits = unsafe { self.hold_budget(first, now, pool) };
+            let kind = self.item.kind;
+            return Left { at, bits, kind };
+        }
         if self.ours != Some(now) {
             self.again += u32::from(self.ours.is_some());
             self.own = now;
@@ -248,34 +281,147 @@ impl Held {
         Left { at, bits, kind }
     }
 
-    /// Puts the title's own value back where ours still stands: whether it had to be written.
+    /// [`Held::hold`] for the budget of streamed memory, with `now` there: what is there afterwards. The one
+    /// the title started with is its own for good, as the title sets it once (+0x2479731). A higher one
+    /// that is not ours is `stream_budget`'s relief at work, which lowers it again itself.
     ///
     /// # Safety
     /// As [`Held::hold`], for the place it last looked at.
-    unsafe fn give_back(&mut self) -> bool {
-        let Some(ours) = self.ours.take() else {
-            return false;
+    unsafe fn hold_budget(&mut self, first: bool, now: u64, pool: Pool) -> u64 {
+        if first {
+            self.own = now;
+        }
+        let wanted = self.wanted().min(pool.size).max(self.own);
+        // No pool yet, or no budget: nothing to go by.
+        if now == wanted || self.own == 0 || (now > wanted && self.ours != Some(now)) {
+            return now;
+        }
+        let bits = wanted.max(pool.used.next_multiple_of(PAGE));
+        if bits != now {
+            // SAFETY: the caller's place.
+            unsafe { write(self.item.kind, self.at, bits) };
+            self.ours = Some(bits);
+        }
+        bits
+    }
+
+    /// Puts the title's own value back where ours still stands: what was written then.
+    ///
+    /// # Safety
+    /// As [`Held::hold`], for the place it last looked at.
+    unsafe fn give_back(&mut self, pool: Pool) -> Option<u64> {
+        let ours = self.ours.take()?;
+        let own = match self.item.rule {
+            Rule::Budget => self.own.max(pool.used.next_multiple_of(PAGE)),
+            _ => self.own,
         };
         // SAFETY: the caller's place.
         unsafe {
-            let ours_stands = read(self.item.kind, self.at) == ours && ours != self.own;
-            if ours_stands {
-                write(self.item.kind, self.at, self.own);
+            if ours == own || read(self.item.kind, self.at) != ours {
+                return None;
             }
-            ours_stands
+            write(self.item.kind, self.at, own);
         }
+        Some(own)
     }
 }
 
 /// What a place had when a look at it was over: all that the next frame's end needs while nothing changes.
 struct Left {
     at: usize,
-    bits: u32,
+    bits: u64,
     kind: Kind,
 }
 
+/// The loudness meters of the title's sound mixer, all with one number of channels to measure. They are looked
+/// for now and then, as the title makes more of them; none goes away while the title runs.
+struct Meters {
+    read: SafeRead,
+    asked: Option<Item>,
+    /// Frames until the next look, and how many had the number after the last one.
+    wait: u32,
+    set: usize,
+}
+
+impl Meters {
+    /// Takes `item` (or none) in place of what was asked: the number that goes back to the meters.
+    ///
+    /// # Safety
+    /// As [`Holder::frame`].
+    unsafe fn change(&mut self, item: Option<Item>, base: usize) -> Option<String> {
+        let gone = std::mem::replace(&mut self.asked, item)?;
+        self.wait = 0;
+        // SAFETY: the caller's image.
+        let back = self.asked.is_none() && unsafe { self.put(base, CHANNEL_COUNT) } > 0;
+        back.then(|| format!("{}={CHANNEL_COUNT}", gone.name))
+    }
+
+    /// A frame's end: every so often, the number asked for goes to the meters that have another.
+    ///
+    /// # Safety
+    /// As [`Holder::frame`].
+    unsafe fn frame(&mut self, base: usize) {
+        let Some(bits) = self.asked.as_ref().and_then(|item| item.bits) else {
+            return;
+        };
+        if self.wait > 0 {
+            self.wait -= 1;
+            return;
+        }
+        self.wait = METERS_AGAIN;
+        // SAFETY: the caller's image.
+        self.set = unsafe { self.put(base, bits as u32) };
+    }
+
+    /// Writes `channels` to every meter that has another number: how many meters there are. What the title
+    /// has not made whole yet, or anything that does not look as expected, is left alone: a bus is counted
+    /// before its first words are there (+0x180e3b7), so no address is taken as one before it was read.
+    ///
+    /// # Safety
+    /// As [`Holder::frame`].
+    unsafe fn put(&self, base: usize, channels: u32) -> usize {
+        let pair = |at: usize| {
+            let mut pair = [0u8; 8];
+            let read = (self.read)(at, &mut pair);
+            let pair = u64::from_le_bytes(pair);
+            read.then_some((pair as u32, (pair >> 32) as u32))
+        };
+        // SAFETY: the image's word.
+        let mixer = unsafe { word(base + MIXER) };
+        let mut list = [0u8; 8];
+        let buses = match pair(mixer + ROOM) {
+            Some((BUSES, count @ 1..=BUSES)) if (self.read)(mixer + ROOM + 8, &mut list) => count,
+            _ => return 0,
+        };
+        let list = u64::from_le_bytes(list) as usize;
+        let mut meters = 0;
+        for bus in 0..buses as usize {
+            let Some((low, high)) = pair(list + bus * BUS + METER) else {
+                break;
+            };
+            let meter = (u64::from(high) << 32 | u64::from(low)) as usize;
+            if meter == 0 || !meter.is_multiple_of(8) || meter >> 48 != 0 {
+                continue;
+            }
+            let Some((CHANNEL_COUNT, now @ 0..=CHANNEL_COUNT)) = pair(meter + CHANNELS[0]) else {
+                continue;
+            };
+            if pair(meter + CHANNELS[1]) != Some((CHANNEL_COUNT, CHANNEL_COUNT)) {
+                continue;
+            }
+            meters += 1;
+            if now != channels {
+                // SAFETY: a meter of the title, which stays until it quits; the mixer's thread reads this
+                // word once a block and only asks whether it is 0.
+                unsafe { write(Kind::U32, meter + CHANNELS[0] + 4, channels.into()) };
+            }
+        }
+        meters
+    }
+}
+
 /// The sun shadow cascades that `items` let the title draw, a bit each.
-fn cascades<'a>(mut items: impl Iterator<Item = &'a Item>) -> u32 {
+fn cascades<'a>(mut items: impl Iterator<Item = &'a Item>) -> u64 {
     items
         .find(|i| i.rule == Rule::Mask)
         .and_then(|i| i.bits)
@@ -292,6 +438,7 @@ pub(super) struct Holder {
     /// The values that come once the title has cleared its shadow map, and the frames until then.
     later: Option<(u32, Vec<Item>)>,
     phases: Phases,
+    meters: Meters,
 }
 
 impl Holder {
@@ -308,7 +455,22 @@ impl Holder {
             left: Vec::new(),
             later: None,
             phases,
+            meters: Meters {
+                read,
+                asked: None,
+                wait: 0,
+                set: 0,
+            },
         }
+    }
+
+    /// # Safety
+    /// As [`Holder::frame`].
+    unsafe fn pool(&self) -> Pool {
+        // SAFETY: the image's words.
+        let [used, size] =
+            [POOL_USED, POOL_SIZE].map(|at| unsafe { read(Kind::U64, self.base + at) });
+        Pool { used, size }
     }
 
     /// The end of a frame: has every value in its place, writing only those that differ. `next` gives the
@@ -331,10 +493,17 @@ impl Holder {
         let items = self.due(next());
         // SAFETY: the caller's promise, with a renderer.
         if items.is_none() && unsafe { self.as_left(manager) } {
+            // SAFETY: as above.
+            unsafe { self.meters.frame(self.base) };
             return None;
         }
         // SAFETY: as above.
         let back = items.and_then(|items| unsafe { self.change(items, manager) });
+        // SAFETY: as above.
+        let pool = unsafe {
+            self.meters.frame(self.base);
+            self.pool()
+        };
         self.left.clear();
         for held in &mut self.held {
             let at = match held.item.place {
@@ -345,9 +514,11 @@ impl Holder {
                     let Some(phase) = phase else { continue };
                     phase + at
                 }
+                // Not among these (`change`).
+                Place::Meters => continue,
             };
             // SAFETY: a place of the known build's writable data (`table`), or the phase found above.
-            self.left.push(unsafe { held.hold(at) });
+            self.left.push(unsafe { held.hold(at, pool) });
         }
         back.map(|back| self.line(&back))
     }
@@ -382,7 +553,8 @@ impl Holder {
             return Some(items);
         }
         // A cascade that was drawn until now is left out: what was held stays for a while, without a sun.
-        let mut first: Vec<Item> = self.held.iter().map(|h| h.item.clone()).collect();
+        let held = self.held.iter().map(|h| &h.item);
+        let mut first: Vec<Item> = held.chain(&self.meters.asked).cloned().collect();
         for mut sun in parse(NO_SUN).items {
             sun.name = NO_SUN_NAME.into();
             put(&mut first, sun);
@@ -398,7 +570,12 @@ impl Holder {
     /// As [`Holder::frame`], with a renderer.
     unsafe fn change(&mut self, items: Vec<Item>, manager: usize) -> Option<Vec<String>> {
         let mut gone = std::mem::take(&mut self.held);
+        let mut meters = None;
         for item in items {
+            if item.place == Place::Meters {
+                meters = Some(item);
+                continue;
+            }
             let same = |h: &Held| h.item.place == item.place && h.item.kind == item.kind;
             let held = match gone.iter().position(same) {
                 Some(at) => Held {
@@ -409,6 +586,8 @@ impl Holder {
             };
             self.held.push(held);
         }
+        // SAFETY: the caller's promise.
+        let (pool, meters) = unsafe { (self.pool(), self.meters.change(meters, self.base)) };
         let mut back = Vec::new();
         for mut held in gone {
             let stands = match held.item.place {
@@ -419,16 +598,18 @@ impl Holder {
                         .phase(manager, kind, at)
                         .is_some_and(|p| p + at == held.at)
                 },
+                Place::Meters => false,
             };
+            if !stands {
+                continue;
+            }
             // SAFETY: the place it was held at, which still stands.
-            if stands && unsafe { held.give_back() } {
-                back.push(format!(
-                    "{}={}",
-                    held.item.name,
-                    held.item.kind.show(held.own)
-                ));
+            if let Some(own) = unsafe { held.give_back(pool) } {
+                let Item { name, kind, .. } = &held.item;
+                back.push(format!("{name}={}", kind.show(own)));
             }
         }
+        back.extend(meters);
         let phase = |h: &Held| matches!(h.item.place, Place::Phase { .. });
         if !self.held.iter().any(phase) {
             self.phases.found = Found::default();
@@ -442,13 +623,15 @@ impl Holder {
     /// # Safety
     /// As [`Holder::frame`].
     pub(super) unsafe fn before_reset(&mut self) {
+        // SAFETY: the caller's image.
+        let pool = unsafe { self.pool() };
         for held in self
             .held
             .iter_mut()
             .filter(|h| h.item.rule == Rule::Targets)
         {
             // SAFETY: a place of the image that was held before.
-            unsafe { held.give_back() };
+            unsafe { held.give_back(pool) };
         }
     }
 
@@ -457,7 +640,7 @@ impl Holder {
         let mut line = String::new();
         for held in &self.held {
             let sep = if line.is_empty() { "" } else { ", " };
-            let show = |bits: u32| held.item.kind.show(bits);
+            let show = |bits: u64| held.item.kind.show(bits);
             let (name, asked, wanted) = (&held.item.name, show(held.asked()), show(held.wanted()));
             let _ = match held.at {
                 0 => write!(line, "{sep}{name}={asked} (waits for its drawing phase)"),
@@ -474,7 +657,16 @@ impl Holder {
                 let _ = write!(line, " [written by the title {} times since]", held.again);
             }
         }
-        let held = match self.held.len() {
+        if let Some(meters) = &self.meters.asked {
+            let sep = if line.is_empty() { "" } else { ", " };
+            let asked = meters.kind.show(meters.bits.unwrap_or_default());
+            let _ = write!(
+                line,
+                "{sep}{}={asked} (in {} so far)",
+                meters.name, self.meters.set
+            );
+        }
+        let held = match self.held.len() + usize::from(self.meters.asked.is_some()) {
             0 => "none held".to_owned(),
             n => format!("{n} held: {line}"),
         };
@@ -775,6 +967,149 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_of_streamed_memory_only_grows_and_never_goes_below_its_use() {
+        const BUDGET: usize = 0x9C3_E060;
+        const MIB: u64 = 1 << 20;
+        let mut title = Title::new();
+        title.world(45, 0);
+        let base = title.base();
+        title.put(base + BUDGET, 2048 * MIB);
+        title.put(base + POOL_USED, 2000 * MIB);
+        title.put(base + POOL_SIZE, 3977 * MIB);
+        let mut h = holder(&mut title);
+        // SAFETY: the mock image's word.
+        let has = || unsafe { word(base + BUDGET) } as u64;
+        let ask = |mib: u64| format!("tex_budget={}", mib * MIB);
+        // Lower than there is: nothing.
+        let line = frame(&mut h, Some(&ask(1800))).unwrap();
+        assert!(
+            line.contains("not 1887436800 (the title's 2147483648)"),
+            "{line}"
+        );
+        assert_eq!(has(), 2048 * MIB);
+        // Up, in whole pages.
+        frame(&mut h, Some(&format!("tex_budget={}", 2304 * MIB + 5)));
+        assert_eq!(has(), 2304 * MIB);
+        // Relief raises it further and lowers it to where it was: neither is undone.
+        for (relief, now) in [(2816, 2816), (2500, 2500), (2304, 2304)] {
+            title.put(base + BUDGET, relief * MIB);
+            frame(&mut h, None);
+            assert_eq!(has(), now * MIB);
+        }
+        // Down again, as far as the use lets it; the part of a page counts as one.
+        title.put(base + POOL_USED, 2200 * MIB + 1);
+        frame(&mut h, Some(&ask(2100)));
+        assert_eq!(has(), 2200 * MIB + PAGE);
+        title.put(base + POOL_USED, 2150 * MIB);
+        assert_eq!(
+            frame(&mut h, Some("")).as_deref(),
+            Some("none held; given back: tex_budget=2254438400")
+        );
+        assert_eq!(has(), 2150 * MIB);
+        // With room: the title's own.
+        title.put(base + BUDGET, 2048 * MIB);
+        title.put(base + POOL_USED, 2000 * MIB);
+        frame(&mut h, Some(&ask(3000)));
+        assert_eq!(has(), 3000 * MIB);
+        frame(&mut h, Some(""));
+        assert_eq!(has(), 2048 * MIB);
+        // Never past the pool, and nothing while the title has none.
+        title.put(base + POOL_SIZE, 2560 * MIB);
+        frame(&mut h, Some(&ask(3000)));
+        assert_eq!(has(), 2560 * MIB);
+        frame(&mut h, Some(""));
+        title.put(base + POOL_SIZE, 0);
+        frame(&mut h, Some(&ask(3000)));
+        assert_eq!(has(), 2048 * MIB);
+    }
+
+    #[test]
+    fn the_loudness_meters_are_found_and_only_they_are_written() {
+        let mut title = Title::new();
+        title.world(45, 0);
+        let mut h = holder(&mut title);
+        // No mixer yet.
+        let line = frame(&mut h, Some("meters=0")).unwrap();
+        assert_eq!(line, "1 held: meters=0 (in 0 so far)");
+        let mixer = title.block(0x20 / 8);
+        let list = title.block(BUSES as usize * BUS / 8);
+        let base = title.base();
+        title.put(base + MIXER, mixer as u64);
+        let count = |title: &mut Title, n: u32| {
+            title.put(mixer + ROOM, u64::from(n) << 32 | u64::from(BUSES));
+        };
+        count(&mut title, 5);
+        title.put(mixer + ROOM + 8, list as u64);
+        const BOTH: u64 = 16 << 32 | 16;
+        let meter = |title: &mut Title, bus: usize| {
+            let meter = title.block(0xADD0 / 8);
+            for at in CHANNELS {
+                title.put(meter + at, BOTH);
+            }
+            title.put(list + bus * BUS + METER, meter as u64);
+            meter
+        };
+        let has = |meter: usize| {
+            // SAFETY: a meter of the mock heap.
+            CHANNELS.map(|at| unsafe { word(meter + at) } as u64)
+        };
+        let (off, on) = ([16, BOTH], [BOTH; 2]);
+        // Two with a meter; one that is something else; one that is not whole yet; one that is no address.
+        let (first, second) = (meter(&mut title, 0), meter(&mut title, 3));
+        let other = meter(&mut title, 1);
+        title.put(other + CHANNELS[1], 16);
+        title.put(list + 2 * BUS + METER, 0xdead_0000);
+        title.put(list + 4 * BUS + METER, 0x7fff_1234_5673);
+        let look =
+            |h: &mut Holder| (0..=METERS_AGAIN).for_each(|_| assert_eq!(frame(h, None), None));
+        look(&mut h);
+        assert_eq!(
+            (has(first), has(second), has(other)),
+            (off, off, [BOTH, 16])
+        );
+        // A new bus, and one that lies past the count.
+        let (new, past) = (meter(&mut title, 5), meter(&mut title, 6));
+        count(&mut title, 6);
+        look(&mut h);
+        assert_eq!((has(new), has(past)), (off, on));
+        // They stay while other values change, and get their number back when the item goes.
+        let line = frame(&mut h, Some("lod0=0.5 meters=0")).unwrap();
+        assert_eq!(
+            line,
+            "2 held: lod0=0.5 (the title's 0), meters=0 (in 3 so far)"
+        );
+        let line = frame(&mut h, Some("lod0=0.5")).unwrap();
+        assert!(line.ends_with("given back: meters=16"), "{line}");
+        assert_eq!([first, second, new, past].map(has), [on; 4]);
+        look(&mut h);
+        assert_eq!(has(first), on);
+        // A mixer that does not look as expected is left alone.
+        for (at, value) in [
+            (mixer + ROOM, 6 << 32 | 0x85),
+            (mixer + ROOM, 0x85 << 32 | 0x84),
+            (mixer + ROOM, 0x84),
+            (mixer + ROOM + 8, 0x10),
+            (base + MIXER, 0x10),
+        ] {
+            // SAFETY: a word of the mock image or heap.
+            let was = unsafe { word(at) } as u64;
+            title.put(at, value);
+            let line = frame(&mut h, Some("meters=0")).unwrap();
+            assert!(line.contains("(in 0 so far)"), "{line}");
+            assert_eq!(has(first), on);
+            title.put(at, was);
+            frame(&mut h, Some(""));
+        }
+        // As the title leaves out a cascade first, the meters stay off.
+        frame(&mut h, Some("meters=0"));
+        assert_eq!(has(first), off);
+        frame(&mut h, Some("meters=0 cascades=0xF1"));
+        assert_eq!(has(first), off);
+        settled(&mut h);
+        assert_eq!(has(first), off);
+    }
+
+    #[test]
     fn a_cascade_is_left_out_once_the_shadow_map_is_clear() {
         let mut title = Title::new();
         for own in ["sun_min=0.0005", "cascades=255", "lod0=1"] {
@@ -972,7 +1307,7 @@ mod tests {
         // `rt_off` and as many of the other names; the last case fills up with places without one.
         let some = |n: usize| {
             let named = super::super::table::NAMED.iter().map(|n| n.name);
-            let named = named.filter(|n| !["rt_off", "cascades"].contains(n));
+            let named = named.filter(|n| !["rt_off", "cascades", "tex_budget"].contains(n));
             let named = std::iter::once("rt_off").chain(named);
             let named = named.map(|n| format!("{n}={}", if n == "cascade_limit" { 2 } else { 1 }));
             let more = (0..).map(|i| format!("@{:X}:f32=1", 0xA95_E000 + 64 * i));
@@ -983,7 +1318,7 @@ mod tests {
             title.world(45, 0);
             let mut h = holder(&mut title);
             frame(&mut h, Some(&some(n)));
-            assert_eq!(h.held.len(), n);
+            assert_eq!(h.held.len() + usize::from(h.meters.asked.is_some()), n);
             // The median of many frames' ends. `written`: the title's own is back in every place.
             let mut median = |cold: bool, written: bool| {
                 let mut each: Vec<f64> = (0..2000)

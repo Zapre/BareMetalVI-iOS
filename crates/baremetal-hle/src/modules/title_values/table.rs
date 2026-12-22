@@ -12,59 +12,69 @@ pub(super) enum Kind {
     F32,
     I32,
     U32,
+    U64,
     U8,
 }
-use Kind::{F32, I32, U8, U32};
+use Kind::{F32, I32, U8, U32, U64};
 
 impl Kind {
-    const ALL: [Kind; 4] = [F32, I32, U32, U8];
+    const ALL: [Kind; 5] = [F32, I32, U32, U64, U8];
 
     fn word(self) -> &'static str {
         match self {
             F32 => "f32",
             I32 => "i32",
             U32 => "u32",
+            U64 => "u64",
             U8 => "u8",
         }
     }
 
     pub(super) fn size(self) -> usize {
-        if self == U8 { 1 } else { 4 }
+        match self {
+            F32 | I32 | U32 => 4,
+            U64 => 8,
+            U8 => 1,
+        }
     }
 
     /// The bits `text` stands for: a finite number, a whole one, or a whole one in hex (`0xF1`).
-    fn bits(self, text: &str) -> Option<u32> {
+    fn bits(self, text: &str) -> Option<u64> {
         let hex = text.strip_prefix("0x").or(text.strip_prefix("0X"));
         let whole = match hex {
-            Some(digits) => u32::from_str_radix(digits, 16).ok().map(i64::from),
-            None => text.parse::<i64>().ok(),
+            Some(digits) => u64::from_str_radix(digits, 16).ok().map(i128::from),
+            None => text.parse::<i128>().ok(),
         };
         match self {
             F32 => text
                 .parse::<f32>()
                 .ok()
                 .filter(|v| v.is_finite())
-                .map(f32::to_bits),
-            I32 if hex.is_some() => whole.map(|v| v as u32),
-            I32 => whole.and_then(|v| i32::try_from(v).ok()).map(|v| v as u32),
-            U32 => whole.and_then(|v| u32::try_from(v).ok()),
-            U8 => whole.and_then(|v| u8::try_from(v).ok()).map(u32::from),
+                .map(|v| u64::from(v.to_bits())),
+            // In hex all 32 bits, the sign's too.
+            I32 if hex.is_none() => {
+                let whole = whole.and_then(|v| i32::try_from(v).ok());
+                whole.map(|v| u64::from(v as u32))
+            }
+            I32 | U32 => whole.and_then(|v| u32::try_from(v).ok()).map(u64::from),
+            U64 => whole.and_then(|v| u64::try_from(v).ok()),
+            U8 => whole.and_then(|v| u8::try_from(v).ok()).map(u64::from),
         }
     }
 
-    pub(super) fn number(self, bits: u32) -> f64 {
+    pub(super) fn number(self, bits: u64) -> f64 {
         match self {
-            F32 => f64::from(f32::from_bits(bits)),
+            F32 => f64::from(f32::from_bits(bits as u32)),
             I32 => f64::from(bits as i32),
-            U32 | U8 => f64::from(bits),
+            U32 | U64 | U8 => bits as f64,
         }
     }
 
-    pub(super) fn show(self, bits: u32) -> String {
+    pub(super) fn show(self, bits: u64) -> String {
         match self {
-            F32 => f32::from_bits(bits).to_string(),
+            F32 => f32::from_bits(bits as u32).to_string(),
             I32 => (bits as i32).to_string(),
-            U32 | U8 => bits.to_string(),
+            U32 | U64 | U8 => bits.to_string(),
         }
     }
 }
@@ -76,6 +86,8 @@ pub(super) enum Place {
     Image(usize),
     /// In the title's drawing phase of this kind, this far from its start.
     Phase { kind: u32, at: usize },
+    /// In every loudness meter of the title's sound mixer: how many channels it measures.
+    Meters,
 }
 
 /// What a value may do to the title's own.
@@ -85,6 +97,9 @@ pub(super) enum Rule {
     Free,
     /// Only lower it: the title has room for its own number and no more.
     Lower,
+    /// Only raise it, up to the size of the pool of streamed memory; back down it never goes below what
+    /// is handed out of the pool, as a hand-out compares the two for being equal (+0x523851f).
+    Budget,
     /// Only clear bits of it: the sun shadow cascades, some of which the title leaves out itself in cutscenes.
     Mask,
     /// Only take it from 1 to 0, once the title has made the targets it stands for, and it is 1 again
@@ -188,9 +203,30 @@ pub(super) static NAMED: &[Named] = &[
     ),
     at("sound_low_now", 0x6CE_E314, U8, 0.0, 1.0),
     at("sound_mask", 0xAA3_1C57, U8, 0.0, 15.0),
+    // How many channels each loudness meter of the mixer measures: 16, or 0 for none (+0x4e5ebb0), and
+    // the loudness it gives stays the last one.
+    Named {
+        name: "meters",
+        place: Place::Meters,
+        kind: U32,
+        rule: Rule::Free,
+        range: (0.0, 16.0),
+    },
     // How far each texture level is wanted (+0x4fd06b6), and how much farther away than it is an
     // object counts when it is to be loaded (+0xbda689, +0xbda613).
     at("tex_distance", 0x745_3E20, F32, 0.05, 4.0),
+    // Bytes of the pool of streamed textures and geometry that may be handed out (+0x14c6d2,
+    // +0x221c0dc, +0x5238518). Ours is a lower one than the title's 3,977 MiB (`super::stream_budget`).
+    ruled(
+        at(
+            "tex_budget",
+            0x9C3_E060,
+            U64,
+            1_879_048_192.0,
+            4_170_186_752.0,
+        ),
+        Rule::Budget,
+    ),
     at("stream_dist_a", 0x684_2F80, F32, 0.25, 16.0),
     at("stream_dist_b", 0x684_2F84, F32, 0.25, 16.0),
     // Degrees: a smaller object is not loaded (+0x1da513, +0x1da692, +0x770c8a).
@@ -202,6 +238,11 @@ pub(super) static NAMED: &[Named] = &[
     at("motion", 0x6AC_B3FC, U32, 0.0, 4.0),
     // Thins hair out with the distance (+0x7fedc1, +0x93530); far below -8 heads go bald.
     at("hair_step", 0x69C_3F28, F32, -8.0, 4.0),
+    // PLACE FOR `world_step` AND `sound_round` (when this is merged with `modules/title_clock.rs`): they
+    // are no numbers of the title's data but of that module, set from any thread with `set_longest_step`
+    // and `set_sound_round` (milliseconds, 0 the title's own). They need a `Place` of their own, which
+    // `hold::Holder::change` passes on as it does `Place::Meters`: the item's number when it comes or
+    // changes, the switch's when it goes.
 ];
 
 /// The image's writable data (its `.data`). Nothing outside it is ever written.
@@ -212,6 +253,9 @@ const KEPT: &[Range<usize>] = &[
     super::RESET_ASKED..super::RESET_ASKED + 4,
     super::DEVICE..super::DEVICE + 8,
     super::PHASES..super::PHASES + 8,
+    super::MIXER..super::MIXER + 8,
+    super::POOL_USED..super::POOL_USED + 8,
+    super::POOL_SIZE..super::POOL_SIZE + 8,
 ];
 
 /// A value for one place, or the word that it stays the title's.
@@ -222,13 +266,13 @@ pub(super) struct Item {
     pub(super) kind: Kind,
     pub(super) rule: Rule,
     /// The value's bits; `None` for `<name>=title`.
-    pub(super) bits: Option<u32>,
+    pub(super) bits: Option<u64>,
 }
 
 fn span(place: Place, kind: Kind) -> Option<Range<usize>> {
     match place {
         Place::Image(at) => Some(at..at + kind.size()),
-        Place::Phase { .. } => None,
+        Place::Phase { .. } | Place::Meters => None,
     }
 }
 
@@ -259,7 +303,7 @@ pub(super) struct Asked {
 /// The most items one source may have.
 const MOST: usize = 64;
 
-/// Reads the items of `text`: `<name>=<value>`, `@<hex offset>:<f32|i32|u32|u8>=<value>` or `off`, parted
+/// Reads the items of `text`: `<name>=<value>`, `@<hex offset>:<f32|i32|u32|u64|u8>=<value>` or `off`, parted
 /// by commas, semicolons, spaces or line ends; `#` starts a comment that runs to the end of its line. Of
 /// two items for one place the later counts.
 pub(super) fn parse(text: &str) -> Asked {
@@ -359,11 +403,11 @@ fn anywhere(text: &str) -> Result<Item, String> {
     let kind = Kind::ALL
         .into_iter()
         .find(|k| kind.eq_ignore_ascii_case(k.word()))
-        .ok_or("the type is f32, i32, u32 or u8")?;
+        .ok_or("the type is f32, i32, u32, u64 or u8")?;
     let digits = at.strip_prefix("0x").unwrap_or(at);
     let at = usize::from_str_radix(digits, 16).map_err(|_| "the offset is no hex number")?;
     if at % kind.size() != 0 {
-        return Err(format!("a {} does not lie at an odd offset", kind.word()));
+        return Err(format!("a {} lies at a multiple of its size", kind.word()));
     }
     if !(DATA.contains(&at) && DATA.contains(&(at + kind.size() - 1))) {
         let Range { start, end } = DATA;
@@ -395,12 +439,17 @@ fn anywhere(text: &str) -> Result<Item, String> {
 mod tests {
     use super::*;
 
-    fn bits(asked: &Asked, name: &str) -> Option<u32> {
+    fn bits(asked: &Asked, name: &str) -> Option<u64> {
         asked
             .items
             .iter()
             .find(|i| i.name == name)
             .and_then(|i| i.bits)
+    }
+
+    /// The bits of a float, as an item has them.
+    fn float(value: f32) -> u64 {
+        u64::from(value.to_bits())
     }
 
     #[test]
@@ -410,16 +459,23 @@ mod tests {
         assert_eq!(asked.bad, Vec::<String>::new());
         assert!(!asked.off);
         assert_eq!(asked.items.len(), 5);
-        assert_eq!(bits(&asked, "sun_min"), Some(1e9f32.to_bits()));
+        assert_eq!(bits(&asked, "sun_min"), Some(float(1e9)));
         assert_eq!(bits(&asked, "cascades"), Some(0xF1));
         assert_eq!(bits(&asked, "cascade_limit"), Some(3));
-        assert_eq!(bits(&asked, "@A95E010:f32"), Some(0.8f32.to_bits()));
+        assert_eq!(bits(&asked, "@A95E010:f32"), Some(float(0.8)));
         assert_eq!(bits(&asked, "@A95E014:u32"), Some(0));
         // Signs, hex in every whole type, and an i32 below nought.
         let asked = parse("hair_step=-4 @A95E010:i32=-5 @A95E014:i32=0xFFFFFFFE @A95E018:u8=255");
         assert_eq!(asked.bad, Vec::<String>::new());
-        let all: Vec<u32> = asked.items.iter().filter_map(|i| i.bits).collect();
-        assert_eq!(all, [(-4f32).to_bits(), -5i32 as u32, 0xFFFF_FFFE, 255]);
+        let all: Vec<u64> = asked.items.iter().filter_map(|i| i.bits).collect();
+        assert_eq!(all, [float(-4.0), 0xFFFF_FFFB, 0xFFFF_FFFE, 255]);
+        // Eight bytes, and the two names that are no plain word of the data.
+        let asked = parse("tex_budget=0x90000000 meters=0 @A95E010:u64=0xFFFFFFFFFFFFFFFF");
+        assert_eq!(asked.bad, Vec::<String>::new());
+        let all: Vec<u64> = asked.items.iter().filter_map(|i| i.bits).collect();
+        assert_eq!(all, [2304 << 20, 0, u64::MAX]);
+        assert_eq!(asked.items[0].rule, Rule::Budget);
+        assert_eq!(asked.items[1].place, Place::Meters);
         // Nothing asked for is nothing.
         for empty in ["", "  \n ,, ;\n", "# sun_min=1e9\n"] {
             assert_eq!(parse(empty), Asked::default(), "{empty:?}");
@@ -448,7 +504,7 @@ mod tests {
             "reflections",
         ];
         assert_eq!(names, expected);
-        assert_eq!(bits(&asked, "lod1"), Some(0.6f32.to_bits()));
+        assert_eq!(bits(&asked, "lod1"), Some(float(0.6)));
         assert_eq!(bits(&asked, "reflections"), None);
     }
 
@@ -470,7 +526,14 @@ mod tests {
             ("@A15E200=1", "expected @<hex offset>:<type>=<value>"),
             ("@A15E200:f64=1", "the type is"),
             ("@lod:f32=1", "no hex number"),
-            ("@A15E201:f32=1", "odd offset"),
+            ("@A15E201:f32=1", "multiple of its size"),
+            ("@A95E014:u64=1", "multiple of its size"),
+            ("@A95E010:u64=-1", "is no u64"),
+            ("@A95E010:u32=0x100000000", "is no u32"),
+            // Bytes, not MiB; and never more than the title's own.
+            ("tex_budget=2304", "goes from 1879048192 to 4170186752"),
+            ("tex_budget=0x100000000", "goes from 1879048192"),
+            ("meters=17", "goes from 0 to 16"),
             // Code, read-only data, just past the data, another section.
             ("@146DA20:u8=0", "outside the title's writable data"),
             ("@61ECC90:u32=0", "outside the title's writable data"),
@@ -488,6 +551,8 @@ mod tests {
             ("@75DE420:u8=1", "itself goes by"),
             ("@75DE454:u32=0", "itself goes by"),
             ("@983C0E0:u32=0", "itself goes by"),
+            ("@A924088:u64=0", "itself goes by"),
+            ("@98D26D8:u64=0", "itself goes by"),
         ] {
             let asked = parse(&format!("lod1=0.5,{word},lod2=0.5"));
             assert_eq!(asked.bad.len(), 1, "{word}");
@@ -520,10 +585,7 @@ mod tests {
     fn the_later_item_and_the_file_win_place_by_place() {
         let asked = parse("lod0=0.5 lod0=0.8 @A95E010:u32=1 @A95E012:u8=2");
         let left: Vec<_> = asked.items.iter().map(|i| (&*i.name, i.bits)).collect();
-        assert_eq!(
-            left,
-            [("lod0", Some(0.8f32.to_bits())), ("@A95E012:u8", Some(2))]
-        );
+        assert_eq!(left, [("lod0", Some(float(0.8))), ("@A95E012:u8", Some(2))]);
 
         let switch = parse("sun_min=1e9,lod0=0.5,rt_off=1,traffic=0.5");
         let held = |file: Option<&str>| {
@@ -591,9 +653,10 @@ mod tests {
             "indirect=0",
             "people_lod=0.6",
             "lod0=0.5 lod1=0.6 lod2=0.6 lod3=0.7 lod4=0.8 lod5=0.5 lod6=0.8",
-            "sound_low_now=1 sound_mask=3 voices=32 tex_distance=0.5 cascade_dist=0.75 far_faces=5",
+            "meters=0 sound_low_now=1 sound_mask=3 voices=32 tex_distance=0.5 cascade_dist=0.75 far_faces=5",
             "people=0.5 people2=0.5 scenario_people=0.5 scenario2=0.5 traffic=0.5 parked=0.5",
             "stream_dist_a=4 stream_dist_b=4 hair_step=-8 anim_far=20 vehicle_lod=0.5 people_share=0.5",
+            "tex_budget=2415919104",
             "far_faces=0 people=0 traffic=0 lamp_views=3 lamp_distance=0.6 decal_dist=0.35 motion=0",
         ] {
             let asked = parse(set);

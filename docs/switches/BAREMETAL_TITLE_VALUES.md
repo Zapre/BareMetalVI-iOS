@@ -13,7 +13,7 @@ Unset: nothing is read or written, and nothing runs in a frame.
 Items, parted by commas (or spaces, semicolons, line ends):
 
 - `<name>=<number>`: a place from the table below.
-- `@<hex offset>:<f32|i32|u32|u8>=<number>`: any other place of the image's writable data, by its offset from
+- `@<hex offset>:<f32|i32|u32|u64|u8>=<number>`: any other place of the image's writable data, by its offset from
   the image base. An offset and type of the table is that name, with its limits.
 - `<name>=title` (or `@...=title`): the title's own value stays. In the
   [file](BAREMETAL_TITLE_VALUES_FILE.md) this undoes an item of the switch.
@@ -52,6 +52,8 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `traffic`, `parked` | 1 | Factors on driving and on parked cars |
 | `tex_distance` | 1 | Factor on the distance up to which a texture level is wanted |
 | `stream_dist_a`, `stream_dist_b` | 2 | How much farther away than it is an object counts when it is to be loaded: `4` loads less |
+| `tex_budget` | 2147483648 | Bytes of streamed textures and models the title may hold, 1879048192 (1,792 MiB) to 4170186752 (3,977 MiB). Only raises it: `0x90000000` (2,304 MiB) costs up to 256 MiB of memory, and is meant to end the search for room that keeps the streaming thread awake while the budget is full (not proven yet). The title's number here is what [`BAREMETAL_STREAM_BUDGET_MIB`](../switches.md) made of its 3,977 MiB |
+| `meters` | 16 | Channels each loudness meter of the sound mixer measures: `0` leaves its filters out. The sound itself does not pass through them; what reads the loudness (the automatic volume) sees the last one |
 | `voices` | 235 | Sounds that are mixed at once |
 | `voice_budget` | 1500 | What they may cost together |
 | `sound_low_now`, `sound_mask` | 0, 0 | `1` and `3` together: a sound gets its full update every fourth time (`7`: every eighth). The title clears the mask in every frame, so it works only while it is held here. `1` as the mask takes other paths that never run in this build |
@@ -74,6 +76,11 @@ value back.
   makes its frame's resources anew (another resolution, back to the menu) it makes these targets only while
   the number is 1. It asks right before whether a reset is wanted, and that question is answered here: both
   are the title's own again before the answer.
+- `tex_budget` only goes up, to the size of the title's pool at the most. When a lower one is asked for, or the
+  item goes, it never goes below what is handed out at that moment. The raise of `BAREMETAL_STREAM_RELIEF` is
+  left alone, but it goes back to the number that was held when it began.
+- `meters` is a word of each loudness meter. They are looked for every 60 frames, as the title makes more of them
+  at a load; one that does not look like a meter is not written. The log says how many there were at the change.
 - `rt_off` is a byte in one of the title's drawing phases. The phase is looked for in the title's list (30 to
   60 phases, each address checked before it is read); a list that looks different gives one warning, and the
   other values are held.
@@ -113,5 +120,6 @@ against their mean):
 The draws and dispatches are sure. The energy is not: windows with the same work differ by up to 60 %, and most
 sets had one window. The names that are not here have not been measured.
 
-A frame's look at 25 values takes 0.07 µs on a PC, 1.7 µs when none of them is in its caches
-(`title_values::hold::tests::cost`).
+A frame's look at 25 values takes under 0.1 µs on a PC, 0.5 µs when none of them is in its caches, 0.9 µs when all
+have to be written as well (`title_values::hold::tests::cost`). The look for the meters (`meters`, every 60 frames)
+asks the kernel for each address and has not been timed on a phone, where the title had 6 of them.
