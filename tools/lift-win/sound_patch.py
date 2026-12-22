@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Puts cheaper forms of the title's sound mixer loops (sound_patch.h) into the lifted units that hold them.
+
+    python tools/lift-win/sound_patch.py --units <folder> [--units <folder> ...] <image.exe> <out folder> [--only fast|own]
+
+--units   folders with the lift's tu_*.c. A file in a later folder stands in for the one of the same name in an earlier
+          one, as in rebuild.py: give the folder of another patch after the lift's own.
+--only    fast: only the plain forms in the listed functions; own: only the loops written by hand.
+
+Writes the changed units into the out folder and nothing else; rebuild.py takes them with a last --units <out folder>.
+The units may be the lifter's or tighten.py's. What changes is in sound_patch.h, how it was checked in
+check/sound_check.py.
+
+The tool compares the code of every function it changes with a digest and stops when the image is another version. Each
+anchor must be there exactly once, and with the replacements undone each unit must be its source again.
+
+Input and output hold code made from the game: outside the repository.
+"""
+import argparse
+import hashlib
+import re
+import struct
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+# Functions that get the plain forms, by unit. All of them read and write blocks of samples, filter states and
+# parameters of the mixer's thread.
+FAST = {
+    'tu_00213.c': ['4dcd260', '4dcd580', '4dcdff0'],         # voices: delay places, a ring's samples, adding to the buses
+    'tu_00219.c': ['4fc7ac0'],                               # voices: resampling
+    'tu_00228.c': ['5336eb0', '5337000', '5337180'],         # the reverb with four channels
+    'tu_00234.c': ['5594c50'],                               # the reverbs with one channel
+    'tu_00235.c': ['55d6820', '55d6280', '55d7930', '55d71c0', '55d7120'],  # steps of the title's effect programs
+}
+# Loops written by hand: unit: (part of the header, {function: [(anchor, line to add behind it)]}); '' is the function's
+# first line.
+OWN = {
+    'tu_00213.c': ('SF_FILTER_UNIT', {
+        'f_4d9f6c0': [('', 'SN_CLEAR();')],
+        'f_4dccdd0': [('', 'SN_TWO_FILTERS();')],
+        'f_4dcd7d0': [('', 'SN_FILTER4();')]}),
+    'tu_00214.c': ('SF_METER_UNIT', {
+        'f_4e5eb50': [('L_144e5ec20:;', 'SN_METER_BLOCK();'), ('if (fl_cf(&F)) goto L_144e5ec20;', 'SN_METER_NEXT();'),
+                      ('L_144e5ec7e:;', 'SN_METER_SUM();')]}),
+}
+# The changed functions and the ones their hand-written forms stand for: (rva, bytes).
+READ = [(0x4d9f6c0, 0xfe), (0x4dccdd0, 0xf4), (0x4dcd260, 0x2d1), (0x4dcd540, 0x35), (0x4dcd580, 0x1fe), (0x4dcd7d0, 0x7ef),
+        (0x4dcdfc0, 0x26), (0x4dcdff0, 0xaef), (0x4e5eb50, 0xa8e), (0x4e5f5e0, 0x58), (0x4e5f640, 0x83), (0x4fc7ac0, 0x142),
+        (0x5336eb0, 0x150), (0x5337000, 0x17b), (0x5337180, 0xbf9), (0x5594c50, 0xcce), (0x55d6280, 0x1f4), (0x55d6820, 0x23f),
+        (0x55d7120, 0x49), (0x55d71c0, 0xbd), (0x55d7930, 0x10b)]
+DIGEST = '2e76eaba84254601163946f1d77949a0500d5e03e5a033a4b9fb81fbae300318'
+START = re.compile(r'^__attribute__\(\(noinline\)\) void (f_[0-9a-f]+)\(Cpu \*c\) \{ FUNC_PROLOGUE(?:_Y)?\(\);$')
+MEMORY = re.compile(r'\b(?:sf_|s|[katpy]_|ps_|yt_)?(ldx|ld|st)(8|16|32|64|128)\(')
+FLOAT = re.compile(r'\b(?:sf_)?((?:[hy]_v(?:add|sub|mul)ps|h_v(?:add|sub|mul)ss|[hy]_fma_ps|h_fma_ss|h_vhaddps)\()')
+CALL = re.compile(r'\b(?=(?:f_[0-9a-f]+\(c\)|rt_dispatch\(c, ))')
+PLACE = 'f_4dcd540(c)'
+# Nothing of these may be in a function that gets the plain forms: a lock, a fence, another thread's data by gs.
+FORBIDDEN = re.compile(r'__atomic|gs_base|RT_LOCK|casal|yield')
+
+
+def digest(exe: Path):
+    """SHA-256 over the code in READ, from the file (no load-time patch touches these functions)."""
+    d = exe.read_bytes()
+    pe = struct.unpack_from('<I', d, 0x3c)[0]
+    n, opt = struct.unpack_from('<H', d, pe + 6)[0], struct.unpack_from('<H', d, pe + 20)[0]
+    sections = [struct.unpack_from('<IIII', d, pe + 24 + opt + 40 * i + 8) for i in range(n)]
+    h = hashlib.sha256()
+    for rva, size in READ:
+        at = next(raw + rva - va for vsize, va, rawsize, raw in sections if va <= rva and rva + size <= va + rawsize)
+        h.update(d[at:at + size])
+    return h.hexdigest()
+
+
+def plain(line: str):
+    """A line of a listed function with the plain forms."""
+    line = MEMORY.sub(r'sf_\1\2(', line)
+    line = FLOAT.sub(r'sf_\1', line)
+    line = CALL.sub('SF_OUT(); ', line).replace('SF_OUT(); ' + PLACE, 'sn_ring_place(c)')
+    return re.sub(r'\breturn;', 'SF_OUT(); return;', line)
+
+
+def undone(line: str):
+    """What a line is with every name of an access or a float helper in one form and without our calls."""
+    line = line.replace('SF_OUT(); ', '').replace('sn_ring_place(c)', PLACE)
+    return FLOAT.sub(r'\1', MEMORY.sub(r'\1\2(', line))
+
+
+def patch(unit: str, text: str, header: str, only=None):
+    lines = text.split('\n')
+    at = {m[1]: i for i, l in enumerate(lines) if (m := START.match(l))}
+    order = sorted(at.values()) + [len(lines)]
+    fast = FAST.get(unit, []) if only != 'own' else []
+    part, own = OWN.get(unit, ('', {})) if only != 'fast' else ('', {})
+    new, add = list(lines), {}
+
+    def span(name):
+        if name not in at:
+            sys.exit(f'{unit}: {name} is not there')
+        lo = at[name]
+        return lo, order[order.index(lo) + 1]
+    for name in fast:
+        lo, hi = span('f_' + name)
+        for i in range(lo + 1, hi):
+            if FORBIDDEN.search(lines[i]):
+                sys.exit(f'{name}: not for the plain forms: {lines[i][:120]}')
+            new[i] = plain(lines[i])
+            if re.search(r'(?:\)|else) (?:SF_OUT|return)', new[i]):
+                sys.exit(f'{name}: a return behind a bare if: {lines[i][:120]}')
+    for name, places in own.items():
+        lo, hi = span(name)
+        for anchor, line in places:
+            found = [lo] if not anchor else [i for i in range(lo, hi) if lines[i] == anchor]
+            if len(found) != 1:
+                sys.exit(f'{name}: anchor {anchor} found {len(found)} times')
+            if found[0] in add:
+                sys.exit(f'{name}: two lines at one place')
+            add[found[0]] = line
+    inc = [i for i, l in enumerate(lines[:20]) if l == '#include "rt.h"']
+    if len(inc) != 1:
+        sys.exit(f'{unit}: no #include "rt.h" at the top')
+    defines = (['SF_FORMS'] if fast else []) + ([part] if part else [])
+    if '4dcd260' in fast and 'SF_FILTER_UNIT' not in defines:
+        defines.append('SF_FILTER_UNIT')
+    add[inc[0]] = ''.join(f'#define {d} 1\n' for d in defines) + header.rstrip()
+    if [undone(l) for l in new] != [undone(l) for l in lines]:
+        sys.exit(f'{unit}: more than the listed forms changed')
+    out = []
+    for i, l in enumerate(new):
+        out.append(l)
+        if i in add:
+            out.append(add[i])
+    return '\n'.join(out), fast, own
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--units', action='append', required=True, type=lambda p: Path(p).resolve())
+    ap.add_argument('exe', type=Path)
+    ap.add_argument('out', type=lambda p: Path(p).resolve())
+    ap.add_argument('--only', choices=['fast', 'own'])
+    a = ap.parse_args()
+    if a.out == ROOT or ROOT in a.out.parents or a.out in a.units:
+        sys.exit(f'{a.out} must be outside the repository and not an input folder.')
+    got = digest(a.exe)
+    if got != DIGEST:
+        sys.exit(f'{a.exe}: the mixer functions are not the ones these changes were made for (digest {got})')
+    header = (HERE / 'sound_patch.h').read_text(encoding='utf-8')
+    a.out.mkdir(parents=True, exist_ok=True)
+    for unit in sorted({**(FAST if a.only != 'own' else {}), **(OWN if a.only != 'fast' else {})}):
+        src = next((d / unit for d in reversed(a.units) if (d / unit).exists()), None)
+        if src is None:
+            sys.exit(f'{unit} is in none of the folders')
+        new, fast, own = patch(unit, src.read_text(encoding='utf-8'), header, a.only)
+        with open(a.out / unit, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(new)
+        print(f'{unit} from {src.parent}: plain forms in {len(fast)} functions, own loops in {", ".join(own) or "none"}')
+
+
+if __name__ == '__main__':
+    main()
