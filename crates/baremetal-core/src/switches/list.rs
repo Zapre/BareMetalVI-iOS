@@ -31,6 +31,8 @@ super::switches! {
         "Background threads that make stored pipelines at boot, 1 to 4, below the title's priority";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,
         "Pools: anon; file = temp files, outside the footprint; file:<MiB> large ones; file-below:<MiB> small ones; ,clean";
+    SOUND_ROUND_MS: Int = "the title's", Host, Experimental, Value,
+        "Milliseconds between the starts of two rounds of the title's sound work, up to 200; title or 0 = its own 15";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
         "1: test 256 MiB files under the 3977 MiB stream pool, requiring CPU and Metal alias checks before use";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
@@ -55,6 +57,8 @@ super::switches! {
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
+    WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,
+        "Longest step of the title's world in a frame in ms, up to 1000 (its own is 66.7: slow motion below 15 fps); 0 = its own";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 
