@@ -42,7 +42,7 @@ pub const REACH: u64 = 8 << 20;
 /// over the same page to hide it: the pool's own mapping is thousands of pages long and a
 /// piece mapped into the CPU's address space a few, while two pieces of like length over one
 /// page say nothing of which the GPU uses.
-const SPECIFIC: u64 = 64;
+pub(crate) const SPECIFIC: u64 = 64;
 
 /// A mapping of a pool as the title made it: `len` bytes at `offset` of pool `pool`, and
 /// whether it mapped them for the CPU only (`false` also where nothing is known).

@@ -285,6 +285,8 @@ mod mirror_cache;
 mod note_written;
 #[path = "null_textures.rs"]
 mod null_textures;
+#[path = "page_chunks.rs"]
+mod page_chunks;
 #[path = "quick_run.rs"]
 mod quick_run;
 #[path = "runs_table.rs"]
@@ -417,6 +419,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     gone_runs: RefCell<gone_runs::GoneRuns<B::Buffer>>,
     /// What the mapping list of one generation says of the pools' pages ([`Self::page_view`]).
     page_view: RefCell<Option<((u64, u64), Rc<PageView>)>>,
+    page_chunks: RefCell<page_chunks::Cache>,
     /// The frame the runs last followed the mapping list for a command ([`Self::run_for`]).
     runs_fresh: Cell<u64>,
     /// Pool pages only sampled textures lie on (`texture_pages`), as the title last counted
@@ -1088,6 +1091,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             regions,
             gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on()).configured(baremetal_core::switches::POOL_RELEASE_REWRITE.var_os().as_deref())),
             page_view: RefCell::default(),
+            page_chunks: RefCell::default(),
             runs_fresh: Cell::new(u64::MAX),
             texture_pages: RefCell::default(),
             texture_pages_counted: Cell::new(0),
@@ -5512,12 +5516,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Cache the generation returned under the same lock as these ranges.
         let (views_changed, views) = super::give_back::pager_views();
         let made_for = (generation, views_changed);
+        let views = if hide_free { views } else { Vec::new() };
+        if maps.len() >= 8192 {
+            // The mapping slice may already be older than the live table.
+            // Take only edits through this slice. Classify the dirty groups
+            // in a single locked snapshot and check its visibility revision.
+            let next = {
+                let previous = self.page_view.borrow();
+                let prior = previous.as_ref().and_then(|&((since, pager), ref view)| {
+                    if pager != views_changed { return None; }
+                    let mut edits = self.memory.idle_edits(since, generation)?;
+                    let visibility = if hide_cpu {
+                        let (revision, protection) = super::cpu_kind::changes_since(view.visibility)?;
+                        edits.extend(protection);
+                        revision
+                    } else { 0 };
+                    Some((view.as_ref(), edits, visibility))
+                });
+                self.page_chunks.borrow_mut().update(maps, &views, prior, |starts| {
+                    if hide_cpu { super::cpu_kind::cpu_only_snapshot(starts.iter().copied()) }
+                    else { (0, vec![false; starts.len()]) }
+                })
+            };
+            if let Some(next) = next {
+                let view = Rc::new(next);
+                *self.page_view.borrow_mut() = Some((made_for, view.clone()));
+                return view;
+            }
+        } else {
+            *self.page_chunks.borrow_mut() = page_chunks::Cache::default();
+        }
         let (visibility, cpu_only) = if hide_cpu {
             super::cpu_kind::cpu_only_snapshot(maps.iter().map(|m| m.at))
         } else {
             (0, vec![false; maps.len()])
         };
-        let views = if hide_free { views } else { Vec::new() };
         let (mut pieces, mut for_gpu, mut paged) = (Vec::with_capacity(maps.len()), Vec::with_capacity(maps.len()), std::collections::HashSet::new());
         for (m, &cpu_only) in maps.iter().zip(&cpu_only) {
             // A pager's own view shows every page of its pool, handed out or not: it is no
@@ -8474,6 +8507,32 @@ mod tests {
         h.memory().mapped(0x7001_0000, 0x1_0000, &pool, 0x1_0000);
         let (g2, c) = h.mapping_list();
         assert!(g2 != g && c.len() == 2);
+    }
+
+    #[test]
+    fn large_page_views_use_only_edits_through_the_requested_generation() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let n = 9000;
+        let pool = PoolInfo { id: 7, base: 0x1000_0000, len: 1024 * n, memory_entry: None };
+        let at = |i: usize| 0xc1_0000_0000usize + i * 1024;
+        for i in 0..n { h.memory().mapped(at(i), 1024, &pool, i * 1024); }
+        let (g0, first) = h.mapping_list();
+        let saved = h.page_view(g0, &first);
+        h.memory().mapped(at(2323), 1024, &pool, 0);
+        let (g1, second) = h.mapping_list();
+        h.memory().unmapped(at(8189) + 200, 42);
+        let (g2, third) = h.mapping_list();
+        let changed = h.page_view(g1, &second);
+        let split = h.page_view(g2, &third);
+        assert_eq!(&*saved.for_gpu, &*first);
+        assert_eq!(&*changed.for_gpu, &*second);
+        assert_eq!(&*split.for_gpu, &*third);
+        assert_eq!(saved.for_gpu[2323].offset, 2323 * 1024);
+        assert_eq!(changed.for_gpu[2323].offset, 0);
+        assert_eq!(split.for_gpu.len(), n + 1);
+        // Requesting an older snapshot cannot reuse a later generation's groups.
+        assert_eq!(&*h.page_view(g0, &first).for_gpu, &*first);
     }
 
     #[test]
