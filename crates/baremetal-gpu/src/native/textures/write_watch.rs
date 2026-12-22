@@ -119,7 +119,7 @@ impl GpuWrites {
         cmds: &[&Cmd<B>],
     ) -> Vec<(usize, u64, u64)> {
         if mode() == Mode::Off {
-            return Vec::new();
+            return marks::gpu_writes(cmds);
         }
         cmds.iter()
             .filter_map(|cmd| match cmd {
@@ -157,6 +157,7 @@ static WRITES: Mutex<Writes> = Mutex::new(Writes {
 
 /// Call after writing and before publishing completion to the title.
 pub fn note_texture_write(at: usize, len: usize) {
+    marks::note(at, len);
     if mode() == Mode::Off || len == 0 {
         return;
     }
@@ -171,12 +172,18 @@ pub fn note_texture_write(at: usize, len: usize) {
 
 /// Hot CRT path: title allocations outside the pool hull keep their legacy polling.
 pub fn note_texture_copy(at: usize, len: usize) {
-    if mode() != Mode::Off && super::super::pools().may_intersect_mapping(at, len) {
+    if mode() == Mode::Off {
+        marks::note(at, len);
+    } else if super::super::pools().may_intersect_mapping(at, len) {
         note_texture_write(at, len);
     }
 }
 
 fn note_gpu_writes(ranges: &[(usize, u64, u64)]) {
+    if mode() == Mode::Off {
+        marks::gpu_wrote(ranges);
+        return;
+    }
     let mut writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
     for &(pool, offset, size) in ranges {
         writes.push(Some(pool), offset as usize, (offset + size) as usize);

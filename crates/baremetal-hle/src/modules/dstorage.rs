@@ -1526,7 +1526,7 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let written = fill(out);
         #[cfg(target_vendor = "apple")]
-        baremetal_gpu::native::note_texture_write(
+        super::xmem_physical::report_bytes(
             request.destination as usize, written.as_ref().copied().unwrap_or(len),
         );
         return written.map(drop);

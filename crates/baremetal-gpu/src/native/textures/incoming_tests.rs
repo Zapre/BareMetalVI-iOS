@@ -9,17 +9,17 @@ use crate::native::memory::{PoolInfo, PoolObserver};
 use baremetal_backend::resources::HeapKind;
 use baremetal_formats::texture::{Desc, Swizzle};
 
-const KEY: usize = 0x51f40;
+pub(in crate::native::textures) const KEY: usize = 0x51f40;
 const PAGE: usize = 1 << 16;
 
 /// Title memory in one pool at its own address, and a 1024 x 1024 BC7 texture of 11 levels in it that entry 0 of a
 /// heap shows.
-struct Scene {
-    t: Title<Recording>,
+pub(in crate::native::textures) struct Scene {
+    pub(in crate::native::textures) t: Title<Recording>,
     pools: Arc<PoolTable>,
     pool: PoolInfo,
-    memory: Vec<u8>,
-    info: TextureInfo,
+    pub(in crate::native::textures) memory: Vec<u8>,
+    pub(in crate::native::textures) info: TextureInfo,
     heap: Rc<NativeHeap<Recording>>,
     _record: Box<[u32; 8]>,
     _retained: Box<dyn std::any::Any>,
@@ -28,6 +28,11 @@ struct Scene {
 impl Scene {
     /// `mapped`: bytes of the texture mapped from its start; its levels hold `0x33`.
     fn new(fill_first: bool, mapped: Option<usize>) -> Self {
+        Self::with(mapped, |t| t.incoming.fill_first = fill_first)
+    }
+
+    /// `set` says what is on before the texture is made.
+    pub(in crate::native::textures) fn with(mapped: Option<usize>, set: impl FnOnce(&mut Title<Recording>)) -> Self {
         // The same bytes are read whatever the environment asks of the reads.
         let retained = Box::new(retained::force(false));
         let layout = Layout::new(&Desc {
@@ -59,7 +64,7 @@ impl Scene {
         pools.pool_created(&pool);
         pools.mapped(pool.base, mapped.unwrap_or(info.size), &pool, 0);
         let mut t = Title::new(Recording::default(), pools.clone());
-        t.incoming.fill_first = fill_first;
+        set(&mut t);
         t.host.backend.keep_steps.set(true);
         t.texture_created(KEY, info.clone());
         assert!(t.realize(KEY));
@@ -76,33 +81,38 @@ impl Scene {
         scene
     }
 
-    fn floor(&self) -> usize {
+    pub(in crate::native::textures) fn floor(&self) -> usize {
         self.info.dropped_levels()
     }
 
-    fn dropped(&self) -> usize {
+    pub(in crate::native::textures) fn dropped(&self) -> usize {
         self.t.textures[&KEY].dropped
     }
 
-    fn map(&self, from: usize, to: usize) {
+    pub(in crate::native::textures) fn map(&self, from: usize, to: usize) {
         self.pools.mapped(self.pool.base + from, to - from, &self.pool, from);
     }
 
     /// The title unmaps these bytes: a read of them gives zeros from now on.
-    fn unmap(&mut self, from: usize, to: usize) {
+    pub(in crate::native::textures) fn unmap(&mut self, from: usize, to: usize) {
         self.pools.unmapped(self.pool.base + from, to - from);
         self.memory[from..to].fill(0);
     }
 
+    /// Entry 0 shows the texture no more.
+    pub(in crate::native::textures) fn hide(&self) {
+        assert_eq!(self.heap.take_entries(KEY), [0]);
+    }
+
     /// The host texture entry 0 shows.
-    fn shown(&self) -> usize {
+    pub(in crate::native::textures) fn shown(&self) -> usize {
         let (texture, kind) = self.heap.heap.borrow()[&0];
         assert_eq!(kind, u32::MAX, "entry 0 shows no texture");
         texture
     }
 
     /// The first texel byte of title level `mip` in what entry 0 shows; 0 where nothing was uploaded.
-    fn texel(&self, mip: usize) -> u8 {
+    pub(in crate::native::textures) fn texel(&self, mip: usize) -> u8 {
         let texels = self.t.host.backend.texels.borrow();
         let mip = mip.checked_sub(self.dropped()).expect("a level the host texture has");
         texels.get(&(self.shown(), mip, 0)).map_or(0, |t| t[0])
@@ -110,7 +120,7 @@ impl Scene {
 
     /// The host textures an entry was written to show before any level of them was filled, and
     /// those a level was uploaded into while an entry showed them, from step `since` on.
-    fn seen_empty(&self, since: usize) -> (Vec<usize>, Vec<usize>) {
+    pub(in crate::native::textures) fn seen_empty(&self, since: usize) -> (Vec<usize>, Vec<usize>) {
         let steps = self.t.host.backend.steps.borrow();
         let (mut empty, mut rewritten) = (Vec::new(), Vec::new());
         for (i, &step) in steps.iter().enumerate().skip(since) {
@@ -124,7 +134,7 @@ impl Scene {
         (empty, rewritten)
     }
 
-    fn step(&self) -> usize {
+    pub(in crate::native::textures) fn step(&self) -> usize {
         self.t.host.backend.steps.borrow().len()
     }
 

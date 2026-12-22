@@ -41,6 +41,7 @@ mod attachments;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod bake;
 pub(super) mod incoming;
+pub(super) mod marks;
 mod retained;
 mod staging;
 mod subresource;
@@ -49,6 +50,8 @@ mod subresource;
 pub(super) mod write_watch;
 #[cfg(target_vendor = "apple")]
 pub use write_watch::{note_texture_copy, note_texture_write};
+#[cfg(target_vendor = "apple")]
+pub use marks::texture_marks_on;
 pub(crate) mod helpers;
 #[cfg(target_vendor = "apple")]
 mod memory_trace;
@@ -2305,6 +2308,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             b => b,
         };
         self.at_memory.entry(info.memory as usize).or_default().push(key);
+        self.marks.add(key, &info);
         if let Some(origin) = pool_origin {
             self.at_pool.entry(origin).or_default().push(key);
         }
@@ -2920,6 +2924,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.shrunk.remove(&key);
         if let Some(t) = self.textures.remove(&key) {
             self.budget.live = self.budget.live.saturating_sub(t.host_bytes);
+            self.marks.remove(key, &t.info);
             let at = t.info.memory as usize;
             if let Some(keys) = self.at_memory.get_mut(&at) {
                 keys.retain(|&k| k != key);
@@ -2954,6 +2959,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let heir_at = t.info.memory as usize;
                 self.budget.live += t.host_bytes;
                 self.at_memory.entry(heir_at).or_default().push(first);
+                self.marks.add(first, &t.info);
                 if let Some(origin) = t.pool_origin {
                     self.at_pool.entry(origin).or_default().push(first);
                 }
@@ -2987,6 +2993,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 { t.write_watch = Default::default(); }
                 self.budget.live += t.host_bytes;
                 self.at_memory.entry(t.info.memory as usize).or_default().push(placed);
+                self.marks.add(placed, &t.info);
                 if let Some(origin) = t.pool_origin {
                     self.at_pool.entry(origin).or_default().push(placed);
                 }
@@ -3147,6 +3154,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.texture_created(key, info);
                 self.realize(key);
             }
+        }
+        if placement {
+            self.mark_placed(key);
         }
     }
 
@@ -3814,6 +3824,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let _t = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncPoolAliases);
             self.refresh_pool_aliases();
         }
+        self.hear_marks();
         self.upgrade_trimmed_textures();
         self.release_placed();
         for key in self.host.take_wanted() {
@@ -3832,13 +3843,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_vendor = "apple")]
         drop(_budget);
         self.stale_audit();
-        let dirty = watch(|w| std::mem::take(&mut w.dirty));
+        let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
         #[cfg(target_vendor = "apple")]
-        let dirty = {
-            let mut dirty = dirty;
-            self.collect_texture_writes(&mut dirty);
-            dirty
-        };
+        self.collect_texture_writes(&mut dirty);
+        self.follow_marks(&mut dirty);
         dirty
     }
 
@@ -4070,7 +4078,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, mut prepared: Prepared) {
         self.settle_wishes(&mut prepared.ready);
-        let fill_first = self.incoming.fill_first;
+        let fill_first = self.incoming.fill_first || self.marks.on;
         let Title {
             host,
             textures,
@@ -4399,7 +4407,7 @@ fn apply_uploaded_metadata(
 impl Title<baremetal_metal::metal::Metal> {
     pub(super) fn begin_sync_apply(&mut self, mut prepared: Prepared) -> PendingSyncApply {
         let mut uploads = self.start_wishes(&mut prepared.ready);
-        let fill_first = self.incoming.fill_first;
+        let fill_first = self.incoming.fill_first || self.marks.on;
         let Title {
             host,
             textures,
@@ -5417,7 +5425,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             *self.budget.named.entry(key).or_default() += 1;
             let owner = self.owner_of(key);
             if let Some(t) = self.textures.get_mut(&owner) {
-                t.used = serial;
+                let used = std::mem::replace(&mut t.used, serial);
+                self.mark_named(owner, serial.saturating_sub(used) > marks::PAUSE);
             }
         }
     }

@@ -32,6 +32,8 @@ pub(in crate::native) enum Why {
     Upgraded,
     /// One the budget had shrunk is named again or fits again ([`Title::restore_shrunk`]).
     Restored,
+    /// Its memory holds something else (`marks.rs`).
+    Changed,
 }
 
 /// A host texture title texture `key` is to get, shown only once it is filled.
@@ -104,6 +106,16 @@ impl<T> Incoming<T> {
         }
     }
 
+    /// Whether a new copy of texture `key` is on its way: its memory is read for that.
+    pub(super) fn is_wished(&self, key: usize) -> bool {
+        self.wishes.contains_key(&key)
+    }
+
+    /// What texture `key` was refused for may be there now.
+    pub(super) fn ask_now(&mut self, key: usize) {
+        self.later.remove(&key);
+    }
+
     #[cfg(test)]
     pub(super) fn why(&self, key: usize) -> Option<Why> {
         self.wishes.get(&key).map(|w| w.why)
@@ -116,6 +128,8 @@ pub(super) struct Own {
     picture: bool,
     /// Every level wanted must hold texels: the copy has them all.
     exact: bool,
+    /// What the copy was read from, when the read is of the levels it has.
+    last: Option<Hash>,
     /// The bytes a copy without its top `skip + i` levels is read from ([`Tracked::sync_size_at`]).
     sizes: Vec<usize>,
 }
@@ -127,13 +141,16 @@ pub(super) enum Found {
     Missing,
     /// Zeros, and the copy has texels.
     Blank,
+    /// What the copy was read from.
+    Same,
     /// All of it, for a texture without its top this many levels.
     New(usize),
 }
 
 /// Since the last line ([`say`]): made whole again, given finer levels, shrunk, shrunk from the
-/// copy because memory no longer held it, wishes refused, and uploads refused ([`lost`]).
-static DONE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// copy because memory no longer held it, wishes refused, uploads refused ([`lost`]), and given
+/// new contents (`marks.rs`).
+static DONE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn say() {
     static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -150,13 +167,14 @@ fn say() {
         shrunk_from_copy = n(3),
         kept = n(4),
         zeros_kept_out = n(5),
+        new_contents = n(6),
         "textures made again and shown once filled, and those that kept their picture because title memory did not hold it, since the last line"
     );
 }
 
 /// Bytes at the start of a slice that hold its levels from `skip` down: the coarse levels lie
 /// first and the finest last, and the levels of a tail share its block.
-fn kept_end(layout: &Layout, skip: usize) -> usize {
+pub(super) fn kept_end(layout: &Layout, skip: usize) -> usize {
     match skip.min(layout.first_tail_mip as usize) {
         0 => layout.slice_size as usize,
         n => layout.mips[n - 1].offset as usize,
@@ -274,6 +292,10 @@ impl Job {
         if !self.layout.addressable() || (unreadable && !levels_mapped(&self.pools, self.memory, &self.layout, self.skip)) {
             return Some(ready);
         }
+        if own.last == Some(hash) {
+            ready.own = Some(Found::Same);
+            return Some(ready);
+        }
         let blank = is_all_zero(tiled);
         if blank && own.picture {
             ready.own = Some(Found::Blank);
@@ -360,7 +382,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let whole = self.full.contains(&key) || t.info.dimension == Dimension::Tex3d || t.info.written_kind();
         let last = if whole { w.dropped } else { last_top(&t.info).max(w.dropped) };
         let sizes = (w.dropped..=last).map(|d| t.sync_size_at(d)).collect();
-        Some((w.dropped, Own { picture: !t.blank, exact: w.why == Why::Shrunk, sizes }))
+        let last = t.last.filter(|_| w.why == Why::Changed && w.dropped == t.dropped);
+        Some((w.dropped, Own { picture: !t.blank, exact: w.why == Why::Shrunk, last, sizes }))
     }
 
     /// Whether texture `key` may be wished for: none is waiting, and none was refused just now.
@@ -434,6 +457,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
+    /// The memory of texture `key` holds other bytes than its copy (`marks.rs`): the copy is made
+    /// again with the levels mapped now, as few of them as the budget left it.
+    pub(super) fn wish_changed(&mut self, key: usize) {
+        let Some(t) = self.textures.get(&key) else { return };
+        let floor = if self.shrunk.contains(&key) { t.dropped } else { t.info.dropped_levels() };
+        let levels = if self.full.contains(&key) { Some(0) } else { finest_mapped(&t.info, &self.host.memory(), floor) };
+        if let Some(levels) = levels {
+            self.wish(key, Why::Changed, levels);
+        }
+    }
+
     /// The textures that lack mapped levels a wish was refused for, whose wait has ended.
     pub(super) fn trimmed_due(&mut self) -> Vec<usize> {
         let mut keys = self.incoming.due(self.sync_serial);
@@ -470,7 +504,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let dropped = match found {
             // The GPU's or another switch's by now: read again whole at the next sync.
             Found::New(d) if t.sync_size_at(d) != r.bytes => return None,
-            Found::New(d) if d >= t.dropped && why != Why::Shrunk => {
+            Found::New(d) if d >= t.dropped && matches!(why, Why::Upgraded | Why::Restored) => {
                 // The finer levels are mapped and still empty.
                 if d == t.dropped {
                     r.own = None;
@@ -481,6 +515,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             Found::New(d) => d,
             Found::Missing | Found::Blank if why == Why::Shrunk => wanted,
+            // A write that changed nothing: booked as any other read that found nothing new.
+            Found::Same => {
+                self.drop_wish(r.key);
+                r.own = None;
+                return None;
+            }
+            // Nothing to show instead (yet): unmapped again, or not filled.
+            Found::Missing | Found::Blank if why == Why::Changed => {
+                self.drop_wish(r.key);
+                if found == Found::Blank {
+                    self.zeros_found(r.key);
+                }
+                return None;
+            }
             Found::Missing | Found::Blank => {
                 self.drop_wish(r.key);
                 self.ask_later(r.key);
@@ -539,11 +587,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.trimmed.remove(&key);
                 self.trim_if_coarser(key);
             }
+            Why::Changed => {
+                self.marks.shown(key, self.sync_serial);
+                if !self.shrunk.contains(&key) {
+                    self.trimmed.remove(&key);
+                    self.trim_if_coarser(key);
+                }
+            }
         }
         DONE[match why {
             Why::Restored => 0,
             Why::Upgraded => 1,
             Why::Shrunk => 2,
+            Why::Changed => 6,
         }]
         .fetch_add(1, Relaxed);
         say();
@@ -654,4 +710,4 @@ fn levels_of_copy<B: ResourceBackend>(backend: &B, t: &Tracked<B>, dropped: usiz
 
 #[cfg(test)]
 #[path = "incoming_tests.rs"]
-mod tests;
+pub(super) mod tests;
