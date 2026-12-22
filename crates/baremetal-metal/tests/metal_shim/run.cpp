@@ -1,4 +1,4 @@
-// Runs the kernels of src/smooth.metal over the cells of a grid, on the CPU, for
+// Runs the kernels of src/smooth/shader.rs over the cells of a grid, on the CPU, for
 // tests/smooth_shader.rs. Reads one file and writes one, both plain 32-bit words:
 //   in:  width, height, picture width, picture height (uint), whether the depth plane is of a depth
 //        format, whether the pictures are carried (uint), then for the picture and for the one
@@ -10,7 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "../../src/smooth.metal"
+// The shader's text as the test writes it out, which finds metal_stdlib.h as <metal_stdlib>.
+#include "smooth.metal"
 
 template <typename T> static T *room(size_t n) { return (T *)calloc(n, sizeof(T)); }
 
