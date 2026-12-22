@@ -242,10 +242,14 @@ pub struct TitleViews {
     /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
     /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
     small: std::collections::BTreeMap<u64, Vec<usize>>,
-    /// The other entries (a few dozen: the copies of the 174 MiB view, null addresses), visited
-    /// at every look; stale or repeated ones as in `small`.
+    /// Many thousands of slots can show the same large view. Test a bounded
+    /// set of distinct large ranges once per look. Stale members are checked
+    /// against the live entry before they can become candidates.
+    large_ranges: std::collections::BTreeMap<(u64, u64), Vec<usize>>,
+    /// A heap with many distinct keys falls back to one flat list until rebuild.
+    flat_large: bool,
     large: Vec<usize>,
-    /// The indices in `small` and `large`: past twice the entries, the next look rebuilds them.
+    /// All index memberships. Past twice the entries, the next look rebuilds them.
     held: usize,
     /// `moved` outgrew the entries (writes without a look): the next look rebuilds the index.
     rebuild: bool,
@@ -263,6 +267,8 @@ impl TitleViews {
             entries: Entries::new(count, dense),
             moved: Vec::new(),
             small: Default::default(),
+            large_ranges: Default::default(),
+            flat_large: false,
             large: Vec::new(),
             held: 0,
             rebuild: false,
@@ -275,7 +281,7 @@ impl TitleViews {
         addr != 0 && len != 0 && len < Self::SMALL && addr < u64::MAX - 2 * Self::SMALL
     }
 
-    /// Short views are indexed by their starting MiB. All others share one list.
+    /// Short views use their starting MiB. Large views use their exact address and length until fallback.
     #[inline]
     fn bucket(addr: u64, len: u64) -> Option<u64> {
         Self::is_small(addr, len).then_some(addr >> 20)
@@ -285,7 +291,13 @@ impl TitleViews {
         let old = self.entries.insert(index, view);
         // A look reads the live range even when its end crosses into the next MiB.
         if !self.rebuild && old.is_none_or(|o| {
-            (o.0, o.1) != (view.0, view.1) && Self::bucket(o.0, o.1) != Self::bucket(view.0, view.1)
+            // Two large views can belong to different lists even when
+            // both have no short-view bucket.
+            (o.0, o.1) != (view.0, view.1)
+                && match (Self::bucket(o.0, o.1), Self::bucket(view.0, view.1)) {
+                    (None, None) => !self.flat_large,
+                    (before, after) => before != after,
+                }
         }) {
             self.moved.push(index);
             if self.moved.len() > self.entries.len() + Self::SLACK {
@@ -303,7 +315,18 @@ impl TitleViews {
     fn place(&mut self, index: usize, (addr, len, _): TitleView) {
         match Self::bucket(addr, len) {
             Some(mib) => self.small.entry(mib).or_default().push(index),
-            None => self.large.push(index),
+            None if self.flat_large => self.large.push(index),
+            None => {
+                self.large_ranges.entry((addr, len)).or_default().push(index);
+                if self.large_ranges.len() > 512 {
+                    // The count of pending memberships is unchanged. The normal
+                    // scan below drops stale or newly small members before use.
+                    self.flat_large = true;
+                    for mut list in std::mem::take(&mut self.large_ranges).into_values() {
+                        self.large.append(&mut list);
+                    }
+                }
+            }
         }
         self.held += 1;
     }
@@ -374,10 +397,10 @@ impl TitleViews {
     /// range (rounded out to host pages) intersects a change. The caller checks the large ones.
     #[cfg(test)]
     pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
-        self.near_where(changes, |_| true)
+        self.near_where(changes, false, |_| true)
     }
 
-    /// Check short views with the address and signature already in hand.
+    /// Skip disjoint groups of large views. Check short views with their address and signature in hand.
     /// Exclude an entry before sorting and looking it up a second time
     /// only when that exact range has the same signature. Preserve the
     /// original ordering for every rewrite.
@@ -390,7 +413,7 @@ impl TitleViews {
         // when the next bucket reuses the same slot. No reuse across looks.
         let mut cache = [(u64::MAX, 0, None); 64];
         let mut misses = 0;
-        self.near_where(changes, |(addr, len, was)| {
+        self.near_where(changes, true, |(addr, len, was)| {
             // After a wholesale remap, let the ordered pass do the rest.
             if misses == 64 {
                 return true;
@@ -411,7 +434,26 @@ impl TitleViews {
         })
     }
 
-    fn near_where(&mut self, changes: &[(usize, usize)], mut keep: impl FnMut(TitleView) -> bool) -> Vec<usize> {
+    /// Pages used by the host alias signature and the large-range overlap check.
+    pub(super) fn page_range(addr: u64, len: u64) -> Option<(u64, u64)> {
+        if addr == 0 || len == 0 {
+            return None;
+        }
+        let end = addr.checked_add(len)?.checked_add(Self::PAGE - 1)? & !(Self::PAGE - 1);
+        Some((addr & !(Self::PAGE - 1), end))
+    }
+
+    /// A valid range disjoint from the sorted, merged edits would be rejected by
+    /// the host. Retain invalid or overflowing ranges for its existing handling.
+    fn large_disjoint(addr: u64, len: u64, changes: &[(usize, usize)]) -> bool {
+        let Some((lo, hi)) = Self::page_range(addr, len) else { return false };
+        let i = changes.partition_point(|&(_, b)| b as u64 <= lo);
+        changes.get(i).is_none_or(|&(a, _)| a as u64 >= hi)
+    }
+
+    fn near_where(
+        &mut self, changes: &[(usize, usize)], filter_large: bool, mut keep: impl FnMut(TitleView) -> bool,
+    ) -> Vec<usize> {
         let mut moved = std::mem::take(&mut self.moved);
         if !self.rebuild {
             Self::ordered_unique(&mut moved);
@@ -424,6 +466,8 @@ impl TitleViews {
         if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
             self.small.clear();
             self.large.clear();
+            self.large_ranges.clear();
+            self.flat_large = false;
             (self.held, self.rebuild) = (0, false);
             let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
             all.into_iter().for_each(|(i, v)| self.place(i, v));
@@ -433,6 +477,16 @@ impl TitleViews {
         self.large.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| !Self::is_small(a, l)));
         let mut found = self.large.clone();
         let mut dropped = before - self.large.len();
+        self.large_ranges.retain(|&(addr, len), list| {
+            if filter_large && Self::large_disjoint(addr, len, changes) {
+                return true;
+            }
+            let count = list.len();
+            list.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| (a, l) == (addr, len)));
+            dropped += count - list.len();
+            found.extend_from_slice(list);
+            !list.is_empty()
+        });
         // Every short view starts in the bucket holding a changed page or the one before.
         // Collect all changes touching those two MiB before scanning a bucket. Fragmented
         // mappings then visit each list just once, without sorting unrelated short views.
@@ -3503,6 +3557,66 @@ mod title_view_tests {
     }
 
     #[test]
+    fn repeated_large_views_follow_both_edges_and_move_without_stale_membership() {
+        let (mib, page) = (TitleViews::SMALL, TitleViews::PAGE);
+        let change = |a: u64| [(a as usize, a as usize + 1)];
+        for dense in [false, true] {
+            let mut v = TitleViews::new(4096, dense);
+            for i in (0..4096).rev() {
+                v.insert(i, (mib + 1, mib, Some(i as u64)));
+            }
+            let all: Vec<_> = (0..4096).collect();
+            let scan = |v: &mut TitleViews, a| v.near_moved(&change(a), |_, _| unreachable!());
+            assert!(scan(&mut v, mib - 1).is_empty());
+            assert_eq!(scan(&mut v, mib), all);
+            assert_eq!(scan(&mut v, 2 * mib + page - 1), all);
+            assert!(scan(&mut v, 2 * mib + page).is_empty());
+            v.insert(9, (5 * mib, mib, None));
+            v.insert(2, (5 * mib, mib, None));
+            v.remove(&1);
+            v.insert(8, (5 * mib, mib, None));
+            v.insert(8, (9 * mib, mib, Some(99)));
+            assert_eq!(scan(&mut v, 5 * mib), [2, 9]);
+            assert_eq!(scan(&mut v, 9 * mib), [8]);
+            assert_eq!(scan(&mut v, mib), all.into_iter()
+                .filter(|i| ![1, 2, 8, 9].contains(i)).collect::<Vec<_>>());
+            v.insert(8, (0, mib, None));
+            v.insert(1, (u64::MAX - 7, mib, None));
+            v.insert(9, (mib, 0, Some(1)));
+            assert_eq!(scan(&mut v, 11 * mib), [1, 8, 9]);
+        }
+    }
+
+    #[test]
+    fn diverse_large_views_preserve_moves_and_sort_order_when_the_index_falls_back() {
+        let mib = TitleViews::SMALL;
+        for dense in [false, true] {
+            let mut v = TitleViews::new(2048, dense);
+            for i in (0..1024).rev() {
+                v.insert(i, ((i as u64 + 1) * mib, mib, None));
+            }
+            let scan = |v: &mut TitleViews| v.near_moved(&[(1, 2)], |_, _| unreachable!());
+            assert_eq!(scan(&mut v), (0..1024).collect::<Vec<_>>());
+            assert!(v.flat_large && v.large_ranges.is_empty());
+            v.insert(400, (2 * mib, 8, Some(3)));
+            v.insert(13, (2000 * mib, mib, None));
+            v.remove(&44);
+            assert_eq!(scan(&mut v), (0..1024).filter(|i| *i != 44 && *i != 400).collect::<Vec<_>>());
+            for i in 0..1024 {
+                if i != 13 { v.remove(&i); }
+            }
+            for _ in 0..=TitleViews::SLACK + 2 {
+                v.insert(33, (8 * mib, mib, None));
+                v.remove(&33);
+            }
+            assert!(scan(&mut v).is_empty());
+            assert!(!v.flat_large);
+            let at = 2000 * mib as usize;
+            assert_eq!(v.near_moved(&[(at, at + 1)], |_, _| unreachable!()), [13]);
+        }
+    }
+
+    #[test]
     fn page_comparisons_preserve_changes_gaps_and_mixed_ranges() {
         let (mib, page) = (TitleViews::SMALL, TitleViews::PAGE);
         let changes = [(0, 4 * mib as usize)];
@@ -3552,7 +3666,11 @@ mod title_view_tests {
                 (Some((2 * mib - 1, 1, Some(2))), false),
                 (Some((2 * mib, 1, None)), true),
                 (Some((2 * mib, mib, None)), true),
-                (Some((0, 0, None)), false),
+                (Some((2 * mib, mib, Some(5))), false),
+                // A different large range must move lists, including a null range.
+                (Some((3 * mib, mib, None)), true),
+                (Some((0, 0, None)), true),
+                (Some((0, 0, Some(6))), false),
                 (Some((1, 1, None)), true),
                 (None, false),
                 (Some((1, 1, None)), true),
