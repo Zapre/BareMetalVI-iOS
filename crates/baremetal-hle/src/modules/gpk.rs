@@ -1084,7 +1084,7 @@ impl More {
                             st.pieces.remove(k);
                         }
                     }
-                    Err(None) if self.local_only => return bad(format!("offline overlay read failed in {} at {pos:#x}", self.archive)),
+                    Err(None) if self.local_only => return Err(Error::Io(std::io::Error::other(format!("offline overlay read failed in {} at {pos:#x}", self.archive)))),
                     Err(None) => {}
                 }
                 continue; // a piece failed its check and is gone: the range has a gap now (or a read failed: again)
@@ -2162,6 +2162,9 @@ mod tests {
     }
     mod clip_tests {
         include!("gpk/clip_tests.rs");
+    }
+    mod clip_edge_tests {
+        include!("gpk/clip_edge_tests.rs");
     }
 
     #[test]

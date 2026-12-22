@@ -124,6 +124,7 @@ impl Head {
                 .checked_div(head.div)
                 .is_some_and(|r| (1..=240).contains(&r))
             && head.tracks <= 64
+            && head.size <= u64::from(u32::MAX)
             && head.first_frame(head.frames) as u64 + 4 * u64::from(head.frames) <= head.size;
         sane.then_some(head)
     }
@@ -402,6 +403,7 @@ impl Plan {
         let (longest, second) = (head.frames_in(LONGEST_DARK), head.frames_in(ENDING));
         let (mut made, mut dark_frames) = (Vec::new(), 0);
         let (mut served, mut end) = (table, head.size);
+        *served.last_mut()? = head.size as u32; // (it says so in every clip of the title's)
         for (k, next) in runs {
             let (from, room, frames) = (place[k], place[next] - place[k], next - k);
             let behind = own + dark_frames - k;
@@ -545,6 +547,9 @@ struct Clip {
     listed: AtomicBool,
     /// `None`: nothing is missing (but the rest of its last page may be).
     plan: Option<Plan>,
+    /// Nothing can be made of it: its reads stay as they are, and none of its pages is taken for
+    /// another clip's first.
+    left: bool,
 }
 
 impl Clip {
@@ -570,6 +575,16 @@ impl Clip {
 /// Whether a read that failed so fails the next time too: all but the file system's own errors.
 fn lasts(error: &Error) -> bool {
     !matches!(error, Error::Io(_))
+}
+
+/// `None` for a failure that lasts, and the failure itself if the next try may succeed: the title
+/// asks again, and what a clip is must not be settled by an error of the moment.
+fn settled<T>(read: Result<T, Error>) -> Result<Option<T>, Error> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(error) if lasts(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The clips opened so far, by where they start.
@@ -661,8 +676,11 @@ impl<S: Source> Pack<S> {
             // Every play of a clip starts with a read of its first page.
             if at.is_multiple_of(PAGE) {
                 let clip = match &read {
-                    Ok(_) => Head::of(part).and_then(|head| self.clip(at, &head, keep_length)),
-                    Err(e) if lasts(e) => self.clip_without_its_page(at, n, keep_length),
+                    Ok(_) => match Head::of(part) {
+                        Some(head) => self.clip(at, &head, keep_length)?,
+                        None => None,
+                    },
+                    Err(e) if lasts(e) => self.clip_without_its_page(at, n, keep_length)?,
                     Err(_) => None,
                 };
                 if let Some(clip) = clip {
@@ -680,46 +698,57 @@ impl<S: Source> Pack<S> {
     }
 
     /// The clip that starts at `at`, with a way around its holes if it has any. `None`: it is no
-    /// clip of this archive after all, or nothing can be made of it; its reads stay as they are.
-    fn clip(&self, at: u64, head: &Head, keep_length: bool) -> Option<Clip> {
-        let more = self.more.as_ref()?;
-        let end = at
+    /// clip of this archive after all. An error is one that may be gone the next time.
+    fn clip(&self, at: u64, head: &Head, keep_length: bool) -> Result<Option<Clip>, Error> {
+        let Some(more) = self.more.as_ref() else {
+            return Ok(None);
+        };
+        let Some(end) = at
             .checked_add(head.size)
-            .filter(|&end| end <= self.original_size)?;
-        let mut holes = self.missing(at, end).ok()?;
-        for hole in &mut holes {
-            *hole = (hole.0 - at, hole.1 - at);
-        }
+            .filter(|&end| end <= self.original_size)
+        else {
+            return Ok(None);
+        };
         let mut clip = Clip {
             at,
             size: head.size,
-            holes,
+            holes: Vec::new(),
             listed: AtomicBool::new(false),
             plan: None,
+            left: false,
         };
-        let Some(&(first_hole, _)) = clip.holes.first() else {
-            return Some(clip);
+        // The table is read whether something is missing or not: that a range fails its check or
+        // does not decode shows only then, and a clip with zeros for a table is never played.
+        let mut first = vec![0; head.first_frame(head.frames)];
+        let table = settled(self.read_whole(at, &mut first))?.is_some();
+        let Some(holes) = settled(self.missing(at, end))? else {
+            clip.left = true;
+            return Ok(Some(clip));
         };
-        let frames_at = head.first_frame(head.frames);
-        let plan = if first_hole >= frames_at as u64 {
-            let mut first = vec![0; frames_at];
-            self.read_plain(at, &mut first).ok()?;
-            Plan::around(head, &first, &clip.holes, keep_length)?
-        } else {
-            let mut first = vec![0; head.table()];
-            match self.read_plain(at, &mut first) {
-                Ok(_) => Plan::blank(head, &first, keep_length)?,
-                // what its tracks are is missing too: it goes without sound
-                Err(_) => {
-                    self.read_plain(at, &mut first[..Head::LEN]).ok()?;
-                    put(&mut first, 40, 0);
-                    Plan::blank(
-                        &Head { tracks: 0, ..*head },
-                        &first[..Head::LEN],
-                        keep_length,
-                    )?
-                }
+        clip.holes = holes.iter().map(|h| (h.0 - at, h.1 - at)).collect();
+        if table && clip.holes.is_empty() {
+            return Ok(Some(clip));
+        }
+        let around = table
+            .then(|| Plan::around(head, &first, &clip.holes, keep_length))
+            .flatten();
+        let plan = match around {
+            Some(plan) => Some(plan),
+            None if settled(self.read_whole(at, &mut first[..head.table()]))?.is_some() => {
+                Plan::blank(head, &first[..head.table()], keep_length)
             }
+            // what its tracks are is missing too: it goes without sound
+            None => {
+                let first = &mut first[..Head::LEN];
+                settled(self.read_whole(at, first))?.and_then(|()| {
+                    put(first, 40, 0);
+                    Plan::blank(&Head { tracks: 0, ..*head }, first, keep_length)
+                })
+            }
+        };
+        let Some(plan) = plan else {
+            clip.left = true;
+            return Ok(Some(clip));
         };
         MADE_WHOLE.fetch_add(1, Relaxed);
         tracing::warn!(
@@ -733,22 +762,36 @@ impl<S: Source> Pack<S> {
             "gpk: a movie has holes offline: it plays dark over them, and ends at a long one"
         );
         clip.plan = Some(plan);
-        Some(clip)
+        Ok(Some(clip))
+    }
+
+    /// [`Pack::read_plain`], but quiet about ranges that are known to be missing.
+    fn read_whole(&self, at: u64, out: &mut [u8]) -> Result<(), Error> {
+        match self.missing(at, at + out.len() as u64)?.first() {
+            Some(hole) => Err(Error::Absent { offset: hole.0 }),
+            None => self.read_plain(at, out).map(|_| ()),
+        }
     }
 
     /// The clip that starts at `at`, whose first page is missing, if a read of `len` bytes there can
     /// only be a clip's first: its header may still be there, else it is an unknown one.
-    fn clip_without_its_page(&self, at: u64, len: usize, keep_length: bool) -> Option<Clip> {
+    fn clip_without_its_page(
+        &self,
+        at: u64,
+        len: usize,
+        keep_length: bool,
+    ) -> Result<Option<Clip>, Error> {
         let mut first = [0; Head::LEN];
-        let holes = self.missing(at, at + Head::LEN as u64).ok()?;
-        if holes.is_empty() && self.read_plain(at, &mut first).is_ok() {
-            return Head::of(&first).and_then(|head| self.clip(at, &head, keep_length));
+        if settled(self.read_whole(at, &mut first))?.is_some() {
+            return match Head::of(&first) {
+                Some(head) => self.clip(at, &head, keep_length),
+                None => Ok(None),
+            };
         }
         if at == 0 || len as u64 != PAGE {
-            None
-        } else {
-            self.unknown_clip(at)
+            return Ok(None);
         }
+        Ok(self.unknown_clip(at))
     }
 
     /// A clip of which nothing is known, not even its size. It plays as a second of an empty
@@ -784,11 +827,15 @@ impl<S: Source> Pack<S> {
             holes,
             listed: AtomicBool::new(false),
             plan: Some(plan),
+            left: false,
         })
     }
 
     /// The bytes of `clip` from `pos` on, as it is served.
     fn read_clip(&self, clip: &Clip, pos: u64, out: &mut [u8]) -> Result<(), Error> {
+        if clip.left {
+            return self.read_plain(clip.at + pos, out).map(|_| ());
+        }
         let mut done = 0;
         while done < out.len() {
             let pos = pos + done as u64;
