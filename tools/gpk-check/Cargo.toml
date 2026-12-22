@@ -1,0 +1,29 @@
+# The phone's pack reader (`baremetal-hle`'s `modules/gpk.rs`) on any host, Windows included, where
+# baremetal-hle itself does not build. The reader's files are the crate's own, taken with #[path];
+# see src/main.rs and README.md. Not a workspace member:
+#   cargo build --release --locked --offline --manifest-path tools/gpk-check/Cargo.toml
+#   cargo test --release --locked --offline --manifest-path tools/gpk-check/Cargo.toml
+[package]
+name = "gpk-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "gpk_check"
+path = "src/main.rs"
+
+[dependencies]
+baremetal-core = { path = "../../crates/baremetal-core" }
+baremetal-formats = { path = "../../crates/baremetal-formats" }
+bcdec_rs = "0.2.1"
+crc32fast = "1.5.6"
+miniz_oxide = "0.9.1"
+tracing = "0.1.44"
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
