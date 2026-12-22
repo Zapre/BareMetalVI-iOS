@@ -549,6 +549,11 @@ impl Clip {
     }
 }
 
+/// Whether a read that failed so fails the next time too: all but the file system's own errors.
+fn lasts(error: &Error) -> bool {
+    !matches!(error, Error::Io(_))
+}
+
 /// The clips opened so far, by where they start.
 #[derive(Default)]
 pub(super) struct Clips(Mutex<BTreeMap<u64, Arc<Clip>>>);
@@ -639,7 +644,7 @@ impl<S: Source> Pack<S> {
             if at.is_multiple_of(PAGE) {
                 let clip = match &read {
                     Ok(_) => Head::of(part).and_then(|head| self.clip(at, &head, keep_length)),
-                    Err(Error::Absent { .. }) => self.clip_without_its_page(at, n, keep_length),
+                    Err(e) if lasts(e) => self.clip_without_its_page(at, n, keep_length),
                     Err(_) => None,
                 };
                 if let Some(clip) = clip {
@@ -716,9 +721,9 @@ impl<S: Source> Pack<S> {
     /// The clip that starts at `at`, whose first page is missing, if a read of `len` bytes there can
     /// only be a clip's first: its header may still be there, else it is an unknown one.
     fn clip_without_its_page(&self, at: u64, len: usize, keep_length: bool) -> Option<Clip> {
-        if self.missing(at, at + Head::LEN as u64).ok()?.is_empty() {
-            let mut first = [0; Head::LEN];
-            self.read_plain(at, &mut first).ok()?;
+        let mut first = [0; Head::LEN];
+        let holes = self.missing(at, at + Head::LEN as u64).ok()?;
+        if holes.is_empty() && self.read_plain(at, &mut first).is_ok() {
             return Head::of(&first).and_then(|head| self.clip(at, &head, keep_length));
         }
         if at == 0 || len as u64 != PAGE {
@@ -805,11 +810,11 @@ impl<S: Source> Pack<S> {
     }
 
     /// Bytes of a clip that were there when it was opened. A range that has failed its check since
-    /// is not there any more; its pages are zero then, which the library plays over: the clip's
-    /// table is out already, so there is no better answer.
+    /// is not there any more, and one that does not decode never will be; its pages are zero then,
+    /// which the library plays over: the clip's table is out already, so there is no better answer.
     fn read_held(&self, at: u64, out: &mut [u8]) -> Result<(), Error> {
         match self.read_plain(at, out) {
-            Err(Error::Absent { .. }) => {}
+            Err(error) if lasts(&error) => {}
             other => return other.map(|_| ()),
         }
         let mut done = 0;
@@ -818,7 +823,16 @@ impl<S: Source> Pack<S> {
             let n = ((out.len() - done) as u64).min(PAGE - at % PAGE) as usize;
             match self.read_plain(at, &mut out[done..done + n]) {
                 Ok(_) => {}
-                Err(Error::Absent { .. }) => out[done..done + n].fill(0),
+                Err(error) if lasts(&error) => {
+                    // (a missing range has had its line)
+                    if !matches!(error, Error::Absent { .. }) {
+                        tracing::error!(
+                            offset = at,
+                            "gpk: a movie goes on without a page: {error}"
+                        );
+                    }
+                    out[done..done + n].fill(0);
+                }
                 Err(error) => return Err(error),
             }
             done += n;
