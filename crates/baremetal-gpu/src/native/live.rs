@@ -461,6 +461,7 @@ pub fn start_scanning(live: &std::sync::Arc<Live>) {
     }
     let weak = std::sync::Arc::downgrade(live);
     let _ = std::thread::Builder::new().name("title-memory-scan".into()).spawn(move || {
+        super::title_reads::background_thread();
         let mut said = 0u64;
         loop {
             std::thread::sleep(REST);

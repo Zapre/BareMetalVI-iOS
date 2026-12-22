@@ -13,6 +13,18 @@
 //! Everything else keeps what the system gives it. Title threads follow this only while
 //! `BAREMETAL_TITLE_QOS` is unset: a value there governs them as before. Each title thread's class
 //! is logged once with its function and priority, so a log has the title's thread table.
+//!
+//! With `path` among the switch's words ([`on_path`]) the title's threads are ranked by what the
+//! frame waits for, not by the priority the title asks. A hot phone gives the app one performance
+//! core and four efficiency cores, with some ten threads ready and waiting at any time. In the
+//! recordings of 2026-12-22 (build 2141, the open world) the ranks above put the title's 13 job
+//! workers and its audio mixer level with the submit thread, which was then ready without a core
+//! for 8 to 10% of the time and had the performance core for a third of its work (the scheduler
+//! swaps threads of one class between the two kinds of core as each uses up its time). The five
+//! recording threads and the texture helpers, which the submit thread waits for, stood below all
+//! of them. The same trip with every title thread at the default class (`BAREMETAL_TITLE_QOS=frame`)
+//! left the submit thread waiting 0.7% and on the performance core for half to three quarters of its
+//! work, at 3.3 frames a second against 1.9 (one run each), and the mixer had no dry spell (9 before).
 
 use std::sync::LazyLock;
 
@@ -22,6 +34,15 @@ pub(crate) enum Class {
     Frame,
     Work,
     Bookkeeping,
+    /// The next four only with `path` ([`on_path`]). What the submit thread or the frame waits for: right under
+    /// the submit thread.
+    Path,
+    /// The title's audio mixer, in a class of its own: it has a deadline and takes 70 to 80% of a core.
+    Audio,
+    /// The title's job workers.
+    Jobs,
+    /// The DirectStorage workers.
+    Storage,
 }
 
 impl Class {
@@ -30,6 +51,10 @@ impl Class {
             Class::Frame => "frame (user-interactive)",
             Class::Work => "work (user-initiated)",
             Class::Bookkeeping => "bookkeeping (utility)",
+            Class::Path => "path (user-interactive, under the submit thread)",
+            Class::Audio => "audio (user-initiated)",
+            Class::Jobs => "jobs (default)",
+            Class::Storage => "storage (default, low)",
         }
     }
 }
@@ -83,9 +108,40 @@ pub(crate) fn of_title_thread(function: Option<usize>, priority: i32) -> Option<
     of_priority(priority)
 }
 
-/// `BAREMETAL_THREAD_CLASSES=io`: on, and the freeze test's I/O set: the bookkeeping class kept off throttled disk
-/// I/O ([`qos_of`]), the process's disk I/O at the important tier ([`launch_io_policy`]), and pack reads past the
-/// file cache (`modules::gpk`, `F_NOCACHE`).
+/// More of the known build's thread functions, by the class `path` gives them: the five recording threads, the
+/// streaming manager (it polls: it takes the time it is given), and the job system's thread, which is a job
+/// worker at the title's priority 2, the audio mixer at 15 and a background worker at -2.
+const RECORDER: usize = 0x43C_4140;
+const STREAMING: usize = 0x259_2C40;
+const JOBS: usize = 0x221_C1F0;
+
+/// Whether `path` is among the words of `BAREMETAL_THREAD_CLASSES` (`raw`).
+pub(crate) fn path_of(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| baremetal_core::switches::has_word(v, "path"))
+}
+
+/// [`path_of`] of the switch as the process starts.
+fn path() -> bool {
+    static PATH: LazyLock<bool> =
+        LazyLock::new(|| path_of(baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref()));
+    *PATH
+}
+
+/// With `path`: the class of a title thread by its role on the frame's critical path. The title's priority
+/// decides only for the functions not known here, and then under the submit thread.
+pub(crate) fn on_path(function: Option<usize>, priority: i32) -> Option<Class> {
+    match (function, priority) {
+        (Some(RECORDER | RENDER), _) => Some(Class::Path),
+        (Some(STREAMING), _) => Some(Class::Bookkeeping),
+        (Some(JOBS), 3..) => Some(Class::Audio),
+        (Some(JOBS), 0..=2) => Some(Class::Jobs),
+        _ => of_priority(priority).map(|c| if c == Class::Frame { Class::Path } else { c }),
+    }
+}
+
+/// `io` among the words of `BAREMETAL_THREAD_CLASSES`: on, and the freeze test's I/O set: the bookkeeping class kept
+/// off throttled disk I/O ([`qos_of`]), the process's disk I/O at the important tier ([`launch_io_policy`]), and pack
+/// reads past the file cache (`modules::gpk`, `F_NOCACHE`).
 ///
 /// The world-entry freezes (launches 1797640295, 1797645070) stood with title, DirectStorage and scanner
 /// threads in uninterruptible page waits next to the GPU's submission. The utility class's disk I/O is
@@ -94,20 +150,49 @@ pub(crate) fn of_title_thread(function: Option<usize>, priority: i32) -> Option<
 /// watcher or a LOWEST title thread that faults a pool page in, or reads a pack, waits behind every other
 /// read. A thread at a higher class that needs the same busy page waits with it.
 pub(crate) fn io_of(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("io"))
+    raw.is_some_and(|v| baremetal_core::switches::has_word(v, "io"))
+}
+
+/// The system's QoS classes used here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Qos {
+    Interactive,
+    Initiated,
+    Default,
+    Utility,
 }
 
 /// The QoS class and relative priority a thread of `class` is given (`io`: [`io_of`]).
+///
+/// The system scales a relative priority (0 to -15) into the gap to the next class (XNU's `thread_policy.c`,
+/// `thread_qos_scaled_relative_priority`): -1 changes nothing in the user-interactive class, and -15 in the
+/// default class is base priority 21, not 16 as was assumed here (the recordings of 2026-12-22 show 21).
+fn level(class: Class, io: bool) -> (Qos, i32) {
+    match class {
+        Class::Frame => (Qos::Interactive, 0),
+        Class::Path => (Qos::Interactive, -2),
+        Class::Work | Class::Audio => (Qos::Initiated, 0),
+        Class::Jobs => (Qos::Default, 0),
+        // Not utility: its disk I/O is throttled, and these threads read.
+        Class::Storage => (Qos::Default, -5),
+        // The default class's disk I/O is not throttled, and the workers of that class still go first.
+        Class::Bookkeeping if io => (Qos::Default, -15),
+        Class::Bookkeeping => (Qos::Utility, 0),
+    }
+}
+
+/// [`level`] in the system's numbers.
 #[cfg(target_vendor = "apple")]
 fn qos_of(class: Class, io: bool) -> (u32, i32) {
     use baremetal_platform::thread as t;
-    match class {
-        Class::Frame => (t::QOS_CLASS_USER_INTERACTIVE, 0),
-        Class::Work => (t::QOS_CLASS_USER_INITIATED, 0),
-        // The default class's disk I/O is not throttled; at −15 its CPU priority (16) stays under utility's (20).
-        Class::Bookkeeping if io => (t::QOS_CLASS_DEFAULT, -15),
-        Class::Bookkeeping => (t::QOS_CLASS_UTILITY, 0),
-    }
+    let (qos, relative) = level(class, io);
+    let qos = match qos {
+        Qos::Interactive => t::QOS_CLASS_USER_INTERACTIVE,
+        Qos::Initiated => t::QOS_CLASS_USER_INITIATED,
+        Qos::Default => t::QOS_CLASS_DEFAULT,
+        Qos::Utility => t::QOS_CLASS_UTILITY,
+    };
+    (qos, relative)
 }
 
 /// [`io_of`] of the switch as the process starts.
@@ -164,10 +249,11 @@ pub(crate) fn bookkeeping() {
     }
 }
 
-/// For a worker of ours that frames wait for (DirectStorage): user-initiated while the classes are on.
-pub(crate) fn work() {
+/// For a DirectStorage worker, whose reads frames wait for in the end: user-initiated while the classes are on,
+/// and with `path` under the threads the frame waits for now.
+pub(crate) fn storage() {
     if on() {
-        apply(Class::Work);
+        apply(if path() { Class::Storage } else { Class::Work });
     }
 }
 
@@ -198,6 +284,12 @@ fn title_function(start: usize, param: usize) -> Option<usize> {
     None
 }
 
+thread_local! {
+    /// The function the calling title thread was started with: with `path` it keeps its role when the title
+    /// changes its priority.
+    static FUNCTION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// A title thread starts its own code (on that thread, after any suspension): its class from its
 /// function and the priority the title asked for, logged once.
 pub(crate) fn title_thread_started(start: usize, param: usize, priority: i32) {
@@ -205,7 +297,8 @@ pub(crate) fn title_thread_started(start: usize, param: usize, priority: i32) {
         return;
     }
     let function = title_function(start, param);
-    let class = of_title_thread(function, priority);
+    FUNCTION.set(function);
+    let class = if path() { on_path(function, priority) } else { of_title_thread(function, priority) };
     if let Some(class) = class {
         apply(class);
     }
@@ -224,7 +317,11 @@ pub(crate) fn title_thread_started(start: usize, param: usize, priority: i32) {
 
 /// The title set the calling thread's priority while it runs.
 pub(crate) fn title_priority_set(priority: i32) {
-    if let Some(class) = of_priority(priority).filter(|_| for_title()) {
+    if !for_title() {
+        return;
+    }
+    let class = if path() { on_path(FUNCTION.get(), priority) } else { of_priority(priority) };
+    if let Some(class) = class {
         apply(class);
     }
 }
@@ -235,6 +332,20 @@ pub(crate) fn title_priority_set(priority: i32) {
 /// of a world frame on build 1752 while the title's job workers ran at 47, and every thread that
 /// needs the lock waited for the slowest one on two performance cores.
 pub(crate) const RAISED_BY_NAME: &[&str] = &["baremetal submit", "baremetal native host"];
+
+/// With `path`, raised too, by how their names begin: the threads that read textures for the submit thread, which
+/// waits until they are done (3 to 7% of a frame of the recordings of 2026-12-22 went to them waiting for a core),
+/// and the one that sweeps the descriptor views under the lock the recording and submit threads take.
+const RAISED_ON_PATH: &[&str] = &["baremetal texture helper", "baremetal views reclaim"];
+
+/// Whether the host thread called `name` is raised to the frame class from outside.
+pub(crate) fn raised(name: &str) -> bool {
+    raised_with(name, path())
+}
+
+fn raised_with(name: &str, path: bool) -> bool {
+    RAISED_BY_NAME.contains(&name) || path && RAISED_ON_PATH.iter().any(|p| name.starts_with(p))
+}
 
 #[cfg(test)]
 mod tests {
@@ -278,6 +389,82 @@ mod tests {
     fn the_gpu_threads_the_frame_waits_on_are_raised() {
         assert!(RAISED_BY_NAME.contains(&"baremetal submit"));
         assert!(RAISED_BY_NAME.contains(&"baremetal native host"));
+        for path in [false, true] {
+            assert!(raised_with("baremetal submit", path) && !raised_with("dstorage 1", path));
+            assert_eq!(raised_with("baremetal texture helper 3", path), path);
+            assert_eq!(raised_with("baremetal views reclaim", path), path);
+        }
+    }
+
+    #[test]
+    fn io_and_path_combine() {
+        for (raw, io, path) in [
+            ("io", true, false),
+            ("path", false, true),
+            ("io,path", true, true),
+            (" PATH , io ", true, true),
+            ("paths", false, false),
+            ("1", false, false),
+        ] {
+            assert_eq!((io_of(Some(raw)), path_of(Some(raw))), (io, path), "{raw:?}");
+            assert!(on_of(Some(raw), false), "{raw:?}");
+        }
+        assert!(!path_of(None));
+    }
+
+    /// The base priority the system gives a class at a relative priority: the classes' own (46 and one more for
+    /// the app in front, 37, 31, 20) less the relative one scaled into the gap to the next class.
+    fn base(class: Class, io: bool) -> i32 {
+        let (qos, relative) = level(class, io);
+        let (top, next) = match qos {
+            Qos::Interactive => (46, 37),
+            Qos::Initiated => (37, 31),
+            Qos::Default => (31, 20),
+            Qos::Utility => (20, 4),
+        };
+        top - (((top - next) * -relative) >> 4) + i32::from(qos == Qos::Interactive)
+    }
+
+    /// `path`: the submit thread (raised to the frame class) first, then what it waits for, the mixer, the job
+    /// workers, storage and the threads nothing waits for, each strictly under the one before.
+    #[test]
+    fn path_ranks_threads_by_what_the_frame_waits_for() {
+        for io in [false, true] {
+            let ranks = [Class::Frame, Class::Path, Class::Audio, Class::Jobs, Class::Storage, Class::Bookkeeping];
+            let bases = ranks.map(|c| base(c, io));
+            assert!(bases.windows(2).all(|w| w[0] > w[1]), "{bases:?}");
+        }
+        assert_eq!(base(Class::Bookkeeping, true), 21, "as the recordings show the default class at -15");
+        assert_eq!(base(Class::Frame, true), 47, "and the submit thread");
+        // The mixer is alone in its class but for the title's few ABOVE_NORMAL threads.
+        assert_ne!(level(Class::Audio, true).0, level(Class::Jobs, true).0);
+        assert_ne!(level(Class::Audio, true).0, level(Class::Path, true).0);
+    }
+
+    /// The title's threads as a phone's log names them (function, priority), with their class before and with `path`.
+    #[test]
+    fn path_gives_the_titles_threads_their_roles() {
+        use Class::*;
+        for (function, priority, before, with_path) in [
+            (RECORDER, 0, None, Some(Path)),
+            (RENDER, 1, Some(Frame), Some(Path)),
+            (JOBS, 2, Some(Frame), Some(Jobs)),
+            (JOBS, 15, Some(Frame), Some(Audio)),
+            (JOBS, -2, Some(Bookkeeping), Some(Bookkeeping)),
+            (STREAMING, -1, None, Some(Bookkeeping)),
+            // It wakes the submit thread; its role is not known by function.
+            (0x248_1E90, 15, Some(Frame), Some(Path)),
+            (0x25A_56F0, 1, Some(Work), Some(Work)),
+            (0x257_85C0, -15, Some(Bookkeeping), Some(Bookkeeping)),
+            (0x221_8C60, 0, None, None),
+            (0x221_7090, -1, None, None),
+        ] {
+            assert_eq!(of_title_thread(Some(function), priority), before, "{function:#x} {priority}");
+            assert_eq!(on_path(Some(function), priority), with_path, "{function:#x} {priority} with path");
+        }
+        // A thread of another build has no known function: its priority decides, under the submit thread.
+        assert_eq!(on_path(None, 15), Some(Path));
+        assert_eq!(on_path(None, 0), None);
     }
 
     #[test]

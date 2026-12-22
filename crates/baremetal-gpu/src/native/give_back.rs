@@ -380,6 +380,7 @@ mod cleaner {
     }
 
     fn run(times: &FlushTimes) {
+        crate::native::title_reads::background_thread();
         let mut waiting: std::collections::VecDeque<(usize, usize)> = Default::default();
         let mut said = std::time::Instant::now();
         loop {

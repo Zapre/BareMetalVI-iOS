@@ -56,7 +56,7 @@ pub(super) fn scanner_thread() {
     // `io` (`baremetal_hle::thread_class::io_of`): the default class at -15, whose page-ins are not
     // throttled as utility's are. The scanner faults pool pages in, and it stood among the
     // threads the kernel held at the world-entry freezes (1797640295).
-    let io = raw.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("io"));
+    let io = raw.as_deref().is_some_and(|v| baremetal_core::switches::has_word(v, "io"));
     let utility = classes && !io && t::set_qos(t::QOS_CLASS_UTILITY, 0);
     let unthrottled = classes && io && t::set_qos(t::QOS_CLASS_DEFAULT, -15);
     tracing::info!(
@@ -65,6 +65,17 @@ pub(super) fn scanner_thread() {
         unthrottled,
         "texture scanner: reads pool memory by plain copies (BAREMETAL_PLAIN_READS), runs at the utility class, or the default class at -15 with io (BAREMETAL_THREAD_CLASSES)"
     );
+}
+
+/// Run by a thread of ours that nothing waits for as it starts: with `path` among the words of
+/// `BAREMETAL_THREAD_CLASSES`, the texture scanner's class; else it keeps the default class.
+pub(super) fn background_thread() {
+    use baremetal_core::switches::THREAD_CLASSES;
+    use baremetal_platform::thread as t;
+    if THREAD_CLASSES.names("path") {
+        let (qos, relative) = if THREAD_CLASSES.names("io") { (t::QOS_CLASS_DEFAULT, -15) } else { (t::QOS_CLASS_UTILITY, 0) };
+        t::set_qos(qos, relative);
+    }
 }
 
 #[cfg(test)]

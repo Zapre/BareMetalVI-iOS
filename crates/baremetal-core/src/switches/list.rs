@@ -47,8 +47,8 @@ super::switches! {
         "on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
-    THREAD_CLASSES: Enum = "on on iOS, else off", Host, Experimental, Value,
-        "Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: no I/O throttle/cache); 0 off";
+    THREAD_CLASSES: List = "on on iOS, else off", Host, Experimental, Value,
+        "Thread QoS by role; words: io (no I/O throttle or pack cache), path (first what a frame waits for, 2027-01-06); 0 off";
     THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
         "Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,

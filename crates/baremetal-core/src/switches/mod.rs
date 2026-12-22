@@ -182,6 +182,11 @@ impl Switch {
         std::env::var_os(self.name).is_some()
     }
 
+    /// Whether `word` is one of the value's comma-separated words ([`has_word`]).
+    pub fn names(&self, word: &str) -> bool {
+        self.var().is_ok_and(|v| has_word(&v, word))
+    }
+
     /// Whether the switch is on under its [`Rule`]. A [`Rule::Value`] switch is on when it is set.
     /// Reads the environment at each call until the title starts, then once more ([`freeze`]);
     /// [`switch_on!`](crate::switch_on) reads it once per call site.
@@ -236,6 +241,11 @@ fn decide(rule: Rule, raw: Option<&[u8]>) -> bool {
         Rule::OnlyOne => raw == Some(b"1"),
         Rule::Number => unreachable!("Number reads through env_flag"),
     }
+}
+
+/// Whether `word` is one of the comma-separated words of `value`, whatever its case.
+pub fn has_word(value: &str, word: &str) -> bool {
+    value.split(',').any(|w| w.trim().eq_ignore_ascii_case(word))
 }
 
 /// The switch called `name` (with or without the `BAREMETAL_` prefix).

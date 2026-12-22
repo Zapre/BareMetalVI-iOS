@@ -2005,7 +2005,7 @@ impl<S: Source> Pack<S> {
 fn uncached_asked() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        baremetal_core::switches::THREAD_CLASSES.var().is_ok_and(|v| v.trim().eq_ignore_ascii_case("io"))
+        baremetal_core::switches::THREAD_CLASSES.names("io")
     })
 }
 
