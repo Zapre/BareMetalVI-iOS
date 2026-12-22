@@ -231,13 +231,13 @@ pub type TitleView = (u64, u64, Option<u64>);
 /// [`NativeHeap::title_views`]: the entries, read as [`Entries`], and an index of them by address,
 /// so `NativeHost::follow_title_pages` finds the views over the ranges the pool table changed
 /// without walking all of them (up to ~800,000 in a world run). The mirror path writes these
-/// entries for nearly every remirror, so a write only notes the entry when its range changed
+/// entries for nearly every remirror, so a write only notes a new entry or a change of bucket
 /// (`moved`), and nothing on a remove: the index is brought up to date by the next look
 /// ([`Self::near`]), which also drops the indices it finds stale. An ordered index kept by every
 /// write cost ~35 times a bare [`Entries`] write and made each remirror slower (PR #220).
 pub struct TitleViews {
     entries: Entries<TitleView>,
-    /// Entries written with another range since the last look, indexed by it.
+    /// Entries that need placing at the next look.
     moved: Vec<usize>,
     /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
     /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
@@ -274,10 +274,18 @@ impl TitleViews {
         addr != 0 && len != 0 && len < Self::SMALL && addr < u64::MAX - 2 * Self::SMALL
     }
 
+    /// Short views are indexed by their starting MiB. All others share one list.
+    #[inline]
+    fn bucket(addr: u64, len: u64) -> Option<u64> {
+        Self::is_small(addr, len).then_some(addr >> 20)
+    }
+
     pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
         let old = self.entries.insert(index, view);
-        // A new signature over the same range (most writes) leaves the index as it is.
-        if !self.rebuild && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) {
+        // A look reads the live range even when its end crosses into the next MiB.
+        if !self.rebuild && old.is_none_or(|o| {
+            (o.0, o.1) != (view.0, view.1) && Self::bucket(o.0, o.1) != Self::bucket(view.0, view.1)
+        }) {
             self.moved.push(index);
             if self.moved.len() > self.entries.len() + Self::SLACK {
                 self.moved.clear();
@@ -292,9 +300,9 @@ impl TitleViews {
 
     /// Indexes `index` under its view's address (`small`) or with the long ones (`large`).
     fn place(&mut self, index: usize, (addr, len, _): TitleView) {
-        match Self::is_small(addr, len) {
-            true => self.small.entry(addr >> 20).or_default().push(index),
-            false => self.large.push(index),
+        match Self::bucket(addr, len) {
+            Some(mib) => self.small.entry(mib).or_default().push(index),
+            None => self.large.push(index),
         }
         self.held += 1;
     }
@@ -3397,6 +3405,43 @@ mod slot_owner_tests {
 #[cfg(test)]
 mod title_view_tests {
     use super::TitleViews;
+
+    #[test]
+    fn rewrites_in_the_same_bucket_update_the_view_without_reindexing() {
+        let (mib, page) = (TitleViews::SMALL, TitleViews::PAGE);
+        for dense in [true, false] {
+            let mut views = TitleViews::new(4, dense);
+            views.insert(0, (mib, 1, None));
+            views.insert(2, (2 * mib, 1, None));
+            let mut prior = None;
+            for (next, queued) in [
+                (Some((mib, 1, None)), true),
+                (Some((2 * mib - 1, 2, Some(1))), false),
+                (Some((2 * mib - 1, 1, Some(2))), false),
+                (Some((2 * mib, 1, None)), true),
+                (Some((2 * mib, mib, None)), true),
+                (Some((0, 0, None)), false),
+                (Some((1, 1, None)), true),
+                (None, false),
+                (Some((1, 1, None)), true),
+            ] {
+                let old = match next {
+                    Some(view) => views.insert(1, view),
+                    None => views.remove(&1),
+                };
+                assert_eq!(old, prior);
+                prior = next;
+                assert_eq!(views.get(&1).copied(), next);
+                assert_eq!(views.moved.contains(&1), queued);
+                for at in (0..3 * mib).step_by(page as usize) {
+                    let expected: Vec<_> = views.iter().filter_map(|(i, &(a, n, _))| {
+                        (a == 0 || n == 0 || n >= mib || (a < at + page && a + n > at)).then_some(i)
+                    }).collect();
+                    assert_eq!(views.near(&[(at as usize, at as usize + 1)]), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_fragmented_change_keeps_exact_page_hits_across_bucket_edges() {
