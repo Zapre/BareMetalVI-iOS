@@ -457,20 +457,29 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
 /// one the title released) is no texture view in the slot either: the mirror puts such an entry
 /// off and the slot keeps what it held, or nothing. Its word was the view's all the same (the
 /// record alone decided), so a guarded shader sampled an empty slot: what the guard is for.
+#[cfg(test)]
 pub(super) fn kind_word<T, S: std::hash::BuildHasher>(
     view: &View,
     resources: &HashMap<usize, Res<T>, S>,
     own: impl FnOnce(usize) -> Option<TexDim>,
 ) -> u32 {
+    decoded_kind_word(decode(view, resources).as_ref(), resources, own)
+}
+
+pub(super) fn decoded_kind_word<T, S: std::hash::BuildHasher>(
+    decoded: Option<&Decoded>,
+    resources: &HashMap<usize, Res<T>, S>,
+    own: impl FnOnce(usize) -> Option<TexDim>,
+) -> u32 {
     use baremetal_shader::emit::{VIEW_KIND_2D, VIEW_KIND_2D_ARRAY, VIEW_KIND_3D, VIEW_KIND_CUBE, VIEW_KIND_CUBE_ARRAY, VIEW_KIND_OTHER};
-    match decode(view, resources) {
-        Some(Decoded::Image { resource, dim, .. }) if matches!(resources.get(&resource), Some(Res::Texture(_))) => match dim {
+    match decoded {
+        Some(Decoded::Image { resource, dim, .. }) if matches!(resources.get(resource), Some(Res::Texture(_))) => match dim {
             Some(ViewDim::D2) => VIEW_KIND_2D,
             Some(ViewDim::D2Array) => VIEW_KIND_2D_ARRAY,
             Some(ViewDim::D3) => VIEW_KIND_3D,
             Some(ViewDim::Cube) => VIEW_KIND_CUBE,
             Some(ViewDim::CubeArray) => VIEW_KIND_CUBE_ARRAY,
-            None => match own(resource) {
+            None => match own(*resource) {
                 Some(TexDim::D2) => VIEW_KIND_2D,
                 Some(TexDim::D2Array) => VIEW_KIND_2D_ARRAY,
                 Some(TexDim::D3) => VIEW_KIND_3D,
@@ -483,16 +492,16 @@ pub(super) fn kind_word<T, S: std::hash::BuildHasher>(
 
 /// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
 /// UAV's W range. Other descriptors write zero.
-pub(super) fn image_word<T, S: std::hash::BuildHasher>(
+pub(super) fn image_word(
     view: &View,
-    resources: &HashMap<usize, Res<T>, S>,
+    decoded: Option<&Decoded>,
     dropped: impl FnOnce(usize) -> usize,
 ) -> u32 {
     let steps = baremetal_shader::emit::VIEW_MIN_LOD_STEPS as f32;
     match view {
-        View::Shader(..) | View::Placed(false, ..) => match decode(view, resources) {
+        View::Shader(..) | View::Placed(false, ..) => match decoded {
             Some(Decoded::Image { resource, mips: Some((first, _)), min_lod, .. }) => {
-                (host_min_lod(min_lod, first, dropped(resource)) * steps).round() as u32
+                (host_min_lod(*min_lod, *first, dropped(*resource)) * steps).round() as u32
             }
             _ => 0,
         },
@@ -612,6 +621,18 @@ fn texture_view(
         min_lod: if unordered { 0.0 } else { min_lod(d, mips.0) },
         swizzle: if unordered { ViewDesc::IDENTITY } else { swizzle(d[2]) },
     })
+}
+
+/// Classification needs validity only. For a placed texture the resource
+/// key is an output of decoding and does not participate in validation.
+/// Compute it only after checking the descriptor cache and re-reading the record.
+pub(super) fn decodable<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> bool {
+    if let View::Placed(unordered, res, d) = view
+        && res[0] > BUFFER
+    {
+        return texture_view(0, *unordered, d[..10].try_into().unwrap(), Some(res[8])).is_some();
+    }
+    decode(view, resources).is_some()
 }
 
 pub(super) fn decode<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> Option<Decoded> {

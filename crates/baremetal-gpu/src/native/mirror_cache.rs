@@ -349,7 +349,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(())
     }
 
-    pub(super) fn cache_mirror(&self, heap: &NativeHeap<B>, index: usize, stamp: &Rc<MirrorStamp>, view: &crate::descriptor::View) {
+    pub(super) fn cache_mirror(&self, heap: &NativeHeap<B>, index: usize, stamp: &Rc<MirrorStamp>, view: &crate::descriptor::View, decoded: &Decoded) {
         if !self.cache_mirrors { return; }
         self.observe_cache_record(stamp.record);
         let pending = heap.typed_pending.borrow();
@@ -367,8 +367,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
             depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
             stride: self.stride_word(Some(view)),
-            image_word: self.image_word(view),
-            kind_word: self.kind_word(view),
+            image_word: self.decoded_image_word(view, Some(decoded)),
+            kind_word: self.decoded_kind_word(Some(decoded)),
             address: self.address_words(Some(view)),
         };
         let mut cache = self.mirror_cache.borrow_mut();

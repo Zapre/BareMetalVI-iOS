@@ -3093,14 +3093,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Only decode dependencies when actually mirroring, never on an unchanged table scan.
-    fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, view: &crate::descriptor::View) -> MirrorStamp {
+    fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, view: &crate::descriptor::View, decoded: &Decoded) -> MirrorStamp {
         use crate::descriptor::View;
         let key = match view {
             View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
-            View::Placed(_, res, d) if res[0] > 1 => {
-                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-                Some(super::textures::placed_key(address, res))
-            }
+            View::Placed(..) => match decoded {
+                Decoded::Image { resource, .. } => Some(*resource),
+                _ => None,
+            },
             // A UAV counter is a second resource: descriptor::forget of either invalidates
             // the record. Address-only views and samplers have no single resource key.
             _ => None,
@@ -3881,11 +3881,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 words: Some(([a, b, c, d, 0, 0, 0, 0], buffer.stride)),
             };
         }
-        match decode(view, resources) {
-            // Its address words may be a texture's, read from the title's object: left to
-            // `mirror_quick`, outside the lock.
-            None => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
-            Some(_) => Quick::General,
+        if super::descriptors::decodable(view, resources) {
+            Quick::General
+        } else {
+            // Reading a texture's address can touch the title's object. Leave it to
+            // `mirror_quick` outside the view lock.
+            Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None }
         }
     }
 
@@ -4256,12 +4257,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             addresses.write_at(8 * index, &self.address_words(view.as_ref()));
         }
+        // A miss has a fresh view record. Share this decode across its metadata,
+        // dependency stamp, backend write and cache entry within the same resource borrow.
+        let resources = self.resources.borrow();
+        let decoded = view.as_ref().and_then(|v| decode(v, &resources));
         if heap.kind == HeapKind::Resource
             && let Some(strides) = &*heap.strides.borrow()
         {
-            self.write_strides(strides, index, view.as_ref());
+            self.write_strides(strides, index, view.as_ref(), decoded.as_ref());
         }
         let Some(view) = view else {
+            drop(resources);
             let _miss = self.miss_counter(miss, None, None, nothing);
             if nothing == Nothing::DeadView {
                 self.discard_previous_sample(heap, index, None);
@@ -4269,9 +4275,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.show_nothing_for_now(heap, index);
             return Ok(false);
         };
-        let mut stamp = self.stamp_of(record, memory, epoch, &view);
-        let resources = self.resources.borrow();
-        let decoded = decode(&view, &resources);
         let nothing = Nothing::undecoded(&view, &resources);
         // Plain buffer views are just a pool lookup and entry words. Only views that may
         // need an expensive texture-buffer promotion retain decoded backend snapshots.
@@ -4287,6 +4290,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.show_nothing_for_now(heap, index);
             return Ok(false);
         };
+        let mut stamp = self.stamp_of(record, memory, epoch, &view, &decoded);
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }
@@ -4492,14 +4496,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.follow_sampled(heap, &mut stamp, resource);
                 }
             }
-            Decoded::Sampler { desc, lod_bias } => {
-                let s = self.backend.create_sampler(&desc)?;
+            Decoded::Sampler { ref desc, lod_bias } => {
+                let s = self.backend.create_sampler(desc)?;
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
             }
         }
-        if cacheable { self.cache_mirror(heap, index, &Rc::new(stamp.clone()), &view); }
+        if cacheable { self.cache_mirror(heap, index, &Rc::new(stamp.clone()), &view, &decoded); }
         else if self.cache_mirrors && miss.reason.get() == mirror_cache::Miss::Cold {
             miss.reason.set(mirror_cache::Miss::Uncacheable);
         }
@@ -5278,24 +5282,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
     /// `HEAP_VIEWS` its image metadata ([`super::descriptors::image_word`]).
-    fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
-        let image = view.map_or(0, |v| self.image_word(v));
-        let kind = view.map_or(0, |v| self.kind_word(v));
+    fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>, decoded: Option<&Decoded>) {
+        let image = view.map_or(0, |v| self.decoded_image_word(v, decoded));
+        let kind = self.decoded_kind_word(decoded);
         Self::write_stride_words(pages, index, self.stride_word(view), image, kind);
     }
 
-    /// [`super::descriptors::kind_word`], where the heap kind guard is on (0 elsewhere: no
+    /// [`super::descriptors::decoded_kind_word`], where the heap kind guard is on (0 elsewhere: no
     /// table section holds it).
-    pub(super) fn kind_word(&self, view: &crate::descriptor::View) -> u32 {
+    fn decoded_kind_word(&self, decoded: Option<&Decoded>) -> u32 {
         if !super::shaders::heap_kind_guard() {
             return 0;
         }
         let own = |key| texture_info_of(key).and_then(|i| i.desc()).map(|d| d.dim);
-        super::descriptors::kind_word(view, &self.resources.borrow(), own)
+        super::descriptors::decoded_kind_word(decoded, &self.resources.borrow(), own)
     }
 
+    fn decoded_image_word(&self, view: &crate::descriptor::View, decoded: Option<&Decoded>) -> u32 {
+        super::descriptors::image_word(view, decoded, |key| self.dropped_count(key))
+    }
+
+    #[cfg(test)]
     fn image_word(&self, view: &crate::descriptor::View) -> u32 {
-        super::descriptors::image_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
+        self.decoded_image_word(view, self.decode_view(view).as_ref())
     }
 
     /// [`Self::write_strides`] with the dwords given: the stride, the image metadata, and the
@@ -5333,7 +5342,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.write_null_textures(heap, &pages)?;
         }
         // Read in place, a chunk of the heap per lock of the view table (#13).
-        self.each_view(heap, |index, view| self.write_strides(&pages, index, Some(view)));
+        self.each_view(heap, |index, view| {
+            let decoded = self.decode_view(view);
+            self.write_strides(&pages, index, Some(view), decoded.as_ref());
+        });
         *heap.strides.borrow_mut() = Some(pages.clone());
         Ok(pages)
     }

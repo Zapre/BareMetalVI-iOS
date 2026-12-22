@@ -1257,6 +1257,125 @@ fn placed_texture_stamps_follow_the_placement_key_and_keep_the_pool_generation()
 }
 
 #[test]
+fn placed_image_classification_agrees_with_full_decode() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let resources = h.resources.borrow();
+    for writable in [false, true] {
+        for dim in 2..=11 {
+            for (format, fallback) in [(28, 0xffff), (0, 28), (0xffff, 28), (0, 0xffff)] {
+                for count in [0, 1, u32::MAX] {
+                    let mut res = [0; 14];
+                    (res[0], res[8]) = (if dim == 8 { 4 } else { 3 }, fallback);
+                    let mut d = [0; 16];
+                    (d[0], d[1], d[10], d[11]) = (format, dim, 0x3456_0000, 0x12);
+                    if writable {
+                        (d[3], d[4]) = (1, count);
+                    } else {
+                        (d[5], d[7]) = (count, count);
+                    }
+                    let view = View::Placed(writable, res, d);
+                    let quick = NativeHost::<Recording>::classify(Ok(&view), &resources);
+                    match decode(&view, &resources) {
+                        Some(Decoded::Image { resource, .. }) => {
+                            assert_eq!(resource, super::super::textures::placed_key(0x12_3456_0000, &res));
+                            assert!(matches!(quick, Quick::General), "{view:?} -> {quick:?}");
+                        }
+                        None => assert!(matches!(quick, Quick::Nothing { kind: Nothing::Unknown, words: None }),
+                            "{view:?} -> {quick:?}"),
+                        other => panic!("placed image decoded as {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn placed_image_cache_replays_auxiliary_words_and_follows_replacement() {
+    use baremetal_shader::emit::{HEAP_VIEWS, VIEW_INTEGER, VIEW_KINDS, VIEW_KIND_2D, VIEW_MIN_LOD_STEPS};
+    use crate::descriptor::{View, record, texture_words};
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = true;
+    h.backend.capture_details.set(true);
+    let mut records = [[0u32; 8]; 16];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, records.len()).unwrap();
+    let addresses = Rc::new(Pages::new(&h.backend, records.len() * 32).unwrap());
+    let strides = Rc::new(Pages::new(&h.backend, table_bytes(true)).unwrap());
+    *heap.addresses.borrow_mut() = Some(addresses.clone());
+    *heap.strides.borrow_mut() = Some(strides.clone());
+    let check = |i: usize, view: &View, stride: u32, image: u32, kind: u32| {
+        // SAFETY: the recording backend has no GPU readers. Each slot has eight
+        // address words and a word in all three sections of the full stride table.
+        let words = unsafe { std::slice::from_raw_parts(addresses.ptr().cast::<u32>().add(i * 8), 8) };
+        assert_eq!(words, texture_words(view).unwrap(), "address slot {i}");
+        let side = [0, HEAP_VIEWS, VIEW_KINDS].map(|base| {
+            // SAFETY: the allocated table includes the kind section.
+            unsafe { strides.ptr().cast::<u32>().add(base as usize + i).read() }
+        });
+        assert_eq!(side, [stride, image, kind], "metadata slot {i}");
+    };
+    let mut res = [0; 14];
+    (res[0], res[4], res[6], res[7], res[8]) = (3, 128, 64, (5 << 16) | 1, 42);
+    let mut d = [0; 16];
+    (d[0], d[1], d[4], d[5], d[7]) = (42, 4, 1, 4, 2.5f32.to_bits());
+    (d[10], d[11]) = (0x3456_0000, 0x12);
+    let key = super::super::textures::placed_key(0x12_3456_0000, &res);
+    let srv = View::Placed(false, res, d);
+    record(start, srv.clone());
+    record(start + 32, srv.clone());
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    for (texture, skipped, replays) in [(101, 2, 1), (102, 0, 2)] {
+        let old = h.resource_version(key);
+        h.register_texture(key, &Rc::new(texture));
+        h.set_dropped_levels(key, skipped, 5 - skipped);
+        let version = h.resource_version(key);
+        assert!(version > old);
+        h.remirror_tables(&roots, None);
+        let trimmed = skipped == 2 && baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_TRIMMED_LOD);
+        let image = if trimmed { VIEW_MIN_LOD_STEPS / 2 } else { 3 * VIEW_MIN_LOD_STEPS / 2 };
+        assert_eq!(h.image_word(&srv), image);
+        let kind = if super::super::shaders::heap_kind_guard() { VIEW_KIND_2D } else { 0 };
+        for i in 0..2 {
+            let stamps = heap.mirrored.borrow();
+            let stamp = stamps.get(&i).unwrap();
+            assert_eq!(stamp.resources, Some((key, version)));
+            assert_eq!(stamp.record, record_at(start + i as u64 * 32));
+            assert_eq!(heap.shown(i), Some(key));
+            assert_eq!(heap.heap.borrow()[&i], (texture, u32::MAX));
+            check(i, &srv, VIEW_INTEGER, image, kind);
+        }
+        assert_eq!(h.backend.capture_descriptor(&heap.heap, 0), h.backend.capture_descriptor(&heap.heap, 1));
+        assert_eq!(h.backend.replays.get(), replays);
+    }
+
+    // The full writer updates metadata even for refused views. In particular
+    // a volume UAV's W range comes from its description before format validation.
+    for (i, writable) in [(2, false), (3, true)] {
+        let mut bad = d;
+        bad[0] = 0xffff;
+        if writable {
+            res[0] = 4;
+            (bad[1], bad[2], bad[3], bad[4]) = (8, 1, 2, 3);
+        }
+        let view = View::Placed(writable, res, bad);
+        assert!(h.decode_view(&view).is_none());
+        let handle = start + i as u64 * 32;
+        record(handle, view.clone());
+        NativeHost::<Recording>::write_stride_words(&strides, i, 11, 22, 33);
+        assert!(!h.mirror_record(&heap, i, record_at(handle), h.memory.generation(), h.resources_epoch.get()).unwrap());
+        assert!(!heap.mirrored.borrow().contains_key(&i));
+        assert_eq!(heap.shown(i), None);
+        let volume = writable && baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE);
+        let image = if volume { 2 | (3 << 16) } else { 0 };
+        assert_eq!(h.image_word(&view), image);
+        check(i, &view, 0, image, 0);
+    }
+    std::hint::black_box(records);
+}
+
+#[test]
 fn a_buffer_resource_version_follows_its_address_and_forgetting_it() {
     let h = NativeHost::new(Recording::default());
     let mut bytes = vec![0u32; 16384];
