@@ -15,20 +15,41 @@ use access::*;
 /// The buffer ranges dispatch `d` reaches through its heap, each where it lies in a pool's memory
 /// when a pool's buffer holds it ([`super::alias_ranges`]): two buffers over the same pages must
 /// meet here, or a write through one and a read through the other get no barrier.
-fn legacy_accesses(metal: &Metal, d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
+fn legacy_accesses(
+    d: &Dispatch<'_, Metal>,
+    out: &mut Vec<Access>,
+    pools: Option<&alias_ranges::Backing>,
+    cache: Option<&mut PairLookups<'_>>,
+) -> bool {
     let Some(heap) = d.heaps.resource else { return true };
-    let pools = metal.compute_pool_ranges.backing();
-    let mut visit = collector(out, pools.as_deref());
     if heap.guest.has_active() {
         return heap.guest.for_each_effective_range(
             heap.buf(),
             heap.count,
             d.heap_access.ranges,
-            visit,
+            collector(out, pools),
         );
     }
+    let ranges = d.heap_access.ranges;
+    if let Some(memo) = cache
+        && memo.active()
+        && ranges.iter().any(|r| r.pool_pairs && r.end.min(heap.count).saturating_sub(r.start) >= 16)
+    {
+        collect_ranges(ranges, heap, memo.collect(out));
+    } else {
+        collect_ranges(ranges, heap, collector(out, pools));
+    }
+    true
+}
+
+#[inline]
+fn collect_ranges(
+    ranges: &[crate::backend::HeapRange],
+    heap: &super::Heap,
+    mut visit: impl FnMut(u64, u64, bool, bool),
+) {
     let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
+    for range in ranges {
         for index in range.start..range.end.min(heap.count) {
             // SAFETY: the slot is in the live heap and the title excludes writes during submission.
             let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
@@ -38,7 +59,6 @@ fn legacy_accesses(metal: &Metal, d: &Dispatch<'_, Metal>, out: &mut Vec<Access>
             }
         }
     }
-    true
 }
 
 #[derive(Default)]
@@ -131,6 +151,10 @@ pub(super) fn plan<'d, 'r>(
     let mut next = Vec::new();
     let mut synthetic = Vec::new();
     let mut previous_unknown = false;
+    // Keep this borrow across the read-only scan only. A new plan observes a
+    // fresh map, including intervening pool releases and remaps.
+    let backing = if buffer_barriers { metal.compute_pool_ranges.backing() } else { None };
+    let mut lookups = backing.as_deref().filter(|_| dispatches.len() >= 3).map(PairLookups::new);
     for d in dispatches {
         carry = carry.max(d.barrier_before);
         if d.indirect.is_none() && d.groups.contains(&0) {
@@ -141,7 +165,7 @@ pub(super) fn plan<'d, 'r>(
         let mut barrier = recorded.is_set() || previous_unknown;
         if buffer_barriers {
             next.clear();
-            let resolved = legacy_accesses(metal, d, &mut next);
+            let resolved = legacy_accesses(d, &mut next, backing.as_deref(), lookups.as_mut());
             unknown = !resolved;
             if unknown {
                 barrier = true;
@@ -176,6 +200,8 @@ pub(super) fn plan<'d, 'r>(
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
         active.push((d, before));
     }
+    drop(lookups);
+    drop(backing);
     let dropped = plan_waves(mode, &mut active, &synthetic, trace, |wave, d| {
         wave.add(metal, d)
     });

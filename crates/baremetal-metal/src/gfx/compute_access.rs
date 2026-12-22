@@ -87,6 +87,63 @@ pub(super) fn conflict_flags(prior: &[Access], next: &[Access]) -> u16 {
     flags
 }
 
+/// A compute plan often visits the same pool pairs on consecutive dispatches.
+/// The backing map is immutably borrowed for this plan. Neither its results nor
+/// heap contents are retained into a later plan. Always read both descriptors
+/// again and key by the full range, never by the slot or the heap alone.
+pub(super) struct PairLookups<'a> {
+    pools: &'a alias_ranges::Backing,
+    // (GPU start, GPU end, compared start). Translation preserves the length.
+    slots: Vec<(u64, u64, u64)>,
+    miss_run: usize,
+}
+
+impl<'a> PairLookups<'a> {
+    pub(super) fn new(pools: &'a alias_ranges::Backing) -> Self {
+        Self { pools, slots: Vec::new(), miss_run: 0 }
+    }
+
+    // Stop indexing a changing list after 64 consecutive failed comparisons.
+    // First visits to new positions are not comparisons.
+    pub(super) fn active(&self) -> bool {
+        self.miss_run < 64
+    }
+
+    fn resolve(&mut self, slot: usize, start: u64, end: u64) -> (u64, u64) {
+        if end <= start || slot >= 16_384 {
+            return alias_ranges::compared(self.pools, start, end);
+        }
+        if let Some(&(s, e, base)) = self.slots.get(slot)
+            && (s, e) == (start, end)
+        {
+            // backing_of already checked the addition, or this is the original interval.
+            self.miss_run = 0;
+            return (base, base + (end - start));
+        }
+        let result = alias_ranges::compared(self.pools, start, end);
+        let entry = (start, end, result.0);
+        if slot == self.slots.len() {
+            self.slots.push(entry);
+        } else if let Some(old) = self.slots.get_mut(slot) {
+            self.miss_run += 1;
+            *old = entry;
+        }
+        result
+    }
+
+    pub(super) fn collect<'b>(&'b mut self, out: &'b mut Vec<Access>) -> impl FnMut(u64, u64, bool, bool) + 'b {
+        let mut position = 0;
+        collect_using(out, move |start, end, pair| {
+            if !pair {
+                return alias_ranges::compared(self.pools, start, end);
+            }
+            let slot = position;
+            position += 1;
+            self.resolve(slot, start, end)
+        })
+    }
+}
+
 /// NativeHost::write_pairs writes two consecutive descriptors over the same bytes.
 /// Read both, including any guest resolution, but pay for one alias lookup and
 /// one span when they agree. Duplicates affect neither the existence of a
@@ -95,6 +152,16 @@ pub(super) fn conflict_flags(prior: &[Access], next: &[Access]) -> u16 {
 pub(super) fn collector(
     out: &mut Vec<Access>,
     pools: Option<&alias_ranges::Backing>,
+) -> impl FnMut(u64, u64, bool, bool) {
+    collect_using(out, move |start, end, _| match pools {
+        Some(b) => alias_ranges::compared(b, start, end),
+        None => (start, end),
+    })
+}
+
+fn collect_using(
+    out: &mut Vec<Access>,
+    mut compare: impl FnMut(u64, u64, bool) -> (u64, u64),
 ) -> impl FnMut(u64, u64, bool, bool) {
     let mut previous = None;
     move |start, end, writes, pool_pairs| {
@@ -108,10 +175,7 @@ pub(super) fn collector(
             return;
         }
         previous = Some(raw);
-        let (start, end) = match pools {
-            Some(b) => alias_ranges::compared(b, start, end),
-            None => (start, end),
-        };
+        let (start, end) = compare(start, end, pool_pairs);
         out.push(Access { start, end, ..raw });
     }
 }
@@ -262,6 +326,61 @@ mod tests {
                 };
                 out.push(Access { start, end, ..a });
             }
+        }
+    }
+
+    #[test]
+    fn fresh_pairs_do_not_disable_reuse_but_churn_does() {
+        let backing = Backing::new();
+        let mut cache = PairLookups::new(&backing);
+        for i in 0..128 {
+            cache.resolve(i, 1, 8);
+        }
+        assert!(cache.active());
+        for i in 0..63 {
+            cache.resolve(i, 2, 8);
+        }
+        cache.resolve(63, 1, 8);
+        assert!(cache.active());
+        for i in 64..128 {
+            cache.resolve(i, 3, 8);
+        }
+        assert!(!cache.active());
+    }
+
+    #[test]
+    fn repeated_pool_lookups_match_every_dispatch_and_reset_between_plans() {
+        let mut pools = Backing::from([
+            (8, (256, 1_000)),
+            (400, (512, 1_000)),
+            (768, (1024, u64::MAX - 3)),
+        ]);
+        for mapped in [Some(1000), Some(2000), None] {
+            match mapped {
+                Some(base) => { pools.insert(8, (256, base)); }
+                None => { pools.remove(&8); }
+            }
+            let mut cache = PairLookups::new(&pools);
+            let mut expected = vec![];
+            let mut actual = vec![];
+            for i in 0..128 {
+                let first = span(8, 32 + i / 8, i % 2 == 0, true);
+                let mut raw = vec![
+                    first, first, span(400, 428, false, false),
+                    span(400, 428, true, true), span(768, 801, true, true),
+                    span(500, 500, false, true), span(u64::MAX-2, u64::MAX, true, true),
+                ];
+                if i % 7 == 0 { raw.reverse(); }
+                if i % 5 == 0 { raw.truncate(2); }
+                collect::<true>(&mut expected, Some(&pools), &raw);
+                actual.clear();
+                {
+                    let mut push = cache.collect(&mut actual);
+                    for a in raw { push(a.start, a.end, a.writes, a.pool_pairs); }
+                }
+                assert_eq!(actual, expected);
+            }
+            assert_eq!(cache.resolve(16_384, 8, 10), alias_ranges::compared(&pools, 8, 10));
         }
     }
 
