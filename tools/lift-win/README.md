@@ -218,6 +218,23 @@ every path must reach `dmb ish` before a load, a store, a call, a return or an i
 compiler's own reloads from the native stack frame and GOT loads may come first). It also counts the atomics
 by mnemonic and the exclusive loads and stores (none: no load-linked loop).
 
+## A finished lift with cheaper accesses and today's header: `tighten.py` and `rebuild.py`
+
+`rt.h` and `rt_vec.h` can change without a new lift: the helper names the units use stay the same. `rebuild.py` compiles
+the units of a finished lift with the header of this checkout and packs a dist folder; `tighten.py` first writes a copy
+of the units whose accesses use the cheaper forms of `rt.h` (docs/recompiler.md, "Access forms").
+
+```
+python tools\lift-win\tighten.py <lift>\<stem> <lift input>\<stem>.exe <tight> [--replace <variant units>]
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units <lift>\<stem> --units <variant units> --units <tight>
+```
+
+The folders after `--units` are layers: the lift's own folder gives `table.c` and `rt_unit.c`, a later folder replaces
+units of the same name. A second run in the same work folder compiles only what changed, so a unit with a title patch
+costs a minute, not the whole build. `--drop=-DRT_TSO_ALL` gives the build without ordered stack accesses. Both tools
+print counts; `tighten.py --self-test` checks its rules on small texts, and it never writes a unit whose replacements
+cannot be undone to the input.
+
 ## An entry probe in a few lifted functions: `probe.py`
 
 `probe.py` makes a dist folder in which a few lifted functions log their guest registers, and memory reached from
