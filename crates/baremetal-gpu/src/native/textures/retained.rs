@@ -29,6 +29,18 @@ thread_local! {
     static TEST_RETAINED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Reads limited to the kept levels, or not, for this thread until the guard goes.
+#[cfg(test)]
+pub(super) fn force(enabled: bool) -> impl Drop {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_RETAINED.set(self.0);
+        }
+    }
+    Guard(TEST_RETAINED.replace(Some(enabled)))
+}
+
 fn enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = TEST_RETAINED.get() {
@@ -42,7 +54,12 @@ impl<B: ResourceBackend> Tracked<B> {
     /// Changing the number of dropped levels replaces the texture, advances
     /// its serial, clears its hashes and unregisters its old scanner entry.
     pub(super) fn sync_size(&self) -> usize {
-        if self.dropped == 0
+        self.sync_size_at(self.dropped)
+    }
+
+    /// [`Self::sync_size`] of a copy made without its top `dropped` levels.
+    pub(super) fn sync_size_at(&self, dropped: usize) -> usize {
+        if dropped == 0
             || !enabled()
             || self.gpu_written
             || self.barrier_owned
@@ -55,7 +72,7 @@ impl<B: ResourceBackend> Tracked<B> {
         if write_watch::mode() != write_watch::Mode::Off {
             return self.info.size;
         }
-        prefix(&self.info, self.dropped).unwrap_or(self.info.size)
+        prefix(&self.info, dropped).unwrap_or(self.info.size)
     }
 }
 

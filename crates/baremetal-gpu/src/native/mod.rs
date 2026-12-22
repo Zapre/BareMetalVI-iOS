@@ -147,7 +147,7 @@ mod timer_wake;
 #[cfg(target_vendor = "apple")]
 mod title_reads;
 #[cfg(target_vendor = "apple")] // textures.rs only builds the write watch on macOS
-pub use textures::{note_texture_copy, note_texture_write};
+pub use textures::{note_texture_copy, note_texture_write, texture_marks_on};
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_vendor = "apple")]

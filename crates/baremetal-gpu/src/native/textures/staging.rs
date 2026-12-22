@@ -15,6 +15,9 @@ impl Job {
     /// faults in new pages) and detiles it unless it is what the host texture holds. `None` when
     /// the allocator refused the room to read or detile it: nothing was read ([`refused`]).
     pub(super) fn read(&self, tiled: &mut Vec<u8>) -> Option<Ready> {
+        if let Some(own) = &self.own {
+            return self.read_own(own, tiled);
+        }
         // Room first: a refused allocation here ended a phone run with 0.56 GB still under the
         // app's memory limit (11 MiB, launch 1797520401).
         let short = self.read_size != self.size;
@@ -110,12 +113,14 @@ impl Job {
             comparison,
             #[cfg(target_vendor = "apple")]
             row_base,
+            own: None,
             key: self.key,
             serial: self.serial,
             bytes: self.read_size,
             hash,
             probe,
             unreadable,
+            filled: self.filled(unreadable, self.skip),
             blank,
             levels,
             parts: parts.map(|(_, _, now)| (self.skip, now)),
@@ -125,12 +130,12 @@ impl Job {
 }
 
 /// Whether `tiled` holds `size` bytes or was given room for them; the allocator may refuse.
-fn room_in(tiled: &mut Vec<u8>, size: usize) -> bool {
+pub(super) fn room_in(tiled: &mut Vec<u8>, size: usize) -> bool {
     size <= tiled.len() || tiled.try_reserve_exact(size - tiled.len()).is_ok()
 }
 
 /// Whether the allocator gives `bytes` of room now (given back at once).
-fn room(bytes: usize) -> bool {
+pub(super) fn room(bytes: usize) -> bool {
     let mut probe = Vec::<u8>::new();
     let given = probe.try_reserve_exact(bytes).is_ok();
     // Kept from the optimiser, which may remove an allocation nothing uses.

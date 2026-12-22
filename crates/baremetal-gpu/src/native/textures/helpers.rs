@@ -422,6 +422,7 @@ mod tests {
                     uploaded_mips: 0,
                     partial: false,
                     skip: 0,
+                    own: None,
                 })
                 .collect();
             let summary = |p: Prepared| -> Vec<_> {

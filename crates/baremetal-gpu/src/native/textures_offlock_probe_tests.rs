@@ -42,6 +42,7 @@ fn tracked(memory: &[u8], key: usize) -> Tracked<Recording> {
         unchanged_whole: 0,
         skipped: 0,
         partial: false,
+        filled: Default::default(),
         blank: false,
         #[cfg(target_vendor = "apple")]
         target_views: Vec::new(),

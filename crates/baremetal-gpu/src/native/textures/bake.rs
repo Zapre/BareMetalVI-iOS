@@ -169,7 +169,7 @@ fn ensure_memo_mode() -> Option<bool> {
 const HELD_ONCE_KEEP: u64 = 64;
 /// Submissions an entry's memo is trusted for: well inside [`super::HEAP_READ_KEEP`], which the
 /// full pass's stamp lasts for, so the entry's texture is not given up meanwhile.
-const MEMO_KEEP: u64 = 16;
+pub(super) const MEMO_KEEP: u64 = 16;
 
 /// What the last full pass over one heap entry left, for `BAREMETAL_ENSURE_MEMO`: the title's
 /// record, the texture it showed with the version it was mirrored at (`None`: it names no
@@ -3020,8 +3020,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let owner = self.owner_of(key);
             let owner = self.sharing_object(owner).unwrap_or(owner);
             let stamp = self.sync_serial.saturating_add(1);
-            self.named_firsts += u64::from(self.heap_read.insert(owner, stamp).is_none());
+            let last = self.heap_read.insert(owner, stamp);
+            self.named_firsts += u64::from(last.is_none());
             self.heap_read.insert(key, stamp);
+            self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
             // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
             self.restore_shrunk(owner);
             let serial = self.budget.serial.saturating_add(1);
@@ -3238,8 +3240,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let owner = self.owner_of(key);
                 let owner = self.sharing_object(owner).unwrap_or(owner);
                 let stamp = self.sync_serial.saturating_add(1);
-                self.heap_read.insert(owner, stamp);
+                let last = self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
+                self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
                 // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
                 self.restore_shrunk(owner);
                 let serial = self.budget.serial.saturating_add(1);
@@ -3375,8 +3378,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let owner = self.owner_of(key);
                 let owner = self.sharing_object(owner).unwrap_or(owner);
                 let stamp = self.sync_serial.saturating_add(1);
-                self.heap_read.insert(owner, stamp);
+                let last = self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
+                self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
                 // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
                 self.restore_shrunk(owner);
                 let serial = self.budget.serial.saturating_add(1);

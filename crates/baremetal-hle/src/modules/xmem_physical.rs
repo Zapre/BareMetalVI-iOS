@@ -861,12 +861,34 @@ fn shown_at(pages: &[usize]) -> Vec<usize> {
 /// view showing them (DirectStorage's page destinations).
 fn report_written(shown: &[usize]) {
     for &page in shown {
-        #[cfg(test)]
-        tests::REPORTED.with(|r| r.borrow_mut().push(page));
-        #[cfg(target_vendor = "apple")]
-        baremetal_gpu::native::note_texture_write(page, PAGE);
-        #[cfg(not(target_vendor = "apple"))]
-        let _ = page;
+        report(page, PAGE);
+    }
+}
+
+fn report(at: usize, len: usize) {
+    #[cfg(test)]
+    tests::REPORTED.with(|r| r.borrow_mut().push(at));
+    #[cfg(target_vendor = "apple")]
+    baremetal_gpu::native::note_texture_write(at, len);
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = (at, len);
+}
+
+/// Reports title bytes `[at, at + len)` that a finished file or storage read wrote. With
+/// `BAREMETAL_TEXTURE_MARKS`, which knows textures by their address, at every other address that
+/// shows them too: the title may read a page in through one view and sample it through another.
+#[cfg(any(target_vendor = "apple", test))]
+pub fn report_bytes(at: usize, len: usize) {
+    report(at, len);
+    #[cfg(target_vendor = "apple")]
+    if !baremetal_gpu::native::texture_marks_on() {
+        return;
+    }
+    let mut others = Vec::new();
+    aliases(at, len, &mut others);
+    for (page, other) in others {
+        let (from, to) = (at.max(page), (at + len).min(page + PAGE));
+        report(other + (from - page), to - from);
     }
 }
 
@@ -2919,6 +2941,30 @@ mod tests {
         assert_eq!(REPORTED.with(|r| r.borrow().clone()), [b as usize]);
         assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
         assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+    }
+
+    /// The title reads a file in through one view of a page and samples a texture through another:
+    /// the bytes written are reported at both addresses.
+    #[test]
+    fn written_bytes_are_reported_at_every_view_of_their_page() {
+        let pages = allocate(2);
+        let (a, b) = (reserve(2), reserve(1));
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 1, &pages[1]), b);
+        let (from, other) = (a as usize, b as usize);
+        for (at, len, seen) in [
+            (from, 64, vec![from]),
+            (from + PAGE - 16, 48, vec![from + PAGE - 16, other]),
+            (from + PAGE + 100, 8, vec![from + PAGE + 100, other + 100]),
+            (other + 100, 8, vec![other + 100, from + PAGE + 100]),
+        ] {
+            REPORTED.with(|r| r.borrow_mut().clear());
+            report_bytes(at, len);
+            assert_eq!(REPORTED.with(|r| r.borrow().clone()), seen);
+        }
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]
