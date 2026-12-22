@@ -62,6 +62,7 @@ fn job(info: &TextureInfo, skip: usize, bytes: usize) -> Job {
         uploaded_mips: 0,
         partial: false,
         skip,
+        own: None,
     }
 }
 
@@ -202,6 +203,8 @@ fn async_blank_probe_cannot_swallow_the_first_upload_after_an_upgrade() {
     pools.pool_created(&pool);
     pools.mapped(va, tail, &pool, 0);
     let mut t = Title::new(Recording::default(), pools.clone());
+    // What is replaced at once here is replaced at the upload with it (`incoming_tests.rs`).
+    t.incoming.fill_first = false;
     t.texture_created(KEY, info.clone());
     assert!(t.realize(KEY));
     t.textures.get_mut(&KEY).unwrap().last_named_epoch = 1;
@@ -496,6 +499,8 @@ fn streaming_hole(drop_all: bool) {
     assert!(small < visible && visible < info.size);
     pools.mapped(va, small, &pool, 0);
     let mut t = Title::new(Recording::default(), pools.clone());
+    // What is replaced at once here is replaced at the upload with it (`incoming_tests.rs`).
+    t.incoming.fill_first = false;
     t.texture_created(KEY, info.clone());
     assert!(t.realize(KEY));
     t.textures.get_mut(&KEY).unwrap().last_named_epoch = 1;

@@ -255,6 +255,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// Texture `key` made again without its top `levels` levels. The bytes it frees (0: not made).
     fn shrink_by(&mut self, key: usize, levels: usize) -> u64 {
+        if self.fills_first(key) {
+            return self.wish_smaller(key, levels);
+        }
         let Some(t) = self.textures.get(&key) else { return 0 };
         let floor = t.info.dropped_levels();
         let Some(desc) = t.info.host_desc_without(levels) else { return 0 };
@@ -271,9 +274,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// a submission's tables named it, or the budget has room. Filled from title memory before the
     /// submission's work runs (it is `unloaded` again). Nothing for a texture that is not shrunk.
     pub(in crate::native) fn restore_shrunk(&mut self, key: usize) {
-        if !self.shrunk.remove(&key) {
+        if !self.shrunk.contains(&key) {
             return;
         }
+        if self.fills_first(key) {
+            self.wish_whole(key);
+            return;
+        }
+        self.shrunk.remove(&key);
         let pools = self.host.memory();
         let Some(t) = self.textures.get(&key) else { return };
         let (floor, info) = (t.info.dropped_levels(), t.info.clone());
@@ -346,19 +354,24 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return;
         }
         let limit = self.budget_limit();
-        // A texture waiting for CPU ownership must not monopolize a slot on every check.
+        // A texture waiting for CPU ownership, or for its pages, must not monopolize a slot on
+        // every check.
         let keys: Vec<usize> = self.shrunk.iter().copied()
             .filter(|k| self.textures.get(k).is_none_or(|t| !t.kept_from_memory()))
+            .filter(|&k| !self.fills_first(k) || self.may_wish(k))
             .take(RESTORE_PER_CHECK).collect();
+        // Restores that count once they are filled (`incoming.rs`).
+        let mut coming = 0;
         for key in keys {
             let Some(t) = self.textures.get(&key) else {
                 self.shrunk.remove(&key);
                 continue;
             };
             let whole = t.info.host_desc_without(t.info.dropped_levels()).map_or(0, |d| super::host_texture_bytes(&d));
-            if limit != 0 && self.budget_counted() + whole > limit / 4 * 3 {
+            if limit != 0 && self.budget_counted() + coming + whole > limit / 4 * 3 {
                 break;
             }
+            coming += if self.fills_first(key) { whole } else { 0 };
             self.restore_shrunk(key);
         }
     }

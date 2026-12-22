@@ -37,6 +37,12 @@ pub(in crate::native) struct Recording {
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
     uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    /// When set, what a GPU reading heap entries at any moment could tell is kept (`steps`).
+    pub(in crate::native) keep_steps: Cell<bool>,
+    /// Texture uploads and entries written, in order.
+    pub(in crate::native) steps: RefCell<Vec<Step>>,
+    /// Texels uploaded, by host texture, level and slice.
+    pub(in crate::native) texels: RefCell<HashMap<(usize, usize, usize), Vec<u8>>>,
     /// The buffer (its address) each entry names, by heap and index (`entries_naming`).
     named: RefCell<HashMap<(usize, usize), usize>>,
     /// What reached the GPU, in order: submissions with passes, and presents (`take_shown`).
@@ -56,6 +62,14 @@ pub(in crate::native) struct Recording {
     /// Every command buffer committed (not refused), in order: its passes and the values it
     /// signals at its end.
     pub(in crate::native) buffers: RefCell<Vec<(usize, Vec<u64>)>>,
+}
+/// One step of host textures becoming what heap entries show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum Step {
+    /// A level of this host texture was uploaded.
+    Filled(usize),
+    /// A heap entry was written to show this host texture.
+    Entry(usize),
 }
 /// One thing the recording backend was handed that the owner can see the result of.
 #[derive(Clone, Debug, PartialEq)]
@@ -301,6 +315,9 @@ impl ResourceBackend for Recording {
             let (source, view) = self.views.borrow()[(*t & !(1usize << 63)) - 1];
             (source, Some(view))
         } else { (*t, None) };
+        if self.keep_steps.get() {
+            self.steps.borrow_mut().push(Step::Entry(source));
+        }
         h.borrow_mut().insert(i, (source, u32::MAX));
         self.replace_slot_buf(h, i, None);
         self.detail(h, i, EntryDetail::Image(view, lod.to_bits()));
@@ -356,9 +373,17 @@ impl ResourceBackend for Recording {
     }
     fn upload_texture(&self, t: &usize, mip: usize, slice: usize, texels: &[u8], _: usize, _: usize) {
         self.uploads.borrow_mut().push((*t, mip, slice, texels.iter().all(|&b| b == 0)));
+        if self.keep_steps.get() {
+            self.steps.borrow_mut().push(Step::Filled(*t));
+            self.texels.borrow_mut().insert((*t, mip, slice), texels.to_vec());
+        }
     }
-    fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {
-        unreachable!()
+    fn read_texture(&self, t: &usize, mip: usize, slice: usize, out: &mut [u8], _: usize, _: usize) {
+        assert!(self.keep_steps.get(), "texels are kept only with `keep_steps`");
+        match self.texels.borrow().get(&(*t, mip, slice)) {
+            Some(texels) => out.copy_from_slice(texels),
+            None => out.fill(0),
+        }
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<SamplerDesc, String> {
         Ok(*desc)

@@ -1,0 +1,353 @@
+//! What heap entries show while a texture is made again (`textures/incoming.rs`): the GPU reads
+//! them at any moment, so a texture shown before it is filled is seen empty. Each fault is shown
+//! with the switch off and gone with it on.
+
+use super::*;
+use crate::native::host::mirror_tests::{Recording, Step};
+use crate::native::list::NativeHeap;
+use crate::native::memory::{PoolInfo, PoolObserver};
+use baremetal_backend::resources::HeapKind;
+use baremetal_formats::texture::{Desc, Swizzle};
+
+const KEY: usize = 0x51f40;
+const PAGE: usize = 1 << 16;
+
+/// Title memory in one pool at its own address, and a 1024 x 1024 BC7 texture of 11 levels in it that entry 0 of a
+/// heap shows.
+struct Scene {
+    t: Title<Recording>,
+    pools: Arc<PoolTable>,
+    pool: PoolInfo,
+    memory: Vec<u8>,
+    info: TextureInfo,
+    heap: Rc<NativeHeap<Recording>>,
+    _record: Box<[u32; 8]>,
+    _retained: Box<dyn std::any::Any>,
+}
+
+impl Scene {
+    /// `mapped`: bytes of the texture mapped from its start; its levels hold `0x33`.
+    fn new(fill_first: bool, mapped: Option<usize>) -> Self {
+        // The same bytes are read whatever the environment asks of the reads.
+        let retained = Box::new(retained::force(false));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 1024,
+            height: 1024,
+            depth: 1,
+            mips: 11,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let memory = vec![0x33u8; layout.size as usize];
+        let info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 98,
+            width: 1024,
+            height: 1024,
+            depth_or_layers: 1,
+            flags: 0,
+            memory: memory.as_ptr(),
+            size: layout.size as usize,
+            layout,
+        };
+        let pool = PoolInfo { id: 1, base: memory.as_ptr() as usize, len: memory.len(), memory_entry: None };
+        let pools = Arc::new(PoolTable::default());
+        pools.pool_created(&pool);
+        pools.mapped(pool.base, mapped.unwrap_or(info.size), &pool, 0);
+        let mut t = Title::new(Recording::default(), pools.clone());
+        t.incoming.fill_first = fill_first;
+        t.host.backend.keep_steps.set(true);
+        t.texture_created(KEY, info.clone());
+        assert!(t.realize(KEY));
+        // What `BAREMETAL_TEXTURE_TOPS_WHEN_NAMED` waits for.
+        t.textures.get_mut(&KEY).unwrap().last_named_epoch = 1;
+        let record = Box::new([0u32; 8]);
+        let start = record.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+        crate::descriptor::create_srv(std::ptr::null_mut(), KEY as _, std::ptr::null(), start);
+        assert!(t.host.mirror(start).unwrap());
+        let mut scene = Self { t, pools, pool, memory, info, heap, _record: record, _retained: retained };
+        scene.t.sync_dirty();
+        assert_eq!(scene.t.uploads_of(KEY), 1, "filled once");
+        scene
+    }
+
+    fn floor(&self) -> usize {
+        self.info.dropped_levels()
+    }
+
+    fn dropped(&self) -> usize {
+        self.t.textures[&KEY].dropped
+    }
+
+    fn map(&self, from: usize, to: usize) {
+        self.pools.mapped(self.pool.base + from, to - from, &self.pool, from);
+    }
+
+    /// The title unmaps these bytes: a read of them gives zeros from now on.
+    fn unmap(&mut self, from: usize, to: usize) {
+        self.pools.unmapped(self.pool.base + from, to - from);
+        self.memory[from..to].fill(0);
+    }
+
+    /// The host texture entry 0 shows.
+    fn shown(&self) -> usize {
+        let (texture, kind) = self.heap.heap.borrow()[&0];
+        assert_eq!(kind, u32::MAX, "entry 0 shows no texture");
+        texture
+    }
+
+    /// The first texel byte of title level `mip` in what entry 0 shows; 0 where nothing was uploaded.
+    fn texel(&self, mip: usize) -> u8 {
+        let texels = self.t.host.backend.texels.borrow();
+        let mip = mip.checked_sub(self.dropped()).expect("a level the host texture has");
+        texels.get(&(self.shown(), mip, 0)).map_or(0, |t| t[0])
+    }
+
+    /// The host textures an entry was written to show before any level of them was filled, and
+    /// those a level was uploaded into while an entry showed them, from step `since` on.
+    fn seen_empty(&self, since: usize) -> (Vec<usize>, Vec<usize>) {
+        let steps = self.t.host.backend.steps.borrow();
+        let (mut empty, mut rewritten) = (Vec::new(), Vec::new());
+        for (i, &step) in steps.iter().enumerate().skip(since) {
+            match step {
+                Step::Entry(t) if !steps[..i].contains(&Step::Filled(t)) => empty.push(t),
+                Step::Filled(t) if steps[..i].contains(&Step::Entry(t)) => rewritten.push(t),
+                _ => {}
+            }
+        }
+        rewritten.dedup();
+        (empty, rewritten)
+    }
+
+    fn step(&self) -> usize {
+        self.t.host.backend.steps.borrow().len()
+    }
+
+    /// Syncs until a refused wish may be asked again.
+    fn wait(&mut self) {
+        for _ in 0..FIRST_WAIT {
+            self.t.sync_dirty();
+        }
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        self.t.texture_released(KEY);
+        crate::descriptor::forget(KEY);
+    }
+}
+
+/// The budget shrinks a texture, and it is named again: twice a new host texture. Off, both were
+/// shown before they were filled, so the work the GPU was running sampled an empty texture.
+#[test]
+fn a_texture_made_again_is_shown_once_it_is_filled() {
+    for on in [false, true] {
+        let mut s = Scene::new(on, None);
+        let (first, since) = (s.shown(), s.step());
+        assert!(s.t.shrink(KEY) > 0);
+        assert!(s.t.shrunk.contains(&KEY), "small on purpose from now on");
+        if on {
+            assert_eq!((s.shown(), s.dropped()), (first, s.floor()), "the old copy until the small one is filled");
+        }
+        s.t.sync_dirty();
+        assert_eq!((s.dropped(), s.texel(2)), (2, 0x33));
+        let (empty, rewritten) = s.seen_empty(since);
+        assert_eq!(empty.len(), usize::from(!on), "shown empty when shrunk");
+        assert_eq!(rewritten.len(), usize::from(!on));
+
+        let (small, since) = (s.shown(), s.step());
+        s.t.restore_shrunk(KEY);
+        if on {
+            assert_eq!(s.shown(), small, "the small copy until the whole one is filled");
+        }
+        s.t.sync_dirty();
+        assert_eq!((s.dropped(), s.texel(s.floor())), (s.floor(), 0x33));
+        assert!(!s.t.shrunk.contains(&KEY) && !s.t.trimmed.contains(&KEY));
+        assert_eq!(s.seen_empty(since).0.len(), usize::from(!on), "shown empty when made whole");
+        assert!(s.t.incoming.wishes.is_empty() && s.t.unloaded.is_empty());
+        assert_eq!(s.t.budget.live, s.t.textures[&KEY].host_bytes, "the budget counts what is shown");
+        // Nothing is read again: hashes, samples and the scanner's baseline are of what it holds.
+        let uploads = s.t.host.backend.take_texture_uploads().len();
+        s.t.sync_textures();
+        assert_eq!(s.t.host.backend.take_texture_uploads().len(), 0, "{uploads} before");
+    }
+}
+
+/// A shrunk texture is named again after the title unmapped its pages. Off, it was made whole
+/// from zeros: black until the scanner found its next contents. On, it stays small and right, and
+/// becomes whole once memory holds it.
+#[test]
+fn a_shrunk_texture_whose_pages_are_gone_keeps_its_picture() {
+    for on in [false, true] {
+        let mut s = Scene::new(on, None);
+        s.t.shrink(KEY);
+        s.t.sync_dirty();
+        let small = s.shown();
+        s.unmap(0, s.info.size);
+        s.t.restore_shrunk(KEY);
+        s.t.sync_dirty();
+        if !on {
+            assert_eq!((0..11).skip(s.dropped()).map(|m| s.texel(m)).max(), Some(0), "all levels black");
+            continue;
+        }
+        assert_eq!((s.shown(), s.texel(2)), (small, 0x33), "the picture it had");
+        assert!(s.t.shrunk.contains(&KEY), "asked for again later");
+        // Its coarse levels are mapped again, and then all, with other contents.
+        s.memory.fill(0x44);
+        let coarse = kept_end(&s.info.layout, 1);
+        s.map(0, coarse);
+        s.wait();
+        s.t.restore_shrunk(KEY);
+        s.t.sync_dirty();
+        assert_eq!((s.dropped(), s.texel(1)), (1, 0x44), "the levels that are there");
+        s.map(coarse, s.info.size);
+        s.wait();
+        assert_eq!((s.dropped(), s.texel(s.floor())), (s.floor(), 0x44), "whole again");
+        assert!(!s.t.shrunk.contains(&KEY) && !s.t.trimmed.contains(&KEY));
+    }
+}
+
+/// The budget shrinks a texture whose pages are gone, or hold zeros by now. Off, the small copy
+/// was filled with them. On, it is made from the levels the copy has: the memory is freed and
+/// the picture stays.
+#[test]
+fn a_texture_is_shrunk_from_its_copy_when_its_memory_holds_it_no_more() {
+    for on in [false, true] {
+        for gone in [true, false] {
+            let mut s = Scene::new(on, None);
+            let whole = s.t.textures[&KEY].host_bytes;
+            if gone {
+                s.unmap(0, s.info.size);
+            } else {
+                s.memory.fill(0);
+            }
+            s.t.shrink(KEY);
+            s.t.sync_dirty();
+            assert_eq!(s.dropped(), 2);
+            assert!(s.t.budget.live * 2 < whole, "freed");
+            assert_eq!(s.texel(2), if on { 0x33 } else { 0 }, "its largest level left");
+            assert_eq!(s.texel(10), if on { 0x33 } else { 0 }, "its smallest");
+        }
+    }
+}
+
+/// Part of a texture is unmapped after it was filled, and something asks for it to be read again
+/// (the scanner saw the hole). Off, the hole was uploaded over its texels as zeros. On, it keeps
+/// its picture until its pages are back, and takes what they hold then.
+#[test]
+fn a_hole_in_memory_is_not_uploaded_over_a_texture() {
+    for on in [false, true] {
+        let mut s = Scene::new(on, None);
+        let floor = s.floor();
+        // The coarse half of its finest level kept, and nothing of the coarser ones.
+        let from = kept_end(&s.info.layout, floor + 1);
+        s.unmap(0, from + PAGE);
+        watch(|w| w.dirty.insert(KEY));
+        s.t.sync_dirty();
+        let coarser = s.texel(floor + 1);
+        assert_eq!(coarser, if on { 0x33 } else { 0 }, "a level that was unmapped");
+        if !on {
+            continue;
+        }
+        // Read once, not at every sync.
+        assert!(watch(|w| w.seen.get(&KEY).copied()).is_some());
+        assert!(s.t.sync_jobs().is_empty());
+        s.memory.fill(0x44);
+        s.map(0, from + PAGE);
+        watch(|w| w.dirty.insert(KEY));
+        s.t.sync_dirty();
+        assert_eq!((s.texel(floor), s.texel(10)), (0x44, 0x44));
+    }
+}
+
+/// The title maps a texture's finer level before it has read the level in. Off, the texture was
+/// made again with that level black. On, it gets the level when it holds texels.
+#[test]
+fn a_level_that_is_mapped_but_still_zero_is_not_shown() {
+    for on in [false, true] {
+        let floor = Scene::new(on, None).floor();
+        let coarse = kept_end(&Scene::new(on, None).info.layout, floor + 1);
+        let mut s = Scene::new(on, Some(coarse));
+        assert_eq!(s.dropped(), floor + 1, "without the level that is not mapped");
+        let had = s.shown();
+        s.memory[coarse..].fill(0);
+        s.map(coarse, s.info.size);
+        s.t.sync_dirty();
+        if !on {
+            assert_eq!((s.dropped(), s.texel(floor)), (floor, 0), "its finest level is black");
+            continue;
+        }
+        assert_eq!((s.shown(), s.dropped()), (had, floor + 1));
+        assert!(s.t.trimmed.contains(&KEY));
+        // Not read again at every sync, but looked at again without a new mapping.
+        s.t.upgrade_trimmed_textures();
+        assert!(s.t.sync_jobs().is_empty());
+        s.memory[coarse..].fill(0x33);
+        s.wait();
+        assert_eq!((s.dropped(), s.texel(floor)), (floor, 0x33));
+        assert!(!s.t.trimmed.contains(&KEY));
+    }
+}
+
+/// The coarse levels a texture shows change while its finer ones are mapped and still empty. The
+/// read that looked for the finer ones brings the coarse ones up to date.
+#[test]
+fn a_refused_wish_does_not_lose_a_change() {
+    let floor = Scene::new(true, None).floor();
+    let coarse = kept_end(&Scene::new(true, None).info.layout, floor + 1);
+    let mut s = Scene::new(true, Some(coarse));
+    let had = s.shown();
+    s.memory[..coarse].fill(0x44);
+    s.memory[coarse..].fill(0);
+    s.map(coarse, s.info.size);
+    watch(|w| w.dirty.insert(KEY));
+    s.t.sync_dirty();
+    assert_eq!((s.shown(), s.dropped(), s.texel(floor + 1)), (had, floor + 1, 0x44));
+}
+
+/// A texture the GPU wrote, released or given all its levels while its new copy was read is left
+/// alone, and a restore while the small copy is not there yet calls the shrink off.
+#[test]
+fn a_wish_ends_with_the_copy_it_was_made_for() {
+    let mut s = Scene::new(true, None);
+    let first = s.shown();
+    s.t.shrink(KEY);
+    assert_eq!(s.t.incoming.why(KEY), Some(Why::Shrunk));
+    let jobs = s.t.dirty_jobs();
+    assert_eq!(jobs.len(), 1);
+    s.t.restore_shrunk(KEY);
+    assert!(s.t.incoming.wishes.is_empty() && !s.t.shrunk.contains(&KEY));
+    s.t.sync(jobs);
+    assert_eq!((s.shown(), s.dropped()), (first, s.floor()), "called off");
+
+    s.t.shrink(KEY);
+    let jobs = s.t.dirty_jobs();
+    s.t.textures.get_mut(&KEY).unwrap().gpu_written = true;
+    s.t.sync(jobs);
+    assert_eq!(s.shown(), first, "the GPU's from now on");
+    assert!(s.t.incoming.wishes.is_empty() && !s.t.shrunk.contains(&KEY));
+    s.t.textures.get_mut(&KEY).unwrap().gpu_written = false;
+
+    s.t.shrink(KEY);
+    let jobs = s.t.dirty_jobs();
+    s.t.texture_released(KEY);
+    s.t.sync(jobs);
+    assert!(s.t.incoming.wishes.is_empty() && s.t.textures.is_empty());
+}
+
+/// A texture never filled has nothing to keep showing: made again at once, as without the switch.
+#[test]
+fn an_empty_copy_is_replaced_at_once() {
+    let mut s = Scene::new(true, None);
+    s.t.textures.get_mut(&KEY).unwrap().uploads = 0;
+    let first = s.shown();
+    s.t.shrink(KEY);
+    assert!(s.t.incoming.wishes.is_empty() && s.t.unloaded.contains(&KEY));
+    assert_ne!(s.shown(), first);
+}
