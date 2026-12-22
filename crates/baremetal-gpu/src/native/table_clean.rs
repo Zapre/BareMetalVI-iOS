@@ -77,21 +77,25 @@ impl CleanTables {
             gaps.push((first, end));
             return gaps;
         };
-        let mut from = first;
-        // The range starting at or before `first` may reach into the table; then those after it.
-        let before = clean.ranges.range(..=first).next_back().map(|(&a, &b)| (a, b));
-        for (a, b) in before.into_iter().chain(clean.ranges.range(first + 1..end).map(|(&a, &b)| (a, b))) {
-            if from >= end {
+        // Disjoint merged ranges have strictly increasing ends. Walk back from
+        // one upper bound, then restore the order in which mirrors must run.
+        let mut until = end;
+        for (&a, &b) in clean.ranges.range(..end).rev() {
+            if b <= first {
                 break;
             }
-            if a > from {
-                gaps.push((from, a.min(end)));
+            if b < until {
+                gaps.push((b, until));
             }
-            from = from.max(b);
+            until = a;
+            if until <= first {
+                break;
+            }
         }
-        if from < end {
-            gaps.push((from, end));
+        if first < until {
+            gaps.push((first, until));
         }
+        gaps.reverse();
         gaps
     }
 
@@ -111,21 +115,20 @@ impl CleanTables {
             clean.written = None;
             clean.dependencies = Some(dependencies);
         }
-        let (mut a, mut b) = (first, end);
-        // Merge every range that overlaps or touches [a, b).
-        let touching: Vec<usize> = clean
-            .ranges
-            .range(..=b)
-            .rev()
-            .take_while(|&(_, &e)| e >= a)
-            .map(|(&s, _)| s)
-            .collect();
-        for s in touching {
-            let e = clean.ranges.remove(&s).expect("listed");
-            a = a.min(s);
-            b = b.max(e);
+        // Extend the left neighbour in place. Only absorbed ranges to
+        // its right need removing. No temporary list of touching keys.
+        let mut merged_end = end;
+        while let Some((&a, b)) = clean.ranges.range_mut(..=end).next_back()
+            && *b >= first
+        {
+            if a <= first {
+                *b = (*b).max(merged_end);
+                return;
+            }
+            merged_end = merged_end.max(*b);
+            clean.ranges.remove(&a);
         }
-        clean.ranges.insert(a, b);
+        clean.ranges.insert(first, merged_end);
     }
 
     pub fn written(
@@ -278,5 +281,24 @@ mod tests {
         let h = std::ptr::dangling::<()>();
         clean.mark((1, h, 0, 16), deps);
         assert!(!clean.contains((1, h, 0, 16), deps));
+    }
+
+    #[test]
+    fn gaps_stay_ascending_across_bridges_and_suffixes() {
+        let clean = CleanTables::default();
+        let _scope = clean.begin(true);
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let id = std::ptr::dangling::<()>();
+        let t = |a, b| (7, id, a, b);
+        for (a, b) in [(20, 27), (40, 50), (2, 7), (12, 14), (29, 31)] {
+            clean.mark(t(a, b), deps);
+        }
+        assert_eq!(clean.gaps(t(3, 41), deps), [(7, 12), (14, 20), (27, 29), (31, 40)]);
+        clean.mark(t(7, 29), deps);
+        assert_eq!(clean.gaps(t(0, 60), deps), [(0, 2), (31, 40), (50, 60)]);
+        clean.mark(t(30, 40), deps);
+        clean.invalidate(7, 11, 41);
+        assert_eq!(clean.gaps(t(8, 53), deps), [(11, 41), (50, 53)]);
+        assert_eq!(clean.gaps(t(7, 45), Dependencies { memory: 2, ..deps }), [(7, 45)]);
     }
 }
