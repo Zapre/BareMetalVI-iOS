@@ -23,6 +23,19 @@
 //! steps by just that longest step; the time the title keeps for its next frame is a second answer, which is
 //! always the true one.
 //!
+//! Two of the clocks have no 1/15 s (the rule's other branch is `s = passed * scale`) and keep real time in
+//! frames of any length: +0xA943788, which the title times its waits by, and +0x74FA558. An earlier time would
+//! make them slow, and no two least steps can cut the other clocks at the true time: the rule gives a least
+//! step only to a frame shorter than it. So what the earlier time leaves out is put into the part of a
+//! millisecond each of the two carries over to its next step (+0x18 of a clock), which the rule adds in the
+//! same frame: their time is never behind. The length of their step (+0xc, +0x10, +0x14) is put right at the
+//! next time the same thread asks for the time, which the title's loop does (+0x1474e47) before anything it
+//! calls by name reads that length.
+//!
+//! The longest step to ask for is 100 ms. A smoothing of the title's (+0x10301f6) goes 18 times the step of
+//! the way to its goal, without a limit: from 1/9 s on it lands as far behind the goal as it was before it, or
+//! further, and never comes to rest. The title's physics takes the step whole, too (+0xac6a20).
+//!
 //! # The rounds of the sound
 //!
 //! The title's sound thread (+0x25a56f0) works out all its sounds again and again: where each is heard, how
@@ -30,6 +43,11 @@
 //! 66 rounds a second, on every worker the sound has, while the world they follow moves with the frames.
 //! Here the rounds start that many milliseconds apart instead. A round takes the time that passed from the
 //! mixer's own count of samples, whatever it is; the mixer runs by itself and keeps playing.
+//!
+//! The title rests with its lock of the sounds held (+0x764B698). Whoever lets sounds go (+0x89a310,
+//! +0x89a4d0) says so in a byte, takes that lock, and then asks every 5 ms whether one more round has ended.
+//! So the longer rest is taken in short pieces, and it ends when that byte is set or that asking was heard: they
+//! wait for rounds as far apart as the title's own.
 //!
 //! Both answers know who asks by the address the call returns to, so the two imports of the executable are
 //! the host's functions with the lifted registers at hand. Another build of the title is left alone.
@@ -56,8 +74,24 @@ const LEAST0: usize = 0x684_7660;
 const LEAST1: usize = 0x684_9844;
 /// The title's own longest step (+0x6159ec0).
 const OWN_LONGEST: f32 = 1.0 / 15.0;
-/// The longest step there is an answer for: a frame of a second is no frame rate but a stop.
-const MOST_STEP_MS: u32 = 1000;
+/// The longest step there is an answer for. The title's smoothing of 18 a second (its constant at +0x615d84c)
+/// leaves 1 - 18 * step of the way to its goal after a frame, which must stay within -1 and 1: 111 ms.
+const MOST_STEP_MS: u32 = 100;
+
+/// The two clocks whose step has no limit: of real time, and of the world's.
+const REAL_CLOCK: usize = 0xA94_3788;
+const WORLD_CLOCK: usize = 0x74F_A558;
+/// In a clock: its last step in seconds, in whole milliseconds, and one over it; and the part of a millisecond
+/// that its count of milliseconds has not had yet.
+const STEP: usize = 0xc;
+const STEP_MS: usize = 0x10;
+const STEPS_A_SECOND: usize = 0x14;
+const CARRIED: usize = 0x18;
+/// The places the frame's second and third reading of the time return to. The second is the time the title
+/// keeps; the third comes just before the step of `WORLD_CLOCK`, and only when the world is not paused.
+const KEPT_READ: usize = 0x222_66DE;
+const WORLD_READ: usize = 0x222_6769;
+const WORLD_READ_CALL: [u8; 6] = [0xff, 0x15, 0xe7, 0xcd, 0x56, 0x04];
 
 /// The place the sound thread's rest returns to, after its `call` of the title's `Sleep`.
 const ROUND_REST: usize = 0x25A_595C;
@@ -65,10 +99,17 @@ const ROUND_REST_CALL: [u8; 5] = [0xe8, 0x44, 0x93, 0x38, 0xfe];
 /// How far apart the title starts its rounds of sound.
 const OWN_ROUND_MS: u32 = 15;
 /// The longest a round may take: beyond it a new sound is heard late.
-const MOST_ROUND_MS: u32 = 200;
+const MOST_ROUND_MS: u32 = 100;
+/// The byte that says somebody wants the lock the sound thread rests with.
+const ROUND_WANTED: usize = 0xAA3_1C1A;
+/// Where the rests of those who wait for one more round return to, after their calls of the same `Sleep`.
+const ROUND_WAITS: [usize; 2] = [0x89_A3C7, 0x89_A58B];
+const ROUND_WAIT_CALLS: [[u8; 5]; 2] = [[0xe8, 0xd9, 0x48, 0x09, 0x00], [0xe8, 0x15, 0x47, 0x09, 0x00]];
+/// The pieces a longer rest is taken in, in milliseconds.
+const REST_PIECE_MS: u32 = 10;
 
 /// The least image these offsets fit in.
-const IMAGE_LEAST: usize = PER_COUNT + 4;
+const IMAGE_LEAST: usize = ROUND_WANTED + 1;
 
 /// What is asked for now, in milliseconds; 0 for the title's own.
 static LONGEST_MS: AtomicU32 = AtomicU32::new(0);
@@ -101,11 +142,16 @@ enum Step {
     Long { now: u64, least0: f32, least1: f32 },
 }
 
+/// The seconds from count `last` to `now`, as the title works them out: the counts as a signed number, in
+/// single precision.
+fn passed(now: u64, last: u64, per_count: f32) -> f32 {
+    now.wrapping_sub(last) as i64 as f32 * per_count
+}
+
 /// The step of a frame that began at count `now`, `last` being the title's last: over 1/15 s and up to
 /// `longest` seconds it is the time that passed, and beyond `longest`.
 fn step(now: u64, last: u64, per_count: f32, scale: f32, longest: f32) -> Step {
-    // As the title works it out: the counts as a signed number, in single precision.
-    let passed = |now: u64| now.wrapping_sub(last) as i64 as f32 * per_count;
+    let passed = |now: u64| passed(now, last, per_count);
     // Nothing to go by: the first frame, or numbers that are none.
     if last == 0 || !(per_count > 0.0) || !scale.is_finite() || scale < 0.0 {
         return Step::Own;
@@ -143,11 +189,43 @@ impl Leasts {
     }
 }
 
-/// How long the sound thread rests: `own` milliseconds as the title asks, or as long as it takes for its
-/// next round to start `round` after its last one did, `spent` ago.
-fn rest(own: u32, round: u32, spent: std::time::Duration) -> std::time::Duration {
-    let own = std::time::Duration::from_millis(u64::from(own));
-    std::time::Duration::from_millis(u64::from(round)).saturating_sub(spent).max(own)
+/// A frame whose steps are cut to the longest one, until the two clocks of real time have what it left out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cut {
+    /// What passed since the last frame, and what the title was told, in seconds.
+    real: f32,
+    told: f32,
+    scale: f32,
+    /// Whether the clock of the world steps in this frame: not while it is paused.
+    world: bool,
+}
+
+impl Cut {
+    /// The milliseconds a clock of `scale` misses.
+    fn missing_ms(&self, scale: f32) -> f32 {
+        (self.real - self.told) * scale * 1000.0
+    }
+}
+
+/// The rest of the sound thread: the `own` milliseconds the title asks for, and then until its next round is
+/// due, `round` after its last one began, which `spent` tells the time since. Ends early when somebody waits
+/// for the round (`wanted`).
+fn rest(
+    own: u32,
+    round: u32,
+    spent: impl Fn() -> std::time::Duration,
+    wanted: impl Fn() -> bool,
+    mut sleep: impl FnMut(u32),
+) {
+    sleep(own);
+    // Each piece is a millisecond at least, so there are no more of them than that.
+    for _ in 0..round {
+        let left = std::time::Duration::from_millis(u64::from(round)).saturating_sub(spent()).as_millis() as u32;
+        if left == 0 || wanted() {
+            return;
+        }
+        sleep(left.min(REST_PIECE_MS));
+    }
 }
 
 /// Whether the image of `len` bytes at `base` has the code these offsets are of.
@@ -160,27 +238,81 @@ unsafe fn known_code(base: usize, len: usize) -> bool {
     len >= IMAGE_LEAST
         && is(FRAME_READ - FRAME_READ_CALL.len(), &FRAME_READ_CALL)
         && is(RULE, &RULE_BYTES)
+        && is(WORLD_READ - WORLD_READ_CALL.len(), &WORLD_READ_CALL)
         && is(ROUND_REST - ROUND_REST_CALL.len(), &ROUND_REST_CALL)
+        && ROUND_WAITS.iter().zip(&ROUND_WAIT_CALLS).all(|(at, call)| is(at - call.len(), call))
 }
 
-/// The answer to the frame's reading of the time, with the title's least steps set for it.
+/// A word of the title's data.
+///
+/// # Safety
+/// `at` is an aligned word inside the mapped image at `base`, which lives as long as the process (or the test).
+unsafe fn word(base: usize, at: usize) -> &'static AtomicU32 {
+    // SAFETY: the caller's; the title reads and writes these with single instructions.
+    unsafe { AtomicU32::from_ptr((base + at) as *mut u32) }
+}
+
+/// Puts `ms` more into what the clock at `clock` carries over to the step it is about to take.
+///
+/// # Safety
+/// As for [`word`], on the thread that steps the clock.
+unsafe fn carry(base: usize, clock: usize, ms: f32) {
+    // SAFETY: the caller's.
+    let carried = unsafe { word(base, clock + CARRIED) };
+    carried.store((f32::from_bits(carried.load(Ordering::Relaxed)) + ms).to_bits(), Ordering::Relaxed);
+}
+
+/// The third reading of the time in a frame that was cut: `WORLD_CLOCK` steps next.
+///
+/// # Safety
+/// As for [`frame_read`].
+unsafe fn world_read(base: usize, cut: &mut Cut) {
+    cut.world = true;
+    // SAFETY: the caller's.
+    unsafe { carry(base, WORLD_CLOCK, cut.missing_ms(cut.scale)) };
+}
+
+/// After the steps of a frame that was cut: the two clocks of real time tell the step they really took. One
+/// that did not step, or was stepped again since, is left alone.
+///
+/// # Safety
+/// As for [`frame_read`], once the title has stepped its clocks.
+unsafe fn settle(base: usize, cut: &Cut) {
+    for (clock, scale, stepped) in [(REAL_CLOCK, 1.0, true), (WORLD_CLOCK, cut.scale, cut.world)] {
+        // SAFETY: the caller's.
+        let put = |at: usize, to: u32| unsafe { word(base, clock + at) }.store(to, Ordering::Relaxed);
+        // SAFETY: as above.
+        let there = unsafe { word(base, clock + STEP) }.load(Ordering::Relaxed);
+        if !stepped || there != (cut.told * scale).to_bits() {
+            continue;
+        }
+        // As the rule writes them (+0x22260e1).
+        let step = cut.real * scale;
+        put(STEP, step.to_bits());
+        put(STEP_MS, (step * 1000.0) as i32 as u32);
+        put(STEPS_A_SECOND, (1.0 / step).to_bits());
+    }
+}
+
+/// The answer to the frame's first reading of the time, with the title's least steps set for it; and, if it is
+/// an earlier time than the true one, the cut that is still to be made good.
 ///
 /// # Safety
 /// `base` is the mapped image of the known build, and the caller is its main thread in the frame's reading.
-unsafe fn frame_read(base: usize, now: u64, longest_ms: u32, leasts: &mut Leasts) -> u64 {
-    // SAFETY: words of the image's data, aligned, that the title reads and writes with single instructions.
-    let word = |at: usize| unsafe { AtomicU32::from_ptr((base + at) as *mut u32) };
+unsafe fn frame_read(base: usize, now: u64, longest_ms: u32, leasts: &mut Leasts) -> (u64, Option<Cut>) {
+    // SAFETY: words of the image's data, aligned.
+    let word = |at: usize| unsafe { word(base, at) };
     let float = |at: usize| f32::from_bits(word(at).load(Ordering::Relaxed));
     let there = [LEAST0, LEAST1].map(|at| word(at).load(Ordering::Relaxed));
     let own = leasts.own(there);
+    // SAFETY: as above.
+    let last = unsafe { ((base + LAST) as *const u64).read_volatile() };
     let step = if longest_ms == 0 {
         Step::Own
     } else {
-        // SAFETY: as above.
-        let last = unsafe { ((base + LAST) as *const u64).read_volatile() };
         step(now, last, float(PER_COUNT), float(SCALE), longest_ms as f32 / 1000.0)
     };
-    let (now, want) = match step {
+    let (told, want) = match step {
         Step::Own => (now, own),
         Step::Long { now, least0, least1 } => {
             // Without the byte the rule is `least0` alone, before the scale.
@@ -197,7 +329,14 @@ unsafe fn frame_read(base: usize, now: u64, longest_ms: u32, leasts: &mut Leasts
             word(at).store(want, Ordering::Relaxed);
         }
     }
-    now
+    let passed = |now: u64| passed(now, last, float(PER_COUNT));
+    let cut = (told != now).then(|| Cut { real: passed(now), told: passed(told), scale: float(SCALE), world: false });
+    if let Some(cut) = &cut {
+        // This clock steps in every frame, the other only after the third reading.
+        // SAFETY: the caller's.
+        unsafe { carry(base, REAL_CLOCK, cut.missing_ms(1.0)) };
+    }
+    (told, cut)
 }
 
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
@@ -205,15 +344,20 @@ mod imports {
     use super::*;
     use baremetal_rt::Cpu;
     use baremetal_rt::reg::{RAX, RCX, RSP};
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
     use std::sync::{Mutex, PoisonError};
     use std::time::Instant;
 
-    /// The image, and the two places in it (0 while nothing is watched).
+    /// The image, and the place of the frame's first reading in it (0 while nothing is watched).
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static FRAME: AtomicU64 = AtomicU64::new(0);
-    static ROUND: AtomicU64 = AtomicU64::new(0);
     static LEASTS: Mutex<Leasts> = Mutex::new(Leasts { own: [0; 2], written: None });
+    /// The registers of the thread whose frame was cut (its `Cpu`, one a thread), until that frame's clocks are
+    /// right; 0 otherwise, and always without a longest step. The cut itself.
+    static CUTTING: AtomicUsize = AtomicUsize::new(0);
+    static CUT: Mutex<Option<Cut>> = Mutex::new(None);
+    /// Whether somebody waits for one more round of the sound.
+    static WAITED_FOR: AtomicBool = AtomicBool::new(false);
     /// When the sound thread's last rest ended.
     static RESTED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -228,18 +372,45 @@ mod imports {
 
     /// The executable's `QueryPerformanceCounter`.
     unsafe extern "C" fn counter(cpu: *mut Cpu) {
+        let thread = cpu as usize;
         // SAFETY: the Cpu of the call, handed to us by the runtime.
         let cpu = unsafe { &mut *cpu };
         let mut now = baremetal_gpu::clock::counter();
         // SAFETY: the Cpu of this call.
-        if unsafe { caller(cpu) } == FRAME.load(Ordering::Relaxed) {
+        let caller = unsafe { caller(cpu) };
+        if caller == FRAME.load(Ordering::Relaxed) {
             let mut leasts = LEASTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let cut;
             // SAFETY: the frame's reading, in the image of the known build (checked before the import was ours).
-            now = unsafe { frame_read(BASE.load(Ordering::Relaxed), now, LONGEST_MS.load(Ordering::Relaxed), &mut leasts) };
+            (now, cut) =
+                unsafe { frame_read(BASE.load(Ordering::Relaxed), now, LONGEST_MS.load(Ordering::Relaxed), &mut leasts) };
+            CUTTING.store(if cut.is_some() { thread } else { 0 }, Ordering::Relaxed);
+            *CUT.lock().unwrap_or_else(PoisonError::into_inner) = cut;
+        } else if CUTTING.load(Ordering::Relaxed) == thread {
+            cut_read(caller);
         }
         // SAFETY: the title passes a valid pointer.
         unsafe { (cpu.r[RCX] as *mut u64).write_unaligned(now) };
         cpu.r[RAX] = 1;
+    }
+
+    /// A reading of the time by the thread whose frame was cut, after the frame's first.
+    #[cold]
+    fn cut_read(caller: u64) {
+        let base = BASE.load(Ordering::Relaxed);
+        let mut held = CUT.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(cut) = held.as_mut() else { return };
+        match (caller as usize).wrapping_sub(base) {
+            KEPT_READ => {}
+            // SAFETY: the known build, on the thread that steps the clocks, just before it does.
+            WORLD_READ => unsafe { world_read(base, cut) },
+            _ => {
+                // SAFETY: as above; the thread has left the function that steps them, which has no other reading.
+                unsafe { settle(base, cut) };
+                *held = None;
+                CUTTING.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The executable's `Sleep`.
@@ -248,14 +419,28 @@ mod imports {
         let cpu = unsafe { &*cpu };
         let ms = cpu.r[RCX] as u32;
         let round = ROUND_MS.load(Ordering::Relaxed);
+        if round == 0 {
+            return crate::host_posix::Sleep(ms);
+        }
+        let base = BASE.load(Ordering::Relaxed);
         // SAFETY: the Cpu of this call.
-        if round == 0 || unsafe { caller(cpu) } != ROUND.load(Ordering::Relaxed) {
+        let caller = (unsafe { caller(cpu) } as usize).wrapping_sub(base);
+        if caller != ROUND_REST {
+            if ROUND_WAITS.contains(&caller) {
+                WAITED_FOR.store(true, Ordering::Relaxed);
+            }
             return crate::host_posix::Sleep(ms);
         }
         let mut rested = RESTED.lock().unwrap_or_else(PoisonError::into_inner);
-        let spent = rested.map_or(std::time::Duration::ZERO, |last| last.elapsed());
-        let rest = rest(ms, round, spent);
-        crate::host_posix::Sleep(rest.as_millis().min(u128::from(MOST_ROUND_MS)) as u32);
+        let began = rested.unwrap_or_else(Instant::now);
+        let wanted = || {
+            // SAFETY: a byte of the title's data, in the image of the known build.
+            let lock = unsafe { ((base + ROUND_WANTED) as *const u8).read_volatile() } != 0;
+            WAITED_FOR.swap(false, Ordering::Relaxed) || lock
+        };
+        rest(ms, round, || began.elapsed(), wanted, |ms| {
+            crate::host_posix::Sleep(ms);
+        });
         *rested = Some(Instant::now());
     }
 
@@ -279,7 +464,6 @@ mod imports {
         }
         BASE.store(base, Ordering::Relaxed);
         FRAME.store((base + FRAME_READ) as u64, Ordering::Relaxed);
-        ROUND.store((base + ROUND_REST) as u64, Ordering::Relaxed);
         let mut ours = Vec::new();
         for (name, function) in [("QueryPerformanceCounter", counter as unsafe extern "C" fn(*mut Cpu)), ("Sleep", sleep)] {
             let Some(rva) = super::slot(&image.info().imports, name) else {
@@ -351,7 +535,7 @@ mod tests {
 
     impl Title {
         fn new() -> Title {
-            let mut title = Title { image: vec![0; IMAGE_LEAST / 8 + 1], leasts: Leasts::default() };
+            let mut title = Title { image: vec![0; IMAGE_USED / 8 + 1], leasts: Leasts::default() };
             title.put(LEAST0, 0x39ae_c33e_u32);
             title.put(LEAST1, (1.0f32 / 30.0).to_bits());
             title.put(PER_COUNT, NS.to_bits());
@@ -359,7 +543,11 @@ mod tests {
             title.bytes(TWO_LEASTS, &[1]);
             title.bytes(FRAME_READ - 2, &FRAME_READ_CALL);
             title.bytes(RULE, &RULE_BYTES);
+            title.bytes(WORLD_READ - 6, &WORLD_READ_CALL);
             title.bytes(ROUND_REST - 5, &ROUND_REST_CALL);
+            for (at, call) in ROUND_WAITS.iter().zip(&ROUND_WAIT_CALLS) {
+                title.bytes(at - 5, call);
+            }
             title
         }
         fn base(&self) -> usize {
@@ -376,20 +564,64 @@ mod tests {
             // SAFETY: inside the buffer.
             f32::from_bits(unsafe { ((self.base() + at) as *const u32).read_volatile() })
         }
-        /// One frame of the title that began `passed` after the last: the steps of a clock of the world's
-        /// scale and of one that has none.
+        fn word(&self, at: usize) -> u32 {
+            self.float(at).to_bits()
+        }
+        /// The title's step of the clock at `clock` (+0x2226040); `limited` is its `r9b`.
+        fn step(&mut self, clock: usize, passed: f32, scale: f32, limited: bool) -> f32 {
+            // SAFETY: inside the buffer.
+            let two = unsafe { ((self.base() + TWO_LEASTS) as *const u8).read_volatile() } != 0;
+            let step = if limited {
+                rule(passed, scale, two, self.float(LEAST0), self.float(LEAST1))
+            } else {
+                scale * passed
+            };
+            let ms = self.float(clock + CARRIED).mul_add(0.001, step) * 1000.0;
+            self.put(clock + CARRIED, (ms - ms.trunc()).to_bits());
+            self.put(clock + STEP, step.to_bits());
+            self.put(clock + STEP_MS, (step * 1000.0) as i32 as u32);
+            self.put(clock + STEPS_A_SECOND, (1.0 / step).to_bits());
+            let [count, frames] = [0, 4].map(|at| self.word(clock + at));
+            self.put(clock + 8, count);
+            self.put(clock, count.wrapping_add(ms as i32 as u32));
+            self.put(clock + 4, frames.wrapping_add(1));
+            step
+        }
+        /// One frame of the title that began `passed` after the last, as +0x22264d0 goes about it: the steps of
+        /// a clock of the world's scale and of one that has none, both with the limit.
         fn frame(&mut self, passed: Duration, longest_ms: u32) -> [f32; 2] {
+            self.frame_of(passed, longest_ms, false)
+        }
+        fn frame_of(&mut self, passed: Duration, longest_ms: u32, paused: bool) -> [f32; 2] {
             let last = 77_000_000_000u64;
             self.bytes(LAST, &last.to_le_bytes());
             let now = last + passed.as_nanos() as u64;
             // SAFETY: the stand-in for the image, which this test alone uses.
-            let told = unsafe { frame_read(self.base(), now, longest_ms, &mut self.leasts) };
-            let passed = told.wrapping_sub(last) as i64 as f32 * self.float(PER_COUNT);
-            // SAFETY: inside the buffer.
-            let two = unsafe { ((self.base() + TWO_LEASTS) as *const u8).read_volatile() } != 0;
-            [self.float(SCALE), 1.0].map(|scale| rule(passed, scale, two, self.float(LEAST0), self.float(LEAST1)))
+            let (told, mut cut) = unsafe { frame_read(self.base(), now, longest_ms, &mut self.leasts) };
+            let passed = super::passed(told, last, self.float(PER_COUNT));
+            let scale = self.float(SCALE);
+            let world = self.step(WORLD, passed, scale, true);
+            if !paused {
+                if let Some(cut) = &mut cut {
+                    // SAFETY: as above.
+                    unsafe { world_read(self.base(), cut) };
+                }
+                self.step(WORLD_CLOCK, passed, scale, false);
+            }
+            self.step(REAL_CLOCK, passed, 1.0, false);
+            let plain = self.step(PLAIN, passed, 1.0, true);
+            if let Some(cut) = &cut {
+                // SAFETY: as above.
+                unsafe { settle(self.base(), cut) };
+            }
+            [world, plain]
         }
     }
+
+    /// Two of the title's clocks that have the limit: of the world's scale, and of none.
+    const WORLD: usize = 0xABB_EF40;
+    const PLAIN: usize = 0xA95_8380;
+    const IMAGE_USED: usize = WORLD + 0x20;
 
     fn near(got: f32, want: f32) -> bool {
         (got - want).abs() <= want.abs() * 1e-5
@@ -483,15 +715,103 @@ mod tests {
     }
 
     #[test]
+    fn the_clocks_of_real_time_keep_it_in_a_frame_that_is_cut() {
+        for scale in [1.0f32, 0.3, 1.5, 0.0] {
+            let (mut own, mut cut) = (Title::new(), Title::new());
+            for title in [&mut own, &mut cut] {
+                title.put(SCALE, scale.to_bits());
+            }
+            for (i, ms) in [400u64, 1500, 90, 30, 100, 101, 399, 5_000, 400, 66].into_iter().enumerate() {
+                // The world is paused now and then: its clock then stands still, and nothing is put by for it.
+                let paused = i % 4 == 3 || i == 7;
+                let passed = Duration::from_micros(ms * 1000 + 357);
+                let alone = own.frame_of(passed, 0, paused);
+                let [world, plain] = cut.frame_of(passed, 100, paused);
+                if ms < 67 {
+                    assert_eq!([world, plain], alone, "{ms} ms at {scale}");
+                } else {
+                    let longest = passed.as_secs_f32().min(0.1);
+                    assert!(near(plain, longest), "{ms} ms at {scale}: {plain}");
+                    assert!(scale == 0.0 || near(world, longest * scale), "{ms} ms at {scale}: {world}");
+                }
+                for clock in [REAL_CLOCK, WORLD_CLOCK] {
+                    for at in [4, STEP, STEP_MS, STEPS_A_SECOND] {
+                        assert_eq!(cut.word(clock + at), own.word(clock + at), "{ms} ms at {scale}: +{:#x}", clock + at);
+                    }
+                    let time = |t: &Title| f64::from(t.word(clock)) + f64::from(t.float(clock + CARRIED));
+                    assert!((time(&cut) - time(&own)).abs() < 0.01, "{ms} ms at {scale}: {} {}", time(&cut), time(&own));
+                }
+            }
+            assert_eq!(own.word(REAL_CLOCK), 8089);
+        }
+    }
+
+    #[test]
+    fn a_clock_that_was_stepped_again_keeps_its_step() {
+        let mut title = Title::new();
+        title.put(REAL_CLOCK + STEP, 0.03f32.to_bits());
+        title.put(WORLD_CLOCK + STEP, 0.1f32.to_bits());
+        // SAFETY: the stand-in for the image.
+        unsafe { settle(title.base(), &Cut { real: 0.4, told: 0.1, scale: 1.0, world: false }) };
+        assert_eq!(title.float(REAL_CLOCK + STEP), 0.03);
+        assert_eq!(title.float(WORLD_CLOCK + STEP), 0.1);
+    }
+
+    /// The title's smoothing of a point (+0x10301f6): 18 times the step of the way, then no further than 0.75
+    /// from the goal.
+    #[test]
+    fn the_longest_step_leaves_the_titles_fastest_smoothing_at_rest() {
+        let after = |step: f32, frames: usize| {
+            (0..frames).fold(1.0f32, |off, _| (off - off * 18.0 * step).clamp(-0.75, 0.75)).abs()
+        };
+        assert!(after(OWN_LONGEST, 40) < 1e-3);
+        assert!(after(MOST_STEP_MS as f32 / 1000.0, 40) < 1e-3);
+        // What a longer one would do: it swings from side to side without end.
+        for step in [0.15, 0.2, 0.35] {
+            assert_eq!(after(step, 1000), 0.75);
+        }
+    }
+
+    /// The rests the sound thread takes, and how long they were, with somebody waiting from `wanted` on.
+    fn rests(own: u32, round: u32, spent: u32, wanted: u32) -> (Vec<u32>, u32) {
+        let now = std::cell::Cell::new(spent);
+        let mut taken = Vec::new();
+        rest(own, round, || Duration::from_millis(u64::from(now.get())), || now.get() >= wanted, |ms| {
+            taken.push(ms);
+            now.set(now.get() + ms);
+        });
+        (taken, now.get() - spent)
+    }
+
+    #[test]
     fn the_sound_rests_until_its_next_round_is_due() {
-        let ms = Duration::from_millis;
+        let never = u32::MAX;
         // Its own rounds are 15 ms: it asks for what is left of them.
-        assert_eq!(rest(9, 50, ms(6)), ms(44));
-        assert_eq!(rest(0, 50, ms(35)), ms(15));
+        assert_eq!(rests(9, 50, 6, never), (vec![9, 10, 10, 10, 5], 44));
+        assert_eq!(rests(0, 50, 35, never), (vec![0, 10, 5], 15));
         // A round that took longer than that is followed by the next at once, as the title's are.
-        assert_eq!(rest(0, 50, ms(70)), ms(0));
+        assert_eq!(rests(0, 50, 70, never), (vec![0], 0));
         // Never a shorter rest than the title's.
-        assert_eq!(rest(15, 16, ms(5)), ms(15));
+        assert_eq!(rests(15, 16, 5, never), (vec![15], 15));
+        // A clock that stands still ends it too.
+        let mut taken = 0;
+        rest(0, 100, || Duration::ZERO, || false, |_| taken += 1);
+        assert_eq!(taken, 101);
+    }
+
+    #[test]
+    fn whoever_waits_for_a_round_waits_no_longer_than_for_the_titles_own() {
+        for round in [30, 50, MOST_ROUND_MS] {
+            for spent in [0, 6, 14] {
+                let own = OWN_ROUND_MS - spent;
+                // Already waiting: the title's own rest. During the rest: one piece more at most.
+                assert_eq!(rests(own, round, spent, 0), (vec![own], own));
+                for wanted in 0..round {
+                    let (_, took) = rests(own, round, spent, wanted);
+                    assert!(spent + took <= OWN_ROUND_MS.max(wanted + REST_PIECE_MS), "{round} {spent} {wanted}: {took}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -513,9 +833,15 @@ mod tests {
             assert!(known_code(title.base(), IMAGE_LEAST));
             assert!(!known_code(title.base(), IMAGE_LEAST - 1));
         }
-        title.bytes(ROUND_REST - 1, &[0xff]);
+        for at in [FRAME_READ, WORLD_READ, ROUND_REST, ROUND_WAITS[0], ROUND_WAITS[1]] {
+            let was = title.word(at - 4);
+            title.bytes(at - 1, &[0x11]);
+            // SAFETY: as above.
+            assert!(!unsafe { known_code(title.base(), IMAGE_LEAST) }, "+{at:#x}");
+            title.put(at - 4, was);
+        }
         // SAFETY: as above.
-        assert!(!unsafe { known_code(title.base(), IMAGE_LEAST) });
+        assert!(unsafe { known_code(title.base(), IMAGE_LEAST) });
     }
 
     #[test]
@@ -529,5 +855,174 @@ mod tests {
         assert_eq!(slot(&modules, "Sleep"), Some(8));
         assert_eq!(slot(&modules, "Twice"), None);
         assert_eq!(slot(&modules, "None"), None);
+    }
+
+    /// The same frames through the title's own code, on a Windows PC with the executable at hand:
+    /// `TITLE_EXE=<path> cargo test --lib -p baremetal-hle the_titles_own_code -- --ignored`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mod own_code {
+        use super::*;
+        use std::cell::RefCell;
+
+        const FRAME: usize = 0x222_64D0;
+        /// The import slot of `QueryPerformanceCounter`.
+        const COUNTER: usize = 0x679_3550;
+        /// What the function calls besides the rule: the lock and the unlock of its table of pauses, and what
+        /// follows the reading it keeps. They need threads of the title, and the clocks do not need them.
+        const LEFT_OUT: [usize; 3] = [0x4B40, 0x4D9_DAB0, 0x48_EB80];
+        /// The byte that pauses the world.
+        const PAUSED: usize = 0xABB_E2E0;
+        const LIMITED: [(usize, bool); 7] = [
+            (0xAB5_D010, true),
+            (0xABB_EF40, true),
+            (0xA94_3768, false),
+            (0x856_C6B4, true),
+            (0xA95_8358, false),
+            (0xA95_8380, false),
+            (0xAB7_3138, false),
+        ];
+
+        unsafe extern "system" {
+            fn VirtualAlloc(at: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        }
+
+        /// What the host answers the next reading with, and what it keeps between them.
+        struct Host {
+            base: usize,
+            now: u64,
+            longest: u32,
+            leasts: Leasts,
+            cut: Option<Cut>,
+        }
+        thread_local! {
+            static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+        }
+
+        extern "system" fn counter(out: *mut u64, caller: usize) -> i32 {
+            HOST.with_borrow_mut(|host| {
+                let host = host.as_mut().unwrap();
+                let mut now = host.now;
+                match caller - host.base {
+                    // SAFETY: the mapped image, on the only thread that uses it.
+                    FRAME_READ => (now, host.cut) = unsafe { frame_read(host.base, now, host.longest, &mut host.leasts) },
+                    KEPT_READ => {}
+                    WORLD_READ => {
+                        if let Some(cut) = &mut host.cut {
+                            // SAFETY: as above.
+                            unsafe { world_read(host.base, cut) };
+                        }
+                    }
+                    other => panic!("a reading at +{other:#x}"),
+                }
+                // SAFETY: the title's pointer.
+                unsafe { out.write(now) };
+            });
+            1
+        }
+
+        /// The executable, mapped where there is room, with its clocks as the title sets them up.
+        fn map(file: &[u8]) -> usize {
+            let u16_at = |at: usize| usize::from(u16::from_le_bytes(file[at..at + 2].try_into().unwrap()));
+            let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            let pe = u32_at(0x3c);
+            let size = u32_at(pe + 24 + 56);
+            // SAFETY: new memory, committed and for everything, never given back.
+            let base = unsafe { VirtualAlloc(std::ptr::null_mut(), size + 4096, 0x3000, 0x40) } as usize;
+            assert_ne!(base, 0);
+            let copy = |at: usize, bytes: &[u8]| {
+                assert!(at + bytes.len() <= size + 4096);
+                // SAFETY: inside the new memory.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + at) as *mut u8, bytes.len()) };
+            };
+            for section in 0..u16_at(pe + 6) {
+                let header = pe + 24 + u16_at(pe + 20) + 40 * section;
+                let [room, at, held, from] = [8, 12, 16, 20].map(|o| u32_at(header + o));
+                copy(at, &file[from..from + held.min(room)]);
+            }
+            // SAFETY: the memory just mapped.
+            assert!(unsafe { known_code(base, size) });
+            for at in LEFT_OUT {
+                copy(at, &[0xc3]);
+            }
+            // `mov rdx, [rsp]`, `mov rax, counter`, `jmp rax`: the reading, with the place it returns to.
+            let mut ask = vec![0x48, 0x8b, 0x14, 0x24, 0x48, 0xb8];
+            ask.extend((counter as *const () as u64).to_le_bytes());
+            ask.extend([0xff, 0xe0]);
+            copy(size, &ask);
+            copy(COUNTER, &((base + size) as u64).to_le_bytes());
+            copy(TWO_LEASTS, &[1]);
+            for (at, value) in [(LEAST0, f32::from_bits(0x39ae_c33e)), (LEAST1, 1.0 / 30.0), (PER_COUNT, NS)] {
+                copy(at, &value.to_le_bytes());
+            }
+            base
+        }
+
+        #[test]
+        #[ignore = "needs the title's executable: TITLE_EXE"]
+        fn the_titles_own_code_keeps_its_clocks_right() {
+            let file = std::fs::read(std::env::var_os("TITLE_EXE").expect("TITLE_EXE names the executable")).unwrap();
+            let images = [map(&file), map(&file)];
+            let float = |base: usize, at: usize| f32::from_bits(unsafe { word(base, at) }.load(Ordering::Relaxed));
+            let count = |base: usize, at: usize| unsafe { word(base, at) }.load(Ordering::Relaxed);
+            let mut last = 77_000_000_000u64;
+            for base in images {
+                // SAFETY: the mapped image.
+                unsafe { ((base + LAST) as *mut u64).write(last) };
+            }
+            let mut leasts = [Leasts::default(), Leasts::default()];
+            let mut cuts = 0;
+            for i in 0..400usize {
+                let ms = [400u64, 1500, 90, 30, 100, 101, 399, 5_000, 400, 66, 16][i % 11];
+                let scale = [1.0f32, 0.3, 1.5, 0.0][i / 11 % 4];
+                let paused = i % 7 == 3;
+                last += ms * 1_000_000 + 357_000;
+                for (base, longest, leasts) in
+                    images.into_iter().zip([0, 100]).zip(&mut leasts).map(|((b, l), s)| (b, l, s))
+                {
+                    // The scale is the least of six the title keeps (+0x6dd88f0).
+                    for at in 0..7 {
+                        unsafe { word(base, 0x6DD_88F0 + 4 * at) }.store(scale.to_bits(), Ordering::Relaxed);
+                    }
+                    // SAFETY: the mapped image.
+                    unsafe { ((base + PAUSED) as *mut u8).write(u8::from(paused)) };
+                    let host = Host { base, now: last, longest, leasts: std::mem::take(leasts), cut: None };
+                    HOST.set(Some(host));
+                    // SAFETY: the title's function takes nothing; what it calls is there or left out.
+                    unsafe { std::mem::transmute::<usize, extern "system" fn()>(base + FRAME)() };
+                    let host = HOST.take().unwrap();
+                    *leasts = host.leasts;
+                    if let Some(cut) = &host.cut {
+                        cuts += 1;
+                        // SAFETY: the mapped image.
+                        unsafe { settle(base, cut) };
+                    }
+                }
+                let what = format!("frame {i}: {ms} ms at {scale}, paused {paused}");
+                let [own, cut] = images;
+                let real = (ms * 1000 + 357) as f32 / 1e6;
+                for clock in [REAL_CLOCK, WORLD_CLOCK] {
+                    for at in [4, STEP, STEP_MS, STEPS_A_SECOND] {
+                        assert_eq!(count(cut, clock + at), count(own, clock + at), "{what}: +{:#x}", clock + at);
+                    }
+                    let time = |base| f64::from(count(base, clock)) + f64::from(float(base, clock + CARRIED));
+                    assert!((time(cut) - time(own)).abs() < 0.1, "{what}: {} {}", time(cut), time(own));
+                }
+                if !paused {
+                    for (clock, scaled) in LIMITED {
+                        let scale = if scaled { scale } else { 1.0 };
+                        let (own, cut) = (float(own, clock + STEP), float(cut, clock + STEP));
+                        if real < OWN_LONGEST {
+                            assert_eq!(cut, own, "{what}: +{clock:#x}");
+                        } else if scale > 0.0 {
+                            assert!(near(cut, real.min(0.1) * scale), "{what}: +{clock:#x} {cut}");
+                            assert!(near(own, OWN_LONGEST * scale.min(1.0)), "{what}: +{clock:#x} {own}");
+                        }
+                    }
+                }
+                // The time the title keeps is the true one.
+                assert_eq!(unsafe { ((cut + LAST) as *const u64).read() }, last);
+            }
+            assert!(cuts > 200, "{cuts}");
+        }
     }
 }
