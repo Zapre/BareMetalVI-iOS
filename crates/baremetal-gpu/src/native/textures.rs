@@ -2769,6 +2769,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.host_bytes = new_host_bytes;
         self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
         self.trimmed.remove(&owner);
+        self.shrunk.remove(&owner);
         // Another texture under this key: what is being read for the old one is not uploaded.
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_vendor = "apple")]
@@ -2888,6 +2889,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // it): with no object left to write it, it follows title memory again.
         let mut follow = was_sharer.filter(|&o| share && !is_placed_key(key) && is_placed_key(o));
         self.trimmed.remove(&key);
+        self.shrunk.remove(&key);
         if let Some(t) = self.textures.remove(&key) {
             self.budget.live = self.budget.live.saturating_sub(t.host_bytes);
             let at = t.info.memory as usize;
@@ -3683,6 +3685,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .trimmed_queue
             .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
         for key in keys {
+            // The queue may outlive an owner or an intervening full-level copy.
+            if !self.trimmed.contains(&key) {
+                continue;
+            }
             // `BAREMETAL_TEXTURE_TOPS_WHEN_NAMED=1`: not before work names it (`tops`).
             if self.textures.get(&key).is_some_and(|t| tops::waits(tops_when_named, t.last_named_epoch, self.heap_read_lately(key), self.is_named(key))) {
                 continue;
@@ -3713,6 +3719,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// entry that shows any of them take the new one. Its old and new host bytes; `None` when
     /// Metal makes no texture (the old copy stays).
     pub(super) fn replace_levels(&mut self, key: usize, dropped: usize, desc: &TextureDesc, floor: usize) -> Option<(u64, u64)> {
+        // A restore or newly mapped level cannot reproduce a GPU write from CPU memory.
+        if self.textures.get(&key)?.kept_from_memory() {
+            return None;
+        }
         let new_tex = self.host.texture(desc).ok()?;
         let new_host_bytes = match self.host.backend.texture_bytes(&new_tex) {
             0 => host_texture_bytes(desc),
@@ -3787,7 +3797,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
     /// is busy): the textures the scanner or a write mark found changed, and those not loaded yet.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
@@ -4169,7 +4179,6 @@ struct PendingUpload {
 #[cfg(target_vendor = "apple")]
 pub(super) struct PendingSyncApply {
     uploads: Vec<PendingUpload>,
-    read: Vec<ReadWatchEntry>,
     cost: SyncCost,
     started: std::time::Instant,
 }
@@ -4404,9 +4413,12 @@ impl Title<baremetal_metal::metal::Metal> {
                 );
             }
         }
+        // Publish completed reads while these serials are still current. A release
+        // during unrelated Metal uploads must not resurrect an old scanner entry.
+        if !read.is_empty() {
+            flush_read_watch(&host.memory(), read);
+        }
         if uploads.is_empty() {
-            let pools = host.memory();
-            flush_read_watch(&pools, std::mem::take(&mut read));
             if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
                 cost.upload = started.elapsed();
                 std::mem::take(&mut cost).log(shared.len());
@@ -4414,7 +4426,7 @@ impl Title<baremetal_metal::metal::Metal> {
         } else {
             *upload_in_flight = true;
         }
-        PendingSyncApply { uploads, read, cost, started }
+        PendingSyncApply { uploads, cost, started }
     }
 
     pub(super) fn finish_sync_apply(&mut self, mut pending: PendingSyncApply) {
@@ -4432,6 +4444,7 @@ impl Title<baremetal_metal::metal::Metal> {
             shared,
             ..
         } = self;
+        let mut read = Vec::new();
         for u in pending.uploads {
             let Some(t) = textures.get_mut(&u.key).filter(|t| t.serial == u.serial && !t.kept_from_memory()) else {
                 continue;
@@ -4450,7 +4463,7 @@ impl Title<baremetal_metal::metal::Metal> {
                 stats,
                 write_audit,
                 &mut pending.cost,
-                &mut pending.read,
+                &mut read,
                 AppliedMetaArgs {
                     key: u.key,
                     hash: u.hash,
@@ -4464,7 +4477,7 @@ impl Title<baremetal_metal::metal::Metal> {
             );
         }
         let pools = host.memory();
-        flush_read_watch(&pools, pending.read);
+        flush_read_watch(&pools, read);
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             pending.cost.upload = pending.started.elapsed();
             pending.cost.log(shared.len());
@@ -4627,6 +4640,22 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
     }
     ProbeResults { serial: jobs.serial, frame: jobs.frame, elapsed, glyphs, rounds }
+}
+
+// Each round has unique keys (a dirty set or keys_to_sync). If a texture
+// was replaced while starting the new submission, its current job is the
+// only initial upload. The probe's earlier job can have the same key and
+// byte count but a stale serial. Also keep the current write snapshot.
+#[cfg(any(test, target_vendor = "apple"))]
+pub(super) fn merge_probe_jobs(mut current: Vec<Job>, earlier: Vec<Job>) -> Vec<Job> {
+    if current.is_empty() {
+        return earlier;
+    }
+    if !earlier.is_empty() {
+        let keys: FastSet<_> = current.iter().map(|j| j.key).collect();
+        current.extend(earlier.into_iter().filter(|j| !keys.contains(&j.key)));
+    }
+    current
 }
 
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock

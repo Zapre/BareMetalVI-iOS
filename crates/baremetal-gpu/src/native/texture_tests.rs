@@ -5566,3 +5566,24 @@ fn offlock_sync_upload_applies_levels_and_clears_in_flight() {
     assert_eq!(t.uploads_of(k1), 1);
     assert_eq!(t.uploads_of(k2), 1);
 }
+
+#[test]
+fn unrelated_upload_cannot_resurrect_a_released_textures_watch() {
+    use crate::native::textures::{execute_sync_uploads, prepare};
+    let Some((mut t, pool)) = budget_title() else { return };
+    let a = budget_texture(&mut t, &pool, 0, 0, 0x33);
+    t.sync_textures();
+    assert!(t.texture_watched(a));
+    let b = budget_texture(&mut t, &pool, 0x10000, 0, 0x44);
+    let jobs = t.jobs(vec![a, b]);
+    let pending = t.begin_sync_apply(prepare(&jobs));
+    assert!(pending.has_uploads());
+    t.texture_released(a);
+    assert!(!t.texture_watched(a));
+    execute_sync_uploads(&pending);
+    t.finish_sync_apply(pending);
+    assert_eq!(t.uploads_of(b), 1);
+    assert!(t.texture_watched(b));
+    assert!(!t.texture_watched(a), "the unchanged read had already completed before release");
+    t.texture_released(b);
+}

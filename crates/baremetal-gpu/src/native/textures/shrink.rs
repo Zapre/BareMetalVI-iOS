@@ -346,7 +346,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return;
         }
         let limit = self.budget_limit();
-        let keys: Vec<usize> = self.shrunk.iter().copied().take(RESTORE_PER_CHECK).collect();
+        // A texture waiting for CPU ownership must not monopolize a slot on every check.
+        let keys: Vec<usize> = self.shrunk.iter().copied()
+            .filter(|k| self.textures.get(k).is_none_or(|t| !t.kept_from_memory()))
+            .take(RESTORE_PER_CHECK).collect();
         for key in keys {
             let Some(t) = self.textures.get(&key) else {
                 self.shrunk.remove(&key);

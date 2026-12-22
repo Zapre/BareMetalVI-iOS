@@ -372,3 +372,36 @@ fn far_over_the_budget_checks_come_sooner() {
         assert_eq!(t.budget.next_check, if due { later + RECHECK } else { 201 + RECHECK }, "checked again only far over");
     }
 }
+
+#[test]
+fn released_shrink_does_not_replace_a_new_gpu_image_with_the_same_key() {
+    let (mut t, _mem) = shown_texture(1024, 11);
+    let mut info = t.textures[&1].info.clone();
+    assert!(t.shrink(1) > 0);
+    assert!(t.shrunk.contains(&1));
+    t.texture_released(1);
+    assert!(!t.shrunk.contains(&1));
+    info.flags |= RENDER_TARGET;
+    t.texture_created(1, info);
+    assert!(t.realize(1));
+    t.gpu_written(1);
+    let before = t.textures[&1].texture.clone();
+    assert!(t.textures[&1].kept_from_memory());
+    t.restore_shrunk(1);
+    assert!(Rc::ptr_eq(&before, &t.textures[&1].texture), "discarded a new GPU image");
+    t.texture_released(1);
+}
+
+#[test]
+fn a_completed_gpu_write_prevents_restoring_a_sampled_copy_from_memory() {
+    let (mut t, _mem) = shown_texture(512, 10);
+    assert!(t.shrink(1) > 0);
+    let jobs = t.dirty_jobs();
+    t.sync(jobs);
+    t.gpu_written(1);
+    assert!(t.textures[&1].kept_from_memory());
+    let before = t.textures[&1].texture.clone();
+    t.restore_shrunk(1);
+    assert!(Rc::ptr_eq(&before, &t.textures[&1].texture), "discarded a GPU write");
+    t.texture_released(1);
+}

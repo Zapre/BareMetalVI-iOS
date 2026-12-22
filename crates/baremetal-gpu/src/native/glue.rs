@@ -1408,6 +1408,7 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
         let worker = offlock_probes.then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
+        let mut earlier = Vec::new();
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
             take_dispatch_writes(t);
@@ -1420,22 +1421,13 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
             // known dirty or not loaded (`Title::take_probe_round`).
             let frame = crate::frame::current();
             let jobs = if let Some(w) = worker {
-                let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
-                let mut jobs = if hand_over && t.take_probe_round(frame) {
+                earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
+                if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
                     w.hand_over(snapshot);
                     initial
                 } else {
                     t.dirty_jobs()
-                };
-                // Keep the current write-event snapshot when both rounds name the same copy.
-                use super::textures::write_watch::{Mode, mode};
-                if mode() == Mode::On {
-                    jobs.extend(earlier);
-                    jobs
-                } else {
-                    earlier.extend(jobs);
-                    earlier
                 }
             } else if !t.take_probe_round(frame) {
                 t.dirty_jobs()
@@ -1444,15 +1436,14 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
                 probes = Some(snapshot);
                 jobs
             } else { t.sync_jobs() };
-            if jobs.is_empty() && probes.is_none() {
+            if jobs.is_empty() && earlier.is_empty() && probes.is_none() {
                 handoff.arm();
             }
             jobs
         })
         .unwrap_or_default();
-        if worker.is_some() {
-            let mut keys = baremetal_core::fast_hash::HashSet::default();
-            jobs.retain(|j| keys.insert(j.key));
+        if !earlier.is_empty() {
+            jobs = super::textures::merge_probe_jobs(jobs, earlier);
         }
         if let Some(probes) = probes {
             let timer = Timer::new(Metric::SyncProbe);
@@ -1463,8 +1454,7 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
                 t.apply_probes(results)
             })
             .unwrap_or_default();
-            let mut keys: baremetal_core::fast_hash::HashSet<_> = jobs.iter().map(|j| j.key).collect();
-            jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
+            jobs = super::textures::merge_probe_jobs(jobs, extra);
         }
         for batch in super::textures::batches(jobs) {
             // Without the lock: the title's other threads go on recording.

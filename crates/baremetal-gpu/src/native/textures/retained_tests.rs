@@ -184,6 +184,61 @@ fn apply(t: &mut Title<Recording>, job: &Job) {
 }
 
 #[test]
+fn async_blank_probe_cannot_swallow_the_first_upload_after_an_upgrade() {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    let _force = Force::enabled();
+    let mut info = image(Swizzle::SW_64KB_S, 16, 512, 512, 10);
+    let mut data = vec![0u8; info.size];
+    let pool = PoolInfo {
+        id: 1,
+        base: data.as_ptr() as usize,
+        len: data.len(),
+        memory_entry: None,
+    };
+    let va = pool.base;
+    info.memory = va as *const u8;
+    let tail = prefix(&info, 1).unwrap();
+    let pools = Arc::new(PoolTable::default());
+    pools.pool_created(&pool);
+    pools.mapped(va, tail, &pool, 0);
+    let mut t = Title::new(Recording::default(), pools.clone());
+    t.texture_created(KEY, info.clone());
+    assert!(t.realize(KEY));
+    t.textures.get_mut(&KEY).unwrap().last_named_epoch = 1;
+    let initial = t.dirty_jobs();
+    t.sync(initial);
+    assert!(t.textures[&KEY].blank && t.trimmed.contains(&KEY));
+
+    // A worker has found the coarse levels are no longer blank. As in
+    // apply_probes, consume this result before beginning the new submission.
+    data[..tail].fill(0x33);
+    let mut dirty = FastSet::default();
+    assert!(apply_probe(
+        t.textures.get_mut(&KEY).unwrap(), KEY, None, ProbeSample::Blank(true),
+        &mut dirty, &mut 0, &mut 0,
+    ));
+    t.blank_keys.retain(|k| *k != KEY);
+    let earlier = t.jobs(dirty.into_iter().collect());
+    assert_eq!((earlier.len(), earlier[0].skip), (1, 1));
+
+    // The next submission sees all the pages. begin_sync replaces the
+    // image and dirty_jobs takes its only pending initial upload.
+    data[tail..].fill(0x7b);
+    pools.mapped(va + tail, data.len() - tail, &pool, tail);
+    let current = t.dirty_jobs();
+    assert_eq!((current.len(), current[0].skip), (1, 0));
+    assert_ne!(earlier[0].serial, current[0].serial);
+    let merged = merge_probe_jobs(current, earlier);
+    assert_eq!(merged.len(), 1);
+    t.sync(merged);
+    assert!(t.dirty_jobs().is_empty());
+    assert_eq!(t.uploads_of(KEY), 1, "replacement left blank with no retry");
+    assert_eq!(t.textures[&KEY].last, Some(crate::native::content_hash::hash(&data)));
+    watch(|w| assert_eq!(w.entries[&KEY].1, info.size));
+    t.texture_released(KEY);
+}
+
+#[test]
 fn scan_blank_write_transfer_and_restore_share_one_range() {
     let _force = Force::enabled();
     let mut info = image(Swizzle::SW_4KB_S, 16, 1024, 1024, 11);
@@ -408,4 +463,19 @@ fn stale_short_jobs_cannot_move_a_whole_image_baseline() {
         Some(crate::native::content_hash::hash(&mem))
     );
     t.texture_released(k);
+}
+
+#[test]
+fn current_upload_wins_even_when_the_two_read_extents_are_identical() {
+    let info = image(Swizzle::SW_64KB_S, 16, 512, 512, 10);
+    let make = |key, serial| Job { key, serial, ..job(&info, 0, info.size) };
+    let jobs = merge_probe_jobs(
+        vec![make(2, 8), make(3, 9)],
+        vec![make(1, 1), make(2, 2), make(3, 9)],
+    );
+    let mut kept: Vec<_> = jobs.iter().map(|j| (j.key, j.serial)).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, [(1, 1), (2, 8), (3, 9)]);
+    assert_eq!(merge_probe_jobs(vec![], vec![make(1, 1)]).len(), 1);
+    assert_eq!(merge_probe_jobs(vec![make(1, 1)], vec![]).len(), 1);
 }
