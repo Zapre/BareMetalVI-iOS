@@ -651,6 +651,14 @@ fn mapped_pools(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
     pools
 }
 
+/// Revisions sampled before following a mapping list. The scanner and pager
+/// can advance independently while the host prepares the page table.
+struct FollowStamp {
+    mapping: u64,
+    live: u64,
+    pager: u64,
+}
+
 /// With views by page: what one generation of the mapping list says of the pools' pages.
 pub(crate) struct PageView {
     visibility: u64,
@@ -5496,7 +5504,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// data. Runs none of whose pages the GPU can reach any more go (their buffers with them:
     /// what still names one keeps it), and the pages no run holds get runs. Returns what the
     /// page table is made of and the part of its stamp that was read before what is live.
-    fn follow_runs(&self) -> Option<(Rc<PageView>, u64)> {
+    fn follow_runs(&self) -> Option<(Rc<PageView>, FollowStamp)> {
         let (live, regions) = (self.live.as_ref()?, self.regions.as_ref()?);
         let (generation, maps) = self.mapping_list();
         let pools = mapped_pools(&maps);
@@ -5504,9 +5512,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !anew.is_empty() {
             self.marked.borrow_mut().retain(|k| !anew.contains(&k.0));
         }
-        // As for chunks: the stamp before what is live is read, so that a chunk that becomes
-        // live meanwhile makes the table stale. The runs' part is added when they are made.
-        let before = self.table_stamp(generation) ^ self.runs_stamp();
+        // The table must not acknowledge a scan or pager registration newer
+        // than the views below. Only the host's runs are sampled after the follow.
+        let before = FollowStamp {
+            mapping: generation,
+            live: live.generation(),
+            pager: super::give_back::pager_generation(),
+        };
         let bits = live.views();
         let view = self.page_view(generation, &maps);
         let (chunk, frame) = (live.chunk(), crate::frame::current());
@@ -5598,13 +5610,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The part of a page table's stamp that says which runs of pages there are.
     fn runs_stamp(&self) -> u64 {
+        self.runs_stamp_at(super::give_back::pager_generation())
+    }
+
+    fn runs_stamp_at(&self, pager: u64) -> u64 {
         // Also which views are a pager's own: a table made before one was known shows it. And
         // with `BAREMETAL_POOL_TEXTURE_PAGES=1`, the title's count of the pages only sampled
         // textures lie on: a new count makes the table again, which cuts the runs first.
         let counted = if super::texture_pages::on() { self.texture_pages_counted.get() << 52 } else { 0 };
         // With `BAREMETAL_POOL_RUNS_IDLE=<frames>`, a page asked back or the time to look again.
         let counted = counted.wrapping_add(self.runs_idle.borrow().stamp() << 24);
-        self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (super::give_back::pager_generation() << 40)).wrapping_add(counted).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        self.regions.as_ref().map_or(0, |r| (r.borrow().generation() + (pager << 40)).wrapping_add(counted).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
     }
 
     /// With views over runs of pages: the run that holds `[at, at + size)` of pool `id` for a
@@ -5640,12 +5656,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// [`Self::memory_table`] where a view is over a run of pages: the table of the runs
     /// [`Self::follow_runs`] just brought up to date.
-    fn memory_table_by_page(&self, heap: &NativeHeap<B>, view: &Rc<PageView>, before: u64) -> Result<Rc<Pages<B>>, String> {
+    fn memory_table_by_page(&self, heap: &NativeHeap<B>, view: &Rc<PageView>, before: FollowStamp) -> Result<Rc<Pages<B>>, String> {
         if let Some(live) = &self.live {
             live.note_table();
         }
         self.free_idle_pairs();
-        let stamp = before ^ self.runs_stamp();
+        let stamp = Self::table_stamp_with(before.mapping, self.runs_stamp_at(before.pager), before.live);
         // `BAREMETAL_POOL_RUNS_IDLE=<frames>`: a lookup into a page no run holds marks the page.
         let keep_blocks = self.runs_idle.borrow().on();
         // `BAREMETAL_MEMORY_TABLE_FAST=runs`: what the heap's table was built from, unchanged, gives it unbuilt
@@ -5979,11 +5995,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What a page table is stamped with: the pool table's generation, and with chunks the
     /// generation of what is live, so that a chunk that became live makes the table stale.
     fn table_stamp(&self, generation: u64) -> u64 {
-        self.runs_stamp()
-            ^ match &self.live {
-                Some(live) => generation ^ live.generation().wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                None => generation,
-            }
+        Self::table_stamp_with(generation, self.runs_stamp(), self.live.as_ref().map_or(0, |l| l.generation()))
+    }
+
+    fn table_stamp_with(generation: u64, runs: u64, live: u64) -> u64 {
+        runs ^ generation ^ live.wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
 
     /// The chunks of the pools that hold data, for the memory trace ([`super::live::Census`]).

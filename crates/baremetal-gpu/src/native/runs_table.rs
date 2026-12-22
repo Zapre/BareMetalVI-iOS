@@ -253,8 +253,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let same_parts = {
             let current = heap.table.borrow();
             let pairs = &self.contract.borrow().pairs;
-            current.as_ref().is_some_and(|(_, table)| std::ptr::eq(built.table.as_ptr(), Rc::as_ptr(table)))
-                && built.parts == self.stamp_parts()
+            current.as_ref().is_some_and(|&(stamp, ref table)| {
+                // note_inputs and unchanged_runs_table_as sample parts *after* the
+                // follow. If the scanner or pager advanced in between, checking
+                // mapping edits alone cannot certify the published table.
+                std::ptr::eq(built.table.as_ptr(), Rc::as_ptr(table))
+                    && stamp == Self::table_stamp_with(built.checked, built.parts.0, built.parts.1)
+            }) && built.parts == self.stamp_parts()
                 && built.inputs.pairs == (pairs.epoch, pairs.keys.len())
                 && built.inputs.keep_blocks == self.runs_idle.borrow().on()
         };
@@ -1102,6 +1107,59 @@ mod tests {
         assert!(h.cpu_only_changes_keep_as(Runs::Verify, false, &heap, &cpu_only).is_none());
         let _ = build(&h, &heap, Runs::Verify, &words(3));
         assert_eq!(DIFFERED.load(Relaxed), before + 1, "other words after a change only for the CPU");
+    }
+
+    // Exercise the two sides of the handoff separately so the change lands
+    // after the snapshot without relying on thread timing.
+    fn scan_during_publication(reuse: bool) {
+        const AT: u64 = GPU_AT + (1 << 30);
+        let (mut h, heap) = by_page_host();
+        let live = std::sync::Arc::new(crate::native::live::Live::new(1 << 26, false));
+        h.live = Some(live.clone());
+        h.runs_by_mapping = false;
+        h.memory.mapped(AT as usize, 1 << 16, &pool(1), 0);
+        assert!(pages_hidden().0 && Runs::now() == Runs::On);
+        let prior = reuse.then(|| h.memory_table(&heap).unwrap());
+        let (view, before) = h.follow_runs().unwrap();
+        assert!(h.regions.as_ref().unwrap().borrow().held(1, 0, 1).is_none());
+        assert_eq!(live.scan(&|_, _| Some(true)).len(), 1);
+        let first = h.memory_table_by_page(&heap, &view, before).unwrap();
+        if let Some(prior) = prior {
+            assert!(Rc::ptr_eq(&prior, &first));
+        }
+        let _ = h.memory_table(&heap).unwrap();
+        assert!(h.regions.as_ref().unwrap().borrow().held(1, 0, 1).is_some(),
+            "the next lookup must follow the page made live during publication");
+    }
+
+    #[test]
+    #[ignore = "isolated process, POOL_PAIRS=pages and MEMORY_TABLE_FAST=runs-patch"]
+    fn table_publication_scan_during_first_build() {
+        scan_during_publication(false);
+    }
+
+    #[test]
+    #[ignore = "isolated process, POOL_PAIRS=pages and MEMORY_TABLE_FAST=runs-patch"]
+    fn table_publication_scan_during_reuse() {
+        scan_during_publication(true);
+    }
+
+    #[test]
+    #[ignore = "isolated process, real pager registry, POOL_PAIRS=pages and MEMORY_TABLE_FAST=runs-patch"]
+    fn table_publication_pager_after_page_view() {
+        const AT: u64 = GPU_AT + (2 << 30);
+        let (mut h, heap) = by_page_host();
+        h.live = Some(std::sync::Arc::new(crate::native::live::Live::new(1 << 26, true)));
+        h.runs_by_mapping = true;
+        h.memory.mapped(AT as usize, 1 << 16, &pool(1), 0);
+        assert!(pages_hidden().1 && Runs::now() == Runs::On);
+        let (view, before) = h.follow_runs().unwrap();
+        assert_eq!(view.for_gpu.len(), 1);
+        crate::native::give_back::pager_view(AT, 1 << 16);
+        h.memory_table_by_page(&heap, &view, before).unwrap();
+        h.memory_table(&heap).unwrap();
+        assert!(h.memory_table_inputs.borrow()[&heap.start].inputs.view.for_gpu.is_empty(),
+            "the next lookup must hide the pager's own mapping");
     }
 
     /// This uses the process-global xmem registry. Set POOL_PAIRS=pages
