@@ -657,15 +657,17 @@ impl PoolTable {
         let end = addr.checked_add(len)?;
         let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
         let mut mapped_at = m.mapped_at;
-        while end > title_end {
-            let next = g.maps.get(&title_end)?;
-            // An empty mapping continues nothing: without this the walk would not advance.
-            if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
-                return None;
+        if end > title_end {
+            let mut following = g.maps.range(title_end..);
+            while end > title_end {
+                let (&start, next) = following.next()?;
+                if start != title_end || next.len == 0 || next.pool != m.pool || next.offset != pool_end {
+                    return None;
+                }
+                title_end += next.len;
+                pool_end += next.len;
+                mapped_at = mapped_at.max(next.mapped_at);
             }
-            title_end += next.len;
-            pool_end += next.len;
-            mapped_at = mapped_at.max(next.mapped_at);
         }
         let pool = g.pools.get(&m.pool)?;
         Some(use_mapping(pool, (pool.base + m.offset + (addr - at)) as *const u8, mapped_at))
@@ -798,19 +800,19 @@ impl PoolTable {
         let end = addr.saturating_add(len);
         let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
         let mut linear = true;
-        while end > title_end {
-            let Some(next) = g
-                .maps
-                .get(&title_end)
-                .filter(|n| n.len > 0 && g.pools.contains_key(&n.pool))
-            else {
-                break;
-            };
-            if next.pool != m.pool || next.offset != pool_end {
-                linear = false;
+        if end > title_end {
+            let mut following = g.maps.range(title_end..);
+            while end > title_end {
+                let Some((&start, next)) = following.next() else { break };
+                if start != title_end || next.len == 0 || !g.pools.contains_key(&next.pool) {
+                    break;
+                }
+                if next.pool != m.pool || next.offset != pool_end {
+                    linear = false;
+                }
+                title_end += next.len;
+                pool_end = next.offset + next.len;
             }
-            title_end += next.len;
-            pool_end = next.offset + next.len;
         }
         if linear {
             Some(ResolvedPrefix::Linear(
@@ -862,10 +864,17 @@ impl PoolTable {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             hash_mapping(&mut h, at, m.len, m.pool, m.offset);
             let mut title_end = at + m.len;
-            while end > title_end {
-                let next = g.maps.get(&title_end).filter(|n| n.len > 0)?;
-                hash_mapping(&mut h, title_end, next.len, next.pool, next.offset);
-                title_end += next.len;
+            if end > title_end {
+                // The next key in address order can be past a hole in the view.
+                let mut following = g.maps.range(title_end..);
+                while end > title_end {
+                    let (&start, next) = following.next()?;
+                    if start != title_end || next.len == 0 {
+                        return None;
+                    }
+                    hash_mapping(&mut h, title_end, next.len, next.pool, next.offset);
+                    title_end += next.len;
+                }
             }
             Some(h.finish())
         };
@@ -2434,6 +2443,91 @@ mod signature_timing {
         let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(n);
         println!("{what}: {us:.1} us");
         us
+    }
+
+    #[test]
+    fn view_walks_preserve_page_order_gaps_and_remap_versions() {
+        use std::hash::Hasher;
+
+        const AT: usize = 0x1000_0000;
+        let p = PoolInfo { id: 3, base: 0x2000_0000, len: 8 * PAGE, memory_entry: None };
+        for mask in 0_u32..256 {
+            let t = PoolTable::default();
+            t.pool_created(&p);
+            // A remap to identical bytes changes the version, even between two older pages.
+            let mut versions = [0; 8];
+            for i in (0..8).rev().chain([3]) {
+                if mask & (1 << i) != 0 {
+                    t.mapped(AT + i * PAGE, PAGE, &p, i * PAGE);
+                    versions[i] = t.lock().generation;
+                }
+            }
+            for first in 0..8 {
+                for last in first..8 {
+                    let offset = first * PAGE + PAGE / 2;
+                    let a = (AT + offset) as u64;
+                    let len = (last * PAGE + PAGE - offset) as u64;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    let mut newest = 0;
+                    let mut complete = true;
+                    for (i, &v) in versions.iter().enumerate().take(last + 1).skip(first) {
+                        if v == 0 {
+                            complete = false;
+                            break;
+                        }
+                        newest = newest.max(v);
+                        hash_mapping(&mut h, AT + i * PAGE, PAGE, p.id, i * PAGE);
+                    }
+                    let ptr = (p.base + offset) as *const u8;
+                    assert_eq!(t.signature(a, len), complete.then(|| h.finish()));
+                    let view = t.with_linear_mapping(a, len, |pool, addr, rev| (pool.id, addr, rev));
+                    assert_eq!(view, complete.then_some((p.id, ptr, newest)));
+                    let prefix = (versions[first] > 0).then(|| ResolvedPrefix::Linear(p.clone(), ptr));
+                    assert_eq!(t.resolve_prefix(a, len), prefix);
+                }
+            }
+        }
+    }
+
+    // Force a new generation for each lookup so this measures the walk, not a cache hit.
+    #[test]
+    #[ignore]
+    fn page_walk_costs() {
+        let (t, [(base, big), mid, small]) = world(10_000);
+        t.set_signature_cache(SignatureCache::Generation);
+        let address = 0x1_0000_0000;
+        let p = PoolInfo { id: 71, base: 0x1000_0000, len: big as usize, memory_entry: None };
+        t.pool_created(&p);
+        for at in (0..p.len).step_by(PAGE) {
+            t.mapped(address+at, PAGE, &p, at);
+        }
+        let measure = |case: &str, n, (a, l): (u64, u64)| {
+            time(case, n, || {
+                t.lock().generation += 1;
+                std::hint::black_box(t.signature(a, l));
+            });
+        };
+        for _ in 0..4 {
+            measure("174 MiB", 120, (base, big));
+            measure("50 MiB", 400, mid);
+            measure("24 MiB", 800, small);
+            measure("gap", 120, (base, big+1));
+            measure("32 pages", 6000, (base, 32*PAGE as u64));
+            let repeated = |name: &str, k| time(name, 1000, || {
+                for _ in 0..100 {
+                    t.lock().generation += 1;
+                    std::hint::black_box(t.signature(base, k * PAGE as u64));
+                }
+            });
+            repeated("one x100", 1);
+            repeated("two x100", 2);
+            time("prefix", 150, || {
+                std::hint::black_box(t.resolve_prefix(base, big));
+            });
+            time("linear", 150, || {
+                std::hint::black_box(t.with_linear_mapping(address as u64, big, |_, _, rev| rev));
+            });
+        }
     }
 
     #[test]
