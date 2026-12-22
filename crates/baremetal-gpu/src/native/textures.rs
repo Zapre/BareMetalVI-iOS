@@ -2112,7 +2112,7 @@ fn placed_keys_keep_the_existing_byte_order_and_padding() {
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
-fn is_placed_key(key: usize) -> bool {
+pub(super) fn is_placed_key(key: usize) -> bool {
     key >> 63 != 0
 }
 
@@ -2252,6 +2252,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return false;
         };
         let pools = self.host.memory();
+        let generation = pools.generation();
         // A texture a GPU copy named at its top level keeps every level ([`Self::full_levels`]).
         let dropped = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&info, &pools) };
         let Some(desc) = info.host_desc_without(dropped) else {
@@ -2281,6 +2282,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // The owner's texture, with the levels it has (all of them once a copy named its top).
             let dropped = self.host.dropped_count(owner);
             self.host.set_dropped_levels(key, dropped, info.layout.mips.len().max(1) - dropped);
+            self.host.forget_policy_range(owner);
             self.copies_of.insert(key, (owner, info));
             SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if switch::on(switch::REMIRROR) {
@@ -2313,13 +2315,23 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.host.register_attachable(key);
         }
         self.host.set_dropped_levels(key, dropped, desc.mips);
-        // Only this branch made an independent image. Shared copies, writable
-        // targets, partial mappings and omitted levels keep the full check.
+        // Only this branch made an independent image. A static policy drop
+        // can prove one slot only, never another slot or later allocation.
         if !owned && !desc.render_target && !desc.unordered_access && !desc.format.is_depth()
             && !info.render_target() && info.flags & UNORDERED_ACCESS == 0
-            && dropped == 0 && pool_origin.is_some()
+            && pool_origin.is_some()
         {
-            self.host.record_sampled_range(key, info.memory as u64, info.size as u64);
+            if dropped == 0 {
+                self.host.record_sampled_range(key, info.memory as u64, info.size as u64);
+            } else if info.dimension == Dimension::Tex2d && info.depth_or_layers == 1
+                && dropped == info.dropped_levels() && !self.barrier_owned.contains(&key)
+                && !self.covered.contains_key(&key)
+                && (!is_placed_key(key) || pool_origin.is_some_and(|(pool, _)| {
+                    self.placed.get(&(info.memory as u64)) == Some(&(key, pool))
+                }))
+            {
+                self.host.record_policy_range(key, info.memory as u64, info.size as u64, generation);
+            }
         }
         self.budget.live += host_bytes;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2501,6 +2513,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         if first {
             // A placed view at its memory with a copy of its own shows this texture from now on.
+            self.host.forget_policy_range(key);
             self.share_late(key);
         }
     }
@@ -2542,6 +2555,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.barrier_owned.insert(key);
         self.barrier_mapped.remove(&key);
         let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
+        self.host.forget_policy_range(target);
         self.barrier_mapped.remove(&target);
         self.unloaded.remove(&key);
         self.unloaded.remove(&target);
@@ -2680,6 +2694,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// ([`Self::alias_copy_list`]), and the view's is no longer filled from title memory after its
     /// first upload (title memory never receives the GPU's result here).
     fn copy_into_placed(&mut self, obj: usize, view: usize) {
+        self.host.forget_policy_range(obj);
+        self.host.forget_policy_range(view);
         let due = if self.textures.get(&obj).is_some_and(|t| t.gpu_written) { self.sync_serial.saturating_add(ALIAS_DUE) } else { 0 };
         let (views, d) = self.alias_copies.entry(obj).or_default();
         if !views.contains(&view) {
@@ -2866,6 +2882,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        self.host.forget_policy_range(key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
@@ -3009,6 +3026,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// now (guess: the title is done with it once it places another there), and every texture
     /// placed in a pool goes when the pool is released ([`Self::sync_dirty`]).
     pub fn texture_placed(&mut self, address: u64, key: usize, pool: usize, size: usize) {
+        // Even the same address and description can be a fresh placement.
+        self.host.forget_policy_range(key);
         // Only a title placement reaches here, never a table scan or descriptor copy. A
         // placement at the same address can now reclaim memory covered since the last one.
         self.host.placed_again(key);
@@ -3162,6 +3181,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             })
             .collect();
         for old in over {
+            self.host.forget_policy_range(old);
             if !self.covered_clear || self.covered_history.placed_over(key, old) {
                 self.covered.insert(old, key);
             } else {
@@ -3330,6 +3350,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let dropped = self.host.dropped_count(owner);
         let levels = self.textures.get(&owner).map_or(0, |t| t.info.layout.mips.len().max(1));
         self.host.set_dropped_levels(key, dropped, levels.saturating_sub(dropped));
+        self.host.forget_policy_range(owner);
         self.shared.entry(obj).or_default().push((address, key, info.clone()));
         self.shared_by_view.insert(key, obj);
         if switch::on(switch::SHARE) || switch::on(switch::REMIRROR) {

@@ -84,6 +84,11 @@ pub(crate) enum Follows {
     Buffers { at: u64, start: u64, end: u64, proven: Cell<u64> },
     /// An already published read-only texture view. Reuse is limited to its own slot.
     Sampled { start: u64, end: u64, proven: Cell<u64>, tables: u8 },
+    /// A successful explicit SRV write on a texture trimmed by static policy.
+    /// Never copied to the descriptor cache or another slot.
+    PolicySlot { tables: u8 },
+    /// Only an already published quick buffer in this very slot.
+    ObjectSlot { tables: u8 },
     /// Nothing: a sampler.
     Nothing,
 }
@@ -156,7 +161,59 @@ const SAY_EVERY_S: u64 = 10;
 /// buffer and constant views, samplers.
 static KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Bound work on old tickets. On a longer gap just publish the slot again.
+/// The range log may otherwise collect and sort thousands of unrelated edits.
+const SLOT_HISTORY: u64 = 128;
+
+/// Non-owning proof from when a single pool covered the original image.
+/// Even the omitted levels must stay mapped. A remap or lost history ends
+/// eligibility until a new allocation, even after a successful fresh write.
+pub(super) struct PolicyRange {
+    start: u64,
+    end: u64,
+    proven: Cell<u64>,
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
+    pub(in crate::native) fn record_policy_range(&self, key: usize, start: u64, len: u64, at: u64) {
+        if self.disjoint_slots && self.buffer_follow == Mode::Ranges && key != 0 && start != 0 && len != 0
+            && let Some(end) = start.checked_add(len)
+            && self.memory.generation() == at
+        {
+            self.policy_ranges.borrow_mut().insert(key, PolicyRange { start, end, proven: Cell::new(at) });
+        }
+    }
+
+    pub(in crate::native) fn forget_policy_range(&self, key: usize) {
+        if !self.disjoint_slots { return; }
+        let mut ranges = self.policy_ranges.borrow_mut();
+        if !ranges.is_empty() { ranges.remove(&key); }
+    }
+
+    /// Only a completed, self-described SRV can reuse this slot. A placed
+    /// view must name the registered address too. Require an explicit format
+    /// and dimension so neither relies on a lookup outside the ticket.
+    pub(super) fn follow_policy_image(
+        &self, heap: &NativeHeap<B>, stamp: &mut MirrorStamp, view: &crate::descriptor::View, decoded: &Decoded,
+    ) {
+        use crate::descriptor::View;
+        let Decoded::Image { resource, format: Some(_), dim: Some(_), mips: Some((_, n)), .. } = decoded else {
+            return;
+        };
+        if *n == 0 || !matches!(stamp.follows, Follows::Resources) {
+            return;
+        }
+        let ranges = self.policy_ranges.borrow();
+        let Some(range) = ranges.get(resource) else { return };
+        match view {
+            View::Shader(key, Some(_)) if key == resource && !super::super::textures::is_placed_key(*key) => {}
+            View::Placed(false, res, d) if res[0] == 3 && d[0] != 0 && d[1] == 4
+                && (u64::from(d[10]) | u64::from(d[11]) << 32) == range.start => {}
+            _ => return,
+        }
+        stamp.follows = Follows::PolicySlot { tables: Self::image_tables(heap) };
+    }
+
     pub(in crate::native) fn record_sampled_range(&self, key: usize, start: u64, len: u64) {
         if self.buffer_follow != Mode::Ranges || start == 0 || len == 0 {
             return;
@@ -184,12 +241,70 @@ impl<B: DescriptorBackend> NativeHost<B> {
         u8::from(heap.addresses.borrow().is_some()) | (u8::from(heap.strides.borrow().is_some()) << 1)
     }
 
+    /// Raw records may have changed when a lazy table was initialized,
+    /// including when no pool mapping has changed since the prior write.
+    pub(super) fn published_tables_match(heap: &NativeHeap<B>, stamp: &MirrorStamp) -> bool {
+        match stamp.follows {
+            Follows::ObjectSlot { tables } | Follows::PolicySlot { tables } => tables == Self::image_tables(heap),
+            _ => true,
+        }
+    }
+
     /// Check the existing slot. Cross-slot replay has its own stricter eligibility
     /// check for sampled images when SAMPLED_REPLAY is enabled.
     pub(super) fn slot_current(
         &self, heap: &NativeHeap<B>, index: usize, stamp: &MirrorStamp, memory: u64, epoch: u64,
         ticket_live: impl FnOnce() -> bool,
     ) -> bool {
+        if stamp.memory != memory && let Follows::ObjectSlot { tables } = stamp.follows {
+            let Some((key, version)) = stamp.resources else { return false };
+            let from = stamp.memory;
+            if self.buffer_follow != Mode::Ranges || !stamp.quick_buffer
+                || version == 0 || self.resource_version(key) != version
+                || !matches!(self.resources.borrow().get(&key), Some(Res::Buffer(..)))
+                || from > memory || memory - from > SLOT_HISTORY
+                || tables != Self::image_tables(heap)
+                || heap.pending_mirror.borrow().contains_key(&index)
+                || heap.typed_pending.borrow().has_slot_metadata(index)
+                || heap.shown(index).is_some() || !ticket_live()
+            { return false; }
+            let Some(&(addr, len, Some(_))) = heap.title_views.borrow().get(&index) else { return false };
+            let Some((start, end)) = Self::alias_range(addr, len) else { return false };
+            if !self.range_unchanged(from, memory, start, end) || self.memory.generation() != memory { return false; }
+            stamp.epoch.set(epoch);
+            return true;
+        }
+        if stamp.memory != memory && let Follows::PolicySlot { tables } = stamp.follows {
+            let Some((key, version)) = stamp.resources else { return false };
+            let tracked = self.policy_ranges.borrow();
+            let Some(range) = tracked.get(&key) else { return false };
+            if self.buffer_follow != Mode::Ranges || version == 0 || self.resource_version(key) != version
+                || heap.shown(index) != Some(key) || tables != Self::image_tables(heap)
+                || heap.pending_mirror.borrow().contains_key(&index)
+                || heap.typed_pending.borrow().has_slot_metadata(index)
+                || !matches!(self.resources.borrow().get(&key), Some(Res::Texture(_)))
+                || self.depths.borrow().contains_key(&key) || self.twins.borrow().contains_key(&key)
+                || self.unordered.borrow().contains(&key) || !ticket_live()
+            {
+                return false;
+            }
+            let from = range.proven.get();
+            if from > memory { return false; }
+            if memory - from > SLOT_HISTORY || from != memory && !self.image_log.borrow_mut().unchanged(
+                from, memory, range.start..range.end, || self.memory.generation(),
+                || self.memory.image_changes(from, memory),
+            ) {
+                // Rechecking an overlap or missing history can never prove
+                // the original allocation. A race can also give up safely.
+                drop(tracked);
+                self.forget_policy_range(key);
+                return false;
+            }
+            if self.memory.generation() != memory { return false; }
+            range.proven.set(memory);
+            stamp.epoch.set(epoch);
+            return true;
+        }
         if stamp.memory != memory
             && let Follows::Sampled { start, end, proven, tables } = &stamp.follows
         {
@@ -215,8 +330,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             stamp.epoch.set(epoch);
             return true;
         }
-        self.stamp_current(stamp, memory, epoch)
-            && (!self.strict_sampled || !matches!(stamp.follows, Follows::Sampled { .. }) || ticket_live())
+        Self::published_tables_match(heap, stamp)
+            && self.stamp_current(stamp, memory, epoch)
+            && (!self.strict_sampled || !matches!(stamp.follows, Follows::Sampled { .. } | Follows::PolicySlot { .. }) || ticket_live())
     }
 
     /// What a stamp for `view`, made at the pool table's generation `memory`, follows.
@@ -242,7 +358,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// What a quick buffer stamp over `[addr, addr + size)` follows: one naming no buffer object (`key`) is a
     /// constant or memory view.
-    pub(super) fn follows_quick(&self, key: Option<usize>, addr: u64, size: u64, memory: u64) -> Follows {
+    pub(super) fn follows_quick(&self, tables: u8, key: Option<usize>, addr: u64, size: u64, memory: u64) -> Follows {
+        if self.disjoint_slots && key.is_some() && self.buffer_follow == Mode::Ranges && addr != 0 && size != 0 {
+            return Follows::ObjectSlot { tables };
+        }
         if self.buffer_follow == Mode::Off || key.is_some() {
             Follows::Resources
         } else {
@@ -267,7 +386,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// before (the resources). Under `buffers-verify` it answers as before and counts what `buffers` would have kept.
     pub(super) fn follows_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> Option<bool> {
         let mode = self.buffer_follow;
-        if mode == Mode::Off || matches!(stamp.follows, Follows::Resources | Follows::Sampled { .. }) {
+        if mode == Mode::Off || matches!(stamp.follows, Follows::Resources | Follows::Sampled { .. } | Follows::PolicySlot { .. } | Follows::ObjectSlot { .. }) {
             return None;
         }
         // These name no single resource: before, the stamp held while the pool table and the resources epoch did.

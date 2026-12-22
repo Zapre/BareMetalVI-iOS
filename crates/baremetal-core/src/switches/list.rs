@@ -388,6 +388,8 @@ super::switches! {
         "1 checks sampled image tickets and clears a mismatched sampled image on a failed replacement with REMIRROR=ranges";
     SAMPLED_REPLAY: Bool = "off", Gpu, Experimental, OnlyOne,
         "1 reuses read-only sampled image descriptors across slots after disjoint mapping changes with REMIRROR=ranges";
+    DISJOINT_SLOTS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 keeps eligible plain buffer and trimmed texture slots when mapping changes miss their pages with REMIRROR=ranges";
     MIRROR_CACHE_LIMIT: Int = "8192", Gpu, Experimental, Value,
         "Entries in the descriptor-content cache; unset, 0 or not a number gives 8192";
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,

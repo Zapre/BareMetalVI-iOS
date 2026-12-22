@@ -149,6 +149,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
         let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
         let mut title = heap.title_views.borrow_mut();
+        let planes = u8::from(addresses.is_some()) | (u8::from(strides.is_some()) << 1);
         let (mut typed, mut images) = (heap.typed_pending.borrow_mut(), heap.images.borrow_mut());
         let (mut spanned, mut unmapped) = (heap.spanned.borrow_mut(), heap.unmapped.borrow_mut());
         let mut own = heap.own_buffers.borrow_mut();
@@ -250,7 +251,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         images.of.remove(&index);
                     }
                     pending.remove(&index);
-                    mirrored.insert(index, self.quick_stamp(record, memory, epoch, key, addr, size));
+                    mirrored.insert(index, self.quick_stamp(planes, record, (memory, epoch), key, addr, size));
                     self.count_quick(record, None, constant);
                 }
                 Quick::Nothing { kind: reason, .. }
@@ -488,9 +489,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn quick_stamp(
         &self,
+        tables: u8,
         record: [u8; 12],
-        memory: u64,
-        epoch: u64,
+        (memory, epoch): (u64, u64),
         key: Option<usize>,
         addr: u64,
         size: u32,
@@ -502,7 +503,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_buffer: true,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
-            follows: self.follows_quick(key, addr, u64::from(size), memory),
+            follows: self.follows_quick(tables, key, addr, u64::from(size), memory),
         }
     }
 }
@@ -536,7 +537,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let words = b
                     .words
                     .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
-                (words, Some(self.quick_stamp(record, memory, epoch, key, addr, size)))
+                (words, Some(self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size)))
             }
             Quick::Nothing { kind, .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>

@@ -317,6 +317,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     cache_mirrors: bool,
     strict_sampled: bool,
     sampled_replay: bool,
+    disjoint_slots: bool,
     keep_placed_srv: bool,
     span_prune: bool,
     fast_buffers: bool,
@@ -374,6 +375,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     range_log: RefCell<buffer_epoch::RangeLog>,
     /// Ranges of owned sample-only images fully mapped at registration. Remove on version changes.
     sampled_ranges: RefCell<CacheMap<usize, (u64, u64)>>,
+    policy_ranges: RefCell<CacheMap<usize, buffer_epoch::PolicyRange>>,
     image_log: RefCell<buffer_epoch::RangeLog>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
@@ -1019,6 +1021,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             strict_sampled: baremetal_core::switches::STRICT_SAMPLED.on(),
             sampled_replay: baremetal_core::switches::SAMPLED_REPLAY.on(),
+            disjoint_slots: baremetal_core::switches::DISJOINT_SLOTS.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
             mirror_releases: RefCell::default(),
@@ -1070,6 +1073,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffer_keys: RefCell::default(),
             range_log: RefCell::default(),
             sampled_ranges: RefCell::default(),
+            policy_ranges: RefCell::default(),
             image_log: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
@@ -3043,6 +3047,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        self.forget_policy_range(key);
         self.sampled_ranges.borrow_mut().remove(&key);
         self.note_buffer_kind(key);
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
@@ -3122,11 +3127,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.record != record {
             return false;
         }
-        self.stamp_current(stamp, memory, epoch) && self.sampled_ticket_live(stamp)
+        Self::published_tables_match(heap, stamp)
+            && self.stamp_current(stamp, memory, epoch)
+            && self.sampled_ticket_live(stamp)
     }
 
     fn sampled_ticket_live(&self, stamp: &MirrorStamp) -> bool {
-        !self.strict_sampled || !matches!(stamp.follows, buffer_epoch::Follows::Sampled { .. })
+        !self.strict_sampled || !matches!(stamp.follows, buffer_epoch::Follows::Sampled { .. } | buffer_epoch::Follows::PolicySlot { .. })
             || crate::descriptor::view_records().get(stamp.record).is_ok()
     }
 
@@ -4072,7 +4079,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
                 }
-                heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, key, addr, size));
+                heap.mark_mirrored(index, self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size));
                 self.count_quick(record, None, constant);
                 Some(Ok(true))
             }
@@ -4506,6 +4513,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if cacheable { self.cache_mirror(heap, index, &Rc::new(stamp.clone()), &view, &decoded); }
         else if self.cache_mirrors && miss.reason.get() == mirror_cache::Miss::Cold {
             miss.reason.set(mirror_cache::Miss::Uncacheable);
+        }
+        // No cache snapshot can carry the proof into another slot.
+        if self.disjoint_slots {
+            self.follow_policy_image(heap, &mut stamp, &view, &decoded);
         }
         heap.mark_mirrored(index, stamp);
         Ok(true)

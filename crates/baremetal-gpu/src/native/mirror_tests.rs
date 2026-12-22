@@ -5,6 +5,9 @@ use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 use baremetal_backend::guest_descriptor::GuestEntry;
 
+#[path = "policy_slot_tests.rs"]
+mod policy_slot_tests;
+
 #[derive(Default)]
 pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
