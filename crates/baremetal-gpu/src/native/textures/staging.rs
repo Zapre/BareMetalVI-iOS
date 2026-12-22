@@ -26,7 +26,7 @@ impl Job {
         let probe = probe_hash(
             Some(&self.pools),
             self.memory,
-            self.size,
+            self.read_size,
             Some(&self.layout),
             false,
             self.partial,
@@ -36,9 +36,13 @@ impl Job {
             tiled.resize(self.size, 0);
         }
         let tiled = &mut tiled[..self.size];
-        let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
+        // Layout::detile requires an initialized full-size slice. Keep the
+        // reusable scratch, but only read and compare the retained prefix.
+        // The skipped end can contain bytes from a previous, unrelated job.
+        let retained = &mut tiled[..self.read_size];
+        let unreadable = retained::read_part(Some(&self.pools), self.memory, self.size, 0, retained, self.partial);
         let read = started.elapsed();
-        let hash = crate::native::content_hash::hash(tiled);
+        let hash = crate::native::content_hash::hash(retained);
         let changed = self.last != Some(hash);
         // #14: the part hashes of a change, recorded at its upload; with those of what the host
         // texture holds, only the parts that differ are detiled.
@@ -49,7 +53,7 @@ impl Job {
         });
         let hashed = started.elapsed();
         let addressable = self.layout.addressable();
-        let blank = changed && addressable && is_all_zero(tiled);
+        let blank = changed && addressable && is_all_zero(&tiled[..self.read_size]);
         // Detiling a change asks for about its size again, a level at a time.
         if changed && !(blank && self.uploaded_mips == 0) && !room(self.size) {
             return None;
@@ -96,6 +100,10 @@ impl Job {
                 )
             }
         });
+        #[cfg(target_vendor = "apple")]
+        if self.read_size < self.size {
+            memory_trace::retained_read(self.size, self.read_size, self.last.is_none());
+        }
         Some(Ready {
             #[cfg(target_vendor = "apple")]
             comparison,
@@ -103,7 +111,7 @@ impl Job {
             row_base,
             key: self.key,
             serial: self.serial,
-            bytes: self.size,
+            bytes: self.read_size,
             hash,
             probe,
             unreadable,

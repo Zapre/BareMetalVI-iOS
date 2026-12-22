@@ -40,6 +40,7 @@ const UNORDERED_ACCESS: u32 = 4;
 mod attachments;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod bake;
+mod retained;
 mod staging;
 mod subresource;
 
@@ -422,16 +423,11 @@ const DROP_SECOND_MIP_MIN_SIDE: u32 = 4096;
 /// blurrier and integer texel loads address the smaller texture; render targets, UAV and 3D
 /// textures are never touched.
 pub fn drop_top_mip_levels() -> usize {
-    static LEVELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     #[cfg(test)]
     if DROP_TOP_MIP_FORCED.with(std::cell::Cell::get) {
         return 1;
     }
-    *LEVELS.get_or_init(|| match std::env::var("BAREMETAL_TEXTURE_DROP_TOP_MIP").as_deref() {
-        Ok("1") => 1,
-        Ok("2") => 2,
-        _ => 0,
-    })
+    retained::setting().0
 }
 
 #[cfg(test)]
@@ -1119,6 +1115,8 @@ struct Watch {
     /// Title texture key to (address, bytes, whether it is a render target: its first sight is
     /// its baseline, not a change; which texture of that key: [`Tracked::serial`]).
     entries: FastMap<usize, (usize, usize, bool, u64)>,
+    /// Full mapping extents for scanner entries watching only retained levels.
+    originals: FastMap<usize, usize>,
     /// The pool table of the title host that realized each watched texture, so pool-backed scans
     /// read in userspace rather than trapping into Mach VM per page.
     pools: FastMap<usize, Arc<PoolTable>>,
@@ -1143,6 +1141,7 @@ impl Watch {
     /// its memory uploaded over what was drawn into it.
     fn released(&mut self, key: usize) {
         self.entries.remove(&key);
+        self.originals.remove(&key);
         self.pools.remove(&key);
         self.dirty.remove(&key);
         #[cfg(target_vendor = "apple")]
@@ -1156,6 +1155,25 @@ impl Watch {
 type Watched = std::sync::Mutex<Option<Watch>>;
 
 static WATCH: Watched = std::sync::Mutex::new(None);
+
+impl Watch {
+    fn register_sampled(&mut self, key: usize, entry: (usize, usize, bool, u64), full: usize) -> bool {
+        let slot = self.entries.entry(key).or_insert(entry);
+        if slot.3 != entry.3 {
+            return false;
+        }
+        // A GPU write can force a whole read for the same generation.
+        if !slot.2 && slot.0 == entry.0 {
+            slot.1 = entry.1;
+            if entry.1 < full {
+                self.originals.insert(key, full);
+            } else if !self.originals.is_empty() {
+                self.originals.remove(&key);
+            }
+        }
+        true
+    }
+}
 
 fn watch<R>(f: impl FnOnce(&mut Watch) -> R) -> R {
     watch_in(&WATCH, f)
@@ -1237,8 +1255,8 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
             (w.entries.get(&key) == Some(&entry))
                 .then(|| (w.seen.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
         };
-        let Some((state @ (before, _), was_partial, pool)) = watch_in(watched, |w| {
-            known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned()))
+        let Some((state @ (before, _), was_partial, pool, original)) = watch_in(watched, |w| {
+            known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned(), w.originals.get(&key).copied()))
         }) else {
             continue;
         };
@@ -1246,7 +1264,10 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
-            unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
+            unreadable |= match original {
+                Some(full) => retained::read_part(pool.as_deref(), at, full, off, &mut buf[..n], was_partial),
+                None => !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial),
+            };
             h.update(&buf[..n]);
             scan_pace(n);
         }
@@ -1620,7 +1641,12 @@ fn probe_hash(
 /// shortcut: a first write that misses both the middle and the coarse mip samples of a blank
 /// texture outside [`TextureInfo::is_alpha_atlas`] (which [`probe_nonzero_whole`] checks once per
 /// frame) waits for the scanner; textures written whole or streamed coarse-first are seen at once.
+#[cfg(test)]
 fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>) -> bool {
+    probe_nonzero_in(None, at, size, layout, scratch)
+}
+
+fn probe_nonzero_in(memory: Option<&PoolTable>, at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>) -> bool {
     if size == 0 {
         return false;
     }
@@ -1652,8 +1678,13 @@ fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>)
         if scratch.len() < n {
             scratch.resize(n, 0);
         }
-        if super::safe_read((at + off) as *const u8, &mut scratch[..n])
-            && scratch[..n].iter().any(|&b| b != 0)
+        let sampled = if let Some(full) = retained::probe_extent(size, Some(layout)) {
+            retained::read_part(memory, at, full, off, &mut scratch[..n], false);
+            true
+        } else {
+            super::safe_read((at + off) as *const u8, &mut scratch[..n])
+        };
+        if sampled && scratch[..n].iter().any(|&b| b != 0)
         {
             return true;
         }
@@ -1680,6 +1711,7 @@ fn probe_read(
     scratch: &mut Vec<u8>,
     mut seen: impl FnMut(&[u8]),
 ) {
+    let original = retained::probe_extent(size, layout);
     if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
         const CHUNK: usize = 1 << 20;
         let cap = size.min(CHUNK);
@@ -1688,7 +1720,11 @@ fn probe_read(
         }
         for off in (0..size).step_by(CHUNK) {
             let n = CHUNK.min(size - off);
-            read_bytes(memory, at + off, &mut scratch[..n], known_partial);
+            if let Some(full) = original {
+                retained::read_part(memory, at, full, off, &mut scratch[..n], known_partial);
+            } else {
+                read_bytes(memory, at + off, &mut scratch[..n], known_partial);
+            }
             seen(&scratch[..n]);
         }
         return;
@@ -1718,7 +1754,9 @@ fn probe_read(
     }
     for &off in &offsets[..count] {
         let n = PROBE_SAMPLE.min(size - off);
-        if !super::safe_read((at + off) as *const u8, &mut scratch[..n]) {
+        if let Some(full) = original {
+            retained::read_part(memory, at, full, off, &mut scratch[..n], known_partial);
+        } else if !super::safe_read((at + off) as *const u8, &mut scratch[..n]) {
             scratch[..n].fill(0);
         }
         seen(&scratch[..n]);
@@ -1946,8 +1984,8 @@ fn probe_round<B: ResourceBackend>(
         probed += 1;
         let at = t.info.memory as usize;
         let sample = if hot_serial.is_some() {
-            ProbeSample::Hot(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), false, t.partial, scratch))
-        } else { ProbeSample::Blank(probe_nonzero(at, t.info.size, &t.info.layout, scratch)) };
+            ProbeSample::Hot(probe_hash(Some(memory), at, t.sync_size(), Some(&t.info.layout), false, t.partial, scratch))
+        } else { ProbeSample::Blank(probe_nonzero_in(Some(memory), at, t.sync_size(), &t.info.layout, scratch)) };
         let leave = apply_probe(t, key, hot_serial, sample, dirty, &mut whole, &mut spare);
         if leave {
             remove(keys, idx, &mut start, wrapped);
@@ -2884,7 +2922,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     self.at_pool.entry(origin).or_default().push(first);
                 }
                 watch(|w| {
-                    w.entries.insert(first, (heir_at, t.info.size, false, t.serial));
+                    w.entries.insert(first, (heir_at, t.sync_size(), false, t.serial));
+                    if t.sync_size() < t.info.size {
+                        w.originals.insert(first, t.info.size);
+                    }
                     w.pools.insert(first, pools);
                 });
                 if t.dropped > t.info.dropped_levels() {
@@ -3015,13 +3056,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         PLACED_AGAIN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pools = self.host.memory();
         let at = t.info.memory as usize;
-        let changed = if t.info.size <= PLACED_WHOLE {
-            let mut tiled = vec![0u8; t.info.size];
+        let size = t.sync_size();
+        let changed = if size <= PLACED_WHOLE {
+            let mut tiled = vec![0u8; size];
             let _ = read_into(Some(&pools), at, &mut tiled, t.partial);
             t.last != Some(crate::native::content_hash::hash(&tiled))
         } else {
             // Its samples, as at its last whole read ([`probe_read`]).
-            t.probe.is_some_and(|p| p != probe_hash(Some(&pools), at, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf))
+            t.probe.is_some_and(|p| p != probe_hash(Some(&pools), at, size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf))
         };
         if t.hot_until == 0 {
             self.hot_keys.push(owner);
@@ -3791,7 +3833,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 bytes += t.info.size;
                 glyphs.push(ProbeJob {
                     key, serial: t.serial, last: t.last, uploads: t.uploads,
-                    at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(),
+                    at: t.info.memory as usize, size: t.sync_size(), layout: t.info.layout.clone(),
                     partial: t.partial, blank: t.blank,
                 });
             }
@@ -3812,7 +3854,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     let t = self.textures.get(key)?;
                     Some(ProbeJob {
                         key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
-                        at: t.info.memory as usize, size: t.info.size, layout: t.info.layout.clone(),
+                        at: t.info.memory as usize, size: t.sync_size(), layout: t.info.layout.clone(),
                         partial: t.partial, blank: t.blank,
                     })
                 })
@@ -3913,6 +3955,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 pools: pools.clone(),
                 memory: t.info.memory as usize,
                 size: t.info.size,
+                read_size: t.sync_size(),
                 format: t.info.format,
                 dimension: t.info.dimension,
                 layout: t.info.layout.clone(),
@@ -3967,6 +4010,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             };
             let key = r.key;
+            if t.sync_size() != r.bytes {
+                watch(|w| { w.dirty.insert(key); });
+                continue;
+            }
             #[cfg(target_vendor = "apple")]
             if r.row_base.is_some() && t.last != r.row_base && t.last != Some(r.hash) {
                 watch(|w| { w.dirty.insert(key); });
@@ -3974,7 +4021,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             t.partial = r.unreadable;
             t.skipped = 0;
-            let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
+            let entry = (t.info.memory as usize, t.sync_size(), t.info.render_target(), t.serial);
             cost.first += u64::from(t.last.is_none());
             // What a probe of this memory reads: the next one reports a write since, not this
             // content again (a texture's first probe used to, and that was a whole read wasted).
@@ -3990,7 +4037,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     t.sampled_sees_writes = true;
                 }
                 if !t.kept_from_memory() {
-                    read.push((key, entry, r.hash, r.unreadable));
+                    read.push((key, entry, r.hash, r.unreadable, t.info.size));
                 }
                 #[cfg(target_vendor = "apple")]
                 t.write_watch.clear_applied_hints();
@@ -4071,33 +4118,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 glyph_keys.push(key);
             }
             if !t.kept_from_memory() {
-                read.push((key, entry, r.hash, r.unreadable));
+                read.push((key, entry, r.hash, r.unreadable, t.info.size));
             }
         }
         let pools = host.memory();
-        watch(|w| {
-            for (key, entry, hash, unreadable) in read {
-                let (_, _, target, serial) = entry;
-                let watch_entry = if target {
-                    w.entries.get(&key).is_some_and(|e| e.3 == serial)
-                } else {
-                    w.entries.entry(key).or_insert(entry).3 == serial
-                };
-                if watch_entry {
-                    w.pools.entry(key).or_insert_with(|| pools.clone());
-                    *w.epoch.entry(key).or_default() += 1;
-                    if unreadable {
-                        w.partial.insert(key);
-                    } else {
-                        w.partial.remove(&key);
-                    }
-                    // What the scanner reported while this was read is this same content.
-                    if w.seen.insert(key, hash) == Some(hash) {
-                        w.dirty.remove(&key);
-                    }
-                }
-            }
-        });
+        flush_read_watch(&pools, read);
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             cost.upload = started.elapsed();
             cost.log(self.shared.len());
@@ -4105,8 +4130,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 }
 
-#[cfg(target_vendor = "apple")]
-type ReadWatchEntry = (usize, (usize, usize, bool, u64), crate::native::content_hash::Hash, bool);
+type ReadWatchEntry = (usize, (usize, usize, bool, u64), crate::native::content_hash::Hash, bool, usize);
 
 #[cfg(target_vendor = "apple")]
 struct AppliedMetaArgs {
@@ -4123,6 +4147,7 @@ struct AppliedMetaArgs {
 #[cfg(target_vendor = "apple")]
 struct PendingUpload {
     target: baremetal_metal::gfx::UploadTarget,
+    read_size: usize,
     levels: Vec<Level>,
     key: usize,
     serial: u64,
@@ -4150,18 +4175,17 @@ impl PendingSyncApply {
     }
 }
 
-#[cfg(target_vendor = "apple")]
 fn flush_read_watch(pools: &Arc<PoolTable>, read: Vec<ReadWatchEntry>) {
     if read.is_empty() {
         return;
     }
     watch(|w| {
-        for (key, entry, hash, unreadable) in read {
+        for (key, entry, hash, unreadable, full) in read {
             let (_, _, target, serial) = entry;
             let watch_entry = if target {
                 w.entries.get(&key).is_some_and(|e| e.3 == serial)
             } else {
-                w.entries.entry(key).or_insert(entry).3 == serial
+                w.register_sampled(key, entry, full)
             };
             if watch_entry {
                 w.pools.entry(key).or_insert_with(|| pools.clone());
@@ -4197,7 +4221,7 @@ fn apply_uploaded_metadata(
     let key = args.key;
     t.partial = args.unreadable;
     t.skipped = 0;
-    let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
+    let entry = (t.info.memory as usize, t.sync_size(), t.info.render_target(), t.serial);
     cost.first += u64::from(t.last.is_none());
     let sampled = t.probe.replace(args.r_probe);
     let covered = args.comparison.filter(|_| args.detiled.is_ok()).is_some_and(|comparison| {
@@ -4269,7 +4293,7 @@ fn apply_uploaded_metadata(
         glyph_keys.push(key);
     }
     if !t.kept_from_memory() {
-        read.push((key, entry, args.hash, args.unreadable));
+        read.push((key, entry, args.hash, args.unreadable, t.info.size));
     }
 }
 
@@ -4306,6 +4330,10 @@ impl Title<baremetal_metal::metal::Metal> {
                 continue;
             };
             let key = r.key;
+            if t.sync_size() != r.bytes {
+                watch(|w| { w.dirty.insert(key); });
+                continue;
+            }
             if r.row_base.is_some() && t.last != r.row_base && t.last != Some(r.hash) {
                 watch(|w| { w.dirty.insert(key); });
                 continue;
@@ -4313,7 +4341,7 @@ impl Title<baremetal_metal::metal::Metal> {
             let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
                 t.partial = r.unreadable;
                 t.skipped = 0;
-                let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
+                let entry = (t.info.memory as usize, t.sync_size(), t.info.render_target(), t.serial);
                 cost.first += u64::from(t.last.is_none());
                 t.probe.replace(r.probe);
                 if t.sampled_sees_writes {
@@ -4322,7 +4350,7 @@ impl Title<baremetal_metal::metal::Metal> {
                     t.sampled_sees_writes = true;
                 }
                 if !t.kept_from_memory() {
-                    read.push((key, entry, r.hash, r.unreadable));
+                    read.push((key, entry, r.hash, r.unreadable, t.info.size));
                 }
                 t.write_watch.clear_applied_hints();
                 cost.unchanged += 1;
@@ -4332,6 +4360,7 @@ impl Title<baremetal_metal::metal::Metal> {
             if seen_targets.insert(target.ptr_id()) {
                 uploads.push(PendingUpload {
                     target,
+                    read_size: r.bytes,
                     levels,
                     key,
                     serial: r.serial,
@@ -4401,6 +4430,10 @@ impl Title<baremetal_metal::metal::Metal> {
             let Some(t) = textures.get_mut(&u.key).filter(|t| t.serial == u.serial && !t.kept_from_memory()) else {
                 continue;
             };
+            if u.read_size != t.sync_size() {
+                watch(|w| { w.dirty.insert(u.key); });
+                continue;
+            }
             apply_uploaded_metadata(
                 t,
                 barrier_mapped,
@@ -4536,7 +4569,7 @@ fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec
     if round == 0 {
         ProbeSample::Hot(probe_hash(Some(memory), job.at, job.size, Some(&job.layout), false, job.partial, scratch))
     } else {
-        ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, scratch))
+        ProbeSample::Blank(probe_nonzero_in(Some(memory), job.at, job.size, &job.layout, scratch))
     }
 }
 
@@ -4602,6 +4635,8 @@ pub(super) struct Job {
     pools: Arc<PoolTable>,
     memory: usize,
     size: usize,
+    /// Prefix needed by the sampled copy, always the whole size in the default mode.
+    read_size: usize,
     format: u32,
     dimension: Dimension,
     layout: Layout,
@@ -5480,7 +5515,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let replaced = Replaced {
             version: self.host.version_of(old),
             memory: t.info.memory as usize,
-            size: t.info.size,
+            size: t.sync_size(),
             layout: t.info.layout.clone(),
             partial: t.partial,
             probe: t.probe,
@@ -5537,7 +5572,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             live += 1;
             let is_watched = watched.contains(&key) || self.unloaded.contains(&key);
             unwatched += u32::from(!is_watched);
-            let now = probe_hash(Some(&pools), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, &mut scratch);
+            let now = probe_hash(Some(&pools), t.info.memory as usize, t.sync_size(), Some(&t.info.layout), false, t.partial, &mut scratch);
             if now == probe {
                 continue;
             }

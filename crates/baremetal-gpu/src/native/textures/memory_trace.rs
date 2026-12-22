@@ -346,3 +346,33 @@ fn union_bytes_counts_overlapping_and_repeated_ranges_once() {
     );
     assert_eq!(union_bytes(Vec::new()), 0);
 }
+
+/// Prefix reads that completed staging. Count logical bytes, including
+/// unmapped pages that a full read would have filled with zeros. The totals
+/// are sampled while other staging workers may still be adding to them.
+pub(super) fn retained_read(full: usize, retained: usize, fresh: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| super::memory_period().is_some()) {
+        return;
+    }
+    static JOBS: AtomicU64 = AtomicU64::new(0);
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    KEPT.fetch_add(retained as u64, Relaxed);
+    SKIPPED.fetch_add((full - retained) as u64, Relaxed);
+    if fresh {
+        FIRST.fetch_add(1, Relaxed);
+    }
+    let jobs = JOBS.fetch_add(1, Relaxed) + 1;
+    if jobs.is_power_of_two() || jobs.is_multiple_of(1024) {
+        tracing::info!(
+            jobs,
+            first = FIRST.load(Relaxed),
+            logical_kept = KEPT.load(Relaxed),
+            logical_skipped = SKIPPED.load(Relaxed),
+            "retained mip reads so far"
+        );
+    }
+}

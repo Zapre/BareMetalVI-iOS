@@ -413,6 +413,7 @@ mod tests {
                     pools: Arc::new(PoolTable::default()),
                     memory: m.as_ptr() as usize,
                     size: m.len(),
+                    read_size: m.len(),
                     format: 28,
                     dimension: Dimension::Tex2d,
                     layout: layout(),

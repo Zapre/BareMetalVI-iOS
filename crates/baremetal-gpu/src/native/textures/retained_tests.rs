@@ -1,0 +1,408 @@
+use super::*;
+use crate::native::host::mirror_tests::Recording;
+use baremetal_formats::texture::{Desc, Swizzle};
+
+const KEY: usize = 0x51f00;
+
+struct Force(Option<bool>);
+impl Force {
+    fn enabled() -> Self {
+        Self(TEST_RETAINED.replace(Some(true)))
+    }
+}
+impl Drop for Force {
+    fn drop(&mut self) {
+        TEST_RETAINED.set(self.0);
+    }
+}
+
+fn image(swizzle: Swizzle, bytes: u32, side: u32, height: u32, mips: u32) -> TextureInfo {
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: side,
+        height,
+        depth: 1,
+        mips,
+        element_bytes: bytes,
+        block: 4,
+        samples: 1,
+        swizzle,
+    })
+    .unwrap();
+    TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: if bytes == 8 { 71 } else { 78 },
+        width: side,
+        height,
+        depth_or_layers: 1,
+        flags: 0,
+        memory: std::ptr::null(),
+        size: layout.size as usize,
+        layout,
+    }
+}
+
+fn job(info: &TextureInfo, skip: usize, bytes: usize) -> Job {
+    Job {
+        #[cfg(target_vendor = "apple")]
+        snapshot: None,
+        #[cfg(target_vendor = "apple")]
+        rows: false,
+        key: KEY,
+        serial: 1,
+        pools: Arc::new(PoolTable::default()),
+        memory: info.memory as usize,
+        size: info.size,
+        read_size: bytes,
+        format: info.format,
+        dimension: info.dimension,
+        layout: info.layout.clone(),
+        last: None,
+        parts: None,
+        uploaded_mips: 0,
+        partial: false,
+        skip,
+    }
+}
+
+fn compare(a: &Ready, b: &Ready) {
+    assert_eq!(a.blank, b.blank);
+    assert_eq!(a.unreadable, b.unreadable);
+    let (aa, ma, ra) = a.levels.as_ref().unwrap();
+    let (bb, mb, rb) = b.levels.as_ref().unwrap();
+    assert!(ra.is_ok() && rb.is_ok());
+    assert_eq!((aa.len(), ma), (bb.len(), mb));
+    for (x, y) in aa.iter().zip(bb) {
+        assert_eq!(
+            (x.mip, x.slice, x.row, x.slice_pitch),
+            (y.mip, y.slice, y.row, y.slice_pitch)
+        );
+        assert!(x.texels == y.texels, "different mip {}", x.mip);
+    }
+}
+
+#[test]
+fn parsing_and_unsupported_inputs_keep_the_full_read() {
+    for (value, expected) in [
+        ("0", (0, false)),
+        ("1", (1, false)),
+        ("2", (2, false)),
+        ("1,retained", (1, true)),
+        ("2,retained", (2, true)),
+        ("2,other", (0, false)),
+        ("retained", (0, false)),
+    ] {
+        assert_eq!(parse(Some(value)), expected);
+    }
+    let i = image(Swizzle::SW_4KB_S, 16, 1024, 1024, 11);
+    assert_eq!(prefix(&i, 1), Some(344 * 1024));
+    assert_eq!(prefix(&i, 0), None);
+    assert_eq!(prefix(&i, 11), None);
+    for flags in [RENDER_TARGET, UNORDERED_ACCESS, DEPTH_STENCIL] {
+        let mut bad = i.clone();
+        bad.flags = flags;
+        assert_eq!(prefix(&bad, 1), None);
+    }
+    for bad in [
+        TextureInfo {
+            size: i.size - 1,
+            ..i.clone()
+        },
+        TextureInfo {
+            format: 28,
+            ..i.clone()
+        },
+        TextureInfo {
+            height: 4,
+            ..i.clone()
+        },
+        TextureInfo {
+            depth_or_layers: 2,
+            ..i.clone()
+        },
+        TextureInfo {
+            dimension: Dimension::Tex3d,
+            ..i.clone()
+        },
+        image(Swizzle::LINEAR, 16, 1024, 1024, 11),
+    ] {
+        assert_eq!(prefix(&bad, 1), None);
+    }
+    let mut bad = i.clone();
+    bad.layout.mips[1].offset += 1;
+    assert_eq!(prefix(&bad, 1), None);
+    bad = i.clone();
+    bad.layout.mips.last_mut().unwrap().tail = None;
+    assert_eq!(prefix(&bad, 1), None);
+}
+
+#[test]
+fn every_kept_level_matches_with_unrelated_bytes_left_in_scratch() {
+    let mut checked = 0;
+    for sw in [
+        Swizzle::SW_4KB_S,
+        Swizzle::SW_4KB_D,
+        Swizzle::SW_64KB_S,
+        Swizzle::SW_64KB_D,
+        Swizzle::SW_4KB_S_X,
+        Swizzle::SW_64KB_S_X,
+    ] {
+        for (w, h, n) in [(1024, 1024, 11), (981, 467, 9), (2048, 1024, 3)] {
+            for bytes in [8, 16] {
+                let mut info = image(sw, bytes, w, h, n);
+                if !info.layout.addressable() {
+                    continue;
+                }
+                let data: Vec<u8> = (0..info.size)
+                    .map(|i| (i ^ (i >> 9) ^ (i >> 17)) as u8)
+                    .collect();
+                info.memory = data.as_ptr();
+                let mut scratch = vec![0xa7; info.size];
+                for skip in 1..n as usize {
+                    let len = prefix(&info, skip).expect("nonempty reverse layout");
+                    let old = job(&info, skip, info.size).read(&mut Vec::new()).unwrap();
+                    scratch.fill(0xa7);
+                    let new = job(&info, skip, len).read(&mut scratch).unwrap();
+                    assert_eq!(new.bytes, len);
+                    assert!(scratch[len..].iter().all(|&x| x == 0xa7));
+                    assert_eq!(new.hash, crate::native::content_hash::hash(&data[..len]));
+                    compare(&old, &new);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked >= 160, "checked {checked}");
+}
+
+fn apply(t: &mut Title<Recording>, job: &Job) {
+    let ready = job.read(&mut Vec::new()).unwrap();
+    t.sync_apply(Prepared {
+        ready: vec![ready],
+        took: Default::default(),
+    });
+}
+
+#[test]
+fn scan_blank_write_transfer_and_restore_share_one_range() {
+    let _force = Force::enabled();
+    let mut info = image(Swizzle::SW_4KB_S, 16, 1024, 1024, 11);
+    let mut mem = vec![0u8; info.size];
+    info.memory = mem.as_ptr();
+    let len = prefix(&info, 1).unwrap();
+    let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+    t.texture_created(KEY, info.clone());
+    assert!(t.realize(KEY));
+    t.replace_levels(KEY, 1, &info.host_desc_without(1).unwrap(), 1)
+        .unwrap();
+    let one = |t: &Title<Recording>, k| t.jobs(vec![k]).pop().unwrap();
+    let fresh = one(&t, KEY);
+    assert_eq!((fresh.size, fresh.read_size), (info.size, len));
+    apply(&mut t, &fresh);
+    assert!(t.textures[&KEY].blank);
+    let mut local = Watch::default();
+    watch(|w| {
+        assert_eq!(w.entries[&KEY].1, len);
+        local.entries.insert(KEY, w.entries[&KEY]);
+        local.seen.insert(KEY, w.seen[&KEY]);
+    });
+    let isolated = std::sync::Mutex::new(Some(local));
+    let round = || scan_round(&isolated, &mut vec![0; 65536], false).textures;
+    assert_eq!(round(), [1, len as u64, 0]);
+    mem[len..].fill(0xb5);
+    assert_eq!(round(), [1, len as u64, 0]);
+    let again = one(&t, KEY);
+    assert!(again.read(&mut Vec::new()).unwrap().levels.is_none());
+    assert!(!probe_nonzero(
+        info.memory as usize,
+        len,
+        &info.layout,
+        &mut Vec::new()
+    ));
+    mem[..len].fill(0x2a);
+    assert!(probe_nonzero(
+        info.memory as usize,
+        len,
+        &info.layout,
+        &mut Vec::new()
+    ));
+    assert_eq!(round(), [1, len as u64, 1]);
+    apply(&mut t, &again);
+    assert!(!t.textures[&KEY].blank);
+    assert_eq!(
+        t.textures[&KEY].last,
+        Some(crate::native::content_hash::hash(&mem[..len]))
+    );
+    t.texture_created(KEY + 1, info.clone());
+    assert!(t.realize(KEY + 1));
+    assert_eq!(t.owner_of(KEY + 1), KEY);
+    t.texture_released(KEY);
+    watch(|w| assert_eq!(w.entries[&(KEY + 1)].1, len));
+    let old = one(&t, KEY + 1);
+    t.replace_levels(KEY + 1, 0, &info.desc().unwrap(), 0)
+        .unwrap();
+    apply(&mut t, &old);
+    assert_eq!(t.textures[&(KEY + 1)].last, None);
+    let restored = one(&t, KEY + 1);
+    assert_eq!((restored.skip, restored.read_size), (0, info.size));
+    let check = restored.read(&mut Vec::new()).unwrap();
+    assert!(check.levels.unwrap().0[0].texels.iter().all(|&v| v == 0xb5));
+    apply(&mut t, &restored);
+    watch(|w| assert_eq!(w.entries[&(KEY + 1)].1, info.size));
+    assert_eq!(
+        t.textures[&(KEY + 1)].last,
+        Some(crate::native::content_hash::hash(&mem))
+    );
+    t.texture_released(KEY + 1);
+}
+
+#[test]
+#[ignore = "paired release measurements with generated BC images"]
+fn paired_retained_reads() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    for (w, skip, sw) in [
+        (1024, 1, Swizzle::SW_4KB_S),
+        (2048, 2, Swizzle::SW_64KB_S),
+        (4096, 2, Swizzle::SW_4KB_S),
+    ] {
+        let mut info = image(sw, 16, w, w, w.ilog2() + 1);
+        let data: Vec<u8> = (0..info.size)
+            .map(|i| (i ^ (i >> 9) ^ (i >> 17)) as u8)
+            .collect();
+        info.memory = data.as_ptr();
+        let len = prefix(&info, skip).unwrap();
+        let mut old = job(&info, skip, info.size);
+        let mut new = job(&info, skip, len);
+        let a = old.read(&mut Vec::new()).unwrap();
+        let b = new.read(&mut Vec::new()).unwrap();
+        compare(&a, &b);
+        let mut scratch = vec![0xa7; info.size];
+        for mode in ["fresh", "reuse", "unchanged"] {
+            if mode == "unchanged" {
+                old.last = Some(a.hash);
+                new.last = Some(b.hash);
+            }
+            let n = (32_usize << 20).div_ceil(info.size);
+            let mut run = |job: &Job| {
+                let start = Instant::now();
+                for _ in 0..n {
+                    if mode == "fresh" {
+                        scratch = Vec::new();
+                    }
+                    let r = job.read(&mut scratch).unwrap();
+                    assert_eq!(r.levels.is_none(), mode == "unchanged");
+                    black_box(r);
+                }
+                start.elapsed().as_nanos()
+            };
+            for pair in 0..=16 {
+                let mut ns = [0; 2];
+                for index in [pair % 2, 1 - pair % 2] {
+                    ns[index] = run([&old, &new][index]);
+                }
+                if pair != 0 {
+                    println!(
+                        "retained {w} {skip} {mode} {n} {} {len} {pair} {} {}",
+                        info.size, ns[0], ns[1]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reads_only_a_mapped_tail_then_follows_the_next_mapping() {
+    let _force = Force::enabled();
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    let mut info = image(Swizzle::SW_64KB_S, 16, 1024, 1024, 11);
+    let mut mem = vec![0x39u8; info.size];
+    info.memory = mem.as_ptr();
+    let base = mem.as_ptr() as usize;
+    let page = 65536;
+    let len = prefix(&info, 1).unwrap();
+    let pool = PoolInfo {
+        id: 7,
+        base,
+        len: info.size,
+        memory_entry: None,
+    };
+    let old = job(&info, 1, info.size);
+    let mut new = job(&info, 1, len);
+    new.pools = old.pools.clone();
+    old.pools.pool_created(&pool);
+    old.pools.mapped(base + len, info.size - len, &pool, len);
+    // Although the backing array remains readable, no retained page is mapped.
+    let mut scratch = vec![0x55; info.size];
+    let absent = new.read(&mut scratch).unwrap();
+    assert!(absent.unreadable && absent.blank && scratch[..len].iter().all(|&v| v == 0));
+    assert!(scratch[len..].iter().all(|&v| v == 0x55));
+    let mut w = Watch::default();
+    assert!(w.register_sampled(KEY, (base, len, false, 1), info.size));
+    w.pools.insert(KEY, old.pools.clone());
+    w.seen.insert(KEY, absent.hash);
+    let watched = std::sync::Mutex::new(Some(w));
+    let scan = || scan_round(&watched, &mut vec![0; page], false).textures;
+    let nonzero = || probe_nonzero_in(Some(&old.pools), base, len, &info.layout, &mut Vec::new());
+    assert!(!nonzero());
+    assert_eq!(scan(), [1, len as u64, 0]);
+    assert_eq!(scan(), [1, len as u64, 0]);
+    old.pools.mapped(base, page, &pool, 0);
+    assert!(nonzero());
+    assert_eq!(scan(), [1, len as u64, 1]);
+    assert_eq!(scan(), [1, len as u64, 0]);
+    let first = new.read(&mut scratch).unwrap();
+    assert!(first.unreadable && !first.blank);
+    watch_in(&watched, |w| assert_eq!(w.seen[&KEY], first.hash));
+    compare(&old.read(&mut Vec::new()).unwrap(), &first);
+    new.last = Some(first.hash);
+    old.pools.mapped(base + page, len - page, &pool, page);
+    let all = new.read(&mut scratch).unwrap();
+    assert!(!all.unreadable);
+    compare(&old.read(&mut Vec::new()).unwrap(), &all);
+    old.pools.unmapped(base, page);
+    mem[..page].fill(0x67);
+    let gap = new.read(&mut scratch).unwrap();
+    assert!(gap.unreadable);
+    assert_eq!(scan(), [1, len as u64, 1]);
+    watch_in(&watched, |w| assert_eq!(w.seen[&KEY], gap.hash));
+    compare(&old.read(&mut Vec::new()).unwrap(), &gap);
+    assert!(scratch[..page].iter().all(|&v| v == 0));
+    old.pools.mapped(base, page, &pool, 0);
+    let remap = new.read(&mut scratch).unwrap();
+    assert!(!remap.unreadable);
+    assert_ne!(remap.hash, all.hash);
+    compare(&old.read(&mut Vec::new()).unwrap(), &remap);
+}
+
+#[test]
+fn stale_short_jobs_cannot_move_a_whole_image_baseline() {
+    let _force = Force::enabled();
+    let mut info = image(Swizzle::SW_64KB_S, 16, 1024, 1024, 11);
+    let mem = vec![0xf3; info.size];
+    info.memory = mem.as_ptr();
+    let k = KEY + 2;
+    let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+    t.texture_created(k, info.clone());
+    assert!(t.realize(k));
+    t.replace_levels(k, 1, &info.host_desc_without(1).unwrap(), 1)
+        .unwrap();
+    let fresh = t.jobs(vec![k]).pop().unwrap();
+    assert!(fresh.read_size < info.size);
+    for flags in [(true, false, 0), (false, true, 0), (false, false, u32::MAX)] {
+        let x = t.textures.get_mut(&k).unwrap();
+        (x.gpu_written, x.barrier_owned, x.uploaded_mips) = flags;
+        assert_eq!(x.sync_size(), info.size);
+    }
+    apply(&mut t, &fresh);
+    assert!(t.textures[&k].last.is_none());
+    watch(|w| assert!(w.dirty.contains(&k)));
+    let whole = t.jobs(vec![k]).pop().unwrap();
+    apply(&mut t, &whole);
+    assert_eq!(
+        t.textures[&k].last,
+        Some(crate::native::content_hash::hash(&mem))
+    );
+    t.texture_released(k);
+}
