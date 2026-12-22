@@ -235,6 +235,26 @@ costs a minute, not the whole build. `--drop=-DRT_TSO_ALL` gives the build witho
 print counts; `tighten.py --self-test` checks its rules on small texts, and it never writes a unit whose replacements
 cannot be undone to the input.
 
+## Our changes to the title's streaming thread: `stream_patch.py`
+
+The thread that loads streamed textures and geometry sleeps on an event only while no request waits for memory. On the
+phone the lowered budget is used up during play, so a request always waits, and the thread repeats the same refused
+requests and the same walk over all groups 600 to 700 times a second. `stream_patch.py` writes three changed units:
+
+```
+python tools\lift-win\stream_patch.py <units> <lift input>\<stem>.exe <patched>
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units ... --units <patched>
+python tools\lift-win\check\stream_check.py <units> <patched> <check folder>
+```
+
+`stream_patch.h` holds the code and says what each change does. In short: a request that must be refused is refused
+before the title maps a part of it and unmaps it again; a pass that changed nothing waits for up to 4 ms in steps of
+1 ms, and ends the wait when the manager's event is signalled, an object is marked, a read finishes, memory is freed or
+a group is added; the two walks skip groups they would leave as they are. `BAREMETAL_STREAM_WAIT_MS` sets the wait, 0
+gives the title's own loop. The tool checks a digest of the title's functions the changes were derived from.
+`check/stream_check.py` runs the changed functions beside the unchanged ones on this PC, with models in place of the
+functions they call.
+
 ## An entry probe in a few lifted functions: `probe.py`
 
 `probe.py` makes a dist folder in which a few lifted functions log their guest registers, and memory reached from
