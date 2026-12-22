@@ -83,6 +83,9 @@ pub(crate) mod gaps;
 mod textures;
 #[path = "gpk/shared.rs"]
 mod shared;
+#[path = "gpk/held.rs"]
+mod held;
+pub(crate) use held::offline;
 #[path = "gpk/views.rs"]
 mod views;
 #[path = "gpk/wait.rs"]
@@ -487,10 +490,14 @@ fn since_first_use() -> u128 {
 }
 
 fn list_miss(archive: &str, offset: u64, len: usize, outcome: &str, fetched: u64, took_ms: u128) {
+    add_line(&format!("M {archive} {offset} {len} {} {outcome} {fetched} {took_ms}\n", since_first_use()));
+}
+
+/// Adds a line to the list of misses. (Its readers take lines that start with `M ` and leave others.)
+fn add_line(line: &str) {
     use std::io::Write;
     let mut list = MISS_LIST.lock().unwrap_or_else(|e| e.into_inner());
     let Some(list) = list.as_mut() else { return };
-    let line = format!("M {archive} {offset} {len} {} {outcome} {fetched} {took_ms}\n", since_first_use());
     if list.out.is_none() {
         match std::fs::OpenOptions::new().append(true).create(true).open(&list.path) {
             Ok(file) => list.out = Some(std::io::BufWriter::with_capacity(64 << 10, file)),
@@ -2265,7 +2272,7 @@ mod tests {
     }
 
     /// The byte the test packs hold for an original offset.
-    fn byte_at(offset: u64) -> u8 {
+    pub(super) fn byte_at(offset: u64) -> u8 {
         (offset.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
     }
 
@@ -2546,9 +2553,9 @@ mod tests {
     }
 
     /// Tests that set the miss source or the miss list, one at a time; each gets its own folder.
-    static MISSES: Mutex<()> = Mutex::new(());
+    pub(super) static MISSES: Mutex<()> = Mutex::new(());
 
-    fn scratch(name: &str) -> std::path::PathBuf {
+    pub(super) fn scratch(name: &str) -> std::path::PathBuf {
         // of this thread's own: tests run side by side, and two that take the same name would clear each other's files
         let dir = std::env::temp_dir().join(format!("gpk-test-{}-{:?}-{name}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2558,7 +2565,7 @@ mod tests {
 
     /// A sparse pack: RAW [0, 10000), ABSENT [10000, 110000), RAW [110000, 115000), ABSENT [115000, 165000), a
     /// DROPPED entry [165000, 166000) and a packed stream (XZ) [166000, 167000); what it holds is `byte_at`.
-    fn sparse() -> Vec<u8> {
+    pub(super) fn sparse() -> Vec<u8> {
         let data: Vec<u8> = (0..10_000u64).chain(110_000..115_000).map(byte_at).collect();
         pack_of(&data, &[(10_000, 0, 48, 10_000, RAW, 0), (100_000, 0, 0, 0, ABSENT, 0), (5_000, 0, 48 + 10_000, 5_000, RAW, 0), (50_000, 0, 0, 0, ABSENT, 0), (1_000, 4096, 0, 0, DROPPED, 0), (1_000, 4096, 48, 64, XZ, 0)], None)
     }

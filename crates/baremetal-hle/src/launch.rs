@@ -769,6 +769,9 @@ fn prepare(start: Start) -> Result<Running> {
     // rests are answered by who asks.
     #[cfg(target_arch = "aarch64")]
     crate::modules::title_clock::watch(&image);
+    // `BAREMETAL_OFFLINE_OBJECTS`: objects whose bytes are not on the device are not loaded.
+    #[cfg(target_arch = "aarch64")]
+    crate::modules::offline_objects::watch(&image);
     stubbed_from.extend(report.missing.iter().map(|m| m.dll.to_ascii_lowercase()));
     stubbed_from.sort();
     stubbed_from.dedup();

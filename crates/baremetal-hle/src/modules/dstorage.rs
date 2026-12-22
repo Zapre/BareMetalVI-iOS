@@ -181,6 +181,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::info!(path = name, entries = pack.entries().len(), "dstorage: file served from its pack");
     }
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    let of_pack = pack.clone();
     #[cfg(target_vendor = "apple")]
     // SAFETY: `path` is the title's NUL-terminated wide string, read above.
     let cache = crate::host_posix::files::translate(unsafe {
@@ -197,6 +199,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
             cache,
         },
     );
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    super::offline_objects::opened(file as u64, of_pack.as_ref());
     put(out, file)
 }
 
@@ -697,10 +701,21 @@ fn work(scheduler: &'static Scheduler) {
         // behind it never completed (#446). The request is plain data, and what a failed one
         // leaves in its destination is undefined anyway.
         // A later request overwrites every byte it uses, even if a previous read panicked.
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        let of_file = (job.request.options & MEMORY_SOURCE == 0).then_some(job.request.source as u64);
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        if let Some(file) = of_file {
+            super::offline_objects::read(file, job.request.offset, job.request.source_size);
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute(&job.request, file_input.as_mut())
         }))
         .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
+        // The title sees that a read is over, never that it failed: whoever makes an object of it is told first.
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        if let (Some(file), Err(_)) = (of_file, result) {
+            super::offline_objects::read_failed(file, job.request.offset, job.request.source_size);
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);

@@ -29,6 +29,8 @@ super::switches! {
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     MAP_FAST: Bool = "off", Host, Experimental, OnlyOne,
         "1: a page mapped over another costs one kernel call instead of five, and own memory is not asked about";
+    OFFLINE_OBJECTS: Enum = "on if offline", Host, Experimental, Value,
+        "Without a source for missing pack data: objects whose bytes are not here are not loaded; log = only list them; off";
     PIPELINE_WARM: Enum = "off", Host, Experimental, Value,
         "Host store of pipeline descriptions made again at boot by a maker the GPU sets (none does; see RENDER_WARM); record";
     PIPELINE_WARM_THREADS: Int = "2", Host, Experimental, Value,
