@@ -236,6 +236,70 @@ fn the_unlocked_path_and_probe_worker_see_what_the_locked_path_does() {
     });
 }
 
+/// Textures made and copied, and a buffer made and released, while another thread holds the title's
+/// lock (`glue::queues_work`): no call waits for it, and the copies run in order.
+#[test]
+fn calls_left_to_the_locks_next_holder_do_not_wait_and_keep_their_order() {
+    within(|| {
+        let Some(pool) = pool(9604, 16) else {
+            return;
+        };
+        let paths = glue::production_paths();
+        let (q, f) = (crate::queue::test_queue(false), fence());
+        let list = crate::list::test_list(false, std::ptr::null());
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            glue::with_title(|_| {
+                held.send(()).unwrap();
+                let _ = may_go.recv_timeout(Duration::from_secs(10));
+            });
+        });
+        is_held.recv().unwrap();
+        let queue = glue::TestQueueGuard::enter();
+        let asked = Instant::now();
+        let texture = |at: usize| {
+            crate::resource::test_texture_at(
+                pool.va(at * 65536),
+                (16, 16),
+                1,
+                28,
+                Swizzle::LINEAR.0,
+                0,
+            )
+        };
+        let [src, middle, dst] = [0, 1, 2].map(texture);
+        release(crate::resource::test_buffer_at(pool.va(3 * 65536), 256));
+        for (to, from) in [(middle, src), (dst, middle)] {
+            slot::<extern "system" fn(This, This, This)>(list, 0x88)(list, to, from);
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "a call waited for the title's lock"
+        );
+        drop(queue);
+        tile(
+            &pool,
+            0,
+            &crate::resource::texture_info(src).unwrap().layout,
+        );
+        go.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(slot::<extern "system" fn(This) -> i32>(list, 0x48)(list), 0);
+        execute(q, list);
+        signal(q, f, 1);
+        reach(f, 1);
+        let want: Vec<u8> = (0..16)
+            .flat_map(|y| (0..16).flat_map(move |x| texel(0, x, y)))
+            .collect();
+        assert_eq!(read_mip(dst as usize, 0, 16, 16), want);
+        for object in [src, middle, dst, q, f] {
+            release(object);
+        }
+        drop(paths);
+    });
+}
+
 /// More queue jobs than the submit thread's bounded queue holds all run; releasing the fence
 /// and the queue drains the thread first, and nothing waits forever.
 #[test]

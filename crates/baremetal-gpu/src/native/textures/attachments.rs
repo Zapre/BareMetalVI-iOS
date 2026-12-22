@@ -1,14 +1,58 @@
 //! Native render-target and depth-stencil attachment resolution.
 
 use super::*;
+use crate::descriptor::RtvRecord;
+use crate::native::list::Targets;
+use crate::native::title::TargetFormats;
 
 impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
+    /// The attachments of `OMSetRenderTargets` and their formats. `None` when the host cannot
+    /// make a view: binding the rest would move every later target down one, and `SV_TargetN`
+    /// would write a surface this pass does not own.
+    pub(in crate::native) fn attachments(
+        &mut self,
+        color: &[Option<RtvRecord>],
+        depth: Option<RtvRecord>,
+    ) -> Option<(Targets<B>, TargetFormats)> {
+        let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+        let made_depth = depth.and_then(|record| {
+            if subresources {
+                return self.depth_target_of(record);
+            }
+            let key = record.resource as usize;
+            self.texture_of(key).zip(self.format_of(key))
+        });
+        let mut targets = Targets { color: Vec::with_capacity(color.len()), depth: None };
+        let mut formats = TargetFormats { color: Vec::with_capacity(color.len()), depth: None };
+        for view in color {
+            let (texture, format) = self.target_of((*view)?)?;
+            targets.color.push(texture);
+            formats.color.push(format);
+        }
+        if subresources && depth.is_some() && made_depth.is_none() {
+            return None;
+        }
+        (targets.depth, formats.depth) = made_depth.unzip();
+        Some((targets, formats))
+    }
+
+    /// Whether title texture `key` is an attachment that keeps its host texture until it is
+    /// released: a render target or depth texture of its own, with every level. The budget never
+    /// gives one up (`holds_only_memory`), none shares another's copy (`identical_copy`), and no
+    /// copy has it made again (`full_levels`).
+    pub(in crate::native) fn attachment_stays(&self, key: usize) -> bool {
+        self.owner_of(key) == key
+            && self.host.dropped_count(key) == 0
+            && self.textures.get(&key).is_some_and(|t| {
+                t.info.render_target() || t.info.desc().is_some_and(|d| d.format.is_depth())
+            })
+    }
+
     /// Resolves a render-target view to its attachment and its effective format. The base
     /// attachment can use the texture itself. A narrowed view also supplies the mip's extent.
-    #[cfg(target_vendor = "apple")]
     pub(crate) fn target_of(
         &mut self,
-        record: crate::descriptor::RtvRecord,
+        record: RtvRecord,
     ) -> Option<(Rc<B::Texture>, Format)> {
         let key = record.resource as usize;
         self.realize(key);
@@ -83,7 +127,7 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
     /// Both clears and draws bind this exact depth subresource.
     pub(crate) fn depth_target_of(
         &mut self,
-        record: crate::descriptor::RtvRecord,
+        record: RtvRecord,
     ) -> Option<(Rc<B::Texture>, Format)> {
         let key = record.resource as usize;
         self.realize(key);

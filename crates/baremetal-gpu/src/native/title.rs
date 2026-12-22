@@ -71,6 +71,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// The target sets of the draws and clears recorded without `TITLE`.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) sets: super::off_lock::ListTargets<B>,
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
     #[cfg(target_vendor = "apple")]
     pub(crate) fast: super::list_local::FastState<B>,
@@ -96,6 +99,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            #[cfg(any(test, target_vendor = "apple"))]
+            sets: Default::default(),
             #[cfg(target_vendor = "apple")]
             fast: super::list_local::FastState::default(),
         }
@@ -369,6 +374,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub compile_wait: std::time::Duration,
     pub(super) libraries: super::shaders::Libraries<B>,
     pub(super) textures: super::textures::Textures<B>,
+    /// The render target sets recording threads use without the title lock; `None` where all
+    /// recording holds it.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) published: Option<Arc<super::off_lock::Published<B>>>,
     /// The byte budget of host texture copies ([`Self::keep_to_budget`]).
     pub(super) budget: super::textures::Budget,
     /// GPU-written textures waiting to be copied back into title memory.
@@ -607,6 +616,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             compile_wait: std::time::Duration::MAX,
             libraries: Default::default(),
             textures: Default::default(),
+            #[cfg(any(test, target_vendor = "apple"))]
+            published: None,
             budget: Default::default(),
             back,
             unloaded: Default::default(),

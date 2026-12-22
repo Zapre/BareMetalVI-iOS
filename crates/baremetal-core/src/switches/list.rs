@@ -381,7 +381,7 @@ super::switches! {
     LAST_VALUE_WRITE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: runs each value write (the title's GPU markers), also those a later one of its submission writes over";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 records binds under the title lock again instead of in the list-local path";
+        "0 records binds under the title lock; targets: target binds, clears leave it; queue: copies, creations too, 2027-01-06";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores list recording under the title lock instead of the list-local path";
     LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,

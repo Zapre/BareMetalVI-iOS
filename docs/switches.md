@@ -224,7 +224,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_HOLD_LIMIT` | int | unset | value | experimental | Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never |
 | `BAREMETAL_IMAGE_FORMATS` | bool | on | unless 0 | kill switch | 0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge) |
 | `BAREMETAL_LAST_VALUE_WRITE` | bool | on | unless 0 | kill switch | 0: runs each value write (the title's GPU markers), also those a later one of its submission writes over |
-| `BAREMETAL_LIST_BINDS_LOCAL` | bool | on | unless 0 | kill switch | 0 records binds under the title lock again instead of in the list-local path |
+| `BAREMETAL_LIST_BINDS_LOCAL` | bool | on | unless 0 | kill switch | 0 records binds under the title lock; targets: target binds, clears leave it; queue: copies, creations too, 2027-01-06 |
 | `BAREMETAL_LIST_LOCAL` | bool | on | unless 0 | kill switch | 0 restores list recording under the title lock instead of the list-local path |
 | `BAREMETAL_LOAD_BEFORE_WRITE` | bool | on | number | kill switch | A GPU-writable texture made after a submission's sync takes its first upload before that submission's work |
 | `BAREMETAL_MAGENTA` | bool | off | set | diagnostic | Fills new render targets with magenta, so a target never drawn into stays magenta |

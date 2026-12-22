@@ -241,6 +241,12 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 /// Release for objects made by [`hand_out`]: runs `on_last` on the `1 -> 0`
 /// transition before clearing private data and freeing the box.
 pub(crate) fn release_boxed_with<T>(this: This, on_last: impl FnOnce(&T)) -> u32 {
+    release_boxed_into(this, |last: LastRef<T>| on_last(&last))
+}
+
+/// [`release_boxed_with`], `on_last` deciding when the object goes: its address names no other
+/// object before `on_last` or whoever it gave the reference to drops it.
+pub(crate) fn release_boxed_into<T>(this: This, on_last: impl FnOnce(LastRef<T>)) -> u32 {
     if this.is_null() {
         return 0;
     }
@@ -248,24 +254,44 @@ pub(crate) fn release_boxed_with<T>(this: This, on_last: impl FnOnce(&T)) -> u32
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
-            // SAFETY: that was the last reference to a `Box<T>`.
-            on_last(unsafe { &*this.cast::<T>() });
-            let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
-            {
-                let mut data = private_data();
-                // An object's IDs are contiguous in key order. Seek directly to
-                // them so releases don't visit private data held by other objects.
-                while let Some((&key, _)) = data.range(keys.clone()).next() {
-                    data.remove(&key);
-                }
-            }
-            // SAFETY: that was the last reference to a `Box<T>`, and `on_last` has returned.
-            drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            on_last(LastRef(this.cast_mut().cast()));
             0
         }
         Ok(n) => n - 1,
         Err(_) => 0,
+    }
+}
+
+/// An object made by [`hand_out`] whose last reference went. Dropped, it clears the object's
+/// private data and frees it.
+pub(crate) struct LastRef<T>(*mut T);
+
+// SAFETY: it owns the object, and D3D12 objects are made, used and released on any thread.
+unsafe impl<T> Send for LastRef<T> {}
+
+impl<T> std::ops::Deref for LastRef<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the object is freed by the drop alone.
+        unsafe { &*self.0 }
+    }
+}
+
+impl<T> Drop for LastRef<T> {
+    fn drop(&mut self) {
+        let address = self.0 as usize;
+        let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
+        {
+            let mut data = private_data();
+            // An object's IDs are contiguous in key order. Seek directly to
+            // them so releases don't visit private data held by other objects.
+            while let Some((&key, _)) = data.range(keys.clone()).next() {
+                data.remove(&key);
+            }
+        }
+        // SAFETY: that was the last reference to a `Box<T>`, and nothing else frees it.
+        drop(unsafe { Box::from_raw(self.0) });
     }
 }
 
@@ -774,6 +800,31 @@ mod tests {
         );
         assert_eq!(on_last_calls, 1);
         assert_eq!(stage.load(Ordering::SeqCst), 2);
+    }
+
+    /// An object whose last reference its release hands on keeps its address and private data until
+    /// that reference is dropped, on whichever thread that is.
+    #[test]
+    fn a_released_object_lives_until_its_last_reference_is_dropped() {
+        let this = new_test_object();
+        assert_eq!(set_private_data(this, &TAG, 3, b"abc".as_ptr()), S_OK);
+        assert_eq!(add_ref(this), 2);
+        let mut handed = Vec::new();
+        assert_eq!(release_boxed_into::<Object>(this, |last| handed.push(last)), 1);
+        assert!(handed.is_empty());
+        assert_eq!(release_boxed_into::<Object>(this, |last| handed.push(last)), 0);
+        // One release too many hands nothing on.
+        assert_eq!(release_boxed_into::<Object>(this, |last| handed.push(last)), 0);
+        assert_eq!(handed.len(), 1);
+        assert!(std::ptr::eq(&*handed[0], this));
+        assert!(private_data().contains_key(&(this as usize, TAG)));
+        let others: Vec<_> = (0..64).map(|_| new_test_object()).collect();
+        assert!(!others.contains(&this), "the address was given away");
+        std::thread::spawn(move || drop(handed)).join().unwrap();
+        assert!(!private_data().contains_key(&(this as usize, TAG)));
+        for object in others {
+            assert_eq!(release_boxed::<Object>(object), 0);
+        }
     }
 
     #[test]
