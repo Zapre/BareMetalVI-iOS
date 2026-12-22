@@ -309,7 +309,7 @@ fn walk_matches_per_element_xor_address_across_modes() {
                 let mut got = vec![None::<usize>; linear_len];
                 let mut total_elems = 0usize;
                 l.walk(
-                    l.size as usize,
+                    super::TiledBytes::Whole(l.size as usize),
                     mip,
                     slice,
                     linear_len,

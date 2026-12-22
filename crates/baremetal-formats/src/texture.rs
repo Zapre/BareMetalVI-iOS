@@ -828,13 +828,33 @@ impl Layout {
         depth_pitch: usize,
     ) -> Result<(), Error> {
         self.walk(
-            tiled.len(),
+            TiledBytes::Whole(tiled.len()),
             mip,
             slice,
             linear.len(),
             row_pitch,
             depth_pitch,
             None,
+            |t, l, len| {
+                linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
+            },
+        )
+    }
+
+    /// Detile a mip of a single-slice 2D image when the caller has only
+    /// the beginning of its tiled allocation. Every tile row of this mip
+    /// (or the whole shared tail) must be present before any copy starts.
+    /// Other entry points still require the entire original allocation.
+    pub fn detile_2d_prefix(
+        &self, tiled: &[u8], mip: u32, linear: &mut [u8], row_pitch: usize,
+    ) -> Result<(), Error> {
+        if self.desc.dimension != Dimension::Tex2d || self.slices != 1 || self.desc.samples != 1
+            || self.desc.swizzle == Swizzle::LINEAR || self.block[2] != 1
+        {
+            return Err(Error::Unsupported);
+        }
+        self.walk(
+            TiledBytes::Prefix(tiled.len()), mip, 0, linear.len(), row_pitch, 0, None,
             |t, l, len| {
                 linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
             },
@@ -849,7 +869,7 @@ impl Layout {
         if self.desc.dimension != Dimension::Tex2d {
             return Err(Error::Unsupported);
         }
-        self.walk(tiled.len(), mip, slice, linear.len(), row_pitch, 0, Some(rows), |t, l, n| {
+        self.walk(TiledBytes::Whole(tiled.len()), mip, slice, linear.len(), row_pitch, 0, Some(rows), |t, l, n| {
             linear[l..][..n].copy_from_slice(&tiled[t..][..n]);
         })
     }
@@ -890,7 +910,7 @@ impl Layout {
         depth_pitch: usize,
     ) -> Result<(), Error> {
         self.walk(
-            tiled.len(),
+            TiledBytes::Whole(tiled.len()),
             mip,
             slice,
             linear.len(),
@@ -907,7 +927,7 @@ impl Layout {
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
-        tiled_len: usize,
+        tiled_bytes: TiledBytes,
         mip: u32,
         slice: u32,
         linear_len: usize,
@@ -952,7 +972,15 @@ impl Layout {
             .checked_mul(depth_pitch)
             .and_then(|offset| offset.checked_add(slice_bytes))
             .ok_or(Error::TooSmall)?;
-        if tiled_len < self.size as usize || linear_len < need || row_pitch < bytes {
+        let fits = match tiled_bytes {
+            TiledBytes::Whole(n) => n >= self.size as usize,
+            TiledBytes::Prefix(n) => {
+                let mut bands = self.row_band_sources(mip, slice);
+                bands.next().is_some_and(|(_, r)| r.end <= n)
+                    && bands.all(|(_, r)| r.end <= n)
+            }
+        };
+        if !fits || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
         if let Some(xor) = &self.xor {
@@ -1079,6 +1107,11 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+enum TiledBytes {
+    Whole(usize),
+    Prefix(usize),
 }
 
 /// Copy micro-tile runs inline at a known width, or use each run's length for N = 0.
@@ -1723,6 +1756,29 @@ mod tests {
         assert_eq!(t.planes[1].layout.size, 2048 * 1280);
         // 64 KiB Z_X blocks are addressed by the XOR equations.
         assert!(t.planes[0].layout.addressable());
+    }
+
+    #[test]
+    fn prefix_detiling_checks_every_required_tile_before_writing() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S_X] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1,
+                mips: 11, element_bytes: 16, block: 4, samples: 1, swizzle,
+            }).unwrap();
+            let src = vec![0x34; layout.size as usize];
+            for mip in 1..layout.mips.len() as u32 {
+                let m = &layout.mips[mip as usize];
+                let row = m.width as usize * 16;
+                let mut dst = vec![0x7b; row * m.height as usize];
+                let end = if m.tail.is_some() { layout.alignment as usize }
+                    else { layout.mips[mip as usize - 1].offset as usize };
+                assert_eq!(layout.detile_2d_prefix(&src[..end-1], mip, &mut dst, row), Err(Error::TooSmall));
+                assert_eq!(layout.detile(&src[..end], mip, 0, &mut dst, row, 0), Err(Error::TooSmall));
+                assert!(dst.iter().all(|&x| x == 0x7b));
+                layout.detile_2d_prefix(&src[..end], mip, &mut dst, row).unwrap();
+                assert!(dst.iter().all(|&x| x == 0x34));
+            }
+        }
     }
 
     #[test]

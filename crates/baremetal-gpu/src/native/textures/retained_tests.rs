@@ -198,6 +198,9 @@ fn scan_blank_write_transfer_and_restore_share_one_range() {
     let one = |t: &Title<Recording>, k| t.jobs(vec![k]).pop().unwrap();
     let fresh = one(&t, KEY);
     assert_eq!((fresh.size, fresh.read_size), (info.size, len));
+    let mut empty = Vec::new();
+    fresh.read(&mut empty).unwrap();
+    assert_eq!(empty.len(), len);
     apply(&mut t, &fresh);
     assert!(t.textures[&KEY].blank);
     let mut local = Watch::default();

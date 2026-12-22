@@ -17,7 +17,11 @@ impl Job {
     pub(super) fn read(&self, tiled: &mut Vec<u8>) -> Option<Ready> {
         // Room first: a refused allocation here ended a phone run with 0.56 GB still under the
         // app's memory limit (11 MiB, launch 1797520401).
-        if !room_in(tiled, self.size) {
+        let short = self.read_size != self.size;
+        if short && (self.read_size > self.size || self.size as u64 != self.layout.size) {
+            return None;
+        }
+        if !room_in(tiled, self.read_size) {
             return None;
         }
         let started = std::time::Instant::now();
@@ -32,17 +36,13 @@ impl Job {
             self.partial,
             tiled,
         );
-        if tiled.len() < self.size {
-            tiled.resize(self.size, 0);
+        if tiled.len() < self.read_size {
+            tiled.resize(self.read_size, 0);
         }
-        let tiled = &mut tiled[..self.size];
-        // Layout::detile requires an initialized full-size slice. Keep the
-        // reusable scratch, but only read and compare the retained prefix.
-        // The skipped end can contain bytes from a previous, unrelated job.
-        let retained = &mut tiled[..self.read_size];
-        let unreadable = retained::read_part(Some(&self.pools), self.memory, self.size, 0, retained, self.partial);
+        let tiled = &mut tiled[..self.read_size];
+        let unreadable = retained::read_part(Some(&self.pools), self.memory, self.size, 0, tiled, self.partial);
         let read = started.elapsed();
-        let hash = crate::native::content_hash::hash(retained);
+        let hash = crate::native::content_hash::hash(tiled);
         let changed = self.last != Some(hash);
         // #14: the part hashes of a change, recorded at its upload; with those of what the host
         // texture holds, only the parts that differ are detiled.
@@ -53,9 +53,9 @@ impl Job {
         });
         let hashed = started.elapsed();
         let addressable = self.layout.addressable();
-        let blank = changed && addressable && is_all_zero(&tiled[..self.read_size]);
+        let blank = changed && addressable && is_all_zero(tiled);
         // Detiling a change asks for about its size again, a level at a time.
-        if changed && !(blank && self.uploaded_mips == 0) && !room(self.size) {
+        if changed && !(blank && self.uploaded_mips == 0) && !room(self.read_size) {
             return None;
         }
         #[cfg(target_vendor = "apple")]
@@ -97,6 +97,7 @@ impl Job {
                     tiled,
                     self.uploaded_mips,
                     self.skip,
+                    short,
                 )
             }
         });
@@ -193,6 +194,7 @@ mod tests {
         assert_eq!(prepare(&jobs).ready.len(), 1, "read with room");
         // More than any allocator gives.
         jobs[0].size = isize::MAX as usize;
+        jobs[0].read_size = jobs[0].size;
         watch(|w| w.dirty.remove(&7));
         let before = REFUSED.load(Relaxed);
         assert!(prepare(&jobs).ready.is_empty(), "nothing read");

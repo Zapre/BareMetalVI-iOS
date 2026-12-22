@@ -710,6 +710,7 @@ fn detile_changed(
     tiled: &[u8],
     uploaded_mips: u32,
     skip: usize,
+    retained: bool,
 ) -> (Vec<Level>, u32, Result<(), String>) {
     if !layout.addressable() {
         return (
@@ -752,7 +753,12 @@ fn detile_changed(
         let depth = layout.subresource_depth(mip).max(1) as usize;
         for slice in 0..slices {
             let mut texels = vec![0u8; slice_pitch * depth];
-            if let Err(e) = layout.detile(tiled, mip, slice, &mut texels, row, slice_pitch) {
+            let result = if retained {
+                layout.detile_2d_prefix(tiled, mip, &mut texels, row)
+            } else {
+                layout.detile(tiled, mip, slice, &mut texels, row, slice_pitch)
+            };
+            if let Err(e) = result {
                 return (levels, detiled_mips, Err(format!("detile mip {mip} slice {slice}: {e:?}")));
             }
             to_host(format, &mut texels);
@@ -767,7 +773,7 @@ fn detile_changed(
 /// and the error that stopped it short if one did.
 /// `skip` as for [`detile_changed`].
 fn detile(layout: &Layout, dimension: Dimension, format: u32, tiled: &[u8], skip: usize) -> (Vec<Level>, Result<(), String>) {
-    let (levels, _, result) = detile_changed(layout, dimension, format, tiled, u32::MAX, skip);
+    let (levels, _, result) = detile_changed(layout, dimension, format, tiled, u32::MAX, skip, false);
     (levels, result)
 }
 
