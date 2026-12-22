@@ -236,6 +236,9 @@ mod imports {
             let mut leasts = LEASTS.lock().unwrap_or_else(PoisonError::into_inner);
             // SAFETY: the frame's reading, in the image of the known build (checked before the import was ours).
             now = unsafe { frame_read(BASE.load(Ordering::Relaxed), now, LONGEST_MS.load(Ordering::Relaxed), &mut leasts) };
+            drop(leasts);
+            // (the one place the host knows for a frame's start on the title's main thread)
+            crate::modules::offline_objects::frame();
         }
         // SAFETY: the title passes a valid pointer.
         unsafe { (cpu.r[RCX] as *mut u64).write_unaligned(now) };
