@@ -5122,6 +5122,29 @@ fn cached_typed_mirror_replays_typed_entry_directly() {
 }
 
 #[test]
+fn constant_classification_keeps_null_handling_and_both_tables() {
+    let h = NativeHost::new(Recording::default());
+    let resources = h.resources.borrow();
+    for base in [0, 1, 0x0001_0020, 0x1234_5678_9abc, u64::MAX] {
+        for len in [0, 1, 15, 16, 17, 255, 256, 257, u32::MAX] {
+            let view = crate::descriptor::View::Constant(base, len);
+            let result = NativeHost::<Recording>::classify(Ok(&view), &resources);
+            if base == 0 {
+                assert!(matches!(result, Quick::General));
+                continue;
+            }
+            let Quick::Buffer { addr, size, key, constant, words } = result else {
+                panic!("a non-null constant must keep its buffer");
+            };
+            assert_eq!((addr, size, key, constant), (base, len, None, true));
+            let [a, b, c, d] = super::super::descriptors::buffer_words(&view, |_| unreachable!()).unwrap();
+            let stride = super::super::descriptors::stride_word(&view, &resources);
+            assert_eq!(words, Some(([a, b, c, d, 0, 0, 0, 0], stride)));
+        }
+    }
+}
+
+#[test]
 fn foreign_and_empty_records_fast_path_in_classify_changes() {
     let h = NativeHost::new(Recording::default());
     let mut records = [[0u32; 8]; 4];

@@ -3817,6 +3817,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Ok(view) => view,
             Err(e) => return Quick::Nothing { kind: Nothing::of(e), words: Some(([0; 8], 0)) },
         };
+        // A non-null constant has no resource lookup or typed interpretation.
+        // Decode its address, size, descriptor words and byte stride together.
+        if let crate::descriptor::View::Constant(addr, size) = *view
+            && addr != 0
+        {
+            let [a, b, c, d] = super::descriptors::constant_words(addr, size);
+            return Quick::Buffer {
+                addr, size, key: None, constant: true,
+                words: Some(([a, b, c, d, 0, 0, 0, 0], 4)),
+            };
+        }
         match decode(view, resources) {
             // Its address words may be a texture's, read from the title's object: left to
             // `mirror_quick`, outside the lock.

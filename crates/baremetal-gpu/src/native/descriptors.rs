@@ -107,7 +107,7 @@ fn buffer_view_words(base: u64, format: u32, stride: u32, flags: u32, first: u64
 /// The words of a constant buffer view of `size` bytes at `addr`, as the GDK reference's inline
 /// `CreateConstantBufferView` writes them: a stride of 16 (dword 1 bits 16-29), `NUM_RECORDS` in
 /// 16-byte units, rounded up (dword 2), and a fixed dword 3 ([`CONSTANT_DWORD3`]).
-fn constant_words(addr: u64, size: u32) -> [u32; 4] {
+pub(super) fn constant_words(addr: u64, size: u32) -> [u32; 4] {
     baremetal_backend::guest_descriptor::buffer_words(addr, 16, size.div_ceil(16), CONSTANT_DWORD3)
 }
 
