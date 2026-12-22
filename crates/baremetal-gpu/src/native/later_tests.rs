@@ -912,6 +912,130 @@ fn render_thread_wait_benchmark() {
     }
 }
 
+/// What a backlog costs the thread that takes the lock next (in play the submit thread): the
+/// longest queue a call leaves before it tries for the lock itself (4096), in a title with as many
+/// textures as a world has, a mirror between every two of them.
+#[test]
+#[ignore = "benchmark: run --release --ignored --nocapture"]
+fn what_a_backlog_costs_the_next_holder() {
+    const LIVE: usize = 4000;
+    let _one = one();
+    let mut w = World::new();
+    let keys = keys(LIVE + 4096);
+    let (live, buffers) = keys.split_at(LIVE);
+    for &key in live {
+        w.title.texture_created(key, info(Kind::Color));
+        w.title.realize(key);
+    }
+    for (what, each) in [("copies", 4096), ("buffers made and released", 2048)] {
+        for mirrored in [false, true] {
+            let (mut queue, drew) = (Queue::new(), Mutex::default());
+            let mut list = List::default();
+            let queued = Instant::now();
+            for n in 0..each {
+                if mirrored {
+                    queue.mirror([live[n % LIVE]]);
+                }
+                if what == "copies" {
+                    let copy = TextureCopy::Region {
+                        src: (live[n % LIVE], at_zero()),
+                        dst: (live[(n + 1) % LIVE], at_zero()),
+                        size: [8, 8, 1],
+                    };
+                    list.push_late(record(
+                        |work| queue.work(work),
+                        &drew,
+                        retire_cmds,
+                        copy.writes(),
+                        move |t, list| copy.record(t, list, |_, _| ()) == Copied::Recorded,
+                    ));
+                } else {
+                    let key = buffers[n];
+                    queue.work(Box::new(move |t| {
+                        t.host.register_buffer(key, 0x50_0000, 64)
+                    }));
+                    let free = Arc::default();
+                    let object = Object { key, free };
+                    queue.work(Box::new(move |t| release_buffer(t, object)));
+                }
+            }
+            let (queued, began) = (queued.elapsed(), Instant::now());
+            work_off(&mut w.title, queue);
+            let worked = began.elapsed();
+            let began = Instant::now();
+            drop(drew.lock().unwrap().take(&w.title));
+            println!(
+                "{each} {what}{}: queued in {:.3} ms, worked off in {:.3} ms, marks taken in {:.3} ms",
+                if mirrored {
+                    " with mirrors between"
+                } else {
+                    ""
+                },
+                queued.as_secs_f64() * 1e3,
+                worked.as_secs_f64() * 1e3,
+                began.elapsed().as_secs_f64() * 1e3,
+            );
+            reset(&mut list);
+            drain();
+        }
+    }
+}
+
+/// A list is reset, or let go with its object, before anybody made the copies called into it, and
+/// their textures go right after: the copies are made with textures that still exist and dropped
+/// by the lock's holder, the marks go with the texture or are taken once, and the texture made at
+/// the address next is not taken for the GPU's.
+#[test]
+fn a_list_that_goes_before_its_copies_are_made_leaves_nothing_behind() {
+    let _one = one();
+    let mut w = World::new();
+    let all = keys(3);
+    let mut rng = Rng(0x0dd_ba11);
+    for round in 0..500 {
+        let mut kept = Vec::new();
+        for &key in &all {
+            w.title.texture_created(key, info(Kind::Sampled));
+            kept.push(Rc::downgrade(&w.title.texture_of(key).unwrap()));
+        }
+        let (mut queue, drew) = (Queue::new(), Mutex::default());
+        let mut lists: [List; 2] = Default::default();
+        for n in 0..1 + rng.below(6) {
+            let copy = copy(&mut rng, &all, n)();
+            let place = record(
+                |work| queue.work(work),
+                &drew,
+                retire_cmds,
+                copy.writes(),
+                move |t, list| copy.record(t, list, |_, _| ()) == Copied::Recorded,
+            );
+            lists[n % 2].push_late(place);
+        }
+        reset(&mut lists[0]);
+        // The marks of the first submission, which has neither list, or of none.
+        if rng.below(2) == 0 {
+            let marks = std::mem::take(&mut *drew.lock().unwrap());
+            queue.work(Box::new(move |t| marks.apply(t)));
+        }
+        let first = rng.below(3);
+        drew.lock().unwrap().remove(all[first]);
+        work_off(&mut w.title, queue);
+        release_texture(&mut w.title, all[first]);
+        w.title.texture_created(all[first], info(Kind::Sampled));
+        let marks = drew.lock().unwrap().take(&w.title);
+        assert!(!marks.contains(&all[first]), "round {round}");
+        assert!(drew.lock().unwrap().is_empty());
+        marks.into_iter().for_each(|key| w.title.gpu_written(key));
+        assert!(!w.title.written_by_gpu(all[first]), "round {round}");
+        // The other list goes off the lock, its commands made.
+        reset(&mut lists[1]);
+        for &key in &all {
+            release_texture(&mut w.title, key);
+        }
+        drain();
+        assert!(kept.iter().all(|t| t.strong_count() == 0), "round {round}");
+    }
+}
+
 fn at_zero() -> Start {
     Start {
         mip: 0,

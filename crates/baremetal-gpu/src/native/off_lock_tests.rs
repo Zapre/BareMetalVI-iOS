@@ -554,6 +554,143 @@ fn a_published_set_is_the_one_the_lock_would_give() {
     assert!(sets.by_views.is_empty() && sets.naming.is_empty());
 }
 
+/// The same with views the title places by address over the memory of its targets, which take
+/// over a target's host texture when the object goes and hand it to the next object there.
+#[test]
+fn a_published_set_survives_views_placed_over_its_targets() {
+    let _one = one();
+    let mut rng = Rng(0x51de_0f7e);
+    let keys = keys(8);
+    let mut counts = [0usize; 4];
+    for _ in 0..12 {
+        let mut w = World::new();
+        let mut alive = vec![None; keys.len()];
+        let calls: Vec<Views> = (0..80).map(|_| Views::random(&mut rng, &keys)).collect();
+        let mut list = List::default();
+        for _ in 0..800 {
+            let (k, place) = (rng.below(keys.len()), rng.below(3));
+            // Two descriptions at each address: placing one takes the place of the other.
+            let placed = 1 << 63 | place << 4 | rng.below(2);
+            match (rng.below(14), alive[k]) {
+                (0..=2, None) => {
+                    let kind = *rng.pick(&[Kind::Color, Kind::Color, Kind::Depth, Kind::Sampled]);
+                    w.title.texture_created(keys[k], info_in(place, kind));
+                    alive[k] = Some(kind);
+                }
+                (0 | 1, Some(_)) => {
+                    w.title.host.release_resource(keys[k]);
+                    w.title.texture_released(keys[k]);
+                    alive[k] = None;
+                }
+                (3..=5, _) => {
+                    let info = info_in(place, Kind::Sampled);
+                    let (at, placement) = (info.memory as u64, rng.below(3) != 0);
+                    w.title.placed_view(at, placed, 1, info, placement);
+                    counts[0] += usize::from(w.title.host.knows(placed));
+                }
+                (6, Some(_)) => w.title.gpu_written(keys[k]),
+                (7, _) => w.title.gpu_written(placed),
+                (8, _) if w.title.host.knows(placed) => {
+                    counts[1] += usize::from(w.title.full_levels(placed));
+                }
+                _ => {
+                    list.bind(&mut w.title, rng.pick(&calls));
+                }
+            }
+            for call in &calls {
+                let Some(set) = w.published.get(&call.words().unwrap()) else {
+                    continue;
+                };
+                let (targets, formats) = w
+                    .title
+                    .attachments(&call.color, call.depth)
+                    .expect("a published set can be made");
+                assert!(set.targets.get(&w.title).same(&targets), "another texture");
+                assert_eq!(set.formats, formats);
+                counts[2] += 1;
+            }
+            let shared = |&&k: &&usize| w.title.owner_of(k) != k;
+            counts[3] += keys.iter().filter(shared).count();
+            reset(&mut list);
+            drain();
+        }
+        for &key in &keys {
+            w.title.texture_released(key);
+        }
+        let sets = w.published.read();
+        assert!(sets.by_views.is_empty() && sets.naming.is_empty());
+    }
+    let [placed, remade, checked, shared] = counts;
+    assert!(
+        placed > 1000 && remade > 20 && checked > 5000 && shared > 100,
+        "{counts:?}"
+    );
+}
+
+/// More sets than are kept, each naming a resource in several slots: the count stays bounded, a
+/// list keeps the sets it was recorded with when they are all let go, and no count is left behind.
+#[test]
+fn sets_past_the_limit_start_over_and_lists_keep_theirs() {
+    let _one = one();
+    let mut w = World::new();
+    let (keys, mut rng) = (keys(6), Rng(0xbeef));
+    for &key in &keys {
+        w.title.texture_created(key, info(Kind::Color));
+    }
+    let names: Vec<usize> = keys
+        .iter()
+        .map(|&k| *w.title.texture_of(k).unwrap())
+        .collect();
+    let (mut list, mut want) = (List::default(), Vec::new());
+    let mut most = 0;
+    for n in 0..3 * MAX_SETS {
+        let slots: Vec<usize> = (0..8).map(|_| rng.below(keys.len())).collect();
+        let views = Views {
+            color: slots
+                .iter()
+                .map(|&k| Some(view(keys[k], None, false)))
+                .collect(),
+            depth: None,
+        };
+        assert!(list.bind(&mut w.title, &views));
+        assert!(w.published.get(&views.words().unwrap()).is_some());
+        // Draws of a few of them, all through.
+        if n % 64 == 0 {
+            assert!(list.try_bind(&w.published, &views));
+            list.draw(n as u32 + 1);
+            want.push((slots, n as u32 + 1));
+        }
+        let sets = w.published.read();
+        most = most.max(sets.by_views.len());
+        for (&key, &count) in &sets.naming {
+            let named = sets
+                .by_views
+                .values()
+                .flat_map(|s| &s.keys)
+                .filter(|&&k| k == key);
+            assert!(n % 512 != 0 || named.count() == count as usize);
+        }
+    }
+    assert_eq!(most, MAX_SETS);
+    let base = |t: &Rc<usize>| w.title.host.backend.whole(**t);
+    let seen = list.commands(&w.title, base);
+    assert_eq!(seen.len(), want.len());
+    for (seen, (slots, vertices)) in seen.iter().zip(want) {
+        let color = slots.iter().map(|&k| names[k]).collect();
+        let draw = Seen::Draw {
+            color,
+            depth: None,
+            vertices,
+        };
+        assert_eq!(*seen, draw);
+    }
+    for &key in &keys {
+        w.title.texture_released(key);
+    }
+    let sets = w.published.read();
+    assert!(sets.by_views.is_empty() && sets.naming.is_empty());
+}
+
 /// The thread that lets go of a set last does not touch the counts of its textures: the lock's
 /// next holder does.
 #[test]

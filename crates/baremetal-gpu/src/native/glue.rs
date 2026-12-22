@@ -16,7 +16,7 @@ use super::memory::{PoolObserver, PoolTable};
 use super::off_lock;
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
-use super::submit_queue::{Fifo, Forgotten, Handed, Kept, Queued, Stamp};
+use super::submit_queue::{Fifo, Forgotten, Handed, Kept, Queued, Stamp, run_with};
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -1114,13 +1114,13 @@ fn submit_worker() -> Option<&'static Fifo<Queued<Job>>> {
                 return None;
             }
             let fold = super::title::fold_signals(baremetal_core::switches::SUBMIT_THREAD.var().ok().as_deref());
-            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, move |Queued { over, job }: Queued<Job>, also| {
+            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, move |queued: Queued<Job>, also| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 let _busy = Timer::new(Metric::SubmitBusy);
-                let kind = job.kind();
+                let kind = queued.job.kind();
                 // `BAREMETAL_SUBMIT_THREAD=fold`: the Signal right behind a submission on its queue
                 // goes with it, into the command buffer of its work (`Title::submit_synced_then_signal`).
-                let then = match &job {
+                let then = match &queued.job {
                     Job::Submit { queue, .. } if fold => {
                         also(&|next| matches!(&next.job, Job::Signal { queue: q, .. } if q == queue))
                     }
@@ -1128,7 +1128,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued<Job>>> {
                 };
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
                 // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job_then(over, job, then))).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job_then(queued, then))).is_err() {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
@@ -1168,14 +1168,15 @@ fn flush(w: &Fifo<Queued<Job>>) {
     }
 }
 
-/// [`run_job`], and the Signal job `then` taken along with a submission on the same queue, once
-/// the recordings the title is done with (`over`, and the notes `then` brought) are gone.
-fn run_job_then(mut over: Vec<(usize, Stamp)>, job: Job, mut then: Option<Queued<Job>>) {
-    over.extend(then.iter_mut().flat_map(|t| std::mem::take(&mut t.over)));
-    if !over.is_empty() {
-        KEPT.with_borrow_mut(|kept| kept.forget(over)).into_iter().for_each(super::list_local::retire_list);
-    }
-    match (job, then.map(|t| t.job)) {
+/// [`run_job`], and the Signal job `then` taken along with a submission on the same queue. The
+/// recordings the title is done with go when the notes say so ([`run_with`]).
+fn run_job_then(queued: Queued<Job>, then: Option<Queued<Job>>) {
+    let forget = |over: Vec<(usize, Stamp)>| {
+        if !over.is_empty() {
+            KEPT.with_borrow_mut(|kept| kept.forget(over)).into_iter().for_each(super::list_local::retire_list);
+        }
+    };
+    run_with(queued, then, forget, |job, then| match (job, then) {
         (Job::Submit { queue, lists }, Some(Job::Signal { fence, initial, value, .. })) => {
             submit_job(queue, lists, Some((fence, initial, value)));
         }
@@ -1183,7 +1184,7 @@ fn run_job_then(mut over: Vec<(usize, Stamp)>, job: Job, mut then: Option<Queued
             run_job(job);
             then.into_iter().for_each(run_job);
         }
-    }
+    });
 }
 
 fn submit_job(queue: usize, lists: Vec<Handed<MetalList>>, then: Option<(usize, u64, u64)>) {
