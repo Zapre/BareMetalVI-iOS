@@ -794,6 +794,8 @@ fn prepare(start: Start) -> Result<Running> {
     crate::pipeline_warm::start(crate::pipeline_warm::store_path(&cfg.cache_dir));
     // A frame that stands while the title refuses its own streaming (`BAREMETAL_STREAM_RELIEF`).
     crate::modules::stream_budget::start_relief();
+    // Numbers held in the title's own data (`BAREMETAL_TITLE_VALUES`), and the file they are tuned with.
+    crate::modules::title_values::start(&data_root);
     let manifest = match dll::find_file(&title_dir, "MicrosoftGame.config") {
         Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
         None => {

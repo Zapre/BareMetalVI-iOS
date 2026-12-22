@@ -44,6 +44,8 @@ pub(crate) mod fault_scan;
 #[cfg(target_vendor = "apple")]
 pub mod stripe_watch;
 pub mod title_clock;
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+pub(crate) mod title_values;
 #[cfg(target_vendor = "apple")]
 pub mod ui_size;
 pub mod xasync;
