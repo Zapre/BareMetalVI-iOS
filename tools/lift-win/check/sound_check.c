@@ -76,21 +76,25 @@ static void filter(float *k) {
   if (!below(8)) { k[0] = 1; k[1] = k[2] = k[3] = k[4] = 0; }
 }
 
+static u32 halves;                  /* the arena's place of eight 16 bit floats, 0 for none */
 typedef void (*Fn)(Cpu *);
 static Cpu start;
 static u64 stack_arg(int i) { return start.r[4] + 0x28 + 8 * i; }
 static void begin(void) {
-  used = 0;
+  used = halves = 0;
   for (int i = 0; i < 16; i++) { start.r[i] = rnd() << 20 ^ rnd(); start.x[i].q[0] = rnd() << 11; start.x[i].q[1] = rnd() << 11; start.xh[i].q[0] = 0; start.xh[i].q[1] = 0; }
   start.r[4] = (u64)(stack + STACK_SZ - 0x1000 + 8);           /* as a call leaves it: 8 past a multiple of 16 */
 }
 static void xarg(int i, float v) { start.x[i].q[0] = start.x[i].q[1] = 0; start.x[i].f[0] = v; }
 static void xarg4(int i, float v) { for (int j = 0; j < 4; j++) start.x[i].f[j] = v; }
 
+static int nan16(u32 a) { return (a & 0x7fff) > 0x7c00; }
 static int same_words(const char *name, const u32 *a, const u32 *b, u32 n) {
   int ok = 1;
   for (u32 i = 0; i < n; i++) if (a[i] != b[i]) {
     if ((a[i] << 1) > 0xff000000u && (b[i] << 1) > 0xff000000u) { nans++; continue; }
+    if (halves && a == (u32 *)result && i - halves / 4 < 4 && ((a[i] ^ b[i]) << 16 == 0 || (nan16(a[i]) && nan16(b[i]))) &&
+        ((a[i] ^ b[i]) >> 16 == 0 || (nan16(a[i] >> 16) && nan16(b[i] >> 16)))) { nans++; continue; }
     float x, y; memcpy(&x, a + i, 4); memcpy(&y, b + i, 4);
     double d = fabs((double)x - y); if (d > largest) largest = d;
     if (ok && wrong < 8) printf("  %s: word %u of %u is %08x, was %08x (%g, %g) kind %d\n", name, i, n, b[i], a[i], y, x, kind);
@@ -227,7 +231,7 @@ static void in_reverb4(void) {
 static void in_follow(void) { u64 b = room(1024), s = room(16); fill(b, 256); splats(s, 1); start.r[1] = b; xarg(1, unit() * 0.5f); xarg(2, unit() * 0.5f); start.r[9] = s; }
 static void in_power(void) { u64 b = room(1024), s = room(16); fill(b, 256); factors(s, 4, 4.0f); start.r[1] = b; start.r[2] = s; }
 static void in_comb(void) {
-  u64 b = room(1024), s = room(16); fill(b, 256);
+  u64 b = room(1024), s = room(16); fill(b, 256); halves = (u32)(s - (u64)arena);
   for (int i = 0; i < 8; i++) P16(s + 2 * i) = kind == 3 ? (u16)rnd() : (u16)(below(0x3c00) | below(2) << 15);
   start.r[1] = b; xarg(1, (unit() * 2 - 1) * 8); xarg(2, unit() * 0.98f); start.r[9] = s;
 }

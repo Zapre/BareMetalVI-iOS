@@ -66,8 +66,16 @@ RT_INL X128 sf_h_vhaddps(X128 a, X128 b) {
 #endif
 
 #ifdef SF_FILTER_UNIT
-/* f_4d9f6c0: a buffer of 256 samples set to 0. The title's own fence behind it stays. */
-#define SN_CLEAR() { __builtin_memset((u8 *)r1, 0, 1024); __atomic_thread_fence(__ATOMIC_SEQ_CST); \
+/* f_4d9f6c0: a buffer of 256 samples set to 0. The title's own fence behind it stays. Written as stores, since a lifted
+ * image imports no memset. */
+RT_INL void sn_clear(u8 *p) {
+  const sf_v4 z = {0};
+  for (int i = 0; i < 1024; i += 64) {
+    sf_put(p + i, z); sf_put(p + i + 16, z); sf_put(p + i + 32, z); sf_put(p + i + 48, z);
+    __asm__ volatile("" ::: "memory");
+  }
+}
+#define SN_CLEAR() { sn_clear((u8 *)r1); __atomic_thread_fence(__ATOMIC_SEQ_CST); \
   c->x[0].q[0] = c->x[0].q[1] = 0; c->r[4] = r4 + 8; return; }
 
 /* f_4dccdd0: two equal second order filters, one behind the other, over 256 samples; s: the four words of state. */
