@@ -9,6 +9,7 @@
 
 use baremetal_backend::smooth::view::{Rows, View, carry};
 use baremetal_backend::smooth::warp::{self, Field, Flow, Planes, Warp, Ways};
+use baremetal_backend::smooth::{FOLLOW, judge};
 use std::io::Write;
 
 const STEP: f32 = 1.0 / 15.0;
@@ -147,11 +148,6 @@ fn camera(shot: Shot, t: f32) -> View {
         near: 0.1,
         far: 4000.0,
     }
-}
-
-/// How far the camera is from what it follows.
-fn follow(shot: Shot) -> f32 {
-    if actor(shot, 0.0).driving { 6.8 } else { 3.4 }
 }
 
 fn solids(shot: Shot, t: f32) -> Vec<Solid> {
@@ -548,6 +544,8 @@ enum Way {
 struct Frame {
     picture: Picture,
     planes: Vec<(f32, Option<[f32; 2]>)>,
+    /// How far away what the camera follows is taken to be.
+    follow: f32,
 }
 
 fn sample(p: &Picture, uv: [f32; 2]) -> V3 {
@@ -608,11 +606,47 @@ fn search(warp: &Warp, back: &Rows, q: [f32; 2], flow_at: impl Fn([f32; 2]) -> F
     p
 }
 
+/// How far away the presenter takes what the camera follows to be at step `FRAME`: what the pictures
+/// before it told (`judge::fit`, `board::Board::judge`), eight straight ahead and eight of the shot.
+fn followed(shot: Shot) -> f32 {
+    let size = PLANES.map(|n| n as i32);
+    let ahead = match actor(shot, 0.0).driving {
+        true => Shot::Drive,
+        false => Shot::Walk,
+    };
+    let mut follow = FOLLOW;
+    for (shot, back) in [ahead, shot]
+        .into_iter()
+        .flat_map(|shot| (1..=8).rev().map(move |back| (shot, back)))
+    {
+        let n = FRAME - back as f32;
+        let before = Warp::new(&camera(shot, n), &camera(shot, n - 1.0), -1.0, follow);
+        let flows = flows(&planes(shot, n), &before, true);
+        let texels = (0..judge::ROWS).flat_map(|i| {
+            let y = judge::row(i, PLANES[1]);
+            let flows = &flows;
+            (0..PLANES[0]).map(move |x| {
+                let p = [
+                    (x as f32 + 0.5) / PLANES[0] as f32,
+                    (y as f32 + 0.5) / PLANES[1] as f32,
+                ];
+                (p, flows[y * PLANES[0] + x])
+            })
+        });
+        let fit = judge::fit(texels, size, &before, &before);
+        if let Some(told) = fit.and_then(|f| f.follow) {
+            follow += (told - follow) * 0.5;
+        }
+    }
+    follow
+}
+
 /// The ways back from the camera `to`, `ahead` steps on, to the picture of step `n`.
 fn sent(shot: Shot, n: f32, frame: &Frame, ahead: f32, to: &View) -> Ways {
-    let (now, was, follow) = (camera(shot, n), camera(shot, n - 1.0), follow(shot));
-    let warp = Warp::new(&now, to, ahead, follow);
-    let flows = flows(&frame.planes, &Warp::new(&now, &was, -1.0, follow), true);
+    let (now, was) = (camera(shot, n), camera(shot, n - 1.0));
+    let warp = Warp::new(&now, to, ahead, frame.follow);
+    let before = Warp::new(&now, &was, -1.0, frame.follow);
+    let flows = flows(&frame.planes, &before, true);
     let field = Field {
         size: PLANES.map(|n| n as i32),
         flows: &flows,
@@ -663,10 +697,9 @@ fn carried(shot: Shot, frames: [&Frame; 2], way: Way, ahead: f32, to: &View) -> 
     let far = 1.0 / now.far;
     // The ways without depth put everything as far away as the sky.
     let flat = matches!(way, Way::Eye | Way::Straight | Way::EyeAndMotion);
-    let follow = follow(shot);
     let (mut before, mut warp) = (
-        Warp::new(&now, &was, -1.0, follow),
-        Warp::new(&now, to, ahead, follow),
+        Warp::new(&now, &was, -1.0, frame.follow),
+        Warp::new(&now, to, ahead, frame.follow),
     );
     if way == Way::Straight {
         (before, warp) = (Warp::straight(-1.0), Warp::straight(ahead));
@@ -772,11 +805,13 @@ fn main() {
         "PSNR in dB (whole picture / what the camera follows) and share of clearly wrong pixels"
     );
     for (shot, name) in SHOTS {
+        let follow = followed(shot);
         let [before, frame] = [FRAME - 1.0, FRAME].map(|t| Frame {
             picture: picture(shot, t),
             planes: planes(shot, t),
+            follow,
         });
-        println!("\n{name}");
+        println!("\n{name} (what the camera follows taken to be {follow:.2} m away)");
         for &ahead in moments {
             let want = picture(shot, FRAME + ahead);
             for known in [true, false] {

@@ -1,7 +1,8 @@
 //! Whether the camera read from the title is the one it drew its picture with. The title's motion
 //! vectors tell: across the picture, the world moves as the camera says. The camera is believed only
 //! after it explained them, and no longer when it does not; pictures are then carried by the motion
-//! vectors alone, in a straight line.
+//! vectors alone, in a straight line. They tell as well how far away the thing is that the camera
+//! follows ([`Fit::follow`]).
 
 use super::warp::{Flow, Warp};
 
@@ -12,6 +13,16 @@ pub struct Fit {
     pub moved: f32,
     /// How much of that the camera leaves unexplained.
     pub left: f32,
+    /// How far away what goes along with the camera is (metres), if it shows.
+    pub follow: Option<f32>,
+}
+
+/// The rows of the flow texture looked at.
+pub const ROWS: usize = 4;
+
+/// The `i`th of them in a texture `height` high: away from the sky and the ground at its feet.
+pub fn row(i: usize, height: usize) -> usize {
+    (i + 2) * height / (ROWS + 3)
 }
 
 /// What lies farther than this (one over the distance) is sky, which has no motion vectors.
@@ -20,6 +31,14 @@ const SKY: f32 = 5.0e-4;
 const MOVED: f32 = 2.0;
 /// Fewer texels than this say nothing either.
 const FEW: usize = 64;
+/// What the camera follows is near the middle of the picture (between these two, from the left) and
+/// not farther than this (metres), and has at least so many of the texels looked at. That it goes
+/// along with the camera explains their movements to half a texel, and that it stands in the world
+/// does not to twice as much.
+const MIDDLE: [f32; 2] = [0.3, 0.7];
+const FAR: f32 = 12.0;
+const FEW_FOLLOWED: usize = 8;
+const EXPLAINED: f32 = 0.5;
 
 fn median(v: &mut [f32]) -> f32 {
     let middle = v.len() / 2;
@@ -37,7 +56,7 @@ pub fn fit(
     let apart = |a: [f32; 2], b: [f32; 2]| {
         ((a[0] - b[0]) * size[0] as f32).hypot((a[1] - b[1]) * size[1] as f32)
     };
-    let (mut moved, mut left) = (Vec::new(), Vec::new());
+    let (mut moved, mut left, mut followed) = (Vec::new(), Vec::new(), Vec::new());
     for (p, flow) in texels.filter(|t| t.1.near > SKY) {
         // `flow` took the camera's part out: where the title says the point was.
         let (at, _) = used.camera(p, flow);
@@ -48,10 +67,15 @@ pub fn fit(
         });
         moved.push(apart(p, was));
         left.push(best[0].min(best[1]));
+        let along = best[1] < EXPLAINED && best[0] > 2.0 * EXPLAINED;
+        if along && flow.near * FAR > 1.0 && (MIDDLE[0]..MIDDLE[1]).contains(&p[0]) {
+            followed.push(1.0 / flow.near);
+        }
     }
     (moved.len() >= FEW).then(|| Fit {
         moved: median(&mut moved),
         left: median(&mut left),
+        follow: (followed.len() >= FEW_FOLLOWED).then(|| median(&mut followed)),
     })
 }
 
@@ -102,8 +126,8 @@ pub fn half(bits: u16) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::view::View;
     use super::super::view::tests::camera;
+    use super::super::view::{View, add_scaled};
     use super::super::warp::flow;
     use super::*;
 
@@ -147,21 +171,50 @@ mod tests {
         assert_eq!(fit(sky.into_iter(), SIZE, &way(2, 1), &way(2, 1)), None);
     }
 
+    /// Somebody 2.7 m away walks along before the camera, and a wall beside them goes along too.
+    #[test]
+    fn what_the_camera_follows_is_as_far_as_its_texels() {
+        let views = [0.0, 1.0f32].map(|t| camera([0.4 * t, 0.1 * t, 2.0], 0.0, 0.0));
+        let step = [0.4, 0.1, 0.0];
+        let way = Warp::new(&views[1], &views[0], -1.0, 4.0);
+        let mut seen = texels(&views[1], &views[0], &way);
+        let world = fit(seen.iter().copied(), SIZE, &way, &way).expect("enough");
+        assert_eq!(world.follow, None, "nothing but the world");
+        let mut add = |x: f32, distance: f32| {
+            let p = [x, 0.4];
+            let was = add_scaled(views[1].point(p, distance), step, -1.0);
+            let (at, _) = views[0].project(was);
+            let motion = [at[0] - p[0], at[1] - p[1]];
+            seen.push((p, flow(&way, p, Some(motion), 1.0 / distance)));
+        };
+        (0..20).for_each(|i| add(0.45 + 0.005 * i as f32, 2.7));
+        (0..30).for_each(|i| add(0.05 + 0.005 * i as f32, 9.0));
+        let fit = fit(seen.iter().copied(), SIZE, &way, &way).expect("enough");
+        assert!(fit.left < 0.05);
+        assert!(
+            fit.follow.is_some_and(|f| (f - 2.7).abs() < 0.01),
+            "{fit:?}"
+        );
+    }
+
     #[test]
     fn two_pictures_in_a_row_change_its_mind() {
         let (good, bad) = (
             Fit {
                 moved: 20.0,
                 left: 0.1,
+                follow: None,
             },
             Fit {
                 moved: 20.0,
                 left: 9.0,
+                follow: None,
             },
         );
         let still = Fit {
             moved: 0.2,
             left: 0.2,
+            follow: None,
         };
         let mut t = Trust::default();
         let mut after = |fits: &[Fit]| {

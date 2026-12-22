@@ -17,6 +17,8 @@ use std::time::Duration;
 const REST: f64 = 0.25;
 /// More presents than this never wait for the GPU: what is older was lost.
 const UNDERWAY: usize = 16;
+/// How much a new measure of what the camera follows counts against the old one.
+const NEWER: f32 = 0.5;
 
 /// What the presenter keeps of a frame: handles, cheap to clone.
 pub trait Shot: Clone {
@@ -27,6 +29,8 @@ pub trait Shot: Clone {
 /// What the flow pass of a frame needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlowOf {
+    /// The number of its planes ([`Board::recorded`]).
+    pub planes: u64,
     /// The way to the camera of the frame before, and one over the distance of a depth of 0 and
     /// what a depth of 1 adds.
     pub before: Warp,
@@ -60,18 +64,30 @@ pub struct State {
     pub means: Option<(f64, f64)>,
     pub flat: bool,
     pub believed: bool,
+    /// How far away what the camera follows is taken to be (metres).
+    pub follow: f32,
+}
+
+/// A frame handed over: its planes, and the way to the camera before as the title's cameras have it.
+#[derive(Clone, Copy)]
+struct Handed {
+    number: u64,
+    planes: Option<u64>,
+    judged: Option<Warp>,
 }
 
 struct Inner<S> {
     line: Timeline,
-    /// The title recorded the pass its planes are kept at since it last handed a frame over, with
-    /// this camera.
-    seen: Option<Option<View>>,
+    /// How often the title recorded the pass its planes are kept at, and the camera of those times
+    /// it has not submitted yet.
+    records: u64,
+    recorded: VecDeque<(u64, Option<View>)>,
+    /// The one it submitted since it last handed a frame over.
+    seen: Option<(u64, Option<View>)>,
     /// The camera of the last frame handed over.
     last: Option<View>,
-    /// Frames handed over, with the way their cameras say, and those of them whose present was
-    /// accepted: oldest first.
-    handed: VecDeque<(u64, Option<Warp>)>,
+    /// Frames handed over, and those of them whose present was accepted: oldest first.
+    handed: VecDeque<Handed>,
     underway: VecDeque<u64>,
     /// The newest picture and the one before it.
     newest: Option<(u64, S)>,
@@ -83,15 +99,16 @@ struct Inner<S> {
 pub struct Board<S> {
     inner: Mutex<Inner<S>>,
     news: Condvar,
-    follow: f32,
 }
 
 impl<S: Shot> Board<S> {
-    /// `follow`: how far from the eye what the camera follows is (metres).
+    /// `follow`: how far from the eye what the camera follows is (metres), until a picture tells.
     pub fn new(per_second: f64, behind: f64, follow: f32) -> Board<S> {
         Board {
             inner: Mutex::new(Inner {
                 line: Timeline::new(per_second, behind, follow),
+                records: 0,
+                recorded: VecDeque::new(),
                 seen: None,
                 last: None,
                 handed: VecDeque::new(),
@@ -102,7 +119,6 @@ impl<S: Shot> Board<S> {
                 stopped: false,
             }),
             news: Condvar::new(),
-            follow,
         }
     }
 
@@ -110,23 +126,46 @@ impl<S: Shot> Board<S> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The title recorded the pass its planes are kept at, for a picture seen from `view`.
-    pub fn recorded(&self, view: Option<View>) {
-        self.lock().seen = Some(view);
+    /// The title recorded the pass its planes are kept at, for a picture seen from `view`. Returns
+    /// the number the planes go by.
+    pub fn recorded(&self, view: Option<View>) -> u64 {
+        let mut inner = self.lock();
+        inner.records += 1;
+        let number = inner.records;
+        inner.recorded.push_back((number, view));
+        while inner.recorded.len() > UNDERWAY {
+            inner.recorded.pop_front();
+        }
+        number
+    }
+
+    /// The title submitted the recording that keeps the planes `number`: they belong to the next
+    /// frame it hands over. (It records on one thread and submits and presents on another, which
+    /// may lag behind.)
+    pub fn submitted(&self, number: u64) {
+        let mut inner = self.lock();
+        if let Some(at) = inner.recorded.iter().position(|r| r.0 == number) {
+            inner.seen = inner.recorded.remove(at);
+        }
     }
 
     /// The title handed a frame over at `now`. Returns its number.
     pub fn handed_over(&self, now: f64) -> u64 {
         let mut inner = self.lock();
         let seen = inner.seen.take();
-        let view = seen.flatten();
+        let view = seen.and_then(|s| s.1);
         let last = std::mem::replace(&mut inner.last, view);
+        let follow = inner.line.follow;
         let judged = view
             .zip(last)
-            .map(|(now, was)| Warp::new(&now, &was, -1.0, self.follow));
+            .map(|(now, was)| Warp::new(&now, &was, -1.0, follow));
         let believed = view.filter(|_| inner.trust.believed);
         let number = inner.line.handed_over(now, believed, seen.is_some());
-        inner.handed.push_back((number, judged));
+        inner.handed.push_back(Handed {
+            number,
+            planes: seen.map(|s| s.0),
+            judged,
+        });
         while inner.handed.len() > UNDERWAY {
             inner.handed.pop_front();
         }
@@ -155,15 +194,18 @@ impl<S: Shot> Board<S> {
             let number = inner.line.handed_over(now, None, false);
             return Taken { number, flow: None };
         };
-        while inner.handed.front().is_some_and(|h| h.0 < number) {
+        while inner.handed.front().is_some_and(|h| h.number < number) {
             inner.handed.pop_front();
         }
-        let judged = inner.handed.front().filter(|h| h.0 == number);
-        let judged = judged.and_then(|h| h.1);
-        let flow = inner.line.flow_of(number).map(|(before, depth)| FlowOf {
-            before,
-            depth,
-            judged,
+        let handed = inner.handed.front().filter(|h| h.number == number);
+        let flow = handed.and_then(|h| {
+            let (before, depth) = inner.line.flow_of(number)?;
+            Some(FlowOf {
+                planes: h.planes?,
+                before,
+                depth,
+                judged: h.judged,
+            })
         });
         Taken { number, flow }
     }
@@ -190,7 +232,12 @@ impl<S: Shot> Board<S> {
 
     /// What the motion vectors of a picture say about the title's camera.
     pub fn judge(&self, fit: Fit) {
-        self.lock().trust.judge(fit);
+        let mut inner = self.lock();
+        inner.trust.judge(fit);
+        if let Some(follow) = fit.follow.filter(|_| inner.trust.believed) {
+            // For the frames handed over from now on.
+            inner.line.follow += (follow - inner.line.follow) * NEWER;
+        }
     }
 
     /// For the log; the counts start again.
@@ -201,6 +248,7 @@ impl<S: Shot> Board<S> {
             means: inner.line.means(),
             flat: inner.line.is_flat(),
             believed: inner.trust.believed,
+            follow: inner.line.follow,
         }
     }
 
@@ -261,6 +309,37 @@ impl<S: Shot> Board<S> {
     }
 }
 
+/// The planes of frames whose picture is not taken yet, by their number ([`Board::recorded`]).
+#[derive(Debug)]
+pub struct Kept<T>(Vec<(u64, T)>);
+
+impl<T> Default for Kept<T> {
+    fn default() -> Kept<T> {
+        Kept(Vec::new())
+    }
+}
+
+impl<T> Kept<T> {
+    /// The frame whose picture is taken next, and the one after it.
+    const MOST: usize = 2;
+
+    pub fn keep(&mut self, number: u64, planes: T) {
+        self.0.retain(|p| p.0 != number);
+        self.0.push((number, planes));
+        // Those of a picture that is never taken go.
+        if self.0.len() > Kept::<T>::MOST {
+            self.0.remove(0);
+        }
+    }
+
+    /// The planes `number`, if they were kept; older ones are not wanted any more.
+    pub fn take(&mut self, number: u64) -> Option<T> {
+        self.0.retain(|p| p.0 >= number);
+        let at = self.0.iter().position(|p| p.0 == number)?;
+        Some(self.0.remove(at).1)
+    }
+}
+
 /// Who draws the pictures.
 pub trait Stage {
     type Shot: Shot;
@@ -312,6 +391,7 @@ mod tests {
     const GOOD: Fit = Fit {
         moved: 30.0,
         left: 0.1,
+        follow: None,
     };
 
     fn board() -> Board<Card> {
@@ -323,7 +403,7 @@ mod tests {
 
     /// A frame from the title's upscaler to its picture, `lead` seconds later.
     fn frame(b: &Board<Card>, at: f64, lead: f64, n: u64) -> Taken {
-        b.recorded(Some(turning(n)));
+        b.submitted(b.recorded(Some(turning(n))));
         let number = b.handed_over(at);
         b.accept(number);
         let taken = b.take(at + lead * 0.5);
@@ -337,9 +417,10 @@ mod tests {
         // A menu's frame: nothing was recorded.
         let menu = b.handed_over(1.0);
         b.accept(menu);
-        b.recorded(Some(turning(1)));
+        b.submitted(b.recorded(Some(turning(1))));
         let lost = b.handed_over(1.1);
-        b.recorded(Some(turning(2)));
+        let planes = b.recorded(Some(turning(2)));
+        b.submitted(planes);
         let game = b.handed_over(1.2);
         b.accept(lost);
         b.accept(game);
@@ -354,6 +435,7 @@ mod tests {
         let taken = b.take(1.21);
         assert_eq!(taken.number, game);
         let flow = taken.flow.expect("its planes were kept");
+        assert_eq!(flow.planes, planes);
         assert_eq!(flow.judged, Some(flow.before), "the camera is believed");
         assert_eq!(flow.before.ahead, -1.0);
         // One nobody announced comes after them.
@@ -363,6 +445,47 @@ mod tests {
         b.arrived(1.4, game, Card(game, true));
         b.arrived(1.5, menu, Card(menu, true));
         assert_eq!(b.lock().newest, Some((game, Card(game, true))));
+    }
+
+    /// The title's own submitting thread lags: the next frame is recorded already when it hands
+    /// this one over.
+    #[test]
+    fn a_frame_gets_the_planes_that_were_submitted_before_it() {
+        let b = board();
+        let planes: Vec<u64> = (0..3).map(|n| b.recorded(Some(turning(n)))).collect();
+        for (n, &p) in planes.iter().enumerate() {
+            b.submitted(p);
+            b.accept(b.handed_over(1.0 + n as f64 * 0.1));
+        }
+        // Its recording was never submitted, and a menu has none.
+        b.recorded(Some(turning(3)));
+        b.accept(b.handed_over(1.3));
+        let taken: Vec<Taken> = (0..4).map(|_| b.take(1.4)).collect();
+        assert!(taken[0].flow.is_some_and(|f| f.judged.is_none()));
+        for n in 0..3 {
+            let flow = taken[n].flow.expect("its planes were kept");
+            assert_eq!(flow.planes, planes[n]);
+        }
+        let step = Warp::new(&turning(2), &turning(1), -1.0, 4.0);
+        assert_eq!(taken[2].flow.and_then(|f| f.judged), Some(step));
+        assert!(taken[3].flow.is_none());
+    }
+
+    #[test]
+    fn planes_go_with_their_own_picture_whatever_comes_first() {
+        let mut kept = Kept::default();
+        kept.keep(1, "one");
+        kept.keep(2, "two");
+        assert_eq!((kept.take(1), kept.take(1)), (Some("one"), None));
+        // The list was submitted again, and the next frame's came before this one's picture.
+        kept.keep(2, "two again");
+        kept.keep(3, "three");
+        assert_eq!(kept.take(2), Some("two again"));
+        kept.keep(4, "four");
+        kept.keep(5, "five");
+        assert_eq!(kept.take(3), None, "too many were waiting");
+        assert_eq!(kept.take(5), Some("five"));
+        assert_eq!(kept.take(4), None, "its picture was passed over");
     }
 
     /// Only a camera that explained two pictures carries them; the way it says is given all along.
@@ -380,6 +503,40 @@ mod tests {
         // The first with a camera has none before it.
         assert!(!carried(&b, 2) && carried(&b, 3));
         assert!(b.state().believed);
+    }
+
+    /// How far away the followed thing is comes from the pictures, and a frame keeps what it was
+    /// handed over with: its flow and the ways it is carried must agree.
+    #[test]
+    fn a_frame_keeps_the_distance_it_was_handed_over_with() {
+        let b = board();
+        for n in 0..3 {
+            frame(&b, 1.0 + n as f64 * 0.1, 0.1, n);
+        }
+        b.judge(Fit {
+            follow: Some(2.0),
+            ..GOOD
+        });
+        assert_eq!(b.state().follow, 3.0, "half way from 4");
+        let mut last = None;
+        let next = b.next(1.31, &mut last).expect("a picture");
+        assert_eq!(next.shown.number, 2);
+        let told = |n: u64, follow| Warp::new(&turning(n), &turning(n - 1), -1.0, follow);
+        assert_eq!(b.lock().line.flow_of(2).expect("carried").0, told(2, 4.0));
+        let later = frame(&b, 1.4, 0.1, 3).flow.expect("carried");
+        assert_eq!(
+            (later.before, later.judged),
+            (told(3, 3.0), Some(told(3, 3.0)))
+        );
+        // Pictures that do not fit the camera say nothing about it.
+        let bad = Fit {
+            left: 20.0,
+            follow: Some(9.0),
+            ..GOOD
+        };
+        b.judge(bad);
+        b.judge(bad);
+        assert!(!b.state().believed && b.state().follow < 9.0);
     }
 
     #[test]
@@ -453,7 +610,7 @@ mod tests {
         let mut n = 0;
         while clock.elapsed().as_secs_f64() < seconds {
             if carried {
-                b.recorded(Some(turning(n)));
+                b.submitted(b.recorded(Some(turning(n))));
             }
             let number = b.handed_over(clock.elapsed().as_secs_f64());
             b.accept(number);
