@@ -132,6 +132,8 @@ pub mod shaders;
 pub(crate) mod options;
 pub mod silent;
 pub mod state;
+#[cfg(any(test, target_vendor = "apple"))]
+mod submit_queue;
 pub mod textures;
 #[cfg(target_vendor = "apple")]
 mod timer_wake;

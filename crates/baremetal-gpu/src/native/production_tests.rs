@@ -127,7 +127,7 @@ fn the_submit_thread_keeps_submission_order_behind_a_queue_wait() {
             execute(q, list);
             // Only the submit thread's path hands the recording over (`glue::submit`).
             let taken = crate::list::native(list).lock().unwrap().fast.taken;
-            assert!(taken, "the list was not handed to the submit thread");
+            assert!(taken.is_some(), "the list was not handed to the submit thread");
         }
         signal(q, f, 1);
         std::thread::sleep(Duration::from_millis(20));
