@@ -781,6 +781,9 @@ fn prepare(start: Start) -> Result<Running> {
             "boot: imports of this DLL are stubbed: it needs its file in the title folder and a recompiled unit"
         );
     }
+    // Offline, a movie of which nothing is there is known by who reads it (`BAREMETAL_OFFLINE_GAPS_ASKER`).
+    #[cfg(target_arch = "aarch64")]
+    crate::modules::movie_reads::watch(&image);
     stage("imports bound");
 
     // The manifest names the title and its storage; the console's fixed drives are the package

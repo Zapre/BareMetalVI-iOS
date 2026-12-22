@@ -169,6 +169,10 @@ super::switches! {
         "#611: positive stick deflection per mouse delta unit", requires MOUSE_LOOK;
     MUTE: Bool = "off", Hle, Stable, Number,
         "Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device";
+    OFFLINE_GAPS: Enum = "off", Hle, Experimental, Value,
+        "Offline, at data the packs lack: on = a movie ends or goes dark, other reads wait; length = dark to its end; wait";
+    OFFLINE_GAPS_ASKER: Bool = "off", Hle, Experimental, Number,
+        "Knows the movie library's reads from others, for clips outside movies.rpf without a first page", requires OFFLINE_GAPS;
     READ_CACHE: String = "unset", Hle, Experimental, Value,
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,

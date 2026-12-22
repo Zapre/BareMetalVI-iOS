@@ -1183,6 +1183,10 @@ extern "system" fn close(this: QueueRef) {
 /// Reads, inflates and/or unpacks, and writes one request.
 /// Logs a failed request and returns `hr`.
 fn failed(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+    let size = u64::from(request.source_size);
+    if !super::gpk::gaps::say_failed_request(source_name(request), request.offset, size) {
+        return hr;
+    }
     tracing::warn!(
         options = format_args!("{:#x}", request.options),
         offset = request.offset,
