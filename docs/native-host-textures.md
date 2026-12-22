@@ -566,6 +566,26 @@ title memory (descriptions of one texture at several sizes, placed over each oth
 one host texture among the descriptions of one chain would take the cost of keeping covered
 copies away.
 
+
+### New contents of a reused block
+
+`BAREMETAL_PLACED_AGAIN` writes the new bytes into the texture work in flight may read, and only sees
+placements. `BAREMETAL_TEXTURE_MARKS=1` (`native/textures/marks.rs`) is the wider and safer form:
+finished storage and file reads, `memcpy`, copies the GPU has made, page mappings and placements make
+the copies over those bytes suspect. A suspect the next submission names is compared with memory, or
+read again, before that submission is encoded, and what changed goes into a new host texture that is
+filled before the entries show it. A placed view is looked at again after 1, 2, 4, 8 and 16 more
+submissions, because the title may fill its block last with stores nobody hears of. A table of at
+most 16 KiB is also compared when work names it after 32 submissions without.
+
+`BAREMETAL_TEXTURE_FILL_FIRST=1` (`native/textures/incoming.rs`) does the same for a texture the
+budget shrinks or restores and for one that gets finer levels, and keeps a picture whose pages the
+title has unmapped. Use both together, without `BAREMETAL_TEXTURE_WRITE_WATCH` and
+`BAREMETAL_PLACED_AGAIN`.
+
+Still left to the scanner: stores by title code and buffer writes by shaders into a texture that is
+neither small nor placed lately. Entries cleared for a covered copy are not touched by either switch.
+
 ## Bindless G-buffer and material textures at submission sync (#230)
 
 In the prison-cell scene, objects drawn by G-buffer and character material passes (`111c1918f26146c4`, `a30d2697f0a0f0b7`, `bdf0551e0727b5fb`, `c724e24cf665192f`) were textured in one run or earlier in a run and `(0, 0, 0)` black in G-buffer albedo in another. Tracing post-`execute` bindless heap indices with `BAREMETAL_TRACE_HEAP_DRAWS` across 555 sampled world frames (521,524 bindless texture references) isolated three causes (`bad = 6,803`):

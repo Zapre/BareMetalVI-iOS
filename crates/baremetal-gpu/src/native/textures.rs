@@ -3709,6 +3709,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// since been mapped in `pools`.
     pub(super) fn upgrade_trimmed_textures(&mut self) {
         const TRIMMED_CHECKS: usize = 64;
+        // Those the marks heard of come besides the round, which would never end otherwise.
+        let mut finer = std::mem::take(&mut self.marks.finer);
         if self.trimmed.is_empty() {
             self.trimmed_queue.clear();
             return;
@@ -3725,9 +3727,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         }
         let tops_when_named = tops::on();
-        let keys = self
+        let mut keys = self
             .trimmed_queue
             .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
+        finer.sort_unstable();
+        finer.dedup();
+        keys.append(&mut finer);
         for key in keys {
             // The queue may outlive an owner or an intervening full-level copy.
             if !self.trimmed.contains(&key) {

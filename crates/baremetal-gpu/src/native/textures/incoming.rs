@@ -518,6 +518,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             // A write that changed nothing: booked as any other read that found nothing new.
             Found::Same => {
                 self.drop_wish(r.key);
+                self.found_same(r.key);
                 r.own = None;
                 return None;
             }
@@ -557,6 +558,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         let Ok(tex) = self.host.texture(&desc) else {
             self.drop_wish(r.key);
+            if why == Why::Changed {
+                self.read_in_place(r.key);
+            }
             return None;
         };
         let w = self.incoming.wishes.get_mut(&r.key).expect("looked up above");

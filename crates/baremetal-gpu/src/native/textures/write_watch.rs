@@ -105,6 +105,7 @@ impl GpuWrites {
 
     pub(in crate::native) fn drain(&mut self, done: impl Fn(u64) -> bool) {
         if std::mem::take(&mut self.overflow) {
+            marks::lose();
             WRITES.lock().unwrap_or_else(|e| e.into_inner()).overflow = true;
         }
         while self.pending.front().is_some_and(|(mark, _)| done(*mark)) {

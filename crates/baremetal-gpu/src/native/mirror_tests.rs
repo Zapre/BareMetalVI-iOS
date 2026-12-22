@@ -51,6 +51,7 @@ pub(in crate::native) struct Recording {
     colours: RefCell<HashMap<usize, [f64; 4]>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
+    pub(in crate::native) refuse_textures: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
     pub(in crate::native) refuse_submits: Cell<bool>,
     /// When set, a submission commits without its blit passes (#20).
@@ -350,6 +351,9 @@ impl ResourceBackend for Recording {
         }
     }
     fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> {
+        if self.refuse_textures.get() {
+            return Err("no texture for the test".to_string());
+        }
         self.textures.set(self.textures.get() + 1);
         Ok(self.textures.get())
     }

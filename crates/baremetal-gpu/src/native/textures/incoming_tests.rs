@@ -28,7 +28,10 @@ pub(in crate::native::textures) struct Scene {
 impl Scene {
     /// `mapped`: bytes of the texture mapped from its start; its levels hold `0x33`.
     fn new(fill_first: bool, mapped: Option<usize>) -> Self {
-        Self::with(mapped, |t| t.incoming.fill_first = fill_first)
+        Self::with(mapped, |t| {
+            t.incoming.fill_first = fill_first;
+            t.marks = marks::Marks::new(false);
+        })
     }
 
     /// `set` says what is on before the texture is made.

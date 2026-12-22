@@ -13,7 +13,6 @@ use baremetal_formats::texture::{Desc, Swizzle};
 /// Colour tables in title memory, seen through placed views that the entries of a heap show.
 struct Tables {
     t: Title<Recording>,
-    pools: Arc<PoolTable>,
     pool: PoolInfo,
     memory: Vec<u8>,
     heap: Rc<NativeHeap<Recording>>,
@@ -32,12 +31,12 @@ impl Tables {
         let pools = Arc::new(PoolTable::default());
         pools.pool_created(&pool);
         pools.mapped(pool.base, pool.len, &pool, 0);
-        let mut t = Title::new(Recording::default(), pools.clone());
+        let mut t = Title::new(Recording::default(), pools);
         t.marks = Marks::new(on);
         t.host.backend.keep_steps.set(true);
         let records = Box::new([[0u32; 8]; ENTRIES]);
         let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, ENTRIES).unwrap();
-        Self { t, pools, pool, memory, heap, records, keys: Vec::new() }
+        Self { t, pool, memory, heap, records, keys: Vec::new() }
     }
 
     fn address(&self, at: usize) -> usize {
@@ -410,6 +409,130 @@ fn a_block_that_was_cleared_is_shown_black_only_when_it_stays_clear() {
     }
 }
 
+/// A block is cleared and filled again with what it held. That it was clear once does not count
+/// against it: the next time it is cleared the picture stays as long as the first time.
+#[test]
+fn a_block_cleared_twice_keeps_its_picture_both_times() {
+    let mut s = Tables::new(true);
+    let key = s.place(0, 0x3000);
+    s.submit(&[key]);
+    s.rest();
+    for _ in 0..2 {
+        s.fill(0x3000, 0);
+        note(s.address(0x3000), 256);
+        s.submit(&[key]);
+        assert_eq!(s.texel(0), 0x11);
+        s.fill(0x3000, 0x11);
+        note(s.address(0x3000), 256);
+        s.submit(&[key]);
+        assert!(s.t.marks.zeros.is_empty());
+        s.rest();
+        assert_eq!(s.texel(0), 0x11);
+    }
+}
+
+/// No room for a new host texture: the new contents still arrive, in the one there is.
+#[test]
+fn new_contents_go_into_the_old_copy_when_there_is_no_room_for_another() {
+    let mut s = Tables::new(true);
+    let key = s.place(0, 0x3000);
+    s.submit(&[key]);
+    s.rest();
+    let last = s.shown(0);
+    s.t.host.backend.refuse_textures.set(true);
+    s.fill(0x3000, 0x22);
+    note(s.address(0x3000), 256);
+    s.submit(&[key]);
+    s.submit(&[key]);
+    assert_eq!((s.shown(0), s.texel(0)), (last, 0x22));
+    assert!(s.t.marks.plain.is_empty() && !s.t.incoming.is_wished(key));
+}
+
+/// More views were made than one sync compares: the table the submission reads is among the
+/// first, whatever its key, and the rest follow.
+#[test]
+fn what_a_submission_reads_is_looked_at_before_views_nobody_uses() {
+    const TABLES: usize = LOOKS + 40;
+    let mut s = Tables::new(true);
+    let keys: Vec<usize> = (0..TABLES).map(|i| s.place(0, 0x10000 + 0x100 * i)).collect();
+    s.submit(&keys);
+    s.rest();
+    for i in 0..TABLES {
+        s.fill(0x10000 + 0x100 * i, 0x22);
+        s.place(0, 0x10000 + 0x100 * i);
+    }
+    let last = *keys.iter().max().unwrap();
+    let read = |s: &Tables| keys.iter().filter(|k| s.t.textures[k].last != Some(old(s))).count();
+    fn old(s: &Tables) -> Hash {
+        let k = s.keys[0];
+        let size = s.t.textures[&k].sync_size();
+        crate::native::content_hash::hash(&vec![0x11; size])
+    }
+    s.submit(&[last]);
+    assert_ne!(s.t.textures[&last].last, Some(old(&s)), "read before the work that names it");
+    assert_eq!(read(&s), LOOKS);
+    s.submit(&[]);
+    assert_eq!(read(&s), TABLES);
+}
+
+/// Storage reads finish all the time next to a texture that waits for its finer levels. The round
+/// over all such textures still comes to its end and begins anew.
+#[test]
+fn textures_that_wait_for_levels_still_get_their_round_while_others_are_written() {
+    let _kept = retained::force(true);
+    let floor = large(true).floor();
+    let coarse = incoming::kept_end(&large(true).info.layout, floor + 1);
+    take_notes();
+    let mut s = Scene::with(Some(coarse), |t| {
+        t.marks = Marks::new(true);
+        t.incoming.fill_first = true;
+    });
+    let _kept = retained::force(true);
+    let at = s.memory.as_ptr() as usize;
+    for _ in 0..4 {
+        note(at + coarse, 64);
+        submit(&mut s.t, &[]);
+        assert!(s.t.trimmed.contains(&KEY));
+        assert!(s.t.trimmed_queue.is_empty() && s.t.marks.finer.is_empty());
+    }
+}
+
+/// What the marks cost one sync, for a phone's 2,000 textures: `cargo test --release --lib -p
+/// baremetal-gpu marks_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a release measurement"]
+fn marks_cost() {
+    const TABLES: usize = 2000;
+    const SYNCS: usize = 400;
+    for (on, placed, written) in [(false, 0, 0), (true, 0, 0), (true, 64, 0), (true, 256, 0), (true, 0, 64), (false, 256, 0)] {
+        let mut s = Tables::new(on);
+        let keys: Vec<usize> = (0..TABLES).map(|i| s.place(0, 0x10000 + 0x100 * i)).collect();
+        s.submit(&keys);
+        s.rest();
+        s.rest();
+        let mut spent = std::time::Duration::ZERO;
+        for i in 0..SYNCS {
+            for n in 0..placed {
+                let key = keys[(i * placed + n) % TABLES];
+                s.t.mark_placed(key);
+            }
+            for n in 0..written {
+                note(s.address(0x10000 + 0x100 * ((i * written + n) * 2 % TABLES)), 64);
+            }
+            let started = std::time::Instant::now();
+            s.submit(&[]);
+            spent += started.elapsed();
+        }
+        eprintln!("on {on}, placed {placed}, written {written}: {:.1} us a sync", spent.as_secs_f64() * 1e6 / SYNCS as f64);
+    }
+    let away = 0x5000_0000_0000usize;
+    let started = std::time::Instant::now();
+    for i in 0..10_000_000usize {
+        note(std::hint::black_box(away + i * 64), 64);
+    }
+    eprintln!("a write nowhere near a texture: {:.2} ns", started.elapsed().as_secs_f64() * 100.0);
+}
+
 /// Another texture is placed over part of a table's block and filled. The table's copy never
 /// shows those bytes, unless work names it: then it is what the title reads.
 #[test]
@@ -438,14 +561,16 @@ fn a_covered_copy_does_not_take_the_bytes_of_the_texture_over_it() {
 #[test]
 fn lost_notes_make_every_texture_suspect() {
     let mut s = Tables::new(true);
-    let key = s.place(0, 0x3000);
-    s.place(1, 0x5000);
+    // Views and writes in one block, wherever the allocator put the memory.
+    let at = s.address(0).next_multiple_of(1 << BLOCK_BITS) - s.address(0);
+    let key = s.place(0, at);
+    s.place(1, at + 0x2000);
     s.submit(&[]);
     s.rest();
-    s.fill(0x3000, 0x22);
-    s.fill(0x5000, 0x33);
+    s.fill(at, 0x22);
+    s.fill(at + 0x2000, 0x33);
     for i in 0..MOST_NOTES + 1 {
-        note(s.address(0x8000) + 2 * i % 0x4000, 1);
+        note(s.address(at + 0x8000) + 2 * i % 0x4000, 1);
     }
     assert!(NOTES.lock().unwrap().lost);
     s.submit(&[key]);

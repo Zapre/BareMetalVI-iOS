@@ -70,7 +70,7 @@ const MOST_NOTES: usize = 1 << 14;
 /// hears of it.
 #[cfg(any(target_vendor = "apple", test))]
 pub(super) fn note(at: usize, len: usize) {
-    if !textured(at, len) {
+    if !HEARD.load(Relaxed) || !textured(at, len) {
         return;
     }
     let end = at.saturating_add(len);
@@ -109,6 +109,14 @@ pub(super) fn gpu_writes<B: baremetal_backend::resources::GraphicsBackend>(cmds:
         .filter(|&(dst, len)| textured(dst as usize, len))
         .map(|(dst, len)| (usize::MAX, dst, len as u64))
         .collect()
+}
+
+/// Writes were made that nobody kept: every texture is suspect.
+#[cfg(target_vendor = "apple")]
+pub(super) fn lose() {
+    if HEARD.load(Relaxed) {
+        NOTES.lock().unwrap_or_else(|e| e.into_inner()).lost = true;
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -258,6 +266,8 @@ pub(in crate::native) struct Marks {
     zeros: FastMap<usize, u64>,
     /// To be read into the copy they have.
     plain: FastSet<usize>,
+    /// Trimmed textures whose finer levels were written or mapped since the last sync.
+    pub(super) finer: Vec<usize>,
     scratch: Vec<u8>,
 }
 
@@ -266,7 +276,7 @@ impl Marks {
         Self::new(baremetal_core::switches::TEXTURE_MARKS.on())
     }
 
-    fn new(on: bool) -> Self {
+    pub(super) fn new(on: bool) -> Self {
         if on {
             HEARD.store(true, Relaxed);
         }
@@ -282,6 +292,7 @@ impl Marks {
             changed: FastMap::default(),
             zeros: FastMap::default(),
             plain: FastSet::default(),
+            finer: Vec::new(),
             scratch: Vec::new(),
         }
     }
@@ -336,9 +347,12 @@ impl Marks {
         new
     }
 
-    /// The looks at placed textures due by sync `serial`, with those asked for already.
+    /// The looks asked for, then the later looks at placed textures due by sync `serial`.
     fn due(&mut self, serial: u64) -> Vec<usize> {
-        let mut looks = std::mem::take(&mut self.looks);
+        let mut asked = std::mem::take(&mut self.looks);
+        asked.sort_unstable();
+        asked.dedup();
+        let mut looks = Vec::new();
         for i in 0..self.later.len() {
             while let Some(&(at, key)) = self.later[i].front().filter(|l| l.0 <= serial) {
                 self.later[i].pop_front();
@@ -355,7 +369,9 @@ impl Marks {
         }
         looks.sort_unstable();
         looks.dedup();
-        looks
+        looks.retain(|key| asked.binary_search(key).is_err());
+        asked.append(&mut looks);
+        asked
     }
 
     /// Whether texture `key` changes all the time, as of sync `serial`.
@@ -506,9 +522,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             // The finer levels a copy lacks lie past those it keeps: they may be there now.
             if t.dropped > floor && hi > at + kept && self.trimmed.contains(&key) {
                 self.incoming.ask_now(key);
-                if !self.trimmed_queue.contains(&key) {
-                    self.trimmed_queue.push(key);
-                }
+                self.marks.finer.push(key);
             }
             if lo >= at + kept {
                 continue;
@@ -536,7 +550,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
         }
         let mut left = Left { looks: LOOKS, bytes: READ_AGAIN };
-        for key in self.marks.due(self.sync_serial) {
+        let mut looks = self.marks.due(self.sync_serial);
+        if looks.len() > LOOKS {
+            // What the submission reads does not wait behind views nobody uses yet.
+            looks.sort_by_key(|&key| !self.named_now(key));
+        }
+        for key in looks {
             match self.differs(key, &mut left) {
                 Some(true) if !self.read_anew(key) => _ = dirty.insert(key),
                 Some(_) => {}
@@ -570,15 +589,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             // Where pages are gone the copy keeps its picture; new ones are heard of.
             if same != Some(false) {
                 self.marks.suspects.remove(&key);
+                self.marks.zeros.remove(&key);
                 return Some(false);
             }
             done(5, 1);
             self.marks.suspect(key, Suspect::Written);
         }
-        if left.bytes == 0 {
+        let bytes = t.sync_size();
+        // Work may read a small one this once: it never waits for the large ones.
+        if left.bytes == 0 && bytes > SMALL {
             return None;
         }
-        let bytes = t.sync_size();
         left.bytes = left.bytes.saturating_sub(bytes);
         done(6, 1);
         done(7, bytes);
@@ -611,6 +632,18 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         true
     }
 
+    /// The memory of texture `key` holds what its copy was read from after all.
+    pub(super) fn found_same(&mut self, key: usize) {
+        self.marks.zeros.remove(&key);
+    }
+
+    /// There is no room for a new host texture: the new contents of texture `key` go into the one
+    /// it has, at the next sync.
+    pub(super) fn read_in_place(&mut self, key: usize) {
+        self.marks.plain.insert(key);
+        watch(|w| w.dirty.insert(key));
+    }
+
     /// The kept levels of texture `key` read as zeros while its copy has texels: pages just mapped,
     /// which the title is about to fill, or a texture it cleared. The copy is kept for a while,
     /// then the zeros are uploaded.
@@ -619,8 +652,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let since = *self.marks.zeros.entry(key).or_insert(serial);
         if serial.saturating_sub(since) >= ZEROS_HOLD {
             self.marks.zeros.remove(&key);
-            self.marks.plain.insert(key);
-            watch(|w| w.dirty.insert(key));
+            self.read_in_place(key);
         } else {
             self.marks.watch(key, serial);
         }

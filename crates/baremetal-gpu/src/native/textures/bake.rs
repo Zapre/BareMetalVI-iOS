@@ -3023,7 +3023,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let last = self.heap_read.insert(owner, stamp);
             self.named_firsts += u64::from(last.is_none());
             self.heap_read.insert(key, stamp);
-            self.mark_named(owner, last.is_none_or(|last| stamp - last > marks::PAUSE));
+            self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
             // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
             self.restore_shrunk(owner);
             let serial = self.budget.serial.saturating_add(1);
@@ -3242,7 +3242,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let stamp = self.sync_serial.saturating_add(1);
                 let last = self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
-                self.mark_named(owner, last.is_none_or(|last| stamp - last > marks::PAUSE));
+                self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
                 // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
                 self.restore_shrunk(owner);
                 let serial = self.budget.serial.saturating_add(1);
@@ -3380,7 +3380,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let stamp = self.sync_serial.saturating_add(1);
                 let last = self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
-                self.mark_named(owner, last.is_none_or(|last| stamp - last > marks::PAUSE));
+                self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
                 // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
                 self.restore_shrunk(owner);
                 let serial = self.budget.serial.saturating_add(1);
