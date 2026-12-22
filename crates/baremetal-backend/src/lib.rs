@@ -12,3 +12,4 @@ pub mod guest_descriptor;
 pub mod resources;
 #[cfg(test)]
 mod resources_tests;
+pub mod smooth;
