@@ -79,12 +79,81 @@ pub(super) fn conflicts(prior: &[Access], next: &[Access]) -> bool {
                 return true;
             }
         }
+        if long_lists(prior, next) {
+            return sparse_conflicts(prior, next);
+        }
     }
     next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
 }
 
+fn long_lists(prior: &[Access], next: &[Access]) -> bool {
+    prior.len() >= 32 && next.len() >= 16
+}
+
+// In a mixed wave (#681) a read can only conflict with a prior writer.
+// Index a few writers on the stack after address translation. On overflow
+// use the complete lists, never a truncated subset. Nothing outlives the scan.
+struct Writers<'a> {
+    entries: [&'a Access; 4],
+    len: usize,
+}
+
+impl<'a> Writers<'a> {
+    fn of(prior: &'a [Access]) -> Option<Self> {
+        let mut entries = [prior.first()?; 4];
+        let mut len = 0;
+        for p in prior.iter().filter(|p| p.writes) {
+            *entries.get_mut(len)? = p;
+            len += 1;
+        }
+        Some(Self { entries, len })
+    }
+
+    fn spans(&self) -> &[&Access] {
+        &self.entries[..self.len]
+    }
+}
+
+// Keep this scan out of the short-list and immediate-conflict paths.
+#[inline(never)]
+fn sparse_conflicts(prior: &[Access], next: &[Access]) -> bool {
+    // A conflict in the first two spans needs no index.
+    let (head, rest) = next.split_at(2);
+    if head.iter().any(|n| prior.iter().any(|p| p.conflicts(*n))) {
+        return true;
+    }
+    let Some(writers) = Writers::of(prior) else {
+        return rest.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)));
+    };
+    rest.iter().any(|n| {
+        if n.writes {
+            prior.iter().any(|p| p.conflicts(*n))
+        } else {
+            writers.spans().iter().any(|p| p.conflicts(*n))
+        }
+    })
+}
+
 pub(super) fn conflict_flags(prior: &[Access], next: &[Access]) -> u16 {
     let mut flags = 0;
+    // A read/read pair contributes no flags. Keep the direction of every
+    // remaining comparison so the read-after-write and write-after-read bits agree.
+    if long_lists(prior, next)
+        && let Some(writers) = Writers::of(prior)
+    {
+        for b in next {
+            if b.writes {
+                for a in prior {
+                    flags |= a.classify(*b);
+                }
+            } else {
+                for a in writers.spans() {
+                    flags |= a.classify(*b);
+                }
+            }
+        }
+        return flags;
+    }
     for a in prior {
         for b in next {
             flags |= a.classify(*b);
@@ -202,6 +271,72 @@ mod tests {
 
     fn all_pairs(prior: &[Access], next: &[Access]) -> bool {
         next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
+    }
+
+    #[test]
+    fn sparse_waves_check_last_writer_overflow_and_prior_readers() {
+        let mut prior = [span(0, 16, false, false); 32];
+        let mut next = [span(32, 64, false, false); 16];
+        next[2] = span(80, 96, true, false);
+        for (i, p) in prior[28..].iter_mut().enumerate() {
+            let at = 128 + 32 * i as u64;
+            *p = span(at, at + 16, true, false);
+        }
+        assert_eq!(Writers::of(&prior).unwrap().spans().len(), 4);
+        assert!(!conflicts(&prior, &next));
+        next[15] = span(239, 240, false, true);
+        assert!(conflicts(&prior, &next));
+        assert_eq!(
+            conflict_flags(&prior, &next),
+            RAW | PARTIAL | WHOLE_BUFFER | CONSERVATIVE
+        );
+        next[15] = span(0, 16, true, false);
+        assert!(conflicts(&prior, &next));
+        assert_eq!(conflict_flags(&prior, &next), WAR | IDENTICAL);
+        prior[27] = span(320, 336, true, false);
+        assert!(Writers::of(&prior).is_none());
+        next[15] = prior[31];
+        assert!(conflicts(&prior, &next));
+        assert_eq!(conflict_flags(&prior, &next), WAW | IDENTICAL);
+    }
+
+    #[test]
+    fn sparse_decisions_and_flags_match_exhaustive_pairs_in_both_directions() {
+        let mut seed = 0x61ce_99acu32;
+        let mut rand = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            u64::from(seed >> 8)
+        };
+        let mut list = |len: usize, writers: usize, base: u64| {
+            let mut spans = (0..len)
+                .map(|i| {
+                    let start = base + rand() % 4096;
+                    span(start, start.saturating_add(rand() % 32), i < writers, rand() % 2 == 0)
+                })
+                .collect::<Vec<_>>();
+            // Shuffle without changing the count of writers.
+            for i in (1..len).rev() {
+                spans.swap(i, rand() as usize % (i + 1));
+            }
+            spans
+        };
+        for case in 0..4096 {
+            let base = if case & 1 == 0 { 0 } else { u64::MAX - 4095 };
+            let m = [31, 32, 33, 80, 127][(case / 4) % 5];
+            let n = [15, 16, 17, 32, 80][(case / 20) % 5];
+            let a = list(m, (case / 100) % 7, base);
+            let b = list(n, [0, 1, 4, 5, n][(case / 700) % 5], if case & 2 == 0 { base } else { 8192 });
+            for (prior, next) in [(&a, &b), (&b, &a)] {
+                let mut flags = 0;
+                for p in prior {
+                    for n in next {
+                        flags |= p.classify(*n);
+                    }
+                }
+                assert_eq!(conflicts(prior, next), all_pairs(prior, next), "case {case}");
+                assert_eq!(conflict_flags(prior, next), flags, "case {case}");
+            }
+        }
     }
 
     #[test]
