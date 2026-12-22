@@ -1,0 +1,731 @@
+//! When to show a picture and which moment of the title it shows: no GPU and no clock of its own.
+//! Every time is given in seconds, so that tests and recorded runs can drive it.
+//!
+//! The title hands a frame over (its PresentX) long before the picture of it is there: its camera
+//! is known from then on, and that a picture is on its way. [`Timeline`] uses both. It shows moments
+//! on both sides of each picture, half a step before it to half a step after, so that on average
+//! the moment shown is as old as with every picture held until the next, and no picture is carried
+//! far. It never guesses a camera: a moment is shown only between two cameras the title has given.
+
+use super::view::View;
+use super::warp::Warp;
+use std::collections::VecDeque;
+
+/// The title advances its world by at least and at most this much a frame, whatever the frame took
+/// (its frame timer; seconds): below 15 frames a second the world runs slower than life.
+pub const STEP: [f64; 2] = [1.0 / 30.0, 1.0 / 15.0];
+/// A camera that turns (radians) or moves (metres) more than this in one frame, or whose lens
+/// widens or narrows by more than this ratio, is another shot.
+const CUT: [f32; 3] = [0.5, 8.0, 1.2];
+/// How much of what is new each frame adds to the two means below.
+const FOLLOW: f64 = 0.25;
+/// Without a frame for this long (seconds) the means start again.
+const PAUSE: f64 = 2.0;
+/// The frames kept: the one before the picture, the picture, and those on their way.
+const KEPT: usize = 16;
+/// Frames that come at less than this many times the presenter's interval are shown as they come;
+/// from more than the second on, pictures are shown between them again.
+const ENOUGH: [f64; 2] = [1.1, 1.3];
+
+/// Whether `b` is another shot than `a`, not the next frame of it.
+fn is_cut(a: &View, b: &View) -> bool {
+    let lens = (a.tan_y / b.tan_y).max(b.tan_y / a.tan_y);
+    a.turned(b) > CUT[0] || a.moved(b) > CUT[1] || lens > CUT[2]
+}
+
+/// How long the world moved on in a frame that came `interval` after the one before.
+pub fn step_of(interval: f64) -> f64 {
+    interval.clamp(STEP[0], STEP[1])
+}
+
+/// A frame as the title handed it over.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    number: u64,
+    /// When.
+    at: f64,
+    /// The title's own time in it, and how much of that passed since the frame before.
+    title: f64,
+    step: f64,
+    view: Option<View>,
+    /// Whether the picture can be carried to other moments (the planes for it were kept).
+    carried: bool,
+    /// Whether the moments between the frame before and this one can be shown.
+    joined: bool,
+}
+
+/// What to show at a moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown {
+    /// The picture of this frame.
+    pub number: u64,
+    /// So many frames of the title after it (before it: negative).
+    pub ahead: f32,
+    /// What carries the picture there; `None`: it is shown as it is.
+    pub warp: Option<Warp>,
+    /// On the way to the picture, what carries the one before it to the same moment: that shows
+    /// what the picture itself does not.
+    pub before: Option<Warp>,
+}
+
+/// Counts since [`Timeline::take_counts`], for the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Counts {
+    pub frames: u32,
+    pub cuts: u32,
+    /// Frames whose picture could not be carried.
+    pub flat: u32,
+}
+
+/// The title's frames in order, and the moment shown.
+#[derive(Debug)]
+pub struct Timeline {
+    /// Oldest first.
+    frames: VecDeque<Frame>,
+    next: u64,
+    /// The newest picture there is, and when it came.
+    picture: Option<(u64, f64)>,
+    /// Means: from one picture to the next, and from a frame handed over to its picture.
+    interval: Option<f64>,
+    lead: Option<f64>,
+    /// When, and which moment of the title, was shown last; and the title's seconds a second.
+    shown: Option<(f64, f64)>,
+    rate: f64,
+    /// How many steps behind the moment shown is when a picture comes, at least.
+    behind: f64,
+    /// How far from the eye what the camera follows is (metres).
+    follow: f32,
+    /// The presenter's interval, and whether the title keeps up with it by itself.
+    wanted: f64,
+    enough: bool,
+    counts: Counts,
+}
+
+impl Timeline {
+    /// `per_second`: how many pictures the presenter shows. `behind`: how many steps before a new
+    /// picture's own moment the moment shown is when it comes: 0 shows what is newest and carries
+    /// pictures farthest, 1 never carries one on.
+    pub fn new(per_second: f64, behind: f64, follow: f32) -> Timeline {
+        Timeline {
+            frames: VecDeque::new(),
+            next: 0,
+            picture: None,
+            interval: None,
+            lead: None,
+            shown: None,
+            rate: 0.0,
+            behind: behind.clamp(0.0, 1.0),
+            follow,
+            wanted: 1.0 / per_second,
+            enough: false,
+            counts: Counts::default(),
+        }
+    }
+
+    /// The title handed a frame over at `now`, drawn with the camera `view` (`None`: not known).
+    /// `carried`: the planes to carry its picture with were kept. Returns its number.
+    pub fn handed_over(&mut self, now: f64, view: Option<View>, carried: bool) -> u64 {
+        let last = self.frames.back().copied();
+        let step = last.map_or(STEP[1], |l| step_of(now - l.at));
+        let cut = match (last.and_then(|l| l.view), view) {
+            (Some(a), Some(b)) => is_cut(&a, &b),
+            // Known on one side only: nothing to go along.
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        let joined = carried && !cut && last.is_some_and(|l| now - l.at < PAUSE);
+        let number = self.next;
+        self.next += 1;
+        self.counts.frames += 1;
+        self.counts.cuts += u32::from(cut && last.is_some());
+        self.counts.flat += u32::from(!carried);
+        let title = last.map_or(0.0, |l| l.title) + step;
+        self.frames.push_back(Frame {
+            number,
+            at: now,
+            title,
+            step,
+            view,
+            carried,
+            joined,
+        });
+        while self.frames.len() > KEPT {
+            self.frames.pop_front();
+        }
+        number
+    }
+
+    fn frame(&self, number: u64) -> Option<&Frame> {
+        self.frames.iter().find(|f| f.number == number)
+    }
+
+    /// The planes of frame `number` were not kept after all.
+    pub fn not_carried(&mut self, number: u64) {
+        if let Some(f) = self
+            .frames
+            .iter_mut()
+            .find(|f| f.number == number && f.carried)
+        {
+            (f.carried, f.joined) = (false, false);
+            self.counts.flat += 1;
+        }
+    }
+
+    /// Whether the picture of frame `number` can be carried, and then what its flow pass needs: the
+    /// way to the camera of the frame before (`ahead` -1), which its motion vectors are measured
+    /// against, and one over the distance of a depth of 0 and what a depth of 1 adds to it.
+    pub fn flow_of(&self, number: u64) -> Option<(Warp, [f32; 2])> {
+        let frame = self.frame(number).filter(|f| f.carried)?;
+        // Without a camera only the order of the distances counts.
+        let depth = frame.view.map_or([0.0, 10.0], |v| {
+            let far = v.inverse_distance(0.0);
+            [far, v.inverse_distance(1.0) - far]
+        });
+        Some((self.before(number), depth))
+    }
+
+    /// The picture of frame `number` can be shown from `now` on.
+    pub fn arrived(&mut self, now: f64, number: u64) {
+        if self.picture.is_some_and(|p| number <= p.0) {
+            return;
+        }
+        let mean =
+            |old: Option<f64>, new: f64| Some(old.map_or(new, |old| old + FOLLOW * (new - old)));
+        match self.picture {
+            Some((_, last)) if now - last < PAUSE => {
+                self.interval = mean(self.interval, now - last)
+            }
+            _ => self.interval = None,
+        }
+        let bound = self.wanted * ENOUGH[usize::from(self.enough)];
+        self.enough = self.interval.is_some_and(|i| i < bound);
+        if let Some(at) = self.frame(number).map(|f| f.at) {
+            self.lead = mean(self.lead, now - at);
+        }
+        self.picture = Some((number, now));
+        // The frame before the picture is still needed, for the way back to its camera.
+        while self.frames.front().is_some_and(|f| f.number + 1 < number) {
+            self.frames.pop_front();
+        }
+    }
+
+    /// The mean time from one picture to the next, and from a frame handed over to its picture.
+    pub fn means(&self) -> Option<(f64, f64)> {
+        Some((self.interval?, self.lead?))
+    }
+
+    pub fn take_counts(&mut self) -> Counts {
+        std::mem::take(&mut self.counts)
+    }
+
+    /// Whether the newest picture is shown as it comes: it cannot be carried to other moments, or
+    /// the title shows enough by itself.
+    pub fn is_flat(&self) -> bool {
+        let Some((number, _)) = self.picture else {
+            return false;
+        };
+        self.enough || self.frame(number).is_none_or(|f| !f.carried)
+    }
+
+    /// What to show at `now`; `None` while there is no picture.
+    pub fn show(&mut self, now: f64) -> Option<Shown> {
+        let (number, came) = self.picture?;
+        let flat = Shown {
+            number,
+            ahead: 0.0,
+            warp: None,
+            before: None,
+        };
+        let Some(&picture) = self.frame(number) else {
+            return Some(flat);
+        };
+        if self.enough || !picture.carried {
+            self.shown = Some((now, picture.title));
+            return Some(flat);
+        }
+        // The moments the picture can show: to the camera before it, and to the next one if the
+        // title has handed that frame over already.
+        let next = self.frame(number + 1).filter(|f| f.joined).copied();
+        let first = if picture.joined {
+            picture.title - picture.step
+        } else {
+            picture.title
+        };
+        let last = next.map_or(picture.title, |f| f.title);
+        let to = match (self.shown, self.means()) {
+            (Some((then, shown)), Some((interval, lead))) => {
+                let passed = (now - then).max(0.0);
+                // The later a frame is handed over before its picture comes, the more must stay
+                // behind: beyond the picture there is no camera until then.
+                let behind = (1.0 - lead / interval).clamp(self.behind, 1.0);
+                let comes = match next {
+                    Some(f) => f.at + lead,
+                    None => (came + interval).max(now + lead),
+                };
+                let goal = picture.title + (1.0 - behind) * next.map_or(picture.step, |f| f.step);
+                let wanted = (goal - shown).max(0.0) / (comes - then).max(passed).max(1.0 / 60.0);
+                self.rate += (wanted - self.rate) * (1.0 - (-passed / interval).exp());
+                shown + self.rate * passed
+            }
+            _ => picture.title,
+        };
+        // Never backwards, but never what the picture cannot show either.
+        let to = to
+            .max(self.shown.map_or(f64::MIN, |s| s.1))
+            .clamp(first, last);
+        self.shown = Some((now, to));
+        let since = to - picture.title;
+        let ahead = (since / picture.step) as f32;
+        // At its own moment the picture is as the title drew it.
+        if ahead.abs() < 1.0e-3 {
+            return Some(flat);
+        }
+        let last = number.checked_sub(1).and_then(|n| self.frame(n));
+        let camera = if since < 0.0 {
+            let last = last.and_then(|f| f.view);
+            last.zip(picture.view)
+                .map(|(a, b)| a.toward(&b, 1.0 + ahead))
+        } else {
+            let step = next.map_or(picture.step, |f| f.step);
+            let next = next.and_then(|f| f.view);
+            picture
+                .view
+                .zip(next)
+                .map(|(a, b)| a.toward(&b, (since / step) as f32))
+        };
+        let warp = |from: Option<View>, ahead: f32| match (from, camera) {
+            (Some(from), Some(to)) => Warp::new(&from, &to, ahead, self.follow),
+            _ => Warp::straight(ahead),
+        };
+        // Its own movement is measured in steps of its own.
+        let before = last.filter(|f| since < 0.0 && f.carried);
+        let before = before.map(|f| warp(f.view, ((to - f.title) / f.step) as f32));
+        Some(Shown {
+            number,
+            ahead,
+            warp: Some(warp(picture.view, ahead)),
+            before,
+        })
+    }
+
+    /// What carries the picture of frame `number` to the camera of the frame before (`ahead` -1),
+    /// which its motion vectors are measured against.
+    fn before(&self, number: u64) -> Warp {
+        let view = |n: u64| self.frame(n).and_then(|f| f.view);
+        match (view(number), number.checked_sub(1).and_then(view)) {
+            (Some(now), Some(was)) => Warp::new(&now, &was, -1.0, self.follow),
+            _ => Warp::straight(-1.0),
+        }
+    }
+}
+
+/// When to show the next picture: `per_second`, whatever the title does. A picture that cannot be
+/// carried on (menus, movies) is shown as soon as it comes instead, as the title's present does.
+#[derive(Debug)]
+pub struct Pacer {
+    interval: f64,
+    next: f64,
+    last: f64,
+}
+
+/// A picture that came this much before its time may go at once.
+const EARLY: f64 = 0.004;
+
+impl Pacer {
+    pub fn new(per_second: f64) -> Pacer {
+        Pacer {
+            interval: 1.0 / per_second,
+            next: 0.0,
+            last: f64::MIN,
+        }
+    }
+
+    pub fn interval(&self) -> f64 {
+        self.interval
+    }
+
+    /// When the next picture is due; `waiting`: a new picture that cannot be carried on waits.
+    pub fn due(&self, waiting: bool) -> f64 {
+        if waiting {
+            (self.last + self.interval - EARLY).min(self.next)
+        } else {
+            self.next
+        }
+    }
+
+    /// A picture went at `now`: the time it stands for (even steps apart), and the next one is due
+    /// a step after. After a long wait the steps start again from now.
+    pub fn went(&mut self, now: f64) -> f64 {
+        let at = if (now - self.next).abs() < self.interval * 0.75 {
+            self.next
+        } else {
+            now
+        };
+        self.last = now;
+        self.next = at + self.interval;
+        at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::view::add_scaled;
+    use super::super::view::tests::camera;
+    use super::*;
+
+    /// A camera that turns at a steady rate as the title's time passes.
+    fn turning(title: f64) -> View {
+        camera([0.0, 0.0, 2.0], 0.8 * title as f32, 0.0)
+    }
+
+    struct Run {
+        /// How much of the title's time each picture shown moved on.
+        moved: Vec<f64>,
+        /// How far ahead of its picture each was (steps).
+        ahead: Vec<f64>,
+    }
+
+    /// Runs a timeline over frames that come `intervals` apart, each handed over `lead` seconds
+    /// before its picture is there, shown 30 times a second.
+    fn run(intervals: &[f64], lead: f64, behind: f64) -> Run {
+        let (mut line, mut pacer) = (Timeline::new(30.0, behind, 4.0), Pacer::new(30.0));
+        let (mut at, mut title) = (1.0, 0.0);
+        let frames: Vec<(f64, f64)> = intervals
+            .iter()
+            .map(|&i| {
+                at += i;
+                title += step_of(i);
+                (at, title)
+            })
+            .collect();
+        let (mut over, mut there) = (0, 0);
+        let (mut run, mut before) = (
+            Run {
+                moved: vec![],
+                ahead: vec![],
+            },
+            None::<f64>,
+        );
+        let mut now = 1.0 - lead;
+        while now < at {
+            now = pacer.due(false).max(now);
+            while over < frames.len() && frames[over].0 - lead <= now {
+                line.handed_over(frames[over].0 - lead, Some(turning(frames[over].1)), true);
+                over += 1;
+            }
+            while there < frames.len() && frames[there].0 <= now {
+                line.arrived(frames[there].0, there as u64);
+                there += 1;
+            }
+            let Some(shown) = line.show(pacer.went(now)) else {
+                continue;
+            };
+            let moment = line.shown.expect("just shown").1;
+            if let Some(b) = before.replace(moment) {
+                run.moved.push(moment - b);
+            }
+            run.ahead.push(f64::from(shown.ahead));
+        }
+        run
+    }
+
+    fn mean(v: &[f64]) -> f64 {
+        v.iter().sum::<f64>() / v.len() as f64
+    }
+
+    /// The share of pictures that moved less than half or more than one and a half times the mean.
+    fn uneven(moved: &[f64]) -> f64 {
+        moved
+            .iter()
+            .filter(|&&m| (m - mean(moved)).abs() > 0.5 * mean(moved))
+            .count() as f64
+            / moved.len() as f64
+    }
+
+    #[test]
+    fn even_frames_are_shown_evenly_half_a_step_around_each_picture() {
+        for per_second in [6.0, 10.0, 15.0] {
+            for lead in [1.0, 1.5] {
+                let run = run(&vec![1.0 / per_second; 60], lead / per_second, 0.5);
+                let settled = &run.moved[run.moved.len() / 3..];
+                assert!(uneven(settled) < 0.02, "{per_second}: {}", uneven(settled));
+                let want = (per_second / 15.0) / 30.0;
+                assert!(
+                    (mean(settled) / want - 1.0).abs() < 0.03,
+                    "{per_second}: {}",
+                    mean(settled)
+                );
+                let ahead = &run.ahead[run.ahead.len() / 3..];
+                assert!(
+                    ahead.iter().all(|a| (-0.65..=0.65).contains(a)),
+                    "{per_second}: {ahead:?}"
+                );
+            }
+        }
+    }
+
+    /// Frames that come 60 to 140 ms apart in turn: held, every picture would move 0 or a whole step.
+    #[test]
+    fn uneven_frames_are_shown_nearly_evenly() {
+        let intervals: Vec<f64> = (0..120).map(|i| [0.06, 0.14, 0.09, 0.11][i % 4]).collect();
+        let run = run(&intervals, 0.1, 0.5);
+        assert!(
+            uneven(&run.moved[60..]) < 0.05,
+            "{}",
+            uneven(&run.moved[60..])
+        );
+        assert!(run.moved.iter().all(|&m| m >= 0.0), "never backwards");
+    }
+
+    /// A frame handed over only just before its picture comes: no camera beyond the picture is
+    /// known, so none is shown, and the moments stay on the way to it.
+    #[test]
+    fn without_the_next_camera_nothing_is_carried_on() {
+        let run = run(&[0.1; 80], 0.004, 0.5);
+        let ahead = &run.ahead[run.ahead.len() / 3..];
+        assert!(
+            ahead.iter().all(|&a| (-1.0..=0.0).contains(&a)),
+            "{ahead:?}"
+        );
+        let settled = &run.moved[run.moved.len() / 3..];
+        assert!(uneven(settled) < 0.05, "{}", uneven(settled));
+    }
+
+    /// A frame that takes half a second: the picture goes on slower, stands, and moves on from there.
+    #[test]
+    fn a_hitch_slows_the_picture_down_without_a_jump() {
+        let mut intervals = vec![0.1; 40];
+        intervals[20] = 0.5;
+        let run = run(&intervals, 0.1, 0.5);
+        assert!(
+            run.moved.iter().all(|&m| (0.0..0.05).contains(&m)),
+            "no jump of a step (0.067)"
+        );
+        assert!(run.ahead.iter().all(|a| (-1.0..=1.0).contains(a)));
+    }
+
+    #[test]
+    fn the_camera_shown_is_on_the_way_between_the_titles() {
+        let mut line = Timeline::new(30.0, 0.5, 4.0);
+        for i in 0..12 {
+            let at = 1.0 + f64::from(i) * 0.1;
+            line.handed_over(at, Some(turning(f64::from(i) * STEP[1])), true);
+            if i > 0 {
+                line.arrived(at, i as u64 - 1);
+            }
+            for k in 0..3 {
+                line.show(at + 0.01 + f64::from(k) * 0.033);
+            }
+        }
+        let shown = line.show(2.2).expect("a picture");
+        let (warp, ahead) = (shown.warp.expect("carried"), shown.ahead);
+        assert_eq!(shown.number, 10);
+        assert!(ahead.abs() > 0.05 && ahead.abs() < 1.0, "{ahead}");
+        let (from, to) = (
+            turning(10.0 * STEP[1]),
+            turning((10.0 + f64::from(ahead)) * STEP[1]),
+        );
+        let want = Warp::new(&from, &to, ahead, 4.0);
+        for (got, want) in warp.rows.iter().flatten().zip(want.rows.iter().flatten()) {
+            assert!((got - want).abs() < 1e-3, "{got}, not {want}");
+        }
+        // On the way to the picture, the one before is carried to the same camera.
+        let (at, k) = (2.2 + 1.0 / 30.0, 11);
+        line.handed_over(at, Some(turning(12.0 * STEP[1])), true);
+        line.arrived(at, k);
+        let shown = line.show(at + 0.001).expect("a picture");
+        assert!(shown.number == k && shown.ahead < 0.0, "{shown:?}");
+        let before = shown.before.expect("on the way to the picture");
+        assert!((before.ahead - shown.ahead - 1.0).abs() < 1e-5);
+        let from = turning(10.0 * STEP[1]);
+        let want = Warp::new(
+            &from,
+            &turning((11.0 + f64::from(shown.ahead)) * STEP[1]),
+            before.ahead,
+            4.0,
+        );
+        for (got, want) in before.rows.iter().flatten().zip(want.rows.iter().flatten()) {
+            assert!((got - want).abs() < 1e-3, "{got}, not {want}");
+        }
+        // The way its motion vectors go: one step back.
+        let (before, depth) = line.flow_of(k).expect("carried");
+        assert_eq!(before.ahead, -1.0);
+        assert!(
+            (depth[0] - 1.0 / 5000.0).abs() < 1e-6 && (depth[0] + depth[1] - 10.0).abs() < 1e-4
+        );
+        let (at, _) = before.camera(
+            [0.5, 0.5],
+            super::super::warp::Flow {
+                near: 0.1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            at[0] < 0.5,
+            "turning left, the picture's middle was farther left before: {at:?}"
+        );
+    }
+
+    /// A title that shows as many frames as the presenter wants is left alone; one that falls behind
+    /// is helped again only when it is clearly slower.
+    #[test]
+    fn a_title_that_keeps_up_is_shown_as_it_is() {
+        let mut line = Timeline::new(30.0, 0.5, 4.0);
+        let (mut at, mut number, mut title) = (1.0, 0u64, 0.0);
+        for (interval, flat) in [(0.033, true), (0.040, true), (0.050, false), (0.040, false)] {
+            for _ in 0..30 {
+                at += interval;
+                title += step_of(interval);
+                line.handed_over(at, Some(turning(title)), true);
+                line.arrived(at + 0.01, number);
+                number += 1;
+            }
+            assert_eq!(line.is_flat(), flat, "{interval} s a frame");
+            let shown = line.show(at + 0.02).expect("a picture");
+            assert_eq!(shown.warp.is_none(), flat);
+        }
+        assert_eq!(line.take_counts().flat, 0, "they could all be carried");
+    }
+
+    /// Nothing leads over a cut: the picture before it stays as it is, and the one after starts
+    /// at its own moment.
+    #[test]
+    fn nothing_is_shown_between_two_shots() {
+        let mut line = Timeline::new(30.0, 0.5, 4.0);
+        // A lens that jumps is a cut too.
+        let a = turning(0.0);
+        assert!(is_cut(
+            &a,
+            &View {
+                tan_y: a.tan_y * 0.8,
+                ..a
+            }
+        ));
+        assert!(!is_cut(
+            &a,
+            &View {
+                tan_y: a.tan_y * 0.95,
+                ..turning(0.066)
+            }
+        ));
+        let elsewhere = View {
+            eye: add_scaled(turning(0.0).eye, [1.0, 0.0, 0.0], 50.0),
+            ..turning(0.0)
+        };
+        for i in 0..8u64 {
+            let at = 1.0 + i as f64 * 0.1;
+            let view = if i < 6 {
+                turning(i as f64 * STEP[1])
+            } else {
+                elsewhere
+            };
+            line.handed_over(at, Some(view), true);
+            if i > 0 {
+                line.arrived(at + 0.05, i - 1);
+                for k in 0..3 {
+                    let shown = line
+                        .show(at + 0.05 + f64::from(k) * 0.03)
+                        .expect("a picture");
+                    match shown.number {
+                        5 => assert!(shown.ahead <= 0.0, "the next camera is of another shot"),
+                        6 => assert!(shown.ahead >= 0.0, "so is the one before"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            line.take_counts(),
+            Counts {
+                frames: 8,
+                cuts: 1,
+                flat: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_picture_without_planes_is_shown_as_it_is() {
+        let mut line = Timeline::new(30.0, 0.5, 4.0);
+        assert_eq!(line.show(0.5), None);
+        for i in 0..5u64 {
+            line.handed_over(1.0 + i as f64 * 0.033, None, false);
+            line.arrived(1.02 + i as f64 * 0.033, i);
+            assert!(line.is_flat());
+            let shown = line.show(1.021 + i as f64 * 0.033);
+            assert_eq!(
+                shown,
+                Some(Shown {
+                    number: i,
+                    ahead: 0.0,
+                    warp: None,
+                    before: None
+                })
+            );
+        }
+        // Planes but no camera: carried in a straight line.
+        for i in 5..12u64 {
+            line.handed_over(1.0 + i as f64 * 0.1, None, true);
+            line.arrived(1.05 + i as f64 * 0.1, i);
+        }
+        let shown = line.show(2.17).expect("a picture");
+        assert!(shown.warp.is_none_or(|w| w.rows == Warp::STILL.rows));
+        assert!(!line.is_flat());
+    }
+
+    /// The planes of a frame were announced and then not kept.
+    #[test]
+    fn a_frame_whose_planes_were_lost_is_shown_as_it_is() {
+        let mut line = Timeline::new(30.0, 0.5, 4.0);
+        for i in 0..6u64 {
+            let at = 1.0 + i as f64 * 0.1;
+            line.handed_over(at, Some(turning(i as f64 * STEP[1])), true);
+            if i == 4 {
+                line.not_carried(4);
+                line.not_carried(4);
+            }
+            assert_eq!(line.flow_of(i).is_some(), i != 4);
+            line.arrived(at + 0.05, i);
+            assert_eq!(line.is_flat(), i == 4);
+            line.show(at + 0.051);
+        }
+        assert_eq!(line.take_counts().flat, 1);
+        // Nothing of it helps the one after.
+        assert!(
+            line.show(1.56)
+                .is_some_and(|s| s.number == 5 && s.before.is_none())
+        );
+    }
+
+    /// A picture that never comes (no room for it) does not hold up the ones after it.
+    #[test]
+    fn a_picture_left_out_is_passed_over() {
+        let mut line = Timeline::new(30.0, 0.5, 4.0);
+        for i in 0..20u64 {
+            let at = 1.0 + i as f64 * 0.1;
+            line.handed_over(at, Some(turning(i as f64 * STEP[1])), true);
+            if i > 1 && i % 5 != 0 {
+                line.arrived(at + 0.02, i - 1);
+            }
+            if let Some(shown) = line.show(at + 0.03) {
+                assert!(shown.number + 3 > i, "{} at {i}", shown.number);
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_are_due_at_even_times_and_start_again_after_a_wait() {
+        let mut p = Pacer::new(30.0);
+        let first = p.went(10.0);
+        assert_eq!(first, 10.0);
+        // Woken a little late: the time it stands for stays even.
+        let second = p.went(p.due(false) + 0.003);
+        assert!((second - (10.0 + 1.0 / 30.0)).abs() < 1e-9);
+        assert!((p.due(false) - (10.0 + 2.0 / 30.0)).abs() < 1e-9);
+        // The display gave no picture for a while: no burst afterwards.
+        assert_eq!(p.went(10.5), 10.5);
+        assert!((p.due(false) - (10.5 + 1.0 / 30.0)).abs() < 1e-9);
+        // A picture that is shown as it is may go as soon as the last one was up long enough.
+        assert!(p.due(true) < p.due(false));
+        assert!(p.due(true) >= 10.5 + 1.0 / 30.0 - EARLY - 1e-9);
+    }
+}
