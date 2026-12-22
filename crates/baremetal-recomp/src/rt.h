@@ -1,6 +1,7 @@
 /* baremetal-recomp runtime: the contract between lifted code and the host.
  * Guest pointers are host pointers. The image is mapped at `IMG` (host) with
  * relocations already applied, so guest address == IMG + rva. */
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -9,7 +10,35 @@
 #include <setjmp.h>
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
+#if defined(__clang__)
+/* The lanes are clang vector types, not arrays. A union of arrays is no vector to the compiler: it splits every
+ * xmm local into two or three integers, and on arm64 each value then travels through general registers between two
+ * statements (docs/recompiler.md, "The xmm type"). Same 16 bytes, same alignment (8), so `Cpu` keeps its layout and a
+ * unit built with either form works with the same runtime. A lane still reads and writes as `x.f[k]`; only its
+ * address cannot be taken. */
+#define RT_V16 __attribute__((vector_size(16), aligned(8)))
+typedef u8 rt_xb RT_V16; typedef u16 rt_xw RT_V16; typedef u32 rt_xd RT_V16; typedef u64 rt_xq RT_V16;
+typedef float rt_xf RT_V16; typedef double rt_xg RT_V16;
+typedef s8 rt_xsb RT_V16; typedef s16 rt_xsw RT_V16; typedef s32 rt_xsd RT_V16; typedef s64 rt_xsq RT_V16;
+typedef union { rt_xf f; rt_xd d; rt_xq q; rt_xg g; rt_xb b; rt_xw w; rt_xsb sb; rt_xsw sw; rt_xsd sd; rt_xsq sq; } X128;
+#else
 typedef union { u8 b[16]; u16 w[8]; u32 d[4]; u64 q[2]; float f[4]; double g[2]; s8 sb[16]; s16 sw[8]; s32 sd[4]; s64 sq[2]; } X128;
+#endif
+/* The Microsoft record layout (the differential tests on a PC) ignores the lowered alignment; Cpu is the same there. */
+#if !defined(_MSC_VER)
+_Static_assert(_Alignof(X128) == 8, "X128 is part of the Cpu layout");
+#endif
+/* A helper that runs only when a float result is NaN. It keeps every register of its caller (preserve_all), so the
+ * hot path around the call neither saves nor moves anything for it. */
+#if defined(__clang__) && defined(__aarch64__)
+#define RT_COLD __attribute__((noinline, cold, preserve_all))
+#else
+#define RT_COLD __attribute__((noinline, cold))
+#endif
+#define RT_INL static inline __attribute__((always_inline))
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 /* Lazy EFLAGS. FK_RAW holds explicit bits in `c`: CF=1 ZF=2 SF=4 OF=8 PF=16. */
 enum { FK_RAW, FK_ADD, FK_ADC, FK_SUB, FK_SBB, FK_LOGIC, FK_INC, FK_DEC };
@@ -25,8 +54,16 @@ typedef struct {
   /* The guest address of the last instruction that may fault, in functions with landing pads (RT_MARK in the lifter). */
   u64 rip;
 } Cpu;
+_Static_assert(sizeof(Cpu) == 656 && offsetof(Cpu, xh) == 0x180 && offsetof(Cpu, gs_base) == 0x280, "Cpu crosses the dylibs");
 
-extern u8 *IMG;      /* host address of RVA 0 */
+/* The host address of RVA 0. rt_unit.c defines it and rt_image_add sets it once, before any lifted code of the image
+ * runs. -DRT_IMG_CONST (lifted units only, not rt_unit.c) declares it as the constant it is from then on: one load
+ * per function instead of one after every store and call, and no trip through the dylib's symbol table. */
+#ifdef RT_IMG_CONST
+extern u8 *const IMG __attribute__((visibility("hidden")));
+#else
+extern u8 *IMG;
+#endif
 #define H(va) ((u8 *)(IMG + ((va) - IMAGE_BASE)))
 
 /* ---- Host runtime (rt_host.c) ---- */
@@ -131,6 +168,17 @@ static inline void stg(u8 *p, double v) { memcpy(p, &v, 8); }
  *   -DRT_TSO_ALL: every access, stack included (to measure what the thread-local test saves).
  * Misaligned accesses cannot be LDAR/STLR (alignment fault); they take a plain access plus a barrier. */
 #if defined(RT_TSO) || defined(RT_TSO_ALL)
+/* The barrier in front of a store that cannot be STLR. x86 asks for earlier loads and stores before a store; every
+ * earlier shared load is an acquire (LDAPR, or a plain load with `dmb ishld` behind it) and every locked instruction
+ * has acquire semantics, so only the store-store order is missing: `dmb ishst`, not the full `dmb ish` that a
+ * release fence becomes. */
+#if defined(__aarch64__)
+#define RT_ORD_LD() __asm__ volatile("dmb ishld" ::: "memory")
+#define RT_ORD_ST() __asm__ volatile("dmb ishst" ::: "memory")
+#else
+#define RT_ORD_LD() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define RT_ORD_ST() __atomic_thread_fence(__ATOMIC_RELEASE)
+#endif
 #define RT_ORD(T, N, BITS) \
   static inline T o_ld##BITS(const u8 *p) { \
     if (__builtin_expect(((uintptr_t)p & (N - 1)) == 0, 1)) return __atomic_load_n((const T *)p, __ATOMIC_ACQUIRE); \
@@ -138,13 +186,13 @@ static inline void stg(u8 *p, double v) { memcpy(p, &v, 8); }
   static inline void o_st##BITS(u8 *p, u64 v) { \
     T t = (T)v; \
     if (__builtin_expect(((uintptr_t)p & (N - 1)) == 0, 1)) { __atomic_store_n((T *)p, t, __ATOMIC_RELEASE); return; } \
-    __atomic_thread_fence(__ATOMIC_RELEASE); memcpy(p, &t, N); }
+    RT_ORD_ST(); memcpy(p, &t, N); }
 RT_ORD(u16, 2, 16) RT_ORD(u32, 4, 32) RT_ORD(u64, 8, 64)
 static inline u8 o_ld8(const u8 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void o_st8(u8 *p, u64 v) { __atomic_store_n(p, (u8)v, __ATOMIC_RELEASE); }
 /* 128-bit accesses have no LDAR/STLR: a barrier around the plain access. */
 static inline X128 o_ld128(const u8 *p) { X128 v = ld128(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
-static inline void o_st128(u8 *p, X128 v) { __atomic_thread_fence(__ATOMIC_RELEASE); st128(p, v); }
+static inline void o_st128(u8 *p, X128 v) { RT_ORD_ST(); st128(p, v); }
 static inline float o_ldf(const u8 *p) { u32 v = o_ld32(p); float f; memcpy(&f, &v, 4); return f; }
 static inline double o_ldg(const u8 *p) { u64 v = o_ld64(p); double f; memcpy(&f, &v, 8); return f; }
 static inline void o_stf(u8 *p, float f) { u32 v; memcpy(&v, &f, 4); o_st32(p, v); }
@@ -183,6 +231,8 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sldx32 o_ldx32
 #define sldx64 o_ldx64
 #else
+#define RT_ORD_LD() __asm__ volatile("" ::: "memory")
+#define RT_ORD_ST() __asm__ volatile("" ::: "memory")
 #define sld8 ld8
 #define sst8 st8
 #define sld16 ld16
@@ -206,6 +256,78 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sldx32 ldx32
 #define sldx64 ldx64
 #endif
+
+/* Access forms for what is known about one access. tools/lift-win/tighten.py writes them into a finished lift in the
+ * place of `ld*`, `st*`, `sld*` and `sst*`; the lifter itself does not emit them. Each gives x86's order for its case
+ * without the parts that case does not need:
+ *   k_ld*        data of the image that is never written after loading (.rdata): a plain load.
+ *   a_ld*, a_st* shared, and the address is a multiple of the size: LDAPR/STLR without the alignment test.
+ *   t_ld*, t_st* the thread's own stack or TEB at a multiple of the size (rsp is a multiple of 8 at all times):
+ *                plain, and under -DRT_TSO_ALL a_ld*, a_st*.
+ *   p_ld*, p_st* the slot of a push, a pop, a return address or a register a function saves at its entry and
+ *                restores before it returns. No other thread knows it: plain in every build. ps_*: the same, reached
+ *                through a copy of rsp.
+ *   y_ld128, y_st128 the first half of a 256-bit load and the second half of a 256-bit store. One barrier does for
+ *                the pair: x86 gives no order between the halves of an access wider than 16 bytes, and the other
+ *                half's barrier stands on the right side of both. yt_*: the same on the stack.
+ * They are functions, defined before -DRT_TSO_ALL renames the plain accesses. */
+RT_INL u8 k_ld8(const u8 *p) { return *p; }
+RT_INL u16 k_ld16(const u8 *p) { return ld16(p); }
+RT_INL u32 k_ld32(const u8 *p) { return ld32(p); }
+RT_INL u64 k_ld64(const u8 *p) { return ld64(p); }
+RT_INL X128 k_ld128(const u8 *p) { return ld128(p); }
+RT_INL X128 k_ldx8(const u8 *p) { X128 r; r.q[0] = r.q[1] = 0; r.b[0] = *p; return r; }
+RT_INL X128 k_ldx16(const u8 *p) { X128 r; r.q[0] = r.q[1] = 0; r.w[0] = ld16(p); return r; }
+RT_INL X128 k_ldx32(const u8 *p) { X128 r; r.q[0] = r.q[1] = 0; r.d[0] = ld32(p); return r; }
+RT_INL X128 k_ldx64(const u8 *p) { X128 r; r.q[1] = 0; r.q[0] = ld64(p); return r; }
+RT_INL u64 p_ld64(const u8 *p) { return ld64(p); }
+RT_INL void p_st64(u8 *p, u64 v) { st64(p, v); }
+RT_INL X128 p_ld128(const u8 *p) { return ld128(p); }
+RT_INL void p_st128(u8 *p, X128 v) { st128(p, v); }
+RT_INL u64 ps_ld64(const u8 *p) { return ld64(p); }
+RT_INL void ps_st64(u8 *p, u64 v) { st64(p, v); }
+RT_INL X128 ps_ld128(const u8 *p) { return ld128(p); }
+RT_INL void ps_st128(u8 *p, X128 v) { st128(p, v); }
+RT_INL X128 y_ld128(const u8 *p) { return ld128(p); }
+RT_INL void y_st128(u8 *p, X128 v) { st128(p, v); }
+RT_INL X128 yt_ld128(const u8 *p) { return ld128(p); }
+RT_INL void yt_st128(u8 *p, X128 v) { st128(p, v); }
+/* A block copy the lifter wrote with plain loads (rep movs, a masked load) is ordered before what follows. */
+#if defined(RT_TSO) || defined(RT_TSO_ALL)
+#define RT_BLOCK_LOADED() RT_ORD_LD()
+#define RT_ACC(T, BITS) \
+  RT_INL T a_ld##BITS(const u8 *p) { return __atomic_load_n((const T *)p, __ATOMIC_ACQUIRE); } \
+  RT_INL void a_st##BITS(u8 *p, u64 v) { __atomic_store_n((T *)p, (T)v, __ATOMIC_RELEASE); }
+#else
+#define RT_BLOCK_LOADED() ((void)0)
+#define RT_ACC(T, BITS) \
+  RT_INL T a_ld##BITS(const u8 *p) { return ld##BITS(p); } \
+  RT_INL void a_st##BITS(u8 *p, u64 v) { st##BITS(p, v); }
+#endif
+RT_ACC(u16, 16) RT_ACC(u32, 32) RT_ACC(u64, 64)
+RT_INL X128 a_ldx16(const u8 *p) { X128 r; r.q[0] = r.q[1] = 0; r.w[0] = a_ld16(p); return r; }
+RT_INL X128 a_ldx32(const u8 *p) { X128 r; r.q[0] = r.q[1] = 0; r.d[0] = a_ld32(p); return r; }
+RT_INL X128 a_ldx64(const u8 *p) { X128 r; r.q[1] = 0; r.q[0] = a_ld64(p); return r; }
+#ifdef RT_TSO_ALL
+#define RT_ACT(BITS, T) \
+  RT_INL T t_ld##BITS(const u8 *p) { return a_ld##BITS(p); } \
+  RT_INL void t_st##BITS(u8 *p, u64 v) { a_st##BITS(p, v); }
+RT_INL X128 t_ldx16(const u8 *p) { return a_ldx16(p); }
+RT_INL X128 t_ldx32(const u8 *p) { return a_ldx32(p); }
+RT_INL X128 t_ldx64(const u8 *p) { return a_ldx64(p); }
+#else
+#define RT_ACT(BITS, T) \
+  RT_INL T t_ld##BITS(const u8 *p) { return ld##BITS(p); } \
+  RT_INL void t_st##BITS(u8 *p, u64 v) { st##BITS(p, v); }
+RT_INL X128 t_ldx16(const u8 *p) { return k_ldx16(p); }
+RT_INL X128 t_ldx32(const u8 *p) { return k_ldx32(p); }
+RT_INL X128 t_ldx64(const u8 *p) { return k_ldx64(p); }
+#endif
+RT_ACT(16, u16) RT_ACT(32, u32) RT_ACT(64, u64)
+/* Registers a return does not store. RT_XHR: the upper half of ymm6-15, which the Windows ABI leaves undefined.
+ * RT_KEPT: a register the function saved at its entry and restored; its place in the Cpu still holds that value. */
+#define RT_XHR(n) ((void)0)
+#define RT_KEPT(kind, n) ((void)0)
 
 /* RT_LOCK_FENCE begin */
 /* On x86 a locked instruction, and xchg with memory, is a full barrier: no later load of the thread passes its
@@ -231,7 +353,9 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define MASK(n) ((n) == 64 ? ~0ull : ((1ull << (n)) - 1))
 static inline u64 sx(u64 v, int bits) { return (u64)((s64)(v << (64 - bits)) >> (64 - bits)); }
 
-static inline int fl_cf(const Fl *f) {
+/* Always inlined: the kind is a constant at nearly every use, and inlined the switch below is one compare. Left to the
+ * compiler's judgement, large functions called these out of line and kept the whole Fl in memory for it. */
+RT_INL int fl_cf(const Fl *f) {
   switch (f->k) {
   case FK_ADD: return f->r < f->a;
   case FK_ADC: return f->c ? f->r <= f->a : f->r < f->a;
@@ -241,10 +365,10 @@ static inline int fl_cf(const Fl *f) {
   default: return f->c & 1; /* RAW, INC, DEC keep CF in c */
   }
 }
-static inline int fl_zf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 1) & 1 : f->r == 0; }
-static inline int fl_sf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 2) & 1 : (f->r >> (f->sz - 1)) & 1; }
-static inline int fl_pf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 4) & 1 : !__builtin_parityll(f->r & 0xff); }
-static inline int fl_of(const Fl *f) {
+RT_INL int fl_zf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 1) & 1 : f->r == 0; }
+RT_INL int fl_sf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 2) & 1 : (f->r >> (f->sz - 1)) & 1; }
+RT_INL int fl_pf(const Fl *f) { return f->k == FK_RAW ? (f->c >> 4) & 1 : !__builtin_parityll(f->r & 0xff); }
+RT_INL int fl_of(const Fl *f) {
   int s = f->sz - 1;
   switch (f->k) {
   case FK_ADD: case FK_ADC: return (((f->a ^ f->r) & (f->b ^ f->r)) >> s) & 1;
@@ -256,24 +380,24 @@ static inline int fl_of(const Fl *f) {
   }
 }
 /* Explicit-flag state from a result and chosen CF/OF. */
-static inline void fl_set_raw(Fl *f, int sz, u64 r, int cf, int of) {
+RT_INL void fl_set_raw(Fl *f, int sz, u64 r, int cf, int of) {
   r &= MASK(sz);
   f->k = FK_RAW; f->sz = sz;
   f->c = (u64)cf | (r == 0) << 1 | (u64)((r >> (sz - 1)) & 1) << 2 | (u64)of << 3 | (u64)!__builtin_parityll(r & 0xff) << 4;
 }
 /* Rotates leave ZF/SF/PF alone. */
-static inline void fl_set_cfof(Fl *f, int cf, int of) {
+RT_INL void fl_set_cfof(Fl *f, int cf, int of) {
   u64 keep = (u64)fl_zf(f) << 1 | (u64)fl_sf(f) << 2 | (u64)fl_pf(f) << 4;
   f->k = FK_RAW; f->c = keep | (u64)cf | (u64)of << 3;
 }
-static inline void fl_set_ucomi(Fl *f, double a, double b) {
+RT_INL void fl_set_ucomi(Fl *f, double a, double b) {
   int un = a != a || b != b;
   int cf = un || a < b, zf = un || a == b, pf = un;
   f->k = FK_RAW; f->c = (u64)cf | (u64)zf << 1 | (u64)pf << 4;
 }
 
 /* Update one flag, keep the rest. */
-static inline void fl_set_flag(Fl *f, int bit, int v) {
+RT_INL void fl_set_flag(Fl *f, int bit, int v) {
   u64 c = (u64)fl_cf(f) | (u64)fl_zf(f) << 1 | (u64)fl_sf(f) << 2 | (u64)fl_of(f) << 3 | (u64)fl_pf(f) << 4;
   c = (c & ~(1ull << bit)) | (u64)(v != 0) << bit;
   f->k = FK_RAW; f->c = c;
@@ -330,7 +454,7 @@ void rt_nanfix_mismatch(u64 got, u64 want);
 #define RT_NANFIX(br, want) ((br) = (want))
 #endif
 #ifndef RT_FPCR_AH_CHECK
-static double nanfix_d_nan(double r, double a, double b);
+static RT_COLD double nanfix_d_nan(double r, double a, double b);
 /* Late check: the fix-up below changes only a NaN result, so any other result goes back at once and the bit
  * logic runs on a cold branch. The value stays in its float register: no moves through general registers on the
  * operation's dependency chain. */
@@ -338,7 +462,7 @@ static inline double nanfix_d(double r, double a, double b) {
   if (__builtin_expect(r == r, 1)) return r;
   return nanfix_d_nan(r, a, b);
 }
-static __attribute__((noinline, cold)) double nanfix_d_nan(double r, double a, double b) {
+static RT_COLD double nanfix_d_nan(double r, double a, double b) {
   /* x86 (SSE/AVX): a NaN source gives the first source's NaN, quieted, whatever the other is. The hardware and the
    * compiler's operand order decide that otherwise (an add or multiply may be emitted commuted), so it is done here. */
   { u64 qa, qb; memcpy(&qa, &a, 8); memcpy(&qb, &b, 8);
@@ -356,12 +480,12 @@ static inline double nanfix_d(double r, double a, double b) {
   return r;
 }
 #ifndef RT_FPCR_AH_CHECK
-static float nanfix_f_nan(float r, float a, float b);
+static RT_COLD float nanfix_f_nan(float r, float a, float b);
 static inline float nanfix_f(float r, float a, float b) {
   if (__builtin_expect(r == r, 1)) return r;
   return nanfix_f_nan(r, a, b);
 }
-static __attribute__((noinline, cold)) float nanfix_f_nan(float r, float a, float b) {
+static RT_COLD float nanfix_f_nan(float r, float a, float b) {
   { u32 qa, qb; memcpy(&qa, &a, 4); memcpy(&qb, &b, 4);
     if ((qa << 1) > 0xFF000000u) { qa |= 0x00400000u; memcpy(&r, &qa, 4); return r; }
     if ((qb << 1) > 0xFF000000u) { qb |= 0x00400000u; memcpy(&r, &qb, 4); return r; } }
@@ -378,8 +502,15 @@ static inline float nanfix_f(float r, float a, float b) {
 }
 #endif
 
+/* Out of range and NaN give the "integer indefinite" value. On arm64 fcvtzs saturates and gives 0 for a NaN, so a
+ * 64-bit conversion that fits in 32 bits is the 32-bit result, and what is left is one compare for the NaN. */
+#if defined(__aarch64__)
+static inline s64 cvtt64(double v) { s64 r = vcvtd_s64_f64(v); return v < 9223372036854775808.0 ? r : INT64_MIN; }
+static inline s32 cvtt32(double v) { s64 r = vcvtd_s64_f64(v); return (r == (s32)r) & (v == v) ? (s32)r : INT32_MIN; }
+#else
 static inline s64 cvtt64(double v) { return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (s64)v; }
 static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <= -2147483649.0) ? INT32_MIN : (s32)v; }
+#endif
 
 #define SPILL() do { c->r[0]=r0;c->r[1]=r1;c->r[2]=r2;c->r[3]=r3;c->r[4]=r4;c->r[5]=r5;c->r[6]=r6;c->r[7]=r7; \
   c->r[8]=r8;c->r[9]=r9;c->r[10]=r10;c->r[11]=r11;c->r[12]=r12;c->r[13]=r13;c->r[14]=r14;c->r[15]=r15; \

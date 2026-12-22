@@ -13,6 +13,14 @@ typedef struct { X128 l, h; } Y;
 #else
 #define RT_NH(n) n
 #endif
+/* The float helpers in vector form (rcpps, sqrtps, the horizontal ones, conversions, sign masks) near the end of this
+ * file; -DRT_SCALAR_FLOAT_HELPERS keeps the scalar bodies. tests/vec_float.rs compares the two bit for bit. */
+#if defined(__clang__) && !defined(RT_SCALAR_FLOAT_HELPERS)
+#define RT_FVEC 1
+#define RT_FV(n) n##_scalar
+#else
+#define RT_FV(n) n
+#endif
 /* The float fast paths that check the x86 NaN rule late (the "late-check float fast paths" block at the end of
  * this file): written in clang's generic vector types, so they exist with -DRT_NEON_HELPERS on every target. */
 #if defined(RT_NEON_HELPERS) && defined(__clang__)
@@ -30,6 +38,27 @@ typedef struct { X128 l, h; } Y;
 #define RT_GV(n) n##_scalar
 #else
 #define RT_GV(n) n
+#endif
+
+#if defined(__clang__)
+typedef float rt_v4f __attribute__((vector_size(16)));
+typedef double rt_v2d __attribute__((vector_size(16)));
+typedef s32 rt_v4i __attribute__((vector_size(16)));
+typedef s64 rt_v2i __attribute__((vector_size(16)));
+/* Is a lane NaN (of one vector, or of either of two)? fmaxv and fmax give NaN when an operand is NaN, so on arm64
+ * this is fmaxv, fcmp and the branch, half of what a compare mask and its reduction take. Not under FPCR.AH
+ * (-DRT_FPCR_AH), which gives them x86's rule: the second operand. */
+#if defined(__aarch64__) && !defined(RT_FPCR_AH)
+RT_INL int nl_nanf(rt_v4f r) { float m = vmaxvq_f32((float32x4_t)r); return m != m; }
+RT_INL int nl_nand(rt_v2d r) { double m = vmaxvq_f64((float64x2_t)r); return m != m; }
+RT_INL int nl_nanf2(rt_v4f r, rt_v4f s) { float m = vmaxvq_f32(vmaxq_f32((float32x4_t)r, (float32x4_t)s)); return m != m; }
+RT_INL int nl_nand2(rt_v2d r, rt_v2d s) { double m = vmaxvq_f64(vmaxq_f64((float64x2_t)r, (float64x2_t)s)); return m != m; }
+#else
+RT_INL int nl_nanf(rt_v4f r) { rt_v4i m = r != r; return __builtin_reduce_or(m) != 0; }
+RT_INL int nl_nand(rt_v2d r) { rt_v2i m = r != r; return __builtin_reduce_or(m) != 0; }
+RT_INL int nl_nanf2(rt_v4f r, rt_v4f s) { rt_v4i m = (r != r) | (s != s); return __builtin_reduce_or(m) != 0; }
+RT_INL int nl_nand2(rt_v2d r, rt_v2d s) { rt_v2i m = (r != r) | (s != s); return __builtin_reduce_or(m) != 0; }
+#endif
 #endif
 
 static inline X128 xz(void) { X128 r; r.q[0] = 0; r.q[1] = 0; return r; }
@@ -53,8 +82,8 @@ FB(add, +) FB(sub, -) FB(mul, *) FB(div, /)
   static inline X128 h_v##nm##sd(X128 a, X128 b) { a.g[0] = a.g[0] op b.g[0] ? a.g[0] : b.g[0]; return a; }
 FM(min, <) FM(max, >)
 
-static inline X128 h_vsqrtps(X128 a) { X128 r; LP(4) r.f[k] = nanfix_f(sqrtf(a.f[k]), a.f[k], a.f[k]); return r; }
-static inline X128 h_vsqrtpd(X128 a) { X128 r; LP(2) r.g[k] = nanfix_d(sqrt(a.g[k]), a.g[k], a.g[k]); return r; }
+static inline X128 RT_FV(h_vsqrtps)(X128 a) { X128 r; LP(4) r.f[k] = nanfix_f(sqrtf(a.f[k]), a.f[k], a.f[k]); return r; }
+static inline X128 RT_FV(h_vsqrtpd)(X128 a) { X128 r; LP(2) r.g[k] = nanfix_d(sqrt(a.g[k]), a.g[k], a.g[k]); return r; }
 static inline X128 h_vsqrtss(X128 a, X128 b) { a.f[0] = nanfix_f(sqrtf(b.f[0]), b.f[0], b.f[0]); return a; }
 static inline X128 h_vsqrtsd(X128 a, X128 b) { a.g[0] = nanfix_d(sqrt(b.g[0]), b.g[0], b.g[0]); return a; }
 
@@ -80,10 +109,10 @@ static inline u32 rsqrt_bits(u32 x) {
   u32 v = (u32)__builtin_roundeven(4096.0 * 1.4142135623730951 / sqrt(xo));
   return ((127 + (126 - (s32)e) / 2) << 23) | ((v - 4096) << 11);
 }
-static inline X128 h_vrcpps(X128 a) { X128 r; LP(4) r.d[k] = rcp_bits(a.d[k]); return r; }
-static inline X128 h_vrsqrtps(X128 a) { X128 r; LP(4) r.d[k] = rsqrt_bits(a.d[k]); return r; }
-static inline X128 h_vrcpss(X128 a, X128 b) { a.d[0] = rcp_bits(b.d[0]); return a; }
-static inline X128 h_vrsqrtss(X128 a, X128 b) { a.d[0] = rsqrt_bits(b.d[0]); return a; }
+static inline X128 RT_FV(h_vrcpps)(X128 a) { X128 r; LP(4) r.d[k] = rcp_bits(a.d[k]); return r; }
+static inline X128 RT_FV(h_vrsqrtps)(X128 a) { X128 r; LP(4) r.d[k] = rsqrt_bits(a.d[k]); return r; }
+static inline X128 RT_FV(h_vrcpss)(X128 a, X128 b) { a.d[0] = rcp_bits(b.d[0]); return a; }
+static inline X128 RT_FV(h_vrsqrtss)(X128 a, X128 b) { a.d[0] = rsqrt_bits(b.d[0]); return a; }
 
 static inline double rnd_d(double x, int m) {
   switch ((m & 4) ? 0 : (m & 3)) {
@@ -107,11 +136,11 @@ static inline X128 h_vroundss(X128 a, X128 b, int m) { a.f[0] = rnd_f(b.f[0], m)
 static inline X128 h_vroundsd(X128 a, X128 b, int m) { a.g[0] = rnd_d(b.g[0], m); return a; }
 
 static inline X128 RT_NL(h_vhaddps)(X128 a, X128 b) { X128 r; r.f[0] = nanfix_f(a.f[0] + a.f[1], a.f[0], a.f[1]); r.f[1] = nanfix_f(a.f[2] + a.f[3], a.f[2], a.f[3]); r.f[2] = nanfix_f(b.f[0] + b.f[1], b.f[0], b.f[1]); r.f[3] = nanfix_f(b.f[2] + b.f[3], b.f[2], b.f[3]); return r; }
-static inline X128 h_vhsubps(X128 a, X128 b) { X128 r; r.f[0] = nanfix_f(a.f[0] - a.f[1], a.f[0], a.f[1]); r.f[1] = nanfix_f(a.f[2] - a.f[3], a.f[2], a.f[3]); r.f[2] = nanfix_f(b.f[0] - b.f[1], b.f[0], b.f[1]); r.f[3] = nanfix_f(b.f[2] - b.f[3], b.f[2], b.f[3]); return r; }
-static inline X128 h_vhaddpd(X128 a, X128 b) { X128 r; r.g[0] = nanfix_d(a.g[0] + a.g[1], a.g[0], a.g[1]); r.g[1] = nanfix_d(b.g[0] + b.g[1], b.g[0], b.g[1]); return r; }
-static inline X128 h_vhsubpd(X128 a, X128 b) { X128 r; r.g[0] = nanfix_d(a.g[0] - a.g[1], a.g[0], a.g[1]); r.g[1] = nanfix_d(b.g[0] - b.g[1], b.g[0], b.g[1]); return r; }
-static inline X128 h_vaddsubps(X128 a, X128 b) { X128 r; LP(4) r.f[k] = (k & 1) ? nanfix_f(a.f[k] + b.f[k], a.f[k], b.f[k]) : nanfix_f(a.f[k] - b.f[k], a.f[k], b.f[k]); return r; }
-static inline X128 h_vaddsubpd(X128 a, X128 b) { X128 r; LP(2) r.g[k] = (k & 1) ? nanfix_d(a.g[k] + b.g[k], a.g[k], b.g[k]) : nanfix_d(a.g[k] - b.g[k], a.g[k], b.g[k]); return r; }
+static inline X128 RT_FV(h_vhsubps)(X128 a, X128 b) { X128 r; r.f[0] = nanfix_f(a.f[0] - a.f[1], a.f[0], a.f[1]); r.f[1] = nanfix_f(a.f[2] - a.f[3], a.f[2], a.f[3]); r.f[2] = nanfix_f(b.f[0] - b.f[1], b.f[0], b.f[1]); r.f[3] = nanfix_f(b.f[2] - b.f[3], b.f[2], b.f[3]); return r; }
+static inline X128 RT_FV(h_vhaddpd)(X128 a, X128 b) { X128 r; r.g[0] = nanfix_d(a.g[0] + a.g[1], a.g[0], a.g[1]); r.g[1] = nanfix_d(b.g[0] + b.g[1], b.g[0], b.g[1]); return r; }
+static inline X128 RT_FV(h_vhsubpd)(X128 a, X128 b) { X128 r; r.g[0] = nanfix_d(a.g[0] - a.g[1], a.g[0], a.g[1]); r.g[1] = nanfix_d(b.g[0] - b.g[1], b.g[0], b.g[1]); return r; }
+static inline X128 RT_FV(h_vaddsubps)(X128 a, X128 b) { X128 r; LP(4) r.f[k] = (k & 1) ? nanfix_f(a.f[k] + b.f[k], a.f[k], b.f[k]) : nanfix_f(a.f[k] - b.f[k], a.f[k], b.f[k]); return r; }
+static inline X128 RT_FV(h_vaddsubpd)(X128 a, X128 b) { X128 r; LP(2) r.g[k] = (k & 1) ? nanfix_d(a.g[k] + b.g[k], a.g[k], b.g[k]) : nanfix_d(a.g[k] - b.g[k], a.g[k], b.g[k]); return r; }
 
 /* Compare predicates 0..31 (quiet/signalling variants behave the same without exceptions). */
 static inline int cmp_pred(double a, double b, int p) {
@@ -236,7 +265,7 @@ static inline X128 h_vpshufhw(X128 a, int m) { X128 r = a; LP(4) r.w[4 + k] = a.
 static inline X128 h_vpshuflw(X128 a, int m) { X128 r = a; LP(4) r.w[k] = a.w[(m >> (2 * k)) & 3]; return r; }
 static inline X128 RT_NH(h_vpshufb)(X128 a, X128 b) { X128 r; LP(16) r.b[k] = (b.b[k] & 0x80) ? 0 : a.b[b.b[k] & 15]; return r; }
 static inline X128 h_vpalignr(X128 a, X128 b, int n) {
-  X128 r; u8 t[32]; memcpy(t, b.b, 16); memcpy(t + 16, a.b, 16);
+  X128 r; u8 t[32]; memcpy(t, &b, 16); memcpy(t + 16, &a, 16);
   LP(16) r.b[k] = (k + n) < 32 ? t[k + n] : 0;
   return r;
 }
@@ -273,16 +302,16 @@ PMV(vpmovsxwd, sw, sd, 4, s32) PMV(vpmovsxwq, sw, sq, 2, s64) PMV(vpmovsxdq, sd,
 PMV(vpmovzxbw, b, w, 8, u16) PMV(vpmovzxbd, b, d, 4, u32) PMV(vpmovzxbq, b, q, 2, u64)
 PMV(vpmovzxwd, w, d, 4, u32) PMV(vpmovzxwq, w, q, 2, u64) PMV(vpmovzxdq, d, q, 2, u64)
 
-static inline u32 mskps(X128 a) { return (a.d[0] >> 31) | (a.d[1] >> 31) << 1 | (a.d[2] >> 31) << 2 | (a.d[3] >> 31) << 3; }
+static inline u32 RT_FV(mskps)(X128 a) { return (a.d[0] >> 31) | (a.d[1] >> 31) << 1 | (a.d[2] >> 31) << 2 | (a.d[3] >> 31) << 3; }
 static inline u32 mskpd(X128 a) { return (u32)(a.q[0] >> 63) | (u32)(a.q[1] >> 63) << 1; }
-static inline u32 mskb(X128 a) { u32 m = 0; LP(16) m |= (u32)(a.b[k] >> 7) << k; return m; }
+static inline u32 RT_FV(mskb)(X128 a) { u32 m = 0; LP(16) m |= (u32)(a.b[k] >> 7) << k; return m; }
 
 /* Conversions. */
 static inline s32 cvt32(double v) { v = __builtin_roundeven(v); return (v != v || v >= 2147483648.0 || v < -2147483648.0) ? INT32_MIN : (s32)v; }
 static inline s64 cvt64(double v) { v = __builtin_roundeven(v); return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (s64)v; }
 static inline X128 h_vcvtdq2ps(X128 a) { X128 r; LP(4) r.f[k] = (float)a.sd[k]; return r; }
-static inline X128 h_vcvttps2dq(X128 a) { X128 r; LP(4) r.sd[k] = cvtt32((double)a.f[k]); return r; }
-static inline X128 h_vcvtps2dq(X128 a) { X128 r; LP(4) r.sd[k] = cvt32((double)a.f[k]); return r; }
+static inline X128 RT_FV(h_vcvttps2dq)(X128 a) { X128 r; LP(4) r.sd[k] = cvtt32((double)a.f[k]); return r; }
+static inline X128 RT_FV(h_vcvtps2dq)(X128 a) { X128 r; LP(4) r.sd[k] = cvt32((double)a.f[k]); return r; }
 /* Narrowing pd conversions: two doubles per call, results in lanes 0..1 (upper lanes zero). */
 static inline X128 h_vcvtpd2ps(X128 a) { X128 r = xz(); LP(2) r.f[k] = (float)a.g[k]; return r; }
 static inline X128 h_vcvttpd2dq(X128 a) { X128 r = xz(); LP(2) r.sd[k] = cvtt32(a.g[k]); return r; }
@@ -330,10 +359,36 @@ static inline Y h_vpermd(Y idx, Y t) {
 }
 
 /* Masked moves: lanes whose mask sign bit is clear are neither read nor written. */
-static inline X128 h_maskld_d(const u8 *p, X128 m) { X128 r; LP(4) r.d[k] = (m.d[k] >> 31) ? ld32(p + 4 * k) : 0; return r; }
-static inline X128 h_maskld_q(const u8 *p, X128 m) { X128 r; LP(2) r.q[k] = (m.q[k] >> 63) ? ld64(p + 8 * k) : 0; return r; }
-static inline void h_maskst_d(u8 *p, X128 m, X128 v) { LP(4) if (m.d[k] >> 31) st32(p + 4 * k, v.d[k]); }
-static inline void h_maskst_q(u8 *p, X128 m, X128 v) { LP(2) if (m.q[k] >> 63) st64(p + 8 * k, v.q[k]); }
+/* A loop's masks are all set except in its last round, and then the move is an ordinary 128-bit one. The barriers are
+ * those of the other 128-bit accesses. */
+static inline int rt_all_neg(X128 m, int q) {
+#if defined(__aarch64__)
+  if (!q) return vmaxvq_s32((int32x4_t)m.sd) < 0;
+#endif
+  return q ? ((m.q[0] & m.q[1]) >> 63) != 0 : (m.q[0] & m.q[1] & 0x8000000080000000ull) == 0x8000000080000000ull;
+}
+static inline X128 h_maskld_d(const u8 *p, X128 m) {
+  X128 r;
+  if (__builtin_expect(rt_all_neg(m, 0), 1)) r = ld128(p);
+  else LP(4) r.d[k] = (m.d[k] >> 31) ? ld32(p + 4 * k) : 0;
+  RT_ORD_LD(); return r;
+}
+static inline X128 h_maskld_q(const u8 *p, X128 m) {
+  X128 r;
+  if (__builtin_expect(rt_all_neg(m, 1), 1)) r = ld128(p);
+  else LP(2) r.q[k] = (m.q[k] >> 63) ? ld64(p + 8 * k) : 0;
+  RT_ORD_LD(); return r;
+}
+static inline void h_maskst_d(u8 *p, X128 m, X128 v) {
+  RT_ORD_ST();
+  if (__builtin_expect(rt_all_neg(m, 0), 1)) { st128(p, v); return; }
+  LP(4) if (m.d[k] >> 31) st32(p + 4 * k, v.d[k]);
+}
+static inline void h_maskst_q(u8 *p, X128 m, X128 v) {
+  RT_ORD_ST();
+  if (__builtin_expect(rt_all_neg(m, 1), 1)) { st128(p, v); return; }
+  LP(2) if (m.q[k] >> 63) st64(p + 8 * k, v.q[k]);
+}
 
 /* ---- FMA: a*b + c with one rounding. `ng` negates the product, `sc` the addend. ---- */
 /* The x86 default NaN (negative) when the result is NaN and no input was. */
@@ -376,7 +431,6 @@ static inline X128 h_fmas_pd(X128 a, X128 b, X128 c, int sub) { X128 r; LP(2) r.
  * PMULL.64). x86 AESENC is ShiftRows/SubBytes/MixColumns then xor key; ARM AESE xors the key first
  * and has no MixColumns, so a zero key and an explicit xor give the x86 order. */
 #ifdef __aarch64__
-#include <arm_neon.h>
 #define CRY __attribute__((target("aes")))
 static inline uint8x16_t x2v(X128 x) { uint8x16_t v; memcpy(&v, &x, 16); return v; }
 static inline X128 v2x(uint8x16_t v) { X128 r; memcpy(&r, &v, 16); return r; }
@@ -458,7 +512,7 @@ static inline X128 h_extrq(X128 d, unsigned len, unsigned idx) { len &= 63; idx 
 #endif
 
 /* dpps: products selected by imm[7:4], summed as (p0 + p1) + (p2 + p3), copied to the lanes imm[3:0] selects. */
-static inline X128 h_vdpps(X128 a, X128 b, int imm) {
+static inline X128 RT_FV(h_vdpps)(X128 a, X128 b, int imm) {
   float p[4]; X128 r;
   for (int k = 0; k < 4; k++) p[k] = (imm >> (4 + k) & 1) ? nanfix_f(a.f[k] * b.f[k], a.f[k], b.f[k]) : 0.0f;
   float s0 = nanfix_f(p[0] + p[1], p[0], p[1]), s1 = nanfix_f(p[2] + p[3], p[2], p[3]);
@@ -623,7 +677,7 @@ GVI X128 h_vpsraw(X128 x, X128 cnt) { u64 c = cnt.q[0]; return gv_out_s16(gv_in_
  * produce is an invalid operation, which becomes the x86 default NaN as the scalar fix-up does. A NaN
  * input goes to the scalar helper, which keeps the x86 NaN choice. tests/neon_helpers.rs compares each
  * pair bit for bit. The fast paths are always inlined; the scalar fallbacks stay out of line.
- * rcpps/rsqrtps stay scalar: a table lookup, four lanes at a time, measured no faster than the formulas. */
+ * rcpps/rsqrtps have a vector formula instead, for every clang target (RT_FVEC, at the end). */
 #if defined(RT_NEON_HELPERS) && defined(__aarch64__)
 #define RT_NHI static inline __attribute__((always_inline))
 #define RT_NHS static __attribute__((noinline, cold))
@@ -753,18 +807,12 @@ RT_NHI X128 h_vcvtps2ph(X128 a, int imm) {
  * the same bits: the same IEEE operation, under the same rounding and flush modes. So the result is the scalar
  * helper's, bit for bit, and the check is one compare and a predicted branch off the dependency chain. */
 #if defined(RT_NEON_HELPERS) && defined(__clang__)
-typedef float rt_v4f __attribute__((vector_size(16)));
-typedef double rt_v2d __attribute__((vector_size(16)));
-typedef s32 rt_v4i __attribute__((vector_size(16)));
-typedef s64 rt_v2i __attribute__((vector_size(16)));
 #define RT_NLI static inline __attribute__((always_inline))
-#define RT_NLS static __attribute__((noinline, cold))
+#define RT_NLS static RT_COLD
 RT_NLI rt_v4f nl_x2f(X128 x) { rt_v4f v; memcpy(&v, &x, 16); return v; }
 RT_NLI rt_v2d nl_x2d(X128 x) { rt_v2d v; memcpy(&v, &x, 16); return v; }
 RT_NLI X128 nl_f2x(rt_v4f v) { X128 r; memcpy(&r, &v, 16); return r; }
 RT_NLI X128 nl_d2x(rt_v2d v) { X128 r; memcpy(&r, &v, 16); return r; }
-RT_NLI int nl_nanf(rt_v4f r) { rt_v4i m = r != r; return __builtin_reduce_or(m) != 0; }
-RT_NLI int nl_nand(rt_v2d r) { rt_v2i m = r != r; return __builtin_reduce_or(m) != 0; }
 #define NL_FB(nm, op) \
   RT_NLS X128 nl_v##nm##ps_slow(X128 a, X128 b) { return h_v##nm##ps_scalar(a, b); } \
   RT_NLS X128 nl_v##nm##pd_slow(X128 a, X128 b) { return h_v##nm##pd_scalar(a, b); } \
@@ -777,6 +825,17 @@ RT_NLI int nl_nand(rt_v2d r) { rt_v2i m = r != r; return __builtin_reduce_or(m) 
     rt_v2d r = nl_x2d(a) op nl_x2d(b); \
     if (__builtin_expect(nl_nand(r), 0)) return nl_v##nm##pd_slow(a, b); \
     return nl_d2x(r); \
+  } \
+  /* The two halves of a 256-bit instruction under one check (tighten.py). */ \
+  RT_NLI Y y_v##nm##ps(X128 a, X128 b, X128 ah, X128 bh) { \
+    rt_v4f r = nl_x2f(a) op nl_x2f(b), s = nl_x2f(ah) op nl_x2f(bh); Y y; \
+    if (__builtin_expect(nl_nanf2(r, s), 0)) { y.l = nl_v##nm##ps_slow(a, b); y.h = nl_v##nm##ps_slow(ah, bh); return y; } \
+    y.l = nl_f2x(r); y.h = nl_f2x(s); return y; \
+  } \
+  RT_NLI Y y_v##nm##pd(X128 a, X128 b, X128 ah, X128 bh) { \
+    rt_v2d r = nl_x2d(a) op nl_x2d(b), s = nl_x2d(ah) op nl_x2d(bh); Y y; \
+    if (__builtin_expect(nl_nand2(r, s), 0)) { y.l = nl_v##nm##pd_slow(a, b); y.h = nl_v##nm##pd_slow(ah, bh); return y; } \
+    y.l = nl_d2x(r); y.h = nl_d2x(s); return y; \
   }
 NL_FB(add, +) NL_FB(sub, -) NL_FB(mul, *) NL_FB(div, /)
 RT_NLS X128 nl_vhaddps_slow(X128 a, X128 b) { return h_vhaddps_scalar(a, b); }
@@ -803,6 +862,20 @@ RT_NLI X128 h_fma_pd(X128 a, X128 b, X128 c, int ng, int sc) {
   if (__builtin_expect(nl_nand(r), 0)) return nl_fma_pd_slow(a, b, c, ng, sc);
   return nl_d2x(r);
 }
+RT_NLI Y y_fma_ps(X128 a, X128 b, X128 c, int ng, int sc, X128 ah, X128 bh, X128 ch, int ngh, int sch) {
+  rt_v4f va = nl_x2f(a), vb = nl_x2f(b), vc = nl_x2f(c), wa = nl_x2f(ah), wb = nl_x2f(bh), wc = nl_x2f(ch); Y y;
+  rt_v4f r = __builtin_elementwise_fma(ng ? -va : va, vb, sc ? -vc : vc);
+  rt_v4f s = __builtin_elementwise_fma(ngh ? -wa : wa, wb, sch ? -wc : wc);
+  if (__builtin_expect(nl_nanf2(r, s), 0)) { y.l = nl_fma_ps_slow(a, b, c, ng, sc); y.h = nl_fma_ps_slow(ah, bh, ch, ngh, sch); return y; }
+  y.l = nl_f2x(r); y.h = nl_f2x(s); return y;
+}
+RT_NLI Y y_fma_pd(X128 a, X128 b, X128 c, int ng, int sc, X128 ah, X128 bh, X128 ch, int ngh, int sch) {
+  rt_v2d va = nl_x2d(a), vb = nl_x2d(b), vc = nl_x2d(c), wa = nl_x2d(ah), wb = nl_x2d(bh), wc = nl_x2d(ch); Y y;
+  rt_v2d r = __builtin_elementwise_fma(ng ? -va : va, vb, sc ? -vc : vc);
+  rt_v2d s = __builtin_elementwise_fma(ngh ? -wa : wa, wb, sch ? -wc : wc);
+  if (__builtin_expect(nl_nand2(r, s), 0)) { y.l = nl_fma_pd_slow(a, b, c, ng, sc); y.h = nl_fma_pd_slow(ah, bh, ch, ngh, sch); return y; }
+  y.l = nl_d2x(r); y.h = nl_d2x(s); return y;
+}
 /* Scalar forms: lane 0 from the operation, the other lanes from d. */
 RT_NLI X128 h_fma_ss(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   float r = __builtin_fmaf(ng ? -a.f[0] : a.f[0], b.f[0], sc ? -c.f[0] : c.f[0]);
@@ -816,4 +889,120 @@ RT_NLI X128 h_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   d.g[0] = r;
   return d;
 }
+#endif
+
+/* The pair names without the late-check block: the two halves one after the other. */
+#if !(defined(RT_NEON_HELPERS) && defined(__clang__))
+#define RT_YP(op) static inline Y y_##op(X128 a, X128 b, X128 ah, X128 bh) { Y y; y.l = h_##op(a, b); y.h = h_##op(ah, bh); return y; }
+RT_YP(vaddps) RT_YP(vsubps) RT_YP(vmulps) RT_YP(vdivps) RT_YP(vaddpd) RT_YP(vsubpd) RT_YP(vmulpd) RT_YP(vdivpd)
+#define RT_YF(op) static inline Y y_##op(X128 a, X128 b, X128 c, int ng, int sc, X128 ah, X128 bh, X128 ch, int ngh, int sch) { \
+  Y y; y.l = h_##op(a, b, c, ng, sc); y.h = h_##op(ah, bh, ch, ngh, sch); return y; }
+RT_YF(fma_ps) RT_YF(fma_pd)
+#endif
+
+/* ---- float helpers in vector form (see RT_FV at the top) ----
+ * Each gives the bits of its scalar helper (<name>_scalar) for every input; tests/vec_float.rs checks them, rcpps and
+ * rsqrtps over all 2^32 inputs. The arithmetic ones compute the whole vector and leave it to the scalar helper when a
+ * result lane is NaN, as the late-check block above. */
+#ifdef RT_FVEC
+typedef rt_v4f fv_f; typedef rt_v2d fv_g; typedef rt_v4i fv_s;
+typedef u32 fv_u __attribute__((vector_size(16)));
+typedef u64 fv_q __attribute__((vector_size(16)));
+RT_INL X128 fv_xf(fv_f v) { X128 r; r.f = v; return r; }
+RT_INL X128 fv_xg(fv_g v) { X128 r; r.g = v; return r; }
+RT_INL X128 fv_xu(fv_u v) { X128 r; r.d = v; return r; }
+#define FV1(v) ((fv_u){ (v), (v), (v), (v) })
+#define FVF(v) ((fv_f){ (v), (v), (v), (v) })
+RT_INL fv_u fv_sel(fv_u m, fv_u a, fv_u b) { return (m & a) | (~m & b); }
+
+/* To the nearest integer, half away from zero. */
+RT_INL fv_u fv_rna(fv_f v) {
+#if defined(__aarch64__)
+  return (fv_u)vcvtaq_s32_f32((float32x4_t)v);
+#else
+  return (fv_u)__builtin_convertvector(__builtin_elementwise_round(v), fv_s);
+#endif
+}
+/* rcpps: y = 1.0 .. 2.0 is the midpoint of the interval of x's top 11 mantissa bits, and the table's value is
+ * round(8192 / y) in 4096..8191. Single precision gives the right integer for all 2048 indices with the numerator one
+ * step below 8192 and halves rounded away from zero (8192 itself is wrong for one index). */
+RT_INL X128 h_vrcpps(X128 a) {
+  fv_u x = a.d, t = x & FV1(0x7fffffffu);
+  fv_f y = (fv_f)((x & FV1(0x7ff000u)) | FV1(0x3f800800u));
+  fv_u r = (FV1(252u << 23) - (x & FV1(0x7f800000u))) + (fv_rna((fv_f)FV1(0x45ffffffu) / y) << 11);
+  r &= (fv_u)(t < FV1(253u << 23));                                /* the result would be denormal, or 1/inf: 0 */
+  r = fv_sel((fv_u)(t < FV1(1u << 23)), FV1(0x7f800000u), r) | (x & FV1(0x80000000u)); /* zero and denormals: inf */
+  return fv_xu(fv_sel((fv_u)(t > FV1(0x7f800000u)), x | FV1(0x400000u), r));
+}
+/* rsqrtps: the same with the top 10 mantissa bits and y scaled to 1.0 .. 4.0 by the exponent's parity: the value is
+ * round(8192 / sqrt(y)), right for all 2048 cases, and the exponent (378 - e) / 2 + 1. */
+RT_INL X128 h_vrsqrtps(X128 a) {
+  fv_u x = a.d, t = x & FV1(0x7fffffffu);
+  fv_f y = (fv_f)(((x & FV1(0xffe000u)) ^ FV1(0x800000u)) + FV1(0x3f801000u));
+  fv_u r = (((FV1(378u << 23) - (x & FV1(0x7f800000u))) >> 1) & FV1(0x7f800000u)) +
+           (fv_rna(FVF(8192.0f) / __builtin_elementwise_sqrt(y)) << 11);
+  r &= ~(fv_u)(t == FV1(0x7f800000u));                             /* 1/sqrt(inf): 0 */
+  r = fv_sel((fv_u)((fv_s)x < 0), FV1(0xffc00000u), r);            /* negative, -inf included: the default NaN */
+  r = fv_sel((fv_u)(t < FV1(1u << 23)), (x & FV1(0x80000000u)) | FV1(0x7f800000u), r); /* zero and denormals: inf */
+  return fv_xu(fv_sel((fv_u)(t > FV1(0x7f800000u)), x | FV1(0x400000u), r));
+}
+RT_INL X128 h_vrcpss(X128 a, X128 b) { a.d[0] = h_vrcpps(b).d[0]; return a; }
+RT_INL X128 h_vrsqrtss(X128 a, X128 b) { a.d[0] = h_vrsqrtps(b).d[0]; return a; }
+
+/* The arithmetic helpers: name, arguments, the vector result, the NaN test. */
+#define FV_OP(nm, PAR, ARG, T, out, nan, e) \
+  static RT_COLD X128 fv_##nm##_slow PAR { return h_##nm##_scalar ARG; } \
+  RT_INL X128 h_##nm PAR { T r = (e); if (__builtin_expect(nan(r), 0)) return fv_##nm##_slow ARG; return out(r); }
+FV_OP(vsqrtps, (X128 a), (a), fv_f, fv_xf, nl_nanf, __builtin_elementwise_sqrt((fv_f)a.f))
+FV_OP(vsqrtpd, (X128 a), (a), fv_g, fv_xg, nl_nand, __builtin_elementwise_sqrt((fv_g)a.g))
+#define FV_EVENF ((fv_u){ 0x80000000u, 0, 0x80000000u, 0 })
+#define FV_EVENG ((fv_q){ 0x8000000000000000ull, 0 })
+/* a - b in the even lanes, a + b in the odd ones: a - b is a + (-b), with the sign bit flipped. */
+FV_OP(vaddsubps, (X128 a, X128 b), (a, b), fv_f, fv_xf, nl_nanf, (fv_f)a.f + (fv_f)((fv_u)b.d ^ FV_EVENF))
+FV_OP(vaddsubpd, (X128 a, X128 b), (a, b), fv_g, fv_xg, nl_nand, (fv_g)a.g + (fv_g)((fv_q)b.q ^ FV_EVENG))
+FV_OP(vhsubps, (X128 a, X128 b), (a, b), fv_f, fv_xf, nl_nanf,
+      __builtin_shufflevector((fv_f)a.f, (fv_f)b.f, 0, 2, 4, 6) - __builtin_shufflevector((fv_f)a.f, (fv_f)b.f, 1, 3, 5, 7))
+FV_OP(vhaddpd, (X128 a, X128 b), (a, b), fv_g, fv_xg, nl_nand,
+      __builtin_shufflevector((fv_g)a.g, (fv_g)b.g, 0, 2) + __builtin_shufflevector((fv_g)a.g, (fv_g)b.g, 1, 3))
+FV_OP(vhsubpd, (X128 a, X128 b), (a, b), fv_g, fv_xg, nl_nand,
+      __builtin_shufflevector((fv_g)a.g, (fv_g)b.g, 0, 2) - __builtin_shufflevector((fv_g)a.g, (fv_g)b.g, 1, 3))
+
+/* dpps: a NaN product or partial sum makes the sum NaN, so one check of the sum is enough. */
+static RT_COLD X128 fv_vdpps_slow(X128 a, X128 b, int imm) { return h_vdpps_scalar(a, b, imm); }
+RT_INL X128 h_vdpps(X128 a, X128 b, int imm) {
+  fv_f p = (fv_f)a.f * (fv_f)b.f;
+  fv_u m = { imm & 16 ? ~0u : 0, imm & 32 ? ~0u : 0, imm & 64 ? ~0u : 0, imm & 128 ? ~0u : 0 };
+  p = (fv_f)((fv_u)p & m);
+  float s = (p[0] + p[1]) + (p[2] + p[3]);
+  if (__builtin_expect(s != s, 0)) return fv_vdpps_slow(a, b, imm);
+  fv_u o = { imm & 1 ? ~0u : 0, imm & 2 ? ~0u : 0, imm & 4 ? ~0u : 0, imm & 8 ? ~0u : 0 };
+  return fv_xu((fv_u)FVF(s) & o);
+}
+
+/* Float to integer: a lane that is not below 2^31 (NaN included) gives 0x80000000; below -2^31 the conversion itself
+ * does. On x86 the compiler's conversion of an out-of-range lane is undefined, so it gets 0 instead there. */
+RT_INL X128 fv_cvt(fv_f v) {
+  fv_u ok = (fv_u)(v < FVF(2147483648.0f));
+#if defined(__aarch64__)
+  fv_u r = (fv_u)vcvtq_s32_f32((float32x4_t)v);
+#else
+  ok &= (fv_u)(v >= FVF(-2147483648.0f));
+  fv_u r = (fv_u)__builtin_convertvector((fv_f)((fv_u)v & ok), fv_s);
+#endif
+  return fv_xu(fv_sel(ok, r, FV1(0x80000000u)));
+}
+RT_INL X128 h_vcvttps2dq(X128 a) { return fv_cvt((fv_f)a.f); }
+RT_INL X128 h_vcvtps2dq(X128 a) { return fv_cvt(__builtin_elementwise_roundeven((fv_f)a.f)); }
+
+/* Sign masks: the sign bits weighted by lane and added up. */
+#if defined(__aarch64__)
+RT_INL u32 mskps(X128 a) { return vaddvq_u32(vandq_u32((uint32x4_t)((fv_s)a.sd >> 31), (uint32x4_t){ 1, 2, 4, 8 })); }
+RT_INL u32 mskb(X128 a) {
+  uint8x16_t m = vandq_u8((uint8x16_t)vshrq_n_s8((int8x16_t)a.sb, 7), (uint8x16_t){ 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 });
+  return vaddvq_u16((uint16x8_t)vzip1q_u8(m, vextq_u8(m, m, 8)));
+}
+#else
+RT_INL u32 mskps(X128 a) { return mskps_scalar(a); }
+RT_INL u32 mskb(X128 a) { return mskb_scalar(a); }
+#endif
 #endif

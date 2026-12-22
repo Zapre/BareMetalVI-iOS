@@ -237,6 +237,43 @@ for. It takes the lifter's units or `tighten.py`'s and checks a digest of the ti
 from. `check/sound_check.py` compares the functions before and after on this PC over random and sound-like inputs;
 `--time` gives the time of a call on this PC.
 
+## A finished lift with cheaper accesses and today's header: `tighten.py` and `rebuild.py`
+
+`rt.h` and `rt_vec.h` can change without a new lift: the helper names the units use stay the same. `rebuild.py` compiles
+the units of a finished lift with the header of this checkout and packs a dist folder; `tighten.py` first writes a copy
+of the units whose accesses use the cheaper forms of `rt.h` (docs/recompiler.md, "Access forms").
+
+```
+python tools\lift-win\tighten.py <lift>\<stem> <lift input>\<stem>.exe <tight> [--replace <variant units>]
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units <lift>\<stem> --units <variant units> --units <tight>
+```
+
+The folders after `--units` are layers: the lift's own folder gives `table.c` and `rt_unit.c`, a later folder replaces
+units of the same name. A second run in the same work folder compiles only what changed, so a unit with a title patch
+costs a minute, not the whole build. `--drop=-DRT_TSO_ALL` gives the build without ordered stack accesses. Both tools
+print counts; `tighten.py --self-test` checks its rules on small texts, and it never writes a unit whose replacements
+cannot be undone to the input.
+
+## Our changes to the title's streaming thread: `stream_patch.py`
+
+The thread that loads streamed textures and geometry sleeps on an event only while no request waits for memory. On the
+phone the lowered budget is used up during play, so a request always waits, and the thread repeats the same refused
+requests and the same walk over all groups 600 to 700 times a second. `stream_patch.py` writes three changed units:
+
+```
+python tools\lift-win\stream_patch.py <units> <lift input>\<stem>.exe <patched>
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units ... --units <patched>
+python tools\lift-win\check\stream_check.py <units> <patched> <check folder>
+```
+
+`stream_patch.h` holds the code and says what each change does. In short: a request that must be refused is refused
+before the title maps a part of it and unmaps it again; a pass that changed nothing waits for up to 4 ms in steps of
+1 ms, and ends the wait when the manager's event is signalled, an object is marked, a read finishes, memory is freed or
+a group is added; the two walks skip groups they would leave as they are. `BAREMETAL_STREAM_WAIT_MS` sets the wait;
+unset or 0 gives the title's own loop. The tool checks a digest of the title's functions the changes were derived from.
+`check/stream_check.py` runs the changed functions beside the unchanged ones on this PC, with models in place of the
+functions they call.
+
 ## An entry probe in a few lifted functions: `probe.py`
 
 `probe.py` makes a dist folder in which a few lifted functions log their guest registers, and memory reached from

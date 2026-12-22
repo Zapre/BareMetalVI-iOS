@@ -113,7 +113,36 @@ Decision (updated with measurements, see "Litmus results" below): a build withou
 - `-DRT_TSO_ALL`: every access, stack included. Only for measuring what the thread-local test buys.
 - `-DRT_LOCK_FENCE` (with any of the above): a full barrier (`dmb ish`) after every `lock` instruction and `xchg mem`, a failed `cmpxchg` included. With LSE each of them is already one instruction with acquire and release semantics, whose write the architecture orders before every later access of the thread; only a `cmpxchg` that fails writes nothing. A test for hardware and for that one case, not a default. It is a build flag (`rt.h` wraps the builtins), so no unit is lifted again: `tools/lift-win/recompile.py`.
 - `-DRT_PROBE` (only on the units `tools/lift-win/probe.py` compiles again): an entry probe in a few listed functions that logs their guest registers and memory reached from them when `BAREMETAL_PROBE` names them (`rt.h`, the `RT_PROBE` block; `tools/lift-win/README.md`). Every other function's code is unchanged.
-`mfence`/`sfence`/`lfence` are full barriers and `lock`/`xchg` stay seq_cst in every build. Not ordered even under `RT_TSO`: the `rep` string instructions and the masked-move helpers (`h_maskld_*`, `h_maskst_*`), which use plain accesses internally. Rosetta-style hardware TSO is still the better answer if a way to enable it for a native process turns up (not found, not tried privately).
+`mfence`/`sfence`/`lfence` are full barriers and `lock`/`xchg` stay seq_cst in every build. Not ordered even under `RT_TSO`: the `rep` string instructions, which use plain accesses internally (the masked-move helpers `h_maskld_*` and `h_maskst_*` were the same until they got the barriers of the other 128-bit accesses). Rosetta-style hardware TSO is still the better answer if a way to enable it for a native process turns up (not found, not tried privately).
+
+The barrier in front of a store that cannot be `stlr` (128-bit, or misaligned) is `dmb ishst`. A release fence would be the full `dmb ish`, which also waits for earlier loads. That is not needed here: every earlier shared load is an `ldapr`, or a plain load with `dmb ishld` behind it, and a locked instruction is an acquire, so all of them are in front of the store already. Only the order after earlier stores is missing.
+
+#### Access forms: `tools/lift-win/tighten.py`
+
+The lifter writes each access in its general form. For many of them the text shows more: the address is image data that nobody writes, or a multiple of the size, or the slot of a push. `tighten.py` copies a finished lift with those accesses renamed to the forms that `rt.h` defines for them. It lifts nothing again, and it writes a unit only if undoing its replacements gives the input back byte for byte.
+
+| Form | Where | What it leaves out | Places in the title |
+|---|---|---|---|
+| `k_ld*` | loads from `.rdata` | order and alignment test: a plain load | 299,256 |
+| `a_ld*`, `a_st*` | image addresses that are a multiple of the size | the alignment test | 505,203 |
+| `t_ld*`, `t_st*` | `rsp` or the TEB plus a multiple of the size | the alignment test, and the order without `RT_TSO_ALL` | 639,870 |
+| `p_ld*`, `p_st*`, `ps_*` | push, pop, return addresses, and the slots of registers saved at entry and restored at return | order: no other thread knows the slot | 3.6 M |
+| `y_*`, `yt_*` | halves of a 256-bit access, and pieces of one block | all barriers of the group but one | 336,038 |
+| `y_vaddps`, `y_fma_ps`, ... | halves of 256-bit float arithmetic | one of the two NaN checks | 7,652 |
+| `RT_KEPT` | a preserved register at a return, restored from its slot | the store: the `Cpu` still holds the entry value | 553,197 |
+| `RT_XHR` | upper halves of `ymm6`-`ymm15` at a return | the store: the Windows ABI leaves them undefined | 141,448 |
+
+All but one of these keep x86's order. The exception is the `run` rule: 128-bit loads, or 128-bit stores, that touch each other at the same base register with only 128-bit accesses between them share one barrier, so the pieces of an unrolled copy, fill or vector loop may pass each other. x86 allows that for `rep movs` and `rep stos`, not for separate stores. `--skip run` leaves the rule out.
+
+`rsp` is a multiple of 8 at all times: every change of it in the title is a push, a pop, a constant that is a multiple of 8, or a copy of an earlier value, except in one function (`f_569e832`, `sub rsp, 0x201`) and where a variable amount is subtracted. `tighten.py` checks this for each function and leaves the 1,123 it cannot follow alone.
+
+Instructions of 30 functions that lead the title's profile (static count, without the cold NaN blocks, `RT_TSO` with `RT_TSO_ALL`):
+
+| Build | Instructions | Barriers | Loads and stores |
+|---|---|---|---|
+| before | 76,314 | 4,063 | 22,517 |
+| this header | 47,174 | 4,086 | 12,732 |
+| and `tighten.py` | 39,011 | 1,802 | 11,268 |
 
 #### Litmus results
 
@@ -151,6 +180,9 @@ The title is VEX-first: 2.84M AVX instructions, 245k of them 256-bit, 200k FMA. 
 - Comparisons: `vcmpps` predicates and `vmovmskps` need a movemask sequence (shift and `addv`), which is more expensive on NEON.
 - F16C is `fcvtl`/`fcvtn`. BMI1/2 (`andn`, `bextr`, `shlx`, `rorx`, `mulx`, `bzhi`) are short integer sequences, or `bic`, `ubfx`, `lslv`, `rorv`, and `umulh`.
 - Floating-point details that already matter, and are handled in `rt.h` and tested: x86 returns the "real indefinite" negative NaN (`0xFFF8...`) for invalid operations, ARM returns a positive one, so scalar and packed `add/sub/mul/div/sqrt` are fixed up on the bit pattern; `min/max` return the second operand on NaN or equal; float-to-int conversions return the "integer indefinite" value on overflow where ARM saturates.
+- The xmm type. `X128` was a union of arrays. To the compiler that is no vector: it splits every xmm local into two or three integers, so each value went from a vector register to general registers and back between two statements, and an argument passed by value travelled in `x0`/`x1`. It is now a union of clang vector types with the alignment lowered to 8. The size and the layout of `Cpu` are the same, so a unit built with either form works with the same runtime dylib. A lane still reads and writes as `x.f[k]`; its address cannot be taken.
+- The x86 NaN rule is checked after the operation: only a NaN result can need it, so the fast path is the operation, one test of the result and a branch that is never taken. The helpers behind the branch are `preserve_all`, which keeps their register saves out of the caller.
+- `rcpps` and `rsqrtps` are Intel's 12-bit tables. Their entries are `round(8192 / y)` and `round(8192 / sqrt(y))` with `y` in the middle of the table's interval, which one vector division (and square root) in single precision gives exactly for all 2,048 entries. `tests/vec_float.rs` compares all 2^32 inputs with the scalar formulas (`every_input`, ignored by default).
 - Known divergence, not fixed: signalling NaNs are ordered differently by x86 and ARM when both inputs are NaN, and the differential tests do not generate them. Denormals and rounding match by default (the title does not set MXCSR flush modes in the lifted subset). MXCSR itself is not modelled; `ldmxcsr`/`stmxcsr` will need the ARM FPCR mapping.
 
 ### x87
