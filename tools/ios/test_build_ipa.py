@@ -1,5 +1,6 @@
 """Exercise the IPA builder's link selection without Cargo, a real key or a phone."""
 
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +52,13 @@ class LinkSettings(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "64 hex digits"):
             build_ipa.configure_link(self.env, self.args)
         self.assertEqual(self.env, {"BAREMETAL_IOS_BUILD": "test"})
+
+
+class InfoPlist(unittest.TestCase):
+    def test_the_app_asks_for_game_mode(self):
+        plist = plistlib.loads(plistlib.dumps(build_ipa.info_plist("test"), fmt=plistlib.FMT_BINARY))
+        self.assertIs(plist["LSSupportsGameMode"], True)
+        self.assertEqual(plist["LSApplicationCategoryType"], "public.app-category.games")
 
 
 if __name__ == "__main__":

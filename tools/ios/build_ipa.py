@@ -112,6 +112,9 @@ def info_plist(build_id: str) -> dict:
         "UISupportedInterfaceOrientations": [
             "UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
         "CADisableMinimumFrameDurationOnPhone": True,  # allow 120 Hz presentation
+        # Game Mode (iOS 18.6 and later): less background work beside the game while it is on screen.
+        "LSSupportsGameMode": True,
+        "LSApplicationCategoryType": "public.app-category.games",
         "GCSupportsControllerUserInteraction": True,
         "GCSupportedGameControllers": [{"ProfileName": "ExtendedGamepad"}],
         "UIApplicationSceneManifest": {
