@@ -28,6 +28,8 @@ pub mod packed_cache;
 pub mod device_report;
 #[cfg(target_vendor = "apple")]
 mod ro_alias_probe;
+#[cfg(target_vendor = "apple")]
+mod split_pool;
 /// The pool set's relief under memory pressure (`BAREMETAL_METAL_RESIDENCY_SETS=pool-relief`).
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod pool_relief;

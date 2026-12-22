@@ -640,6 +640,9 @@ impl Metal {
     /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        if baremetal_platform::mem::split_pool_requested() {
+            baremetal_platform::mem::set_split_pool_check(crate::split_pool::check);
+        }
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
         let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();

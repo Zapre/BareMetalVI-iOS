@@ -8,6 +8,8 @@
 
 #[cfg(target_vendor = "apple")]
 pub mod cpu;
+#[cfg(any(target_vendor = "apple", test))]
+mod file_ranges;
 #[cfg(target_vendor = "apple")]
 pub mod mem;
 /// Memory checks to run on a device before any title code (an app's "Run checks" stage).

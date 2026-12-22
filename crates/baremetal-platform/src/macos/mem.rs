@@ -2,6 +2,10 @@
 
 use std::io;
 
+#[path = "split_pool.rs"]
+mod split_pool;
+pub use split_pool::{set_split_pool_check, split_pool_requested, split_pool_status};
+
 type KernReturn = i32;
 type MachPort = u32;
 
@@ -1246,6 +1250,8 @@ pub struct PagePool {
     backing: PoolBacking,
     /// A file-backed pool's file, kept for [`PagePool::give_back`].
     file: Option<std::fs::File>,
+    /// Present instead of `file` for the optional split stream pool.
+    split: Option<Box<split_pool::Parts>>,
 }
 
 /// The first reason a file-backed pool could not be made, and how many pools fell back to
@@ -1461,7 +1467,11 @@ impl PagePool {
     /// A pool of `len` bytes (rounded up to 16 KiB), zero filled, committed
     /// as it is first touched. Its pages are what `BAREMETAL_POOL_BACKING` says.
     pub fn new(len: usize) -> io::Result<PagePool> {
-        match PoolBacking::for_pool(len)? {
+        let kind = PoolBacking::for_pool(len)?;
+        if kind == PoolBacking::File && let Some(pool) = split_pool::try_pool(len) {
+            return Ok(pool);
+        }
+        match kind {
             PoolBacking::Anonymous => PagePool::new_anonymous(len),
             // A host that cannot make the file-backed pool still runs the title: the pool is
             // anonymous, [`PagePool::backing`] says so and [`file_pool_failure`] says why.
@@ -1483,6 +1493,10 @@ impl PagePool {
     /// The file takes room on the disk only for pages the system wrote out, and goes with the
     /// pool (or the process).
     pub fn new_file_backed(len: usize, dir: &std::path::Path) -> io::Result<PagePool> {
+        Self::file_with_entry(len, dir, true)
+    }
+
+    fn file_with_entry(len: usize, dir: &std::path::Path, allow_share: bool) -> io::Result<PagePool> {
         use std::os::fd::AsRawFd;
         unsafe extern "C" {
             fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
@@ -1557,7 +1571,9 @@ impl PagePool {
             }
             Ok(entry)
         };
-        let entry = match entry_of(0).or_else(|_| entry_of(MAP_MEM_VM_SHARE)) {
+        let entry = match entry_of(0).or_else(|e| {
+            if allow_share { entry_of(MAP_MEM_VM_SHARE) } else { Err(e) }
+        }) {
             Ok(entry) => entry,
             Err(e) => {
                 // SAFETY: the mapping made above, not used afterwards.
@@ -1576,6 +1592,7 @@ impl PagePool {
             },
             backing: PoolBacking::File,
             file: Some(file),
+            split: None,
         })
     }
 
@@ -1602,6 +1619,7 @@ impl PagePool {
             mapping,
             backing: PoolBacking::Anonymous,
             file: None,
+            split: None,
         })
     }
 
@@ -1616,13 +1634,15 @@ impl PagePool {
     /// system does with the ones in memory is its own, so ask [`give_back_works`] first. The
     /// caller's promise is that nobody needs their bytes.
     pub fn give_back(&self, offset: usize, len: usize) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
         let whole = offset.is_multiple_of(KERNEL_PAGE) && len.is_multiple_of(KERNEL_PAGE);
         if !whole || offset.checked_add(len).is_none_or(|end| end > self.mapping.len) {
             return Err(io::Error::other("not whole pages inside the page pool"));
         }
         if len == 0 {
             return Ok(());
+        }
+        if let Some(parts) = &self.split {
+            return parts.give_back(offset, len);
         }
         let Some(file) = &self.file else {
             // Anonymous memory has no file to make a hole in: [`give_back_anon`] drops the pages,
@@ -1631,6 +1651,11 @@ impl PagePool {
             // SAFETY: whole pages of the pool's own mapping; their bytes are the caller's to lose.
             return unsafe { give_back_anon(self.mapping.base + offset, len, reusable) };
         };
+        Self::punch(file, offset, len)
+    }
+
+    fn punch(file: &std::fs::File, offset: usize, len: usize) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
         let hole = PunchHole {
             flags: 0,
             reserved: 0,
@@ -1659,7 +1684,8 @@ impl PagePool {
     }
 
     /// The Mach memory entry (a send right the pool keeps): a `mach_vm_map`
-    /// of the caller's own maps the same pages.
+    /// of the entire entry maps the same pages. Use `map` for subranges,
+    /// which may need the individual files' entries.
     pub fn memory_entry(&self) -> u32 {
         self.mapping.entry
     }
@@ -1690,6 +1716,10 @@ impl PagePool {
     ) -> io::Result<*mut u8> {
         if offset.checked_add(len).is_none_or(|end| end > self.mapping.len) {
             return Err(io::Error::other("range outside the page pool"));
+        }
+        if let Some(parts) = &self.split {
+            // SAFETY: the same range and ownership contract as the one-file path.
+            return unsafe { parts.map(offset, len, at, prot) };
         }
         // SAFETY: the range is within the entry and the caller owns any fixed address.
         unsafe { Self::map_entry(self.mapping.entry, offset, len, at, prot) }

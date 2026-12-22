@@ -161,6 +161,9 @@ impl Pool {
         #[cfg(target_vendor = "apple")]
         {
             tracing::info!(mib = size >> 20, backing = pool.backing().name(), "page pool made");
+            if let Some(result) = mem::split_pool_status(size) {
+                tracing::info!(%result, "stream file layout");
+            }
             static SAID: std::sync::Once = std::sync::Once::new();
             if let Some(why) = mem::backing_not_understood() {
                 SAID.call_once(|| tracing::error!("{why}: this build does not know that value; every pool is a file instead (BAREMETAL_POOL_BACKING=file)"));

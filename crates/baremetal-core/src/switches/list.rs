@@ -31,6 +31,8 @@ super::switches! {
         "Background threads that make stored pipelines at boot, 1 to 4, below the title's priority";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,
         "Pools: anon; file = temp files, outside the footprint; file:<MiB> large ones; file-below:<MiB> small ones; ,clean";
+    SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
+        "1: test 256 MiB files under the 3977 MiB stream pool, requiring CPU and Metal alias checks before use";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
         "Seconds without progress after which every thread's wait and guest stack is logged, then each 60 s; 0 = off";
     STREAM_BUDGET_MIB: Int = "2048 on iOS, else the title's", Host, Experimental, Value,
