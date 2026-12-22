@@ -41,8 +41,9 @@ pub(crate) struct Seen {
 pub(crate) trait Space {
     /// The first region that ends above `at`; `None` if there is none.
     fn region(&self, at: usize) -> Option<Seen>;
-    /// Fresh zero pages, read-write, over whatever is there.
-    fn allocate_over(&self, at: usize, len: usize) -> Kern;
+    /// Fresh zero pages, read-write, over whatever is there. The answer is where they begin: the
+    /// kernel truncates an address inside a page and counts the length from there.
+    fn allocate_over(&self, at: usize, len: usize) -> Result<usize, Kern>;
     /// Takes all access away.
     fn no_access(&self, at: usize, len: usize) -> Kern;
     /// Fresh zero pages, no access, over whatever is there.
@@ -133,10 +134,9 @@ pub(crate) fn decommit(space: &impl Space, at: usize, len: usize, fast: bool) ->
     if fast && space.empty_over(at, len) == DONE {
         return Ok(());
     }
-    match space.allocate_over(at, len) {
-        DONE => {}
-        kr => return Err(("mach_vm_allocate", kr)),
-    }
+    // The protection goes where the allocation went: that call rounds a range outwards, so from the
+    // caller's address inside a page it would also take the page after the range.
+    let at = space.allocate_over(at, len).map_err(|kr| ("mach_vm_allocate", kr))?;
     match space.no_access(at, len) {
         DONE => Ok(()),
         kr => Err(("mach_vm_protect", kr)),
@@ -303,6 +303,18 @@ mod tests {
         }
     }
 
+    /// The pages a fixed allocation or mapping takes: the address is truncated first and the end
+    /// counted from there (`VM_SANITIZE_FLAGS_REALIGN_START`, `vm_sanitize.c`, 575-593).
+    fn realigned(at: usize, len: usize) -> (usize, usize) {
+        (at / PAGE * PAGE, len.next_multiple_of(PAGE))
+    }
+
+    /// The pages a protection call takes: every page the range touches (`vm_map.c`, 5680).
+    fn rounded_out(at: usize, len: usize) -> (usize, usize) {
+        let from = at / PAGE * PAGE;
+        (from, (at + len).next_multiple_of(PAGE) - from)
+    }
+
     impl Space for Model {
         fn region(&self, at: usize) -> Option<Seen> {
             self.calls.set(self.calls.get() + 1);
@@ -322,10 +334,15 @@ mod tests {
             let n = (1..).take_while(|&k| goes_on(k)).count() + 1;
             Some(Seen { base: LOW + i * PAGE, len: n * PAGE, tag, submap: false })
         }
-        fn allocate_over(&self, at: usize, len: usize) -> Kern {
-            self.put(at, len, |_| Some((Behind::Zero, 3)))
+        fn allocate_over(&self, at: usize, len: usize) -> Result<usize, Kern> {
+            let (at, len) = realigned(at, len);
+            match self.put(at, len, |_| Some((Behind::Zero, 3))) {
+                DONE => Ok(at),
+                kr => Err(kr),
+            }
         }
         fn no_access(&self, at: usize, len: usize) -> Kern {
+            let (at, len) = rounded_out(at, len);
             self.protect(at, len, 0)
         }
         fn empty_over(&self, at: usize, len: usize) -> Kern {
@@ -333,6 +350,7 @@ mod tests {
                 self.calls.set(self.calls.get() + 1);
                 return 4;
             }
+            let (at, len) = realigned(at, len);
             self.put(at, len, |_| Some((Behind::Zero, 0)))
         }
     }
@@ -516,9 +534,12 @@ mod tests {
                             .collect()
                     }
                     4 => {
-                        // A range nobody vouches for: it may be free, foreign, or ours in part.
+                        // A range nobody vouches for: it may be free, foreign, or ours in part, and
+                        // need not begin or end with a page of the kernel.
                         let at = LOW + dice.below(PAGES) * PAGE;
                         let len = (1 + dice.below(20)).min((LOW + PAGES * PAGE - at) / PAGE) * PAGE;
+                        let (skip, short) = (dice.below(4) * (PAGE / 4), dice.below(4) * (PAGE / 4));
+                        let (at, len) = if at + skip + len <= LOW + PAGES * PAGE { (at + skip, len - short) } else { (at, len) };
                         // Views stay in the books only while the title's calls go through them.
                         if worlds[0].views.range(at.saturating_sub(BIG - 1)..at + len).next().is_some() {
                             continue;
@@ -574,6 +595,27 @@ mod tests {
         }
         assert!(refusals > 1000 && failures > 1000, "the refusing paths were walked: {refusals} {failures}");
         assert!(fast_calls * 2 < slow_calls, "{fast_calls} calls against {slow_calls}");
+    }
+
+    /// An address inside a kernel page: both ways empty the pages the allocation took, and the page
+    /// after them keeps its access. The protection call has to follow the allocation's own address
+    /// for that; with the caller's it reaches one page further.
+    #[test]
+    fn a_decommit_from_inside_a_page_leaves_the_next_page_alone() {
+        for fast in [false, true] {
+            for skip in (0..PAGE).step_by(0x1000) {
+                for len in (0x1000..=3 * PAGE).step_by(0x1000) {
+                    let space = Model::new();
+                    assert_eq!(space.map_over(LOW, 8 * PAGE, 9, 0), DONE);
+                    assert_eq!(decommit(&space, LOW + PAGE + skip, len, fast), Ok(()));
+                    let n = len.div_ceil(PAGE);
+                    for (i, page) in space.pages.borrow()[..8].iter().enumerate() {
+                        let shown = if (1..1 + n).contains(&i) { (Behind::Zero, 0) } else { (Behind::Entry(9, i), 3) };
+                        assert_eq!(*page, Some(shown), "fast {fast}, {skip:#x} into a page, {len:#x} long: page {i}");
+                    }
+                }
+            }
+        }
     }
 
     /// The loop of the phone's recordings: a page replaced at one address, shown at a second one,

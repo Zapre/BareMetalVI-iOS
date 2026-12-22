@@ -130,10 +130,11 @@ impl Space for Task {
         (kr == KERN_SUCCESS).then_some(Seen { base: base as usize, len: size as usize, tag, submap: submap != 0 })
     }
 
-    fn allocate_over(&self, at: usize, len: usize) -> KernReturn {
+    fn allocate_over(&self, at: usize, len: usize) -> Result<usize, KernReturn> {
         let mut at = at as u64;
         // SAFETY: the callers of the decisions own the range they name.
-        unsafe { mach_vm_allocate(task(), &mut at, len as u64, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) }
+        let kr = unsafe { mach_vm_allocate(task(), &mut at, len as u64, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) };
+        if kr == KERN_SUCCESS { Ok(at as usize) } else { Err(kr) }
     }
 
     fn no_access(&self, at: usize, len: usize) -> KernReturn {
