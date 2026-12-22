@@ -275,11 +275,11 @@ impl Patcher {
 
 /// 256 MiB regions, one bit each.
 #[derive(Clone)]
-struct Regions([u64; LEVEL_1 / 64]);
+struct Regions([u64; LEVEL_1 / 64], Vec<u64>);
 
 impl Regions {
     fn new() -> Regions {
-        Regions([0; LEVEL_1 / 64])
+        Regions([0; LEVEL_1 / 64], Vec::new())
     }
 
     fn set(&mut self, l1: usize) {
@@ -294,7 +294,14 @@ impl Regions {
     fn span(&mut self, from: u64, to: u64) {
         let to = to.min(1 << 40);
         if from < to {
-            (from >> 28..=(to - 1) >> 28).for_each(|l1| self.set(l1 as usize));
+            if self.1.is_empty() { self.1.resize(LEVEL_1, 0); }
+            let (a, z) = ((from >> 28) as usize, ((to - 1) >> 28) as usize);
+            let lo = u64::MAX << ((from >> 22) & 63);
+            let hi = u64::MAX >> (63 - (((to - 1) >> 22) & 63));
+            for i in a..=z {
+                self.set(i);
+                self.1[i] |= (if i == a { lo } else { u64::MAX }) & (if i == z { hi } else { u64::MAX });
+            }
         }
     }
 
@@ -302,17 +309,26 @@ impl Regions {
         (0..LEVEL_1).filter(|&l1| self.has(l1))
     }
 
-    /// Runs of regions next to each other, `(first, past the last)`.
+    /// Dirty 4 MiB portions of each 256 MiB region. Coalesce neighbours
+    /// across region boundaries and visit in ascending title address order.
     fn ranges(&self) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = Vec::new();
         for l1 in self.iter() {
-            match out.last_mut() {
-                Some(last) if last.1 == l1 => last.1 = l1 + 1,
-                _ => out.push((l1, l1 + 1)),
+            let mut bits = self.1[l1];
+            while bits != 0 {
+                let a = bits.trailing_zeros() as usize;
+                let z = a + (bits >> a).trailing_ones() as usize;
+                let (lo, hi) = ((l1 * 64 + a) << 22, (l1 * 64 + z) << 22);
+                match out.last_mut() {
+                    Some(last) if last.1 == lo => last.1 = hi,
+                    _ => out.push((lo, hi)),
+                }
+                bits = if z == 64 { 0 } else { bits & (u64::MAX << z) };
             }
         }
         out
     }
+
 }
 
 /// Mappings in one list and not in the other (both by address, none over another).
@@ -391,9 +407,10 @@ fn patch(
         let changed = |n: u32| changed_pairs.get(n as usize / 64).is_some_and(|bits| bits >> (n % 64) & 1 != 0);
         for l1 in 0..LEVEL_1 {
             let block = b.words[l1] as usize;
-            if block != 0 && !touched.has(l1) && b.named.get(block).is_some_and(|named| named.iter().any(|&n| changed(n))) {
-                touched.set(l1);
-                guarded += 1;
+            if block != 0 && b.named.get(block).is_some_and(|named| named.iter().any(|&n| changed(n))) {
+                if !touched.has(l1) { guarded += 1; }
+                // A slot may be named far from the edit within the same block.
+                touched.span((l1 as u64) << 28, ((l1 + 1) as u64) << 28);
             }
         }
     }
@@ -401,15 +418,18 @@ fn patch(
     let regions = words[..LEVEL_1].iter().filter(|&&w| w != 0).count() as u64;
     let walked = touched.iter().count() as u64;
     let empty = [pair_index(first, 0), 0];
-    for l1 in touched.iter() {
-        let block = words[l1] as usize;
-        if block != 0 {
-            words[LEVEL_1 + block * BLOCK..][..BLOCK].as_chunks_mut::<2>().0.fill(empty);
-        }
-    }
     let mut claimed = Regions::new();
     for (lo, hi) in touched.ranges() {
-        let (lo, hi) = ((lo as u64) << 28, (hi as u64) << 28);
+        for i in (lo >> 28)..=((hi - 1) >> 28) {
+            let block = words[i] as usize;
+            if block != 0 {
+                let a = lo.max(i << 28) - (i << 28);
+                let z = hi.min((i + 1) << 28) - (i << 28);
+                let at = LEVEL_1 + block * BLOCK;
+                words[at + (a >> 15)..at + (z >> 15)].as_chunks_mut::<2>().0.fill(empty);
+            }
+        }
+        let (lo, hi) = (lo as u64, hi as u64);
         let s = maps.partition_point(|m| m.at + m.len <= lo);
         let e = s + maps[s..].partition_point(|m| m.at < hi);
         let mut block = |words: &mut Vec<u32>, l1: usize| -> Option<usize> {
@@ -425,7 +445,22 @@ fn patch(
         }
     }
     // A region that had a block and was given none: the block numbers after it move too.
-    if touched.iter().any(|l1| words[l1] != 0 && !claimed.has(l1)) {
+    for l1 in touched.iter().filter(|&i| words[i] != 0 && !claimed.has(i)) {
+        // A previously claimed block may have lost all of its entries. A
+        // surviving non-null page proves a claim outside the partial walk.
+        let at = LEVEL_1 + words[l1] as usize * BLOCK;
+        if words[at..at + BLOCK].iter().step_by(2).any(|&slot| slot != empty[0]) { continue; }
+        if keep_blocks {
+            // A whole mapped page survives even with no resident run. This
+            // follows walk_regions' bounds. Adjacent mappings can only be
+            // merged at page boundaries, never across a split page.
+            let (lo, hi) = ((l1 as u64) << 28, ((l1 + 1) as u64) << 28);
+            let first = maps.partition_point(|m| m.at + m.len <= lo);
+            if maps[first..].iter().take_while(|m| m.at < hi).any(|m| {
+                let start = m.at.next_multiple_of(PAGE).max(lo);
+                start + PAGE <= m.at + m.len && m.offset + (start - m.at) + PAGE <= m.pool_len
+            }) { continue; }
+        }
         return Err(4);
     }
     for l1 in touched.iter() {
@@ -695,5 +730,68 @@ mod tests {
         let maps = vec![map(0x10_0FFF_8000, 64 * MIB, 1, 0x8000)];
         let c = same(&[(maps.clone(), vec![(1, vec![(0, 32 * MIB)])]), (maps, vec![(1, vec![(0, 16 * MIB), (16 * MIB, 16 * MIB)])])]);
         assert_eq!(c.whole, 1);
+    }
+
+    #[test]
+    fn partial_blocks_keep_unrelated_pages_and_drop_empty_blocks() {
+        let a = (1u64 << 40) - (1u64 << 28);
+        let lo = map(a, PAGE, 1, 0);
+        let far = map(a + (1 << 28) - PAGE, PAGE, 1, PAGE);
+        let middle = map(a + 4 * MIB - PAGE/2, 3*PAGE, 1, PAGE*2 + PAGE/2);
+        let mut maps = vec![lo, middle, far];
+        for keep in [false, true] {
+            let mut p = Patcher::default();
+            let mut whole = Pairs::chunked(64 * MIB);
+            let mut patch = Pairs::chunked(64 * MIB);
+            let mut step = |maps: &[Mapping], runs: &[(u64, u64)]| {
+                let by = ByPage::new(std::iter::once((1, 4u64 << 30, runs)));
+                let want = addr::build_regions_skipping(maps, &mut whole, 1000, keep,
+                    &|id, n| by.find(id, n), &|id, n| by.next_start(id, n));
+                let got = p.build(&Rc::new(maps.to_vec()), &by, &mut patch, 1000, keep, false);
+                assert_eq!(whole.keys, patch.keys);
+                assert_eq!(whole.epoch, patch.epoch);
+                assert!(want == got);
+            };
+            let all = [(0, 8 * PAGE)];
+            step(&maps, &all);
+            maps[1].offset += PAGE;
+            step(&maps, &all);
+            // Dropping the first page is independent of the page in the
+            // last 4 MiB of the region, even if both have null entries.
+            step(&maps, &[]);
+            step(&maps[1..], &[]);
+            step(&maps[1..], &all);
+            step(&maps[2..], &all);
+            step(&[], &all);
+            maps[1] = middle;
+        }
+    }
+
+    #[test]
+    fn partial_block_guard_covers_a_distinct_edited_pair() {
+        let a = 1u64 << 35;
+        let mut maps = vec![map(a, PAGE, 1, 0), map(a + 196*MIB, PAGE, 1, 20*PAGE)];
+        let mut p = Patcher::default();
+        let mut whole = Pairs::chunked(64 * MIB);
+        let mut patch = Pairs::chunked(64 * MIB);
+        let runs = [(0, 4*PAGE), (20*PAGE, PAGE)];
+        let by = ByPage::new(std::iter::once((1, 4u64 << 30, &runs[..])));
+        for turn in 0..2 {
+            if turn == 1 {
+                for pairs in [&mut whole, &mut patch] {
+                    let key = pairs.keys[1].unwrap();
+                    assert_eq!(pairs.release_keys(&[key]), [2]);
+                    assert_eq!(pairs.pair(Pairs::region_key(2, 0, PAGE, 0, PAGE)), Some(2));
+                }
+                maps[0].offset = PAGE;
+            }
+            let want = addr::build_regions_skipping(&maps, &mut whole, 1000, true,
+                &|id, n| by.find(id, n), &|id, n| by.next_start(id, n));
+            let got = p.build(&Rc::new(maps.clone()), &by, &mut patch, 1000, true, false);
+            assert_eq!(whole.keys, patch.keys);
+            assert_eq!(whole.epoch, patch.epoch);
+            assert!(want == got);
+        }
+        assert_eq!(p.counts.patched, 1);
     }
 }
