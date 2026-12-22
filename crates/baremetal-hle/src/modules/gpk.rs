@@ -69,7 +69,8 @@
 //!
 //! **Misses with local files only** ([`use_local_overlays_only`]) stay misses, and the title repeats a loose read
 //! that fails for as long as it runs. [`Pack::read_file`] is what `ReadFile` reads through: it plays a movie over
-//! its holes ([`clips`]), and makes any other hole cheap to ask for ([`gaps`]). `BAREMETAL_OFFLINE_GAPS` chooses.
+//! its holes ([`clips`]), and makes any other hole cheap to ask for ([`gaps`]), as `BAREMETAL_OFFLINE_GAPS` says;
+//! without that setting it is [`Pack::read_plain`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};

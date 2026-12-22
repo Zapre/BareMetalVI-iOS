@@ -21,7 +21,7 @@
 //! A movie is the one reader whose data this module understands, and it gets a better answer than a
 //! failure: [`super::clips`].
 //!
-//! `BAREMETAL_OFFLINE_GAPS` chooses ([`Policy`]). While the PC is asked for missing ranges none of
+//! `BAREMETAL_OFFLINE_GAPS` chooses ([`Policy`]); without it nothing changes. While the PC is asked for missing ranges none of
 //! this applies.
 
 use super::{Error, Pack, Source};
@@ -44,10 +44,10 @@ pub(super) enum Policy {
 impl Policy {
     fn of(value: Option<&str>) -> Policy {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("0" | "off") => Policy::Plain,
             Some("wait") => Policy::Wait,
+            Some("on" | "1") => Policy::Movies { keep_length: false },
             Some("length") => Policy::Movies { keep_length: true },
-            _ => Policy::Movies { keep_length: false },
+            _ => Policy::Plain,
         }
     }
 
@@ -291,13 +291,15 @@ mod tests {
     fn the_switch_names_the_policies() {
         let movies = |keep_length| Policy::Movies { keep_length };
         for (value, policy) in [
-            (None, movies(false)),
+            (None, Policy::Plain),
+            (Some(""), Policy::Plain),
             (Some("on"), movies(false)),
             (Some("1"), movies(false)),
             (Some(" Length "), movies(true)),
             (Some("wait"), Policy::Wait),
             (Some("0"), Policy::Plain),
             (Some("off"), Policy::Plain),
+            (Some("what"), Policy::Plain),
         ] {
             assert_eq!(Policy::of(value), policy, "{value:?}");
         }

@@ -10,9 +10,10 @@
 //! `read` that calls the title's: a `ReadFile` made meanwhile, on that thread, is the library's
 //! ([`by_the_library`]). Nothing else changes for the title or the library.
 //!
-//! It is good for one thing, and done only where that is wanted ([`super::gpk::movies_go_on`]):
-//! offline, a clip of which nothing is there, not even its first page, is known for a clip by who
-//! asks for it.
+//! It is good for one thing, and done only where that is wanted ([`super::gpk::movies_go_on`])
+//! and `BAREMETAL_OFFLINE_GAPS_ASKER` asks for it: offline, a clip of which nothing is there, not
+//! even its first page, is known for a clip by who asks for it. In the archive that holds nothing
+//! but clips that is known without this.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,7 +106,8 @@ mod host {
     /// Takes the place of the import. Call once, when the executable's imports are bound and before
     /// the title starts.
     pub(crate) fn watch(image: &baremetal_loader::native::NativeImage) {
-        if !super::super::gpk::movies_go_on() {
+        let asked = baremetal_core::switches::OFFLINE_GAPS_ASKER.on();
+        if !asked || !super::super::gpk::movies_go_on() {
             return;
         }
         let Some(rva) = slot(&image.info().imports) else {

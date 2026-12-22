@@ -751,9 +751,6 @@ fn prepare(start: Start) -> Result<Running> {
     // `BAREMETAL_UI_SIZE`: the graphics init's copy of its configuration goes through the executable's
     // `memcpy`, which the title's own vcruntime140.dll serves here.
     crate::modules::ui_size::watch_config_copy(&image);
-    // Offline, a movie of which nothing is there is known by who reads it (`BAREMETAL_OFFLINE_GAPS`).
-    #[cfg(target_arch = "aarch64")]
-    crate::modules::movie_reads::watch(&image);
     stubbed_from.extend(report.missing.iter().map(|m| m.dll.to_ascii_lowercase()));
     stubbed_from.sort();
     stubbed_from.dedup();
@@ -766,6 +763,9 @@ fn prepare(start: Start) -> Result<Running> {
             "boot: imports of this DLL are stubbed: it needs its file in the title folder and a recompiled unit"
         );
     }
+    // Offline, a movie of which nothing is there is known by who reads it (`BAREMETAL_OFFLINE_GAPS_ASKER`).
+    #[cfg(target_arch = "aarch64")]
+    crate::modules::movie_reads::watch(&image);
     stage("imports bound");
 
     // The manifest names the title and its storage; the console's fixed drives are the package
