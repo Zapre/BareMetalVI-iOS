@@ -37,6 +37,7 @@ pub mod stream_give_back;
 pub(crate) mod fault_scan;
 #[cfg(target_vendor = "apple")]
 pub mod stripe_watch;
+pub mod title_clock;
 #[cfg(target_vendor = "apple")]
 pub mod ui_size;
 pub mod xasync;

@@ -751,6 +751,10 @@ fn prepare(start: Start) -> Result<Running> {
     // `BAREMETAL_UI_SIZE`: the graphics init's copy of its configuration goes through the executable's
     // `memcpy`, which the title's own vcruntime140.dll serves here.
     crate::modules::ui_size::watch_config_copy(&image);
+    // `BAREMETAL_WORLD_STEP_MS`, `BAREMETAL_SOUND_ROUND_MS`: the executable's reading of the time and its
+    // rests are answered by who asks.
+    #[cfg(target_arch = "aarch64")]
+    crate::modules::title_clock::watch(&image);
     stubbed_from.extend(report.missing.iter().map(|m| m.dll.to_ascii_lowercase()));
     stubbed_from.sort();
     stubbed_from.dedup();
