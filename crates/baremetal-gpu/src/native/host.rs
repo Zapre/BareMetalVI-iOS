@@ -241,10 +241,10 @@ enum Quick {
     /// A kind only the general path writes (images, samplers, null and typed buffer views).
     General,
     /// No view, or one that decodes to nothing now: the entry keeps what it shows.
-    Nothing { kind: Nothing, words: Option<([u32; 8], u32)> },
+    Nothing { kind: Nothing, zero_words: bool },
     /// A plain buffer view (constant buffer or raw / structured view that needs no typed view):
     /// its title range, the resource its stamp follows, and its address and stride words.
-    Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 8], u32)> },
+    Buffer { addr: u64, size: u32, key: Option<usize>, words: quick_run::BufferWords },
 }
 
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
@@ -3735,12 +3735,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if record == [0; 12] {
                             Quick::Nothing {
                                 kind: Nothing::Empty,
-                                words: Some(([0; 8], 0)),
+                                zero_words: true,
                             }
                         } else if record[..4] != view_tag {
                             Quick::Nothing {
                                 kind: Nothing::Foreign,
-                                words: Some(([0; 8], 0)),
+                                zero_words: true,
                             }
                         } else {
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
@@ -3857,17 +3857,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Quick {
         let view = match view {
             Ok(view) => view,
-            Err(e) => return Quick::Nothing { kind: Nothing::of(e), words: Some(([0; 8], 0)) },
+            Err(e) => return Quick::Nothing { kind: Nothing::of(e), zero_words: true },
         };
         // A non-null constant has no resource lookup or typed interpretation.
         // Decode its address, size, descriptor words and byte stride together.
         if let crate::descriptor::View::Constant(addr, size) = *view
             && addr != 0
         {
-            let [a, b, c, d] = super::descriptors::constant_words(addr, size);
+            let words = quick_run::BufferWords::Constant { size };
             return Quick::Buffer {
-                addr, size, key: None, constant: true,
-                words: Some(([a, b, c, d, 0, 0, 0, 0], 4)),
+                addr, size, key: None, words,
             };
         }
         if let Some(buffer) = super::descriptors::plain_buffer(view, resources) {
@@ -3877,10 +3876,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
                 _ => None,
             };
-            let [a, b, c, d] = buffer.words;
             return Quick::Buffer {
-                addr: buffer.addr, size: buffer.size, key, constant: false,
-                words: Some(([a, b, c, d, 0, 0, 0, 0], buffer.stride)),
+                addr: buffer.addr, size: buffer.size, key,
+                words: quick_run::BufferWords::plain(buffer.words, buffer.stride),
             };
         }
         if super::descriptors::decodable(view, resources) {
@@ -3888,7 +3886,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             // Reading a texture's address can touch the title's object. Leave it to
             // `mirror_quick` outside the view lock.
-            Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None }
+            Quick::Nothing { kind: Nothing::undecoded(view, resources), zero_words: false }
         }
     }
 
@@ -3954,18 +3952,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let kind = if record == [0; 12] {
                     Quick::Nothing {
                         kind: Nothing::Empty,
-                        words: Some(([0; 8], 0)),
+                        zero_words: true,
                     }
                 } else if record[..4] != view_tag {
                     Quick::Nothing {
                         kind: Nothing::Foreign,
-                        words: Some(([0; 8], 0)),
+                        zero_words: true,
                     }
                 } else {
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     let view = views.get(record);
                     let kind = Self::classify(view, &resources);
-                    if let Quick::Nothing { words: None, .. } = kind
+                    if let Quick::Nothing { zero_words: false, .. } = kind
                         && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
                     {
                         saved.push((index, view.clone()));
@@ -4021,7 +4019,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         match quick {
             Quick::General => None,
-            Quick::Nothing { kind, words } => {
+            Quick::Nothing { kind, zero_words } => {
                 // Only a populated slot can have an old image to discard. Preserve the
                 // quick path on empty slots, especially right after resource release.
                 if self.strict_sampled && matches!(kind, Nothing::DeadView | Nothing::Unregistered)
@@ -4043,17 +4041,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.show_nothing_for_now(heap, index);
                 }
                 Self::forget_entry(heap, index);
-                tables(words);
+                tables(zero_words.then_some(([0; 8], 0)));
                 self.count_quick(record, Some(kind), false);
                 Some(Ok(false))
             }
-            Quick::Buffer { addr, size, key, constant, words } => {
+            Quick::Buffer { addr, size, key, words } => {
+                let constant = words.is_constant();
                 self.forget_released();
                 let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size)?;
                 let skip_cleanup = self.skip_quick_buffer_cleanup(heap, index);
                 // The stamp is replaced below: nothing between here and there can fail.
                 if !skip_cleanup { Self::forget_views(heap, index); }
-                tables(words);
+                tables(Some(words.expand(addr)));
                 // Followed as the general path follows a view one pool run holds.
                 match sig {
                     Some(sig) => {

@@ -6,6 +6,44 @@ type Classified = (usize, [u8; 12], Quick);
 pub(super) type Views = Vec<(usize, crate::descriptor::View)>;
 type TableWords = ([u32; 8], u32);
 
+/// Keep a classified record, its slot and its ticket within 64 bytes.
+/// The first 48 address bits already live in Quick::Buffer and the four
+/// high table words are always zero. Expand only when a side table exists.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BufferWords {
+    Constant { size: u32 },
+    Plain { records: u32, stride: u32, element: u16, raw: bool },
+}
+
+impl BufferWords {
+    #[inline]
+    pub(super) fn plain([_, hi, records, kind]: [u32; 4], stride: u32) -> Self {
+        use baremetal_backend::guest_descriptor::buffer_dword3;
+        let raw = kind == buffer_dword3(true);
+        debug_assert!(raw || kind == buffer_dword3(false));
+        Self::Plain { records, stride, element: (hi >> 16) as u16, raw }
+    }
+
+    #[inline]
+    pub(super) fn is_constant(self) -> bool {
+        matches!(self, Self::Constant { .. })
+    }
+
+    #[inline]
+    pub(super) fn expand(self, addr: u64) -> TableWords {
+        use baremetal_backend::guest_descriptor::{buffer_dword3, buffer_words};
+        let ([a, b, c, d], stride) = match self {
+            Self::Constant { size } => (super::super::descriptors::constant_words(addr, size), 4),
+            Self::Plain { records, stride, element, raw } => {
+                (buffer_words(addr, element.into(), records, buffer_dword3(raw)), stride)
+            }
+        };
+        ([a, b, c, d, 0, 0, 0, 0], stride)
+    }
+}
+
+const _: () = assert!(size_of::<Classified>() <= 64);
+
 pub(super) struct Switch {
     mode: PrepMode,
     differences: Cell<u64>,
@@ -158,9 +196,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     addr,
                     size,
                     key,
-                    constant,
-                    ..
+                    words,
                 } => {
+                    let constant = words.is_constant();
                     let Some(buffer) =
                         self.quick_buffer(record, addr, size, &pool, cache.as_deref())
                             .or_else(|| self.quick_page(addr, size, &mut pool, true))
@@ -434,12 +472,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[inline]
     fn quick_table_words(&self, index: usize, kind: Quick, views: &Views) -> TableWords {
         match kind {
-            Quick::Buffer {
-                words: Some(words), ..
-            }
-            | Quick::Nothing {
-                words: Some(words), ..
-            } => words,
+            Quick::Buffer { addr, words, .. } => words.expand(addr),
+            Quick::Nothing { zero_words: true, .. } => ([0; 8], 0),
             _ => {
                 // Only undecoded views need the saved description. Read object metadata after
                 // releasing the view-record lock, as in mirror_quick_with.

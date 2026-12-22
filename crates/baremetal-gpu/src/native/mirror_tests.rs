@@ -1281,7 +1281,7 @@ fn placed_image_classification_agrees_with_full_decode() {
                             assert_eq!(resource, super::super::textures::placed_key(0x12_3456_0000, &res));
                             assert!(matches!(quick, Quick::General), "{view:?} -> {quick:?}");
                         }
-                        None => assert!(matches!(quick, Quick::Nothing { kind: Nothing::Unknown, words: None }),
+                        None => assert!(matches!(quick, Quick::Nothing { kind: Nothing::Unknown, zero_words: false }),
                             "{view:?} -> {quick:?}"),
                         other => panic!("placed image decoded as {other:?}"),
                     }
@@ -5377,13 +5377,13 @@ fn constant_classification_keeps_null_handling_and_both_tables() {
                 assert!(matches!(result, Quick::General));
                 continue;
             }
-            let Quick::Buffer { addr, size, key, constant, words } = result else {
+            let Quick::Buffer { addr, size, key, words } = result else {
                 panic!("a non-null constant must keep its buffer");
             };
-            assert_eq!((addr, size, key, constant), (base, len, None, true));
+            assert_eq!((addr, size, key, words.is_constant()), (base, len, None, true));
             let [a, b, c, d] = super::super::descriptors::buffer_words(&view, |_| unreachable!()).unwrap();
             let stride = super::super::descriptors::stride_word(&view, &resources);
-            assert_eq!(words, Some(([a, b, c, d, 0, 0, 0, 0], stride)));
+            assert_eq!(words.expand(addr), ([a, b, c, d, 0, 0, 0, 0], stride));
         }
     }
 }
@@ -5408,13 +5408,14 @@ fn single_lookup_agrees_with_separate_buffer_decodes() {
                     View::Shader(r, _) | View::Unordered(r, 0, _) => Some(r),
                     _ => None,
                 };
-                let Quick::Buffer { addr: a2, size: s2, key, constant: false, words } = got else {
+                let Quick::Buffer { addr: a2, size: s2, key, words } = got else {
                     panic!("lost buffer {v:?}: {got:?}");
                 };
+                assert!(!words.is_constant());
                 assert_eq!((a2, s2, key), (addr, size, expected_key));
-                assert_eq!(words, Some(([a, b, c, d, 0, 0, 0, 0], stride)));
+                assert_eq!(words.expand(addr), ([a, b, c, d, 0, 0, 0, 0], stride));
             }
-            None => assert!(matches!(got, Quick::Nothing { kind, words: None }
+            None => assert!(matches!(got, Quick::Nothing { kind, zero_words: false }
                 if kind == Nothing::undecoded(&v, &resources))),
             Some(_) => assert!(matches!(got, Quick::General)),
         }

@@ -351,13 +351,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     );
                     true
                 }
-                Quick::Nothing { words: Some(_), .. } => {
+                Quick::Nothing { zero_words: true, .. } => {
                     !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record)
                 }
                 _ => false,
             };
         }
-        if matches!(kind, Quick::Nothing { words: None, .. }) {
+        if matches!(kind, Quick::Nothing { zero_words: false, .. }) {
             return false;
         }
         let state = (record, deps.memory, deps.resources);
