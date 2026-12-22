@@ -9,6 +9,7 @@
 //! - `Reset` moves the old `TitleList` onto `RETIRED` by value (`std::mem::take`).
 //! - Every `TITLE` acquisition drains `RETIRED`, and `with_list` / `submit` materialize pending
 //!   list-local binds and commands under `TITLE` before `segments` snapshots the list.
+//! - A copy whose textures only the lock's holder can make keeps its place as [`FastCmd::Late`].
 
 use baremetal_core::fast_hash::HashMap;
 use std::collections::BTreeMap;
@@ -25,6 +26,7 @@ use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
 };
+use super::later::Late;
 use super::off_lock::{self, ClearTo, Published, TitleOwned};
 use super::title::{why, MeshRefusal, Pipe, TargetFormats};
 use crate::descriptor::RtvRecord;
@@ -56,6 +58,14 @@ fn publishes_targets() -> bool {
 /// Whether a call may use a published set now: the pass trace's notes read the title.
 fn targets_off_lock() -> bool {
     publishes_targets() && !super::pass_on()
+}
+
+/// `BAREMETAL_LIST_BINDS_LOCAL=queue`: calls that change the title's state or need its textures
+/// leave that work to the lock's next holder ([`super::later`]).
+#[cfg(not(test))]
+pub(super) fn queues_work() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && baremetal_core::switches::LIST_BINDS_LOCAL.names("queue"))
 }
 
 /// The target sets recording threads find without the lock.
@@ -126,6 +136,7 @@ enum Retired {
     Binding(Rc<Binding>),
     Root(Root<Metal>),
     Targets(Rc<Targets<Metal>>),
+    Cmds(Vec<Cmd<Metal>>),
 }
 
 // SAFETY: `Retired` values are moved by value into `RETIRED` without cloning, dropping, or
@@ -153,6 +164,9 @@ fn retire_binding(rc: Rc<Binding>) {
 }
 pub(super) fn retire_targets(rc: Rc<Targets<Metal>>) {
     retire(Retired::Targets(rc));
+}
+pub(super) fn retire_cmds(cmds: Vec<Cmd<Metal>>) {
+    retire(Retired::Cmds(cmds));
 }
 
 pub(super) fn retire_list(list: MetalList) {
@@ -518,6 +532,8 @@ enum FastCmd {
     },
     /// A clear of the one attachment of target set `set`.
     Clear { set: u32, to: ClearTo },
+    /// The commands of a call the lock's next holder makes.
+    Late(Arc<Late<Metal>>),
 }
 
 type RenderPipeEntry<B> = (Arc<TitleOwned<<B as GraphicsBackend>::RenderPipeline>>, Option<Arc<TitleOwned<Binding>>>);
@@ -928,6 +944,15 @@ impl FastState<Metal> {
 }
 
 impl FastCmd {
+    /// Hands what this stands for to `each`, in order.
+    fn each_cmd(&self, l: &MetalList, t: &MetalTitle, each: impl FnMut(Cmd<Metal>)) {
+        match self {
+            FastCmd::Late(late) => late.cmds(t).iter().cloned().for_each(each),
+            one => one.to_cmd(l, t).into_iter().for_each(each),
+        }
+    }
+
+    /// The command this stands for; `None`: none, or more than one.
     fn to_cmd(&self, l: &MetalList, t: &MetalTitle) -> Option<Cmd<Metal>> {
         let fast = &l.fast;
         Some(match self {
@@ -988,6 +1013,7 @@ impl FastCmd {
                 return ambient_cmd(l, t, *role, *compute, *targets);
             }
             FastCmd::Clear { set, to } => return to.cmd(l.sets.get(t, *set)?),
+            FastCmd::Late(_) => return None,
         })
     }
 }
@@ -1056,18 +1082,14 @@ pub(super) fn build_segments(
     if l.done.is_empty() && l.list.cmds_len() == 0 {
         let mut cmds = Vec::with_capacity(l.fast.cmds.len());
         for (_, _, fcmd) in &l.fast.cmds {
-            if let Some(cmd) = fcmd.to_cmd(l, t) {
-                cmds.push(cmd);
-            }
+            fcmd.each_cmd(l, t, |cmd| cmds.push(cmd));
         }
         return vec![(l.list.with_cmds_and_notes(cmds), l.waits_slice().to_vec())];
     }
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in &l.fast.cmds {
-        if let Some(cmd) = fcmd.to_cmd(l, t) {
-            by_seg[(*seg).min(done_len)].push((*pos, cmd));
-        }
+        fcmd.each_cmd(l, t, |cmd| by_seg[(*seg).min(done_len)].push((*pos, cmd)));
     }
     let current_ins = by_seg.pop().unwrap_or_default();
     let mut out = Vec::with_capacity(done_len + 1);
@@ -1324,6 +1346,14 @@ pub(super) fn try_clear(this: This, view: &RtvRecord, to: ClearTo) -> bool {
     true
 }
 
+/// The place in the list of a call whose commands the lock's next holder makes.
+pub(super) fn push_late(this: This, late: Arc<Late<Metal>>) {
+    glue::with_plain_list_inner(this, |l| {
+        let (seg, pos) = (l.done.len(), l.list.cmds_len());
+        l.fast.cmds.push((seg, pos, FastCmd::Late(late)));
+    });
+}
+
 /// Materializes pending list-local binds and commands into `l.done` and `l.list` under `TITLE`.
 pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     l.sets.catch_up(t, &mut l.list);
@@ -1350,9 +1380,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in pending {
-        let Some(cmd) = fcmd.to_cmd(l, t) else { continue };
-        let target_seg = seg.min(done_len);
-        by_seg[target_seg].push((pos, cmd));
+        fcmd.each_cmd(l, t, |cmd| by_seg[seg.min(done_len)].push((pos, cmd)));
     }
     l.fast.clear_arenas();
     let current = by_seg.pop().unwrap_or_default();

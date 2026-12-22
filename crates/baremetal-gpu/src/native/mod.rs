@@ -92,6 +92,8 @@ pub(super) mod exposure;
 pub(crate) mod ambient;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod bvh_copy_trace;
+#[cfg(any(test, target_vendor = "apple"))]
+mod copies;
 #[cfg(target_vendor = "apple")]
 mod dispatch_how;
 pub(crate) mod compute_hold;
@@ -118,6 +120,8 @@ pub mod host;
 pub(crate) use command_verify::PrepMode as GuestMode;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod ic_trace;
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) mod later;
 pub mod list;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod list_local;

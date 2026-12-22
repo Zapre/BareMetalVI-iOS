@@ -9,7 +9,9 @@
 //! it. The GPU never waits on the lock: submissions are asynchronous, and a timer thread moves held
 //! work and fence values along.
 
+use super::copies::{Copied, Levels, Rows, Start, TextureCopy};
 use super::dispatch_how::How;
+use super::later::{self, Drew, Later, Next, UnderLock};
 use super::memory::{PoolObserver, PoolTable};
 use super::off_lock;
 use super::pipeline_trace::{self, Skip, Work};
@@ -204,6 +206,8 @@ fn mirror_defer() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`queues_work`] on this thread.
+    static TEST_QUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Serializes `glue.rs` unit tests that share process-global [`TITLE`], [`DEFERRED`],
@@ -243,9 +247,9 @@ impl DeferredOp {
 }
 
 /// Device descriptor creations and copies queued by [`mirror_defer`] in the order the title wrote
-/// them. `DEFERRED_ANY` is updated exclusively under `DEFERRED`'s lock so it equals `!q.is_empty()`
-/// outside that lock.
-static DEFERRED: Mutex<Vec<DeferredOp>> = Mutex::new(Vec::new());
+/// them, and between them the work of other calls that did not wait ([`do_later`]). `DEFERRED_ANY`
+/// is updated exclusively under `DEFERRED`'s lock so it equals `!q.is_empty()` outside that lock.
+static DEFERRED: Mutex<Later<DeferredOp, UnderLock<Metal>>> = Mutex::new(Later::new());
 static DEFERRED_ANY: AtomicBool = AtomicBool::new(false);
 
 fn slot_record(handle: u64) -> Option<[u8; 12]> {
@@ -253,15 +257,16 @@ fn slot_record(handle: u64) -> Option<[u8; 12]> {
     (handle != 0 && super::safe_read(handle as *const u8, &mut r)).then_some(r)
 }
 
-fn enqueue_deferred(op: DeferredOp) {
+/// Queues what `add` adds for `TITLE`'s next holder. `add` says whether the timer thread is to
+/// take it soon, if nobody else does: it looks 30 times a second as it is.
+fn defer(add: impl FnOnce(&mut Later<DeferredOp, UnderLock<Metal>>) -> bool) {
     let flush = {
         let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
         let prev = q.len();
-        q.push(op);
+        let wake = add(&mut q);
         let len = q.len();
-        frame_time::count(Metric::MirrorsDeferred, 1);
         DEFERRED_ANY.store(true, Ordering::Release);
-        if prev == 0 {
+        if wake {
             super::timer_wake::wake();
         }
         len >= 4096 && (len / 1024 != prev / 1024)
@@ -269,33 +274,64 @@ fn enqueue_deferred(op: DeferredOp) {
     if flush {
         let _ = try_lock_kind(Metric::HoldMirror);
     }
+}
+
+fn enqueue_deferred(op: DeferredOp) {
+    frame_time::count(Metric::MirrorsDeferred, 1);
+    defer(|q| q.mirror([op]));
 }
 
 fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
     if ops.is_empty() {
         return;
     }
-    let flush = {
-        let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = q.len();
-        let added = ops.len() as u64;
-        q.extend(ops);
-        let len = q.len();
-        frame_time::count(Metric::MirrorsDeferred, added);
-        DEFERRED_ANY.store(true, Ordering::Release);
-        if prev == 0 {
-            super::timer_wake::wake();
-        }
-        len >= 4096 && (len / 1024 != prev / 1024)
-    };
-    if flush {
-        let _ = try_lock_kind(Metric::HoldMirror);
+    frame_time::count(Metric::MirrorsDeferred, ops.len() as u64);
+    defer(|q| q.mirror(ops));
+}
+
+/// Leaves `work` to `TITLE`'s next holder, after everything queued so far ([`super::later`]). Not
+/// with a list's mutex held: a long queue is worked off here.
+fn do_later(work: UnderLock<Metal>) {
+    defer(|q| {
+        q.work(work);
+        false
+    });
+}
+
+/// Whether calls leave their work to `TITLE`'s next holder instead of waiting for it. The pass
+/// and target traces read the title at the call.
+fn queues_work() -> bool {
+    #[cfg(test)]
+    let on = TEST_QUEUE.with(|q| q.get());
+    #[cfg(not(test))]
+    let on = super::list_local::queues_work() && mirror_defer();
+    on && TITLE_READY.load(Ordering::Acquire) && !pass_on() && !tracing_targets()
+}
+
+/// Changes the title's state under `TITLE`: now, or by its next holder ([`queues_work`]).
+#[track_caller]
+fn change(kind: Metric, change: impl FnOnce(&mut MetalTitle) + Send + 'static) {
+    if queues_work() {
+        do_later(Box::new(change));
+    } else {
+        with_title_kind(kind, change);
     }
 }
 
-fn take_deferred() -> Vec<DeferredOp> {
+/// Records what `record` records at the end of list `this`, by `TITLE`'s next holder. `record`
+/// says whether it writes texture `writes`.
+fn record_later(
+    this: This,
+    writes: Option<usize>,
+    record: impl FnOnce(&mut MetalTitle, &mut super::list::NativeList<Metal>) -> bool + Send + 'static,
+) {
+    let place = later::record(do_later, &DREW, super::list_local::retire_cmds, writes, record);
+    super::list_local::push_late(this, place);
+}
+
+fn take_deferred() -> Later<DeferredOp, UnderLock<Metal>> {
     if !DEFERRED_ANY.load(Ordering::Acquire) {
-        return Vec::new();
+        return Later::new();
     }
     let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
     DEFERRED_ANY.store(false, Ordering::Release);
@@ -307,13 +343,17 @@ fn drain_deferred_fast_on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::DRAIN_DEFERRED_FAST.var().as_deref() == Ok("1"))
 }
 
-fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
-    if queued.is_empty() {
-        return;
-    }
+fn apply_deferred(t: &mut MetalTitle, queued: Later<DeferredOp, UnderLock<Metal>>) {
+    queued.in_order(|next| match next {
+        Next::Mirrors(ops) => apply_mirrors(t, ops),
+        Next::Work(work) => work(t),
+    });
+}
+
+fn apply_mirrors(t: &mut MetalTitle, queued: &[DeferredOp]) {
     t.host.begin_mirror_scope();
     if !drain_deferred_fast_on() {
-        for op in queued {
+        for &op in queued {
             match op {
                 DeferredOp::Created { handle, record, realize, in_heap } => {
                     apply_realize(t, realize, true);
@@ -417,7 +457,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
     let mut to_mirror: Vec<(Rc<super::list::NativeHeap<Metal>>, usize, u64, bool, [u8; 12])> =
         Vec::with_capacity(last_for_handle.len());
     let mut skipped = 0u64;
-    for (i, op) in queued.into_iter().enumerate() {
+    for (i, &op) in queued.iter().enumerate() {
         match op {
             DeferredOp::Created { handle, record, realize, in_heap } => {
                 apply_dedup(t, realize, true);
@@ -1252,7 +1292,7 @@ pub(crate) fn forget_list(this: This) {
 fn apply_drew() {
     let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
     if !drew.is_empty() {
-        with_title_kind(Metric::HoldSubmit, |t| drew.into_iter().for_each(|key| t.gpu_written(key)));
+        change(Metric::HoldSubmit, move |t| drew.apply(t));
     }
 }
 
@@ -1382,7 +1422,7 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
         }
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
-        let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
+        let drew = DREW.lock().unwrap_or_else(|e| e.into_inner()).take(t);
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
@@ -1524,7 +1564,7 @@ static DROPPED_OPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Textures a recorded draw or clear writes, made the GPU's ([`Title::gpu_written`]) at the next
 /// submission.
-static DREW: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+static DREW: Mutex<Drew<Metal>> = Mutex::new(Drew::new());
 
 /// Textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`) while recording,
 /// drained before `sync_jobs` so `Watch` and `unloaded` skip them.
@@ -1561,7 +1601,8 @@ pub(crate) fn drain_barrier_owned(t: &mut MetalTitle) {
 /// A texture made in layout `UNDEFINED` (`create_at_address`): GPU-owned from creation, before
 /// any view realizes it, so it never shares a memory-watched copy (`identical_copy`).
 pub(crate) fn created_gpu_owned(resource: This) {
-    with_title_kind(Metric::HoldResource, |t| t.gpu_owned_by_barrier(resource as usize));
+    let key = resource as usize;
+    change(Metric::HoldResource, move |t| t.gpu_owned_by_barrier(key));
 }
 
 pub(crate) fn texture_cpu_written(resource: This, unmapped: bool) {
@@ -1945,6 +1986,25 @@ impl Drop for TestDeferGuard {
     }
 }
 
+/// While held, this thread's calls leave their work to `TITLE`'s next holder ([`queues_work`]).
+#[cfg(test)]
+pub(super) struct TestQueueGuard(());
+
+#[cfg(test)]
+impl TestQueueGuard {
+    pub(super) fn enter() -> Self {
+        TEST_QUEUE.with(|q| q.set(true));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestQueueGuard {
+    fn drop(&mut self) {
+        TEST_QUEUE.with(|q| q.set(false));
+    }
+}
+
 #[cfg(test)]
 struct DeferredTitleCleanup {
     holder: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
@@ -2072,9 +2132,9 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
         let queued_after_noop = DEFERRED.lock().unwrap().len();
         assert_eq!(queued_after_noop, queued_before_noop, "non-heap CBV creation should not enqueue work");
         assert!(asked.elapsed() < std::time::Duration::from_secs(2), "creations or copies waited for TITLE");
-        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d0 && op.record() == a));
-        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == s_vis && op.record() == b));
-        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d1 && op.record() == tex_rec));
+        assert!(DEFERRED.lock().unwrap().mirrors().iter().any(|op| op.handle() == d0 && op.record() == a));
+        assert!(DEFERRED.lock().unwrap().mirrors().iter().any(|op| op.handle() == s_vis && op.record() == b));
+        assert!(DEFERRED.lock().unwrap().mirrors().iter().any(|op| op.handle() == d1 && op.record() == tex_rec));
         drop(_defer);
 
         if let Some((done_tx, holder)) = cleanup.holder.take() {
@@ -2230,7 +2290,7 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
         let _defer = TestDeferGuard::enter();
         unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, 32) };
         mirror_ranges(&[(d, 1, 32)]);
-        assert!(DEFERRED.lock().unwrap().iter().any(|op| op.handle() == d));
+        assert!(DEFERRED.lock().unwrap().mirrors().iter().any(|op| op.handle() == d));
 
         // Create placed view `old` directly in `d` while `TITLE` is still held: writes `old`'s record
         // into `d` immediately and queues the creation without waiting for `TITLE`.
@@ -2616,10 +2676,29 @@ pub fn last_frame() -> Option<(usize, usize, Vec<u8>)> {
 /// A buffer resource object `res` of `len` bytes at title address `addr`.
 /// `own`: its memory is the host's (committed, or in a heap), not title memory a pool holds.
 pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
-    with_title_kind(Metric::HoldResource, |t| match own {
-        true => t.host.register_own_buffer(res as usize, addr, len),
-        false => t.host.register_buffer(res as usize, addr, len),
-    });
+    let key = res as usize;
+    match own {
+        true => {
+            with_title_kind(Metric::HoldResource, |t| t.host.register_own_buffer(key, addr, len));
+        }
+        false => change(Metric::HoldResource, move |t| t.host.register_buffer(key, addr, len)),
+    }
+}
+
+/// The last reference to a buffer over memory the title mapped went. Its `object` goes with the
+/// change, so nothing made at its address is taken for it.
+pub(crate) fn buffer_released(res: This, object: impl Send + 'static) {
+    let key = res as usize;
+    if !queues_work() {
+        resource_released(res);
+        return;
+    }
+    unmark(key);
+    do_later(Box::new(move |t| {
+        t.host.release_resource(key);
+        t.texture_released(key);
+        drop(object);
+    }));
 }
 
 /// A pipeline object's last reference went: the host pipelines made for it are forgotten, as the
@@ -2636,10 +2715,15 @@ pub(crate) fn pipeline_released(pipeline: This) {
     });
 }
 
+/// What was noted of resource `key` for the next submission goes with it.
+fn unmark(key: usize) {
+    BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    DREW.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+}
+
 pub(crate) fn resource_released(res: This) {
     let key = res as usize;
-    BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-    DREW.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    unmark(key);
     with_title_kind(Metric::HoldResource, |t| {
         t.host.release_resource(key);
         t.texture_released(key);
@@ -2670,7 +2754,8 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
 /// next submitted.
 pub(crate) fn texture_created(res: This) {
     if let Some(info) = crate::resource::texture_info(res) {
-        with_title_kind(Metric::HoldResource, |t| t.texture_created(res as usize, info));
+        let key = res as usize;
+        change(Metric::HoldResource, move |t| t.texture_created(key, info));
     }
 }
 
@@ -2700,71 +2785,99 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
         warn_once("an unordered access clear of a slot without a view");
         return;
     };
-    with_list(this, |t, l| {
-        let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
-        let placed = regions.then(|| super::uav_clear_regions::placed_texture(&view)).flatten();
-        if let Some((address, desc)) = placed {
-            apply_realize(t, crate::descriptor::CreatedRealize::Placed(address, *desc), false);
-        }
-        // The texture the view names is realized first (the host only knows realized ones).
-        if let crate::descriptor::View::Unordered(r, ..) = &view
-            && crate::resource::is_resource(*r as This)
-            && crate::resource::texture_info(*r as This).is_some()
+    let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+    let key = match &view {
+        _ if !regions => None,
+        crate::descriptor::View::Unordered(resource, ..) => Some(*resource),
+        _ => super::uav_clear_regions::placed_texture(&view)
+            .map(|(address, desc)| super::textures::placed_key(address, desc)),
+    };
+    // The texture the view names is realized first (the host only knows realized ones).
+    let texture = match view {
+        crate::descriptor::View::Unordered(r, ..)
+            if crate::resource::is_resource(r as This) && crate::resource::texture_info(r as This).is_some() =>
         {
-            let _ = t.texture_of(*r);
+            Some(r)
         }
-        let Some((target, format, size)) = t.host.unordered_clear_target(&view) else {
-            warn_once("an unordered access clear of a view the host cannot make");
-            return;
-        };
-        if tracing_targets() {
-            static SEEN: Mutex<Vec<(String, [u32; 4], bool)>> = Mutex::new(Vec::new());
-            let what = format!("{format} {size:?}");
-            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.len() < 96 && !seen.contains(&(what.clone(), values, float)) {
-                tracing::info!(what, values = format!("{values:08x?}"), float, "unordered access clear (first with these values)");
-                seen.push((what, values, float));
-            }
-        }
-        use super::host::ClearTarget;
-        let staged = matches!(target, ClearTarget::StagedTexture(..));
-        match target {
-            ClearTarget::Texture(texture, format) | ClearTarget::StagedTexture(texture, format) => {
-                let color = if values == [0; 4] {
-                    [0.0; 4]
-                } else if float {
-                    values.map(|v| f64::from(f32::from_bits(v)))
-                } else if let Some(color) = format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
-                    color
-                } else {
-                    warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done");
-                    return;
-                };
-                if regions {
-                    match view {
-                        crate::descriptor::View::Unordered(resource, ..) => trace_bump(resource, 1),
-                        _ => {
-                            if let Some((address, desc)) = placed {
-                                trace_bump(super::textures::placed_key(address, desc), 1);
-                            }
-                        }
-                    }
-                }
-                if regions && !rects.is_empty() {
-                    l.list.clear_render_target_rects_exact(&texture, color, rects);
-                } else if staged {
-                    let whole = crate::list::Rect { left: 0, top: 0, right: i32::MAX, bottom: i32::MAX };
-                    l.list.clear_render_target_rects_exact(&texture, color, &[whole]);
-                } else {
-                    l.list.clear_render_target_exact(&texture, color);
-                }
-            }
-            ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
-                Some(byte) => l.list.fill(addr, len, byte),
-                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
-            },
+        _ => None,
+    };
+    if !this.is_null() && queues_work() {
+        let rects: Box<[_]> = rects.into();
+        record_later(this, key, move |t, list| record_unordered_clear(t, list, &view, texture, values, float, &rects));
+        return;
+    }
+    with_list(this, |t, l| {
+        if record_unordered_clear(t, &mut l.list, &view, texture, values, float, rects)
+            && let Some(key) = key
+        {
+            trace_bump(key, 1);
         }
     });
+}
+
+/// The part of [`clear_unordered`] that needs the title: the texture or memory behind `view`, and
+/// the clear of it at the end of `list`. Whether it clears a texture.
+fn record_unordered_clear(
+    t: &mut MetalTitle,
+    list: &mut super::list::NativeList<Metal>,
+    view: &crate::descriptor::View,
+    texture: Option<usize>,
+    values: [u32; 4],
+    float: bool,
+    rects: &[crate::list::Rect],
+) -> bool {
+    let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+    if let Some((address, desc)) = regions.then(|| super::uav_clear_regions::placed_texture(view)).flatten() {
+        apply_realize(t, crate::descriptor::CreatedRealize::Placed(address, *desc), false);
+    }
+    if let Some(texture) = texture {
+        let _ = t.texture_of(texture);
+    }
+    let Some((target, format, size)) = t.host.unordered_clear_target(view) else {
+        warn_once("an unordered access clear of a view the host cannot make");
+        return false;
+    };
+    if tracing_targets() {
+        static SEEN: Mutex<Vec<(String, [u32; 4], bool)>> = Mutex::new(Vec::new());
+        let what = format!("{format} {size:?}");
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 96 && !seen.contains(&(what.clone(), values, float)) {
+            tracing::info!(what, values = format!("{values:08x?}"), float, "unordered access clear (first with these values)");
+            seen.push((what, values, float));
+        }
+    }
+    use super::host::ClearTarget;
+    let staged = matches!(target, ClearTarget::StagedTexture(..));
+    match target {
+        ClearTarget::Texture(texture, format) | ClearTarget::StagedTexture(texture, format) => {
+            let color = if values == [0; 4] {
+                [0.0; 4]
+            } else if float {
+                values.map(|v| f64::from(f32::from_bits(v)))
+            } else if let Some(color) = format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                color
+            } else {
+                warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done");
+                return false;
+            };
+            if regions && !rects.is_empty() {
+                list.clear_render_target_rects_exact(&texture, color, rects);
+            } else if staged {
+                let whole = crate::list::Rect { left: 0, top: 0, right: i32::MAX, bottom: i32::MAX };
+                list.clear_render_target_rects_exact(&texture, color, &[whole]);
+            } else {
+                list.clear_render_target_exact(&texture, color);
+            }
+            true
+        }
+        ClearTarget::Buffer(addr, len) => {
+            match super::uav_clear::buffer_clear_byte(view, values, float) {
+                Some(byte) => list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            }
+            false
+        }
+    }
 }
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.
@@ -6934,24 +7047,66 @@ fn footprint_span(
 /// line).
 static COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// A texture copy was recorded: counted, logged once per kind with `BAREMETAL_TRACE_TARGETS`, and its
-/// destination texture (if any) is the GPU's from now on ([`Title::gpu_written`]).
-fn copied(t: &mut MetalTitle, what: &str, src: This, dst: Option<This>) {
+fn count_copy() {
     COPIES[0].fetch_add(1, Ordering::Relaxed);
     COPIES[1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A texture copy was recorded: counted, and logged once per kind with `BAREMETAL_TRACE_TARGETS`.
+fn copied(t: &MetalTitle, what: &str, src: This, dst: Option<usize>) {
+    count_copy();
     if let Some(d) = dst {
-        t.gpu_written(d as usize);
-        trace_bump(d as usize, 0);
+        trace_bump(d, 0);
     }
     if tracing_targets() {
         static KINDS: Mutex<Vec<(String, Option<baremetal_backend::resources::Format>, Option<baremetal_backend::resources::Format>)>> = Mutex::new(Vec::new());
-        let kind = (what.to_owned(), t.format_of(src as usize), dst.and_then(|d| t.format_of(d as usize)));
+        let kind = (what.to_owned(), t.format_of(src as usize), dst.and_then(|d| t.format_of(d)));
         let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
         if !kinds.contains(&kind) {
             tracing::info!(what, src = ?kind.1, dst = ?kind.2, "a texture copy (first of its kind)");
             kinds.push(kind);
         }
     }
+}
+
+/// Records `copy` (the title's `what`, from `src` to `dst`) into list `this`: now, or by `TITLE`'s
+/// next holder. `false` if the host cannot do it; found out later, it is counted then.
+fn record_copy(
+    this: This,
+    (what, kind): (&'static str, Metric),
+    (dst, src): (This, This),
+    copy: TextureCopy,
+    seen: impl FnOnce(&MetalTitle, Levels),
+) -> bool {
+    if !this.is_null() && queues_work() {
+        let (dst, src) = (dst as usize, src as usize);
+        record_later(this, copy.writes(), move |t, list| {
+            let done = copy.record(t, list, |_, _| ());
+            match done {
+                Copied::Refused => dropped_op(what, dst as This, src as This),
+                Copied::Skipped => {}
+                Copied::Recorded => count_copy(),
+            }
+            done == Copied::Recorded
+        });
+        return true;
+    }
+    with_list_raw_kind(kind, this, |t, l| {
+        let done = copy.record(t, &mut l.list, seen);
+        if done == Copied::Recorded {
+            copied(t, what, src, copy.writes());
+            if pass_on() {
+                let note = match copy {
+                    TextureCopy::Whole { .. } => "copy-resource",
+                    TextureCopy::ToRows { .. } => "copy-to-buffer",
+                    _ => "copy-region",
+                };
+                pass_note_op(l, note, Some(src as usize), copy.writes());
+            }
+        }
+        done != Copied::Refused
+    })
+    .unwrap_or(false)
 }
 
 /// Whether texels of `src` copy into `dst` on the host: one blit (the same format, or plain
@@ -6998,7 +7153,8 @@ pub(crate) fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u
     };
     let (a, b) = (mip_dims(&si, sm), mip_dims(&di, dm));
     let region = [0, 0, 0, a[0].min(b[0]) as u32, a[1].min(b[1]) as u32, a[2].min(b[2]) as u32];
-    copy_texture_region(this, crate::list::CopyLocation::sub(dst, dst_sub), [0; 3], crate::list::CopyLocation::sub(src, src_sub), Some(region))
+    let (to, from) = (crate::list::CopyLocation::sub(dst, dst_sub), crate::list::CopyLocation::sub(src, src_sub));
+    copy_region(this, "ResolveSubresource", to, [0; 3], from, Some(region))
 }
 
 /// `CopyResource` between two title textures. Returns `false` if the host cannot copy them.
@@ -7020,50 +7176,20 @@ pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
     } else {
         dst_info.layout.slices.max(1) as usize
     };
-    let slices = src_slices.min(dst_slices);
-    with_list_raw_kind(Metric::HoldListCopyResource, this, |t, l| {
-        if t.texture_of(src as usize).is_none() || t.texture_of(dst as usize).is_none() {
-            return false;
-        }
-        let (Some(sf), Some(df)) = (t.format_of(src as usize), t.format_of(dst as usize)) else {
-            return false;
-        };
-        if !copy_formats(sf, df) {
-            return false;
-        }
-        // Host levels first: a level a host texture was made without may give it all of them.
-        let levels: Vec<_> = (0..mips).map(|mip| (t.copy_level(src as usize, mip), t.copy_level(dst as usize, mip))).collect();
-        let (Some(src_tex), Some(dst_tex)) = (t.texture_of(src as usize), t.texture_of(dst as usize)) else {
-            return false;
-        };
-        for slice in 0..slices {
-            for (mip, &levels) in levels.iter().enumerate() {
-                let (Some(src_mip), Some(dst_mip)) = levels else {
-                    continue;
-                };
-                let s = mip_dims(&src_info, mip);
-                let d = mip_dims(&dst_info, mip);
-                let size = [s[0].min(d[0]), s[1].min(d[1]), s[2].min(d[2])];
-                l.list.copy_texture_region(
-                    &src_tex,
-                    src_mip,
-                    slice,
-                    [0, 0, 0],
-                    size,
-                    &dst_tex,
-                    dst_mip,
-                    slice,
-                    [0, 0, 0],
-                );
-            }
-        }
-        copied(t, "CopyResource", src, Some(dst));
-        if pass_on() {
-            pass_note_op(l, "copy-resource", Some(src as usize), Some(dst as usize));
-        }
-        true
-    })
-    .unwrap_or(false)
+    let sizes = (0..mips)
+        .map(|mip| {
+            let (s, d) = (mip_dims(&src_info, mip), mip_dims(&dst_info, mip));
+            [s[0].min(d[0]), s[1].min(d[1]), s[2].min(d[2])]
+        })
+        .collect();
+    let copy = TextureCopy::Whole {
+        src: src as usize,
+        dst: dst as usize,
+        sizes,
+        slices: src_slices.min(dst_slices),
+        formats: copy_formats,
+    };
+    record_copy(this, ("CopyResource", Metric::HoldListCopyResource), (dst, src), copy, |_, _| ())
 }
 
 /// `CopyTextureRegion` on macOS: texture-to-texture and placed footprint <-> texture.
@@ -7074,6 +7200,21 @@ pub(crate) fn copy_texture_region(
     src: crate::list::CopyLocation,
     source_box: Option<[u32; 6]>,
 ) -> bool {
+    copy_region(this, "CopyTextureRegion", dst, origin, src, source_box)
+}
+
+/// [`copy_texture_region`] for the title's call `what`.
+fn copy_region(
+    this: This,
+    what: &'static str,
+    dst: crate::list::CopyLocation,
+    origin: [u32; 3],
+    src: crate::list::CopyLocation,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    let record = |copy, seen: &dyn Fn(&MetalTitle, Levels)| {
+        record_copy(this, (what, Metric::HoldListCopyRegion), (dst.resource, src.resource), copy, seen)
+    };
     const SUBRESOURCE: u32 = 0;
     const FOOTPRINT: u32 = 1;
     let dst_origin = [origin[0] as usize, origin[1] as usize, origin[2] as usize];
@@ -7108,41 +7249,17 @@ pub(crate) fn copy_texture_region(
             if size.contains(&0) {
                 return true;
             }
-            let title_mips = (src_mip, dst_mip);
-            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
-                if t.texture_of(src.resource as usize).is_none() || t.texture_of(dst.resource as usize).is_none() {
-                    return false;
-                }
-                let levels = (t.copy_level(src.resource as usize, src_mip), t.copy_level(dst.resource as usize, dst_mip));
+            let copy = TextureCopy::Region {
+                src: (src.resource as usize, Start { mip: src_mip, slice: src_slice, origin: src_origin }),
+                dst: (dst.resource as usize, Start { mip: dst_mip, slice: dst_slice, origin: dst_origin }),
+                size,
+            };
+            record(copy, &|t, levels| {
                 if tracing_targets() && sf.block().0 != df.block().0 {
-                    trace_encoder_copy(t, (src.resource as usize, &src_info, sf), (dst.resource as usize, &dst_info, df), title_mips, levels);
+                    let (from, to) = ((src.resource as usize, &src_info, sf), (dst.resource as usize, &dst_info, df));
+                    trace_encoder_copy(t, from, to, (src_mip, dst_mip), levels);
                 }
-                let (Some(src_mip), Some(dst_mip)) = levels else {
-                    return true;
-                };
-                let (Some(src_tex), Some(dst_tex)) =
-                    (t.texture_of(src.resource as usize), t.texture_of(dst.resource as usize))
-                else {
-                    return false;
-                };
-                l.list.copy_texture_region(
-                    &src_tex,
-                    src_mip,
-                    src_slice,
-                    src_origin,
-                    size,
-                    &dst_tex,
-                    dst_mip,
-                    dst_slice,
-                    dst_origin,
-                );
-                copied(t, "CopyTextureRegion", src.resource, Some(dst.resource));
-                if pass_on() {
-                    pass_note_op(l, "copy-region", Some(src.resource as usize), Some(dst.resource as usize));
-                }
-                true
             })
-            .unwrap_or(false)
         }
         (SUBRESOURCE, FOOTPRINT) => {
             let Some(dst_info) = crate::resource::texture_info(dst.resource).filter(|i| rows_match(&src.footprint, i)) else {
@@ -7169,39 +7286,17 @@ pub(crate) fn copy_texture_region(
             if (0..3).any(|i| dst_origin[i].saturating_add(size[i]) > dst_dims[i]) {
                 return false;
             }
-            let Some((src_addr, len, row_pitch, slice_pitch)) =
+            let Some((address, len, row_pitch, slice_pitch)) =
                 footprint_span(src.resource, &src.footprint, src_at, size_u32)
             else {
                 return false;
             };
-            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
-                if t.texture_of(dst.resource as usize).is_none() {
-                    return false;
-                }
-                let Some(dst_mip) = t.copy_level(dst.resource as usize, dst_mip) else {
-                    return true;
-                };
-                let Some(dst_tex) = t.texture_of(dst.resource as usize) else {
-                    return false;
-                };
-                l.list.copy_buffer_to_texture(
-                    src_addr,
-                    len,
-                    row_pitch,
-                    slice_pitch,
-                    size,
-                    &dst_tex,
-                    dst_mip,
-                    dst_slice,
-                    dst_origin,
-                );
-                copied(t, "CopyTextureRegion", src.resource, Some(dst.resource));
-                if pass_on() {
-                    pass_note_op(l, "copy-region", Some(src.resource as usize), Some(dst.resource as usize));
-                }
-                true
-            })
-            .unwrap_or(false)
+            let copy = TextureCopy::FromRows {
+                src: Rows { address, len, row_pitch, slice_pitch },
+                dst: (dst.resource as usize, Start { mip: dst_mip, slice: dst_slice, origin: dst_origin }),
+                size,
+            };
+            record(copy, &|_, _| ())
         }
         (FOOTPRINT, SUBRESOURCE) => {
             let Some(src_info) = crate::resource::texture_info(src.resource).filter(|i| rows_match(&dst.footprint, i)) else {
@@ -7217,39 +7312,17 @@ pub(crate) fn copy_texture_region(
                 return true;
             }
             let size_u32 = size.map(|v| v as u32);
-            let Some((dst_addr, len, row_pitch, slice_pitch)) =
+            let Some((address, len, row_pitch, slice_pitch)) =
                 footprint_span(dst.resource, &dst.footprint, origin, size_u32)
             else {
                 return false;
             };
-            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
-                if t.texture_of(src.resource as usize).is_none() {
-                    return false;
-                }
-                let Some(src_mip) = t.copy_level(src.resource as usize, src_mip) else {
-                    return true;
-                };
-                let Some(src_tex) = t.texture_of(src.resource as usize) else {
-                    return false;
-                };
-                l.list.copy_texture_to_buffer(
-                    &src_tex,
-                    src_mip,
-                    src_slice,
-                    src_origin,
-                    size,
-                    dst_addr,
-                    len,
-                    row_pitch,
-                    slice_pitch,
-                );
-                copied(t, "CopyTextureRegion", src.resource, None);
-                if pass_on() {
-                    pass_note_op(l, "copy-to-buffer", Some(src.resource as usize), None);
-                }
-                true
-            })
-            .unwrap_or(false)
+            let copy = TextureCopy::ToRows {
+                src: (src.resource as usize, Start { mip: src_mip, slice: src_slice, origin: src_origin }),
+                dst: Rows { address, len, row_pitch, slice_pitch },
+                size,
+            };
+            record(copy, &|_, _| ())
         }
         _ => false,
     }

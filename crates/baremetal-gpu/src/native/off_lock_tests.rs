@@ -4,6 +4,7 @@
 use super::*;
 use crate::descriptor::{create_dsv, create_rtv, dsv_record, rtv_record};
 use crate::native::host::mirror_tests::Recording;
+use crate::native::later::Late;
 use crate::native::memory::PoolTable;
 use crate::native::textures::TextureInfo;
 use crate::object::This;
@@ -17,32 +18,32 @@ use std::time::{Duration, Instant};
 /// (`list_local`'s own such queue).
 static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
 
-struct Retired {
-    _targets: Option<Rc<Targets<Recording>>>,
-    _list: Option<Box<List>>,
+enum Retired {
+    Targets(#[allow(dead_code)] Rc<Targets<Recording>>),
+    List(#[allow(dead_code)] Box<List>),
+    Cmds(#[allow(dead_code)] Vec<Cmd<Recording>>),
 }
 
 // SAFETY: moved in by value, and dropped by the lock's holder alone (`drain`).
 unsafe impl Send for Retired {}
 
 fn retire(targets: Rc<Targets<Recording>>) {
-    RETIRED.lock().unwrap().push(Retired {
-        _targets: Some(targets),
-        _list: None,
-    });
+    RETIRED.lock().unwrap().push(Retired::Targets(targets));
+}
+
+pub(in crate::native) fn retire_cmds(cmds: Vec<Cmd<Recording>>) {
+    RETIRED.lock().unwrap().push(Retired::Cmds(cmds));
 }
 
 /// `Reset`: a fresh list, the old one left to the lock's next holder.
-fn reset(list: &mut List) {
-    RETIRED.lock().unwrap().push(Retired {
-        _targets: None,
-        _list: Some(Box::new(std::mem::take(list))),
-    });
+pub(in crate::native) fn reset(list: &mut List) {
+    let old = Retired::List(Box::new(std::mem::take(list)));
+    RETIRED.lock().unwrap().push(old);
 }
 
 /// By the lock's holder (`list_local::drain_retired`). A list dropped here may hold the last use of
 /// a set, which comes back as another entry: until none is left.
-fn drain() {
+pub(in crate::native) fn drain() {
     loop {
         let retired = std::mem::take(&mut *RETIRED.lock().unwrap());
         if retired.is_empty() {
@@ -53,12 +54,12 @@ fn drain() {
 }
 
 /// One test at a time: they share [`RETIRED`], whatever the number of test threads.
-fn one() -> MutexGuard<'static, ()> {
+pub(in crate::native) fn one() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-struct Rng(u64);
+pub(in crate::native) struct Rng(pub(in crate::native) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -68,23 +69,23 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(in crate::native) fn below(&mut self, n: usize) -> usize {
         (self.next() >> 20) as usize % n
     }
 
-    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+    pub(in crate::native) fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
         &of[self.below(of.len())]
     }
 }
 
 /// The title, and what its recording threads see of it without its lock.
-struct World {
-    title: Title<Recording>,
-    published: Arc<Published<Recording>>,
+pub(in crate::native) struct World {
+    pub(in crate::native) title: Title<Recording>,
+    pub(in crate::native) published: Arc<Published<Recording>>,
 }
 
 impl World {
-    fn new() -> World {
+    pub(in crate::native) fn new() -> World {
         let mut title = Title::new(Recording::default(), Arc::new(PoolTable::default()));
         let published = Arc::new(Published::default());
         title.published = Some(published.clone());
@@ -93,7 +94,7 @@ impl World {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(in crate::native) enum Kind {
     /// A colour target with 3 levels and 4 layers.
     Color,
     /// A depth target with 2 layers.
@@ -104,7 +105,7 @@ enum Kind {
 
 const KINDS: [Kind; 3] = [Kind::Color, Kind::Depth, Kind::Sampled];
 
-fn info(kind: Kind) -> TextureInfo {
+pub(in crate::native) fn info(kind: Kind) -> TextureInfo {
     // Every texture of these tests lies in it. No test submits, so nothing reads it.
     static MEMORY: OnceLock<Vec<u8>> = OnceLock::new();
     let (format, flags, layers, mips) = match kind {
@@ -139,7 +140,17 @@ fn info(kind: Kind) -> TextureInfo {
     }
 }
 
-fn view(key: usize, desc: Option<[u32; 6]>, depth: bool) -> RtvRecord {
+/// The same in another part of that memory. Sampled textures in one place share a host texture.
+pub(in crate::native) fn info_in(place: usize, kind: Kind) -> TextureInfo {
+    let info = info(kind);
+    assert!(place < 8 && info.size <= 1 << 17);
+    TextureInfo {
+        memory: info.memory.wrapping_add(place << 17),
+        ..info
+    }
+}
+
+pub(in crate::native) fn view(key: usize, desc: Option<[u32; 6]>, depth: bool) -> RtvRecord {
     let mut slot = [0u64; 14];
     let at = slot.as_mut_ptr() as u64;
     let desc = desc
@@ -155,7 +166,7 @@ fn view(key: usize, desc: Option<[u32; 6]>, depth: bool) -> RtvRecord {
 }
 
 /// Render target views of a `Kind::Color` texture: the whole, levels, layers, the sRGB partner.
-const COLOR_VIEWS: [Option<[u32; 6]>; 7] = [
+pub(in crate::native) const COLOR_VIEWS: [Option<[u32; 6]>; 7] = [
     None,
     Some([28, 4, 0, 0, 0, 0]),
     Some([28, 4, 1, 0, 0, 0]),
@@ -165,19 +176,19 @@ const COLOR_VIEWS: [Option<[u32; 6]>; 7] = [
     Some([28, 5, 0, 0, u32::MAX, 0]),
 ];
 /// Depth views of a `Kind::Depth` texture.
-const DEPTH_VIEWS: [Option<[u32; 6]>; 3] =
+pub(in crate::native) const DEPTH_VIEWS: [Option<[u32; 6]>; 3] =
     [None, Some([40, 3, 0, 0, 0, 0]), Some([40, 4, 0, 0, 1, 1])];
 
 /// The views of one `OMSetRenderTargets`.
 #[derive(Clone, Default)]
-struct Views {
+pub(in crate::native) struct Views {
     color: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
 }
 
 impl Views {
     /// Up to four of `keys` as colours and maybe one as the depth, whatever they are.
-    fn random(rng: &mut Rng, keys: &[usize]) -> Views {
+    pub(in crate::native) fn random(rng: &mut Rng, keys: &[usize]) -> Views {
         let color = (0..rng.below(5))
             .map(|_| Some(view(*rng.pick(keys), *rng.pick(&COLOR_VIEWS), false)))
             .collect();
@@ -186,7 +197,16 @@ impl Views {
         Views { color, depth }
     }
 
-    fn words(&self) -> Option<Vec<ViewWords>> {
+    /// The whole of each of `keys` as a colour.
+    pub(in crate::native) fn color(keys: &[usize]) -> Views {
+        let color = keys.iter().map(|&key| Some(view(key, None, false)));
+        Views {
+            color: color.collect(),
+            depth: None,
+        }
+    }
+
+    pub(in crate::native) fn words(&self) -> Option<Vec<ViewWords>> {
         view_words(&self.color, self.depth.as_ref())
     }
 
@@ -200,21 +220,22 @@ impl Views {
     }
 }
 
-/// A list as `glue` and `list_local` keep one: what the lock recorded, and the clears and draws
-/// recorded without it, each with the number of locked commands before it.
+/// A list as `glue` and `list_local` keep one: what the lock recorded, and what was recorded
+/// without it, each entry with the number of locked commands before it.
 #[derive(Default)]
-struct List {
-    title: TitleList<Recording>,
+pub(in crate::native) struct List {
+    pub(in crate::native) title: TitleList<Recording>,
     local: Vec<(usize, Local)>,
 }
 
 enum Local {
     Clear { set: u32, to: ClearTo },
     Draw { set: u32, vertices: u32 },
+    Late(Arc<Late<Recording>>),
 }
 
 /// The value of one clear, by number.
-fn clear_to(depth: bool, n: u32) -> ClearTo {
+pub(in crate::native) fn clear_to(depth: bool, n: u32) -> ClearTo {
     let rects = [ClearRect {
         left: 0,
         top: 0,
@@ -232,7 +253,11 @@ fn clear_to(depth: bool, n: u32) -> ClearTo {
 
 impl List {
     /// `glue::targets` off the lock (`list_local::try_targets`).
-    fn try_bind(&mut self, published: &Published<Recording>, views: &Views) -> bool {
+    pub(in crate::native) fn try_bind(
+        &mut self,
+        published: &Published<Recording>,
+        views: &Views,
+    ) -> bool {
         let Some(words) = views.words() else {
             return false;
         };
@@ -245,12 +270,12 @@ impl List {
     }
 
     /// `glue::targets` under the lock.
-    fn bind(&mut self, t: &mut Title<Recording>, views: &Views) -> bool {
+    pub(in crate::native) fn bind(&mut self, t: &mut Title<Recording>, views: &Views) -> bool {
         bind_under_lock(t, &mut self.title, &views.color, views.depth, Some(retire))
     }
 
     /// `glue::clear_rtv` and `clear_dsv` off the lock (`list_local::try_clear`).
-    fn try_clear(
+    pub(in crate::native) fn try_clear(
         &mut self,
         published: &Published<Recording>,
         view: &RtvRecord,
@@ -266,7 +291,12 @@ impl List {
     }
 
     /// The same under the lock.
-    fn clear(&mut self, t: &mut Title<Recording>, view: &RtvRecord, to: ClearTo) -> bool {
+    pub(in crate::native) fn clear(
+        &mut self,
+        t: &mut Title<Recording>,
+        view: &RtvRecord,
+        to: ClearTo,
+    ) -> bool {
         let list = &mut self.title.list;
         match to {
             ClearTo::Color(color, rects) => {
@@ -281,8 +311,14 @@ impl List {
         .is_some()
     }
 
+    /// `list_local::push_late`.
+    pub(in crate::native) fn push_late(&mut self, late: Arc<Late<Recording>>) {
+        self.local
+            .push((self.title.list.cmds_len(), Local::Late(late)));
+    }
+
     /// A draw recorded off the lock (`list_local::try_draw_instanced`).
-    fn draw(&mut self, vertices: u32) {
+    pub(in crate::native) fn draw(&mut self, vertices: u32) {
         let set = self.title.sets.current();
         let at = self.title.list.cmds_len();
         self.local.push((at, Local::Draw { set, vertices }));
@@ -290,7 +326,7 @@ impl List {
 
     /// The same by a call that holds the lock with the list's own state in place
     /// (`glue::with_list`).
-    fn draw_under_lock(&mut self, t: &Title<Recording>, vertices: u32) {
+    pub(in crate::native) fn draw_under_lock(&mut self, t: &Title<Recording>, vertices: u32) {
         self.materialize(t);
         self.title.list.set_graphics_pipeline(
             &Rc::new(()),
@@ -304,30 +340,38 @@ impl List {
     fn materialize(&mut self, t: &Title<Recording>) {
         self.title.sets.catch_up(t, &mut self.title.list);
         let sets = &self.title.sets;
-        let insert = std::mem::take(&mut self.local)
-            .into_iter()
-            .filter_map(|(at, cmd)| {
-                let cmd = match cmd {
-                    Local::Clear { set, to } => to.cmd(sets.get(t, set)?)?,
-                    Local::Draw { set, vertices } => {
-                        let mut list = NativeList::default();
-                        list.set_targets(sets.get(t, set).cloned());
-                        list.set_graphics_pipeline(
-                            &Rc::new(()),
-                            baremetal_backend::resources::Topology::Triangles,
-                        );
-                        list.draw_instanced(vertices, 1, 0, 0).unwrap();
-                        list.cmds.pop()?
-                    }
-                };
-                Some((at, cmd))
-            });
-        let insert = insert.collect();
+        let mut insert = Vec::new();
+        for (at, cmd) in std::mem::take(&mut self.local) {
+            match cmd {
+                Local::Clear { set, to } => {
+                    insert.extend(
+                        sets.get(t, set)
+                            .and_then(|set| to.cmd(set))
+                            .map(|c| (at, c)),
+                    );
+                }
+                Local::Draw { set, vertices } => {
+                    let mut list = NativeList::default();
+                    list.set_targets(sets.get(t, set).cloned());
+                    list.set_graphics_pipeline(
+                        &Rc::new(()),
+                        baremetal_backend::resources::Topology::Triangles,
+                    );
+                    list.draw_instanced(vertices, 1, 0, 0).unwrap();
+                    insert.extend(list.cmds.pop().map(|c| (at, c)));
+                }
+                Local::Late(late) => insert.extend(late.cmds(t).iter().map(|c| (at, c.clone()))),
+            }
+        }
         self.title.list.merge_cmds(insert);
     }
 
     /// The commands recorded so far, `name` naming the textures.
-    fn commands(&mut self, t: &Title<Recording>, name: impl Fn(&Rc<usize>) -> usize) -> Vec<Seen> {
+    pub(in crate::native) fn commands(
+        &mut self,
+        t: &Title<Recording>,
+        name: impl Fn(&Rc<usize>) -> usize,
+    ) -> Vec<Seen> {
         self.materialize(t);
         self.title.sets.follow(t, &self.title.list, retire);
         let seen = self.title.list.cmds.iter().map(|cmd| match cmd {
@@ -355,14 +399,67 @@ impl List {
                     _ => unreachable!(),
                 },
             },
+            Cmd::CopyTexture {
+                src,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            } => Seen::Copy {
+                src: Ok((name(src), *src_mip, *src_slice, *src_origin)),
+                dst: Ok((name(dst), *dst_mip, *dst_slice, *dst_origin)),
+                size: *size,
+            },
+            Cmd::CopyBufferToTexture {
+                src,
+                len,
+                row_pitch,
+                slice_pitch,
+                size,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            } => Seen::Copy {
+                src: Err((*src, *len, *row_pitch, *slice_pitch)),
+                dst: Ok((name(dst), *dst_mip, *dst_slice, *dst_origin)),
+                size: *size,
+            },
+            Cmd::CopyTextureToBuffer {
+                src,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst,
+                len,
+                row_pitch,
+                slice_pitch,
+            } => Seen::Copy {
+                src: Ok((name(src), *src_mip, *src_slice, *src_origin)),
+                dst: Err((*dst, *len, *row_pitch, *slice_pitch)),
+                size: *size,
+            },
             _ => unreachable!("not recorded by these tests"),
         });
         seen.collect()
     }
 }
 
+/// One end of a copy: a texture, its level, slice and first texel, or rows in memory.
+type End = Result<(usize, usize, usize, [usize; 3]), (u64, usize, usize, usize)>;
+
 #[derive(Debug, PartialEq)]
-enum Seen {
+pub(in crate::native) enum Seen {
+    Copy {
+        src: End,
+        dst: End,
+        size: [usize; 3],
+    },
     Clear {
         texture: Option<usize>,
         color: Option<[u64; 4]>,
@@ -376,7 +473,7 @@ enum Seen {
     },
 }
 
-fn keys(n: usize) -> Vec<usize> {
+pub(in crate::native) fn keys(n: usize) -> Vec<usize> {
     (0..n).map(|i| 0x7a00_0000 + i * 0x100).collect()
 }
 
@@ -563,7 +660,7 @@ fn a_list_recorded_off_the_lock_is_the_one_the_lock_records() {
 }
 
 /// The title behind its lock, as `glue` keeps it.
-struct Shared(World);
+pub(in crate::native) struct Shared(pub(in crate::native) World);
 
 // SAFETY: every use of the title's counts is under the mutex around it, or by moving a value
 // into `RETIRED`: that is what these tests check.
@@ -764,7 +861,7 @@ fn lists_keep_order_and_textures_while_others_release_and_reset() {
     );
 }
 
-struct SendWeak(Weak<usize>);
+pub(in crate::native) struct SendWeak(pub(in crate::native) Weak<usize>);
 
 // SAFETY: made and dropped by the lock's holder, or when one thread is left.
 unsafe impl Send for SendWeak {}

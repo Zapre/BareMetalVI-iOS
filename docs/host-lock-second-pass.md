@@ -230,3 +230,16 @@ With the word `targets`, `OMSetRenderTargets`, `ClearRenderTargetView` and `Clea
 - Off with `BAREMETAL_DSV_SUBRESOURCES=0`, `BAREMETAL_RTV_VIEWS=0` or `BAREMETAL_DEBUG_NO_DEPTH_ATTACH=1`, and while the pass trace's window is open.
 
 Tests (`native/off_lock_tests.rs`, any host): a published set is the one the lock would give after random releases, address reuse and remade levels; a list recorded off the lock has the commands and state of one recorded under it; five recorders and a releasing thread keep each list's order and textures, and every count ends at zero. Off by default until it is measured on a phone.
+
+### Calls left to the lock's next holder (`BAREMETAL_LIST_BINDS_LOCAL=queue`)
+
+With the word `queue` (`targets,queue` for both), calls that change the title's state, or need a host texture that only the holder of `TITLE` can make, leave that work to the next holder instead of waiting (`native/later.rs`). On the same iPhone trace the title's render thread waited 13 ms at a time in copies and in the creation of buffers, and the thread that submits in the marking of drawn textures.
+
+- **What waits there:** `CopyResource`, `CopyTextureRegion` and `ResolveSubresource` (`native/copies.rs`), unordered access clears, the creation of a texture or buffer over memory the title mapped, the release of such a buffer, and the marks of a submission (`apply_drew`).
+- **Order (`later::Later`):** the work goes into the queue that holds the deferred descriptor mirrors, each piece in its place between them, and `TITLE`'s next holder does all of it before anything else. Nothing reads the title's state without the lock, so nothing sees it as it was before a call that has returned. The timer thread takes what nobody else does, 30 times a second.
+- **Place in the list (`later::Late`):** a copy or clear puts a placeholder at the list's end, which the lock's holder fills in. The list is submitted under the lock too, after the call.
+- **Lifetimes:** a queued release owns its resource object (`object::LastRef`): its address names nothing else until the release is done. Commands that no list holds any more go to `RETIRED`, as other off-lock state does.
+- **Still under the lock at the call:** the release of a texture (`Title::follow_memory` reads title memory as it is then), resources in host memory, `Map` and `Unmap` of a texture, pipelines, heaps and fences.
+- A copy the host refuses is counted (`dropped_op`) when it is found out, not at the call. Off while the pass trace's window is open and with `BAREMETAL_TRACE_TARGETS`, which read the title at the call.
+
+Tests (`native/later_tests.rs`, any host): twin titles told the same, one of them through the queue with its lock taken at random moments, have the same textures, marks, published sets and commands; four recorders, a thread that makes and releases resources at the same addresses and one that submits keep each list's order and textures, and everything is freed once. Off by default until it is measured on a phone.

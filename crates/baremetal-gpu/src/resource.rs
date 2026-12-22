@@ -1587,13 +1587,19 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed_with::<Resource>(this, |_resource| {
+    object::release_boxed_into(this, |resource: object::LastRef<Resource>| {
         #[cfg(target_vendor = "apple")]
-        _resource.track_guest_buffer(false);
+        resource.track_guest_buffer(false);
         unregister_live_resource(this as usize);
         RESOURCE_OBJECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         #[cfg(target_vendor = "apple")]
+        if resource.desc.dimension == BUFFER && matches!(resource.backing, Backing::Address(_)) {
+            crate::native::glue::buffer_released(this, resource);
+            return;
+        }
+        #[cfg(target_vendor = "apple")]
         crate::native::glue::resource_released(this);
+        drop(resource);
     })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null

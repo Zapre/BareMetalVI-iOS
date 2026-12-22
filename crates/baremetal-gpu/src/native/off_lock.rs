@@ -401,4 +401,4 @@ impl ClearTo {
 
 #[cfg(test)]
 #[path = "off_lock_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -238,6 +238,9 @@ pub struct TextureInfo {
     pub size: usize,
 }
 
+// SAFETY: `memory` is an address of title memory, which any thread may name; reads check it.
+unsafe impl Send for TextureInfo {}
+
 impl TextureInfo {
     /// The pool and offset when one pool range covers the entire texture.
     fn pool_origin(&self, pools: &PoolTable) -> Option<(usize, u64)> {
@@ -3027,6 +3030,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         {
             self.follow_memory(placed);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn written_by_gpu(&self, key: usize) -> bool {
+        self.textures.get(&self.owner_of(key)).is_some_and(|t| t.gpu_written)
     }
 
     #[cfg(test)]
