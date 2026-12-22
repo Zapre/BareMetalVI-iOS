@@ -20,8 +20,8 @@
 use std::fs::File;
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 #[path = "../../../crates/baremetal-hle/src/modules"]
 mod modules {
@@ -55,11 +55,16 @@ struct Counts {
 
 fn parse(line: &str) -> Result<Command, String> {
     let words: Vec<&str> = line.split_ascii_whitespace().collect();
-    let numbers: Vec<u64> = words[1..].iter().map(|w| w.parse().map_err(|_| format!("not a number in `{line}`"))).collect::<Result<_, _>>()?;
+    let numbers: Vec<u64> = words[1..]
+        .iter()
+        .map(|w| w.parse().map_err(|_| format!("not a number in `{line}`")))
+        .collect::<Result<_, _>>()?;
     let small = |n: u64| u32::try_from(n).map_err(|_| format!("too long in `{line}`"));
     match (words[0], numbers.as_slice()) {
         ("absent", &[at, n, first]) => Ok(Command::Absent(at, small(n)?, first)),
-        ("noflate", &[at, n, room, first]) => Ok(Command::NoFlate(at, small(n)?, small(room)?, first)),
+        ("noflate", &[at, n, room, first]) => {
+            Ok(Command::NoFlate(at, small(n)?, small(room)?, first))
+        }
         ("plain", &[at, n]) => Ok(Command::Plain(at, small(n)?)),
         ("zlib", &[at, n, room]) => Ok(Command::Zlib(at, small(n)?, small(room)?)),
         ("span", &[from, to]) if from < to => Ok(Command::Span(from, to)),
@@ -70,14 +75,17 @@ fn parse(line: &str) -> Result<Command, String> {
 /// The original's bytes at `at`; a range outside the file is an error, never a short read.
 fn original(file: &mut File, at: u64, n: usize) -> Result<Vec<u8>, String> {
     let mut data = vec![0; n];
-    file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut data)).map_err(|e| format!("the original at {at}: {e}"))?;
+    file.seek(SeekFrom::Start(at))
+        .and_then(|_| file.read_exact(&mut data))
+        .map_err(|e| format!("the original at {at}: {e}"))?;
     Ok(data)
 }
 
 /// The decoder DirectStorage requests go through on the phone (`dstorage.rs`, `inflate`).
 fn inflate(source: &[u8], room: usize) -> Result<Vec<u8>, String> {
     let mut out = vec![0; room];
-    let (done, status) = zlib_rs::decompress_slice(&mut out, source, zlib_rs::InflateConfig::default());
+    let (done, status) =
+        zlib_rs::decompress_slice(&mut out, source, zlib_rs::InflateConfig::default());
     if status != zlib_rs::ReturnCode::Ok {
         return Err(format!("zlib: {status:?}"));
     }
@@ -92,13 +100,21 @@ fn lacks(pack: &Pack<File>, first: u64, error: &Error) -> bool {
     match *error {
         Error::Absent { offset } => offset == first,
         Error::NeedsDeflater { offset } | Error::NoOriginal { offset } => {
-            offset <= first && pack.entry_at(offset).is_some_and(|(_, e)| first < e.orig + u64::from(e.osz))
+            offset <= first
+                && pack
+                    .entry_at(offset)
+                    .is_some_and(|(_, e)| first < e.orig + u64::from(e.osz))
         }
         _ => false,
     }
 }
 
-fn run(pack: &Pack<File>, file: &mut File, command: Command, counts: &Counts) -> Result<(), String> {
+fn run(
+    pack: &Pack<File>,
+    file: &mut File,
+    command: Command,
+    counts: &Counts,
+) -> Result<(), String> {
     match command {
         Command::Absent(at, n, first) => {
             match pack.read_plain(at, &mut vec![0; n as usize]) {
@@ -119,21 +135,32 @@ fn run(pack: &Pack<File>, file: &mut File, command: Command, counts: &Counts) ->
             let mut have = vec![0; n as usize];
             match pack.read_plain(at, &mut have) {
                 Ok(true) if have == want => {}
-                Ok(exact) => return Err(format!("other bytes than the original's (exact: {exact})")),
+                Ok(exact) => {
+                    return Err(format!("other bytes than the original's (exact: {exact})"));
+                }
                 Err(e) => return Err(e.to_string()),
             }
             counts.plain.fetch_add(1, Relaxed);
             counts.bytes.fetch_add(u64::from(n), Relaxed);
         }
         Command::Zlib(at, n, room) => {
-            let want = inflate(&original(file, at, n as usize)?, room as usize).map_err(|e| format!("the original's stream: {e}"))?;
+            let want = inflate(&original(file, at, n as usize)?, room as usize)
+                .map_err(|e| format!("the original's stream: {e}"))?;
             let mut have = vec![0; room as usize];
-            let got = pack.zlib_request(at, n, &mut have).map_err(|e| e.to_string())?;
+            let got = pack
+                .zlib_request(at, n, &mut have)
+                .map_err(|e| e.to_string())?;
             if have[..got] != want[..] {
-                return Err(format!("the request decodes to {got} other bytes, wanted {}", want.len()));
+                return Err(format!(
+                    "the request decodes to {got} other bytes, wanted {}",
+                    want.len()
+                ));
             }
             // A stream the pack keeps decoded has no original bytes to read: only the request answers.
-            if pack.entry_at(at).is_none_or(|(_, e)| matches!(e.codec, gpk::RAW | gpk::CHUNKED | gpk::ABSENT)) {
+            if pack
+                .entry_at(at)
+                .is_none_or(|(_, e)| matches!(e.codec, gpk::RAW | gpk::CHUNKED | gpk::ABSENT))
+            {
                 let mut source = vec![0; n as usize];
                 match pack.read_plain(at, &mut source) {
                     Ok(true) if inflate(&source, room as usize)? == want => {}
@@ -151,7 +178,11 @@ fn run(pack: &Pack<File>, file: &mut File, command: Command, counts: &Counts) ->
                 let want = original(file, at, n)?;
                 match pack.read_plain(at, &mut have[..n]) {
                     Ok(true) if have[..n] == want[..] => {}
-                    Ok(exact) => return Err(format!("other bytes than the original's in the window at {at} (exact: {exact})")),
+                    Ok(exact) => {
+                        return Err(format!(
+                            "other bytes than the original's in the window at {at} (exact: {exact})"
+                        ));
+                    }
                     Err(e) => return Err(format!("the window at {at}: {e}")),
                 }
                 at += n as u64;
@@ -166,20 +197,36 @@ fn run(pack: &Pack<File>, file: &mut File, command: Command, counts: &Counts) ->
 fn check() -> Result<String, String> {
     let mut args = std::env::args_os().skip(1).map(PathBuf::from);
     let mut next = |what: &str| args.next().ok_or_else(|| format!("missing: {what}"));
-    let (base, more, source) = (next("the pack")?, next("the overlay")?, next("the original")?);
+    let (base, more, source) = (
+        next("the pack")?,
+        next("the overlay")?,
+        next("the original")?,
+    );
     let threads = match args.next() {
-        Some(n) => n.to_string_lossy().parse::<usize>().ok().filter(|n| (1..=16).contains(n)).ok_or("threads: 1 to 16")?,
+        Some(n) => n
+            .to_string_lossy()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=16).contains(n))
+            .ok_or("threads: 1 to 16")?,
         None => 1,
     };
-    let commands = std::io::stdin().lock().lines().map(|l| l.map_err(|e| e.to_string()))
+    let commands = std::io::stdin()
+        .lock()
+        .lines()
+        .map(|l| l.map_err(|e| e.to_string()))
         .filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
-        .map(|l| l.and_then(|l| parse(&l))).collect::<Result<Vec<_>, _>>()?;
+        .map(|l| l.and_then(|l| parse(&l)))
+        .collect::<Result<Vec<_>, _>>()?;
     gpk::use_local_overlays_only();
     let open = |p: &PathBuf| File::open(p).map_err(|e| format!("{}: {e}", p.display()));
     let pack = Pack::open(open(&base)?).map_err(|e| e.to_string())?;
     let size = open(&source)?.metadata().map_err(|e| e.to_string())?.len();
     if pack.original_size() != size {
-        return Err(format!("the pack stands for {} bytes, the original has {size}", pack.original_size()));
+        return Err(format!(
+            "the pack stands for {} bytes, the original has {size}",
+            pack.original_size()
+        ));
     }
     let pack = pack.keep_misses("check", more);
     let counts = Counts::default();
@@ -200,7 +247,10 @@ fn check() -> Result<String, String> {
                         return;
                     }
                     if let Err(why) = run(&pack, &mut file, commands[k], &counts) {
-                        failed.lock().unwrap().get_or_insert(format!("{:?}: {why}", commands[k]));
+                        failed
+                            .lock()
+                            .unwrap()
+                            .get_or_insert(format!("{:?}: {why}", commands[k]));
                     }
                 }
             });
@@ -209,9 +259,19 @@ fn check() -> Result<String, String> {
     if let Some(why) = failed.into_inner().unwrap() {
         return Err(why);
     }
-    let [absent, plain, zlib, windows, bytes, decoded] =
-        [&counts.absent, &counts.plain, &counts.zlib, &counts.windows, &counts.bytes, &counts.decoded].map(|n| n.load(Relaxed));
-    Ok(format!("ok commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded}", commands.len()))
+    let [absent, plain, zlib, windows, bytes, decoded] = [
+        &counts.absent,
+        &counts.plain,
+        &counts.zlib,
+        &counts.windows,
+        &counts.bytes,
+        &counts.decoded,
+    ]
+    .map(|n| n.load(Relaxed));
+    Ok(format!(
+        "ok commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded}",
+        commands.len()
+    ))
 }
 
 fn main() {
@@ -235,9 +295,18 @@ mod check_tests {
 
     #[test]
     fn commands_are_read_whole_or_not_at_all() {
-        assert!(matches!(parse("absent 10 20 15"), Ok(Command::Absent(10, 20, 15))));
+        assert!(matches!(
+            parse("absent 10 20 15"),
+            Ok(Command::Absent(10, 20, 15))
+        ));
         assert!(matches!(parse("zlib 1 2 3"), Ok(Command::Zlib(1, 2, 3))));
-        for line in ["absent 10 20", "plain 1 x", "span 9 9", "plain 1 4294967296", "other 1 2"] {
+        for line in [
+            "absent 10 20",
+            "plain 1 x",
+            "span 9 9",
+            "plain 1 4294967296",
+            "other 1 2",
+        ] {
             assert!(parse(line).is_err(), "{line}");
         }
     }
