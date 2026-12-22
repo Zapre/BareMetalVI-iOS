@@ -16,6 +16,9 @@ pub(super) struct Directory {
     pack: OnceLock<Option<Box<Pack<File>>>>,
 }
 
+/// A view's pack, the stream's row in it, and the checksum of what it decodes to.
+type Place<'a> = (&'a Pack<File>, Entry, u32);
+
 impl Directory {
     fn open<S: Source>(primary: &Pack<S>, more: &More) -> Result<Option<Self>, Error> {
         let file = match File::open(more.path.with_extension("views.done")) {
@@ -55,11 +58,12 @@ impl Directory {
         }))
     }
 
-    fn checksum(&self, offset: u64, source: u32, capacity: usize) -> Option<u32> {
+    /// The checksum of the decoded stream; of any size if no `capacity` is asked for.
+    fn checksum(&self, offset: u64, source: u32, capacity: Option<usize>) -> Option<u32> {
         let (rows, _) = self.data[HEADER..].as_chunks::<ROW>();
         let i = rows.binary_search_by_key(&offset, |r| u64_at(r, 0)).ok()?;
         let r = &rows[i];
-        (u32_at(r, 8) == source && u32_at(r, 12) as usize == capacity).then(|| u32_at(r, 16))
+        (u32_at(r, 8) == source && capacity.is_none_or(|n| u32_at(r, 12) as usize == n)).then(|| u32_at(r, 16))
     }
 
     fn open_pack<S: Source>(&self, primary: &Pack<S>, more: &More) -> Result<Pack<File>, Error> {
@@ -127,6 +131,31 @@ impl<S: Source> Pack<S> {
         source: u32,
         capacity: usize,
     ) -> Result<Option<Decoded>, Error> {
+        let Some((pack, e, check)) = self.view_place(row, offset, source, Some(capacity))? else {
+            return Ok(None);
+        };
+        let Some(bytes) = pack.decode_entry(e)? else {
+            return Ok(None);
+        };
+        if bytes.len() != capacity || crc32(&bytes) != check {
+            return bad("local view decoded checksum mismatch");
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Whether a view answers a zlib request for just this stream of the absent `row`.
+    pub(super) fn has_view(&self, row: Entry, offset: u64, source: u32) -> bool {
+        matches!(self.view_place(row, offset, source, None), Ok(Some(_)))
+    }
+
+    /// The view of a stream, not decoded yet, with the checksum of what it decodes to.
+    fn view_place(
+        &self,
+        row: Entry,
+        offset: u64,
+        source: u32,
+        capacity: Option<usize>,
+    ) -> Result<Option<Place<'_>>, Error> {
         let Some(m) = self.more.as_ref().filter(|m| m.local_only) else {
             return Ok(None);
         };
@@ -166,7 +195,7 @@ impl<S: Source> Pack<S> {
         let Some((_, e)) = pack.find(offset)? else {
             return Ok(None);
         };
-        if e.flags != 0 || e.osz != source || e.dsz as usize != capacity {
+        if e.flags != 0 || e.osz != source || capacity.is_some_and(|n| e.dsz as usize != n) {
             return Ok(None);
         }
         let (at, len) = match e.codec {
@@ -188,12 +217,6 @@ impl<S: Source> Pack<S> {
         {
             return bad("invalid local view extent");
         }
-        let Some(bytes) = pack.decode_entry(e)? else {
-            return Ok(None);
-        };
-        if bytes.len() != capacity || crc32(&bytes) != check {
-            return bad("local view decoded checksum mismatch");
-        }
-        Ok(Some(bytes))
+        Ok(Some((pack, e, check)))
     }
 }
