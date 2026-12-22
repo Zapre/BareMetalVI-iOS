@@ -6,7 +6,7 @@ use std::time::Duration;
 
 /// A clip as the title's movies are laid out, with frames of noise: the format around them counts here, not the
 /// pictures. Key frames are `every` frames apart; `sizes` gives each frame's size.
-fn clip_of(sizes: &[u32], every: usize, tracks: u32, flags: u32, seed: u64) -> Vec<u8> {
+pub(super) fn clip_of(sizes: &[u32], every: usize, tracks: u32, flags: u32, seed: u64) -> Vec<u8> {
     let n = sizes.len() as u32;
     let table = 48 + 12 * tracks as usize;
     let first = table + 4 * (sizes.len() + 1);
@@ -44,7 +44,7 @@ fn clip_of(sizes: &[u32], every: usize, tracks: u32, flags: u32, seed: u64) -> V
 
 /// An archive with the clips one behind the other on pages of their own, behind a page that is no clip. Returns
 /// where each clip starts.
-fn archive_of(clips: &[Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
+pub(super) fn archive_of(clips: &[Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
     let (mut image, mut at) = (vec![0x11; PAGE], Vec::new());
     for clip in clips {
         at.push(image.len() as u64);
@@ -57,7 +57,7 @@ fn archive_of(clips: &[Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
 /// What the movie library reads of the clip at `at`, as it was traced on a PC: 44 bytes, 4 more, the table, the rest
 /// of the first 128 KiB, then blocks of 128 KiB, and nothing behind the size the clip gives. `None`: it does not
 /// take the bytes for a clip.
-fn load<S: Source>(title: &mut Title<'_, S>, at: u64) -> Result<Option<Vec<u8>>, Stuck> {
+pub(super) fn load<S: Source>(title: &mut Title<'_, S>, at: u64) -> Result<Option<Vec<u8>>, Stuck> {
     let mut clip = vec![0; 48];
     title.for_library(at, &mut clip[..44])?;
     title.for_library(at + 44, &mut clip[44..])?;
@@ -79,7 +79,7 @@ fn load<S: Source>(title: &mut Title<'_, S>, at: u64) -> Result<Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Frame {
+pub(super) enum Frame {
     /// The clip's own, byte for byte.
     Own,
     /// One dark picture, a key frame, no sound.
@@ -94,7 +94,7 @@ use Frame::{Again, Dark, Nothing, Own};
 /// Takes a served clip apart as the library does, and checks all it relies on: the numbers of the header, the
 /// places in the table, frames that are the clip's own (`clip`, as it was made) or well-formed dark ones, and that
 /// no frame is shown that builds on one that is not there.
-fn frames_of(served: &[u8], clip: &[u8]) -> Vec<Frame> {
+pub(super) fn frames_of(served: &[u8], clip: &[u8]) -> Vec<Frame> {
     let word = |b: &[u8], k: usize| u32_at(b, 4 * k);
     let (n, tracks) = (word(served, 2) as usize, word(served, 10) as usize);
     let size = (word(served, 5) as usize, word(served, 6) as usize);
@@ -119,7 +119,7 @@ fn frames_of(served: &[u8], clip: &[u8]) -> Vec<Frame> {
     );
     assert!(place(0) & 1 != 0, "starts with a key frame");
     let (own_n, own_table) = (word(clip, 2) as usize, 48 + 12 * word(clip, 10) as usize);
-    let shift = (own_table + 4 * (own_n + 1)) as u32 - first as u32;
+    let shift = ((own_table + 4 * (own_n + 1)) as u32).wrapping_sub(first as u32);
     // the place of a frame of the clip as it was made; the last one is its end
     let own = |k: usize| u32_at(clip, own_table + 4 * k).wrapping_sub(shift);
     let mut kinds: Vec<Frame> = Vec::new();
@@ -830,7 +830,11 @@ fn real_movies_load_without_a_refused_read() {
     for (i, line) in std::fs::read_to_string(list).unwrap().lines().enumerate() {
         let (at, size) = line.split_once(' ').unwrap();
         let (at, size): (u64, u64) = (at.parse().unwrap(), size.parse().unwrap());
-        let (started, before) = (std::time::Instant::now(), miss_use().movies);
+        let (started, before, refused) = (
+            std::time::Instant::now(),
+            miss_use().movies,
+            miss_use().refused,
+        );
         let mut title = Title::of(&pack);
         assert!(title.for_library(at, &mut [0; PAGE]).is_ok(), "{at}");
         let (opened, holes) = (started.elapsed(), miss_use().movies != before);
@@ -840,9 +844,10 @@ fn real_movies_load_without_a_refused_read() {
         };
         assert_eq!(title.clock, Duration::ZERO, "a read of {at} was refused");
         println!(
-            "movie {i} at {at} of {size}: served {} frames {} holes {holes} opened in {} us, loaded in {} ms",
+            "movie {i} at {at} of {size}: served {} frames {} holes {holes} (lines {}) opened in {} us, loaded in {} ms",
             served.len(),
             u32_at(&served, 8),
+            miss_use().refused - refused,
             opened.as_micros(),
             started.elapsed().as_millis()
         );
