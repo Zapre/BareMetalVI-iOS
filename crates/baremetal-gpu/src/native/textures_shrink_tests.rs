@@ -4,6 +4,23 @@ use super::*;
 use crate::native::host::mirror_tests::Recording;
 use baremetal_formats::texture::{Desc, Swizzle};
 
+// On the iPhone profile this fixture starts at 512. A budget eviction
+// still reduces it to 256 and a restoration returns to the starting size.
+fn initial_1024() -> usize {
+    usize::from(drop_top_mip_levels() != 0)
+}
+
+fn rgba_bytes_1024(skip: usize) -> u64 {
+    (skip..=10).map(|mip| 4 * (1024u64 >> mip).pow(2)).sum()
+}
+
+fn check_1024(t: &Title<Recording>, skip: usize) {
+    assert_eq!(t.textures[&1].dropped, skip);
+    assert_eq!(t.host.dropped_count(1), skip);
+    assert_eq!(t.textures[&1].host_bytes, rgba_bytes_1024(skip));
+}
+
+
 /// A Title with texture 1 of `side` texels a side and `mips` levels (RGBA8, in a vector of its own,
 /// outside any pool), made, shown by entry 0 of a heap, the GPU work that named it retired.
 fn shown_texture(side: u32, mips: u32) -> (Title<Recording>, Vec<u8>) {
@@ -52,7 +69,7 @@ fn shown_texture(side: u32, mips: u32) -> (Title<Recording>, Vec<u8>) {
 fn over_budget_a_shown_texture_becomes_its_mip_tail_not_a_cleared_entry() {
     let (mut t, _mem) = shown_texture(1024, 11);
     let whole = t.textures[&1].host_bytes;
-    assert_eq!(t.textures[&1].dropped, 0);
+    check_1024(&t, initial_1024());
     t.set_texture_budget(1);
     t.budget.serial = 200;
     t.budget.next_check = 0;
@@ -61,7 +78,7 @@ fn over_budget_a_shown_texture_becomes_its_mip_tail_not_a_cleared_entry() {
     assert!(!t.host.is_evicted(1), "not given up");
     assert!(t.shrunk.contains(&1));
     assert_eq!(t.textures[&1].dropped, 2, "1024 texels a side down to 256");
-    assert!(t.textures[&1].host_bytes * 15 < whole, "about a sixteenth of the memory");
+    check_1024(&t, 2);
     assert_eq!(t.budget.live, t.textures[&1].host_bytes, "the budget counts the tail");
     let registered = t.host.texture_at(1).expect("still a texture for its views");
     assert!(std::rc::Rc::ptr_eq(&registered, &t.textures[&1].texture), "the tail is what views of it get");
@@ -73,7 +90,7 @@ fn over_budget_a_shown_texture_becomes_its_mip_tail_not_a_cleared_entry() {
     let named: FastSet<usize> = [1].into_iter().collect();
     t.realize_names(&named);
     assert!(!t.shrunk.contains(&1));
-    assert_eq!(t.textures[&1].dropped, 0, "every level again");
+    check_1024(&t, initial_1024());
     assert_eq!(t.textures[&1].host_bytes, whole);
     assert!(t.unloaded.contains(&1));
 }
@@ -164,7 +181,7 @@ fn shrunk_textures_come_back_whole_when_the_budget_has_room() {
     t.budget.serial = RECHECK * 10 - 1;
     t.keep_to_budget();
     assert!(!t.shrunk.contains(&1), "room: whole again");
-    assert_eq!(t.textures[&1].dropped, 0);
+    check_1024(&t, initial_1024());
 
     // Not while the whole copy would leave less than a quarter of the budget free.
     let (mut t, _mem) = shown_texture(1024, 11);
@@ -172,7 +189,7 @@ fn shrunk_textures_come_back_whole_when_the_budget_has_room() {
     t.budget.serial = 200;
     t.budget.next_check = 0;
     t.keep_to_budget();
-    let whole = t.textures[&1].info.host_desc_without(0).map(|d| host_texture_bytes(&d)).unwrap();
+    let whole = rgba_bytes_1024(initial_1024());
     t.set_texture_budget(whole + t.budget.live);
     t.budget.serial = RECHECK * 10 - 1;
     t.keep_to_budget();
@@ -237,11 +254,11 @@ fn far_over_the_budget_a_shown_texture_unnamed_lately_is_shrunk_without_the_long
     t.budget.next_check = 0;
     t.keep_to_budget();
     assert!(!t.shrunk.contains(&1), "off: the 128-submission wait");
-    assert_eq!(t.textures[&1].dropped, 0);
+    check_1024(&t, initial_1024());
 
     // On, 50% over: the same texture is made again as its tail, and stays a texture for its views.
     let (mut t, _mem) = shown_texture(1024, 11);
-    let whole = t.textures[&1].host_bytes;
+    check_1024(&t, initial_1024());
     t.shrink_far_over = 50;
     t.set_texture_budget(1);
     t.budget.serial = 200;
@@ -250,7 +267,7 @@ fn far_over_the_budget_a_shown_texture_unnamed_lately_is_shrunk_without_the_long
     t.keep_to_budget();
     assert!(t.shrunk.contains(&1), "far over: shrunk after 20 unnamed submissions");
     assert_eq!(t.textures[&1].dropped, 2);
-    assert!(t.textures[&1].host_bytes * 15 < whole);
+    check_1024(&t, 2);
     assert!(!t.host.is_evicted(1), "not given up");
     let registered = t.host.texture_at(1).expect("still a texture for its views");
     assert!(std::rc::Rc::ptr_eq(&registered, &t.textures[&1].texture), "its entry shows the tail, never nothing");
@@ -299,7 +316,7 @@ fn far_over_the_budget_textures_a_draw_or_the_submission_names_stay_whole() {
     t.budget.next_check = 0;
     t.keep_to_budget();
     assert!(!t.shrunk.contains(&1), "the submission being made names it");
-    assert_eq!(t.textures[&1].dropped, 0);
+    check_1024(&t, initial_1024());
 }
 
 #[test]
