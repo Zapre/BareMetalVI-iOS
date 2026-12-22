@@ -479,3 +479,91 @@ fn current_upload_wins_even_when_the_two_read_extents_are_identical() {
     assert_eq!(merge_probe_jobs(vec![], vec![make(1, 1)]).len(), 1);
     assert_eq!(merge_probe_jobs(vec![make(1, 1)], vec![]).len(), 1);
 }
+
+fn streaming_hole(drop_all: bool) {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    let _drop = force_drop_top_mip();
+    let _retain = Force::enabled();
+    let mut info = image(Swizzle::SW_64KB_S, 16, 1024, 1024, 11);
+    let data = vec![0x43u8; info.size];
+    let va = data.as_ptr() as usize;
+    info.memory = va as *const u8;
+    let pool = PoolInfo { id: 7, base: va, len: data.len(), memory_entry: None };
+    let pools = Arc::new(PoolTable::default());
+    pools.pool_created(&pool);
+    let small = prefix(&info, 2).unwrap();
+    let visible = prefix(&info, 1).unwrap();
+    assert!(small < visible && visible < info.size);
+    pools.mapped(va, small, &pool, 0);
+    let mut t = Title::new(Recording::default(), pools.clone());
+    t.texture_created(KEY, info.clone());
+    assert!(t.realize(KEY));
+    t.textures.get_mut(&KEY).unwrap().last_named_epoch = 1;
+    let current = t.dirty_jobs();
+    t.sync(current);
+    let serial = t.textures[&KEY].serial;
+    assert_eq!(t.host.dropped_count(KEY), 2);
+    if drop_all {
+        pools.unmapped(va, small);
+    } else {
+        // The uppermost level is intentionally left out on the phone. The next
+        // level is still a hole. Only the lower levels have visible texels.
+        pools.mapped(va + visible, info.size - visible, &pool, visible);
+    }
+    t.upgrade_trimmed_textures();
+    assert_eq!(t.host.dropped_count(KEY), 2, "no visible fine level arrived");
+    assert_eq!(t.textures[&KEY].serial, serial);
+    assert!(t.trimmed.contains(&KEY));
+    if drop_all {
+        pools.mapped(va, small, &pool, 0);
+    }
+    pools.mapped(va + small, visible - small, &pool, small);
+    let current = t.dirty_jobs();
+    assert_eq!((current.len(), current[0].skip), (1, 1));
+    assert_ne!(current[0].serial, serial);
+    t.sync(current);
+    assert_eq!(t.host.dropped_count(KEY), 1);
+    assert!(!t.trimmed.contains(&KEY));
+    assert_eq!(t.textures[&KEY].last, Some(crate::native::content_hash::hash(&data[..visible])));
+    t.texture_released(KEY);
+}
+
+#[test]
+fn streaming_hole_ignores_a_newly_mapped_omitted_level() {
+    streaming_hole(false);
+}
+
+#[test]
+fn streaming_hole_does_not_promote_on_unmap() {
+    streaming_hole(true);
+}
+
+#[test]
+fn streaming_hole_checks_only_levels_the_phone_can_show() {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    let mut info = image(Swizzle::SW_64KB_S, 16, 4096, 4096, 13);
+    let data = vec![0u8; info.size];
+    let va = data.as_ptr() as usize;
+    info.memory = va as *const u8;
+    let pool = PoolInfo { id: 8, base: va, len: data.len(), memory_entry: None };
+    let pools = PoolTable::default();
+    pools.pool_created(&pool);
+    assert!(info.layout.first_tail_mip >= 3);
+    let small = prefix(&info, 3).unwrap();
+    let visible = prefix(&info, 2).unwrap();
+    let fine = prefix(&info, 1).unwrap();
+    assert_eq!(mapped_mip_drop(&info, &pools, 2), None);
+    pools.mapped(va, small, &pool, 0);
+    for mask in 0u8..8 {
+        pools.unmapped(va + small, info.size - small);
+        for (i, (lo, hi)) in [(fine, info.size), (visible, fine), (small, visible)].into_iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                pools.mapped(va + lo, hi - lo, &pool, lo);
+            }
+        }
+        for floor in 0..=2 {
+            let first = (floor..3).find(|m| mask & (1 << m) != 0).unwrap_or(3);
+            assert_eq!(mapped_mip_drop(&info, &pools, floor), Some(first), "mask {mask}, floor {floor}");
+        }
+    }
+}

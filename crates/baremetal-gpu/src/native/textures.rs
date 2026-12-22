@@ -364,7 +364,7 @@ impl TextureInfo {
         })
     }
 
-    /// Top mip levels left off the host texture (0 or 1; see [`drop_top_mip`]).
+    /// Top mip levels left off the host texture (see [`drop_top_mip_levels`]).
     pub fn dropped_levels(&self) -> usize {
         dropped_levels(
             drop_top_mip_levels(),
@@ -434,7 +434,7 @@ pub fn drop_top_mip_levels() -> usize {
 thread_local! { static DROP_TOP_MIP_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 /// [`drop_top_mip_levels`] at 1 for this thread until the guard goes.
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(test)]
 pub(super) fn force_drop_top_mip() -> impl Drop {
     struct Guard;
     impl Drop for Guard {
@@ -465,9 +465,14 @@ fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usiz
 /// pools (`!pools.any_mapped(memory, size)`), falls back to `info.dropped_levels()`.
 pub(super) fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> usize {
     let floor = info.dropped_levels();
-    let Some(desc) = info.desc() else {
-        return floor;
-    };
+    mapped_mip_drop(info, pools, floor).unwrap_or(floor)
+}
+
+/// Only mappings of levels the host can show count towards an upgrade. A
+/// trimmed image came from a pool. Losing its last mapping is no evidence
+/// that any finer level has arrived, unlike a new image outside the pools.
+fn mapped_mip_drop(info: &TextureInfo, pools: &PoolTable, floor: usize) -> Option<usize> {
+    let desc = info.desc()?;
     if info.render_target()
         || desc.format.is_depth()
         || info.flags & UNORDERED_ACCESS != 0
@@ -476,13 +481,13 @@ pub(super) fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> us
         || desc.mips < 2
         || !pools.any_mapped(info.memory as u64, info.size as u64)
     {
-        return floor;
+        return None;
     }
     let slices = info.layout.slices.max(1) as usize;
     let slice_size = info.layout.slice_size as usize;
     let limit = info.layout.first_tail_mip.min(desc.mips as u32 - 1);
-    let mut unmapped = 0usize;
-    for mip in 0..limit {
+    let mut unmapped = floor;
+    for mip in floor as u32..limit {
         let mip_start = info.layout.mips[mip as usize].offset as usize;
         let mip_end = if mip > 0 {
             info.layout.mips[mip as usize - 1].offset as usize
@@ -501,7 +506,7 @@ pub(super) fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> us
         }
         unmapped += 1;
     }
-    unmapped.max(floor).min(desc.mips - 1)
+    Some(unmapped.min(desc.mips - 1))
 }
 
 /// A view's title mip range `(first, count)` on a host texture made without its top `dropped`
@@ -3694,9 +3699,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             }
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
-                let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
+                let floor = t.info.dropped_levels();
+                let d = if self.full.contains(&key) { 0 } else { mapped_mip_drop(&t.info, &pools, floor)? };
                 (d < t.dropped)
-                    .then(|| t.info.host_desc_without(d).map(|desc| (d, t.info.dropped_levels(), desc)))
+                    .then(|| t.info.host_desc_without(d).map(|desc| (d, floor, desc)))
                     .flatten()
             }) else {
                 if !self.textures.contains_key(&key) {
