@@ -121,6 +121,9 @@ pub(crate) mod ic_trace;
 pub mod list;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod list_local;
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) mod skips;
+mod value_writes;
 pub mod memory;
 pub use memory::{set_pool_release_hook, watch_value_writes, what_covers};
 #[cfg(target_vendor = "apple")]

@@ -2132,6 +2132,12 @@ pub enum Cmd<B: GraphicsBackend> {
         len: usize,
         value: u8,
     },
+    /// A bottom-of-pipe value write: the low `bytes` bytes of `value` (`super::value_writes`).
+    Write {
+        at: u64,
+        value: u64,
+        bytes: u8,
+    },
     CopyTexture {
         src: Rc<B::Texture>,
         src_mip: usize,
@@ -2251,6 +2257,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 len: *len,
                 value: *value,
             },
+            Cmd::Write { at, value, bytes } => Cmd::Write { at: *at, value: *value, bytes: *bytes },
             Cmd::CopyTexture {
                 src,
                 src_mip,
@@ -2486,6 +2493,8 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    /// How many of the commands are value writes.
+    pub(super) value_writes: usize,
     #[cfg(target_vendor = "apple")]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
@@ -2503,6 +2512,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             notes: Vec::new(),
+            value_writes: 0,
             #[cfg(target_vendor = "apple")]
             heap_work: std::cell::Cell::new(None),
             state: State {
@@ -2743,6 +2753,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
             notes: std::mem::take(&mut self.notes),
+            value_writes: std::mem::take(&mut self.value_writes),
             ..NativeList::default()
         }
     }
@@ -2752,15 +2763,17 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
             notes: self.notes.clone(),
+            value_writes: self.value_writes,
             ..NativeList::default()
         }
     }
 
-    /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
-    /// rest of the list on the GPU (bottom-of-pipe value writes): byte fills.
+    /// A write of `value`'s low `bytes` (little endian, 8 at most) at title address `at`, in order
+    /// with the rest of the list on the GPU (bottom-of-pipe value writes).
     pub fn write_value(&mut self, at: u64, value: u64, bytes: usize) {
-        for (i, b) in value.to_le_bytes().iter().take(bytes).enumerate() {
-            self.fill(at + i as u64, 1, *b);
+        if bytes > 0 {
+            self.cmds.push(Cmd::Write { at, value, bytes: bytes.min(8) as u8 });
+            self.value_writes += 1;
         }
     }
 

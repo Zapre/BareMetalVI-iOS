@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// A builder program of the copy shape (`native::bvh_copy_trace`).
     #[cfg(target_vendor = "apple")]
     builder_copy: bool,
+    /// A compute program that shades what rays hit ([`crate::native::skips::shades_hits`]).
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(crate) hits: bool,
     #[cfg(target_vendor = "apple")]
     ambient: Option<crate::native::ambient::Role>,
     /// Shared source container. Native graphics retains it for rectangle-list translation
@@ -327,6 +330,8 @@ impl Shader {
             builder: stage == "compute" && builder.0,
             #[cfg(target_vendor = "apple")]
             builder_copy: stage == "compute" && builder.1,
+            #[cfg(any(test, target_vendor = "apple"))]
+            hits: stage == "compute" && crate::native::skips::shades_hits(bytes),
             #[cfg(target_vendor = "apple")]
             ambient,
             #[cfg(any(test, target_vendor = "apple"))]
@@ -718,6 +723,9 @@ struct Pipeline {
     builder: bool,
     #[cfg(target_vendor = "apple")]
     builder_copy: bool,
+    /// Why its commands are left out, if they are.
+    #[cfg(any(test, target_vendor = "apple"))]
+    skip: Option<crate::native::skips::Reason>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// Its graphics state, for the native host (streams only).
@@ -759,11 +767,12 @@ pub(crate) fn native_stages(
     Some((stages, p.graphics.as_deref().cloned()))
 }
 
-/// Whether pipeline `this` has a shader of one of `hashes` (`BAREMETAL_SKIP_PIPELINES`): asked
-/// for each command a list records, so it looks the stages up in place.
+/// Why the commands of pipeline `this` are left out, if they are ([`crate::native::skips`]):
+/// asked for each command a list records.
 #[cfg(any(test, target_vendor = "apple"))]
-pub(crate) fn has_shader_of(this: This, hashes: &[String]) -> bool {
-    !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
+#[inline]
+pub(crate) fn skip(this: This) -> Option<crate::native::skips::Reason> {
+    if this.is_null() { None } else { pipeline(this).skip }
 }
 
 /// The owned stages of a described mesh pipeline whose linked result still needs preparation.
@@ -858,7 +867,7 @@ pub(crate) fn bound(this: This) {
 /// Shader hashes as printed in the pipeline diagnostics.
 /// The `BAREMETAL_SKIP_PIPELINES` list: lower-case 16-digit shader hashes, others warned about and
 /// left out (the D3D12 path and the native host read it alike).
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -939,6 +948,8 @@ fn hand_out(
         builder: matches!(shaders.as_slice(), [shader] if shader.builder),
         #[cfg(target_vendor = "apple")]
         builder_copy: matches!(shaders.as_slice(), [shader] if shader.builder_copy),
+        #[cfg(any(test, target_vendor = "apple"))]
+        skip: crate::native::skips::of(&shaders),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1503,6 +1514,13 @@ pub(crate) fn test_compute(code: &[u8]) -> This {
     out
 }
 
+/// Leaves the commands of `this` out for `reason`, as the switches would have when it was made.
+#[cfg(all(test, target_vendor = "apple"))]
+pub(crate) fn test_leave_out(this: This, reason: crate::native::skips::Reason) {
+    // SAFETY: a test's own pipeline, which no list records with yet.
+    unsafe { (*this.cast::<Pipeline>().cast_mut()).skip = Some(reason) };
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
@@ -1599,7 +1617,6 @@ mod tests {
         assert_eq!(stage, "refused");
     }
 
-    #[cfg(target_vendor = "apple")]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -1816,11 +1833,8 @@ mod tests {
             &pipeline(q).shaders[1]
         ));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
-        // A pipeline has a shader of a skipped hash when either stage has it; none for others.
-        let pixel = pipeline(p).shaders[1].hash.clone();
-        assert!(has_shader_of(p, &["0000000000000000".to_owned(), pixel]));
-        assert!(!has_shader_of(p, &["0000000000000000".to_owned()]));
-        assert!(!has_shader_of(std::ptr::null(), &[pipeline(p).shaders[0].hash.clone()]));
+        // No switch names their shaders, and no pipeline is bound at null.
+        assert_eq!((skip(p), skip(std::ptr::null())), (None, None));
     }
 
     /// The stream layout the title builds (title+0x86f090): root

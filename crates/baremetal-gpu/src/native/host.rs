@@ -559,7 +559,7 @@ pub struct NativeHost<B: DescriptorBackend> {
 fn lost_fill<B: GraphicsBackend>(c: &Cmd<B>, why: &dyn std::fmt::Display) {
     // Once per page: a title writes the same unmapped words every frame.
     static PAGES: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    if let Cmd::Fill { dst, len, value } = c {
+    for (dst, len, value) in super::value_writes::fills_of(c).take(1) {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         if pages.len() < 50 && pages.insert(dst >> 12) {
             tracing::warn!("native host drops a value write: byte {value:#x} x{len} at {dst:#x}: {why}");
@@ -1905,15 +1905,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// work of theirs is in flight, and a waiter on one has no other way to go on (#80, #532).
     pub fn pay_fills_on_cpu(&self, lists: &[&NativeList<B>]) -> usize {
         let mut paid = 0usize;
-        for c in lists.iter().flat_map(|l| &l.cmds) {
-            let Cmd::Fill { dst, len, value } = c else { continue };
-            match self.resolve_or_alias(*dst, *len as u64) {
+        for (c, (dst, len, value)) in
+            lists.iter().flat_map(|l| &l.cmds).flat_map(|c| super::value_writes::fills_of(c).map(move |f| (c, f)))
+        {
+            match self.resolve_or_alias(dst, len as u64) {
                 Ok((_, ptr)) => {
                     // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
-                    unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
-                    self.trace_write(*dst, *len as u64, super::pool_trace::WriteSource::Fill);
+                    unsafe { std::ptr::write_bytes(ptr.cast_mut(), value, len) };
+                    self.trace_write(dst, len as u64, super::pool_trace::WriteSource::Fill);
                     #[cfg(target_vendor = "apple")]
-                    super::note_texture_write(*dst as usize, *len);
+                    super::note_texture_write(dst as usize, len);
                     paid += 1;
                 }
                 Err(e) => lost_fill(c, &e),
@@ -7018,7 +7019,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -7128,7 +7129,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
@@ -7462,6 +7463,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 p.blit.push(r);
             }
+            Cmd::Write { at, bytes, .. } => {
+                let r = self.resolve_or_alias(*at, u64::from(*bytes))?;
+                if self.backend.traces_fills() {
+                    self.backend.note_fill(r.1, self.describe_title(*at, usize::from(*bytes)));
+                }
+                p.blit.push(r);
+            }
             Cmd::CopyBufferToTexture { src, len, .. } => {
                 p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
             }
@@ -7538,11 +7546,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (
                 Cmd::Copy { .. }
                 | Cmd::Fill { .. }
+                | Cmd::Write { .. }
                 | Cmd::CopyTexture { .. }
                 | Cmd::CopyBufferToTexture { .. }
                 | Cmd::CopyTextureToBuffer { .. },
                 Cmd::Copy { .. }
                 | Cmd::Fill { .. }
+                | Cmd::Write { .. }
                 | Cmd::CopyTexture { .. }
                 | Cmd::CopyBufferToTexture { .. }
                 | Cmd::CopyTextureToBuffer { .. },
@@ -7564,6 +7574,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_vendor = "apple")]
         let prep = Timer::new(Metric::Prep);
         let mut batch_check = self.batch_tables(lists);
+        let mut replaced = super::value_writes::Replaced::of(lists);
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
         // its window was open hold notes.
         let noted = lists.iter().any(|l| !l.notes.is_empty());
@@ -7588,6 +7599,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for (ci, c) in l.cmds.iter().enumerate() {
             if c.submit_barrier() {
                 pending_barrier = pending_barrier.max(BarrierBefore::Title);
+                continue;
+            }
+            // A value write a later one of this submission writes over.
+            if matches!(c, Cmd::Write { .. }) && replaced.holds(li, ci) {
                 continue;
             }
             #[cfg(target_vendor = "apple")]
@@ -7656,7 +7671,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             super::dispatch_note::check(self, &binding.name, root);
                         }
                     }
-                    cut.push(dropped.drain(..).any(|d| !same(d, c)));
+                    let split = replaced.splits(c, pending_barrier.is_set());
+                    cut.push(dropped.drain(..).any(|d| !same(d, c)) || split);
                     cmd_barriers.push(std::mem::take(&mut pending_barrier));
                     let prep_idx = preps.len();
                     let has_count = p.count.is_some();
@@ -7714,7 +7730,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Dispatch { .. } => "dispatch",
                             Cmd::Draw { .. } => "draw",
                             Cmd::Copy { .. } => "copy",
-                            Cmd::Fill { .. } => "fill",
+                            Cmd::Fill { .. } | Cmd::Write { .. } => "fill",
                             Cmd::CopyTexture { .. } => "texture copy",
                             Cmd::CopyBufferToTexture { .. } => "buffer to texture",
                             Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
@@ -7784,6 +7800,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Dispatch { .. } => Group::Compute(i, j),
                 Cmd::Copy { .. }
                 | Cmd::Fill { .. }
+                | Cmd::Write { .. }
                 | Cmd::CopyTexture { .. }
                 | Cmd::CopyBufferToTexture { .. }
                 | Cmd::CopyTextureToBuffer { .. } => Group::Blit(i, j),
@@ -7937,7 +7954,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
                     (*a..*b)
-                        .map(|k| match cmds[k] {
+                        .flat_map(|k| super::value_writes::parts(cmds[k]).map(move |part| (k, part)))
+                        .map(|(k, part)| match cmds[k] {
+                            Cmd::Write { .. } => {
+                                let p = &preps[slots[k].prep].blit[0];
+                                let (at, len, value) = part.expect("one of the write's fills");
+                                BlitOp::Fill { dst: (&*p.0, p.1.wrapping_add(at)), len, value }
+                            }
                             Cmd::Copy { len, .. } => {
                                 let p = &preps[slots[k].prep].blit;
                                 BlitOp::Copy {

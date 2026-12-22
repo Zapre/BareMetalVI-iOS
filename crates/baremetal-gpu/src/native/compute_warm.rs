@@ -114,10 +114,13 @@ fn run() {
 }
 
 /// Makes the compute pipeline of the kept container in `file`; `None` if it is not a compute
-/// shader the host runs (or does not translate, or is damaged).
+/// shader the host runs (or does not translate, is damaged, or its dispatches are left out).
 #[cfg(target_vendor = "apple")]
 fn warm_one(warmer: &baremetal_metal::metal::ComputeWarmer, file: &Path) -> Option<Result<(), String>> {
     let container = super::shaders::read_kept(file)?;
+    if super::skips::never_runs(&container) {
+        return None;
+    }
     let shader = super::shaders::translate(&container).ok()?;
     if shader.stage != baremetal_shader::HwStage::Cs
         || super::shaders::threads_of(&shader.dxil).is_none()

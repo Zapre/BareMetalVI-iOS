@@ -66,11 +66,11 @@ fn fast_allowed(work: u8) -> bool {
 
 const _: () = assert!(glue::FAST_RECORDING_OFF.len() <= 16, "one bit per switch");
 
-/// `BAREMETAL_SKIP_PIPELINES`: a command of a pipeline it lists goes to the locked path, which
-/// drops and counts it; the other pipelines' commands stay list-local. Before, one listed hash
-/// sent every draw and dispatch through the title lock (a phone's world frame, ~10,000 takes).
-fn skipped_here(l: &MetalList) -> bool {
-    glue::skipped_pipeline(l.pipeline)
+/// Whether a command of `l`'s pipeline is left out ([`super::skips`], which counts it): it is done
+/// then, with nothing recorded and nothing looked up. The locked paths ask the same, for the
+/// traces that take every command there.
+fn left_out(l: &MetalList, kind: super::skips::Kind) -> bool {
+    super::skips::left_out(l.pipeline, kind).is_some()
 }
 
 /// The names of the switches in `on` (bits of `glue::FAST_RECORDING_OFF`) if they are not those
@@ -1469,8 +1469,8 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
-        if skipped_here(l) {
-            return false;
+        if left_out(l, super::skips::Kind::Dispatch) {
+            return true;
         }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
@@ -1531,8 +1531,8 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
-        if skipped_here(l) {
-            return false;
+        if left_out(l, super::skips::Kind::Dispatch) {
+            return true;
         }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
@@ -1597,8 +1597,8 @@ pub(super) fn try_dispatch_mesh(
     }
     let records = u64::from(n);
     glue::with_plain_list_inner(this, |l| {
-        if skipped_here(l) {
-            return false;
+        if left_out(l, super::skips::Kind::Draw) {
+            return true;
         }
         if !l.targets_ready {
             for _ in 0..n {
@@ -1681,8 +1681,8 @@ enum FastGraphics {
 }
 
 fn resolve_fast_graphics(l: &mut MetalList, one: bool, records: u32) -> FastGraphics {
-    if skipped_here(l) {
-        return FastGraphics::Miss;
+    if left_out(l, super::skips::Kind::Draw) {
+        return FastGraphics::Dropped;
     }
     if !l.targets_ready {
         glue::dropped("a draw of a pass whose render targets the host cannot make");
@@ -1903,8 +1903,8 @@ pub(super) fn try_indirect_dispatch(
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
-        if skipped_here(l) {
-            return false;
+        if left_out(l, super::skips::Kind::IndirectDispatch) {
+            return true;
         }
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
@@ -2123,10 +2123,7 @@ mod tests {
                 _ => "non-render",
             }),
         };
-        let gfx_key = 0xDEAD_BEEF_1270usize;
-        glue::install_test_render_pipeline(gfx_key, gfx_pso);
-
-        (pso_key, gfx_key)
+        (pso_key, glue::install_test_render_pipeline(gfx_pso))
     }
 
     /// One line each time the set of switches that send recording through the locked path changes,
@@ -2192,6 +2189,62 @@ mod tests {
         assert_eq!(after[Capped::Dispatch as usize] - before[Capped::Dispatch as usize], 2);
         assert_eq!(after[Capped::Draw as usize] - before[Capped::Draw as usize], 2);
         assert_eq!(commands, ["dispatch", "thread-counted dispatch", "array draw", "indexed draw"]);
+    }
+
+    /// A pipeline's commands that are left out take no title lock and record nothing, on the
+    /// list-local paths; the commands around them and the title's barriers stay as they were. Of a
+    /// program for ray hits, that is only the dispatches whose counts the GPU reads.
+    #[test]
+    fn commands_left_out_record_nothing_while_title_is_held() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let (kept, graphics) = install_recording_pipelines();
+        let out = crate::pipeline::test_compute(b"list_local left out") as usize;
+        crate::pipeline::test_leave_out(out as This, super::super::skips::Reason::Listed);
+        crate::pipeline::test_leave_out(graphics as This, super::super::skips::Reason::Listed);
+        crate::pipeline::test_leave_out(kept as This, super::super::skips::Reason::NoHits);
+        let list = crate::list::new_for_native_test();
+        let (before, address) = (super::super::skips::listed(), list as usize);
+        run_while_title_held(move || {
+            let l = address as This;
+            glue::set_pipeline(l, kept as This);
+            glue::dispatch(l, 4, 1, 1);
+            assert!(glue::execute_indirect(l, crate::signature::Command::Dispatch, 12, 1, 0x3000, None));
+            glue::barrier(l);
+            glue::set_pipeline(l, out as This);
+            glue::dispatch(l, 5, 1, 1);
+            glue::dispatch_threads(l, [65, 1, 1]);
+            assert!(glue::execute_indirect(l, crate::signature::Command::Dispatch, 12, 2, 0x5000, None));
+            glue::set_pipeline(l, graphics as This);
+            glue::topology(l, 4);
+            glue::draw(l, 3, 1, 0, 0);
+            glue::dispatch_mesh(l, [1, 1, 1], None);
+            assert!(glue::execute_indirect(l, crate::signature::Command::Draw, 16, 2, 0x7000, None));
+            glue::barrier(l);
+            glue::set_pipeline(l, kept as This);
+            glue::dispatch(l, 6, 1, 1);
+        });
+        assert_eq!(super::super::skips::listed() - before, 6);
+        let commands = glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let segments = build_segments(t, l);
+                assert_eq!(segments.len(), 1);
+                segments[0].0.cmds.iter().map(|cmd| match cmd {
+                    Cmd::Dispatch { groups: [4, 1, 1], indirect: None, .. } => "first",
+                    Cmd::Barrier => "barrier",
+                    Cmd::Dispatch { groups: [6, 1, 1], indirect: None, .. } => "last",
+                    _ => "unexpected",
+                }).collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .expect("submission segments");
+        for pipeline in [kept, graphics, out] {
+            glue::pipeline_released(pipeline as This);
+        }
+        crate::list::free_for_native_test(list);
+        assert_eq!(commands, ["first", "barrier", "last"]);
     }
 
     #[test]

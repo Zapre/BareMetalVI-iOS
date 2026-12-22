@@ -250,7 +250,8 @@ pub fn before_title() {
 #[cfg(target_vendor = "apple")]
 fn translate_one(file: &std::path::Path, gate: &Gate, compute: &Mutex<Vec<(String, HostShader)>>) -> usize {
     let Some(container) = super::shaders::read_kept(file) else { return 3 };
-    if super::shaders::cached_here(&container) {
+    // Nothing to make: made already, or of no use as its dispatches are left out.
+    if super::skips::never_runs(&container) || super::shaders::cached_here(&container) {
         return 0;
     }
     // A missing or damaged entry is only certain after a validated
