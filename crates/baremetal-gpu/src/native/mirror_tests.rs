@@ -47,8 +47,6 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) steps: RefCell<Vec<Step>>,
     /// Texels uploaded, by host texture, level and slice.
     pub(in crate::native) texels: RefCell<HashMap<(usize, usize, usize), Vec<u8>>>,
-    /// The buffer (its address) each entry names, by heap and index (`entries_naming`).
-    named: RefCell<HashMap<(usize, usize), usize>>,
     /// The buffer each entry names, by heap and index (`entries_naming`).
     named: RefCell<HashMap<(usize, usize), Named>>,
     /// What reached the GPU, in order: submissions with passes, and presents (`take_shown`).

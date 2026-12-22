@@ -3,6 +3,13 @@
 //! which chunks of the pools are live and which runs of their pages have a view. The files are the host's own, compiled here as they are.
 #![allow(dead_code)]
 
+/// The scanners' threads take their class there; no thread is started here.
+mod title_reads {
+    pub fn background_thread() {}
+}
+mod native {
+    pub(crate) use super::title_reads;
+}
 #[path = "../../baremetal-gpu/src/native/addr.rs"]
 mod addr;
 #[path = "../../baremetal-gpu/src/native/live.rs"]
