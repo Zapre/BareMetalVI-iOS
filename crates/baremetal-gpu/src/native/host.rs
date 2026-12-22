@@ -281,6 +281,8 @@ mod descriptor_batch;
 mod gone_runs;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "mirror_keep.rs"]
+mod mirror_keep;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "null_textures.rs"]
@@ -389,8 +391,14 @@ pub struct NativeHost<B: DescriptorBackend> {
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
     #[cfg(target_vendor = "apple")]
     cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
-    mirror_cache: RefCell<CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    mirror_cache: RefCell<CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor, B::Buffer>>>,
     mirror_releases: RefCell<mirror_cache::ReleaseIndex>,
+    /// `BAREMETAL_MIRROR_KEEP`: snapshots and image slots outlive edits of the pool table (`mirror_keep`).
+    mirror_keep: PrepMode,
+    mirror_kept: RefCell<mirror_keep::Kept>,
+    /// Its `verify`: the snapshot to compare with the mirror being made, and the outcomes so far.
+    mirror_compare: RefCell<Option<mirror_cache::CachedMirror<B::Descriptor, B::Buffer>>>,
+    mirror_compared: Cell<mirror_keep::Compared>,
     #[cfg(target_vendor = "apple")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
@@ -1026,6 +1034,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
             mirror_releases: RefCell::default(),
+            mirror_keep: PrepMode::read(&baremetal_core::switches::MIRROR_KEEP),
+            mirror_kept: RefCell::default(),
+            mirror_compare: RefCell::default(),
+            mirror_compared: Cell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
             #[cfg(target_vendor = "apple")]
@@ -1667,11 +1679,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             return;
         }
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.current_memory(generation);
-            self.note_cache_removal(*record, keep);
-            keep
-        });
+        self.forget_moved_snapshots(generation);
         // Reuse the retry log below for spans last checked at the same generation.
         let span_changes = self.memory.span_changes(since);
         // The spans whose range is mapped differently now (their buffers show the old pages).
@@ -1998,11 +2006,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // Purge cached descriptor snapshots from earlier pool-table generations now so
         // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.current_memory(generation);
-            self.note_cache_removal(*record, keep);
-            keep
-        });
+        self.forget_moved_snapshots(generation);
+        self.forget_pool_snapshots(&gone);
         let mut kept = Vec::new();
         // A wrap over pages of a released pool no longer matches the mappings there: later
         // mirrors make new ones, while removed wraps stay in `held_pools` until GPU work finishes.
@@ -3049,6 +3054,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        self.forget_key_snapshots(key);
         self.forget_policy_range(key);
         self.sampled_ranges.borrow_mut().remove(&key);
         self.note_buffer_kind(key);
@@ -3128,6 +3134,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(stamp) = mirrored.get(&index) else { return false };
         if stamp.record != record {
             return false;
+        }
+        if matches!(stamp.follows, buffer_epoch::Follows::Image { .. }) {
+            return self.image_slot_current(heap, index, stamp, memory, epoch, || crate::descriptor::view_records().get(record).is_ok());
         }
         Self::published_tables_match(heap, stamp)
             && self.stamp_current(stamp, memory, epoch)
@@ -4249,7 +4258,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror_record_typed(heap, index, record, memory, epoch, false)
     }
 
-    fn mirror_record_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64, promote_typed: bool) -> Result<bool, String> {
+    /// [`Self::mirror_record_typed`]'s work.
+    fn mirror_record_made(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64, promote_typed: bool) -> Result<bool, String> {
         if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
             return Ok(false);
         }
@@ -4300,6 +4310,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(false);
         };
         let mut stamp = self.stamp_of(record, memory, epoch, &view, &decoded);
+        let mut shown = None;
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }
@@ -4335,6 +4346,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         } else {
                             // Cross-mapping views benefit from caching their expensive validation.
                             cacheable |= span.is_some() || wrapped.is_some();
+                        }
+                        // One buffer over the pool holds the view: its snapshot can follow the view's own pages.
+                        if cacheable && span.is_none() && wrapped.is_none() {
+                            shown = Some((buf.clone(), ptr));
                         }
                         if let Some(span) = span {
                             let again = heap.spanned.borrow_mut().insert(index, span).is_some();
@@ -4501,7 +4516,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, Some(resource));
-                if matches!(view, crate::descriptor::View::Shader(..) | crate::descriptor::View::Placed(false, ..)) {
+                if self.keeps_mirrors() {
+                    self.follow_image(heap, &mut stamp, resource);
+                } else if matches!(view, crate::descriptor::View::Shader(..) | crate::descriptor::View::Placed(false, ..)) {
                     self.follow_sampled(heap, &mut stamp, resource);
                 }
             }
@@ -4512,7 +4529,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.shows(index, None);
             }
         }
-        if cacheable { self.cache_mirror(heap, index, &Rc::new(stamp.clone()), &view, &decoded); }
+        if cacheable { self.cache_mirror(heap, index, &Rc::new(stamp.clone()), &view, &decoded, shown.as_ref()); }
         else if self.cache_mirrors && miss.reason.get() == mirror_cache::Miss::Cold {
             miss.reason.set(mirror_cache::Miss::Uncacheable);
         }

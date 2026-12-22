@@ -385,6 +385,11 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
+    /// The words of the captured argument table entry: a buffer's address, a texture's or sampler's id, the metadata.
+    pub fn words(&self) -> [u64; 3] {
+        self.words
+    }
+
     /// The allocation the captured entry names, raw or through a typed view (`Buffer::allocation`).
     pub fn allocation(&self) -> Option<usize> {
         self.keep.as_ref().map(|r| (&*r.0 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize)
