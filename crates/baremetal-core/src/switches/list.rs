@@ -47,8 +47,8 @@ super::switches! {
         "on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
-    THREAD_CLASSES: Enum = "on on iOS, else off", Host, Experimental, Value,
-        "Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: no I/O throttle/cache); 0 off";
+    THREAD_CLASSES: List = "on on iOS, else off", Host, Experimental, Value,
+        "Thread QoS by role; words: io (no I/O throttle or pack cache), path (first what a frame waits for, 2027-01-06); 0 off";
     THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
         "Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
@@ -555,7 +555,7 @@ super::switches! {
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
-        "Host drops top mips of large sampled textures. 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096). Optional ,retained limits reads to kept BC levels (review 2027-01-05)";
+        "1 drops mip 0 of sampled textures (side >= 1024), 2 also mip 1 (>= 4096); ,retained reads kept mips (review 2027-01-05)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
         "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -783,7 +783,7 @@ super::switches! {
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,
-        "Any value labels command buffers and reports GPU failures. names omits encoder status. counts also summarizes empty indirect work on ordinary completions";
+        "Any value labels command buffers and reports GPU failures; names: no encoder status; counts: also empty indirect work";
     TRACE_GPU_WRITES_SPAN: String = "unset", Metal, Diagnostic, Value,
         "GPU stores that can reach title memory: 1 = the general heap block; or <start>:<len>[:<lines>] in hex; first 512 lines";
     TRACE_INDIRECT_GPU: List = "unset", Metal, Diagnostic, Value,

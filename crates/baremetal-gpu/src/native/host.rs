@@ -985,6 +985,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         let longest = backend.longest_buffer();
         let window = pool_window_bytes();
+        let runs_by_mapping = super::regions::by_mapping(
+            baremetal_core::switches::POOL_PAGES_SHOW.var().ok().as_deref(),
+            cfg!(target_os = "ios"),
+        );
         let live = (window != 0).then(|| {
             let all = baremetal_core::switches::POOL_PAIRS.var().is_ok_and(|v| v.trim() == "all");
             let by_use = pairs_asked("commands") && !pairs_asked("pages");
@@ -1002,7 +1006,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 "title pools are shown to the GPU by window, and to shaders that compute addresses by chunk (BAREMETAL_POOL_WINDOW_MB, BAREMETAL_POOL_CHUNK_MB, BAREMETAL_POOL_PAIRS)"
             );
             #[cfg(target_vendor = "apple")]
-            super::live::start_scanning(&live);
+            if super::live::scan_shows_pages(pairs_asked("pages"), runs_by_mapping) {
+                super::live::start_scanning(&live);
+            }
             live
         });
         let pairs = if live.is_some() { Pairs::chunked(pair_chunk()) } else { Pairs::default() };
@@ -1107,10 +1113,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             use_marks: RefCell::default(),
             null_textures: RefCell::default(),
             keep_runs: baremetal_core::switches::POOL_PAGES_KEEP.on(),
-            runs_by_mapping: super::regions::by_mapping(
-                baremetal_core::switches::POOL_PAGES_SHOW.var().ok().as_deref(),
-                cfg!(target_os = "ios"),
-            ),
+            runs_by_mapping,
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -5872,7 +5875,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .reach
                 .iter()
                 .map(|(&pool, reach)| {
-                    let alive = bits.get(&pool);
+                    let alive = bits.get(&pool).filter(|_| !self.runs_by_mapping);
                     runs.beyond(pool, &|page| {
                         let c = page * addr::PAGE / chunk;
                         super::regions::bit(reach, page) && alive.is_none_or(|b| b.get((c / 64) as usize).is_some_and(|w| w >> (c % 64) & 1 != 0))

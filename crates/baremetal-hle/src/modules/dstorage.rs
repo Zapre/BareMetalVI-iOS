@@ -641,7 +641,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(|| {
                         // Streamed textures and geometry: frames wait for them.
-                        crate::thread_class::work();
+                        crate::thread_class::storage();
                         work(scheduler)
                     })
                     .is_ok()

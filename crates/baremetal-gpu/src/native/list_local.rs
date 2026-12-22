@@ -554,9 +554,9 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     current_targets: u32,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd)>,
-    /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
-    /// another submission of the list takes the synchronous path.
-    pub(super) taken: bool,
+    /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`) under this stamp;
+    /// until `Reset`, another submission of the list runs that one again.
+    pub(super) taken: Option<super::submit_queue::Stamp>,
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
@@ -585,7 +585,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             target_sets: Vec::new(),
             current_targets: u32::MAX,
             cmds: Vec::new(),
-            taken: false,
+            taken: None,
         }
     }
 }

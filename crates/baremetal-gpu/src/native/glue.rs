@@ -13,6 +13,7 @@ use super::dispatch_how::How;
 use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
+use super::submit_queue::{Fifo, Forgotten, Handed, Kept, Queued, Stamp};
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -1011,11 +1012,11 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 /// through the one [`Fifo`], so a fence is signalled only after the work submitted before it and
 /// the queues keep the order the title gave them.
 enum Job {
-    /// The lists' recordings, moved out of the title's lists: `(list, Some(recording))`, or
-    /// `(list, None)` for a list executed again, whose recording the thread kept ([`Kept`]).
-    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)> },
-    /// The list was reset or released: its kept recording goes.
-    ForgetList(usize),
+    /// The lists' recordings, moved out of the title's lists, or none for a list executed again,
+    /// whose recording the thread kept ([`Kept`]).
+    Submit { queue: usize, lists: Vec<Handed<MetalList>> },
+    /// Nothing but the notes of the lists reset since the last job ([`Forgotten`]).
+    Forget,
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
     Wait { queue: usize, fence: usize, initial: u64, value: u64 },
     QueueReleased(usize),
@@ -1028,7 +1029,7 @@ impl Job {
     fn kind(&self) -> &'static str {
         match self {
             Job::Submit { .. } => "submit",
-            Job::ForgetList(_) => "forget_list",
+            Job::Forget => "forget",
             Job::Signal { .. } => "signal",
             Job::Wait { .. } => "wait",
             Job::QueueReleased(_) => "queue_released",
@@ -1038,95 +1039,30 @@ impl Job {
     }
 }
 
-/// The recordings the submit thread has run, by list: D3D12 lets a closed list be executed again
-/// without `Reset`. Dropped on `Reset` or release ([`Job::ForgetList`]) or when the list is
-/// recorded and submitted anew.
-struct Kept<T>(baremetal_core::fast_hash::HashMap<usize, T>);
-
-impl<T> Kept<T> {
-    /// Keeps the fresh recordings; gives back the keys in order and the recordings they replaced.
-    fn store(&mut self, lists: Vec<(usize, Option<T>)>) -> (Vec<usize>, Vec<T>) {
-        let mut replaced = Vec::new();
-        let keys = lists
-            .into_iter()
-            .map(|(key, recording)| {
-                replaced.extend(recording.and_then(|r| self.0.insert(key, r)));
-                key
-            })
-            .collect();
-        (keys, replaced)
-    }
-}
-
 thread_local! {
-    static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept(Default::default()));
+    static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept::default());
 }
 
-struct Queued(Job);
+/// The recordings that are over (their lists were reset or released) since a job was queued.
+static FORGOTTEN: Forgotten = Forgotten::new();
+
 // SAFETY: the `Rc`s and Objective-C objects inside a queued recording are moved by value, never
 // cloned or dropped off `TITLE`: the thread that runs the job builds its segments under `TITLE`
 // and retires the recording (`retire_list`) like a `Reset` list.
-unsafe impl Send for Queued {}
+unsafe impl Send for Job {}
 
 thread_local! {
     /// Set on the submit thread, which is not a title thread: it must not run `XMemFree`.
     static ON_SUBMIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A bounded queue with one consumer thread, which runs the jobs in the order they were pushed.
-struct Fifo<J: Send + 'static> {
-    tx: std::sync::mpsc::SyncSender<J>,
-    /// Jobs pushed and not yet finished.
-    depth: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-/// What a job may take along ([`Fifo::spawn`]): the job right behind it, if already queued and
-/// `accept` takes it; else that job stays next.
-type Also<'a, J> = &'a mut dyn FnMut(&dyn Fn(&J) -> bool) -> Option<J>;
-
-impl<J: Send + 'static> Fifo<J> {
-    fn spawn(name: &str, capacity: usize, mut run: impl FnMut(J, Also<'_, J>) + Send + 'static) -> Option<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
-        let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let queued = depth.clone();
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                let mut next = None;
-                while let Some(job) = next.take().or_else(|| rx.recv().ok()) {
-                    let mut taken = 0;
-                    run(job, &mut |accept| {
-                        next = next.take().or_else(|| rx.try_recv().ok());
-                        let take = next.as_ref().is_some_and(accept);
-                        taken += usize::from(take);
-                        if take { next.take() } else { None }
-                    });
-                    queued.fetch_sub(1 + taken, Ordering::AcqRel);
-                }
-            })
-            .ok()?;
-        Some(Fifo { tx, depth })
-    }
-
-    /// Queues `job` behind the earlier ones, waiting while the queue is full; gives it back if
-    /// the consumer is gone.
-    fn push(&self, job: J) -> Result<(), J> {
-        let depth = self.depth.fetch_add(1, Ordering::AcqRel) + 1;
-        frame_time::maximum(Metric::SubmitQueueDepth, depth as u64);
-        self.tx.send(job).map_err(|e| {
-            self.depth.fetch_sub(1, Ordering::AcqRel);
-            e.0
-        })
-    }
-}
-
 /// About two frames of jobs (a world frame is some 30 submissions with their signals) before a
 /// title thread has to wait for the submit thread.
 const SUBMIT_QUEUE: usize = 96;
 
-static SUBMIT_WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
+static SUBMIT_WORKER: OnceLock<Option<Fifo<Queued<Job>>>> = OnceLock::new();
 
-fn submit_worker() -> Option<&'static Fifo<Queued>> {
+fn submit_worker() -> Option<&'static Fifo<Queued<Job>>> {
     if !production() {
         return None;
     }
@@ -1136,7 +1072,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
                 return None;
             }
             let fold = super::title::fold_signals(baremetal_core::switches::SUBMIT_THREAD.var().ok().as_deref());
-            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, move |Queued(job), also| {
+            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, move |Queued { over, job }: Queued<Job>, also| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 let _busy = Timer::new(Metric::SubmitBusy);
                 let kind = job.kind();
@@ -1144,13 +1080,13 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
                 // goes with it, into the command buffer of its work (`Title::submit_synced_then_signal`).
                 let then = match &job {
                     Job::Submit { queue, .. } if fold => {
-                        also(&|Queued(next)| matches!(next, Job::Signal { queue: q, .. } if q == queue))
+                        also(&|next| matches!(&next.job, Job::Signal { queue: q, .. } if q == queue))
                     }
                     _ => None,
                 };
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
                 // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job_then(job, then))).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job_then(over, job, then))).is_err() {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
@@ -1159,13 +1095,18 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
         .as_ref()
 }
 
-fn enqueue(w: &Fifo<Queued>, job: Job) {
+/// Queues `job` with the notes of the lists reset since the last one.
+fn push(w: &Fifo<Queued<Job>>, job: Job) -> Result<(), Queued<Job>> {
+    w.push(Queued { over: FORGOTTEN.take(), job }, |depth| frame_time::maximum(Metric::SubmitQueueDepth, depth as u64))
+}
+
+fn enqueue(w: &Fifo<Queued<Job>>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
-    let pushed = w.push(Queued(job));
+    let pushed = push(w, job);
     drop(timer);
     // The thread is gone: run it here.
-    if let Err(Queued(job)) = pushed {
-        run_job(job);
+    if let Err(queued) = pushed {
+        run_job(queued.job);
     }
 }
 
@@ -1178,33 +1119,36 @@ fn send(job: Job) {
 }
 
 /// Returns once every job queued so far has run.
-fn flush(w: &Fifo<Queued>) {
+fn flush(w: &Fifo<Queued<Job>>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    if w.push(Queued(Job::Flush(tx))).is_ok() {
+    if push(w, Job::Flush(tx)).is_ok() {
         let _ = rx.recv();
     }
 }
 
-/// [`run_job`], and the Signal job `then` taken along with a submission on the same queue.
-fn run_job_then(job: Job, then: Option<Queued>) {
-    match (job, then) {
-        (Job::Submit { queue, lists }, Some(Queued(Job::Signal { fence, initial, value, .. }))) => {
+/// [`run_job`], and the Signal job `then` taken along with a submission on the same queue, once
+/// the recordings the title is done with (`over`, and the notes `then` brought) are gone.
+fn run_job_then(mut over: Vec<(usize, Stamp)>, job: Job, mut then: Option<Queued<Job>>) {
+    over.extend(then.iter_mut().flat_map(|t| std::mem::take(&mut t.over)));
+    if !over.is_empty() {
+        KEPT.with_borrow_mut(|kept| kept.forget(over)).into_iter().for_each(super::list_local::retire_list);
+    }
+    match (job, then.map(|t| t.job)) {
+        (Job::Submit { queue, lists }, Some(Job::Signal { fence, initial, value, .. })) => {
             submit_job(queue, lists, Some((fence, initial, value)));
         }
         (job, then) => {
             run_job(job);
-            if let Some(Queued(next)) = then {
-                run_job(next);
-            }
+            then.into_iter().for_each(run_job);
         }
     }
 }
 
-fn submit_job(queue: usize, lists: Vec<(usize, Option<MetalList>)>, then: Option<(usize, u64, u64)>) {
+fn submit_job(queue: usize, lists: Vec<Handed<MetalList>>, then: Option<(usize, u64, u64)>) {
     KEPT.with_borrow_mut(|kept| {
         let (keys, replaced) = kept.store(lists);
         replaced.into_iter().for_each(super::list_local::retire_list);
-        let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
+        let recordings: Vec<&MetalList> = keys.iter().filter_map(|&k| kept.get(k)).collect();
         submit_now(queue as This, &Lists::Owned(&recordings), then);
     });
 }
@@ -1212,11 +1156,7 @@ fn submit_job(queue: usize, lists: Vec<(usize, Option<MetalList>)>, then: Option
 fn run_job(job: Job) {
     match job {
         Job::Submit { queue, lists } => submit_job(queue, lists, None),
-        Job::ForgetList(list) => {
-            if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
-                super::list_local::retire_list(recording);
-            }
-        }
+        Job::Forget => {}
         Job::Signal { queue, fence, initial, value } => {
             with_title_kind(Metric::HoldFence, |t| {
                 let _ = t.ensure_queue(queue);
@@ -1238,69 +1178,6 @@ fn run_job(job: Job) {
         Job::Flush(done) => {
             let _ = done.send(());
         }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn the_submit_queue_runs_jobs_in_order_and_counts_them() {
-    let (done, finished) = std::sync::mpsc::channel();
-    let mut ran = Vec::new();
-    let q = Fifo::spawn("test submit", 2, move |n: u32, _| {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        ran.push(n);
-        if n == 19 {
-            done.send(std::mem::take(&mut ran)).unwrap();
-        }
-    })
-    .expect("worker thread");
-    // More jobs than the bound: pushes wait for room, and nothing is reordered or lost.
-    for n in 0..20 {
-        q.push(n).expect("consumer alive");
-    }
-    let ran = finished.recv_timeout(std::time::Duration::from_secs(10)).expect("all jobs ran");
-    assert_eq!(ran, (0..20).collect::<Vec<_>>());
-    let started = std::time::Instant::now();
-    while q.depth.load(Ordering::Acquire) != 0 {
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "depth never returned to 0");
-        std::thread::yield_now();
-    }
-}
-
-/// A job may take the next one along only if it is queued already and accepted; one it does not
-/// take runs next as usual. Nothing is reordered, run twice or lost, and the depth comes back to 0.
-#[cfg(test)]
-#[test]
-fn a_job_takes_the_next_along_only_when_it_accepts_it() {
-    let (gate, wait) = std::sync::mpsc::channel::<()>();
-    let (done, finished) = std::sync::mpsc::channel();
-    let mut ran = Vec::new();
-    let q = Fifo::spawn("test submit", 4, move |n: u32, also: Also<'_, u32>| {
-        if n == 0 {
-            wait.recv().unwrap();
-        }
-        // Even jobs take an odd one right behind them; 3 is never taken.
-        let with = if n.is_multiple_of(2) { also(&|&m| m == n + 1 && m != 3) } else { None };
-        ran.push((n, with));
-        if n == 5 || with == Some(5) {
-            done.send(std::mem::take(&mut ran)).unwrap();
-        }
-    })
-    .expect("worker thread");
-    for n in 0..6 {
-        q.push(n).expect("consumer alive");
-        if n == 4 {
-            gate.send(()).unwrap();
-        }
-    }
-    let ran = finished.recv_timeout(std::time::Duration::from_secs(10)).expect("all jobs ran");
-    let order: Vec<u32> = ran.iter().flat_map(|&(n, with)| std::iter::once(n).chain(with)).collect();
-    assert_eq!(order, (0..6).collect::<Vec<_>>(), "{ran:?}");
-    assert_eq!(ran[..3], [(0, Some(1)), (2, None), (3, None)], "1 taken along; 3 refused and run next");
-    let started = std::time::Instant::now();
-    while q.depth.load(Ordering::Acquire) != 0 {
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "depth never returned to 0");
-        std::thread::yield_now();
     }
 }
 
@@ -1337,16 +1214,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let taken = live()
             .map(|&l| {
                 let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
-                if list.fast.taken {
+                if let Some(stamp) = list.fast.taken {
                     // Executed again without `Reset`: the thread resubmits the recording it kept.
                     frame_time::count(Metric::SubmitReexec, 1);
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| tracing::warn!("a list executed again without Reset: resubmitting its kept recording"));
-                    return (l as usize, None);
+                    return (l as usize, stamp, None);
                 }
-                let recording = std::mem::take(&mut *list);
-                list.fast.taken = true;
-                (l as usize, Some(recording))
+                let (recording, stamp) = (std::mem::take(&mut *list), Stamp::next());
+                list.fast.taken = Some(stamp);
+                (l as usize, stamp, Some(recording))
             })
             .collect();
         // What these draws wrote is the GPU's now, before a CPU write that follows (`texture_cpu_written`).
@@ -1357,14 +1234,15 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     submit_now(queue, &Lists::Live(lists), None);
 }
 
-/// A list's kept recording goes when the list is reset or released.
+/// A list's kept recording goes when the list is reset or released: noted for the next job.
 pub(crate) fn forget_list(this: This) {
     if this.is_null() {
         return;
     }
     let Some(w) = submit_worker() else { return };
-    if crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner()).fast.taken {
-        enqueue(w, Job::ForgetList(this as usize));
+    let taken = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner()).fast.taken;
+    if taken.is_some_and(|stamp| FORGOTTEN.note(this as usize, stamp)) {
+        enqueue(w, Job::Forget);
     }
 }
 
@@ -7688,19 +7566,4 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
         1,
         "RawMemory::drop must run on a title thread strictly after releasing TITLE (2 = ran under TITLE!)"
     );
-}
-
-#[cfg(test)]
-#[test]
-fn a_list_executed_again_resubmits_its_kept_recording() {
-    let mut kept = Kept(Default::default());
-    let (keys, replaced) = kept.store(vec![(1, Some("draws")), (2, Some("more"))]);
-    assert_eq!((keys, replaced), (vec![1, 2], vec![]));
-    // Executed again: nothing new, the same recording is still there.
-    let (keys, replaced) = kept.store(vec![(1, None)]);
-    assert_eq!((keys, replaced), (vec![1], vec![]));
-    assert_eq!(kept.0.get(&1), Some(&"draws"));
-    // Recorded anew after a reset: the old recording is given back to be retired.
-    let (_, replaced) = kept.store(vec![(1, Some("again"))]);
-    assert_eq!(replaced, vec!["draws"]);
 }

@@ -608,7 +608,7 @@ fn start_raising() {
             for t in threads() {
                 if t.key == 0
                     || raised.contains(&t.id)
-                    || !crate::thread_class::RAISED_BY_NAME.contains(&t.name.as_str())
+                    || !crate::thread_class::raised(&t.name)
                 {
                     continue;
                 }

@@ -17,6 +17,11 @@
 //! into a chunk since the last scan reads zeros once. It cannot be seen happening, so what can
 //! is counted and said: a chunk found by scan after a table had been given out without it
 //! (`late`). `BAREMETAL_POOL_PAIRS=all` makes every chunk live from the start, at the old cost.
+//!
+//! With views over runs of the pages the GPU can reach (`BAREMETAL_POOL_PAIRS=pages` with
+//! `BAREMETAL_POOL_PAGES_SHOW=mapped`, the phone's settings) no view waits for data, so nothing
+//! reads what a scan finds and the thread is not started ([`scan_shows_pages`]): over a phone's
+//! pools it took 12 % of a core, and each chunk it found made every page table be looked at again.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -439,6 +444,12 @@ pub fn in_memory(at: usize, len: usize) -> Option<bool> {
     Some(pages.iter().any(|&p| holds_data(p as u8)))
 }
 
+/// Whether what a scan finds gives a page its view: not where views are over runs of pages
+/// (`by_page`) that follow the mappings alone (`by_mapping`, [`super::regions::by_mapping`]).
+pub fn scan_shows_pages(by_page: bool, by_mapping: bool) -> bool {
+    !(by_page && by_mapping)
+}
+
 /// The thread that scans `live` until the host that made it is gone: a pass, then a rest of
 /// `REST`. Each chunk it finds is said (the first 16, then every power of two), with whether a
 /// table had been given out without it.
@@ -450,6 +461,7 @@ pub fn start_scanning(live: &std::sync::Arc<Live>) {
     }
     let weak = std::sync::Arc::downgrade(live);
     let _ = std::thread::Builder::new().name("title-memory-scan".into()).spawn(move || {
+        super::title_reads::background_thread();
         let mut said = 0u64;
         loop {
             std::thread::sleep(REST);
@@ -480,6 +492,15 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
     const CHUNK: u64 = 64 * MIB;
+
+    /// Only runs of pages that follow the mappings alone wait for nothing a scan could find: a
+    /// view by chunk, and a run that is made once its chunk holds data, do.
+    #[test]
+    fn a_scan_is_made_only_where_a_view_waits_for_data() {
+        assert!(!scan_shows_pages(true, true), "the phone: pages, mapped");
+        assert!(scan_shows_pages(true, false), "pages, written");
+        assert!(scan_shows_pages(false, true) && scan_shows_pages(false, false), "views by chunk");
+    }
 
     #[test]
     fn a_range_a_command_is_given_makes_its_chunks_live() {

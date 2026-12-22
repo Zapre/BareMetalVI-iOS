@@ -45,7 +45,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STREAM_RELIEF` | string | off | value | experimental | &lt;s&gt;[,&lt;MiB&gt;]: a frame standing &lt;s&gt; s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512 |
 | `BAREMETAL_STRIPE_WATCH` | enum | off | value | diagnostic | on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
-| `BAREMETAL_THREAD_CLASSES` | enum | on on iOS, else off | value | experimental | Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: no I/O throttle/cache); 0 off |
+| `BAREMETAL_THREAD_CLASSES` | list | on on iOS, else off | value | experimental | Thread QoS by role; words: io (no I/O throttle or pack cache), path (first what a frame waits for, 2027-01-06); 0 off |
 | `BAREMETAL_THREAD_LOAD` | int | 30 on iOS, else off | value | diagnostic | Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too |
 | `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask |
 | `BAREMETAL_UI_SIZE` | string | the title's | value | experimental | Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160) |
@@ -310,7 +310,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TABLE_CLEAN` | bool | on | unless 0 | kill switch | 0: disables the check that skips re-reading descriptor tables found clean within one submission |
 | `BAREMETAL_TABLE_CLEAN_RANGES` | bool | on | unless 0 | kill switch | 0: a descriptor table that overlaps entries already found clean in a submission is read whole again |
 | `BAREMETAL_TEXTURE_BACK` | enum | water | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
-| `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures. 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096). Optional ,retained limits reads to kept BC levels (review 2027-01-05) |
+| `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | 1 drops mip 0 of sampled textures (side &gt;= 1024), 2 also mip 1 (&gt;= 4096); ,retained reads kept mips (review 2027-01-05) |
 | `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
 | `BAREMETAL_TEXTURE_KEEP_PLACED_SRV` | bool | off | only 1 | experimental | Keeps a compatible placed texture SRV until its evicted replacement is ready (#627) |
 | `BAREMETAL_TEXTURE_SCAN_MBPS` | int | 300 | value | experimental | MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit |
@@ -432,7 +432,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_COMMITS` | bool | off | number | diagnostic | Logs each command buffer when committed (encoders, pipelines, counts) and when it completes |
 | [`BAREMETAL_TRACE_FRAME_TIME`](#baremetal_trace_frame_time) | bool | off | number | diagnostic | Logs a per-frame host time breakdown, plus load, DirectStorage and peak footprint totals once; 2 also splits GPU idle |
 | `BAREMETAL_TRACE_GATE` | bool | off | number | diagnostic | Records the largest dispatch record each gate let run or stopped and logs it once a second |
-| `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | Any value labels command buffers and reports GPU failures. names omits encoder status. counts also summarizes empty indirect work on ordinary completions |
+| `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | Any value labels command buffers and reports GPU failures; names: no encoder status; counts: also empty indirect work |
 | `BAREMETAL_TRACE_GPU_WRITES_SPAN` | string | unset | value | diagnostic | GPU stores that can reach title memory: 1 = the general heap block; or &lt;start&gt;:&lt;len&gt;[:&lt;lines&gt;] in hex; first 512 lines |
 | `BAREMETAL_TRACE_INDIRECT_GPU` | list | unset | value | diagnostic | Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all |
 | `BAREMETAL_TRACE_RESIDENCY` | bool | off | number | diagnostic | Times residency-set calls and commits; logs calls over 50 ms and a summary once a second |

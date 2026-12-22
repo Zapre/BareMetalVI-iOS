@@ -1205,6 +1205,57 @@ mod tests {
         assert_eq!(DIFFERED.load(Relaxed), before + 1, "other words after a change only for the CPU");
     }
 
+    /// Runs that follow the mappings alone (`BAREMETAL_POOL_PAGES_SHOW=mapped`): a host whose scan finds data in
+    /// every chunk after each change, and one that never scans, build the same words and have the same runs from the
+    /// same mapping changes, so the phone's settings start no scan (`live::scan_shows_pages`). The same two hosts
+    /// with runs that wait for data differ.
+    #[test]
+    fn a_scan_changes_no_table_whose_runs_follow_the_mappings() {
+        const PAGE: usize = 1 << 16;
+        let tables = |by_mapping: bool, scanned: bool| {
+            let (mut h, heap) = by_page_host();
+            let live = std::sync::Arc::new(crate::native::live::Live::new(1 << 26, false));
+            h.live = Some(live.clone());
+            h.runs_by_mapping = by_mapping;
+            let pools = [pool(1), pool(2)];
+            let mut seed = 0x9E37_79B9u32;
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as usize % n
+            };
+            let mut seen = Vec::new();
+            for _ in 0..120 {
+                let (at, pages) = (GPU_AT as usize + next(900) * PAGE, 1 + next(24));
+                if next(4) == 0 {
+                    h.memory.unmapped(at, pages * PAGE);
+                } else {
+                    let p = &pools[next(2)];
+                    h.memory.mapped(at, pages * PAGE, p, next((p.len / PAGE) - pages) * PAGE);
+                }
+                let (view, _) = h.follow_runs().expect("views by page");
+                if scanned {
+                    live.scan(&|_, _| Some(true));
+                }
+                let (view, before) = if scanned { h.follow_runs().expect("views by page") } else { (view, h.follow_runs().unwrap().1) };
+                h.memory_table_by_page(&heap, &view, before).unwrap();
+                let runs = h.regions.as_ref().unwrap().borrow();
+                let by_page = runs.by_page();
+                let words = addr::build_regions_skipping(
+                    &view.for_gpu, &mut h.contract.borrow_mut().pairs, heap.count as u32, false,
+                    &|p, at| by_page.find(p, at), &|p, at| by_page.next_start(p, at),
+                );
+                let census = runs.census();
+                seen.push((words, census.runs, census.bytes));
+            }
+            assert_eq!(live.census().by_scan != 0, scanned);
+            seen
+        };
+        let (scanned, not) = (tables(true, true), tables(true, false));
+        assert!(scanned.iter().any(|(words, runs, _)| words.iter().any(|&w| w != 0) && *runs > 1), "tables that show something");
+        assert!(scanned == not, "the scan changed a table");
+        assert!(tables(false, true) != tables(false, false), "runs that wait for data follow the scan");
+    }
+
     // Exercise the two sides of the handoff separately so the change lands
     // after the snapshot without relying on thread timing.
     fn scan_during_publication(reuse: bool) {
