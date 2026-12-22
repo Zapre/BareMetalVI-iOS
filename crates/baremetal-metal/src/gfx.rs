@@ -7,7 +7,7 @@
 
 use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
 use crate::frame_time::{self, Metric, Timer};
-use crate::gate_trace::{GATE_STRIDE, Gates, Status as GateStatus};
+use crate::gate_trace::{GATE_STRIDE, Gates, Label as GateLabel, Status as GateStatus};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
@@ -3694,7 +3694,7 @@ impl Metal {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         owed: Owed,
         piece: u64,
-        tinfo: Option<(String, Vec<(String, usize, usize)>)>,
+        tinfo: Option<(String, crate::gate_trace::Records)>,
     ) -> std::sync::Arc<Owed> {
         let owed = std::sync::Arc::new(owed.with_waits());
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5864,7 +5864,8 @@ impl Metal {
                 }
             };
             if let (true, Some((g, at))) = (self.trace_fails, &gated) {
-                let name = self.pipe_names.borrow().get(&pso_key).cloned().unwrap_or_else(|| format!("{pso_key:#x}"));
+                let name = self.pipe_names.borrow().get(&pso_key)
+                    .map_or(GateLabel::Pipeline(pso_key), |n| GateLabel::from(n.as_str()));
                 self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
             }
             if self.gate_stats.is_some() {
@@ -6139,12 +6140,11 @@ impl Metal {
             if self.trace_fails {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
+                args.reserve(records.len());
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
-                    let name = format!(
-                        "{} {draw} (record at {:#x})",
-                        if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" },
-                        r.record.1 as usize
-                    );
+                    let name = GateLabel::Draw {
+                        mesh: r.kind == 2 || r.kind == 4, index: draw, address: r.record.1 as usize,
+                    };
                     args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
                 }
             }

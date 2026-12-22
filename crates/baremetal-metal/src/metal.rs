@@ -59,7 +59,7 @@ pub struct Metal {
     /// Pipeline state pointer to name, kept only when tracing.
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
-    pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
+    pub(crate) trace_args: std::cell::RefCell<crate::gate_trace::Records>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
     /// `BAREMETAL_UPSCALER=9-check`'s MetalFX candidates (#745).
     pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,

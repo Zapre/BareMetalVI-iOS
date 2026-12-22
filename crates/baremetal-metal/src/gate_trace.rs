@@ -7,7 +7,60 @@ use std::sync::Mutex;
 /// Each gate writes at most five words twice, first the arguments it ran,
 /// then the ones the title requested.
 pub(crate) const GATE_STRIDE: usize = 40;
-type Records = Vec<(String, usize, usize)>;
+// Keep the metadata needed to print an indirect command. A successful
+// command buffer normally has no report. Avoid allocating its draw labels
+// or copying short compute names into separate heap allocations.
+pub(crate) enum Label {
+    Draw {
+        mesh: bool,
+        index: usize,
+        address: usize,
+    },
+    Pipeline(usize),
+    Inline {
+        bytes: [u8; 30],
+        len: u8,
+    },
+    Text(Box<str>),
+}
+
+impl From<&str> for Label {
+    fn from(s: &str) -> Self {
+        let mut bytes = [0; 30];
+        if s.len() > bytes.len() {
+            return Self::Text(s.into());
+        }
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        Self::Inline {
+            bytes,
+            len: s.len() as u8,
+        }
+    }
+}
+
+impl std::fmt::Display for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Draw {
+                mesh,
+                index,
+                address,
+            } => {
+                let kind = if *mesh { "mesh draw" } else { "draw" };
+                write!(f, "{kind} {index} (record at {address:#x})")
+            }
+            Self::Pipeline(key) => write!(f, "{key:#x}"),
+            Self::Inline { bytes, len } => {
+                let s =
+                    std::str::from_utf8(&bytes[..*len as usize]).map_err(|_| std::fmt::Error)?;
+                f.write_str(s)
+            }
+            Self::Text(s) => f.write_str(s),
+        }
+    }
+}
+
+pub(crate) type Records = Vec<(Label, usize, usize)>;
 
 pub(crate) enum Status {
     InFlight,
@@ -49,10 +102,11 @@ impl Gates {
                     let _ = write!(out, " | gpu read {name} {asked:?}");
                 }
                 if oversized(asked) && ran.iter().all(|&v| v == 0) {
+                    let name = name.to_string();
                     let mut seen = self.seen.lock().unwrap();
-                    if seen.iter().filter(|n| *n == name).count() < 4 {
+                    if seen.iter().filter(|n| **n == name).count() < 4 {
                         seen.push(name.clone());
-                        warn(name, asked);
+                        warn(&name, asked);
                     }
                 }
             }
@@ -90,6 +144,69 @@ fn oversized(asked: &[u32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_labels_keep_exact_names_and_survive_pipeline_reuse() {
+        for n in [
+            "",
+            "compute 0123456789abcdef",
+            &"a".repeat(30),
+            &"b".repeat(31),
+            &"🎬".repeat(7),
+            &"🍎".repeat(9),
+            "inside\0text",
+        ] {
+            let mut source = n.to_owned();
+            let label = Label::from(source.as_str());
+            source.clear();
+            assert_eq!(label.to_string(), n);
+        }
+        let gates = Gates::new();
+        let addr = usize::MAX;
+        gates.insert(
+            7,
+            vec![
+                (
+                    Label::Draw {
+                        mesh: true,
+                        index: 12,
+                        address: addr,
+                    },
+                    0,
+                    3,
+                ),
+                (
+                    Label::Draw {
+                        mesh: false,
+                        index: 6,
+                        address: 0,
+                    },
+                    1,
+                    4,
+                ),
+                (Label::Pipeline(15), 2, 3),
+            ],
+        );
+        let mut seen = Vec::new();
+        let text = gates.report(
+            7,
+            Status::Complete { details: true },
+            |i, buf| {
+                let n = buf.len() / 2;
+                buf[..n].fill(0);
+                buf[n..].fill(if i == 1 { u32::MAX } else { 1 });
+            },
+            |name, _| seen.push(name.to_owned()),
+        );
+        assert_eq!(seen, ["draw 6 (record at 0x0)"]);
+        let wide = [u32::MAX; 4];
+        assert_eq!(
+            text,
+            format!(
+                " | gpu read mesh draw 12 (record at {addr:#x}) [1, 1, 1] | gpu read draw 6 (record at 0x0) {wide:?} | gpu read 0xf [1, 1, 1]"
+            )
+        );
+    }
 
     #[test]
     fn reads_only_the_requested_words_with_the_required_lifetime() {
