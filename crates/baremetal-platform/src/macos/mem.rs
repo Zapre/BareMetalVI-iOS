@@ -2,6 +2,13 @@
 
 use std::io;
 
+pub use crate::map_plan::Cut;
+use crate::map_plan::{self, Held, Seen, Space};
+
+#[path = "map_fast.rs"]
+mod map_fast_check;
+pub use map_fast_check::start_map_fast;
+
 #[path = "split_pool.rs"]
 mod split_pool;
 pub use split_pool::{set_split_pool_check, split_pool_requested, split_pool_status};
@@ -14,6 +21,8 @@ const VM_FLAGS_FIXED: i32 = 0;
 const VM_FLAGS_ANYWHERE: i32 = 1;
 const VM_FLAGS_OVERWRITE: i32 = 0x4000;
 const VM_INHERIT_NONE: u32 = 2;
+/// `VM_INHERIT_COPY`, what `mach_vm_allocate` gives.
+const VM_INHERIT_DEFAULT: u32 = 1;
 const MAP_MEM_NAMED_CREATE: i32 = 0x2_0000;
 const MAP_MEM_VM_SHARE: i32 = 0x40_0000;
 const VM_REGION_BASIC_INFO_64: i32 = 9;
@@ -22,6 +31,7 @@ const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
 const VM_PROT_READ: i32 = 1;
 const VM_PROT_WRITE: i32 = 2;
 const VM_PROT_EXECUTE: i32 = 4;
+const VM_PROT_ALL: i32 = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
 
 #[repr(C)]
 #[derive(Default)]
@@ -104,36 +114,104 @@ struct SubmapShortInfo64 {
 
 const SUBMAP_SHORT_INFO_COUNT_64: u32 = (size_of::<SubmapShortInfo64>() / 4) as u32;
 
-/// The first region in `[addr, addr + len)` that this module did not map: one with a VM tag
-/// (malloc, thread stacks, Metal, Rosetta, libraries all tag theirs; `mach_vm_allocate` and
-/// `mach_vm_map` here leave it 0), as `(base, len, tag)`.
-fn foreign(addr: usize, len: usize) -> Option<(usize, usize, u32)> {
-    let end = addr.saturating_add(len) as u64;
-    let mut at = addr as u64;
-    while at < end {
-        let (mut base, mut size, mut depth) = (at, 0u64, 0u32);
+/// The task's own address space, for the decisions of [`map_plan`].
+struct Task;
+
+impl Space for Task {
+    fn region(&self, at: usize) -> Option<Seen> {
+        let (mut base, mut size, mut depth) = (at as u64, 0u64, 0u32);
         let mut info = SubmapShortInfo64::default();
         let mut count = SUBMAP_SHORT_INFO_COUNT_64;
         // SAFETY: out-pointers to locals of the sizes the flavour documents.
         let kr = unsafe {
             mach_vm_region_recurse(task(), &mut base, &mut size, &mut depth, &mut info, &mut count)
         };
-        if kr != KERN_SUCCESS || base >= end {
-            return None;
-        }
         let (tag, submap) = (info.user_tag, info.is_submap);
-        if tag != 0 || submap != 0 {
-            return Some((base as usize, size as usize, tag));
-        }
-        at = base + size.max(1);
+        (kr == KERN_SUCCESS).then_some(Seen { base: base as usize, len: size as usize, tag, submap: submap != 0 })
     }
-    None
+
+    fn allocate_over(&self, at: usize, len: usize) -> KernReturn {
+        let mut at = at as u64;
+        // SAFETY: the callers of the decisions own the range they name.
+        unsafe { mach_vm_allocate(task(), &mut at, len as u64, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) }
+    }
+
+    fn no_access(&self, at: usize, len: usize) -> KernReturn {
+        // SAFETY: as above.
+        unsafe { mach_vm_protect(task(), at as u64, len as u64, 0, 0) }
+    }
+
+    fn empty_over(&self, at: usize, len: usize) -> KernReturn {
+        let mut at = at as u64;
+        // SAFETY: as above. No object: zero-filled memory, as `mach_vm_allocate` gives.
+        unsafe {
+            mach_vm_map(
+                task(),
+                &mut at,
+                len as u64,
+                0,
+                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                0,
+                0,
+                0,
+                0,
+                VM_PROT_ALL,
+                VM_INHERIT_DEFAULT,
+            )
+        }
+    }
+}
+
+/// What this module reserved and has not given back. Kept whether or not [`map_fast`]: a range
+/// reserved before [`start_map_fast`] is known too. It changes nothing by itself.
+static HELD: std::sync::RwLock<Held> = std::sync::RwLock::new(Held::new());
+
+fn hold(addr: usize, len: usize) {
+    HELD.write().unwrap_or_else(|e| e.into_inner()).insert(addr, len);
+}
+
+/// Gives a range back to the kernel. The one way out: it leaves [`HELD`] first, so that whoever
+/// is given the addresses next is never taken for this host.
+///
+/// # Safety
+/// The range must be the caller's, and not used afterwards.
+unsafe fn deallocate(addr: u64, len: u64) -> KernReturn {
+    HELD.write().unwrap_or_else(|e| e.into_inner()).remove(addr as usize, len as usize);
+    // SAFETY: forwarded from the caller.
+    unsafe { mach_vm_deallocate(task(), addr, len) }
+}
+
+/// Whether mapping calls take the short ways of [`map_plan`]: 0 no, 1 yes. A word, so that a tool
+/// can turn it in the running program: both ways leave the address space the same after every call,
+/// so any moment is as good.
+static MAP_FAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `BAREMETAL_MAP_FAST`: fewer kernel calls for a mapping, see [`map_plan`]. No before
+/// [`start_map_fast`]: memory is reserved long before the app has put its settings in the environment,
+/// so the switch is not read here.
+pub fn map_fast() -> bool {
+    MAP_FAST.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+/// Where the word behind [`map_fast`] is, for a tool that changes it (0 or 1) in the running program.
+pub fn map_fast_word() -> usize {
+    MAP_FAST.as_ptr() as usize
+}
+
+/// The first region in `[addr, addr + len)` that this module did not map: one with a VM tag
+/// (malloc, thread stacks, Metal, Rosetta, libraries all tag theirs; `mach_vm_allocate` and
+/// `mach_vm_map` here leave it 0), as `(base, len, tag)`.
+fn foreign(addr: usize, len: usize) -> Option<(usize, usize, u32)> {
+    map_plan::foreign(&Task, addr, len).map(|r| (r.base, r.len, r.tag))
 }
 
 /// Refuses an unmap or overwrite of `[addr, addr + len)` that would reach memory the host did
 /// not map here (#109: a host hash table's malloc pages vanished under a title-range call). Says
 /// who asked, with a backtrace for the first few, on stderr (the run log).
 fn refuse_foreign(call: &str, addr: usize, len: usize) -> io::Result<()> {
+    if map_fast() && HELD.read().unwrap_or_else(|e| e.into_inner()).covers(addr, len) {
+        return Ok(());
+    }
     let Some((base, size, tag)) = foreign(addr, len) else {
         return Ok(());
     };
@@ -231,9 +309,10 @@ pub unsafe fn reserve(at: Option<usize>, len: usize) -> io::Result<*mut u8> {
         mach_vm_protect(task(), addr, len as u64, 0, 0)
     }) {
         // SAFETY: release the allocation we just made so it does not leak.
-        unsafe { mach_vm_deallocate(task(), addr, len as u64) };
+        unsafe { deallocate(addr, len as u64) };
         return Err(e);
     }
+    hold(addr as usize, len);
     Ok(addr as *mut u8)
 }
 
@@ -295,20 +374,8 @@ pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Pr
 /// The range must lie in a reservation of the caller.
 pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
     refuse_foreign("a decommit", addr as usize, len)?;
-    let mut at = addr as u64;
-    // SAFETY: replaces the caller's own pages with fresh no-access ones.
-    check("mach_vm_allocate", unsafe {
-        mach_vm_allocate(
-            task(),
-            &mut at,
-            len as u64,
-            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-        )
-    })?;
-    // SAFETY: just allocated.
-    check("mach_vm_protect", unsafe {
-        mach_vm_protect(task(), at, len as u64, 0, 0)
-    })
+    // Replaces the caller's own pages with fresh no-access ones.
+    map_plan::decommit(&Task, addr as usize, len, map_fast()).or_else(|(call, kr)| check(call, kr))
 }
 
 /// Unmaps `[addr, addr + len)`. On Windows the whole reservation starting at
@@ -320,7 +387,7 @@ pub unsafe fn release(addr: *mut u8, len: usize) -> io::Result<()> {
     refuse_foreign("a release", addr as usize, len)?;
     // SAFETY: forwarded from the caller.
     check("mach_vm_deallocate", unsafe {
-        mach_vm_deallocate(task(), addr as u64, len as u64)
+        deallocate(addr as u64, len as u64)
     })
 }
 
@@ -409,18 +476,18 @@ unsafe fn reserve_anywhere_in(
     let fits = start >= lowest && start.checked_add(len).is_some_and(|end| end - 1 <= highest);
     if !fits {
         // SAFETY: the reservation just made.
-        unsafe { mach_vm_deallocate(task(), raw as u64, padded as u64) };
+        unsafe { deallocate(raw as u64, padded as u64) };
         return Err(out_of_range());
     }
     // Give back the padding before and after the aligned range.
     let (head, tail) = (start - raw, raw + padded - (start + len));
     if head != 0 {
         // SAFETY: the head of the reservation just made.
-        unsafe { mach_vm_deallocate(task(), raw as u64, head as u64) };
+        unsafe { deallocate(raw as u64, head as u64) };
     }
     if tail != 0 {
         // SAFETY: the tail of the reservation just made.
-        unsafe { mach_vm_deallocate(task(), (start + len) as u64, tail as u64) };
+        unsafe { deallocate((start + len) as u64, tail as u64) };
     }
     Ok(start as *mut u8)
 }
@@ -1291,7 +1358,7 @@ struct MachCleanup;
 impl PoolCleanup for MachCleanup {
     fn unmap(&self, base: usize, len: usize) {
         // SAFETY: PoolMapping owns the mapping until drop.
-        unsafe { mach_vm_deallocate(task(), base as u64, len as u64) };
+        unsafe { deallocate(base as u64, len as u64) };
     }
 
     fn release_entry(&self, entry: MachPort) {
@@ -1543,7 +1610,7 @@ impl PagePool {
         if base as isize == -1 || base != at {
             let e = io::Error::last_os_error();
             // SAFETY: the reservation (or the mapping in its place), not used afterwards.
-            unsafe { mach_vm_deallocate(task(), at as u64, size as u64) };
+            unsafe { deallocate(at as u64, size as u64) };
             return Err(named("mapping", e));
         }
         // The memory object behind the mapping, so that views are made as for any pool. The plain
@@ -1577,7 +1644,7 @@ impl PagePool {
             Ok(entry) => entry,
             Err(e) => {
                 // SAFETY: the mapping made above, not used afterwards.
-                unsafe { mach_vm_deallocate(task(), base as u64, size as u64) };
+                unsafe { deallocate(base as u64, size as u64) };
                 return Err(io::Error::new(e.kind(), format!("file-backed pool, memory entry: {e}")));
             }
         };
@@ -2114,6 +2181,14 @@ mod tests {
             release(mine, 4 * page).unwrap();
         }
         assert!(query(mine as usize).is_none_or(|r| r.base != mine as usize));
+    }
+
+    /// The short ways against the real kernel, and that a range given back is asked about again.
+    #[test]
+    fn the_kernel_keeps_to_what_the_short_ways_rely_on() {
+        let (old, new) = map_fast_check::check_map_fast().unwrap();
+        println!("one page replaced: {old:.2} us the old way, {new:.2} us the new");
+        assert!(!map_fast(), "the check leaves the switch off");
     }
 
     #[test]

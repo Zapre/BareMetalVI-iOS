@@ -27,6 +27,8 @@ super::switches! {
         "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
+    MAP_FAST: Bool = "off", Host, Experimental, OnlyOne,
+        "1: a page mapped over another costs one kernel call instead of five, and own memory is not asked about";
     PIPELINE_WARM: Enum = "off", Host, Experimental, Value,
         "Host store of pipeline descriptions made again at boot by a maker the GPU sets (none does; see RENDER_WARM); record";
     PIPELINE_WARM_THREADS: Int = "2", Host, Experimental, Value,
