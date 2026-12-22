@@ -1716,7 +1716,8 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         }
     }
-    unmap(&mut physical, base, n * PAGE);
+    let mut gone = Gone::new();
+    cut_views(&mut physical, base, n * PAGE, &mut gone);
     if pages.is_null() {
         return address;
     }
@@ -1742,6 +1743,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
+        gone.replaced(base + i * PAGE, run * PAGE);
         i += run;
     }
     #[cfg(target_vendor = "apple")]
@@ -1906,20 +1908,54 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     if from != 0 && !may_map(&physical, to, len) {
         return false;
     }
-    unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
+    let mut gone = Gone::new();
+    cut_views(&mut physical, to, len, &mut gone);
+    if from == 0 {
+        return true;
+    }
+    // `BAREMETAL_MAP_FAST`: consecutive pages of one pool go in one call. Not where the two ranges
+    // meet: there a mapping can change what a later source page shows.
+    let mut in_runs = gone.fast && (to.saturating_add(len) <= from || from.saturating_add(len) <= to);
+    let mut k = 0;
+    while k < len {
         let Some(slice) = slice_at(&physical, from + k) else {
             return false;
         };
+        let run = if in_runs { run_from(&physical, &slice, from + k, len - k) } else { PAGE };
+        if run > PAGE {
+            // The kernel replaces all of the run or none of it; refused, the pages go one by one, so
+            // that a failing call keeps the pages before the failing one.
+            in_runs = !refuse_over_stack("mapping physical pages", to + k, run)
+                && host_map(to + k, run, &slice).is_ok();
+            if in_runs {
+                gone.replaced(to + k, run);
+                // Each page keeps a view and observer events of its own.
+                for n in 0..run / PAGE {
+                    let page = Slice { pool: slice.pool.clone(), index: slice.index + n };
+                    check_region(to + k + n * PAGE, PAGE, &page);
+                    finish_map(&mut physical, to + k + n * PAGE, PAGE, page);
+                }
+                k += run;
+            }
+            continue;
+        }
         check_region(to + k, PAGE, &slice);
         if !map(&mut physical, to + k, PAGE, slice) {
             return false;
         }
+        gone.replaced(to + k, PAGE);
+        k += PAGE;
     }
     true
+}
+
+/// How many bytes from `at` on, `len` at most, show `first` and the slices after it.
+fn run_from(physical: &Physical, first: &Slice, at: usize, len: usize) -> usize {
+    let next = |n: usize| {
+        view_at(physical, at + n * PAGE)
+            .is_some_and(|(index, s)| index == first.index + n && Arc::ptr_eq(&s.pool, &first.pool))
+    };
+    PAGE * (1 + (1..len.div_ceil(PAGE)).take_while(|&n| next(n)).count())
 }
 
 /// The page a title view shows at `at`, if any.
@@ -2069,9 +2105,66 @@ fn commit(base: usize, len: usize) -> bool {
     }
 }
 
+/// Views cut from the page table whose mappings the host still has (`BAREMETAL_MAP_FAST`). A
+/// mapping put over one replaces it there in one step, where taking it away first costs three
+/// kernel calls more. Dropping this takes what nothing replaced, so whoever cuts drops it before
+/// it lets go of the page table, on every path: in the books and in the host, the end is the same
+/// as with the switch off, where nothing is ever put off.
+struct Gone {
+    fast: bool,
+    cut: mem::Cut,
+}
+
+impl Gone {
+    fn new() -> Gone {
+        Gone { fast: mem::map_fast(), cut: mem::Cut::default() }
+    }
+
+    /// The view at `[from, to)` is out of the books.
+    fn cut(&mut self, from: usize, to: usize) {
+        if self.fast {
+            self.cut.cut(from, to);
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder, or no access,
+            // again.
+            let _ = unsafe { mem::unmap_over(from as *mut u8, to - from) };
+        }
+    }
+
+    /// The host mapped `[base, base + len)` anew.
+    fn replaced(&mut self, base: usize, len: usize) {
+        if self.fast {
+            self.cut.replaced(base, base + len);
+        }
+    }
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        if self.cut.is_empty() {
+            return;
+        }
+        for ((from, to), parts) in self.cut.left() {
+            // SAFETY: views we mapped, which the page table no longer has.
+            let whole = unsafe { mem::unmap_over(from as *mut u8, to - from) };
+            if whole.is_err() && parts.len() > 1 {
+                for (a, b) in parts {
+                    // SAFETY: as above.
+                    let _ = unsafe { mem::unmap_over(a as *mut u8, b - a) };
+                }
+            }
+        }
+    }
+}
+
 /// Returns `[base, base + len)` to what a reservation is (a placeholder on
 /// Windows); views reaching past it keep the rest of their mapping.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
+    cut_views(physical, base, len, &mut Gone::new());
+}
+
+/// [`unmap`], with the host's part of it left to `gone`.
+fn cut_views(physical: &mut Physical, base: usize, len: usize, gone: &mut Gone) {
     // A zero-length unmap must not split the view containing `base`.
     if len == 0 {
         return;
@@ -2138,9 +2231,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
         #[cfg(target_vendor = "apple")]
         super::xmem_released::note("view unmapped", from, to - from);
-        // SAFETY: a view we mapped; it becomes a placeholder, or no access,
-        // again.
-        let _ = unsafe { mem::unmap_over(from as *mut u8, to - from) };
+        gone.cut(from, to);
         if at < base {
             let left = (at, base - at, slice.clone());
             remap(physical, left);
@@ -2501,6 +2592,57 @@ mod tests {
         assert!(mapped(a));
         assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// `BAREMETAL_MAP_FAST`: the same calls end the same, and the GPU's copy of a run of pages is one
+    /// mapping, over what the destination showed before, with a view for each page.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn the_fast_ways_end_in_the_same_mappings() {
+        use std::sync::atomic::AtomicU32;
+        // SAFETY: the word is a static's, only ever used as an atomic.
+        let fast = unsafe { &*(mem::map_fast_word() as *const AtomicU32) };
+        struct Off(&'static AtomicU32);
+        impl Drop for Off {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+        }
+        let _off = Off(fast);
+        fast.store(1, Ordering::Relaxed);
+        physical_pages_map_alias_and_unmap();
+        scatter_batches_fresh_runs_and_keeps_page_views();
+        mapping_errors_keep_the_successful_prefix();
+        refused_scatter_run_keeps_the_successful_prefix();
+
+        for (on, calls) in [(0, 4), (1, 2)] {
+            fast.store(on, Ordering::Relaxed);
+            let pages = allocate(4);
+            let (a, b) = (reserve(4), reserve(4));
+            // Pages 0 to 2 follow each other; the last shown is page 0 again.
+            let shown = [pages[0], pages[1], pages[2], pages[0]];
+            assert_eq!(XMemMapPhysicalPages(a, 4, shown.as_ptr()), a);
+            assert_eq!(XMemMapPhysicalPages(b, 4, [pages[3]; 4].as_ptr()), b);
+            for (k, value) in [(0, 10u8), (1, 11), (2, 12)] {
+                // SAFETY: mapped read-write.
+                unsafe { at(a, k).cast::<u8>().write(value) };
+            }
+            let before = MAPS.with(std::cell::Cell::get);
+            assert!(map_alias(b as u64, a as u64, 4 * PAGE as u64));
+            assert_eq!(MAPS.with(std::cell::Cell::get) - before, calls);
+            for (k, value) in [(0, 10u8), (1, 11), (2, 12), (3, 10)] {
+                // SAFETY: mapped read-write.
+                assert_eq!(unsafe { at(b, k).cast::<u8>().read() }, value);
+                assert_eq!(physical().views[&(at(b, k) as usize)].0, PAGE, "a view for each page");
+            }
+            assert!(map_alias(b as u64, 0, 4 * PAGE as u64));
+            assert!((0..4).all(|k| !mapped(at(b, k)) && mapped(at(a, k))));
+            assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
+            assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+            for p in [a, b] {
+                super::super::xmem_posix::release_reservation(p as usize);
+            }
+        }
     }
 
     #[cfg(target_vendor = "apple")]

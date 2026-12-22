@@ -635,6 +635,19 @@ pub fn start(start: Start) -> Result<Running, String> {
     }
     // The app set the switches before this (between its stages) and does not after: they are kept from here on.
     baremetal_core::switches::freeze();
+    #[cfg(target_vendor = "apple")]
+    {
+        use baremetal_platform::mem;
+        let word = mem::map_fast_word();
+        if baremetal_core::switches::MAP_FAST.on() {
+            match mem::start_map_fast() {
+                Ok(times) => tracing::info!("BAREMETAL_MAP_FAST: on, {times}; its word (0 or 1) is at {word:#x}"),
+                Err(e) => tracing::error!("BAREMETAL_MAP_FAST: stays off, the check failed: {e}"),
+            }
+        } else {
+            tracing::info!("BAREMETAL_MAP_FAST: off; its word (0 or 1) is at {word:#x}");
+        }
+    }
     // Gives back before the system's warnings, and when an allocation is refused (`relief`).
     crate::relief::start();
     let result = prepare(start);
