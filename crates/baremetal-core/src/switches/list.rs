@@ -27,6 +27,8 @@ super::switches! {
         "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
+    OFFLINE_OBJECTS: Enum = "on if offline", Host, Experimental, Value,
+        "Without a source for missing pack data: objects whose bytes are not here are not loaded; log = only list them; off";
     PIPELINE_WARM: Enum = "off", Host, Experimental, Value,
         "Host store of pipeline descriptions made again at boot by a maker the GPU sets (none does; see RENDER_WARM); record";
     PIPELINE_WARM_THREADS: Int = "2", Host, Experimental, Value,

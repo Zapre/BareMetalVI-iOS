@@ -24,6 +24,7 @@ pub mod gpk;
 mod read_cache;
 pub mod gameinput;
 pub mod kernel;
+pub(crate) mod offline_objects;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
