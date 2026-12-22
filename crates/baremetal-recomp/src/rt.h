@@ -329,7 +329,24 @@ void rt_nanfix_mismatch(u64 got, u64 want);
 #else
 #define RT_NANFIX(br, want) ((br) = (want))
 #endif
+#ifndef RT_FPCR_AH_CHECK
+static double nanfix_d_nan(double r, double a, double b);
+/* Late check: the fix-up below changes only a NaN result, so any other result goes back at once and the bit
+ * logic runs on a cold branch. The value stays in its float register: no moves through general registers on the
+ * operation's dependency chain. */
 static inline double nanfix_d(double r, double a, double b) {
+  if (__builtin_expect(r == r, 1)) return r;
+  return nanfix_d_nan(r, a, b);
+}
+static __attribute__((noinline, cold)) double nanfix_d_nan(double r, double a, double b) {
+  /* x86 (SSE/AVX): a NaN source gives the first source's NaN, quieted, whatever the other is. The hardware and the
+   * compiler's operand order decide that otherwise (an add or multiply may be emitted commuted), so it is done here. */
+  { u64 qa, qb; memcpy(&qa, &a, 8); memcpy(&qb, &b, 8);
+    if ((qa << 1) > 0xFFE0000000000000ull) { qa |= 0x0008000000000000ull; memcpy(&r, &qa, 8); return r; }
+    if ((qb << 1) > 0xFFE0000000000000ull) { qb |= 0x0008000000000000ull; memcpy(&r, &qb, 8); return r; } }
+#else
+static inline double nanfix_d(double r, double a, double b) {
+#endif
   u64 br, ba, bb; memcpy(&br, &r, 8); memcpy(&ba, &a, 8); memcpy(&bb, &b, 8);
   if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull) RT_NANFIX(br, 0xFFF8000000000000ull);
   memcpy(&r, &br, 8);
@@ -338,7 +355,19 @@ static inline double nanfix_d(double r, double a, double b) {
 #endif
   return r;
 }
+#ifndef RT_FPCR_AH_CHECK
+static float nanfix_f_nan(float r, float a, float b);
 static inline float nanfix_f(float r, float a, float b) {
+  if (__builtin_expect(r == r, 1)) return r;
+  return nanfix_f_nan(r, a, b);
+}
+static __attribute__((noinline, cold)) float nanfix_f_nan(float r, float a, float b) {
+  { u32 qa, qb; memcpy(&qa, &a, 4); memcpy(&qb, &b, 4);
+    if ((qa << 1) > 0xFF000000u) { qa |= 0x00400000u; memcpy(&r, &qa, 4); return r; }
+    if ((qb << 1) > 0xFF000000u) { qb |= 0x00400000u; memcpy(&r, &qb, 4); return r; } }
+#else
+static inline float nanfix_f(float r, float a, float b) {
+#endif
   u32 br, ba, bb; memcpy(&br, &r, 4); memcpy(&ba, &a, 4); memcpy(&bb, &b, 4);
   if ((br << 1) > 0xFF000000u && (ba << 1) <= 0xFF000000u && (bb << 1) <= 0xFF000000u) RT_NANFIX(br, 0xFFC00000u);
   memcpy(&r, &br, 4);

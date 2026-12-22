@@ -44,6 +44,8 @@ fn neon_fast_paths_match_scalar_bits() {
 fn default_build_keeps_scalar_names() {
     let h = baremetal_recomp::lift::RT_HEADER;
     assert!(h.contains("#define RT_NH(n) n\n"));
-    assert!(h.contains("static inline X128 RT_NH(h_fma_ps)(X128 a, X128 b, X128 c, int ng, int sc)"));
+    assert!(h.contains("#define RT_NL(n) n\n"));
+    assert!(h.contains("static inline X128 RT_NL(h_fma_ps)(X128 a, X128 b, X128 c, int ng, int sc)"));
     assert!(h.contains("#if defined(RT_NEON_HELPERS) && defined(__aarch64__)"));
+    assert!(h.contains("#if defined(RT_NEON_HELPERS) && defined(__clang__)"));
 }
