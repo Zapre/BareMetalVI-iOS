@@ -66,12 +66,18 @@ pub(super) fn conflicts(prior: &[Access], next: &[Access]) -> bool {
                 .iter()
                 .any(|w| w.writes && reads.iter().any(|r| r.conflicts(*w)))
         };
-        if !prior.iter().any(|p| p.writes) {
+        let Some(first) = prior.iter().find(|p| p.writes) else {
             return reads_against(prior, next);
-        }
+        };
         // Don't scan a long next list up front for a short prior wave.
-        if next.len() <= prior.len() && !next.iter().any(|n| n.writes) {
-            return reads_against(next, prior);
+        if next.len() <= prior.len() {
+            let Some(other) = next.iter().find(|n| n.writes) else {
+                return reads_against(next, prior);
+            };
+            // These two writers alone suffice to prove a conflict, never its absence.
+            if first.conflicts(*other) {
+                return true;
+            }
         }
     }
     next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
@@ -215,6 +221,34 @@ mod tests {
         }
         mixed[0].writes = true;
         assert!(conflicts(&mixed, &mixed));
+    }
+
+    #[test]
+    fn two_writers_prove_conflict_but_disjoint_writers_do_not_prove_safety() {
+        let mut prior = [span(0, 8, false, false); 80];
+        let mut next = [span(8, 16, false, true); 24];
+        prior[79] = span(100, 200, true, true);
+        next[20] = span(199, 201, true, false);
+        assert!(conflicts(&prior, &next));
+        assert!(conflicts(&next, &prior));
+        assert_eq!(
+            conflict_flags(&prior, &next),
+            WAW | PARTIAL | WHOLE_BUFFER | CONSERVATIVE
+        );
+
+        next[20].start = 200;
+        assert!(!conflicts(&prior, &next));
+        assert!(!conflicts(&next, &prior));
+        for write in [false, true] {
+            next[23] = span(100, 200, write, false);
+            assert!(conflicts(&prior, &next));
+            assert!(conflicts(&next, &prior));
+            let hazard = if write { WAW } else { RAW };
+            assert_eq!(
+                conflict_flags(&prior, &next),
+                hazard | IDENTICAL | WHOLE_BUFFER | CONSERVATIVE
+            );
+        }
     }
 
     #[test]
