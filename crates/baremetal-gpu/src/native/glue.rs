@@ -1029,7 +1029,8 @@ enum Job {
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
     Wait { queue: usize, fence: usize, initial: u64, value: u64 },
     QueueReleased(usize),
-    Present { queue: usize, keys: Vec<usize> },
+    /// `frame`: the number the frame was handed over with (`smooth::handed_over`).
+    Present { queue: usize, keys: Vec<usize>, frame: Option<u64> },
     /// Answered once every job before it has run.
     Flush(std::sync::mpsc::Sender<()>),
 }
@@ -1181,8 +1182,8 @@ fn run_job(job: Job) {
         Job::QueueReleased(queue) => {
             with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
         }
-        Job::Present { queue, keys } => {
-            present_now(queue, &keys);
+        Job::Present { queue, keys, frame } => {
+            present_now(queue, &keys, frame);
         }
         Job::Flush(done) => {
             let _ = done.send(());
@@ -1218,6 +1219,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    super::smooth::submitted(lists);
     if let Some(w) = submit_worker() {
         let live = || lists.iter().filter(|l| !l.is_null());
         let taken = live()
@@ -2567,18 +2569,18 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     super::exposure::presented();
     pass_present(resource);
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-    send(Job::Present { queue: queue as usize, keys });
+    send(Job::Present { queue: queue as usize, keys, frame: super::smooth::handed_over() });
     drop(present);
     super::textures::maybe_log_watch_trace(false);
     // The frame line is written by `present_now` (`ab::present`), on the submit thread when queued.
 }
 
-fn present_now(queue: usize, keys: &[usize]) {
+fn present_now(queue: usize, keys: &[usize], frame: Option<u64>) {
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
-        t.present(queue, keys)
+        super::smooth::presenting(frame, || t.present(queue, keys), |shown| matches!(shown, Ok(true)))
     });
     let presented = matches!(&shown, Some(Ok(true)));
     match shown {
@@ -4672,6 +4674,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
                 super::ic_trace::after(t, l, &pso);
                 super::ambient::after(l, previous_len, Some(&pso), [x, y, z].contains(&0));
                 super::metalfx::after(l, false);
+                super::smooth::after(l);
             }
             p => {
                 flow_snap_compute_missed(l, if matches!(p, Pipe::Refused(_)) { "refused" } else { "dropped" });
@@ -5944,6 +5947,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 }
                 super::ic_trace::after(t, l, &pso);
                 super::ambient::after(l, previous_len, Some(&pso), threads.contains(&0));
+                super::smooth::after(l);
             }
             p => {
                 dropped_for("a dispatch of thread counts without a host compute pipeline", refused_why(&p));
@@ -6670,6 +6674,7 @@ pub(crate) fn execute_indirect(
                         }
                         super::ic_trace::after(t, l, &pso);
                         super::ambient::after(l, previous_len, Some(&pso), false);
+                        super::smooth::after(l);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.

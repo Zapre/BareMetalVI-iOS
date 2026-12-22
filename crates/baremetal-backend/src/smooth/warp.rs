@@ -1,5 +1,5 @@
 //! Carrying a finished picture to another moment: the mathematics of the shaders that draw it
-//! (`crates/baremetal-metal/src/smooth.metal`), step by step as they do it, so that tests can
+//! (`crates/baremetal-metal/src/smooth/shader.rs`), step by step as they do it, so that tests can
 //! compare the two and measure the result.
 //!
 //! Every texel of the title's depth and motion planes has a distance and a movement since the frame

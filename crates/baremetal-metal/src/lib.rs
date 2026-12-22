@@ -51,6 +51,8 @@ pub mod metal;
 pub mod metalfx_temporal;
 #[cfg(target_vendor = "apple")]
 pub mod memory_trace;
+#[cfg(target_vendor = "apple")]
+pub mod smooth;
 #[cfg(any(target_vendor = "apple", test))]
 mod region_walk;
 pub mod pressure;

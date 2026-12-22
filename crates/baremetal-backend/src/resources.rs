@@ -990,10 +990,21 @@ pub struct UpscalePass<T> {
     pub left_out: bool,
 }
 
+/// The planes the title's own upscaler has just read, for `BAREMETAL_SMOOTH`: its motion vectors
+/// and its depth, and the number they go by.
+pub struct PlanesPass<T> {
+    pub number: u64,
+    /// The part of both, from the upper left corner, that the title drew into; `None`: all of them.
+    pub size: Option<[usize; 2]>,
+    pub motion: T,
+    pub depth: T,
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
+    Planes(&'a PlanesPass<std::rc::Rc<B::Texture>>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {

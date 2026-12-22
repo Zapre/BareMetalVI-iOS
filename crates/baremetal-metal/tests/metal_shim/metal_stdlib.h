@@ -1,4 +1,4 @@
-// What src/smooth.metal uses of Metal's standard library, for a C++ compiler: enough to run its
+// What src/smooth/shader.rs uses of Metal's standard library, for a C++ compiler: enough to run its
 // kernels one cell after another on the CPU (tests/smooth_shader.rs). C headers only, so that any
 // compiler takes it with any standard library.
 #pragma once

@@ -1,4 +1,4 @@
-//! `src/smooth.metal` against the mathematics it repeats (`baremetal_backend::smooth::warp`), cell by
+//! `src/smooth/shader.rs` against the mathematics it repeats (`baremetal_backend::smooth::warp`), cell by
 //! cell and pixel by pixel, where there is no Metal: the shader is compiled as C++ against the few
 //! names of Metal's library it uses (`metal_shim/`). The compiler is the one `CXX` names, or the
 //! first of `c++`, `clang++` and `g++` that runs; without one the tests say so and pass.
@@ -9,6 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+
+#[path = "../src/smooth/shader.rs"]
+mod shader;
 
 type V3 = [f32; 3];
 
@@ -31,8 +34,14 @@ fn program() -> Option<&'static Path> {
         let known = ["c++", "clang++", "g++"].map(PathBuf::from);
         let compiler = named.into_iter().chain(known).find(|c| works(c))?;
         let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/metal_shim");
-        let made = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("smooth_shader{}", std::env::consts::EXE_SUFFIX));
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("smooth_shader");
+        std::fs::create_dir_all(&folder).expect("a folder for the program");
+        let write = |name: &str, text: &str| {
+            std::fs::write(folder.join(name), text).expect("the shader's files");
+        };
+        write("smooth.metal", shader::SOURCE);
+        write("metal_stdlib", "#include \"metal_stdlib.h\"\n");
+        let made = folder.join(format!("run{}", std::env::consts::EXE_SUFFIX));
         let mut c = Command::new(&compiler);
         if compiler.file_stem().is_some_and(|s| s == "clang") {
             c.arg("--driver-mode=g++");
@@ -45,6 +54,8 @@ fn program() -> Option<&'static Path> {
                 "-Wno-ignored-attributes",
                 "-Wno-attributes",
             ])
+            .arg("-I")
+            .arg(&folder)
             .arg("-I")
             .arg(&shim)
             .arg(shim.join("run.cpp"))
@@ -348,8 +359,9 @@ fn ran(
 /// The share of texels that differ by more than `by` in any part.
 fn apart(a: &[[f32; 4]], b: &[[f32; 4]], by: f32) -> f64 {
     assert_eq!(a.len(), b.len());
-    let far = |(a, b): (&[f32; 4], &[f32; 4])| a.iter().zip(b).any(|(a, b)| !((a - b).abs() <= by));
-    a.iter().zip(b).filter(|&p| far(p)).count() as f64 / a.len() as f64
+    // A number that is none is not near.
+    let near = |(a, b): (&[f32; 4], &[f32; 4])| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by);
+    a.iter().zip(b).filter(|&p| !near(p)).count() as f64 / a.len() as f64
 }
 
 fn differ(a: &[u32], b: &[u32]) -> f64 {

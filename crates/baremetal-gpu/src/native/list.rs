@@ -2211,6 +2211,10 @@ pub enum Cmd<B: GraphicsBackend> {
         inputs: Vec<Option<Root<B>>>,
         root: Vec<Option<Root<B>>>,
     },
+    /// `BAREMETAL_SMOOTH`: the planes the title's upscaler read through `root` are kept, under
+    /// `number`.
+    #[cfg(target_vendor = "apple")]
+    Planes { number: u64, root: Vec<Option<Root<B>>> },
 }
 
 impl<B: GraphicsBackend> Cmd<B> {
@@ -2368,6 +2372,8 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 inputs: inputs.clone(),
                 root: root.clone(),
             },
+            #[cfg(target_vendor = "apple")]
+            Cmd::Planes { number, root } => Cmd::Planes { number: *number, root: root.clone() },
         }
     }
 }

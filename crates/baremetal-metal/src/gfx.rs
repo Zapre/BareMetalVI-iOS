@@ -14,6 +14,7 @@ use crate::resources::*;
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
+mod smooth_planes;
 mod alias_ranges;
 mod buffer_batch;
 mod order_chain;
@@ -3169,6 +3170,10 @@ impl GraphicsBackend for Metal {
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
+                Pass::Planes(pass) => {
+                    self.encode_planes(&cb, pass, order);
+                    Ok(())
+                }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
@@ -3195,7 +3200,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) | Pass::Planes(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {

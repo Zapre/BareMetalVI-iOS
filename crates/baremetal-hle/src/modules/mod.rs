@@ -12,6 +12,8 @@ pub mod app_state;
 #[cfg(target_vendor = "apple")]
 pub mod apu;
 pub mod audio;
+#[cfg(any(all(target_vendor = "apple", target_arch = "aarch64"), test))]
+pub(crate) mod camera;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;

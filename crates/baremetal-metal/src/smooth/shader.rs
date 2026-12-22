@@ -1,7 +1,11 @@
+//! The shaders of `BAREMETAL_SMOOTH`, compiled by the device when the presenter starts.
+
+/// Metal source. `tests/smooth_shader.rs` compiles it too.
+pub const SOURCE: &str = r#"
 // Pictures between the title's own frames (BAREMETAL_SMOOTH): the mathematics of
 // crates/baremetal-backend/src/smooth/warp.rs, which explains it, step by step the same.
 // tests/smooth_shader.rs compiles this file as C++ and compares the two, so it keeps to what
-// tests/metal_shim/metal_stdlib has: no swizzles of more than one component, no matrices.
+// tests/metal_shim/metal_stdlib.h has: no swizzles of more than one component, no matrices.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -346,3 +350,4 @@ fragment float4 smooth_fragment(Corner in [[stage_in]],
     }
     return float4(colour.x, colour.y, colour.z, 1.0);
 }
+"#;

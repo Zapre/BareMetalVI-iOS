@@ -26,6 +26,8 @@ const KEPT: usize = 16;
 /// Frames that come at less than this many times the presenter's interval are shown as they come;
 /// from more than the second on, pictures are shown between them again.
 const ENOUGH: [f64; 2] = [1.1, 1.3];
+/// But only after so many of them in a row: not the few that catch up after a slow one.
+const IN_A_ROW: u32 = 15;
 
 /// Whether `b` is another shot than `a`, not the next frame of it.
 fn is_cut(a: &View, b: &View) -> bool {
@@ -48,6 +50,8 @@ struct Frame {
     title: f64,
     step: f64,
     view: Option<View>,
+    /// How far from the eye what the camera follows was taken to be (metres).
+    follow: f32,
     /// Whether the picture can be carried to other moments (the planes for it were kept).
     carried: bool,
     /// Whether the moments between the frame before and this one can be shown.
@@ -94,10 +98,12 @@ pub struct Timeline {
     /// How many steps behind the moment shown is when a picture comes, at least.
     behind: f64,
     /// How far from the eye what the camera follows is (metres).
-    follow: f32,
-    /// The presenter's interval, and whether the title keeps up with it by itself.
+    pub follow: f32,
+    /// The presenter's interval, whether the title keeps up with it by itself, and for how many
+    /// pictures in a row it has come that quickly.
     wanted: f64,
     enough: bool,
+    quick: u32,
     counts: Counts,
 }
 
@@ -118,6 +124,7 @@ impl Timeline {
             follow,
             wanted: 1.0 / per_second,
             enough: false,
+            quick: 0,
             counts: Counts::default(),
         }
     }
@@ -145,6 +152,7 @@ impl Timeline {
             title,
             step,
             view,
+            follow: self.follow,
             carried,
             joined,
         });
@@ -197,7 +205,9 @@ impl Timeline {
             _ => self.interval = None,
         }
         let bound = self.wanted * ENOUGH[usize::from(self.enough)];
-        self.enough = self.interval.is_some_and(|i| i < bound);
+        let quick = self.interval.is_some_and(|i| i < bound);
+        self.quick = if quick { self.quick + 1 } else { 0 };
+        self.enough = quick && (self.enough || self.quick >= IN_A_ROW);
         if let Some(at) = self.frame(number).map(|f| f.at) {
             self.lead = mean(self.lead, now - at);
         }
@@ -292,17 +302,17 @@ impl Timeline {
                 .zip(next)
                 .map(|(a, b)| a.toward(&b, (since / step) as f32))
         };
-        let warp = |from: Option<View>, ahead: f32| match (from, camera) {
-            (Some(from), Some(to)) => Warp::new(&from, &to, ahead, self.follow),
+        let warp = |from: &Frame, ahead: f32| match (from.view, camera) {
+            (Some(view), Some(to)) => Warp::new(&view, &to, ahead, from.follow),
             _ => Warp::straight(ahead),
         };
         // Its own movement is measured in steps of its own.
         let before = last.filter(|f| since < 0.0 && f.carried);
-        let before = before.map(|f| warp(f.view, ((to - f.title) / f.step) as f32));
+        let before = before.map(|f| warp(f, ((to - f.title) / f.step) as f32));
         Some(Shown {
             number,
             ahead,
-            warp: Some(warp(picture.view, ahead)),
+            warp: Some(warp(&picture, ahead)),
             before,
         })
     }
@@ -310,9 +320,9 @@ impl Timeline {
     /// What carries the picture of frame `number` to the camera of the frame before (`ahead` -1),
     /// which its motion vectors are measured against.
     fn before(&self, number: u64) -> Warp {
-        let view = |n: u64| self.frame(n).and_then(|f| f.view);
-        match (view(number), number.checked_sub(1).and_then(view)) {
-            (Some(now), Some(was)) => Warp::new(&now, &was, -1.0, self.follow),
+        let seen = |n: u64| self.frame(n).and_then(|f| Some((f.view?, f.follow)));
+        match (seen(number), number.checked_sub(1).and_then(seen)) {
+            (Some((now, follow)), Some((was, _))) => Warp::new(&now, &was, -1.0, follow),
             _ => Warp::straight(-1.0),
         }
     }
@@ -571,8 +581,16 @@ mod tests {
     fn a_title_that_keeps_up_is_shown_as_it_is() {
         let mut line = Timeline::new(30.0, 0.5, 4.0);
         let (mut at, mut number, mut title) = (1.0, 0u64, 0.0);
-        for (interval, flat) in [(0.033, true), (0.040, true), (0.050, false), (0.040, false)] {
-            for _ in 0..30 {
+        for (interval, flat, times) in [
+            (0.033, true, 30),
+            (0.040, true, 30),
+            (0.050, false, 30),
+            (0.040, false, 30),
+            // A few that catch up after a slow one are not many.
+            (0.400, false, 1),
+            (0.010, false, 10),
+        ] {
+            for _ in 0..times {
                 at += interval;
                 title += step_of(interval);
                 line.handed_over(at, Some(turning(title)), true);

@@ -110,6 +110,8 @@ mod present_dump;
 mod present_planes;
 #[cfg(target_vendor = "apple")]
 mod metalfx;
+#[cfg(target_vendor = "apple")]
+pub mod smooth;
 pub mod prep_error;
 #[cfg(target_vendor = "apple")]
 mod root_words;
@@ -126,6 +128,8 @@ pub(crate) mod skips;
 mod value_writes;
 pub mod memory;
 pub use memory::{set_pool_release_hook, watch_value_writes, what_covers};
+/// The title's camera, for `smooth::set_camera`.
+pub use baremetal_backend::smooth::view::View;
 #[cfg(target_vendor = "apple")]
 pub mod offline;
 #[cfg(target_vendor = "apple")]

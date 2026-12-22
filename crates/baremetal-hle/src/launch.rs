@@ -481,6 +481,7 @@ fn connect_gpu() {
     );
     // A released pool's mapping stays until the GPU work submitted before has finished.
     baremetal_gpu::native::set_pool_release_hook(crate::modules::xmem_physical::let_go_of_pool);
+    baremetal_gpu::native::smooth::set_camera(crate::modules::camera::drawing);
 }
 
 /// The system told the app that memory is short: gives back what this layer can do without (the packed-data
