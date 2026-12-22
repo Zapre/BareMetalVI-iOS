@@ -235,6 +235,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
     }
 
+    /// A read-only image snapshot may serve another slot between cache sweeps.
+    /// The stamp keeps the original generation for removal in refresh_spans.
+    /// Neither a successful replay nor a failed check extends that lifetime.
+    fn reusable_sampled_image(
+        &self,
+        heap: &NativeHeap<B>,
+        cached: &CachedMirror<B::Descriptor>,
+        memory: u64,
+        epoch: u64,
+    ) -> bool {
+        let stamp = &cached.stamp;
+        let buffer_epoch::Follows::Sampled { start, end, proven, tables } = &stamp.follows else {
+            return false;
+        };
+        let Some((key, version)) = stamp.resources else { return false };
+        // An independently backed, full-mip read-only image is the only type
+        // registered for sampled ranges. Exclude placed views even there.
+        if self.buffer_follow != buffer_epoch::Mode::Ranges
+            || stamp.memory >= memory || version == 0 || key == 0
+            || cached.image != Some(key) || cached.span.is_some() || cached.title.is_some()
+            || cached.typed.is_some() || cached.pending != (false, false)
+            || cached.twin_uav.is_some() || cached.twin_srv.is_some() || cached.depth_srv.is_some()
+            || *tables != Self::image_tables(heap) || self.resource_version(key) != version
+            || self.sampled_ranges.borrow().get(&key) != Some(&(*start, *end))
+            || self.unordered.borrow().contains(&key)
+            || !matches!(self.resources.borrow().get(&key), Some(Res::Texture(_)))
+            || !matches!(crate::descriptor::view_records().get(stamp.record),
+                        Ok(crate::descriptor::View::Shader(r, _)) if *r == key)
+        {
+            return false;
+        }
+        let from = proven.get();
+        if from > memory || (from != memory && !self.image_log.borrow_mut().unchanged(
+            from, memory, *start..*end, || self.memory.generation(),
+            || self.memory.image_changes(from, memory),
+        )) || self.memory.generation() != memory {
+            return false;
+        }
+        proven.set(memory);
+        stamp.epoch.set(epoch);
+        true
+    }
+
     pub(super) fn cached_mirror(
         &self,
         heap: &NativeHeap<B>,
@@ -249,7 +292,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(c) = cache.get_mut(&record) else {
             return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
         };
-        if c.kind != heap.kind || !self.stamp_current(&c.stamp, memory, epoch)
+        if c.kind != heap.kind || (!self.stamp_current(&c.stamp, memory, epoch)
+            && !(self.sampled_replay && self.reusable_sampled_image(heap, c, memory, epoch)))
             || c.span.is_some_and(|(key, version)| self.spans.borrow().get(&key).is_none_or(|s| s.version != version))
         {
             self.note_cache_removal(record, false);

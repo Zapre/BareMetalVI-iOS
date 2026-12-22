@@ -2918,6 +2918,75 @@ fn cached_views_match_uncached_buffers_images_samplers_depth_and_spans() {
 }
 
 #[test]
+fn sampled_replay_keeps_only_live_independent_image_snapshots_between_sweeps() {
+    use crate::descriptor::View;
+    let base = 0x7600_0000;
+    for case in ["on", "off", "second", "version", "overlap", "gap", "sweep", "tables",
+                 "unordered", "missing", "remap", "wrong_mode", "evict", "release", "levels"] {
+        let mut h = NativeHost::new(Recording::default());
+        h.cache_mirrors = true;
+        h.sampled_replay = case != "off";
+        h.buffer_follow = buffer_epoch::Mode::Ranges;
+        let mut records = [0u32; 128];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+        let pool = PoolInfo { id: 201, base: 0x3400_0000, len: 65536, memory_entry: None };
+        h.memory.mapped(base, pool.len, &pool, 0);
+        h.refresh_spans();
+        let key = start as usize;
+        h.register_texture(key, &Rc::new(11));
+        h.record_sampled_range(key, base as u64, pool.len as u64);
+        let copy = |index| {
+            let handle = start + index * 32u64;
+            crate::descriptor::record(handle, View::Shader(key, None));
+            handle
+        };
+        assert!(h.mirror(copy(0)).unwrap());
+        let hits = h.backend.replays.get();
+        h.memory.unmapped(base - 1, 1);
+        match case {
+            "version" => h.register_texture(key, &Rc::new(99)),
+            "overlap" => h.memory.unmapped(base + pool.len - 1, 1),
+            "gap" => for _ in 0..17000 { h.memory.unmapped(0x1000, 1); },
+            "sweep" => { h.refresh_spans(); }
+            "tables" => { h.view_addresses(&heap).unwrap(); }
+            "unordered" => { h.unordered.borrow_mut().insert(key); }
+            "missing" => { h.sampled_ranges.borrow_mut().remove(&key); }
+            "remap" => h.memory.mapped(base, pool.len, &pool, 0),
+            "wrong_mode" => h.buffer_follow = buffer_epoch::Mode::Off,
+            "evict" => { h.evict_texture(key); }
+            "release" => { h.release_resource(key); }
+            "levels" => h.set_dropped_levels(key, 1, 1),
+            _ => {}
+        }
+        let ok = h.mirror(copy(1)).unwrap();
+        assert_eq!(h.backend.replays.get() - hits, u64::from(matches!(case, "on" | "second")), "{case}");
+        if matches!(case, "evict" | "release") {
+            assert!(!ok || heap.heap.borrow()[&1].0 == 0, "{case}");
+            continue;
+        }
+        assert!(ok, "{case}");
+        if case != "levels" {
+            assert_eq!(heap.heap.borrow()[&1].0, if case == "version" { 99 } else { 11 }, "{case}");
+        }
+        if case == "on" {
+            // Reusing an entry must never stop the next sweep from retiring it.
+            h.refresh_spans();
+            assert!(h.mirror(copy(2)).unwrap());
+            assert_eq!(h.backend.replays.get(), hits + 1);
+        }
+        if case == "second" {
+            h.memory.unmapped(base + pool.len, 1);
+            assert!(h.mirror(copy(2)).unwrap());
+            assert_eq!(h.backend.replays.get(), hits + 2);
+            h.memory.unmapped(base, 1);
+            assert!(h.mirror(copy(3)).unwrap());
+            assert_eq!(h.backend.replays.get(), hits + 2);
+        }
+    }
+}
+
+#[test]
 fn fresh_copies_invalidate_after_release_registration_remap_and_span_refresh() {
     use crate::descriptor::View;
     let mut h = NativeHost::new(Recording::default());

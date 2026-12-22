@@ -106,7 +106,7 @@ pub(super) struct RangeLog {
 }
 
 impl RangeLog {
-    fn unchanged(
+    pub(super) fn unchanged(
         &mut self,
         from: u64,
         to: u64,
@@ -184,8 +184,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         u8::from(heap.addresses.borrow().is_some()) | (u8::from(heap.strides.borrow().is_some()) << 1)
     }
 
-    /// Reuse only the existing slot. Cross-slot snapshot replay still goes through
-    /// stamp_current, which requires the original generation for image snapshots.
+    /// Check the existing slot. Cross-slot replay has its own stricter eligibility
+    /// check for sampled images when SAMPLED_REPLAY is enabled.
     pub(super) fn slot_current(
         &self, heap: &NativeHeap<B>, index: usize, stamp: &MirrorStamp, memory: u64, epoch: u64,
         ticket_live: impl FnOnce() -> bool,
