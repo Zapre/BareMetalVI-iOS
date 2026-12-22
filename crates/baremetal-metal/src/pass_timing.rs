@@ -70,9 +70,19 @@ struct Compute {
     indirect: usize,
     buffers: usize,
     barriers: usize,
+    groups: usize,
+    threads: usize,
 }
 
 impl Compute {
+    /// Only direct dispatches expose their dimensions here. Never inspect indirect buffers.
+    /// Very large counts saturate into the last bin, including products beyond usize.
+    fn direct_volume(&mut self, groups: [usize; 3], threads: [usize; 3]) {
+        let n = groups.into_iter().fold(1usize, usize::saturating_mul);
+        self.groups = self.groups.saturating_add(n);
+        self.threads = self.threads.saturating_add(threads.into_iter().fold(n, usize::saturating_mul));
+    }
+
     fn record(&mut self, indirect: bool, buffer_only: bool, barrier: bool) {
         self.dispatches += 1;
         self.indirect += usize::from(indirect);
@@ -103,6 +113,8 @@ struct Breakdown {
     arguments: [Bin; 3],
     access: [Bin; 3],
     barriers: [Bin; 5],
+    groups: [Bin; 7],
+    threads: [Bin; 7],
 }
 
 impl Breakdown {
@@ -128,6 +140,15 @@ impl Breakdown {
                 let composition = |k| if k == 0 { 0 } else if k == n { 1 } else { 2 };
                 self.dispatches[[4, 32, 127, 512].partition_point(|&limit| n > limit)].add(ticks);
                 self.arguments[composition(c.indirect)].add(ticks);
+                // Pass times cannot be divided between direct and indirect work.
+                // Keep the full time of a mixed pass in its own bin on both axes.
+                let volume = |n: usize, limits: [usize; 4]| match composition(c.indirect) {
+                    0 => limits.partition_point(|&limit| n > limit),
+                    1 => 5,
+                    _ => 6,
+                };
+                self.groups[volume(c.groups, [16, 256, 4096, 65536])].add(ticks);
+                self.threads[volume(c.threads, [1024, 16384, 262144, 4194304])].add(ticks);
                 self.access[composition(c.buffers)].add(ticks);
                 self.barriers[[0, 4, 32, 127].partition_point(|&limit| c.barriers > limit)].add(ticks);
             }
@@ -153,6 +174,8 @@ impl Breakdown {
         axis(&mut out, "args", &self.arguments, ["direct", "indirect", "mixed"], unit);
         axis(&mut out, "access", &self.access, ["unknown", "buffers", "mixed"], unit);
         axis(&mut out, "barriers", &self.barriers, ["0", "1-4", "5-32", "33-127", "128+"], unit);
+        axis(&mut out, "groups", &self.groups, ["0-16", "17-256", "257-4096", "4097-65536", "65537+", "indirect", "mixed"], unit);
+        axis(&mut out, "threads", &self.threads, ["0-1024", "1025-16384", "16385-262144", "262145-4194304", "4194305+", "indirect", "mixed"], unit);
         out
     }
 }
@@ -483,6 +506,9 @@ pub(crate) fn compute_key(
     let mut c = Compute::default();
     let ids = tally(active.iter().map(|(d, before)| {
         c.record(d.indirect.is_some(), d.heap_access.buffer_only, barriers_enabled && before.is_set());
+        if d.indirect.is_none() {
+            c.direct_volume(d.groups, d.threads_per_group);
+        }
         Retained::as_ptr(&d.pipeline.0) as *const u8 as usize
     }));
     let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (pipe_name(k), n)).collect();
@@ -617,6 +643,8 @@ mod tests {
             " args.direct=1/3.000 args.indirect=1/1.000 args.mixed=1/2.000",
             " access.unknown=1/3.000 access.buffers=1/1.000 access.mixed=1/2.000",
             " barriers.0=2/4.000 barriers.1-4=1/2.000",
+            " groups.0-16=1/3.000 groups.indirect=1/1.000 groups.mixed=1/2.000",
+            " threads.0-1024=1/3.000 threads.indirect=1/1.000 threads.mixed=1/2.000",
         ));
     }
 
@@ -626,13 +654,35 @@ mod tests {
         for (dispatches, barriers) in [(1, 0), (4, 1), (5, 4), (32, 5), (33, 32), (127, 33), (128, 127), (512, 128), (513, 512)] {
             b.add(Work::Compute(Compute { dispatches, barriers, ..Compute::default() }), 100);
         }
-        for axis in [&b.kind[..], &b.dispatches, &b.arguments, &b.access, &b.barriers] {
+        for axis in [&b.kind[..], &b.dispatches, &b.arguments, &b.access, &b.barriers, &b.groups, &b.threads] {
             assert_eq!(axis.iter().map(|v| v.passes).sum::<u64>(), 9);
             assert_eq!(axis.iter().map(|v| v.ticks).sum::<u64>(), 900);
         }
         assert_eq!(b.dispatches.map(|v| v.passes), [2, 2, 2, 2, 1]);
         assert_eq!(b.barriers.map(|v| v.passes), [1, 2, 2, 2, 2]);
         assert_eq!(Breakdown::default().report(1.0), "passes/ms");
+    }
+
+    #[test]
+    fn direct_volumes_sum_and_saturate_without_counting_mixed_work() {
+        let mut b = Breakdown::default();
+        let mut c = Compute::default();
+        for _ in 0..2 {
+            c.record(false, true, false);
+            c.direct_volume([2, 2, 2], [8, 8, 1]);
+        }
+        assert_eq!((c.groups, c.threads), (16, 1024));
+        b.add(Work::Compute(c), 100);
+        c.record(false, true, true);
+        c.direct_volume([1, 1, 1], [1, 1, 1]);
+        b.add(Work::Compute(c), 200);
+        c.direct_volume([usize::MAX, 2, 1], [1024, 1, 1]);
+        assert_eq!((c.groups, c.threads), (usize::MAX, usize::MAX));
+        b.add(Work::Compute(c), 300);
+        c.record(true, false, false);
+        b.add(Work::Compute(c), 400);
+        assert_eq!(b.groups.map(|v| v.ticks), [100, 200, 0, 0, 300, 0, 400]);
+        assert_eq!(b.threads.map(|v| v.ticks), [100, 200, 0, 0, 300, 0, 400]);
     }
 
     #[test]
