@@ -90,6 +90,8 @@ pub mod wait;
 #[path = "gpk/xz.rs"]
 pub mod xz;
 
+#[allow(unused_imports)] // (tools/gpk-check takes this file without the rest of the crate)
+pub(crate) use clips::{by_the_library, reading};
 pub use gaps::Refused;
 
 /// Where a pack's bytes come from: positioned reads, callable from several threads.

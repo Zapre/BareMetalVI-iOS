@@ -34,7 +34,7 @@
 //! Bytes that are there are never changed, except the header and table of a clip with holes.
 
 use super::{ABSENT, Error, More, Pack, REFUSED, Source, u32_at, uncovered};
-use crate::modules::movie_reads::by_the_library;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -56,6 +56,24 @@ const ALPHA: u32 = 0x10_0000;
 
 /// Movies with holes that were made whole, since the start.
 pub(super) static MADE_WHOLE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static READING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `read`, a read of the movie library's (`modules/movie_reads.rs` knows them from others).
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn reading<T>(read: impl FnOnce() -> T) -> T {
+    let before = READING.replace(true);
+    let done = read();
+    READING.set(before);
+    done
+}
+
+/// Whether the calling thread is in a read of the movie library's.
+pub(crate) fn by_the_library() -> bool {
+    READING.get()
+}
 
 fn put(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());

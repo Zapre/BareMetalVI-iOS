@@ -8,35 +8,19 @@
 //!
 //! Here the host takes the place of that one import, found by its name, and gives the library a
 //! `read` that calls the title's: a `ReadFile` made meanwhile, on that thread, is the library's
-//! ([`by_the_library`]). Nothing else changes for the title or the library.
+//! ([`super::gpk::by_the_library`]). Nothing else changes for the title or the library.
 //!
 //! It is good for one thing, and done only where that is wanted ([`super::gpk::movies_go_on`])
 //! and `BAREMETAL_OFFLINE_GAPS_ASKER` asks for it: offline, a clip of which nothing is there, not
 //! even its first page, is known for a clip by who asks for it. In the archive that holds nothing
 //! but clips that is known without this.
 
-use std::cell::Cell;
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+use super::gpk::reading;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const LIBRARY: &str = "bink2scarlett.dll";
 const SETTER: &str = "BinkSetOSFileCallbacks";
-
-thread_local! {
-    static READING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Runs `read`, a read of the movie library's.
-pub(crate) fn reading<T>(read: impl FnOnce() -> T) -> T {
-    let before = READING.replace(true);
-    let done = read();
-    READING.set(before);
-    done
-}
-
-/// Whether the calling thread is in a read of the movie library's.
-pub(crate) fn by_the_library() -> bool {
-    READING.get()
-}
 
 /// The title's own `read`, which the host's calls.
 static READ: AtomicU64 = AtomicU64::new(0);
@@ -151,6 +135,7 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::gpk::by_the_library;
     use baremetal_pe::{ImportEntry, ImportModule, ImportSymbol};
 
     #[test]

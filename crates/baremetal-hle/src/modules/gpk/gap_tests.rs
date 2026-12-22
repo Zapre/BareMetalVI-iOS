@@ -1,7 +1,7 @@
 // Reads at holes in the offline files: what the title does with a failure, and what that costs.
 use super::*;
 use crate::modules::gpk::gaps::Policy;
-use crate::modules::movie_reads;
+use crate::modules::gpk::reading;
 use std::time::Duration;
 
 pub(super) const PAGE: usize = 4096;
@@ -121,7 +121,7 @@ impl<'a, S: Source> Title<'a, S> {
     /// library is told that it has everything it asked for.
     pub(super) fn for_library(&mut self, at: u64, out: &mut [u8]) -> Result<usize, Stuck> {
         match self.watched {
-            true => movie_reads::reading(|| self.pages_for_library(at, out)),
+            true => reading(|| self.pages_for_library(at, out)),
             false => self.pages_for_library(at, out),
         }
     }
