@@ -159,12 +159,12 @@ extern "efiapi" fn max_frames(_this: *mut Simple, _wave: *const u8, out: *mut u3
 }
 
 /// Mono float is what objects carry.
-fn object_format(wave: *const u8) -> bool {
-    parse_format(wave).is_some_and(|f| f.channels == 1 && f.float && f.bits == 32)
+fn object_rate(wave: *const u8) -> Option<u32> {
+    parse_format(wave).filter(|f| f.channels == 1 && f.float && f.bits == 32).map(|f| f.rate)
 }
 
 extern "efiapi" fn format_supported(_this: *mut Simple, wave: *const u8) -> HRESULT {
-    if object_format(wave) { S_OK } else { super::AUDCLNT_E_UNSUPPORTED_FORMAT }
+    if object_rate(wave).is_some() { S_OK } else { super::AUDCLNT_E_UNSUPPORTED_FORMAT }
 }
 
 extern "efiapi" fn stream_available(
@@ -296,10 +296,10 @@ extern "efiapi" fn activate_stream(
             size,
         )
     };
-    if !object_format(format) {
+    let Some(requested_rate) = object_rate(format) else {
         warn_once("spatial stream with an object format other than mono float".into());
         return super::AUDCLNT_E_UNSUPPORTED_FORMAT;
-    }
+    };
     let shared = Shared::new(STEREO, PERIOD * 5, PERIOD);
     if let Some((least, most)) = lead_ms(
         baremetal_core::switches::AUDIO_LEAD_MS.var().ok().as_deref(),
@@ -327,6 +327,8 @@ extern "efiapi" fn activate_stream(
         }
     };
     tracing::info!(
+        requested_rate,
+        output_rate = MIX_RATE,
         static_mask = mask,
         max_dynamic = max,
         params = size,
@@ -657,6 +659,22 @@ mod tests {
                 last: None,
             })),
         }
+    }
+
+    #[test]
+    fn report_requested_rate_without_changing_format_support() {
+        let mut wave = [0u8; 18];
+        wave[..2].copy_from_slice(&3u16.to_le_bytes());
+        wave[2..4].copy_from_slice(&1u16.to_le_bytes());
+        wave[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert_eq!(object_rate(wave.as_ptr()), None);
+        for rate in [44_100u32, MIX_RATE, 96_000] {
+            wave[4..8].copy_from_slice(&rate.to_le_bytes());
+            assert_eq!(object_rate(wave.as_ptr()), Some(rate));
+        }
+        wave[2..4].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(object_rate(wave.as_ptr()), None);
+        assert_eq!(object_rate(std::ptr::null()), None);
     }
 
     #[test]
