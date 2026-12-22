@@ -64,6 +64,19 @@ pub fn first_window_drawable_presented() -> bool {
     FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == DRAWABLE_PRESENTED
 }
 
+/// A drawable was presented, at `seconds` (0: it never reached the display).
+pub(crate) fn window_drawable(seconds: f64) {
+    #[cfg(target_os = "ios")]
+    crate::display_stats::DISPLAY.note(seconds);
+    if seconds > 0.0 && FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
+        FIRST_WINDOW_DRAWABLE.store(DRAWABLE_PRESENTED, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn window_hidden() -> bool {
+    HIDDEN.load(Ordering::Relaxed)
+}
+
 /// Tells the presents whether their window can be seen (see [`HIDDEN`]).
 pub fn set_window_hidden(hidden: bool) {
     if HIDDEN.swap(hidden, std::sync::atomic::Ordering::Relaxed) != hidden {
@@ -322,6 +335,7 @@ impl PresentBackend for Metal {
             .dev
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|e| e.localizedDescription().to_string())?;
+        crate::smooth::start(self, &layer, reporting_hdr());
         let (acquisition, requests) = std::sync::mpsc::channel();
         let (results, drawables) = std::sync::mpsc::sync_channel(1);
         let layer = AcquisitionLayer(layer);
@@ -386,6 +400,11 @@ impl PresentBackend for Metal {
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
+        // BAREMETAL_SMOOTH: the presenter shows it; the title goes on at once.
+        if let Some(hub) = crate::smooth::hub() {
+            surface.frames.set(surface.frames.get() + 1);
+            return hub.take(self, queue, sources, window_hidden()).map(|()| true);
+        }
         // A hidden window shows nothing; a drawable asked for already is still taken below.
         if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && !surface.acquiring.get() {
             surface.frames.set(surface.frames.get() + 1);
@@ -450,12 +469,7 @@ impl PresentBackend for Metal {
             if cfg!(target_os = "ios") || FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
                 let presented = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
                     // SAFETY: Metal gives the callback the drawable it just presented.
-                    let seconds = unsafe { shown.as_ref() }.presentedTime();
-                    #[cfg(target_os = "ios")]
-                    crate::display_stats::DISPLAY.note(seconds);
-                    if seconds > 0.0 && FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
-                        FIRST_WINDOW_DRAWABLE.store(DRAWABLE_PRESENTED, Ordering::Relaxed);
-                    }
+                    window_drawable(unsafe { shown.as_ref() }.presentedTime());
                 });
                 // SAFETY: Metal copies the block before returning.
                 unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
