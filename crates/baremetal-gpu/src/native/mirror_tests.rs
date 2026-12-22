@@ -503,14 +503,24 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
         memory_entry: None,
     };
     for entry_mode in [EntryMode::Off, EntryMode::On] {
-        let hosts = [PrepMode::Off, PrepMode::On, PrepMode::Verify].map(|mode| {
+        // Compare direct ticket loads with a full copied span over the same slots.
+        let hosts = [
+            (PrepMode::Off, true),
+            (PrepMode::On, true),
+            (PrepMode::Verify, true),
+            #[cfg(any(target_vendor = "apple", windows))]
+            (PrepMode::On, false),
+        ].map(|(mode, loads)| {
             let mut h = NativeHost::new(Recording::default());
+            h.record_loads = loads;
             h.quick_run = quick_run::Switch::new(mode);
             h.entry_mode.set(entry_mode);
             h.memory.mapped(BASE as usize, pool.len, &pool, 0);
             h.memory.mapped(SECOND as usize, pool.len, &pool, 0);
             h.register_buffer(key, BASE, pool.len as u64);
             let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+            heap.records.set(super::super::list::Records::Owned);
+            assert_eq!(h.records_readable(&heap), loads);
             h.view_addresses(&heap).unwrap();
             h.view_strides(&heap).unwrap();
             let root = [Some(Root::Table(heap.clone(), 0))];

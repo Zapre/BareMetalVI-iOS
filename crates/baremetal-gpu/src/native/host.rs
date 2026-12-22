@@ -3887,7 +3887,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Shared with the ordered path. Stamps, pending attempts, and view records use the
     /// same comparison and classification in both modes.
-    fn classify_changes(
+    fn classify_changes<const WITH_GUEST: bool>(
         &self,
         heap: &NativeHeap<B>,
         indices: impl IntoIterator<Item = usize>,
@@ -3899,14 +3899,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
         let resources = self.resources.borrow();
-        let guest_heap = self.guest_heap(heap);
+        debug_assert!(WITH_GUEST || !self.guest_heap(heap));
+        let guest_heap = WITH_GUEST && self.guest_heap(heap);
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
         let mut views = None;
         let mut stamps = mirrored.cursor();
-        let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
-        stale.clear();
-        let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
-        to_clear.clear();
+        let (mut stale, mut to_clear) = if guest_heap {
+            (self.guest_stale.take(), self.guest_clear.take())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        debug_assert!(stale.is_empty() && to_clear.is_empty());
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
         for index in indices {
             let (record, _, guest) = record_of(index);
@@ -3968,6 +3971,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 quick.push((index, record, kind));
             }
         }
+        if !guest_heap { return; }
         drop((mirrored, pending, views, guest_state));
         for &index in &to_clear {
             self.clear_guest_entry(heap, index);
@@ -4911,9 +4915,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
                     let indices = batch.ordered_slots(table.1, ordered);
-                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, saved, record_of);
+                    self.classify_changes::<true>(h, indices.iter().copied(), dependencies, &mut quick, saved, record_of);
+                } else if loads && !guest_heap {
+                    // A readable resource heap without guest descriptors needs only the ticket.
+                    // Keep the single volatile load inside the loop and avoid returning a whole
+                    // optional guest slot across a call for each entry in a contiguous range.
+                    self.classify_changes::<false>(h, *at..end, dependencies, &mut quick, saved, |index| {
+                        debug_assert!(index < h.count);
+                        // SAFETY: records_readable covers the whole heap, and gaps are subsets
+                        // of table_span, bounded by h.count. Use the same handle as scan_record.
+                        (unsafe { record_loaded(h.start + (index * step) as u64) }, true, None)
+                    });
                 } else {
-                    self.classify_changes(h, *at..end, dependencies, &mut quick, saved, record_of);
+                    self.classify_changes::<true>(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
                 exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, |(index, record, kind)| {
                     mirror_entry(index, record, true, kind, classified);

@@ -272,7 +272,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                self.classify_changes(heap, span, dependencies, &mut quick, None, |index| {
+                self.classify_changes::<false>(heap, span, dependencies, &mut quick, None, |index| {
                     // SAFETY: records_readable covers the whole heap, including this slot.
                     (unsafe { record_loaded(heap.start + index as u64 * step) }, true, None)
                 });
