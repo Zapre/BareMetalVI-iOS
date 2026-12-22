@@ -20,7 +20,7 @@ Items, parted by commas (or spaces, semicolons, line ends):
 - `off` (or `0` alone): the whole feature is off, the file too.
 
 Numbers are decimal, whole ones also hex (`0xF1`), `f32` also as `1e9`. Of two items for one place the later
-counts. A bad item gives one warning that names it; the others work. At most 64 items.
+counts. A bad item gives one warning that names it (the first 16 do); the others work. At most 64 items.
 
 Example: `BAREMETAL_TITLE_VALUES=rt_off=1,cascades=0xF3,lod0=0.8,@A95E010:f32=0.5`
 
@@ -77,8 +77,9 @@ value back.
   the number is 1. It asks right before whether a reset is wanted, and that question is answered here: both
   are the title's own again before the answer.
 - `tex_budget` only goes up, to the size of the title's pool at the most. When a lower one is asked for, or the
-  item goes, it never goes below what is handed out at that moment. The raise of `BAREMETAL_STREAM_RELIEF` is
-  left alone, but it goes back to the number that was held when it began.
+  item goes, it never goes below what is handed out at that moment, and follows that down frame by frame until
+  it is where it was asked to be. The raise of `BAREMETAL_STREAM_RELIEF` is left alone. On the way down
+  the title is refused every load, as at any full budget: to go lower, a new launch is gentler.
 - `meters` is a word of each loudness meter. They are looked for every 60 frames, as the title makes more of them
   at a load; one that does not look like a meter is not written. The log says how many there were at the change.
 - `rt_off` is a byte in one of the title's drawing phases. The phase is looked for in the title's list (30 to

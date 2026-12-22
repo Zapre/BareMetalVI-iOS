@@ -303,11 +303,22 @@ pub(super) struct Asked {
 /// The most items one source may have.
 const MOST: usize = 64;
 
+/// The most bad items that are named: each is a line of the log, and a file may be no list of values at all.
+const MOST_BAD: usize = 16;
+
+/// As much of `text` as a line of the log takes.
+fn short(text: &str) -> &str {
+    text.char_indices()
+        .nth(48)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
 /// Reads the items of `text`: `<name>=<value>`, `@<hex offset>:<f32|i32|u32|u64|u8>=<value>` or `off`, parted
 /// by commas, semicolons, spaces or line ends; `#` starts a comment that runs to the end of its line. Of
 /// two items for one place the later counts.
 pub(super) fn parse(text: &str) -> Asked {
     let mut asked = Asked::default();
+    let mut unnamed = 0usize;
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.split('#').next().unwrap_or_default();
         // Spaces around an equals sign part nothing.
@@ -318,14 +329,23 @@ pub(super) fn parse(text: &str) -> Asked {
                 asked.off = true;
                 continue;
             }
-            match item(word) {
-                Ok(_) if asked.items.len() == MOST => {
-                    asked.bad.push(format!("{word}: more than {MOST} items"));
+            let why = match item(word) {
+                Ok(_) if asked.items.len() == MOST => format!("more than {MOST} items"),
+                Ok(item) => {
+                    put(&mut asked.items, item);
+                    continue;
                 }
-                Ok(item) => put(&mut asked.items, item),
-                Err(why) => asked.bad.push(format!("{word}: {why}")),
+                Err(why) => why,
+            };
+            if asked.bad.len() == MOST_BAD {
+                unnamed += 1;
+            } else {
+                asked.bad.push(format!("{}: {why}", short(word)));
             }
         }
+    }
+    if unnamed > 0 {
+        asked.bad.push(format!("and {unnamed} more"));
     }
     asked
 }
@@ -371,7 +391,7 @@ fn item(word: &str) -> Result<Item, String> {
     let kind = item.kind;
     let bits = kind
         .bits(value)
-        .ok_or_else(|| format!("{value} is no {}", kind.word()))?;
+        .ok_or_else(|| format!("{} is no {}", short(value), kind.word()))?;
     if let Some(named) = NAMED.iter().find(|n| n.name == item.name) {
         let (least, most) = named.range;
         if !(least..=most).contains(&kind.number(bits)) {
@@ -579,6 +599,82 @@ mod tests {
             .collect();
         let asked = parse(&many);
         assert_eq!((asked.items.len(), asked.bad.len()), (MOST, 70 - MOST));
+    }
+
+    /// Each bad item is a line in the phone's log: a file that is no list of values must not fill it.
+    #[test]
+    fn a_text_that_is_no_list_of_values_is_not_said_word_by_word() {
+        let asked = parse(&"x ".repeat(32 << 10));
+        assert!(asked.bad.len() <= 17, "{}", asked.bad.len());
+        assert_eq!(asked.bad.last().unwrap(), "and 32752 more");
+        let long: usize = parse(&"\u{fffd}".repeat(20_000))
+            .bad
+            .iter()
+            .map(String::len)
+            .sum();
+        assert!(long < 500, "{long}");
+        // The good ones among them count, and a list with a few bad ones is said whole.
+        assert_eq!(
+            parse(&format!("{} lod0=0.5", "x ".repeat(500))).items.len(),
+            1
+        );
+        assert_eq!(parse("a b c").bad.len(), 3);
+    }
+
+    /// Any text: no panic, and never an item outside the writable data, on a word the feature goes by, or two
+    /// for the same bytes.
+    #[test]
+    fn no_text_gives_an_item_that_may_not_be() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        const PLACES: [&str; 12] = [
+            "@84DDBE0",
+            "@84DDBE2",
+            "@75DE420",
+            "@75DE424",
+            "@98D26D8",
+            "@67E2000",
+            "@67E1FFF",
+            "@ABCE397",
+            "@0xABCE394",
+            "@FFFFFFFFFFFFFFFF",
+            "lod0",
+            "meters",
+        ];
+        const REST: [&str; 14] = [
+            ":u8=", ":u32=", ":u64=", ":i32=", ":f32=", "=", "=", "title", "3", "-1", "off", " ",
+            "@", "\u{e9}",
+        ];
+        let mut some = 0;
+        for _ in 0..200_000 {
+            let mut text = String::new();
+            for _ in 0..1 + random(3) {
+                text += PLACES[random(12) as usize];
+                for _ in 0..2 + random(2) {
+                    text += REST[random(14) as usize];
+                }
+                text += [" ", ",", ""][random(3) as usize];
+            }
+            let asked = parse(&text);
+            some += asked.items.len();
+            for (i, item) in asked.items.iter().enumerate() {
+                if let Some(here) = span(item.place, item.kind) {
+                    assert!(DATA.start <= here.start && here.end <= DATA.end, "{text}");
+                    assert!(here.start.is_multiple_of(item.kind.size()), "{text}");
+                    assert!(!KEPT.iter().any(|k| meet(k, &here)), "{text}");
+                }
+                assert!(
+                    !asked.items[i + 1..].iter().any(|o| o.clashes(item)),
+                    "{text}"
+                );
+            }
+        }
+        assert!(some > 1000, "{some}");
     }
 
     #[test]

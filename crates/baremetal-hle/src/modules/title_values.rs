@@ -240,6 +240,8 @@ struct Source {
     seen: Stamp,
     /// What was last taken from it: nothing before the first look.
     taken: Option<Stamp>,
+    /// The file that could not be read at the last look: that is said once.
+    unread: Stamp,
     asked: Asked,
 }
 
@@ -249,6 +251,7 @@ impl Source {
             path,
             seen: None,
             taken: None,
+            unread: None,
             asked: Asked::default(),
         }
     }
@@ -262,13 +265,24 @@ impl Source {
         if !stands || self.taken == Some(now) {
             return false;
         }
-        self.taken = Some(now);
+        let before = self.taken.replace(now);
         let text = match now {
             None => Ok(Vec::new()),
             Some((len, ..)) if len > FILE_MOST => {
                 Err(format!("it has more than {FILE_MOST} bytes"))
             }
-            Some(_) => std::fs::read(&self.path).map_err(|e| e.to_string()),
+            Some(_) => match std::fs::read(&self.path) {
+                Ok(text) => Ok(text),
+                // It may be readable at a later look, though nothing about it changes: as if it had not been
+                // seen.
+                Err(e) => {
+                    self.taken = Some(before.flatten());
+                    if std::mem::replace(&mut self.unread, now) == now {
+                        return false;
+                    }
+                    Err(e.to_string())
+                }
+            },
         };
         match text {
             Ok(text) => {
@@ -830,6 +844,43 @@ mod tests {
         folder.write("title-values.txt", "lod1=title");
         assert_eq!(names(sources.look()), None);
         assert_eq!(names(sources.look()).unwrap(), ["lod0=0.5"]);
+    }
+
+    /// A file can be there and not be read for a moment (it is being copied, or the phone is locked).
+    #[test]
+    #[cfg(windows)]
+    fn a_file_that_cannot_be_read_now_is_read_later() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let folder = Folder::new("locked");
+        folder.write("title-values.txt", "lod0=0.6");
+        let path = folder.0.join("title-values.txt");
+        let locked = || {
+            let mut all = std::fs::OpenOptions::new();
+            all.read(true).share_mode(0).open(&path).unwrap()
+        };
+        let mut sources = Sources::new(Some("lod1=0.5"), None, &folder.0, true).unwrap();
+        let lock = locked();
+        let names = |news: Option<News>| {
+            news.map(|n| {
+                n.items
+                    .iter()
+                    .map(|i| i.name.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // The switch's values are there at once, and only once.
+        assert_eq!(names(sources.look()).unwrap(), ["lod1"]);
+        assert_eq!(names(sources.look()), None);
+        drop(lock);
+        assert_eq!(names(sources.look()).unwrap(), ["lod1", "lod0"]);
+        assert_eq!(names(sources.look()), None);
+        // The same for a change of it: what was taken before counts until then.
+        folder.write("title-values.txt", "lod2=0.75");
+        assert_eq!(names(sources.look()), None);
+        let lock = locked();
+        assert_eq!((names(sources.look()), names(sources.look())), (None, None));
+        drop(lock);
+        assert_eq!(names(sources.look()).unwrap(), ["lod1", "lod2"]);
     }
 
     /// From the file to the title's data and back, as the two threads do it.

@@ -202,11 +202,27 @@ impl Phases {
     }
 }
 
-/// The title's pool of streamed memory: the bytes handed out, and its size.
+/// The title's pool of streamed memory, in the image at this base. Its threads hand memory out of it at any
+/// time, so what is in use is read where it is needed and not before.
 #[derive(Clone, Copy)]
-struct Pool {
-    used: u64,
-    size: u64,
+struct Pool(usize);
+
+impl Pool {
+    /// The bytes handed out, in whole pages.
+    ///
+    /// # Safety
+    /// The base is that of the mapped image of the known build.
+    unsafe fn used(self) -> u64 {
+        // SAFETY: the image's word.
+        unsafe { read(Kind::U64, self.0 + POOL_USED) }.next_multiple_of(PAGE)
+    }
+
+    /// # Safety
+    /// As [`Pool::used`].
+    unsafe fn size(self) -> u64 {
+        // SAFETY: the image's word.
+        unsafe { read(Kind::U64, self.0 + POOL_SIZE) }
+    }
 }
 
 /// One value being held.
@@ -264,7 +280,9 @@ impl Held {
         let now = unsafe { read(self.item.kind, at) };
         if self.item.rule == Rule::Budget {
             // SAFETY: as above.
-            let bits = unsafe { self.hold_budget(first, now, pool) };
+            let (now, settled) = unsafe { self.hold_budget(first, now, pool) };
+            // Nothing the place can have, while it is to be looked at again.
+            let bits = if settled { now } else { !now };
             let kind = self.item.kind;
             return Left { at, bits, kind };
         }
@@ -281,40 +299,56 @@ impl Held {
         Left { at, bits, kind }
     }
 
-    /// [`Held::hold`] for the budget of streamed memory, with `now` there: what is there afterwards. The one
-    /// the title started with is its own for good, as the title sets it once (+0x2479731). A higher one
-    /// that is not ours is `stream_budget`'s relief at work, which lowers it again itself.
+    /// [`Held::hold`] for the budget of streamed memory, with `now` there: what is there afterwards, and
+    /// whether that is all, or the next frame's end has to look again. The title sets its own once
+    /// (+0x2479731). A higher one that is not ours is `stream_budget`'s relief at work, which lowers it again
+    /// itself; the first look may find that one, and then the title's is what it is lowered to.
+    ///
+    /// On its way down ours follows the use, frame by frame. The title takes the use from the budget without
+    /// a sign (+0x67e4c0, +0x1b2bf4): one below the use reads as room without end.
     ///
     /// # Safety
     /// As [`Held::hold`], for the place it last looked at.
-    unsafe fn hold_budget(&mut self, first: bool, now: u64, pool: Pool) -> u64 {
-        if first {
+    unsafe fn hold_budget(&mut self, first: bool, now: u64, pool: Pool) -> (u64, bool) {
+        let ours = self.ours == Some(now);
+        if first || (!ours && now < self.own) {
             self.own = now;
         }
-        let wanted = self.wanted().min(pool.size).max(self.own);
-        // No pool yet, or no budget: nothing to go by.
-        if now == wanted || self.own == 0 || (now > wanted && self.ours != Some(now)) {
-            return now;
+        // SAFETY: the caller's image.
+        let used = || unsafe { pool.used() };
+        // SAFETY: as above.
+        let wanted = self.wanted().min(unsafe { pool.size() }).max(self.own);
+        // No budget yet: nothing to go by.
+        if self.own == 0 || (!ours && now >= wanted) {
+            return (now, true);
         }
-        let bits = wanted.max(pool.used.next_multiple_of(PAGE));
-        if bits != now {
+        let mut bits = wanted.max(used());
+        if bits == now {
+            return (now, now == wanted);
+        }
+        // A hand-out may have come between the look at the use and the new budget: then once more, a few
+        // times at the most. One that comes later still is seen at the next frame's end.
+        for _ in 0..4 {
             // SAFETY: the caller's place.
             unsafe { write(self.item.kind, self.at, bits) };
-            self.ours = Some(bits);
+            let least = wanted.max(used());
+            if least <= bits {
+                break;
+            }
+            bits = least;
         }
-        bits
+        // SAFETY: as above.
+        unsafe { write(self.item.kind, self.at, bits) };
+        self.ours = Some(bits);
+        (bits, false)
     }
 
     /// Puts the title's own value back where ours still stands: what was written then.
     ///
     /// # Safety
     /// As [`Held::hold`], for the place it last looked at.
-    unsafe fn give_back(&mut self, pool: Pool) -> Option<u64> {
-        let ours = self.ours.take()?;
-        let own = match self.item.rule {
-            Rule::Budget => self.own.max(pool.used.next_multiple_of(PAGE)),
-            _ => self.own,
-        };
+    unsafe fn give_back(&mut self) -> Option<u64> {
+        let (ours, own) = (self.ours.take()?, self.own);
         // SAFETY: the caller's place.
         unsafe {
             if ours == own || read(self.item.kind, self.at) != ours {
@@ -437,6 +471,8 @@ pub(super) struct Holder {
     left: Vec<Left>,
     /// The values that come once the title has cleared its shadow map, and the frames until then.
     later: Option<(u32, Vec<Item>)>,
+    /// The budget of streamed memory after its item has gone, until it is down at the title's own.
+    leaving: Option<Held>,
     phases: Phases,
     meters: Meters,
 }
@@ -454,6 +490,7 @@ impl Holder {
             held: Vec::new(),
             left: Vec::new(),
             later: None,
+            leaving: None,
             phases,
             meters: Meters {
                 read,
@@ -464,13 +501,21 @@ impl Holder {
         }
     }
 
+    /// Goes on with the budget whose item has gone: what is there now.
+    ///
     /// # Safety
     /// As [`Holder::frame`].
-    unsafe fn pool(&self) -> Pool {
-        // SAFETY: the image's words.
-        let [used, size] =
-            [POOL_USED, POOL_SIZE].map(|at| unsafe { read(Kind::U64, self.base + at) });
-        Pool { used, size }
+    unsafe fn leave(&mut self) -> Option<u64> {
+        let held = self.leaving.as_mut()?;
+        // SAFETY: the image's word it was held at. With no value asked for, the title's own is wanted.
+        let (left, now) = unsafe {
+            let left = held.hold(held.at, Pool(self.base));
+            (left, read(held.item.kind, held.at))
+        };
+        if left.bits == held.own {
+            self.leaving = None;
+        }
+        Some(now)
     }
 
     /// The end of a frame: has every value in its place, writing only those that differ. `next` gives the
@@ -491,6 +536,8 @@ impl Holder {
             return None;
         }
         let items = self.due(next());
+        // SAFETY: the caller's promise.
+        unsafe { self.leave() };
         // SAFETY: the caller's promise, with a renderer.
         if items.is_none() && unsafe { self.as_left(manager) } {
             // SAFETY: as above.
@@ -500,10 +547,8 @@ impl Holder {
         // SAFETY: as above.
         let back = items.and_then(|items| unsafe { self.change(items, manager) });
         // SAFETY: as above.
-        let pool = unsafe {
-            self.meters.frame(self.base);
-            self.pool()
-        };
+        unsafe { self.meters.frame(self.base) };
+        let pool = Pool(self.base);
         self.left.clear();
         for held in &mut self.held {
             let at = match held.item.place {
@@ -570,6 +615,7 @@ impl Holder {
     /// As [`Holder::frame`], with a renderer.
     unsafe fn change(&mut self, items: Vec<Item>, manager: usize) -> Option<Vec<String>> {
         let mut gone = std::mem::take(&mut self.held);
+        gone.extend(self.leaving.take());
         let mut meters = None;
         for item in items {
             if item.place == Place::Meters {
@@ -587,7 +633,7 @@ impl Holder {
             self.held.push(held);
         }
         // SAFETY: the caller's promise.
-        let (pool, meters) = unsafe { (self.pool(), self.meters.change(meters, self.base)) };
+        let meters = unsafe { self.meters.change(meters, self.base) };
         let mut back = Vec::new();
         for mut held in gone {
             let stands = match held.item.place {
@@ -603,8 +649,21 @@ impl Holder {
             if !stands {
                 continue;
             }
+            if held.item.rule == Rule::Budget {
+                // SAFETY: the place it was held at.
+                let was = unsafe { read(held.item.kind, held.at) };
+                let (name, said) = (held.item.name.clone(), held.item.bits.take().is_some());
+                self.leaving = Some(held);
+                // SAFETY: the caller's promise.
+                let now = unsafe { self.leave() };
+                back.extend(
+                    now.filter(|&now| said && now != was)
+                        .map(|now| format!("{name}={now}")),
+                );
+                continue;
+            }
             // SAFETY: the place it was held at, which still stands.
-            if let Some(own) = unsafe { held.give_back(pool) } {
+            if let Some(own) = unsafe { held.give_back() } {
                 let Item { name, kind, .. } = &held.item;
                 back.push(format!("{name}={}", kind.show(own)));
             }
@@ -623,15 +682,13 @@ impl Holder {
     /// # Safety
     /// As [`Holder::frame`].
     pub(super) unsafe fn before_reset(&mut self) {
-        // SAFETY: the caller's image.
-        let pool = unsafe { self.pool() };
         for held in self
             .held
             .iter_mut()
             .filter(|h| h.item.rule == Rule::Targets)
         {
             // SAFETY: a place of the image that was held before.
-            unsafe { held.give_back(pool) };
+            unsafe { held.give_back() };
         }
     }
 
@@ -1021,6 +1078,254 @@ mod tests {
         title.put(base + POOL_SIZE, 0);
         frame(&mut h, Some(&ask(3000)));
         assert_eq!(has(), 2048 * MIB);
+    }
+
+    /// The mock image's three words of the streamed memory, in MiB.
+    struct Stream(usize);
+
+    impl Stream {
+        const BUDGET: usize = 0x9C3_E060;
+        const MIB: u64 = 1 << 20;
+
+        fn new(title: &mut Title) -> Stream {
+            title.world(45, 0);
+            let stream = Stream(title.base());
+            stream.set(POOL_SIZE, 3977);
+            stream.set(Self::BUDGET, 2048);
+            stream
+        }
+
+        fn word(&self, at: usize) -> &AtomicU64 {
+            // SAFETY: an aligned word of the mock image, which outlives this.
+            unsafe { AtomicU64::from_ptr((self.0 + at) as *mut u64) }
+        }
+
+        fn set(&self, at: usize, mib: u64) {
+            self.word(at).store(mib * Self::MIB, Relaxed);
+        }
+
+        fn budget(&self) -> u64 {
+            self.word(Self::BUDGET).load(Relaxed) / Self::MIB
+        }
+
+        fn ask(mib: u64) -> String {
+            format!("tex_budget={}", mib * Self::MIB)
+        }
+    }
+
+    /// What the title holds above a budget that is lowered goes little by little: the budget follows it, or
+    /// the memory of the higher one would be kept until the title quits.
+    #[test]
+    fn a_lowered_budget_follows_the_use_down() {
+        let mut title = Title::new();
+        let stream = Stream::new(&mut title);
+        let mut h = holder(&mut title);
+        frame(&mut h, Some(&Stream::ask(3000)));
+        stream.set(POOL_USED, 2900);
+        frame(&mut h, Some(&Stream::ask(2304)));
+        assert_eq!(stream.budget(), 2900);
+        for (used, budget) in [(2600, 2600), (2700, 2700), (2100, 2304), (2200, 2304)] {
+            stream.set(POOL_USED, used);
+            frame(&mut h, None);
+            assert_eq!(stream.budget(), budget, "with {used} in use");
+        }
+        // The same once the item has gone, down to the title's own.
+        frame(&mut h, Some(&Stream::ask(3000)));
+        stream.set(POOL_USED, 2900);
+        frame(&mut h, Some(""));
+        assert_eq!(stream.budget(), 2900);
+        for (used, budget) in [(2600, 2600), (1900, 2048), (1000, 2048)] {
+            stream.set(POOL_USED, used);
+            frame(&mut h, None);
+            assert_eq!(stream.budget(), budget, "with {used} in use, given back");
+        }
+        // It comes again on the way down: the title's own is still known.
+        frame(&mut h, Some(&Stream::ask(3000)));
+        stream.set(POOL_USED, 2900);
+        frame(&mut h, Some("lod0=0.5"));
+        frame(&mut h, Some("lod0=0.6"));
+        let line = frame(&mut h, Some(&Stream::ask(3100))).unwrap();
+        assert!(line.contains("(the title's 2147483648)"), "{line}");
+        assert_eq!(stream.budget(), 3100);
+        // Relief at work while the item goes: what it leaves behind goes down as well.
+        stream.set(Stream::BUDGET, 3500);
+        frame(&mut h, Some(""));
+        frame(&mut h, None);
+        assert_eq!(stream.budget(), 3500);
+        stream.set(POOL_USED, 1000);
+        stream.set(Stream::BUDGET, 3100);
+        frame(&mut h, None);
+        assert_eq!(stream.budget(), 2048);
+    }
+
+    /// The budget found at the first look can be one that `stream_budget`'s relief holds up for a while.
+    #[test]
+    fn a_budget_found_raised_by_relief_is_not_taken_for_the_titles() {
+        let mut title = Title::new();
+        let stream = Stream::new(&mut title);
+        stream.set(Stream::BUDGET, 2816);
+        stream.set(POOL_USED, 2000);
+        let mut h = holder(&mut title);
+        frame(&mut h, Some(&Stream::ask(2304)));
+        assert_eq!(stream.budget(), 2816);
+        // Relief is over.
+        stream.set(Stream::BUDGET, 2048);
+        frame(&mut h, None);
+        assert_eq!(stream.budget(), 2304);
+        frame(&mut h, Some(""));
+        assert_eq!(stream.budget(), 2048);
+    }
+
+    thread_local! {
+        /// Runs at every checked read: what other threads of the title do meanwhile.
+        static MEANWHILE: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn mapped_while_streaming(at: usize, out: &mut [u8]) -> bool {
+        if let Some((word, value)) = MEANWHILE.get() {
+            // SAFETY: a word of the mock image.
+            unsafe { AtomicU64::from_ptr(word as *mut u64) }.store(value, Relaxed);
+        }
+        mapped(at, out)
+    }
+
+    /// The look for meters asks the kernel hundreds of times, and the title's streaming threads go on.
+    #[test]
+    fn the_use_is_read_when_the_budget_is_written_not_before_the_meters() {
+        let mut title = Title::new();
+        let stream = Stream::new(&mut title);
+        stream.set(POOL_USED, 2000);
+        let mut h = Holder::new(title.base(), mapped_while_streaming);
+        frame(&mut h, Some(&format!("meters=0 {}", Stream::ask(3000))));
+        MEANWHILE.set(Some((title.base() + POOL_USED, 2900 * Stream::MIB)));
+        frame(&mut h, Some(""));
+        MEANWHILE.set(None);
+        assert_eq!(stream.budget(), 2900);
+    }
+
+    /// The title's hand-outs run beside a budget that goes up and down: at rest it is never below the use
+    /// (+0x67e4c0 takes the one from the other without a sign).
+    #[test]
+    fn a_budget_lowered_beside_hand_outs_is_not_left_below_the_use() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut title = Title::new();
+        let stream = Stream::new(&mut title);
+        let mut h = holder(&mut title);
+        for round in 0..300u64 {
+            stream.set(POOL_USED, 2000);
+            frame(&mut h, Some(&Stream::ask(3000)));
+            let stop = AtomicBool::new(false);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    while !stop.load(SeqCst) {
+                        let used = stream.word(POOL_USED).load(SeqCst);
+                        if used + PAGE <= stream.word(Stream::BUDGET).load(SeqCst) {
+                            stream.word(POOL_USED).store(used + PAGE, SeqCst);
+                        }
+                    }
+                });
+                start.wait();
+                for _ in 0..round * 10 {
+                    std::hint::spin_loop();
+                }
+                frame(
+                    &mut h,
+                    Some(if round % 2 == 0 {
+                        ""
+                    } else {
+                        "tex_budget=1879048192"
+                    }),
+                );
+                stop.store(true, SeqCst);
+            });
+            // The hand-out that was on its way is over: the next frame's end sees it.
+            frame(&mut h, None);
+            let (used, budget) = (stream.word(POOL_USED), stream.word(Stream::BUDGET));
+            assert!(used.load(SeqCst) <= budget.load(SeqCst), "round {round}");
+        }
+    }
+
+    /// Any run of changes, writes of the title, resets and new renderers: the title always gets back what it
+    /// wrote last, finds its targets' switch on at a reset, and never more than it has room for.
+    #[test]
+    fn whatever_comes_the_title_gets_its_own_back() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        const NAMES: [&str; 5] = ["lod0", "sun_min", "cascades", "voices", "reflections"];
+        let numbers = |name: &str| -> &[u32] {
+            match name {
+                "cascades" => &[0xFF, 0xF7, 0xFB, 0xFD],
+                "voices" => &[235, 32, 100, 8],
+                "reflections" => &[1, 0],
+                // None of them is an item's: the title's own is never taken for ours.
+                _ => &[1, 2, 3],
+            }
+        };
+        let mut title = Title::new();
+        let mut own = NAMES.map(|name| numbers(name)[0]);
+        for (name, own) in NAMES.iter().zip(own) {
+            title.set(&format!("{name}={own}"));
+        }
+        title.world(45, 3);
+        let mut h = holder(&mut title);
+        for step in 0..20_000 {
+            match random(8) {
+                0 | 1 => {
+                    let mut asked = String::from("rt_off=1");
+                    for name in NAMES {
+                        asked += &match (random(2), name) {
+                            (0, _) => continue,
+                            (_, "lod0" | "sun_min") => format!(" {name}=0.{}", 5 + random(4)),
+                            (_, "cascades") => {
+                                format!(" {name}={}", [0xF1, 0xF3][random(2) as usize])
+                            }
+                            (_, "voices") => format!(" {name}={}", [31, 99][random(2) as usize]),
+                            _ => format!(" {name}=0"),
+                        };
+                    }
+                    frame(&mut h, Some(&asked));
+                }
+                2 => {
+                    let which = random(4) as usize;
+                    let all = numbers(NAMES[which]);
+                    own[which] = all[random(all.len() as u64) as usize];
+                    title.set(&format!("{}={}", NAMES[which], own[which]));
+                }
+                3 => {
+                    // SAFETY: the mock image.
+                    unsafe { h.before_reset() };
+                    assert!(title.has("reflections=1"), "step {step}");
+                }
+                4 if random(20) == 0 => {
+                    title.no_world();
+                    frame(&mut h, Some(""));
+                    title.world(30 + random(31) as usize, 5);
+                }
+                5 if random(4) == 0 => {
+                    frame(&mut h, Some(""));
+                    for (name, own) in NAMES.iter().zip(own) {
+                        assert!(
+                            title.has(&format!("{name}={own}")),
+                            "step {step}: {name}={own}"
+                        );
+                    }
+                }
+                _ => {
+                    frame(&mut h, None);
+                }
+            }
+            let voices = Kind::I32;
+            // SAFETY: the mock image's word.
+            let voices = unsafe { read(voices, title.base() + 0x9CE_1118) };
+            assert!(voices <= u64::from(own[3]), "step {step}");
+        }
     }
 
     #[test]

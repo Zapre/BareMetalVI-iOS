@@ -33,8 +33,8 @@ else the one the title had there.
 
 The file is looked at every two seconds (one `stat`, on a thread of its own). A change counts when the file
 stands the same at two looks on end, so that half of a copy is never taken: it takes effect after two to four
-seconds. The log has one line for each change, and one warning for each item that cannot be used. A file of more
-than 64 KiB, or one that cannot be read, changes nothing.
+seconds. The log has one line for each change, and one warning for each item that cannot be used (the first 16). A file of more
+than 64 KiB changes nothing; one that cannot be read just then is tried again at every look.
 
 ## Measured
 
