@@ -12,6 +12,7 @@
 //! | `plain <offset> <length>` | the plain read gives the original's bytes |
 //! | `zlib <offset> <length> <capacity>` | both decoders give what the original's stream decodes to |
 //! | `span <from> <to>` | the same as `plain`, in windows that cross every record boundary |
+//! | `crc <offset> <length> <crc-32>` | the plain read gives bytes with this CRC-32: for a record that stands in for the original's bytes on purpose |
 //!
 //! The last line of the output starts with `ok` or `FAILED`; lines before it repeat what the reader
 //! itself logged. Exit status 1 on the first command that does not hold.
@@ -41,6 +42,7 @@ enum Command {
     Plain(u64, u32),
     Zlib(u64, u32, u32),
     Span(u64, u64),
+    Crc(u64, u32, u32),
 }
 
 #[derive(Default)]
@@ -51,6 +53,7 @@ struct Counts {
     windows: AtomicU64,
     bytes: AtomicU64,
     decoded: AtomicU64,
+    other: AtomicU64,
 }
 
 fn parse(line: &str) -> Result<Command, String> {
@@ -68,6 +71,7 @@ fn parse(line: &str) -> Result<Command, String> {
         ("plain", &[at, n]) => Ok(Command::Plain(at, small(n)?)),
         ("zlib", &[at, n, room]) => Ok(Command::Zlib(at, small(n)?, small(room)?)),
         ("span", &[from, to]) if from < to => Ok(Command::Span(from, to)),
+        ("crc", &[at, n, crc]) => Ok(Command::Crc(at, small(n)?, small(crc)?)),
         _ => Err(format!("unknown command `{line}`")),
     }
 }
@@ -190,6 +194,15 @@ fn run(
                 counts.bytes.fetch_add(n as u64, Relaxed);
             }
         }
+        Command::Crc(at, n, want) => {
+            let mut have = vec![0; n as usize];
+            pack.read_plain(at, &mut have).map_err(|e| e.to_string())?;
+            let got = crc32fast::hash(&have);
+            if got != want {
+                return Err(format!("other bytes than the stand-in's (CRC-32 {got})"));
+            }
+            counts.other.fetch_add(1, Relaxed);
+        }
     }
     Ok(())
 }
@@ -259,17 +272,18 @@ fn check() -> Result<String, String> {
     if let Some(why) = failed.into_inner().unwrap() {
         return Err(why);
     }
-    let [absent, plain, zlib, windows, bytes, decoded] = [
+    let [absent, plain, zlib, windows, bytes, decoded, other] = [
         &counts.absent,
         &counts.plain,
         &counts.zlib,
         &counts.windows,
         &counts.bytes,
         &counts.decoded,
+        &counts.other,
     ]
     .map(|n| n.load(Relaxed));
     Ok(format!(
-        "ok commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded}",
+        "ok commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded} crc={other}",
         commands.len()
     ))
 }
@@ -300,11 +314,16 @@ mod check_tests {
             Ok(Command::Absent(10, 20, 15))
         ));
         assert!(matches!(parse("zlib 1 2 3"), Ok(Command::Zlib(1, 2, 3))));
+        assert!(matches!(
+            parse("crc 1 2 4294967295"),
+            Ok(Command::Crc(1, 2, u32::MAX))
+        ));
         for line in [
             "absent 10 20",
             "plain 1 x",
             "span 9 9",
             "plain 1 4294967296",
+            "crc 1 2",
             "other 1 2",
         ] {
             assert!(parse(line).is_err(), "{line}");
