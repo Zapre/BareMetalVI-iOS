@@ -5176,6 +5176,75 @@ fn constant_classification_keeps_null_handling_and_both_tables() {
 }
 
 #[test]
+fn single_lookup_agrees_with_separate_buffer_decodes() {
+    use crate::descriptor::View;
+    use super::super::descriptors::{buffer_words, registered_buffer, stride_word};
+    let h = NativeHost::new(Recording::default());
+    h.register_buffer(1, 0x1234_5000_0000, u64::from(u32::MAX) + 9);
+    h.register_buffer(2, 0, 32);
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+    h.register_texture(3, &texture);
+    let resources = h.resources.borrow();
+    let check = |v: View| {
+        let got = NativeHost::<Recording>::classify(Ok(&v), &resources);
+        match decode(&v, &resources) {
+            Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(&v, &resources).is_none() => {
+                let [a, b, c, d] = buffer_words(&v, |r| registered_buffer(&resources, r)).unwrap();
+                let stride = stride_word(&v, &resources);
+                let expected_key = match v {
+                    View::Shader(r, _) | View::Unordered(r, 0, _) => Some(r),
+                    _ => None,
+                };
+                let Quick::Buffer { addr: a2, size: s2, key, constant: false, words } = got else {
+                    panic!("lost buffer {v:?}: {got:?}");
+                };
+                assert_eq!((a2, s2, key), (addr, size, expected_key));
+                assert_eq!(words, Some(([a, b, c, d, 0, 0, 0, 0], stride)));
+            }
+            None => assert!(matches!(got, Quick::Nothing { kind, words: None }
+                if kind == Nothing::undecoded(&v, &resources))),
+            Some(_) => assert!(matches!(got, Quick::General)),
+        }
+    };
+    for key in 0..5 {
+        check(View::Shader(key, None));
+        check(View::Unordered(key, 0, None));
+        check(View::Unordered(key, 9, None));
+        for writable in [false, true] {
+            let start = if writable { 2 } else { 4 };
+            for format in [0, 2, 11, 28, 42, 43, 57, 59, 64, 199] {
+                for stride in [0, 1, 4, 8, 12, 16, 32, 0x4000_0030] {
+                    for flags in [0, 1, 2, 3] {
+                        for (first, count) in [(0, 0), (1, 8), (7, u32::MAX), (1u64 << 32, 1)] {
+                            let mut d = [0; 10];
+                            d[0] = format;
+                            d[1] = 1;
+                            d[start] = first as u32;
+                            d[start+1] = (first >> 32) as u32;
+                            d[start+2] = count;
+                            d[start+3] = stride;
+                            d[8] = flags;
+                            if writable {
+                                check(View::Unordered(key, 0, Some(d)));
+                                check(View::Unordered(key, 9, Some(d)));
+                            } else {
+                                check(View::Shader(key, Some(d)));
+                            }
+                            let mut res = [0; 14];
+                            res[0] = 1;
+                            let mut placed = [0; 16];
+                            placed[..10].copy_from_slice(&d);
+                            placed[11] = key as u32;
+                            check(View::Placed(writable, res, placed));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn foreign_and_empty_records_fast_path_in_classify_changes() {
     let h = NativeHost::new(Recording::default());
     let mut records = [[0u32; 8]; 4];

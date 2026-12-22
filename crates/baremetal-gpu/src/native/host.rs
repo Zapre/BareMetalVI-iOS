@@ -3848,20 +3848,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 words: Some(([a, b, c, d, 0, 0, 0, 0], 4)),
             };
         }
+        if let Some(buffer) = super::descriptors::plain_buffer(view, resources) {
+            use crate::descriptor::View;
+            // As `stamp_of`: only a view of a single object follows its version.
+            let key = match view {
+                View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
+                _ => None,
+            };
+            let [a, b, c, d] = buffer.words;
+            return Quick::Buffer {
+                addr: buffer.addr, size: buffer.size, key, constant: false,
+                words: Some(([a, b, c, d, 0, 0, 0, 0], buffer.stride)),
+            };
+        }
         match decode(view, resources) {
             // Its address words may be a texture's, read from the title's object: left to
             // `mirror_quick`, outside the lock.
             None => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
-            Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(view, resources).is_none() => {
-                let words = Some((super::descriptors::buffer_words(view, |r| super::descriptors::registered_buffer(resources, r)).map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]), super::descriptors::stride_word(view, resources)));
-                use crate::descriptor::View;
-                // As `stamp_of`: a view of a buffer object follows that object's version.
-                let key = match view {
-                    View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
-                    _ => None,
-                };
-                Quick::Buffer { addr, size, key, constant: matches!(view, View::Constant(..)), words }
-            }
             Some(_) => Quick::General,
         }
     }

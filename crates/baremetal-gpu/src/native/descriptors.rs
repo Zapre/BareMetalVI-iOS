@@ -97,11 +97,15 @@ fn buffer_view(
 // element size and count, and a raw view's stride 0 and size in bytes, as RDNA's buffer
 // descriptors take them (docs/native-host.md, "View addresses").
 fn buffer_view_words(base: u64, format: u32, stride: u32, flags: u32, first: u64, count: u32) -> Option<[u32; 4]> {
-    let raw = stride == 0 && flags & FLAG_RAW != 0;
     let (addr, size) = buffer_view(base, format, stride, flags, first, count)?;
+    Some(range_words(addr, size, stride, flags, count))
+}
+
+fn range_words(addr: u64, size: u32, stride: u32, flags: u32, count: u32) -> [u32; 4] {
+    let raw = stride == 0 && flags & FLAG_RAW != 0;
     let element = if raw { 0 } else { size.checked_div(count).unwrap_or(stride) };
     let records = if raw { size } else { count };
-    Some(baremetal_backend::guest_descriptor::buffer_words(addr, element, records, buffer_dword3(raw)))
+    baremetal_backend::guest_descriptor::buffer_words(addr, element, records, buffer_dword3(raw))
 }
 
 /// The words of a constant buffer view of `size` bytes at `addr`, as the GDK reference's inline
@@ -361,7 +365,7 @@ fn note_unmapped(dxgi: u32, pc: u32) {
 /// for an integer format. Images have a zero stride with their component-kind bits; anything
 /// else decoded without a buffer has 0. A computed buffer index with zero stride reads null.
 pub(super) fn stride_word<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> u32 {
-    use baremetal_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+    use baremetal_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     // Images carry only component-kind bits, never a buffer stride. Packed image stores
     // use these bits to distinguish integer channels from floats and normalized channels.
     let image_format = match view {
@@ -387,6 +391,11 @@ pub(super) fn stride_word<T, S: std::hash::BuildHasher>(view: &View, resources: 
         View::Shader(r, None) | View::Unordered(r, _, None) if buffer(r) => return 4,
         _ => return 0,
     };
+    buffer_stride(format, stride, flags)
+}
+
+fn buffer_stride(format: u32, stride: u32, flags: u32) -> u32 {
+    use baremetal_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
     if stride > 0 {
         return stride & VIEW_STRIDE_BITS;
     }
@@ -777,6 +786,49 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
             f.bias.clamp(-16.0, 15.99)
         },
     }
+}
+
+/// One resource lookup and range calculation for both tables of a plain buffer.
+/// Null and typed views still need the general writer. An unregistered resource
+/// or unsupported format still goes through the ordinary decode for its miss kind.
+pub(super) struct PlainBuffer {
+    pub addr: u64,
+    pub size: u32,
+    pub words: [u32; 4],
+    pub stride: u32,
+}
+
+pub(super) fn plain_buffer<T, S: std::hash::BuildHasher>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>, S>,
+) -> Option<PlainBuffer> {
+    let registered = |r: &usize| registered_buffer(resources, *r);
+    let (base, writable, d) = match view {
+        View::Shader(r, Some(d)) if *r != 0 && d[1] == BUFFER => (registered(r)?.0, false, &d[..]),
+        View::Unordered(r, _, Some(d)) if *r != 0 && d[1] == BUFFER => (registered(r)?.0, true, &d[..]),
+        View::Placed(uav, res, d) if res[0] == BUFFER => {
+            (u64::from(d[10]) | u64::from(d[11]) << 32, *uav, &d[..10])
+        }
+        View::Shader(r, None) | View::Unordered(r, _, None) => {
+            let (addr, size) = registered(r)?;
+            let size = size.min(u64::from(u32::MAX)) as u32;
+            return (addr != 0).then(|| PlainBuffer {
+                addr, size, words: range_words(addr, size, 0, FLAG_RAW, 0), stride: 4,
+            });
+        }
+        _ => return None,
+    };
+    let i = if writable { 2 } else { 4 };
+    let first = u64::from(d[i]) | u64::from(d[i + 1]) << 32;
+    let (count, stride, flags) = (d[i + 2], d[i + 3], d[8]);
+    if typed_buffer_format(d[0], stride, flags, writable).is_some() {
+        return None;
+    }
+    let (addr, size) = buffer_view(base, d[0], stride, flags, first, count)?;
+    (addr != 0).then(|| PlainBuffer {
+        addr, size, words: range_words(addr, size, stride, flags, count),
+        stride: buffer_stride(d[0], stride, flags),
+    })
 }
 
 /// The `texture_buffer` `(format, writable, explicit)` of `view` when shaders may access it with
