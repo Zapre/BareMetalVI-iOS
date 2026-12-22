@@ -831,6 +831,19 @@ impl PoolTable {
         self.lock().changes_after(since)
     }
 
+    /// Copy just the interval a fast table check already observed. A writer
+    /// may have advanced the table since then. Keep later edits in the tail
+    /// and do the idle observer's sorting after dropping the pool lock.
+    pub(super) fn idle_edits(&self, since: u64, through: u64) -> Option<Vec<(usize, usize)>> {
+        let g = self.lock();
+        if since < g.changes_floor || since > through || through > g.generation {
+            return None;
+        }
+        let first = g.changes.partition_point(|c| c.0 <= since);
+        let last = g.changes.partition_point(|c| c.0 <= through);
+        Some(g.changes.range(first..last).map(|c| (c.1, c.2)).collect())
+    }
+
     /// A reused pool id can change the backing allocation without a range edit.
     pub(super) fn image_changes(&self, since: u64, target: u64) -> Option<Vec<(usize, usize)>> {
         let g = self.lock();
@@ -1834,6 +1847,24 @@ mod tests {
         t.mapped(0x40000, 0x1000, &pool, 0x2000);
         assert_eq!(t.changed_since(g), Some(vec![(0x20000, 0x21800), (0x40000, 0x41000)]));
         assert_eq!(t.changed_since(t.generation()), Some(vec![]));
+    }
+
+    #[test]
+    fn an_idle_checkpoint_stops_at_the_observed_generation() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.mapped(0x10000, 4096, &p, 0);
+        let start = t.generation();
+        t.unmapped(0x10000, 4096);
+        let middle = t.generation();
+        t.mapped(0x20000, 4096, &p, 0);
+        let end = t.generation();
+        assert_eq!(t.idle_edits(start, middle), Some(vec![(0x10000, 0x11000)]));
+        assert_eq!(t.idle_edits(middle, end), Some(vec![(0x20000, 0x21000)]));
+        assert_eq!(t.idle_edits(middle, start), None);
+        assert_eq!(t.idle_edits(start, end + 1), None);
+        t.pool_created(&PoolInfo { base: p.base + 4096, ..p });
+        assert_eq!(t.idle_edits(start, middle), None);
     }
 
     #[test]

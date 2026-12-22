@@ -206,6 +206,8 @@ struct Counts {
     graceless: u64,
     /// Changed title ranges found remapped as they were ([`RunsIdle::remaps_keep_age`]).
     same: u64,
+    checkpoints: u64,
+    history_misses: u64,
 }
 
 /// Pages a sweep must find marked for the frames after it to count ([`Clock::Drawn`]): a loading
@@ -253,6 +255,11 @@ pub(crate) struct RunsIdle {
     back: Vec<(usize, u64)>,
     /// The pool table's generation the runs were last followed at ([`Self::mapped_since`]).
     generation: Option<u64>,
+    /// Complete, coalesced edits from the last follow up to this generation.
+    /// Table reuse can skip hundreds of follows while hot addresses change.
+    pending: Option<(u64, Vec<(usize, usize)>)>,
+    /// Rate limit checkpoints even if the merged set was too large.
+    attempted: u64,
     counts: Counts,
     /// `BAREMETAL_POOL_RUNS_IDLE=<frames>,wired`: while the phone's wired memory is past its
     /// ceiling (`pressed`, said at each follow, [`Self::wired`]), no page has grace (a page shown
@@ -349,6 +356,8 @@ impl RunsIdle {
             chunk: 0,
             back: Vec::new(),
             generation: None,
+            pending: None,
+            attempted: 0,
             counts: Counts::default(),
             graceless: false,
             pressed: false,
@@ -503,6 +512,36 @@ impl RunsIdle {
         self.back.retain(|(pool, _)| known.contains_key(pool));
     }
 
+    /// Preserve the actual mapping edits, independent of the table's
+    /// visibility checks. The shared log holds 16,384 changes. One recorded
+    /// frame made over 450,000 edits to fewer than 80 addresses. Never
+    /// advance the cursor if coverage is incomplete or too large to retain.
+    pub(super) fn checkpoint(
+        &mut self,
+        through: u64,
+        edits: impl FnOnce(u64, u64) -> Option<Vec<(usize, usize)>>,
+    ) {
+        let Some(last) = self.generation else { return };
+        let since = self.pending.as_ref().map_or(last, |p| p.0);
+        if through.saturating_sub(since.max(self.attempted)) < 4096 {
+            return;
+        }
+        self.attempted = through;
+        let Some(mut ranges) = edits(since, through) else { return };
+        if let Some((_, pending)) = &self.pending {
+            ranges.extend_from_slice(pending);
+        }
+        merge_edits(&mut ranges);
+        if ranges.len() <= 1024 {
+            // Do not retain a 16K-event allocation for a handful of ranges.
+            let pending = self.pending.get_or_insert_with(|| (last, Vec::new()));
+            pending.1.clear();
+            pending.1.extend_from_slice(&ranges);
+            pending.0 = through;
+            self.counts.checkpoints += 1;
+        }
+    }
+
     /// The runs are followed at the pool table's generation `generation`, in frame `frame`: the pool
     /// pages under the title ranges whose mappings changed since they were last followed (`changed`,
     /// `PoolTable::changed_since`; `None` where the log does not reach back that far: every page)
@@ -527,7 +566,20 @@ impl RunsIdle {
             return;
         };
         let frame = self.grace_from(self.now(frame));
-        let Some(ranges) = changed(since) else {
+        self.attempted = 0;
+        let edits = match self.pending.take() {
+            None => changed(since),
+            Some((through, saved)) if since <= through && through <= generation => {
+                changed(through).map(|mut tail| {
+                    tail.extend(saved);
+                    merge_edits(&mut tail);
+                    tail
+                })
+            }
+            Some(_) => None,
+        };
+        let Some(ranges) = edits else {
+            self.counts.history_misses += 1;
             for p in self.pools.values_mut() {
                 p.regrace(0, p.len, frame);
             }
@@ -779,9 +831,19 @@ impl RunsIdle {
                 _ => "going",
             };
             let written = (self.written_pages() * PAGE) >> 20;
-            tracing::info!(frame, "{}; frames drawn {} ({clock}); kept for the GPU's stores {written} MiB", line(&counts, self.frames), self.now(frame));
+            tracing::info!(frame, "{}; frames drawn {} ({clock}); kept for the GPU's stores {written} MiB; idle checkpoints={} history misses={}", line(&counts, self.frames), self.now(frame), counts.checkpoints, counts.history_misses);
         }
     }
+}
+
+/// The same sorted, disjoint half-open intervals as a single log read.
+fn merge_edits(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        if next.0 > last.1 { return false; }
+        last.1 = last.1.max(next.1);
+        true
+    });
 }
 
 fn line(c: &Counts, frames: u64) -> String {
@@ -1199,7 +1261,9 @@ mod tests {
                 back_bytes: 3 * PAGE,
                 pages: 2,
                 graceless: 0,
-                same: 0
+                same: 0,
+                checkpoints: 0,
+                history_misses: 0,
             }
         );
         idle.swept(late + 10);
@@ -1209,6 +1273,47 @@ mod tests {
             text.contains("let go 1 runs (0 MiB), made again 2 runs (0 MiB) for 2 pages"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn early_and_late_remaps_restart_only_their_own_pages() {
+        let page = PAGE as usize;
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        looked(&mut idle, 0, 0xffff, &|_| true);
+        let pages = |at, n| vec![(7, at, n)];
+        let over = |_, _| Vec::new();
+        idle.mapped_since(1, 1, &|_| None, &pages, &over);
+        idle.checkpoint(4097, |a, b| {
+            assert_eq!((a, b), (1, 4097));
+            Some(vec![(3 * page, 4 * page); 4096])
+        });
+        idle.checkpoint(8193, |a, b| {
+            assert_eq!((a, b), (4097, 8193));
+            Some(vec![(4 * page, 5 * page), (3 * page, 4 * page)])
+        });
+        assert_eq!(idle.pending, Some((8193, vec![(3 * page, 5 * page)])));
+        // Too many disjoint ranges: retain the last exact checkpoint.
+        idle.checkpoint(12289, |_, _| Some((0..1025).map(|i| (2 * i, 2 * i + 1)).collect()));
+        idle.checkpoint(12290, |_, _| panic!("checkpoint retried too soon"));
+        idle.mapped_since(12291, 150, &|since| {
+            assert_eq!(since, 8193);
+            Some(vec![(9 * page, 10 * page)])
+        }, &pages, &over);
+        for p in 0..16 {
+            assert_eq!(keeps(&idle, 151, p), matches!(p, 3 | 4 | 9));
+        }
+        assert!(idle.pending.is_none());
+        assert_eq!(idle.counts.checkpoints, 2);
+        assert_eq!(idle.counts.history_misses, 0);
+        // A missing tail still requires a full refresh, even with a saved prefix.
+        idle.checkpoint(16387, |_, _| Some(vec![(page, 2 * page)]));
+        idle.mapped_since(40960, 350, &|since| {
+            assert_eq!(since, 16387);
+            None
+        }, &pages, &over);
+        assert!((0..16).all(|p| keeps(&idle, 351, p)));
+        assert!(idle.pending.is_none());
+        assert_eq!(idle.counts.history_misses, 1);
     }
 
     /// A page the title maps again starts its grace again, even when it was shown all along (freed

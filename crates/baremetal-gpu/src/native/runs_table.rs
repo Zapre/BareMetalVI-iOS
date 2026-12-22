@@ -326,6 +326,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return heap.table.borrow().as_ref().map(|(_, table)| table.clone());
         }
         let generation = changes?.generation;
+        // Table reuse advances built.checked but skips follow_runs. Keep
+        // the idle observer's separate history while it is still available.
+        self.runs_idle.borrow_mut().checkpoint(generation, |a, b| self.memory.idle_edits(a, b));
         (built.checked, built.submission) = (generation, self.submissions.get());
         drop(known);
         say(mode, Placed::Early, false);
@@ -938,6 +941,53 @@ mod tests {
         assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).is_none());
     }
 
+
+    // No page of this synthetic pool is named in the replay. If a long
+    // sequence of early keeps ages out the idle tracker's change log, its
+    // fallback touches *every* page, including this cold 3 GiB.
+    fn cold_pool(h: &NativeHost<Recording>, frame: u64) -> u64 {
+        use crate::native::addr::PAGE;
+        let pool = (usize::MAX, 0, 3 << 30);
+        let pages = pool.2 / PAGE;
+        let reach = vec![u64::MAX; (pages / 64) as usize];
+        let mut idle = h.runs_idle.borrow_mut();
+        if frame == 0 {
+            *idle = crate::native::runs_idle::RunsIdle::new(Some(32)).remaps_keep_age(true);
+        }
+        idle.begin(frame, 0, PAGE, &[pool]);
+        idle.mapped_since(
+            h.memory.generation(), frame,
+            &|since| h.memory.changed_since(since),
+            &|at, len| h.memory.pool_ranges(at, len),
+            &|a, b| h.memory.mappings_over(a as usize, b as usize),
+        );
+        let keeper = idle.pool(pool, &reach, None, &|_| true, frame);
+        (0..pages).filter(|&page| keeper.keeps(page)).count() as u64 * PAGE
+    }
+
+    #[test]
+    fn repeated_keeps_do_not_wake_an_unrelated_cold_pool() {
+        let (h, heap) = by_page_host();
+        let gpu = pool(1);
+        let remap = || h.memory.mapped(GPU_AT as usize, 1 << 16, &gpu, 0);
+        remap();
+        assert_eq!(cold_pool(&h, 0), 3 << 30);
+        let view = view_now(&h);
+        let stamp = h.table_stamp(h.memory.generation());
+        let inputs = h.table_inputs(&heap, &view, true);
+        h.place_runs_table_as(Runs::On, &heap, &words(1), stamp, Some(inputs)).unwrap();
+        let before = h.memory.generation();
+        for _ in 0..48 {
+            for _ in 0..512 {
+                h.memory.unmapped(GPU_AT as usize, 1 << 16);
+                remap();
+            }
+            assert!(h.cpu_only_changes_keep_as(Runs::On, false, &heap, &cpu_only).is_some());
+        }
+        assert!(h.memory.changed_since(before).is_none(), "oldest edits expired");
+        assert_eq!(cold_pool(&h, 128), 0, "one busy page reset unrelated pages");
+    }
+
     /// Replay the busiest full-follow frame in recorder order. Compare the
     /// incremental decision with *all* visible mappings on every follow, leaving
     /// the other inputs fixed. A follow is logged after its pool snapshot, so
@@ -962,6 +1012,7 @@ mod tests {
         let (&target, &total) = counts.iter().max_by_key(|(_, n)| **n).expect("need full follows");
         let (h, heap) = by_page_host();
         let mut previous = None;
+        let mut cold_peak = 0;
         let (mut seen, mut changes, mut kept, mut fallback, mut different) = (0, 0, 0, 0, 0);
         let mut elapsed = std::time::Duration::ZERO;
         for event in &records {
@@ -992,9 +1043,14 @@ mod tests {
                         if reused { kept += 1; } else if same { fallback += 1; } else { different += 1; }
                     }
                     if !reused {
+                        if seen == 0 {
+                            cold_pool(&h, 0);
+                        } else {
+                            cold_peak = cold_peak.max(cold_pool(&h, 128));
+                        }
                         let view = Rc::new(PageView { visibility: crate::native::cpu_kind::revision(), reach: Default::default(), for_gpu: Rc::new(full.clone()), paged: Default::default() });
                         *h.page_view.borrow_mut() = Some(((generation, 0), view.clone()));
-                        let inputs = h.table_inputs(&heap, &view, false);
+                        let inputs = h.table_inputs(&heap, &view, true);
                         h.place_runs_table_as(Runs::On, &heap, &words(1), h.table_stamp(generation), Some(inputs)).unwrap();
                     }
                     assert_eq!(h.memory_table_inputs.borrow()[&heap.start].checked, generation);
@@ -1006,7 +1062,9 @@ mod tests {
             }
         }
         assert_eq!(seen, total);
-        eprintln!("frame={target} cut={cut} changes_through_last_follow={changes} follows={total} kept={kept} same_but_fallback={fallback} different={different} check_us={}", elapsed.as_micros());
+        cold_peak = cold_peak.max(cold_pool(&h, 128));
+        let cold_mib = cold_peak >> 20;
+        eprintln!("synthetic_cold_mib={cold_mib} frame={target} cut={cut} changes_through_last_follow={changes} follows={total} kept={kept} same_but_fallback={fallback} different={different} check_us={}", elapsed.as_micros());
     }
 
     #[test]
