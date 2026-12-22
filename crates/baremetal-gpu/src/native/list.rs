@@ -314,6 +314,42 @@ impl TitleViews {
         (u128::MAX << (first / Self::PAGE)) & (u128::MAX >> (127 - (last / Self::PAGE).min(127)))
     }
 
+    /// Both pending moves and a search result can name the same descriptor many times.
+    /// Preserve ascending slot order. Bound scratch space by density and by 128 KiB,
+    /// even for heaps with a few slots far outside their original extent.
+    fn ordered_unique(indices: &mut Vec<usize>) {
+        if indices.len() >= 256 {
+            if indices.is_sorted() {
+                indices.dedup();
+                return;
+            }
+            let mut low = usize::MAX;
+            let mut high = 0;
+            for &i in indices.iter() {
+                low = low.min(i);
+                high = high.max(i);
+            }
+            let words = (high - low) / 64 + 1;
+            if words <= indices.len().min(16_384) {
+                let mut present = vec![0u64; words];
+                for &i in indices.iter() {
+                    let bit = i - low;
+                    present[bit / 64] |= 1u64 << (bit % 64);
+                }
+                indices.clear();
+                for (word, mut bits) in present.into_iter().enumerate() {
+                    while bits != 0 {
+                        indices.push(low + word * 64 + bits.trailing_zeros() as usize);
+                        bits &= bits - 1;
+                    }
+                }
+                return;
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+    }
+
     /// Discard stale slots during the walk, as a write can move a view between buckets.
     fn scan_bucket(
         entries: &Entries<TitleView>,
@@ -337,8 +373,7 @@ impl TitleViews {
     pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
         let mut moved = std::mem::take(&mut self.moved);
         if !self.rebuild {
-            moved.sort_unstable();
-            moved.dedup();
+            Self::ordered_unique(&mut moved);
             for &index in &moved {
                 if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
             }
@@ -406,8 +441,7 @@ impl TitleViews {
             }
         }
         self.held -= dropped;
-        found.sort_unstable();
-        found.dedup();
+        Self::ordered_unique(&mut found);
         found
     }
 }
@@ -3405,6 +3439,27 @@ mod slot_owner_tests {
 #[cfg(test)]
 mod title_view_tests {
     use super::TitleViews;
+
+    #[test]
+    fn ordered_slots_match_sort_with_duplicates_at_boundaries_and_in_sparse_heaps() {
+        let check = |mut slots: Vec<usize>| {
+            let mut sorted = slots.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            TitleViews::ordered_unique(&mut slots);
+            assert_eq!(slots, sorted);
+        };
+        for n in [0usize, 1, 255, 256, 257, 4096, 16385] {
+            check((0..n).map(|i| i / 3).collect());
+            check((0..n).map(|i| usize::MAX - i % 131).collect());
+            for stride in [1, 2, 61, 63, 64, 65, 129] {
+                let mut slots = (0..n).map(|i| (i * 131 % n) * stride + 37).collect::<Vec<_>>();
+                check(slots.clone());
+                slots.extend([usize::MAX, 0, usize::MAX, 1]);
+                check(slots);
+            }
+        }
+    }
 
     #[test]
     fn rewrites_in_the_same_bucket_update_the_view_without_reindexing() {
