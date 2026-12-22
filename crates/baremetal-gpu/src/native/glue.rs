@@ -57,6 +57,14 @@ pub fn set_event_hook(hook: fn(usize)) {
     let _ = EVENT_HOOK.set(hook);
 }
 
+/// Called with each present's number, on the title's thread, for what takes turns by frames outside
+/// this crate.
+static PRESENT_HOOK: OnceLock<fn(u64)> = OnceLock::new();
+
+pub fn set_present_hook(hook: fn(u64)) {
+    let _ = PRESENT_HOOK.set(hook);
+}
+
 pub(crate) fn signal_event(event: usize) {
     if let Some(hook) = EVENT_HOOK.get() {
         hook(event);
@@ -2674,6 +2682,9 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     pipeline_trace::present(frame);
     super::skips::presented(frame);
+    if let Some(hook) = PRESENT_HOOK.get() {
+        hook(frame);
+    }
     note_present_gap();
     super::exposure::presented();
     pass_present(resource);
