@@ -937,3 +937,85 @@ fn a_kept_host_shows_the_same_in_many_worlds() {
         }
     }
 }
+
+/// What either rule makes again in a heavy frame: 70 submissions, each with an edit of the pool table before it and a
+/// table of 110 slots the title just wrote with some of its 2,800 records, as it does with the next part of its ring.
+#[test]
+fn a_kept_host_replays_what_an_edit_made_the_old_one_make_again() {
+    const RECORDS: usize = 2800;
+    const TABLE: usize = 110;
+    const RING: usize = TABLE * 256;
+    const FRAMES: u32 = 24;
+    let base = 0x5900_0000_0000usize;
+    // Without edits, with edits beside the views, with edits of the views' own pages.
+    let made: [[u64; 2]; 3] = std::array::from_fn(|edits| {
+        [PrepMode::Off, PrepMode::On].map(|mode| {
+            let side = side(mode, &PHONE);
+            let h = &side.h;
+            h.backend.capture_details.set(false);
+            let pool = PoolInfo { id: 1, base: BASE, len: (1024 * PAGE) as usize, memory_entry: None };
+            h.memory.pool_created(&pool);
+            h.memory.mapped(AT as usize, (1024 * PAGE) as usize, &pool, 0);
+            let mut rng = Rng(77);
+            for n in 0..600 {
+                h.register_texture(base + n * 0x100, &Rc::new(n));
+                // Sampled over its own pages, which `REMIRROR=ranges` and `SAMPLED_REPLAY` go by.
+                h.record_sampled_range(base + n * 0x100, AT + n as u64 * PAGE, PAGE);
+            }
+            let mut words = vec![0u32; RECORDS * 8];
+            for i in 0..RECORDS {
+                // Two images to a typed buffer.
+                let view = if i % 3 != 2 {
+                    View::Shader(base + (i % 600) * 0x100, Some([28, 4, 0, 0, 0, 1 + (i / 600) as u32, 0, 0, 0, 0]))
+                } else {
+                    let (mut res, mut d) = ([0u32; 14], [0u32; 16]);
+                    let at = AT + rng.below(1000) * PAGE + rng.below(200) * 256;
+                    res[0] = 1;
+                    (d[0], d[1], d[6], d[10], d[11]) = (28, 1, 64, at as u32, (at >> 32) as u32);
+                    View::Placed(false, res, d)
+                };
+                crate::descriptor::record(words[i * 8..].as_mut_ptr() as u64, view);
+            }
+            let mut ring = vec![0u32; RING * 8];
+            let heap = h.heap(HeapKind::Resource, ring.as_mut_ptr() as u64, RING).unwrap();
+            heap.records.set(Records::Owned);
+            let binding = Binding { table_entries: vec![(0, TABLE)], typed_buffers: true, ..Binding::default() };
+            let (mut at, mut time) = (0, std::time::Duration::ZERO);
+            let (mut writes, mut replays) = (0, 0);
+            for frame in 0..FRAMES {
+                // The first half warms the snapshots.
+                if frame == FRAMES / 2 {
+                    (writes, replays, time) = (h.backend.writes.get(), h.backend.replays.get(), std::time::Duration::ZERO);
+                }
+                mirror_keep::FRAME.with(|f| f.set(Some(frame)));
+                for edit in 0..70u64 {
+                    at = (at + TABLE) % RING;
+                    for slot in at..at + TABLE {
+                        let from = rng.below(RECORDS as u64) as usize * 8;
+                        ring[slot * 8..][..8].copy_from_slice(&words[from..from + 8]);
+                    }
+                    let clock = std::time::Instant::now();
+                    let page = rng.below(1000) * PAGE;
+                    match edits {
+                        0 => {}
+                        1 => h.memory.mapped((FAR + edit * PAGE) as usize, PAGE as usize, &pool, page as usize),
+                        _ => h.memory.mapped((AT + page) as usize, PAGE as usize, &pool, (rng.below(1000) * PAGE) as usize),
+                    }
+                    h.refresh_spans();
+                    h.follow_title_pages();
+                    h.prep_scope.set(h.prep_scope.get() + 1);
+                    h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+                    time += clock.elapsed();
+                }
+            }
+            let frames = u64::from(FRAMES / 2);
+            let (writes, replays) = ((h.backend.writes.get() - writes) / frames, (h.backend.replays.get() - replays) / frames);
+            println!("edits {edits}, {}: {writes} entries a frame, {replays} replayed, {:.2} ms", if mode == PrepMode::On { "kept" } else { "old" }, time.as_secs_f64() * 1e3 / frames as f64);
+            writes - replays
+        })
+    });
+    mirror_keep::FRAME.with(|f| f.set(None));
+    (0..600).for_each(|n| crate::descriptor::forget(base + n * 0x100));
+    assert!(made[1][0] > 1000 && made[1][1] == 0, "{made:?}");
+    assert!(made[2][1] * 5 < made[2][0], "{made:?}");
+}
