@@ -250,8 +250,8 @@ python tools\lift-win\check\stream_check.py <units> <patched> <check folder>
 `stream_patch.h` holds the code and says what each change does. In short: a request that must be refused is refused
 before the title maps a part of it and unmaps it again; a pass that changed nothing waits for up to 4 ms in steps of
 1 ms, and ends the wait when the manager's event is signalled, an object is marked, a read finishes, memory is freed or
-a group is added; the two walks skip groups they would leave as they are. `BAREMETAL_STREAM_WAIT_MS` sets the wait, 0
-gives the title's own loop. The tool checks a digest of the title's functions the changes were derived from.
+a group is added; the two walks skip groups they would leave as they are. `BAREMETAL_STREAM_WAIT_MS` sets the wait;
+unset or 0 gives the title's own loop. The tool checks a digest of the title's functions the changes were derived from.
 `check/stream_check.py` runs the changed functions beside the unchanged ones on this PC, with models in place of the
 functions they call.
 

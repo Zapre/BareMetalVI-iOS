@@ -12,7 +12,8 @@
  *     The manager's own event ends the wait at once, and a whole pass follows it.
  *  3. SB_WALK, SB_SCAN: the two walks over the groups skip the groups they would leave as they are without calls.
  *
- * BAREMETAL_STREAM_WAIT_MS=<n> is the longest wait of one pass (default 4, at most 16); 0 leaves out 1 and 2. */
+ * BAREMETAL_STREAM_WAIT_MS=<n> is the longest wait of one pass (at most 16; 4 is what it was made for). Unset or 0
+ * leaves out 1 and 2: the title's own loop. 3 gives the same result as the title's walks and is always on. */
 #define SB_USE H(0x1498d26d8ull)       /* u64: streaming memory in use */
 #define SB_BUDGET H(0x149c3e060ull)    /* u64: its limit */
 #define SB_STARVED H(0x1498d26d0ull)   /* u8: a request was refused; the frame thread reads and clears it */
@@ -46,8 +47,7 @@ static __attribute__((noinline)) void sb_top(u64 m) {
   if (SBP.wait_ms < 0) {
     const char *s = getenv("BAREMETAL_STREAM_WAIT_MS");
     int n = 0;
-    if (!s || *s < '0' || *s > '9') n = 4;
-    else for (; *s >= '0' && *s <= '9' && n < 16; s++) n = n * 10 + (*s - '0');
+    for (; s && *s >= '0' && *s <= '9' && n < 16; s++) n = n * 10 + (*s - '0');
     SBP.wait_ms = n > 16 ? 16 : n;
   }
   SBP.passes++;

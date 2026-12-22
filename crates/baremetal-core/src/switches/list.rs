@@ -43,8 +43,8 @@ super::switches! {
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     STREAM_RELIEF: String = "off", Host, Experimental, Value,
         "<s>[,<MiB>]: a frame standing <s> s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512";
-    STREAM_WAIT_MS: Int = "4 in a lift that has it", Host, Experimental, Value,
-        "Longest wait of the title's streaming thread after a pass that could do nothing, at most 16; 0 = its own busy loop";
+    STREAM_WAIT_MS: Int = "0", Host, Experimental, Value,
+        "Longest wait (ms, to 16; try 4) of the title's streaming thread after a pass that could do nothing; needs a new lift";
     STRIPE_WATCH: Enum = "off", Host, Diagnostic, Value,
         "on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,

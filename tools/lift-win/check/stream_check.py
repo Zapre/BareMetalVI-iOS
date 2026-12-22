@@ -50,6 +50,7 @@ def main():
     ap.add_argument('work', type=lambda p: Path(p).resolve())
     ap.add_argument('--cases', type=int, default=1000000)
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--wait', type=int, default=4, help='BAREMETAL_STREAM_WAIT_MS; 0 = not set')
     a = ap.parse_args()
     if a.work == ROOT or ROOT in a.work.parents:
         sys.exit(f'{a.work} must be outside the repository.')
@@ -69,7 +70,7 @@ def main():
     exe = a.work / 'stream_check.exe'
     compat = RECOMP / 'tests' / 'win-compat'
     cmd = [CLANG, '--target=x86_64-pc-windows-msvc', '-O2', '-ffp-contract=off', '-w', '-mcx16', '-msse4.1', '-mf16c', '-D_CRT_SECURE_NO_WARNINGS',
-           '-DIMAGE_BASE=0x140000000ull', '-DRT_TSO', '-DRT_TSO_ALL', '-DRT_LOCK_FENCE', '-isystem', compat, '-I', a.work, '-I', HERE.parent,
+           '-DIMAGE_BASE=0x140000000ull', f'-DWAIT_MS={a.wait}', '-DRT_TSO', '-DRT_TSO_ALL', '-DRT_LOCK_FENCE', '-isystem', compat, '-I', a.work, '-I', HERE.parent,
            HERE / 'stream_check.c', compat / 'win_compat.c', '-o', exe]
     p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
     if p.returncode:

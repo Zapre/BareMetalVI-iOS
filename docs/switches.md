@@ -43,7 +43,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STREAM_GIVE_BACK` | string | 2 on iOS, else off | value | experimental | Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried |
 | `BAREMETAL_STREAM_POOL_MIB` | int | unset | value | experimental | Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S) |
 | `BAREMETAL_STREAM_RELIEF` | string | off | value | experimental | &lt;s&gt;[,&lt;MiB&gt;]: a frame standing &lt;s&gt; s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512 |
-| `BAREMETAL_STREAM_WAIT_MS` | int | 4 in a lift that has it | value | experimental | Longest wait of the title's streaming thread after a pass that could do nothing, at most 16; 0 = its own busy loop |
+| `BAREMETAL_STREAM_WAIT_MS` | int | 0 | value | experimental | Longest wait (ms, to 16; try 4) of the title's streaming thread after a pass that could do nothing; needs a new lift |
 | `BAREMETAL_STRIPE_WATCH` | enum | off | value | diagnostic | on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
 | `BAREMETAL_THREAD_CLASSES` | enum | on on iOS, else off | value | experimental | Threads by role: urgent user-interactive, streaming user-initiated, watchers utility (io: no I/O throttle/cache); 0 off |

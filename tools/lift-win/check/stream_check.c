@@ -238,7 +238,10 @@ void rt_dispatch(Cpu *c, u64 target) {
 #include "stream_patch.h"
 #include "functions.h"
 
+#ifndef WAIT_MS
 #define WAIT_MS 4
+#endif
+#define SETTING (WAIT_MS ? WAIT_MS : -1) /* 0: the setting is not given, and the patch must find that out */
 static u32 k99(u32 n) { return one_in(n) ? 1 + rnd() % 5 : 99; }
 /* The passes are made of the state both sides see, so both get the same script: it is drawn from its own generator. */
 static u64 pass_rng;
@@ -275,7 +278,7 @@ static void check_wait(void) {
   int stuck = p->counts[2] || p->counts[7] || p->counts[14];
   int quiet = p->pools[0] && p->pools[1] && refused && !other && !p->counts[3] && !p->counts[6] && !p->item_moves && !p->marks && !p->reads
               && p->grant_pending > 1 && !p->groups && !p->frees; /* what is freed makes the refused request fit */
-  int expect = stuck && quiet;
+  int expect = stuck && quiet && WAIT_MS;
   int steps = 0;
   if (expect) {
     steps = WAIT_MS;
@@ -328,7 +331,7 @@ static void requests(u64 cases) {
     for (side = 0; side < 2; side++) {
       M64(BUDGET) = budget; M64(USE) = use; M8(STARVED) = 0; nblocks = 0; next_block = first; fail_mask = fails;
       M32(G(0x149c3e0b4ull)) = one_in(2) ? 0 : 999; M32(G(0x149c3e0b8ull)) = 1000;
-      flag[side] = 0; SBP.wait_ms = 4; SBP.need = ~0ull; SBP.refused = SBP.other = 0; SBP.early = 0;
+      flag[side] = 0; SBP.wait_ms = WAIT_MS; SBP.need = ~0ull; SBP.refused = SBP.other = 0; SBP.early = 0;
       enter(&cpu, mgr, (u64)(side ? d1 : d0), (u64)&flag[side]);
       (side ? a_f_50141e0 : b_f_50141e0)(&cpu);
       left(&cpu, "request", n);
@@ -351,7 +354,7 @@ static void requests(u64 cases) {
       M64(USE) = use; M64(BUDGET) = use + need - 1; CHECK(sb_request((u64)d1), "request case %llu: need %llx is too large", n, need);
       M64(BUDGET) = use + need; CHECK(!sb_request((u64)d1), "request case %llu: need %llx is too small", n, need);
     } else {
-      int plain = !no_space && !*(u16 *)(d + 2); /* whole blocks only, and only the budget can refuse them */
+      int plain = WAIT_MS && !no_space && !*(u16 *)(d + 2); /* whole blocks only, and only the budget can refuse them */
       for (u32 i = 0; i < ranges; i++) plain &= M64(d + 0x20 + 24 * i) >= 0xf002;
       CHECK(!plain, "request case %llu: the early test let a refused request through", n);
       title++; other += SBP.other; CHECK(!memcmp(d0, d1, sizeof d0), "request case %llu: another descriptor after the title's refusal", n); CHECK(SBP.refused + SBP.other == 1, "request case %llu: not counted", n); }
@@ -433,7 +436,7 @@ static void loops(u64 cases) {
       desc_ok = mgr + 0xc200; M8(desc_ok) = 1; M64(desc_ok + 0x20) = 0x20000;
       desc_big = mgr + 0xc300; M8(desc_big) = 2; M64(desc_big + 0x20) = 0x30000; M64(desc_big + 0x38) = 0x30000; /* fits only with 0x60000 */
       io_object = mgr + 0xc400;
-      memset(&rt_stream_patch, 0, sizeof rt_stream_patch); SBP.wait_ms = WAIT_MS;
+      memset(&rt_stream_patch, 0, sizeof rt_stream_patch); SBP.wait_ms = SETTING;
       memset(&pass, 0, sizeof pass);
       request_fn = side ? a_f_50141e0 : b_f_50141e0; state_fn = side ? a_f_2591de0 : b_f_2591de0; read_fn = side ? a_f_2594620 : b_f_2594620;
       steps_seen = waits_expected = steps_expected = 0;
@@ -462,7 +465,7 @@ static void idle_keeps_cpu(u64 cases) {
     event_set = 0; memset(&pass, 0, sizeof pass); pass.step_event = pass.step_mark = pass.step_read = pass.step_free = pass.step_group = 99; step_no = 0;
     if (one_in(2)) pass.step_event = 1 + rnd() % 4;
     sb_idle(&cpu, mgr, (u64)(stack + STACK_SZ - 0x2000));
-    CHECK(step_no && !memcmp(&before, &cpu, sizeof cpu), "registers case %llu: the Cpu changed (%d steps)", n, step_no);
+    CHECK((step_no || !WAIT_MS) && !memcmp(&before, &cpu, sizeof cpu), "registers case %llu: the Cpu changed (%d steps)", n, step_no);
   }
   printf("registers: %llu cases\n", cases);
 }
