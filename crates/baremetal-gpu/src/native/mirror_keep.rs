@@ -102,13 +102,13 @@ impl PageMarks {
         }
         match table.changes(cursor) {
             Some(ranges) => {
-                let at = cursor.generation() - u64::from(mutant(17));
+                let at = cursor.generation();
                 for (start, end) in ranges {
                     Self::mark(&mut self.chunks, start as u64, end as u64, at);
                 }
             }
             None => {
-                if !mutant(18) { self.floor = cursor.generation(); }
+                self.floor = cursor.generation();
                 self.chunks.clear();
             }
         }
@@ -119,9 +119,7 @@ impl PageMarks {
         if start >= end {
             return;
         }
-        let end = if mutant(14) { end - 1 } else { end };
         let last = (end - 1) >> PAGE_SHIFT;
-        let last = if mutant(15) && last > start >> PAGE_SHIFT { last - 1 } else { last };
         let mut page = start >> PAGE_SHIFT;
         while page <= last {
             let key = page >> CHUNK_SHIFT;
@@ -141,7 +139,6 @@ impl PageMarks {
 
     /// Whether `[start, end)` is known to be mapped now as at generation `proven`.
     fn unchanged(&self, start: u64, end: u64, proven: u64) -> bool {
-        if mutant(1) { return true; }
         if proven < self.floor || start >= end {
             return false;
         }
@@ -243,14 +240,6 @@ impl Kept {
     }
 }
 
-#[cfg(not(test))]
-fn mutant(_: u32) -> bool { false }
-#[cfg(test)]
-fn mutant(n: u32) -> bool {
-    static MUTANT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MUTANT.get_or_init(|| std::env::var("KEEP_MUTANT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) == n
-}
-
 #[cfg(test)]
 thread_local! {
     /// The frame snapshots are used in, for tests (the title's own frame otherwise).
@@ -307,7 +296,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Depends::Table;
         }
         // The stamp's version says all there is to know of the resource the view names. No resource is at key 0.
-        let versioned = stamp.resources.is_some_and(|(key, version)| (key == 0) == (version == 0)) || mutant(16);
+        let versioned = stamp.resources.is_some_and(|(key, version)| (key == 0) == (version == 0));
         match decoded {
             Decoded::Sampler { .. } => Depends::Record,
             Decoded::Image { resource, .. } if versioned && stamp.resources.is_some_and(|(key, _)| key == *resource && key != 0) => {
@@ -359,7 +348,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return view.buf.strong_count() != 0;
         };
         let regions = regions.borrow();
-        if view.runs.get() == regions.generation() || mutant(2) {
+        if view.runs.get() == regions.generation() {
             return true;
         }
         let Some((from, bytes)) = regions.held(view.pool, view.at, view.len) else { return false };
@@ -380,7 +369,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         memory: u64,
         epoch: u64,
     ) -> bool {
-        if c.kind != heap.kind && !mutant(11) {
+        if c.kind != heap.kind {
             return false;
         }
         let stamp = &c.stamp;
@@ -390,7 +379,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Depends::Record | Depends::Resource | Depends::Pool(_) => {}
         }
         if stamp.epoch.get() != epoch {
-            if stamp.resources.is_some_and(|(key, version)| self.resource_version(key) != version) && !mutant(3) {
+            if stamp.resources.is_some_and(|(key, version)| self.resource_version(key) != version) {
                 return false;
             }
             stamp.epoch.set(epoch);
@@ -412,7 +401,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         // A view retired since shows nothing, whatever it named.
-        if crate::descriptor::view_records().get(stamp.record).is_err() && !mutant(4) {
+        if crate::descriptor::view_records().get(stamp.record).is_err() {
             return false;
         }
         c.proven.set(proven);
@@ -438,7 +427,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return was.clone();
         }
         let follows = match &was.follows {
-            Follows::Image { tables, .. } if mutant(10) => Follows::Image { tables: *tables, proven: Cell::new(memory) },
             Follows::Image { .. } => Follows::Image { tables: Self::image_tables(heap), proven: Cell::new(memory) },
             Follows::Buffers { start, end, .. } => {
                 Follows::Buffers { at: self.buffers_epoch.get(), start: *start, end: *end, proven: Cell::new(memory) }
@@ -497,14 +485,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let buffer_epoch::Follows::Image { tables, proven } = &stamp.follows else { return false };
         let Some((key, version)) = stamp.resources else { return false };
         // Table creation takes raw records, which may have changed since this slot was written.
-        if *tables != Self::image_tables(heap) && !mutant(8) || (stamp.epoch.get() != epoch && self.resource_version(key) != version && !mutant(7)) {
+        if *tables != Self::image_tables(heap) || (stamp.epoch.get() != epoch && self.resource_version(key) != version) {
             return false;
         }
         if self.mirror_keep != PrepMode::On && stamp.memory != memory {
             return false;
         }
         let moved = proven.get() != memory;
-        if (moved || self.strict_sampled) && !mutant(9) && (heap.shown(index) != Some(key) || !ticket_live()) {
+        if (moved || self.strict_sampled) && (heap.shown(index) != Some(key) || !ticket_live()) {
             return false;
         }
         #[cfg(target_vendor = "apple")]
@@ -562,7 +550,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Resource `key` changed or went: the snapshots that name it go.
     pub(super) fn forget_key_snapshots(&self, key: usize) {
-        if mutant(5) || mutant(3) { return; }
         let kept = self.mirror_kept.borrow();
         if kept.keys.links.is_empty() {
             return;
@@ -585,7 +572,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The title released `pools`: what shows their memory goes.
     pub(super) fn forget_pool_snapshots(&self, pools: &[usize]) {
-        if !self.keeps_mirrors() || mutant(6) {
+        if !self.keeps_mirrors() {
             return;
         }
         self.mirror_cache.borrow_mut().retain(|record, c| {
@@ -599,7 +586,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn names_buffer(&self, c: &CachedMirror<B::Descriptor, B::Buffer>, buffers: &[Rc<B::Buffer>]) -> bool {
         match &c.depends {
             Depends::Record | Depends::Resource => false,
-            Depends::Pool(_) if mutant(12) => false,
             Depends::Pool(view) => buffers.iter().any(|b| std::ptr::eq(Rc::as_ptr(b), view.buf.as_ptr())),
             Depends::Table => {
                 self.backend.names_any(&c.entry, buffers)
@@ -634,6 +620,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let _ = before;
         self.mirror_kept.borrow_mut().index(cache);
+    }
+
+    /// Snapshots at a submission's start of a resource that changed, of a pool not in `pools` or of a buffer let go.
+    #[cfg(test)]
+    pub(super) fn overdue_snapshots(&self, pools: &[usize]) -> usize {
+        let overdue = |c: &&CachedMirror<B::Descriptor, B::Buffer>| {
+            // The mirror that makes a depth texture's writable twin moves its version after its own stamp was made.
+            c.stamp.resources.is_some_and(|(key, version)| self.resource_version(key) != version && !self.depths.borrow().contains_key(&key))
+                || matches!(&c.depends, Depends::Pool(view) if !pools.contains(&view.pool) || view.buf.strong_count() == 0)
+        };
+        if self.keeps_mirrors() { self.mirror_cache.borrow().values().filter(overdue).count() } else { 0 }
     }
 
     fn note_cache_eviction(&self, record: [u8; 12], keep: bool) {
@@ -681,8 +678,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if let Some(was) = snapshot {
             let cache = self.mirror_cache.borrow();
-            #[cfg(test)]
-            if let Some(now) = cache.get(&was.stamp.record) { if !made || !was.same_metadata(now) { eprintln!("META made {made} {} {}", was.describe(), now.describe()); } } else { eprintln!("NONE made {made} {} view {:x?}", was.describe(), crate::descriptor::view_records().get(was.stamp.record)); }
             let now = cache.get(&was.stamp.record).filter(|now| made && was.same_metadata(now));
             self.count_compared(now.map(|now| self.backend.same_descriptor(&was.entry, &now.entry)), "snapshot", index);
         }
@@ -706,8 +701,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         if !matches!(same, Some(Some(_))) {
-            #[cfg(test)]
-            eprintln!("DIFFER {what} {index} {same:?}");
             let n = compared.different;
             if n <= 64 || n.is_power_of_two() {
                 tracing::warn!(different = n, what, index, "BAREMETAL_MIRROR_KEEP: a descriptor kept over an edit of the pool table differs from one made again");

@@ -171,6 +171,9 @@ impl Slot {
             _ if open && self.stamp.is_none() && other.stamp.is_none() => Alike::Open,
             (a, _) if a != Some(true) && open => Alike::Open,
             _ if open && self.shown.is_some() && self.shown == other.shown => Alike::Open,
+            // The mirror that makes a depth texture's writable twin moves the texture's version after its own stamp was
+            // made: that host looks at the slot once more, the one that had the twin does not.
+            (Some(false), Some(true)) if self.stamp.map(|(r, key, _)| (r, key, true)) == other.stamp && raw(&Slot { stamp: other.stamp, ..self.clone() }) == raw(other) => Alike::Open,
             _ => Alike::No,
         }
     }
@@ -258,7 +261,6 @@ struct World {
     keys: Keys,
     frame: u32,
     work: (u64, u64),
-    last: RefCell<String>,
     /// The slots a host and the first one differ in where they may, by host, heap and slot.
     open: RefCell<HashSet<(usize, usize, usize)>>,
     /// The evicted textures each host asked for since they were evicted.
@@ -363,7 +365,6 @@ impl World {
             },
             frame: 100,
             work: (1, 0),
-            last: RefCell::default(),
             open: RefCell::default(),
             asked: RefCell::new(vec![HashSet::new(); modes.len()]),
             bound: Cell::default(),
@@ -676,20 +677,6 @@ impl World {
     /// `bound`: the heaps' slots just read by a table.
     fn check(&self, what: &str, step: usize, bound: &[(usize, std::ops::Range<usize>)]) {
         let first = state(&self.sides[0]);
-        if let Ok(at) = std::env::var("BAREMETAL_KEEP_SLOT") {
-            let (heap, i) = at.split_once(',').map(|(h, i)| (h.parse::<usize>().unwrap(), i.parse::<usize>().unwrap())).unwrap();
-            let now: Vec<String> = self.sides.iter().map(|s| format!("{:x?}", state(s)[heap][i])).collect();
-            let mapped = self.view_in(heap, i).and_then(|v| match self.sides[0].h.decode_view(&v) {
-                Some(Decoded::Buffer { addr, size }) => Some(self.sides[0].h.memory.covering(addr as usize & !0xffff, (addr as usize + size as usize).next_multiple_of(0x10000))),
-                _ => None,
-            });
-            let spans: Vec<Vec<_>> = self.sides.iter().map(|s| s.h.spans.borrow().iter().map(|(k, s)| (k.0 - AT as usize, k.1, s.version, s.generation)).collect()).collect();
-            let now = format!("{:x?} mapped {mapped:x?} at {} spans {spans:x?}\n    {}", self.view_in(heap, i), self.sides[0].h.memory.generation(), now.join("\n    "));
-            if *self.last.borrow() != now {
-                println!("{step} {what}: {now}");
-                *self.last.borrow_mut() = now;
-            }
-        }
         let shows: Vec<Vec<bool>> = (0..first.len()).map(|heap| (0..first[heap].len())
             .map(|i| self.view_in(heap, i).is_some_and(|v| self.shows(&v))).collect()).collect();
         let mut open = self.open.borrow_mut();
@@ -783,10 +770,20 @@ impl World {
             self.make_heap(n);
         }
         if step % 97 == 70 {
+            // The tables are made of what the slots say now, which is not what some were written from.
+            // Images only: the slots of other views keep the words of what was there with the old rule too.
+            let image = |w: &World, i| matches!(w.view_in(0, i).and_then(|v| w.sides[0].h.decode_view(&v)), Some(Decoded::Image { .. }));
+            let mut swaps: Vec<(usize, usize)> = (0..400).map(|_| (self.rng.below(420) as usize, self.rng.below(420) as usize)).collect();
+            swaps.retain(|&(a, b)| image(self, a) && image(self, b));
+            let swap = |records: &mut Vec<u32>, (a, b): (usize, usize)| (0..8).for_each(|w| records.swap(a * 8 + w, b * 8 + w));
+            swaps.iter().for_each(|&s| swap(&mut self.records[0], s));
             for side in self.sides.iter() {
                 side.h.view_strides(&side.heaps.borrow()[0]).unwrap();
                 side.h.view_addresses(&side.heaps.borrow()[step / 97 % 2]).unwrap();
             }
+            swaps.iter().rev().for_each(|&s| swap(&mut self.records[0], s));
+            // The old rule looks again at some kinds of slot only after an edit.
+            self.far_edit();
         }
         if step % 331 == 200 {
             // More edits than the pool table's log keeps, the title's own among them.
@@ -806,6 +803,8 @@ impl World {
             h.prep_scope.set(h.prep_scope.get() + 1);
         });
         self.check("submission start", step, &[]);
+        let pools: Vec<usize> = self.pools.iter().map(|p| p.id).collect();
+        self.each(|h| assert_eq!(h.overdue_snapshots(&pools), 0, "step {step}: snapshots of what is gone are held"));
         self.ask(step, false);
         let sides = self.sides.clone();
         let scopes: Vec<_> = sides.iter().map(|s| s.h.clean_tables.begin(step % 5 != 0)).collect();

@@ -232,10 +232,6 @@ impl<E, Buf> CachedMirror<E, Buf> {
         self.stamp.fixed_null || self.stamp.memory == memory
     }
 
-    #[cfg(test)]
-    pub(super) fn describe(&self) -> String {
-        format!("{:?} pending {:?} span {:?} title {:x?} image {:?} {:?} words {:x?}", self.kind, self.pending, self.span, self.title, self.image, (self.twin_uav, self.twin_srv, self.depth_srv), (self.stride, self.image_word, self.kind_word, self.address))
-    }
     /// Whether `now` is all this is besides the backend's entry (`mirror_keep`'s verify mode). A title view's
     /// signature is that of the mappings its pages are in, which an edit beside them can cut: the pages count.
     pub(super) fn same_metadata(&self, now: &Self) -> bool {
