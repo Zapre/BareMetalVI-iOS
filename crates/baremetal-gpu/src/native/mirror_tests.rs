@@ -2918,6 +2918,90 @@ fn cached_views_match_uncached_buffers_images_samplers_depth_and_spans() {
 }
 
 #[test]
+fn strict_sampled_rejects_a_retired_ticket_even_without_a_mapping_change() {
+    use crate::descriptor::View;
+    for quick in [true, false] {
+        for same_slot in [true, false] {
+            let mut h = NativeHost::new(Recording::default());
+            h.strict_sampled = true;
+            h.cache_mirrors = true;
+            h.dense_entries = quick;
+            h.fast_buffers = quick;
+            h.buffer_follow = buffer_epoch::Mode::Ranges;
+            let mut words = [0u32; 128];
+            let start = words.as_mut_ptr() as u64;
+            let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+            let old = start as usize;
+            let next = old + 64;
+            for (i, key) in [old, next].into_iter().enumerate() {
+                h.register_texture(key, &Rc::new(301 + i));
+                h.record_sampled_range(key, 0x6200_0000 + i as u64 * 65536, 65536);
+                let at = start + i as u64 * 32;
+                crate::descriptor::record(at, View::Shader(key, None));
+                assert!(h.mirror(at).unwrap());
+                assert_eq!(heap.shown(i), Some(key));
+            }
+            let generation = h.memory.generation();
+            let hits = h.backend.replays.get();
+            let retired = record_at(start + 32);
+            crate::descriptor::forget(next);
+            crate::descriptor::record(start + 64, View::Shader(next, None));
+            assert!(crate::descriptor::view_records().get(retired).is_err());
+            let index = usize::from(same_slot);
+            if !same_slot { words.copy_within(8..16, 0); }
+            let at = start + index as u64 * 32;
+            assert_eq!(record_at(at), retired);
+            assert!(!h.mirror(at).unwrap());
+            assert_eq!(hits, h.backend.replays.get());
+            assert_eq!(heap.heap.borrow()[&index], (0, 0));
+            assert_eq!(heap.shown(index), None);
+            assert!(!heap.shows_texture(if same_slot { next } else { old }));
+            assert!(!heap.mirrored.borrow().contains_key(&index));
+            words.copy_within(16..24, index * 8);
+            assert!(h.mirror(at).unwrap());
+            assert_eq!(heap.heap.borrow()[&index], (302, u32::MAX));
+            assert_eq!(heap.shown(index), Some(next));
+            assert!(heap.shows_texture(next));
+            assert_eq!(generation, h.memory.generation());
+        }
+    }
+}
+
+#[test]
+fn strict_sampled_retries_a_different_missing_image_without_reusing_the_old_one() {
+    use crate::descriptor::View;
+    for enabled in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.strict_sampled = enabled;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.buffer_follow = buffer_epoch::Mode::Ranges;
+        let mut words = [0u32; 128];
+        let start = words.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+        let old = start as usize;
+        let next = old + 64;
+        h.register_texture(old, &Rc::new(400));
+        h.record_sampled_range(old, 0x6200_0000, 65536);
+        crate::descriptor::record(start, View::Shader(old, None));
+        assert!(h.mirror(start).unwrap());
+        assert_eq!(heap.shown(0), Some(old));
+        crate::descriptor::record(start, View::Shader(next, None));
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        h.remirror_tables(&roots, None);
+        assert_eq!(heap.shows_texture(old), !enabled);
+        assert_eq!(heap.shown(0), (!enabled).then_some(old));
+        assert_eq!(heap.heap.borrow()[&0].0, if enabled { 0 } else { 400 });
+        assert!(!heap.mirrored.borrow().contains_key(&0));
+        h.register_texture(next, &Rc::new(401));
+        h.remirror_tables(&roots, None);
+        assert_eq!(heap.shown(0), Some(next));
+        assert_eq!(heap.heap.borrow()[&0], (401, u32::MAX));
+        assert!(!heap.shows_texture(old));
+    }
+}
+
+#[test]
 fn sampled_replay_keeps_only_live_independent_image_snapshots_between_sweeps() {
     use crate::descriptor::View;
     let base = 0x7600_0000;

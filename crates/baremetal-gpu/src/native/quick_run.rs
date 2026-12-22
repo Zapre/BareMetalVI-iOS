@@ -219,6 +219,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
                         || !snapshots.as_ref().is_some_and(|c| c.contains_key(&record)) =>
                 {
+                    // Leave a populated image slot to mirror_quick_with and the general path.
+                    if self.strict_sampled && matches!(reason, Nothing::DeadView | Nothing::Unregistered)
+                        && images.of.get(&index).is_some()
+                    {
+                        break;
+                    }
                     let previous = mirrored.remove(&index);
                     let prev_pending = pending.insert(index, (record, memory, epoch));
                     if has_views && !previous.as_ref().is_some_and(|s| s.quick_buffer) {
@@ -501,6 +507,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Quick::Nothing { kind, .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>
             {
+                if self.strict_sampled && matches!(kind, Nothing::DeadView | Nothing::Unregistered)
+                    && heap.shown(index).is_some()
+                {
+                    return None;
+                }
                 // Cleared, unless it shows a texture (`null_empty`, `clears`).
                 let words = if null_empty() && clears(kind) && heap.shown(index).is_none() {
                     Some([0; 3])

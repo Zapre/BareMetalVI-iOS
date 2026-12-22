@@ -313,6 +313,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
     pub backend: B,
     cache_mirrors: bool,
+    strict_sampled: bool,
     sampled_replay: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -1012,6 +1013,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
+            strict_sampled: baremetal_core::switches::STRICT_SAMPLED.on(),
             sampled_replay: baremetal_core::switches::SAMPLED_REPLAY.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
@@ -3090,7 +3092,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.record != record {
             return false;
         }
-        self.stamp_current(stamp, memory, epoch)
+        self.stamp_current(stamp, memory, epoch) && self.sampled_ticket_live(stamp)
+    }
+
+    fn sampled_ticket_live(&self, stamp: &MirrorStamp) -> bool {
+        !self.strict_sampled || !matches!(stamp.follows, buffer_epoch::Follows::Sampled { .. })
+            || crate::descriptor::view_records().get(stamp.record).is_ok()
     }
 
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
@@ -3954,6 +3961,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         match quick {
             Quick::General => None,
             Quick::Nothing { kind, words } => {
+                // Only a populated slot can have an old image to discard. Preserve the
+                // quick path on empty slots, especially right after resource release.
+                if self.strict_sampled && matches!(kind, Nothing::DeadView | Nothing::Unregistered)
+                    && heap.shown(index).is_some()
+                {
+                    return None;
+                }
                 // A snapshot of the record replays in the general path (a view whose resource
                 // the title is still releasing).
                 if record[..4] == baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
@@ -4114,6 +4128,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         true
     }
 
+    /// Forget the previous sampled image only on a retired ticket or a known
+    /// different object. Leave ambiguous records and deferred placed views alone.
+    /// A failed decode publishes no stamp, so registration can retry the record.
+    fn discard_previous_sample(&self, heap: &NativeHeap<B>, index: usize, new_key: Option<usize>) {
+        if !self.strict_sampled { return; }
+        let Some(old) = heap.shown(index) else { return };
+        if Some(old) != new_key && self.sampled_ranges.borrow().contains_key(&old) {
+            heap.shows(index, None);
+        }
+    }
+
     /// An entry whose new record cannot be made into a view now (a zeroed descriptor, a released
     /// resource's record, a console descriptor, a view of a resource the host does not know)
     /// shows nothing until it can, unless it shows a texture (kept as before: a texture made again
@@ -4180,6 +4205,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let Some(view) = view else {
             let _miss = self.miss_counter(miss, None, None, nothing);
+            if nothing == Nothing::DeadView {
+                self.discard_previous_sample(heap, index, None);
+            }
             self.show_nothing_for_now(heap, index);
             return Ok(false);
         };
@@ -4195,6 +4223,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let miss = self.miss_counter(miss, decoded.as_ref(), Some(&view), nothing);
         let Some(decoded) = decoded else {
             drop(resources);
+            if nothing == Nothing::Unregistered && let crate::descriptor::View::Shader(key, _) = &view {
+                self.discard_previous_sample(heap, index, Some(*key));
+            }
             self.show_nothing_for_now(heap, index);
             return Ok(false);
         };

@@ -216,6 +216,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return true;
         }
         self.stamp_current(stamp, memory, epoch)
+            && (!self.strict_sampled || !matches!(stamp.follows, Follows::Sampled { .. }) || ticket_live())
     }
 
     /// What a stamp for `view`, made at the pool table's generation `memory`, follows.

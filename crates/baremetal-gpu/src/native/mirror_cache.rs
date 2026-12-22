@@ -292,7 +292,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(c) = cache.get_mut(&record) else {
             return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
         };
-        if c.kind != heap.kind || (!self.stamp_current(&c.stamp, memory, epoch)
+        if c.kind != heap.kind || !self.sampled_ticket_live(&c.stamp) || (!self.stamp_current(&c.stamp, memory, epoch)
             && !(self.sampled_replay && self.reusable_sampled_image(heap, c, memory, epoch)))
             || c.span.is_some_and(|(key, version)| self.spans.borrow().get(&key).is_none_or(|s| s.version != version))
         {
