@@ -872,7 +872,7 @@ impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
         let eager = unordered_now_bytes > 0 && heap.kind == HeapKind::Resource;
         for index in 0..heap.count {
             let handle = heap.start + index as u64 * step;
-            if !matches!(self.host.mirror(handle), Ok(false)) || !eager || self.pending.is_empty() {
+            if !matches!(self.host.mirror_bound_index(heap, index), Ok(false)) || !eager || self.pending.is_empty() {
                 continue;
             }
             // Heap-indexed shaders may be the only users of a UAV-only texture, so no list
@@ -893,7 +893,7 @@ impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
                             .saturating_mul(u64::from(info.layout.desc.samples.max(1))) <= unordered_now_bytes
                 })
             }) && self.realize(key) {
-                let _ = self.host.mirror(handle);
+                let _ = self.host.mirror_bound_index(heap, index);
             }
         }
     }
@@ -1730,10 +1730,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
             entries.sort_unstable();
             entries.dedup();
-            let step = Self::step(heap.kind);
             for index in entries {
                 again += 1;
-                if let Err(e) = self.mirror(heap.start + index as u64 * step) {
+                if let Err(e) = self.mirror_bound_index(heap, index) {
                     tracing::debug!(error = %e, index, "a heap entry was not mirrored when title memory changed");
                 }
             }
@@ -2384,8 +2383,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for (index, addr, len, was, now) in moved {
                 #[cfg(test)]
                 FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
-                let handle = heap.start + index as u64 * Self::step(heap.kind);
-                let result = self.mirror(handle);
+                let result = self.mirror_bound_index(&heap, index);
                 if let Ok(false) = result {
                     // The old buffer view's title mappings changed or disappeared and the slot's
                     // record is no longer a valid view (e.g. zeroed or overwritten with foreign
@@ -2685,21 +2683,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// (or nothing, once cleared) for as long as the title leaves the record alone. Returns how
     /// many entries were written.
     pub(crate) fn remirror_shown(&self, key: usize) -> usize {
-        let mut handles = Vec::new();
+        let mut batches = Vec::new();
         for heap in self.heaps.borrow().iter() {
-            let step = Self::step(heap.kind);
             let mut indices = heap.entries_of(key);
             indices.extend(heap.take_gone(key));
             indices.sort_unstable();
             indices.dedup();
-            for index in indices {
-                // A cleared entry's stamp may be the one a covered key was given.
-                heap.mirrored.borrow_mut().remove(&index);
-                heap.pending_mirror.borrow_mut().remove(&index);
-                handles.push(heap.start + index as u64 * step);
+            if !indices.is_empty() {
+                let mut stamps = heap.mirrored.borrow_mut();
+                let mut pending = heap.pending_mirror.borrow_mut();
+                for index in &indices {
+                    // A cleared entry's stamp may be the one a covered key was given.
+                    stamps.remove(index);
+                    pending.remove(index);
+                }
+                batches.push((heap.clone(), indices));
             }
         }
-        handles.iter().filter(|&&h| self.mirror(h).is_ok_and(|done| done)).count()
+        batches.into_iter().map(|(heap, indices)| {
+            indices.into_iter().filter(|&i| self.mirror_bound_index(&heap, i).is_ok_and(|done| done)).count()
+        }).sum()
     }
 
     /// The texture the title's record in entry `index` of `heap` names for sampling: its key,
@@ -2726,12 +2729,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if index >= heap.count || matches!(heap.records.get(), super::list::Records::Released) {
             return false;
         }
-        let handle = heap.start + index as u64 * Self::step(heap.kind);
         heap.mirrored.borrow_mut().remove(&index);
         heap.pending_mirror.borrow_mut().remove(&index);
+        self.mirror_bound_index(heap, index).is_ok_and(|done| done)
+    }
+
+    /// Keep a known binding through refresh, even if another heap covers
+    /// the same address. Preserve the caller's stamp and retry policy.
+    fn mirror_bound_index(&self, heap: &NativeHeap<B>, index: usize) -> Result<bool, String> {
+        if index >= heap.count || matches!(heap.records.get(), super::list::Records::Released) {
+            return Ok(false);
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
         #[cfg(target_vendor = "apple")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
-        self.mirror_bound_slot(heap, index, handle, None).is_ok_and(|done| done)
+        self.mirror_bound_slot(heap, index, handle, None)
     }
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or Past
@@ -4842,7 +4854,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
                     self.mirror_record_typed(h, index, record, pool_gen, res_gen, promote_typed)
                 } else {
-                    self.mirror(handle)
+                    self.mirror_bound_index(h, index)
                 };
                 match result {
                     Ok(true) => {

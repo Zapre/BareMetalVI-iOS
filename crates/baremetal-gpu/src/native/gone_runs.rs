@@ -502,11 +502,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 None => candidates(&heap).take(left).collect(),
             };
             let prior = failed;
-            let step = Self::step(heap.kind);
             for &index in &found {
                 self.unstamp(&heap, index);
                 // The title's record as it is now; a failure leaves the entry naming the buffer.
-                failed += usize::from(!matches!(self.mirror(heap.start + index as u64 * step), Ok(true)));
+                failed += usize::from(!matches!(self.mirror_bound_index(&heap, index), Ok(true)));
             }
             // No new view: keep any unrelated pending changes for the normal
             // bind, rather than forcing an eager heap commit on every retry.

@@ -1760,11 +1760,18 @@ fn an_entry_naming_a_gone_run_is_mirrored_again_only_with_no_work_in_flight() {
         let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 2 * window * MIB, memory_entry: None };
         h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
         h.forget_released();
-        let records = [0u32; 64];
-        let start = records.as_ptr() as u64;
+        let mut records = [0u32; 64];
+        let start = records.as_mut_ptr() as u64;
+        // In the paced rewrite case another heap also covers the record.
+        let earlier = (mode == "paced" && rewriting)
+            .then(|| h.heap(HeapKind::Resource, start + 32, 2).unwrap());
         let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
         crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x7000_0100, 0x100));
-        assert!(h.mirror(start + 32).unwrap());
+        if earlier.is_some() {
+            assert!(h.mirror_index(&heap, 1));
+        } else {
+            assert!(h.mirror(start + 32).unwrap());
+        }
         let (run, _) = h.resolve_pool_cached(0x7000_0100, 0x100).unwrap().unwrap();
         assert_eq!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)), [1], "the entry names the run's buffer");
 
@@ -1809,6 +1816,8 @@ fn an_entry_naming_a_gone_run_is_mirrored_again_only_with_no_work_in_flight() {
             assert_eq!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)), [1]);
             assert_eq!(Rc::strong_count(&run), held, "and the buffer an entry names stays");
         }
+        assert!(earlier.is_none_or(|other| other.heap.borrow().is_empty()));
+        std::hint::black_box(records);
     }
 }
 
@@ -5150,6 +5159,91 @@ fn indexed_refresh_targets_the_bound_heap_even_when_title_addresses_overlap() {
     assert_eq!(replacement.heap.borrow()[&1], (42, u32::MAX));
     crate::descriptor::forget(key);
     std::hint::black_box(slots);
+}
+
+#[test]
+fn overlapping_heaps_recover_only_the_evicted_texture_slot() {
+    use crate::descriptor::{View, record};
+    let h = NativeHost::new(Recording::default());
+    let mut records = [0u32; 24];
+    let start = records.as_mut_ptr() as u64;
+    let first = h.heap(HeapKind::Resource, start, 3).unwrap();
+    let second = h.heap(HeapKind::Resource, start + 32, 2).unwrap();
+    let key = start as usize;
+    h.register_texture(key, &Rc::new(41));
+    record(start + 64, View::Shader(key, None));
+    assert!(h.mirror_index(&second, 1));
+    h.evict_texture(key);
+    assert_eq!(second.heap.borrow()[&1], (0, 0));
+    h.register_texture(key, &Rc::new(42));
+    assert_eq!(h.remirror_shown(key), 1);
+    assert_eq!(second.heap.borrow()[&1], (42, u32::MAX));
+    assert!(first.heap.borrow().is_empty());
+    crate::descriptor::forget(key);
+    std::hint::black_box(records);
+}
+
+#[test]
+fn overlapping_heaps_follow_the_remapped_buffer_slot() {
+    use crate::descriptor::{View, record};
+    let mut h = NativeHost::new(Recording::default());
+    h.follow_pool_views = true;
+    let mut records = [0u32; 24];
+    let start = records.as_mut_ptr() as u64;
+    let first = h.heap(HeapKind::Resource, start, 3).unwrap();
+    let second = h.heap(HeapKind::Resource, start + 32, 2).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 131072, memory_entry: None };
+    let va = 0x7100_0000;
+    h.memory.mapped(va, 65536, &pool, 0);
+    record(start + 64, View::Constant(va as u64 + 64, 32));
+    assert!(h.mirror_index(&second, 1));
+    assert_eq!(second.heap.borrow()[&1], (pool.base + 64, 32));
+    h.follow_title_pages();
+    h.memory.mapped(va, 65536, &pool, 65536);
+    h.follow_title_pages();
+    assert_eq!(second.heap.borrow()[&1], (pool.base + 65536 + 64, 32));
+    assert!(first.heap.borrow().is_empty());
+    std::hint::black_box(records);
+}
+
+#[test]
+fn overlapping_heaps_recover_the_unmapped_slot() {
+    use crate::descriptor::{View, record};
+    let h = NativeHost::new(Recording::default());
+    let mut records = [0u32; 24];
+    let start = records.as_mut_ptr() as u64;
+    let first = h.heap(HeapKind::Resource, start, 3).unwrap();
+    let second = h.heap(HeapKind::Resource, start + 32, 2).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 65536, memory_entry: None };
+    record(start + 64, View::Constant(0x7100_0040, 32));
+    assert!(!h.mirror_index(&second, 1));
+    assert!(second.unmapped.borrow().contains_key(&1));
+    h.memory.mapped(0x7100_0000, 65536, &pool, 0);
+    h.refresh_spans();
+    assert_eq!(second.heap.borrow()[&1], (pool.base + 64, 32));
+    assert!(second.unmapped.borrow().is_empty());
+    assert!(first.heap.borrow().is_empty());
+    std::hint::black_box(records);
+}
+
+#[test]
+fn overlapping_heaps_uncached_table_uses_its_bound_slot() {
+    use crate::descriptor::{View, record};
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = false;
+    h.fast_buffers = false;
+    let mut records = [0u32; 24];
+    let start = records.as_mut_ptr() as u64;
+    let first = h.heap(HeapKind::Resource, start, 3).unwrap();
+    let second = h.heap(HeapKind::Resource, start + 32, 2).unwrap();
+    let key = start as usize;
+    h.register_texture(key, &Rc::new(42));
+    record(start + 64, View::Shader(key, None));
+    h.remirror_tables(&[Some(Root::Table(second.clone(), 1))], None);
+    assert_eq!(second.heap.borrow().get(&1), Some(&(42, u32::MAX)));
+    assert!(first.heap.borrow().is_empty());
+    crate::descriptor::forget(key);
+    std::hint::black_box(records);
 }
 
 #[test]
