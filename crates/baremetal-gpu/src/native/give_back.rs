@@ -270,6 +270,69 @@ pub fn census() -> (usize, u64) {
     WATCHED.lock().unwrap_or_else(|e| e.into_inner()).census()
 }
 
+/// One cleaner thread writes these. Times measure the request to the kernel, not
+/// completion of the asynchronous disk write. The clock starts with the cleaner.
+#[cfg(any(target_vendor = "apple", test))]
+struct FlushTimes {
+    clock: std::time::Instant,
+    active_us: AtomicU64,
+    last_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+impl FlushTimes {
+    const IDLE: u64 = u64::MAX;
+
+    fn new() -> Self {
+        Self {
+            clock: std::time::Instant::now(),
+            active_us: AtomicU64::new(Self::IDLE),
+            last_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+        }
+    }
+
+    fn measure<T>(&self, at: usize, len: usize, flush: impl FnOnce() -> T) -> T {
+        // The thread listing prints address, length and age even if an earlier
+        // stall reporter times out. A cleaner return is not title progress.
+        let note = baremetal_core::progress::waiting(&"pool-msync", at as u64, len as u64);
+        let start = std::time::Instant::now();
+        self.active_us.store(start.duration_since(self.clock).as_micros() as u64, Ordering::Release);
+        let result = flush();
+        let us = start.elapsed().as_micros() as u64;
+        drop(note);
+        self.returned(us);
+        result
+    }
+
+    fn returned(&self, us: u64) {
+        if us > self.max_us.load(Ordering::Relaxed) {
+            self.max_us.store(us, Ordering::Relaxed);
+        }
+        self.last_us.store(us, Ordering::Release);
+        self.active_us.store(Self::IDLE, Ordering::Release);
+    }
+
+    fn completed(&self) -> (u64, u64) {
+        (self.last_us.load(Ordering::Acquire), self.max_us.load(Ordering::Relaxed))
+    }
+
+    fn report(&self, line: &mut dyn FnMut(&str)) {
+        let start = self.active_us.load(Ordering::Acquire);
+        let now = self.clock.elapsed().as_micros() as u64;
+        let (last, peak) = self.completed();
+        let state = if start != self.active_us.load(Ordering::Acquire) {
+            "changed".to_owned()
+        } else if start == Self::IDLE {
+            "idle".to_owned()
+        } else {
+            format!("start_us={start} age_us={}", now.saturating_sub(start))
+        };
+        line(&format!("msync {state} last_us={last} max_us={peak}"));
+    }
+}
+
 /// `BAREMETAL_POOL_BACKING=<backing>,clean`: pool pages flushed to their file once no buffer of
 /// the GPU's holds them.
 ///
@@ -287,7 +350,7 @@ pub fn census() -> (usize, u64) {
 /// so that the flushes cannot flood the storage queue the title's page-ins wait in.
 #[cfg(target_vendor = "apple")]
 mod cleaner {
-    use super::WATCHED;
+    use super::{FlushTimes, WATCHED};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     const EVERY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -296,6 +359,7 @@ mod cleaner {
 
     /// Bytes asked to be flushed, ranges, and flushes the system refused, since the last line.
     static DONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static TIMES: std::sync::OnceLock<FlushTimes> = std::sync::OnceLock::new();
 
     pub(super) fn start() {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -304,12 +368,18 @@ mod cleaner {
         }
         ONCE.call_once(|| {
             WATCHED.lock().unwrap_or_else(|e| e.into_inner()).collect = true;
-            let started = std::thread::Builder::new().name("pool cleaner".into()).spawn(run);
+            let times = TIMES.get_or_init(FlushTimes::new);
+            baremetal_core::progress::add_reporter("pool-cleaner", |line| {
+                if let Some(times) = TIMES.get() {
+                    times.report(line);
+                }
+            });
+            let started = std::thread::Builder::new().name("pool cleaner".into()).spawn(move || run(times));
             tracing::info!(ok = started.is_ok(), every_ms = EVERY.as_millis() as u64, per_tick_mib = PER_TICK >> 20, "pool cleaner: pool pages no GPU buffer holds any more are flushed to their file in the background (BAREMETAL_POOL_BACKING=...,clean)");
         });
     }
 
-    fn run() {
+    fn run(times: &FlushTimes) {
         let mut waiting: std::collections::VecDeque<(usize, usize)> = Default::default();
         let mut said = std::time::Instant::now();
         loop {
@@ -327,9 +397,11 @@ mod cleaner {
                     waiting.push_front((at + now, n - now));
                 }
                 budget -= now;
-                // SAFETY: a pool's own mapping, which stays mapped until the pool is let go; a
-                // range of a pool let go since is refused by the system, and counted.
-                let flushed = unsafe { baremetal_platform::mem::flush_async(at as *mut u8, now) };
+                let flushed = times.measure(at, now, || {
+                    // SAFETY: a pool's own mapping, which stays mapped until the pool is let go; a
+                    // range of a pool let go since is refused by the system, and counted.
+                    unsafe { baremetal_platform::mem::flush_async(at as *mut u8, now) }
+                });
                 DONE[if flushed.is_ok() { 0 } else { 2 }].fetch_add(if flushed.is_ok() { now as u64 } else { 1 }, Relaxed);
                 DONE[1].fetch_add(1, Relaxed);
             }
@@ -338,7 +410,8 @@ mod cleaner {
                 let take = |i: usize| DONE[i].swap(0, Relaxed);
                 let (bytes, ranges, refused) = (take(0), take(1), take(2));
                 let left: usize = waiting.iter().map(|r| r.1).sum();
-                tracing::info!(flushed_mib = bytes >> 20, ranges, refused, waiting_mib = left >> 20, "pool cleaner: pool pages no GPU buffer holds asked to be written to their file in the last ten seconds");
+                let (last_us, max_us) = times.completed();
+                tracing::info!(flushed_mib = bytes >> 20, ranges, refused, waiting_mib = left >> 20, last_us, max_us, "pool cleaner: pool pages no GPU buffer holds asked to be written to their file in the last ten seconds");
             }
         }
     }
@@ -347,6 +420,50 @@ mod cleaner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cleaner_line(times: &FlushTimes) -> String {
+        let mut out = String::new();
+        times.report(&mut |s| out.push_str(s));
+        out
+    }
+
+    #[test]
+    fn cleaner_reports_last_and_lifetime_peak_including_a_shorter_return() {
+        let times = FlushTimes::new();
+        assert_eq!(cleaner_line(&times), "msync idle last_us=0 max_us=0");
+        times.returned(42);
+        times.returned(5_432_100);
+        times.returned(3);
+        assert_eq!(cleaner_line(&times), "msync idle last_us=3 max_us=5432100");
+    }
+
+    #[test]
+    fn cleaner_exposes_a_pending_range_before_return_and_clears_it_on_error() {
+        use baremetal_core::progress;
+        let times = FlushTimes::new();
+        times.returned(25);
+        let thread = progress::thread_key();
+        let at = 0x7b_7422_c000;
+        let len = 0xd_0000;
+        let wait = || progress::waits().into_iter().find(|w| w.thread == thread && w.what == "pool-msync");
+        let result = times.measure(at, len, || {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let w = wait().expect("the thread listing can see the call");
+                    assert_eq!((w.a, w.b), (at as u64, len as u64));
+                    let line = cleaner_line(&times);
+                    assert!(line.starts_with("msync start_us=") && line.contains(" age_us="));
+                    assert!(line.ends_with(" last_us=25 max_us=25"));
+                });
+            });
+            Err::<(), _>("refused")
+        });
+        assert_eq!(result, Err("refused"));
+        assert!(wait().is_none());
+        assert!(cleaner_line(&times).starts_with("msync idle "));
+        let (last, peak) = times.completed();
+        assert_eq!(peak, last.max(25));
+    }
 
     /// With a grace, a buffer that went keeps its pages in use until the grace has passed since a
     /// sweep first saw it gone (the GPU's wiring outlives the buffer a little).
