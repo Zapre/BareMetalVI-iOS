@@ -1656,12 +1656,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(*record, keep);
             keep
         });
+        // Reuse the retry log below for spans last checked at the same generation.
+        let span_changes = self.memory.span_changes(since);
         // The spans whose range is mapped differently now (their buffers show the old pages).
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: CacheMap<(usize, usize), u64> = CacheMap::default();
         for (&k, s) in self.spans.borrow_mut().iter_mut() {
             if s.generation != generation {
-                if self.memory.covering(k.0, k.0 + k.1) == s.layout {
+                if span_changes.matches(k.0, k.0 + k.1, s.generation, &s.layout) {
                     s.generation = generation;
                 } else {
                     stale.push(k);
@@ -1680,7 +1682,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // trying up to 4,096 such entries each time took ~10 ms a world frame under the lock.
         let own = self.own_made.get();
         let changed = (self.own_seen.replace(own) == own && since < generation)
-            .then(|| self.memory.changed_since(since))
+            .then(|| span_changes.into_current())
             .flatten();
         let touched = |&(addr, len): &(u64, u64)| match &changed {
             None => true,

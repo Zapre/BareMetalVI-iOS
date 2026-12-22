@@ -414,6 +414,24 @@ pub fn range_verify_counts() -> (u64, u64, u64) {
 pub struct Cursor(u64);
 
 impl Inner {
+    /// The clipped layout used both to build a span and to check one in place.
+    fn covering(&self, start: usize, end: usize) -> impl Iterator<Item = (usize, usize, usize, usize)> + '_ {
+        let first = self
+            .maps
+            .range(..start)
+            .next_back()
+            .filter(|&(&at, m)| at + m.len > start)
+            .map(|(&at, _)| at)
+            .unwrap_or(start);
+        self.maps
+            .range(first..end)
+            .filter_map(move |(&at, m)| {
+                let pool = self.pools.get(&m.pool)?;
+                let (from, to) = (at.max(start), (at + m.len).min(end));
+                (from < to).then(|| (from, to - from, m.pool, pool.base + m.offset + (from - at)))
+            })
+    }
+
     fn append_gpu_maps(
         &self, range: impl std::ops::RangeBounds<usize>, out: &mut Vec<super::addr::Mapping>,
     ) {
@@ -534,6 +552,43 @@ impl ChangedMappings {
     }
 }
 
+/// A span layout is indexed by clipped bytes, so a change outside its half-open
+/// range cannot change it, even if it splits a neighbouring mapping.
+pub(super) struct SpanChanges<'a> {
+    table: &'a PoolTable,
+    since: u64,
+    generation: u64,
+    ranges: Option<Vec<(usize, usize)>>,
+}
+
+impl SpanChanges<'_> {
+    pub(super) fn matches(
+        &self,
+        start: usize,
+        end: usize,
+        previous: u64,
+        layout: &[(usize, usize, usize, usize)],
+    ) -> bool {
+        let g = self.table.lock();
+        if previous == self.since && self.since < self.generation && self.generation == g.generation
+            && let Some(ranges) = &self.ranges
+        {
+            let i = ranges.partition_point(|&(_, b)| b <= start);
+            if ranges.get(i).is_none_or(|&(a, _)| a >= end) {
+                return true;
+            }
+        }
+        // Includes incomplete history, backing changes and concurrent remaps.
+        g.covering(start, end).eq(layout.iter().copied())
+    }
+
+    /// The null-view retry pass used to query here. Include edits during the scan.
+    pub(super) fn into_current(self) -> Option<Vec<(usize, usize)>> {
+        let g = self.table.lock();
+        if g.generation == self.generation { self.ranges } else { g.changes_after(self.since) }
+    }
+}
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
@@ -620,22 +675,13 @@ impl PoolTable {
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.
     pub fn covering(&self, start: usize, end: usize) -> Vec<(usize, usize, usize, usize)> {
+        self.lock().covering(start, end).collect()
+    }
+
+    /// Snapshot the ordinary change log without holding the lock across span checks.
+    pub(super) fn span_changes(&self, since: u64) -> SpanChanges<'_> {
         let g = self.lock();
-        let first = g
-            .maps
-            .range(..start)
-            .next_back()
-            .filter(|&(&at, m)| at + m.len > start)
-            .map(|(&at, _)| at)
-            .unwrap_or(start);
-        g.maps
-            .range(first..end)
-            .filter_map(|(&at, m)| {
-                let pool = g.pools.get(&m.pool)?;
-                let (from, to) = (at.max(start), (at + m.len).min(end));
-                (from < to).then(|| (from, to - from, m.pool, pool.base + m.offset + (from - at)))
-            })
-            .collect()
+        SpanChanges { table: self, since, generation: g.generation, ranges: g.changes_after(since) }
     }
 
     /// Every mapping that meets title bytes `[start, end)`, whole (not cut to the range), in address
@@ -1494,6 +1540,94 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    #[test]
+    fn fast_span_checks_match_fresh_layouts_during_mapping_churn() {
+        let t = PoolTable::default();
+        let pools = [pool(1), pool(2)];
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for round in 0..120 {
+            let since = t.generation();
+            let spans: Vec<_> = (0..160).map(|_| {
+                let start = next() % 4096;
+                let end = start + 1 + next() % 150;
+                (start, end, t.covering(start, end))
+            }).collect();
+            for _ in 0..1 + next() % 32 {
+                let a = next() % 4096;
+                let n = 1 + next() % 160;
+                if next() % 4 == 0 {
+                    t.unmapped(a, n);
+                } else {
+                    t.mapped(a, n, &pools[next() % 2], next() % 1024);
+                }
+            }
+            let edits = t.span_changes(since);
+            for (i, (a, b, prior)) in spans.into_iter().enumerate() {
+                if i == 80 && round % 3 == 0 {
+                    t.unmapped(a, b - a);
+                }
+                assert_eq!(edits.matches(a, b, since, &prior), t.covering(a, b) == prior);
+            }
+            assert_eq!(edits.into_current(), t.changed_since(since));
+        }
+    }
+
+    #[test]
+    fn span_changes_recheck_a_live_edit_and_refresh_the_retry_ranges() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.mapped(100, 300, &p, 0);
+        let before = t.generation();
+        let layout = t.covering(150, 300);
+        // Both cuts split the underlying mapping at a span boundary.
+        t.unmapped(120, 30);
+        t.unmapped(300, 30);
+        let changes = t.span_changes(before);
+        assert_eq!(layout, vec![(150, 150, p.id, p.base + 50)]);
+        assert_eq!(layout, t.covering(150, 300));
+        assert!(changes.matches(150, 300, before, &layout));
+        t.unmapped(299, 1);
+        assert!(!changes.matches(150, 300, before, &layout));
+        assert_eq!(changes.into_current(), Some(vec![(120, 150), (299, 330)]));
+
+        // A span can predate the host's last refresh. The newest edit alone misses the hole.
+        let newer = t.generation();
+        t.unmapped(500, 1);
+        let changes = t.span_changes(newer);
+        assert!(!changes.matches(150, 300, before, &layout));
+        assert_eq!(changes.into_current(), t.changed_since(newer));
+    }
+
+    #[test]
+    fn span_changes_compare_exact_clipped_pieces_after_remaps_and_history_loss() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.mapped(100, 100, &p, 0);
+        t.mapped(200, 100, &p, 100);
+        let before = t.generation();
+        let layout = t.covering(110, 290);
+        t.mapped(100, 100, &p, 0);
+        assert!(t.span_changes(before).matches(110, 290, before, &layout));
+        // Adjacent pieces becoming one matters even when the offsets are continuous.
+        t.mapped(100, 200, &p, 0);
+        assert!(!t.span_changes(before).matches(110, 290, before, &layout));
+        let combined = t.covering(110, 290);
+        for i in 0..=CHANGES_KEPT { t.unmapped(400 + i, 1); }
+        let changes = t.span_changes(before);
+        assert!(changes.matches(110, 290, before, &combined));
+        assert!(!changes.matches(110, 290, before, &layout));
+        assert!(changes.into_current().is_none());
+        let newer = t.generation();
+        t.pool_created(&PoolInfo { base: p.base + 16, ..p });
+        let changes = t.span_changes(newer);
+        assert!(!changes.matches(110, 290, newer, &combined));
+        assert!(changes.into_current().is_none());
     }
 
     #[test]
