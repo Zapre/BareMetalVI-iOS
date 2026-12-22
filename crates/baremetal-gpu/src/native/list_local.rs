@@ -525,6 +525,8 @@ enum FastCmd {
         compute: Option<AmbientCompute>,
         targets: u32,
     },
+    /// `Cmd::Planes` behind the dispatch recorded just before (`smooth::recorded`).
+    Planes { number: u64, roots: Span },
 }
 
 type RenderPipeEntry<B> = (Arc<TitleOwned<<B as GraphicsBackend>::RenderPipeline>>, Option<Arc<TitleOwned<Binding>>>);
@@ -557,6 +559,8 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list takes the synchronous path.
     pub(super) taken: bool,
+    /// The number of the planes this recording keeps (`smooth`).
+    pub(super) planes: Option<u64>,
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
@@ -586,6 +590,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             current_targets: u32::MAX,
             cmds: Vec::new(),
             taken: false,
+            planes: None,
         }
     }
 }
@@ -998,6 +1003,9 @@ impl FastCmd {
             FastCmd::Ambient { role, compute, targets } => {
                 return ambient_cmd(fast, t, *role, *compute, *targets);
             }
+            FastCmd::Planes { number, roots } => {
+                Cmd::Planes { number: *number, root: fast.resolve_roots_span(t, *roots) }
+            }
         })
     }
 }
@@ -1033,6 +1041,14 @@ fn record_draw_roots_and_vertex(l: &mut MetalList, mesh: bool) -> (Span, Span, O
     let vertex = l.fast.record_vertex(mesh, v_map, v_gen);
     let (index, state) = l.list.draw_state(mesh);
     (roots, vertex, index, state)
+}
+
+/// `smooth::after` for the dispatch recorded just before.
+fn planes_compute(l: &mut MetalList) {
+    let Some(number) = super::smooth::recorded(l) else { return };
+    let (seg, pos) = (l.done.len(), l.list.cmds_len());
+    let roots = record_compute_roots(l);
+    l.fast.cmds.push((seg, pos, FastCmd::Planes { number, roots }));
 }
 
 fn ambient_compute(l: &mut MetalList, pso: u32) {
@@ -1513,6 +1529,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                 if !skip || groups.contains(&0) {
                     ambient_compute(l, pso);
                 }
+                planes_compute(l);
                 true
             }
             CachedCompute::Refused(w) => {
@@ -1572,6 +1589,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                 if !skip || groups.contains(&0) {
                     ambient_compute(l, pso);
                 }
+                planes_compute(l);
                 true
             }
             CachedCompute::Refused(w) => {
@@ -1939,6 +1957,7 @@ pub(super) fn try_indirect_dispatch(
                         },
                     ));
                     ambient_compute(l, pso);
+                    planes_compute(l);
                 }
                 true
             }

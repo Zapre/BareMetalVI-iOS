@@ -830,6 +830,8 @@ enum Group {
     Ambient(usize),
     #[cfg(target_vendor = "apple")]
     Upscale(usize),
+    #[cfg(target_vendor = "apple")]
+    Planes(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -7010,7 +7012,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
-                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
@@ -7120,7 +7122,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
-                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
             };
             let target = target.and_then(of_tex);
@@ -7462,7 +7464,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
             }
             #[cfg(target_vendor = "apple")]
-            Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
+            Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
         Ok(p)
@@ -7716,6 +7718,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Ambient { .. } => "ambient",
                             #[cfg(target_vendor = "apple")]
                             Cmd::Upscale { .. } => "upscale",
+                            #[cfg(target_vendor = "apple")]
+                            Cmd::Planes { .. } => "planes",
                             Cmd::Barrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
@@ -7789,6 +7793,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Ambient { .. } => Group::Ambient(i),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Upscale { .. } => Group::Upscale(i),
+                #[cfg(target_vendor = "apple")]
+                Cmd::Planes { .. } => Group::Planes(i),
                 Cmd::Barrier => unreachable!(),
             });
             i = j;
@@ -7898,13 +7904,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
             super::metalfx::pass(*constants, inputs, root, |root, at, write| self.ambient_image(root, at, write))
         }).collect();
+        #[cfg(target_vendor = "apple")]
+        let planes = super::smooth::passes(self, groups.iter().map(|group| match group {
+            Group::Planes(k) => Some(cmds[*k]),
+            _ => None,
+        }), |root, at| self.ambient_image(root, at, false));
         let mut passes: Vec<Pass<'_, B>> = vec![];
         // Each twin copy pass: its index and its command's.
         let mut copy_passes = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
                 #[cfg(target_vendor = "apple")]
-                Group::Ambient(a) | Group::Upscale(a) => *a,
+                Group::Ambient(a) | Group::Upscale(a) | Group::Planes(a) => *a,
                 Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
@@ -7926,6 +7937,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Group::Upscale(_) => {
                     let Some(Some(pass)) = upscale.get(n) else { continue };
                     Pass::Upscale(pass)
+                }
+                #[cfg(target_vendor = "apple")]
+                Group::Planes(_) => {
+                    let Some(Some(pass)) = planes.get(n) else { continue };
+                    Pass::Planes(pass)
                 }
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
