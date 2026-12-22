@@ -139,6 +139,78 @@ pub(super) struct CachedMirror<E> {
     address: [u32; 8],
 }
 
+/// During a burst of releases without any new snapshots, the first scan discards all
+/// non-fixed global dependencies. Further releases need only the records of one key.
+/// Keep the keys alone so an unrelated removal can never prolong an allocation.
+#[derive(Default)]
+pub(super) struct ReleaseIndex {
+    scans: u8,
+    heads: Vec<usize>,
+    links: Vec<(usize, [u8; 12], usize)>,
+}
+
+impl ReleaseIndex {
+    const SCANS: u8 = 8;
+    const BUCKETS: usize = 1024;
+
+    fn insert<E>(&mut self, cache: &mut CacheMap<[u8; 12], CachedMirror<E>>, entry: CachedMirror<E>) {
+        // Invalidate before every insertion, including a replacement at the same cache length.
+        self.scans = 0;
+        cache.insert(entry.stamp.record, entry);
+    }
+
+    fn bucket(key: usize) -> usize {
+        // Include high bits of aligned addresses. Compare the complete key on a hit.
+        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BUCKETS.ilog2())) as usize
+    }
+
+    #[inline(never)]
+    fn build<E>(&mut self, cache: &CacheMap<[u8; 12], CachedMirror<E>>) {
+        self.heads.clear();
+        self.heads.resize(Self::BUCKETS, 0);
+        self.links.clear();
+        self.links.reserve(cache.len());
+        for (&record, c) in cache {
+            if c.stamp.fixed_null { continue; }
+            let (key, _) = c.stamp.resources.expect("global snapshot survived a release");
+            let head = &mut self.heads[Self::bucket(key)];
+            self.links.push((key, record, *head));
+            *head = self.links.len();
+        }
+    }
+
+    #[inline]
+    fn release<E>(
+        &mut self,
+        cache: &mut CacheMap<[u8; 12], CachedMirror<E>>,
+        key: usize,
+        mut removed: impl FnMut([u8; 12]),
+    ) {
+        if cache.is_empty() { return; }
+        if self.scans < Self::SCANS {
+            self.scans += 1;
+            cache.retain(|record, c| {
+                let keep = c.stamp.fixed_null || c.stamp.resources.is_some_and(|(r, _)| r != key);
+                if !keep { removed(*record); }
+                keep
+            });
+            return;
+        }
+        if self.scans == Self::SCANS {
+            self.build(cache);
+            self.scans += 1;
+        }
+        let mut pos = self.heads[Self::bucket(key)];
+        while pos != 0 {
+            let (resource, record, next) = self.links[pos - 1];
+            if resource == key && cache.remove(&record).is_some() {
+                removed(record);
+            }
+            pos = next;
+        }
+    }
+}
+
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
         self.stamp.fixed_null || self.stamp.memory == memory
@@ -206,10 +278,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Eviction/release must let cached allocations go too, even if the record is never read
     /// again. Multi-resource stamps use the global epoch and cannot outlive any release.
     pub(super) fn forget_cached_resource(&self, key: usize) {
-        self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.stamp.fixed_null || c.stamp.resources.is_some_and(|(r, _)| r != key);
-            self.note_cache_removal(*record, keep);
-            keep
+        self.mirror_releases.borrow_mut().release(&mut self.mirror_cache.borrow_mut(), key, |record| {
+            self.note_cache_removal(record, false);
         });
     }
 
@@ -383,7 +453,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache.clear();
         }
         self.mirror_misses.borrow_mut().remove(&stamp.record);
-        cache.insert(stamp.record, c);
+        self.mirror_releases.borrow_mut().insert(&mut cache, c);
         #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
     }
@@ -443,6 +513,146 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], typed: bool) {
         if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow_mut().get_mut(&record) {
             c.typed = Some((self.backend.capture_descriptor(&heap.heap, index), typed));
+        }
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    type Cache = CacheMap<[u8; 12], CachedMirror<Rc<usize>>>;
+
+    fn record(i: usize) -> [u8; 12] {
+        let mut value = [0u8; 12];
+        value[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        value
+    }
+
+    fn entry(i: usize, key: Option<usize>, fixed_null: bool) -> CachedMirror<Rc<usize>> {
+        CachedMirror {
+            stamp: Rc::new(MirrorStamp {
+                record: record(i), memory: 0, fixed_null, quick_buffer: false,
+                resources: key.map(|k| (k, 1)), epoch: Cell::new(0),
+                follows: buffer_epoch::Follows::Resources,
+            }),
+            kind: HeapKind::Resource, entry: Rc::new(i), typed: None, pending: (false, false),
+            span: None, title: None, traced_buffer: None, image: None, twin_uav: None,
+            twin_srv: None, depth_srv: None, stride: 0, image_word: 0, kind_word: 0, address: [0; 8],
+        }
+    }
+
+    fn populate(n: usize) -> Cache {
+        (0..n).map(|i| (record(i), entry(i, (i % 23 != 0).then_some(i / 2), i % 97 == 0))).collect()
+    }
+
+    #[test]
+    fn indexed_releases_match_scans_across_overwrites_removals_and_collisions() {
+        let mut releases = ReleaseIndex::default();
+        let mut actual = populate(4096);
+        let mut expected = populate(4096);
+        let mut state = 8801u64;
+        let mut indexed = 0;
+        for i in 0..2048 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let n = (state >> 32) as usize;
+            if i % 31 == 0 || i % 103 == 0 {
+                let make = || entry(n % 4096, (i % 13 != 0).then_some(n % 2400), i % 157 == 0);
+                releases.insert(&mut actual, make());
+                expected.insert(record(n % 4096), make());
+            }
+            if i % 7 == 0 {
+                actual.remove(&record(n % 4096));
+                expected.remove(&record(n % 4096));
+            }
+            let key = n % 2400;
+            let mut wanted = Vec::new();
+            expected.retain(|r, c| {
+                let keep = c.stamp.fixed_null || c.stamp.resources.is_some_and(|(k, _)| k != key);
+                if !keep { wanted.push(*r); }
+                keep
+            });
+            let mut removed = Vec::new();
+            releases.release(&mut actual, key, |r| removed.push(r));
+            indexed += usize::from(releases.scans > ReleaseIndex::SCANS);
+            wanted.sort_unstable();
+            removed.sort_unstable();
+            assert_eq!(wanted, removed);
+            assert_eq!(expected.len(), actual.len());
+        }
+        assert!(indexed > 1024, "exercise the index on a majority of releases");
+        assert_eq!(releases.scans, 2, "the last insertion at 2046 must reset it");
+        assert!(expected.keys().all(|k| actual.contains_key(k)));
+    }
+
+    #[test]
+    fn release_index_never_retains_old_or_replaced_allocations() {
+        let mut releases = ReleaseIndex::default();
+        let mut cache = populate(1024);
+        let old = Rc::downgrade(&cache[&record(100)].entry);
+        for _ in 0..12 { releases.release(&mut cache, 9001, |_| ()); }
+        assert!(releases.scans > ReleaseIndex::SCANS);
+        releases.release(&mut cache, 50, |_| ());
+        assert!(old.upgrade().is_none());
+        let next = entry(200, None, false);
+        let other = Rc::downgrade(&next.entry);
+        let len = cache.len();
+        releases.insert(&mut cache, next);
+        assert_eq!(len, cache.len());
+        releases.release(&mut cache, 9001, |_| ());
+        assert!(other.upgrade().is_none());
+        assert!(cache.contains_key(&record(0)), "fixed null survives");
+    }
+
+    /// CPU cost of the retain loop on identical synthetic cache contents.
+    #[test]
+    #[ignore]
+    fn burst_release_timings() {
+        use std::{hint::black_box, time::Instant};
+        fn trial<const INDEXED: bool>(size: usize, n: usize, insert_every: usize) -> (u128, usize) {
+            let mut index = ReleaseIndex::default();
+            let mut times = Vec::new();
+            let mut total = 0;
+            for _ in 0..if n <= 16 { 15 } else { 3 } {
+                let mut c = populate(size);
+                index.scans = 0;
+                let mut count = 0;
+                let start = Instant::now();
+                for i in 0..n {
+                    if insert_every != 0 && i % insert_every == 0 {
+                        let item = entry(i, Some(i + 1), false);
+                        if INDEXED { index.insert(&mut c, item); } else { c.insert(record(i), item); }
+                    }
+                    let key = black_box(if i % 2 == 0 { i / 2 } else { 100_000 + i });
+                    let mut note = |record: [u8; 12]| count += black_box(1 + record[0] as usize);
+                    if INDEXED {
+                        index.release(&mut c, key, note);
+                    } else {
+                        c.retain(|record, entry| {
+                            let keep = entry.stamp.fixed_null || entry.stamp.resources.is_some_and(|(r, _)| r != key);
+                            if !keep { note(*record); }
+                            keep
+                        });
+                    }
+                }
+                times.push(start.elapsed().as_nanos());
+                total += black_box(c.len() + count);
+            }
+            times.sort_unstable();
+            (times[times.len() / 2], total)
+        }
+        for (size, n, step) in [
+            (0, 1425, 0), (2400, 1, 0), (2400, 4, 0), (2400, 8, 0), (2400, 9, 0),
+            (2400, 16, 0), (2400, 32, 0), (2400, 128, 0), (4000, 1425, 0), (4000, 1425, 16),
+            (4000, 256, 4), (4000, 256, 1), (256, 256, 0),
+        ] {
+            for i in 0..10 {
+                let a = || trial::<false>(size, n, step);
+                let b = || trial::<true>(size, n, step);
+                let (before, after) = if i % 2 == 0 { (a(), b()) } else { let y = b(); (a(), y) };
+                assert_eq!(before.1, after.1);
+                println!("BURST {size},{n},{step},{},{}", before.0, after.0);
+            }
         }
     }
 }

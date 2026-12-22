@@ -387,6 +387,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_vendor = "apple")]
     cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
     mirror_cache: RefCell<CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    mirror_releases: RefCell<mirror_cache::ReleaseIndex>,
     #[cfg(target_vendor = "apple")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
@@ -1020,6 +1021,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             sampled_replay: baremetal_core::switches::SAMPLED_REPLAY.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
+            mirror_releases: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
             #[cfg(target_vendor = "apple")]
