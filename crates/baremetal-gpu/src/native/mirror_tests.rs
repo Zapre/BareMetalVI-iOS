@@ -5122,6 +5122,37 @@ fn cached_typed_mirror_replays_typed_entry_directly() {
 }
 
 #[test]
+fn indexed_refresh_targets_the_bound_heap_even_when_title_addresses_overlap() {
+    use crate::descriptor::{View, record};
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 4];
+    let start = slots.as_mut_ptr() as u64;
+    let first = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let second = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let key = start as usize;
+    h.register_texture(key, &Rc::new(41));
+    record(start + 32, View::Shader(key, None));
+    assert!(h.mirror_index(&second, 1));
+    assert_eq!(second.heap.borrow().get(&1).copied(), Some((41, u32::MAX)));
+    assert!(!first.heap.borrow().contains_key(&1));
+    assert!(!h.mirror_index(&second, 2), "the bound heap ends here");
+    assert!(!first.heap.borrow().contains_key(&2));
+
+    // A retained list can still refer to the old heap after a new one
+    // is installed at the same address. Never refresh its replacement.
+    h.drop_heap(start);
+    let replacement = h.heap(HeapKind::Resource, start, 4).unwrap();
+    h.register_texture(key, &Rc::new(42));
+    assert!(!h.mirror_index(&second, 1));
+    assert!(replacement.heap.borrow().is_empty());
+    assert_eq!(second.heap.borrow()[&1], (41, u32::MAX));
+    assert!(h.mirror_index(&replacement, 1));
+    assert_eq!(replacement.heap.borrow()[&1], (42, u32::MAX));
+    crate::descriptor::forget(key);
+    std::hint::black_box(slots);
+}
+
+#[test]
 fn constant_classification_keeps_null_handling_and_both_tables() {
     let h = NativeHost::new(Recording::default());
     let resources = h.resources.borrow();

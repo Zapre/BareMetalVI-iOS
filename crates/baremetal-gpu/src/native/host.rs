@@ -2718,11 +2718,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Writes entry `index` of `heap` again from the title's record there, whatever was mirrored
     /// before (`bake.rs`: a texture made again for it). Whether it now shows something.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", test))]
     pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        // Two bindings can cover the same title records. Looking the handle
+        // up again can update a different backend heap, including a new one
+        // installed after the bound list's original heap was released.
+        if index >= heap.count || matches!(heap.records.get(), super::list::Records::Released) {
+            return false;
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
         heap.mirrored.borrow_mut().remove(&index);
         heap.pending_mirror.borrow_mut().remove(&index);
-        self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
+        #[cfg(target_vendor = "apple")]
+        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+        self.mirror_bound_slot(heap, index, handle, None).is_ok_and(|done| done)
     }
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or Past
@@ -3477,9 +3486,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_vendor = "apple")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
+        self.mirror_bound_slot(&heap, index, handle, expected)
+    }
+
+    /// The caller already resolved the descriptor to this live heap.
+    fn mirror_bound_slot(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        handle: u64,
+        expected: Option<[u8; 12]>,
+    ) -> Result<bool, String> {
         self.clean_tables.invalidate(heap.start, index, index + 1);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
-        let readable = self.records_readable(&heap);
+        let readable = self.records_readable(heap);
         let record = if readable {
             // SAFETY: the heap's whole range is readable, and `index` is inside it.
             unsafe { record_loaded(handle) }
@@ -3491,7 +3511,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if expected.is_some_and(|want| !same_record(&record, &want)) {
             return Ok(false);
         }
-        let guest_slot = if self.guest_heap(&heap) && index < heap.count {
+        let guest_slot = if self.guest_heap(heap) && index < heap.count {
             let ptr = (heap.start + index as u64 * 32) as *const u8;
             if readable {
                 // SAFETY: caller verified heap readability and `index < heap.count`.
@@ -3507,13 +3527,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         slot
                     })
             } else {
-                self.guest_slot(&heap, index, false)
+                self.guest_slot(heap, index, false)
             }
         } else {
             None
         };
-        if self.guest_claim_or_clear(&heap, index, record, guest_slot) {
-            self.forget_guest_stamp(&heap, index);
+        if self.guest_claim_or_clear(heap, index, record, guest_slot) {
+            self.forget_guest_stamp(heap, index);
             return Ok(true);
         }
         let memory = self.memory.generation();
@@ -3525,7 +3545,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let stamps = heap.mirrored.borrow();
             stamps.get(&index).is_some_and(|stamp| {
                 let valid = stamp.record == record
-                    && self.slot_current(&heap, index, stamp, memory, epoch, || {
+                    && self.slot_current(heap, index, stamp, memory, epoch, || {
                         crate::descriptor::view_records().get(record).is_ok()
                     });
                 #[cfg(target_vendor = "apple")]
@@ -3537,25 +3557,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 valid
             })
         } else {
-            self.mirror_current(&heap, index, record, memory, epoch)
+            self.mirror_current(heap, index, record, memory, epoch)
         };
         if current {
             #[cfg(target_vendor = "apple")]
             if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
             return Ok(true);
         }
-        if self.quick_mirrors(&heap) {
+        if self.quick_mirrors(heap) {
             let quick = {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
                 Self::classify(views.get(record), &resources)
             };
-            if let Some(done) = self.mirror_quick(&heap, index, record, quick, memory, epoch) {
+            if let Some(done) = self.mirror_quick(heap, index, record, quick, memory, epoch) {
                 return done;
             }
         }
-        self.mirror_record(&heap, index, record, memory, epoch)
+        self.mirror_record(heap, index, record, memory, epoch)
     }
 
     #[cfg(target_vendor = "apple")]

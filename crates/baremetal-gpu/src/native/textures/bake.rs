@@ -2978,7 +2978,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 found.null += 1;
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
-                self.make_for_heap_read(key, placed);
+                let source_path = self.make_for_heap_read(key, placed);
                 let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
                 found.made += usize::from(now);
                 found.still_null += usize::from(!now);
@@ -2993,6 +2993,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         evicted,
                         mir,
                         shown_now = now,
+                        source_path,
+                        texture_ready = self.host.texture_at(key).is_some(),
+                        bound_lookup = self.heap_lookup_matches(heap, index),
                         null_sources = n + 1,
                         "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
                     );
@@ -3006,6 +3009,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         evicted,
                         mir,
                         shown_now = now,
+                        source_path,
+                        texture_ready = self.host.texture_at(key).is_some(),
+                        bound_lookup = self.heap_lookup_matches(heap, index),
                         null_sources = n + 1,
                         "a heap-indexed draw names a texture its entry did not show: made again before the draw"
                     );
@@ -3327,7 +3333,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     found.null += 1;
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
-                    self.make_for_heap_read(key, placed);
+                    let source_path = self.make_for_heap_read(key, placed);
                     let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
                     found.made += usize::from(now);
                     found.still_null += usize::from(!now);
@@ -3342,6 +3348,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             evicted,
                             mir,
                             shown_now = now,
+                            source_path,
+                            texture_ready = self.host.texture_at(key).is_some(),
+                            bound_lookup = self.heap_lookup_matches(heap, index),
                             null_sources = n + 1,
                             "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
                         );
@@ -3355,6 +3364,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             evicted,
                             mir,
                             shown_now = now,
+                            source_path,
+                            texture_ready = self.host.texture_at(key).is_some(),
+                            bound_lookup = self.heap_lookup_matches(heap, index),
                             null_sources = n + 1,
                             "a heap-indexed draw names a texture its entry did not show: made again before the draw"
                         );
@@ -3444,11 +3456,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         found
     }
 
+    /// Would an address-only lookup pick this exact heap and slot?
+    /// Used only for sampled refresh messages. The write always uses the binding.
+    fn heap_lookup_matches(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
+        self.host.heap_at(heap.start + index as u64 * step)
+            .is_some_and(|(found, slot)| std::ptr::eq(found.as_ref(), heap) && slot == index)
+    }
+
     /// Texture `key` (a placed description at `placed`'s address, or a resource object) on the
     /// host again for a heap-indexed read: a covered copy is placed again (the title still reads
     /// it, so the placement that covered it does not cover it again), an evicted or pending one
     /// made.
-    fn make_for_heap_read(&mut self, key: usize, placed: Option<(u64, [u32; 14])>) {
+    fn make_for_heap_read(&mut self, key: usize, placed: Option<(u64, [u32; 14])>) -> &'static str {
         if self.host.is_covered(key) {
             self.host.placed_again(key);
             self.covered_history.revived(key);
@@ -3459,13 +3479,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     if self.pending.contains_key(&key) {
                         self.realize(key);
                     }
-                    return;
+                    return "description_unavailable";
                 };
                 let Some((pool, _)) = self.host.memory().resolve(address, 1) else {
                     if self.pending.contains_key(&key) {
                         self.realize(key);
                     }
-                    return;
+                    return "base_unmapped";
                 };
                 // Released with its pool like any placement, unless another owns the address now
                 // (then it goes as a covered copy once no heap-indexed draw names it).
@@ -3479,11 +3499,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         self.texture_created(key, info);
                     }
                     self.realize(key);
+                    "placed"
+                } else {
+                    "alias"
                 }
             }
-            Some(_) => {}
+            Some(_) => "registered",
             None => {
                 self.realize(key);
+                "object"
             }
         }
     }
