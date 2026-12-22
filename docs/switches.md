@@ -430,7 +430,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_COMMITS` | bool | off | number | diagnostic | Logs each command buffer when committed (encoders, pipelines, counts) and when it completes |
 | [`BAREMETAL_TRACE_FRAME_TIME`](#baremetal_trace_frame_time) | bool | off | number | diagnostic | Logs a per-frame host time breakdown, plus load, DirectStorage and peak footprint totals once; 2 also splits GPU idle |
 | `BAREMETAL_TRACE_GATE` | bool | off | number | diagnostic | Records the largest dispatch record each gate let run or stopped and logs it once a second |
-| `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | Any value labels command buffers and reports GPU failures; names keeps labels without encoder execution status |
+| `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | Any value labels command buffers and reports GPU failures. names omits encoder status. counts also summarizes empty indirect work on ordinary completions |
 | `BAREMETAL_TRACE_GPU_WRITES_SPAN` | string | unset | value | diagnostic | GPU stores that can reach title memory: 1 = the general heap block; or &lt;start&gt;:&lt;len&gt;[:&lt;lines&gt;] in hex; first 512 lines |
 | `BAREMETAL_TRACE_INDIRECT_GPU` | list | unset | value | diagnostic | Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all |
 | `BAREMETAL_TRACE_RESIDENCY` | bool | off | number | diagnostic | Times residency-set calls and commits; logs calls over 50 ms and a summary once a second |

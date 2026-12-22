@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Mutex;
 
+#[cfg(any(target_vendor = "apple", test))]
+mod counts;
+
 /// Each gate writes at most five words twice, first the arguments it ran,
 /// then the ones the title requested.
 pub(crate) const GATE_STRIDE: usize = 40;
@@ -88,8 +91,26 @@ impl Gates {
         &self,
         serial: u64,
         status: Status,
+        read: impl FnMut(usize, &mut [u32]),
+        warn: impl FnMut(&str, &[u32]),
+    ) -> String {
+        #[cfg(target_vendor = "apple")]
+        if matches!(status, Status::Complete { details: false }) && counts::enabled() {
+            let mut batch = counts::Counts::default();
+            let report = self.report_with(serial, status, read, warn, |label, ran| batch.note(label, ran));
+            counts::publish(batch);
+            return report;
+        }
+        self.report_with(serial, status, read, warn, |_, _| {})
+    }
+
+    fn report_with(
+        &self,
+        serial: u64,
+        status: Status,
         mut read: impl FnMut(usize, &mut [u32]),
         mut warn: impl FnMut(&str, &[u32]),
+        mut observe: impl FnMut(&Label, &[u32]),
     ) -> String {
         let mut out = String::new();
         let mut scan = |records: &Records, details: bool| {
@@ -100,6 +121,8 @@ impl Gates {
                 let (ran, asked) = data.split_at(*words);
                 if details {
                     let _ = write!(out, " | gpu read {name} {asked:?}");
+                } else {
+                    observe(name, ran);
                 }
                 if oversized(asked) && ran.iter().all(|&v| v == 0) {
                     let name = name.to_string();
@@ -144,6 +167,34 @@ fn oversized(asked: &[u32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_only_the_effective_words_of_ordinary_completions_once() {
+        let gates = Gates::new();
+        let mut seen = Vec::new();
+        let mut reads = 0;
+        for serial in [7, 8] {
+            gates.insert(serial, vec![(Label::Pipeline(4), 0, 3)]);
+            for status in [
+                Status::InFlight,
+                Status::Complete { details: serial == 8 },
+                Status::Complete { details: false },
+            ] {
+                let _ = gates.report_with(
+                    serial,
+                    status,
+                    |_, data| {
+                        reads += 1;
+                        data.copy_from_slice(&[0, 0, 0, 12, 2, 1]);
+                    },
+                    |_, _| panic!("small request must not warn"),
+                    |_, ran| seen.push(ran.to_vec()),
+                );
+            }
+        }
+        assert_eq!(reads, 4);
+        assert_eq!(seen, [vec![0, 0, 0]]);
+    }
 
     #[test]
     fn deferred_labels_keep_exact_names_and_survive_pipeline_reuse() {
