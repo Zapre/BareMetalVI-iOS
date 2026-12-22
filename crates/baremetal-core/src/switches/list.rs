@@ -538,6 +538,8 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored";
     SKIP_DRAWS_ALTERNATE: Bool = "off", Gpu, Diagnostic, Set,
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
+    SKIP_GROUPS: List = "unset", Gpu, Experimental, Value,
+        "<name>:[off,][<run>/<of>,]<hash>,...;<name>:...: shader groups left out, or run in <run> of <of> frames; off = later";
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
