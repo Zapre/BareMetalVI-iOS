@@ -1583,19 +1583,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             last.generation = generation;
             last.hits = Default::default();
         }
-        if self.dense_entries && self.regions.is_some() && self.pool_map_signature == mirror_cache::PrepMode::On {
-            last.pages.put(generation, addr, m);
-        }
         let held = self.backend.buffer_range(&buf);
         // A temporary run that spans other runs has its own aging in Regions::hold.
         // Cache only an exact main run, and only while its topology is unchanged.
         let runs = self.regions.as_ref().and_then(|r| {
             let r = r.borrow();
             let (from, bytes) = r.held(m.pool, m.offset + (addr - m.at), len)?;
-            (held == Some((m.base + from as usize, bytes as usize))).then(|| r.generation())
+            (held == Some((m.base + from as usize, bytes as usize))).then(|| (r.generation(), from, bytes))
         });
+        if self.dense_entries && self.regions.is_some() && self.pool_map_signature == mirror_cache::PrepMode::On {
+            last.pages.put(generation, addr, m, of_mapping, runs);
+        }
         if self.regions.is_none() || runs.is_some() {
-            last.remember(ways, runs, (m, buf.clone(), of_mapping, held));
+            last.remember(ways, runs.map(|r| r.0), (m, buf.clone(), of_mapping, held));
         }
         #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }

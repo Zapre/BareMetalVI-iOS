@@ -18,12 +18,21 @@
 
 use super::addr::{Mapping, PAGE};
 
-/// Second chance after the four most recent buffers. These are mappings only.
-/// In particular this cannot pin a buffer after a run is retired. Generation is
-/// per slot so one changed mapping need not clear the array in every heap scan.
+/// A second chance after the four recent buffers. The mapping and its
+/// signature share a generation. A run's extent has its own generation.
+/// Neither cache owns a buffer: the window must still exist at lookup.
 #[derive(Default)]
 pub(super) struct Index {
-    pages: Box<[Option<(u64, Mapping)>]>,
+    pages: Box<[Option<Indexed>]>,
+}
+
+#[derive(Clone)]
+pub(super) struct Indexed {
+    generation: u64,
+    pub mapping: Mapping,
+    pub signature: Option<u64>,
+    /// Main run (generation, pool offset, bytes) at the last resolution.
+    pub run: Option<(u64, u64, u64)>,
 }
 
 impl Index {
@@ -36,17 +45,18 @@ impl Index {
     }
 
     #[inline]
-    pub(super) fn put(&mut self, generation: u64, addr: u64, mapping: Mapping) {
+    pub(super) fn put(&mut self, generation: u64, addr: u64, mapping: Mapping, signature: Option<u64>, run: Option<(u64, u64, u64)>) {
         if self.pages.is_empty() {
             self.pages = vec![None; Self::SLOTS].into_boxed_slice();
         }
-        self.pages[Self::slot(addr)] = Some((generation, mapping));
+        self.pages[Self::slot(addr)] = Some(Indexed { generation, mapping, signature, run });
     }
 
     #[inline]
-    pub(super) fn get(&self, generation: u64, addr: u64, end: u64) -> Option<Mapping> {
-        let &(stamp, m) = self.pages.get(Self::slot(addr))?.as_ref()?;
-        (stamp == generation && m.at <= addr && addr < end && end <= m.at.saturating_add(m.len)).then_some(m)
+    pub(super) fn get(&self, generation: u64, addr: u64, end: u64) -> Option<&Indexed> {
+        let cached = self.pages.get(Self::slot(addr))?.as_ref()?;
+        let m = cached.mapping;
+        (cached.generation == generation && m.at <= addr && addr < end && end <= m.at.saturating_add(m.len)).then_some(cached)
     }
 }
 

@@ -339,10 +339,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         })
     }
 
-    /// A miss in the four recent buffers need not end the batch. Reuse only a
-    /// mapping. Ask the live run list for the exact buffer the ordered path would
-    /// select now. A retired or split run, an unallocated window, a spanning view
-    /// or a signature at a mapping edge still takes the ordered path.
+    /// Reuse a mapping and, while the run list is unchanged, the extent of
+    /// the main run holding the entire request. Resolve the window afresh.
+    /// An unallocated window, a spanning view or a signature at a mapping
+    /// edge still takes the ordered path.
     fn quick_page(
         &self,
         addr: u64,
@@ -362,22 +362,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         let size = u64::from(size);
-        let m = pool.pages.get(generation, addr, addr.checked_add(size)?)?;
+        let cached = pool.pages.get(generation, addr, addr.checked_add(size)?)?;
+        let m = cached.mapping;
         let sig = if self.follow_pool_views {
             let (base, end) = Self::alias_range(addr, size)?;
             if m.at > base || end > m.at.saturating_add(m.len) {
                 return None;
             }
-            Some(PoolTable::single_mapping_signature(&m))
+            Some(cached.signature.unwrap_or_else(|| PoolTable::single_mapping_signature(&m)))
         } else {
             None
         };
         let off = m.offset.checked_add(addr - m.at)?;
-        if off.checked_add(size)? > m.pool_len {
+        let end = off.checked_add(size)?;
+        if end > m.pool_len {
             return None;
         }
         let regions = regions.borrow();
-        let (from, bytes) = regions.held(m.pool, off, size)?;
+        let current = regions.generation();
+        let run = cached.run.filter(|&(stamp, from, bytes)| {
+            stamp == current && from <= off && end <= from.saturating_add(bytes)
+        });
+        let (from, bytes) = match run {
+            Some((_, from, bytes)) => (from, bytes),
+            None => regions.held(m.pool, off, size)?,
+        };
         if bytes > self.longest as u64 {
             return None;
         }
@@ -390,8 +399,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         if apply {
+            if run.is_none() {
+                pool.pages.put(generation, addr, m, sig, Some((current, from, bytes)));
+            }
             // The batch marks both recent and indexed hits, never a prediction.
-            pool.remember(POOL_WAYS, Some(regions.generation()), (m, buf.clone(), sig, held));
+            pool.remember(POOL_WAYS, Some(current), (m, buf.clone(), sig, held));
         }
         Some(Buffer { buf, ptr: ptr as *const u8, sig, words: None, pool_way: Some(0) })
     }
@@ -631,6 +643,54 @@ mod tests {
         h.memory.pool_released(&pool);
         h.forget_released();
         assert!(page(at, 32, false).is_none());
+    }
+
+    #[test]
+    fn one_indexed_page_can_span_two_live_runs_and_a_later_recut() {
+        const BASE: usize = 0x7000_0000;
+        const PAGE: usize = 65536;
+        let mut h = NativeHost::new(Recording::default());
+        h.window = PAGE;
+        h.entry_mode.set(EntryMode::Off);
+        h.dense_entries = true;
+        h.quick_buffer_cleanup = PrepMode::On;
+        h.pool_map_signature = PrepMode::On;
+        h.follow_pool_views = true;
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 2 * PAGE, memory_entry: None };
+        let mut regions = crate::native::regions::Regions::new(0, RUN_IDLE);
+        regions.cover(pool.id, pool.len as u64, PAGE as u64, &|_| true);
+        h.regions = Some(RefCell::new(regions));
+        h.memory.mapped(BASE, PAGE, &pool, PAGE / 2);
+        h.forget_released();
+        let left = BASE as u64 + 32;
+        let right = left + PAGE as u64 / 2;
+        let (b, p, s) = h.resolve_pool_followed(right, 64).unwrap().unwrap();
+        let (a, q, _) = h.resolve_pool_followed(left, 64).unwrap().unwrap();
+        assert!(!Rc::ptr_eq(&a, &b));
+        let page = |at, apply| h.quick_page(at, 64, &mut h.last_pool.borrow_mut(), apply);
+        let cached = || h.last_pool.borrow().pages.get(h.memory.generation(), left, left + 64).unwrap().run.unwrap();
+        assert_eq!(cached().1, 0);
+        let pred = page(right, false).unwrap();
+        assert!(Rc::ptr_eq(&pred.buf, &b));
+        assert_eq!((pred.ptr, pred.sig), (p, s));
+        assert_eq!(cached().1, 0, "prediction must leave the previous extent alone");
+        assert!(page(right - 64, true).is_none(), "spans both runs");
+        assert_eq!(page(right, true).unwrap().ptr, p);
+        assert_eq!(cached().1, PAGE as u64);
+        assert_eq!(page(left, false).unwrap().ptr, q);
+        // Both old windows are still live but the main run now spans both pages.
+        let mut r = h.regions.as_ref().unwrap().borrow_mut();
+        r.collect(pool.id, &|_| false, RUN_IDLE + 1);
+        r.cover(pool.id, pool.len as u64, pool.len as u64, &|_| true);
+        drop(r);
+        assert!(page(right, true).is_none(), "the current run has no window");
+        let (c, _) = h.resolve_pool_cached(right, 64).unwrap().unwrap();
+        assert!(Rc::ptr_eq(&page(right, true).unwrap().buf, &c));
+        // The request itself fits, but its signature needs a whole 16 KiB page.
+        h.memory.mapped(BASE + 8, PAGE - 8, &pool, PAGE / 2 + 8);
+        h.forget_released();
+        h.resolve_pool_cached(left, 64).unwrap().unwrap();
+        assert!(page(left, true).is_none(), "unaligned mapping must use ordered signature");
     }
 
     #[test]
