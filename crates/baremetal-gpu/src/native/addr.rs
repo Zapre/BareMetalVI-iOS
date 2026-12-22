@@ -861,6 +861,22 @@ impl<B: ComputeBackend> Pages<B> {
         }
     }
 
+    /// Compare an initialized subrange of the current read-only table.
+    pub(super) fn table_range_equal(&self, at: usize, words: &[u32]) -> bool {
+        assert!(at <= self.len / 4 && words.len() <= self.len / 4 - at);
+        // SAFETY: the current table was filled before publication and is never
+        // overwritten while bound. Its logical extent was checked by the caller.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>().add(at), words.len()) == words }
+    }
+
+    /// A retired table only, after the same retirement and work checks as for
+    /// a full rewrite. No readers remain and the patcher's words are distinct.
+    pub(super) fn write_retired_range(&self, at: usize, words: &[u32]) {
+        assert!(at <= self.len / 4 && words.len() <= self.len / 4 - at);
+        // SAFETY: in bounds of this shared allocation and disjoint from words.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast::<u32>().add(at), words.len()) };
+    }
+
     /// Writes `words` from the start.
     pub fn write(&self, words: &[u32]) {
         assert!(words.len() * 4 <= self.len);
