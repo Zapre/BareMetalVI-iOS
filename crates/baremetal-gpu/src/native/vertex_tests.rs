@@ -70,7 +70,7 @@ pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
-    compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
+    pub(super) compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
     render_barriers: RefCell<Vec<bool>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
@@ -82,6 +82,11 @@ pub(super) struct Capture {
     /// render pass given: its colour targets' clears and its draw count.
     fold: std::cell::Cell<bool>,
     render_passes: RefCell<Vec<RenderSeen>>,
+    /// Each compute, render or blit pass given: its kind and how many dispatches, draws or
+    /// operations it holds.
+    pub(super) passes: RefCell<Vec<(&'static str, usize)>>,
+    /// Each fill given: address, length, byte.
+    pub(super) fills: RefCell<Vec<(usize, usize, u8)>>,
 }
 
 /// A render pass as `Capture` was given it: its colour targets' clears and its draw count.
@@ -120,6 +125,18 @@ impl GraphicsBackend for Capture {
             });
         }
         for pass in work.passes {
+            match pass {
+                Pass::Compute(d) => self.passes.borrow_mut().push(("compute", d.len())),
+                Pass::Render(r) => self.passes.borrow_mut().push(("render", r.draws.len())),
+                Pass::Blit(ops) => {
+                    self.passes.borrow_mut().push(("blit", ops.len()));
+                    self.fills.borrow_mut().extend(ops.iter().filter_map(|op| match op {
+                        BlitOp::Fill { dst, len, value } => Some((dst.1 as usize, *len, *value)),
+                        _ => None,
+                    }));
+                }
+                _ => {}
+            }
             match pass {
                 Pass::Compute(dispatches) => {
                     self.compute_barriers
@@ -258,7 +275,7 @@ impl ResourceBackend for Capture {
 }
 
 /// A pool of real memory shown to the "title" at an alias, the way `title_tests` makes one.
-fn aliased_pool(host: &NativeHost<Capture>, mem: &[u8]) -> u64 {
+pub(super) fn aliased_pool(host: &NativeHost<Capture>, mem: &[u8]) -> u64 {
     let base = mem.as_ptr() as usize;
     let alias = (base + 0x8000_0000) & !0xfff;
     let pool = PoolInfo { id: 1, base, len: mem.len(), memory_entry: None };

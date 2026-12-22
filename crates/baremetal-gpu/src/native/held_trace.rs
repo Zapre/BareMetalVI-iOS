@@ -1,7 +1,7 @@
 //! `BAREMETAL_TRACE_HELD_WRITES`: where the writes are that held queues wait for.
 //!
 //! A queue head held on a memory value goes on once a list writes the value
-//! (`Write32/64BitValueBottomOfPipeX`, recorded as byte fills in order with the list). When a head
+//! (`Write32/64BitValueBottomOfPipeX`, recorded in order with the list). When a head
 //! has been held on a value for [`AFTER`], this logs, once for each set of held heads:
 //!
 //! - for each address a held head waits on, where a write to it is: behind the head of a held
@@ -44,45 +44,13 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::TRACE_HELD_WRITES.on())
 }
 
-/// The value writes among a list's commands: `fills` gives each command's byte fill (address,
-/// length, byte), `None` for any other command. A value write is a run of one-byte fills at
-/// consecutive addresses, recorded together (`NativeList::write_value`); two 32-bit writes side
-/// by side read as one 64-bit write.
-pub(crate) fn writes_in(fills: impl Iterator<Item = Option<(u64, usize, u8)>>) -> Vec<Write> {
-    let mut out: Vec<Write> = Vec::new();
-    let mut run: Option<Write> = None;
-    let end = |run: &mut Option<Write>, out: &mut Vec<Write>| {
-        if let Some(w) = run.take()
-            && matches!(w.bytes, 4 | 8)
-        {
-            out.push(w);
-        }
-    };
-    for fill in fills {
-        match fill {
-            Some((address, 1, byte)) => match &mut run {
-                Some(w) if w.bytes < 8 && w.address + u64::from(w.bytes) == address => {
-                    w.value |= u64::from(byte) << (8 * u32::from(w.bytes));
-                    w.bytes += 1;
-                }
-                _ => {
-                    end(&mut run, &mut out);
-                    run = Some(Write { address, value: u64::from(byte), bytes: 1 });
-                }
-            },
-            _ => end(&mut run, &mut out),
-        }
-    }
-    end(&mut run, &mut out);
-    out
-}
-
 /// The value writes recorded in `list`.
 pub(crate) fn writes_of<B: baremetal_backend::resources::GraphicsBackend>(list: &super::list::NativeList<B>) -> Vec<Write> {
-    writes_in(list.cmds.iter().map(|c| match c {
-        super::list::Cmd::Fill { dst, len, value } => Some((*dst, *len, *value)),
+    let write = |c: &super::list::Cmd<B>| match *c {
+        super::list::Cmd::Write { at: address, value, bytes } => Some(Write { address, value, bytes }),
         _ => None,
-    }))
+    };
+    list.cmds.iter().filter_map(write).collect()
 }
 
 /// Value writes in pieces given to the GPU: the backend's work mark after each, its queue and
@@ -382,14 +350,13 @@ mod tests {
     }
 
     #[test]
-    fn a_value_write_is_a_run_of_one_byte_fills() {
-        let mut fills: Vec<Option<(u64, usize, u8)>> = 0xc22u64.to_le_bytes().iter().enumerate().map(|(i, b)| Some((0x7000 + i as u64, 1, *b))).collect();
-        // A fill of a range and another command end a run; a lone byte is no value write.
-        fills.push(Some((0x9000, 64, 0)));
-        fills.extend(7u32.to_le_bytes().iter().enumerate().map(|(i, b)| Some((0x8000 + i as u64, 1, *b))));
-        fills.push(None);
-        fills.push(Some((0xa000, 1, 5)));
-        assert_eq!(writes_in(fills.into_iter()), vec![write(0x7000, 0xc22), Write { address: 0x8000, value: 7, bytes: 4 }]);
+    fn a_lists_value_writes_are_told_from_its_fills() {
+        let mut list = crate::native::list::NativeList::<crate::native::vertex_tests::Capture>::default();
+        list.write_value(0x7000, 0xc22, 8);
+        list.fill(0x9000, 64, 0);
+        list.write_value(0x8000, 7, 4);
+        list.fill(0xa000, 1, 5);
+        assert_eq!(writes_of(&list), vec![write(0x7000, 0xc22), Write { address: 0x8000, value: 7, bytes: 4 }]);
     }
 
     #[test]

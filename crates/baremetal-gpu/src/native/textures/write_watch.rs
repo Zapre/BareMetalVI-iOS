@@ -126,6 +126,7 @@ impl GpuWrites {
                 Cmd::Copy { dst, len, .. }
                 | Cmd::Fill { dst, len, .. }
                 | Cmd::CopyTextureToBuffer { dst, len, .. } => Some((*dst, *len)),
+                Cmd::Write { at, bytes, .. } => Some((*at, usize::from(*bytes))),
                 _ => None,
             })
             .flat_map(|(dst, len)| pools.pool_ranges(dst, len as u64))
@@ -540,6 +541,22 @@ mod tests {
         assert_eq!(title.hot_keys, [0]);
         assert!(title.textures[&0].hot_until > 1);
         assert!(!watch(|w| w.event_covered.contains(&0)));
+    }
+
+    #[test]
+    fn a_submissions_fills_and_value_writes_are_gpu_writes() {
+        use crate::native::{list::NativeList, memory::PoolInfo, memory::PoolObserver as _, vertex_tests::Capture};
+        let pools = PoolTable::default();
+        let pool = PoolInfo { id: 7, base: 0x1000_0000, len: 0x1_0000, memory_entry: None };
+        pools.pool_created(&pool);
+        pools.mapped(0x10_0000, pool.len, &pool, 0);
+        let mut list = NativeList::<Capture>::default();
+        list.fill(0x10_0010, 4, 0);
+        list.write_value(0x10_0100, 5, 8);
+        list.barrier();
+        let cmds: Vec<_> = list.cmds.iter().collect();
+        let ranges = with_test_mode(Mode::On, || GpuWrites::capture(&pools, &cmds));
+        assert_eq!(ranges, [(7, 0x10, 4), (7, 0x100, 8)]);
     }
 
     #[test]

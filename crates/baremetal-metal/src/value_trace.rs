@@ -334,8 +334,8 @@ pub fn view(kind: &'static str, at: usize, len: usize, title: u64) {
 //   stores are not seen one by one;
 // * a copy or a fill whose destination lies in the span, when its command buffer is encoded.
 //
-// The bytes of value writes (one-byte fills: the lists' bottom-of-pipe writes, as the title's
-// sync slots get theirs) are counted, not logged. Not seen: a shader's store past its view's
+// The bytes of value writes (fills of at most eight bytes: the lists' bottom-of-pipe writes, as the
+// title's sync slots get theirs) are counted, not logged. Not seen: a shader's store past its view's
 // end. A view under a second mapping of the span's pages is found by its pages.
 
 /// `BAREMETAL_TRACE_GPU_WRITES_SPAN`: title addresses `[start, start + len)` and the lines to
@@ -560,21 +560,21 @@ fn span_store(span: &Span, what: &'static str, at: usize, len: usize, detail: &d
     }));
 }
 
-/// A fill: a value write's byte is counted (the first one is said), any other is a store.
+/// A fill: a value write's bytes are counted (the first ones are said), any other is a store.
 fn span_fill(span: &Span, how: &str, at: usize, len: usize, value: u8) {
-    if len > 1 {
+    if len > 8 {
         return span_store(span, "a fill", at, len, &format_args!("value {value:#x}, {how}"));
     }
     let first = with_span_log(|l| {
         if l.title_of(span, at, len).is_none() {
             return false;
         }
-        l.value_bytes += 1;
-        l.value_bytes == 1
+        l.value_bytes += len as u64;
+        l.value_bytes == len as u64
     });
     if first {
         tracing::info!(
-            "GPU writes into the span: value writes (one-byte fills, the lists' bottom-of-pipe writes the title's sync slots get) are counted, not logged"
+            "GPU writes into the span: value writes (fills of at most eight bytes, the lists' bottom-of-pipe writes the title's sync slots get) are counted, not logged"
         );
     }
 }

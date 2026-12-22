@@ -50,9 +50,7 @@ impl<B: GraphicsBackend> AfterSubmit<B> {
         for group in groups {
             let Group::Blit(a, b) = group else { continue };
             for cmd in &cmds[*a..*b] {
-                if let Cmd::Fill { dst, len, value } = cmd {
-                    fills.push((*dst, *len, *value));
-                }
+                fills.extend(crate::native::value_writes::fills_of(cmd));
             }
         }
         AfterSubmit {
