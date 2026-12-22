@@ -535,14 +535,16 @@ pub extern "system" fn ReadFile(
     let mut done = 0;
     if let Some(pack) = &f.pack {
         // The original's bytes come out of the pack; past its end there is nothing, as in a file.
-        let n = pack.original_size().saturating_sub(at).min(out.len() as u64) as usize;
-        if n > 0 {
-            if let Err(e) = pack.read_plain(at, &mut out[..n]) {
-                tracing::error!(offset = at, len = n, "ReadFile on a packed file failed: {e}");
+        match pack.read_file(at, out) {
+            Ok(n) => done = n,
+            Err(refused) => {
+                // The title asks again until it succeeds; offline each answer takes a little longer.
+                // Nothing is held meanwhile, the lock of the file's position included.
+                drop(position);
+                refused.wait();
                 set_error(ERROR_READ_FAULT);
                 return 0;
             }
-            done = n;
         }
     }
     while f.pack.is_none() && done < out.len() {

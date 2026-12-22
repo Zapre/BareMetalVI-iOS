@@ -66,10 +66,18 @@
 //! overlay when it arrives, so a link that drops in the middle costs one step, not the read. While reads wait,
 //! [`waiting_line`] is one line for the screen (`waiting for the PC: 3 reads, 42 s`) and the log gets a line when
 //! the first read begins to wait, one a minute, and one when none waits any more.
+//!
+//! **Misses with local files only** ([`use_local_overlays_only`]) stay misses, and the title repeats a loose read
+//! that fails for as long as it runs. [`Pack::read_file`] is what `ReadFile` reads through: it plays a movie over
+//! its holes ([`clips`]), and makes any other hole cheap to ask for ([`gaps`]). `BAREMETAL_OFFLINE_GAPS` chooses.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "gpk/clips.rs"]
+mod clips;
+#[path = "gpk/gaps.rs"]
+pub(crate) mod gaps;
 #[path = "gpk/textures.rs"]
 mod textures;
 #[path = "gpk/shared.rs"]
@@ -80,6 +88,8 @@ mod views;
 pub mod wait;
 #[path = "gpk/xz.rs"]
 pub mod xz;
+
+pub use gaps::Refused;
 
 /// Where a pack's bytes come from: positioned reads, callable from several threads.
 pub trait Source: Send + Sync {
@@ -410,6 +420,12 @@ pub fn use_local_overlays_only() {
     let _ = LOCAL_OVERLAYS.set(());
 }
 
+/// Whether movies play over the holes in the offline files ([`clips`]).
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn movies_go_on() -> bool {
+    LOCAL_OVERLAYS.get().is_some() && matches!(gaps::Policy::set(), gaps::Policy::Movies { .. })
+}
+
 /// Sets where ranges a sparse pack does not hold are fetched from. Without one a miss is [`Error::Absent`].
 pub fn set_miss_source(src: Box<dyn MissSource>) {
     *MISS_SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(src));
@@ -539,13 +555,15 @@ pub struct MissUse {
     pub retries: u64,
     /// Reads of absent ranges answered from an overlay alone (fetched earlier, in this run or another).
     pub from_overlay: u64,
-    /// Reads refused as absent: no source was set.
+    /// Reads refused as absent: no source was set. (Of a movie that plays over its holes: the holes it reached.)
     pub refused: u64,
+    /// Movies with holes that play as whole ones, with local files only.
+    pub movies: u64,
 }
 
 pub fn miss_use() -> MissUse {
     use std::sync::atomic::Ordering::Relaxed;
-    MissUse { fetches: FETCHES.load(Relaxed), fetched_bytes: FETCHED_BYTES.load(Relaxed), failures: FETCH_FAILURES.load(Relaxed), retries: FETCH_RETRIES.load(Relaxed), from_overlay: FROM_OVERLAY.load(Relaxed), refused: REFUSED.load(Relaxed) }
+    MissUse { fetches: FETCHES.load(Relaxed), fetched_bytes: FETCHED_BYTES.load(Relaxed), failures: FETCH_FAILURES.load(Relaxed), retries: FETCH_RETRIES.load(Relaxed), from_overlay: FROM_OVERLAY.load(Relaxed), refused: REFUSED.load(Relaxed), movies: clips::MADE_WHOLE.load(Relaxed) }
 }
 
 /// A fetch asks for the read rounded out to whole pages of this size (inside the absent range): the title reads
@@ -705,6 +723,8 @@ struct More {
     archive: String,
     path: std::path::PathBuf,
     local_only: bool,
+    /// What a hole costs in local mode ([`gaps`]).
+    gaps: gaps::Policy,
     /// `path` with `add` for `more`.
     add_path: std::path::PathBuf,
     state: Mutex<MoreState>,
@@ -738,8 +758,10 @@ fn uncovered(pieces: &[Piece], a: u64, b: u64) -> Vec<(u64, u64)> {
 impl More {
     fn new(archive: String, path: std::path::PathBuf) -> More {
         let add_path = path.with_extension("add");
+        let local_only = LOCAL_OVERLAYS.get().is_some();
         More {
-            archive, path, add_path, local_only: LOCAL_OVERLAYS.get().is_some(), views: OnceLock::new(),
+            archive, path, add_path, local_only, views: OnceLock::new(),
+            gaps: if local_only { gaps::Policy::set() } else { gaps::Policy::Plain },
             state: Mutex::new(MoreState {
                 loaded: false, uncertain: false, file: None, added: None, extra: None, end: MORE_HEAD,
                 pieces: Vec::new(), in_flight: Vec::new(), stuck: 0, said: false,
@@ -1067,7 +1089,9 @@ impl More {
             if self.local_only || st.file.is_none() || miss_source().is_none() {
                 drop(st);
                 REFUSED.fetch_add(1, Relaxed);
-                if self.local_only {
+                if self.gaps != gaps::Policy::Plain {
+                    gaps::say_missing(&self.archive, gaps[0].0, gaps[0].1 - gaps[0].0);
+                } else if self.local_only {
                     tracing::error!(archive = %self.archive, offset = gaps[0].0, bytes = gaps[0].1 - gaps[0].0, "gpk: required range is missing offline");
                 }
                 self.note(pos, dst.len(), "absent", 0, 0);
@@ -1212,6 +1236,8 @@ pub struct Pack<S: Source> {
     deflater: Option<Deflater>,
     /// Where ranges this (sparse) pack does not hold come from and are kept ([`Pack::keep_misses`]).
     more: Option<More>,
+    /// The movies read so far, with local files only ([`Pack::read_file`]).
+    clips: clips::Clips,
 }
 
 /// Backing stays alive until the caller copies the bytes into its own destination.
@@ -1478,7 +1504,7 @@ impl<S: Source> Pack<S> {
             });
             dropped.shrink_to_fit();
         }
-        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None })
+        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None, clips: clips::Clips::default() })
     }
 
     /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
@@ -2127,6 +2153,12 @@ mod tests {
     }
     mod view_tests {
         include!("gpk/view_tests.rs");
+    }
+    mod gap_tests {
+        include!("gpk/gap_tests.rs");
+    }
+    mod clip_tests {
+        include!("gpk/clip_tests.rs");
     }
 
     #[test]
