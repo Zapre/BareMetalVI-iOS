@@ -13,6 +13,8 @@ super::switches! {
         "Folder for what titles save and must keep (persistent storage); must be outside the repository";
     DECOMMIT_ZERO: Enum = "auto", Host, Experimental, Value,
         "Zeroing decommitted pool pages: auto = drop them if the host can; skip = write touched pages only; write = write all";
+    FACE_TURNS: String = "unset", Host, Experimental, Value,
+        "<run>/<of>: the title runs its face networks in <run> of every <of> frames; faces keep their last shape between";
     FIDELITYFX_DIR: String = "unset", Host, Deprecated, Value,
         "Folder of the user's FidelityFX for PC, used instead of the title's console upscaler (Windows host only)";
     FOOTPRINT: Int = "5 on iOS, else off", Host, Diagnostic, Value,

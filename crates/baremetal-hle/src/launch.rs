@@ -828,6 +828,8 @@ fn prepare(start: Start) -> Result<Running> {
             baremetal_gpu::native::cpu_watch::start();
             // From here on a title that stops getting anywhere is reported, thread by thread.
             crate::stall::start();
+            // `BAREMETAL_FACE_TURNS`: the title's face networks run in some frames only.
+            crate::modules::face_turns::start();
             // `BAREMETAL_TRACE_COMMAND_PAGES`: a watch on the title's GPU command pages.
             crate::modules::command_pages::start();
             // `BAREMETAL_STRIPE_WATCH`: memory written over with {x,1,1} words, with its history.

@@ -30,6 +30,8 @@ pub mod storage;
 pub mod command_page_trap;
 pub mod image_pointers;
 pub mod command_pages;
+#[cfg(any(test, target_vendor = "apple"))]
+pub mod face_turns;
 pub mod stream_budget;
 #[cfg(target_vendor = "apple")]
 pub mod stream_give_back;
