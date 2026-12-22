@@ -93,12 +93,73 @@ pub const WHY: [&str; 5] = [
     "a region loses its block",
 ];
 
+/// The identity of one complete table and the last successful edit to each
+/// numbered block. A patch can neither change the directory nor block zero.
+/// Replacing a complete table starts a different identity, even at equal length.
+#[derive(Default)]
+pub(crate) struct History {
+    family: Rc<()>,
+    age: u64,
+    changed: Vec<u64>,
+}
+
+/// A table last known equal to the patcher's words at this age. Retaining
+/// the family avoids accidentally accepting the identity of a later allocation.
+#[derive(Clone)]
+pub(crate) struct Token(Rc<()>, u64);
+
+impl History {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn next(&mut self, blocks: usize) {
+        if let Some(age) = self.age.checked_add(1) {
+            self.age = age;
+        } else {
+            self.reset();
+        }
+        self.changed.resize(blocks, 0);
+    }
+
+    fn mark(&mut self, block: usize) {
+        self.changed[block] = self.age;
+    }
+
+    pub(crate) fn token(&self) -> Token {
+        Token(self.family.clone(), self.age)
+    }
+
+    /// All words potentially changed since the buffer's own publication.
+    /// Unknown identity, age or extent requires a full check or full copy.
+    pub(crate) fn ranges(&self, token: Option<&Token>, len: usize, mut emit: impl FnMut(std::ops::Range<usize>)) {
+        let Some(Token(family, at)) = token else { return emit(0..len) };
+        if !Rc::ptr_eq(&self.family, family) || *at > self.age || LEVEL_1 + self.changed.len() * BLOCK != len {
+            return emit(0..len);
+        }
+        let mut i = 1;
+        while i < self.changed.len() {
+            if self.changed[i] <= *at {
+                i += 1;
+                continue;
+            }
+            let first = i;
+            i += 1;
+            while i < self.changed.len() && self.changed[i] > *at {
+                i += 1;
+            }
+            emit(LEVEL_1 + first * BLOCK..LEVEL_1 + i * BLOCK);
+        }
+    }
+}
+
 /// A table built, with what it was built from.
 #[derive(Default)]
 struct Built {
     first: u32,
     keep_blocks: bool,
     words: Vec<u32>,
+    tracker: History,
     /// By block number: the pairs its entries name (1-based, in order, each once).
     named: Vec<Vec<u32>>,
     /// Immutable list from the filtered page view. The unfiltered mapping
@@ -122,6 +183,13 @@ impl Patcher {
     /// patched from the last table of the heap whose pairs start at `first` where that gives the
     /// same words. With `verify`, the whole table too: its words are the ones returned.
     pub fn build(&mut self, maps: &Rc<Vec<Mapping>>, by_page: &ByPage<'_>, pairs: &mut Pairs, first: u32, keep_blocks: bool, verify: bool) -> &[u32] {
+        self.build_tracked(maps, by_page, pairs, first, keep_blocks, verify).0
+    }
+
+    pub(crate) fn build_tracked(
+        &mut self, maps: &Rc<Vec<Mapping>>, by_page: &ByPage<'_>, pairs: &mut Pairs,
+        first: u32, keep_blocks: bool, verify: bool,
+    ) -> (&[u32], &History) {
         let find = |pool: usize, at: u64| by_page.find(pool, at);
         let next = |pool: usize, at: u64| by_page.next_start(pool, at);
         let at = self.kept.iter().position(|b| b.first == first);
@@ -156,12 +224,14 @@ impl Patcher {
                         ONCE.call_once(|| {
                             tracing::warn!(word = at, whole = whole.len(), patched = b.words.len(), "BAREMETAL_MEMORY_TABLE_FAST=...-patch-verify: a patched page table differs from the whole one; the whole one is used (first time)");
                         });
+                        b.tracker.reset();
                         b.words = whole;
                         b.named = named_by_block(&b.words, first);
                     }
                 }
             }
             Err(why) => {
+                b.tracker.reset();
                 c.whole += 1;
                 c.why[why] += 1;
                 b.words = addr::build_regions_skipping(maps, pairs, first, keep_blocks, &find, &next);
@@ -174,7 +244,7 @@ impl Patcher {
         b.runs.extend(by_page.runs().map(|(pool, runs)| (pool, runs.to_vec())));
         (b.epoch, b.full) = (pairs.epoch, pairs.full());
         self.say();
-        &self.kept[i].words
+        (&self.kept[i].words, &self.kept[i].tracker)
     }
 
     /// One line every 30 s with tables built: patched and whole.
@@ -292,6 +362,7 @@ fn patch(
     next: &dyn Fn(usize, u64) -> Option<u64>,
 ) -> Result<(u64, u64, u64), usize> {
     let mut touched = Regions::new();
+    b.tracker.next((b.words.len() - LEVEL_1) / BLOCK);
     // The same live snapshot proves only the mappings. Runs and pair slots
     // can still change independently while that snapshot remains current.
     if !Rc::ptr_eq(&b.maps, maps) {
@@ -360,6 +431,7 @@ fn patch(
     for l1 in touched.iter() {
         let block = b.words[l1] as usize;
         if block != 0 {
+            b.tracker.mark(block);
             b.named[block] = named_in(&b.words, block, first);
         }
     }

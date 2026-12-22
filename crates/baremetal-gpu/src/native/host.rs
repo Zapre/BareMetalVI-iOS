@@ -363,7 +363,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     memory_table_fast: super::command_verify::PrepMode,
     memory_table_scratch: RefCell<Vec<u32>>,
     #[allow(clippy::type_complexity)]
-    retired_tables: RefCell<Vec<(u64, Option<u64>, Rc<Pages<B>>)>>,
+    retired_tables: RefCell<Vec<runs_table::Retired<B>>>,
     memory_table_words_len: RefCell<HashMap<u64, usize>>,
     /// What each heap's page table over runs was built from (`runs_table`), and that table.
     memory_table_inputs: RefCell<HashMap<u64, runs_table::Built<B>>>,
@@ -5539,7 +5539,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut retired = self.retired_tables.borrow_mut();
                 retired
                     .iter()
-                    .position(|(at, mark, t)| {
+                    .position(|(at, mark, t, _)| {
                         Rc::strong_count(t) == 1
                             && Rc::strong_count(&t.buf) == 1
                             && t.byte_len() >= need_bytes
@@ -5564,7 +5564,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.memory_table_words_len.borrow_mut().insert(heap.start, scratch.len());
             if let Some((_, old)) = prev {
                 let mut retired = self.retired_tables.borrow_mut();
-                retired.push((now, self.backend.work_mark(), old));
+                retired.push((now, self.backend.work_mark(), old, None));
                 if retired.len() > 6 {
                     retired.remove(0);
                 }
@@ -5836,7 +5836,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // patcher's, read from here on.
         let mut patcher = self.table_patch.borrow_mut();
         let mut scratch;
-        let words: &[u32] = {
+        let (words, history): (&[u32], _) = {
             let mut c = self.contract.borrow_mut();
             let runs = self.regions.as_ref().expect("views by page").borrow();
             let by_page = runs.by_page();
@@ -5847,9 +5847,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &view.for_gpu, &mut c.pairs, heap.count as u32, keep_blocks,
                         &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at), &mut scratch,
                     );
-                    &scratch
+                    (scratch.as_slice(), None)
                 }
-                mode => patcher.build(&view.for_gpu, &by_page, &mut c.pairs, heap.count as u32, keep_blocks, mode == super::table_patch::Mode::Verify),
+                mode => {
+                    let verify = mode == super::table_patch::Mode::Verify;
+                    let (words, history) = patcher.build_tracked(&view.for_gpu, &by_page, &mut c.pairs, heap.count as u32, keep_blocks, verify);
+                    (words, (!verify).then_some(history))
+                }
             }
         };
         if super::options::memory_uses() {
@@ -5857,7 +5861,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // The same words keep the table, others reuse a retired buffer; the inputs are taken after the build, which
         // may have made pairs.
-        self.place_runs_table(heap, words, stamp, Some(self.table_inputs(heap, view, keep_blocks)))
+        self.place_runs_table(heap, words, stamp, Some(self.table_inputs(heap, view, keep_blocks)), history)
     }
 
     /// For the memory trace: the pages of the pools the GPU can reach as the mapping list is

@@ -136,7 +136,7 @@ impl Runs {
 static REFUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// A replaced table: the submission it was replaced in, the work mark of its readers once known, the table.
-type Retired<B> = (u64, Option<u64>, Rc<Pages<B>>);
+pub(super) type Retired<B> = (u64, Option<u64>, Rc<Pages<B>>, Option<crate::native::table_patch::Token>);
 
 /// Replaced tables kept for reuse, at most.
 pub(super) const RETIRED_KEPT: usize = 6;
@@ -179,6 +179,7 @@ pub(super) struct TableInputs {
     pairs: (u64, usize),
     first: usize,
     keep_blocks: bool,
+    published: Option<crate::native::table_patch::Token>,
 }
 
 impl TableInputs {
@@ -204,6 +205,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pairs: (pairs.epoch, pairs.keys.len()),
             first: heap.count,
             keep_blocks,
+            published: None,
         }
     }
 
@@ -364,8 +366,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The page table for `words`, built at `stamp` from `inputs`, for `heap` (by [`Runs`] from the switch).
-    pub(super) fn place_runs_table(&self, heap: &NativeHeap<B>, words: &[u32], stamp: u64, inputs: Option<TableInputs>) -> Result<Rc<Pages<B>>, String> {
-        self.place_runs_table_as(Runs::now(), heap, words, stamp, inputs).map(|(table, _)| table)
+    pub(super) fn place_runs_table(
+        &self, heap: &NativeHeap<B>, words: &[u32], stamp: u64,
+        inputs: Option<TableInputs>, history: Option<&crate::native::table_patch::History>,
+    ) -> Result<Rc<Pages<B>>, String> {
+        self.publish_runs_table(Runs::now(), heap, words, stamp, inputs, history).map(|(table, _)| table)
     }
 
     /// [`Self::place_runs_table`] in `mode`: the table now the heap's, and what `runs` did or would have done.
@@ -377,22 +382,52 @@ impl<B: DescriptorBackend> NativeHost<B> {
         stamp: u64,
         inputs: Option<TableInputs>,
     ) -> Result<(Rc<Pages<B>>, Placed), String> {
+        self.publish_runs_table(mode, heap, words, stamp, inputs, None)
+    }
+
+    fn publish_runs_table(
+        &self,
+        mode: Runs,
+        heap: &NativeHeap<B>,
+        words: &[u32],
+        stamp: u64,
+        mut inputs: Option<TableInputs>,
+        history: Option<&crate::native::table_patch::History>,
+    ) -> Result<(Rc<Pages<B>>, Placed), String> {
         // Only `runs-verify` builds a table whose inputs are unchanged, or after only mappings for the CPU changed.
         let unchanged = mode == Runs::Verify && inputs.as_ref().is_some_and(|i| self.built_from(heap, i));
         let early = mode == Runs::Verify && self.memory_table_inputs.borrow().get(&heap.start).is_some_and(|b| b.early);
         let need = words.len() * 4;
         let now = self.submissions.get();
         let same_len = self.memory_table_words_len.borrow().get(&heap.start) == Some(&words.len());
-        let kept = same_len && heap.table.borrow().as_ref().is_some_and(|(_, t)| t.words_equal(words));
+        // The token must describe this exact allocation, not a prior heap at
+        // the same start or another table with the same capacity.
+        let history = history.filter(|_| mode == Runs::On);
+        let previous = heap.table.borrow().as_ref().and_then(|(_, t)| {
+            self.memory_table_inputs.borrow().get(&heap.start)
+                .filter(|b| std::ptr::eq(b.table.as_ptr(), Rc::as_ptr(t)))
+                .and_then(|b| b.inputs.published.clone())
+        });
+        let kept = same_len && heap.table.borrow().as_ref().is_some_and(|(_, t)| {
+            let Some(log) = history else { return t.words_equal(words) };
+            let mut equal = true;
+            log.ranges(previous.as_ref(), words.len(), |r| {
+                equal = equal && t.table_range_equal(r.start, &words[r]);
+            });
+            equal
+        });
+        if let Some(inputs) = &mut inputs {
+            inputs.published = history.map(|h| h.token());
+        }
         // A table retired in an earlier submission gets its mark now: every command buffer of the submission that
         // last bound it has been made by the time a later one begins.
-        for (at, mark, _) in self.retired_tables.borrow_mut().iter_mut() {
+        for (at, mark, _, _) in self.retired_tables.borrow_mut().iter_mut() {
             if *at < now && mark.is_none() {
                 *mark = self.backend.work_mark();
             }
         }
         let reusable = |retired: &[Retired<B>]| {
-            retired.iter().position(|(at, mark, t)| {
+            retired.iter().position(|(at, mark, t, _)| {
                 *at < now
                     && Rc::strong_count(t) == 1
                     && Rc::strong_count(&t.buf) == 1
@@ -427,9 +462,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Runs::On, Placed::Reused) => {
                 let mut retired = self.retired_tables.borrow_mut();
                 let i = reusable(&retired).expect("found above");
-                let table = retired.swap_remove(i).2;
+                let (_, _, table, published) = retired.swap_remove(i);
                 drop(retired);
-                table.write(words);
+                if let Some(log) = history {
+                    log.ranges(published.as_ref(), words.len(), |r| {
+                        table.write_retired_range(r.start, &words[r]);
+                    });
+                } else {
+                    table.write(words);
+                }
                 table
             }
             _ => {
@@ -447,7 +488,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             let mut retired = self.retired_tables.borrow_mut();
             // No mark yet: the work that reads it is only all known in a later submission (above).
-            retired.push((now, None, old));
+            retired.push((now, None, old, previous));
             if retired.len() > RETIRED_KEPT {
                 retired.remove(0);
             }
@@ -531,6 +572,48 @@ mod tests {
         // the work submitted so far is all done
         h.backend.work.set(Some((5, 5)));
         (h, heap)
+    }
+
+
+    #[test]
+    fn retired_tables_accumulate_edits_from_their_own_publication() {
+        use crate::native::{regions::ByPage, table_patch::Patcher};
+        let (h, heap) = host();
+        let mut patcher = Patcher::default();
+        let mut pairs = Pairs::chunked(64 << 20);
+        let runs = [(0, 64 << 20)];
+        let by = ByPage::new(std::iter::once((1, 64 << 20, &runs[..])));
+        let mut maps: Vec<_> = (0..8u64).map(|i| Mapping {
+            at: GPU_AT + (i << 28), len: 1 << 16, pool: 1,
+            base: 0x3000_0000, pool_len: 64 << 20, offset: i << 16,
+        }).collect();
+        let mut seen = [0usize; 3];
+        let mut held = std::collections::VecDeque::new();
+        for n in 0..100u64 {
+            next_submission(&h);
+            if n == 36 { patcher = Patcher::default(); }
+            if n % 7 != 1 {
+                maps[(n % 8) as usize].offset = ((n * 31 + 100) % 800) << 16;
+            }
+            let mut m = maps.clone();
+            if (55..65).contains(&n) { m.pop(); }
+            let m = Rc::new(m);
+            let (words, log) = patcher.build_tracked(&m, &by, &mut pairs, 64, true, false);
+            let expected = addr::build_regions_skipping(&m, &mut pairs, 64, true,
+                &|p, a| by.find(p, a), &|p, a| by.next_start(p, a));
+            assert_eq!(words, expected);
+            let v = Rc::new(PageView { visibility: 0, reach: Default::default(), for_gpu: m, paged: Default::default() });
+            let (table, placed) = h.publish_runs_table(Runs::On, &heap, words, n,
+                Some(h.table_inputs(&heap, &v, true)), (n % 19 != 11).then_some(log)).unwrap();
+            assert!(table.words_equal(&expected), "incorrect publication {n}");
+            seen[placed as usize] += 1;
+            held.push_back((table, expected));
+            if held.len() > 4 { held.pop_front(); }
+            for (t, bytes) in &held {
+                assert!(t.words_equal(bytes), "overwrote held table {n}");
+            }
+        }
+        assert!(seen.into_iter().all(|n| n > 0), "{seen:?}");
     }
 
     fn words(seed: u32) -> Vec<u32> {
@@ -628,7 +711,7 @@ mod tests {
         let (a, _) = h.place_runs_table_as(Runs::On, &heap, &words(1), 1, None).unwrap();
         drop(a);
         let spare = Rc::new(Pages::new(&h.backend, words(1).len() * 4).unwrap());
-        h.retired_tables.borrow_mut().push((h.submissions.get(), Some(5), spare));
+        h.retired_tables.borrow_mut().push((h.submissions.get(), Some(5), spare, None));
         let (b, placed) = h.place_runs_table_as(Runs::On, &heap, &words(2), 2, None).unwrap();
         assert_eq!(placed, Placed::Made, "not in the submission that marked it");
         drop(b);
