@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// A builder program of the copy shape (`native::bvh_copy_trace`).
     #[cfg(target_vendor = "apple")]
     builder_copy: bool,
+    /// A compute program that shades what rays hit ([`crate::native::skips::shades_hits`]).
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(crate) hits: bool,
     #[cfg(target_vendor = "apple")]
     ambient: Option<crate::native::ambient::Role>,
     /// Shared source container. Native graphics retains it for rectangle-list translation
@@ -327,6 +330,8 @@ impl Shader {
             builder: stage == "compute" && builder.0,
             #[cfg(target_vendor = "apple")]
             builder_copy: stage == "compute" && builder.1,
+            #[cfg(any(test, target_vendor = "apple"))]
+            hits: stage == "compute" && crate::native::skips::shades_hits(bytes),
             #[cfg(target_vendor = "apple")]
             ambient,
             #[cfg(any(test, target_vendor = "apple"))]

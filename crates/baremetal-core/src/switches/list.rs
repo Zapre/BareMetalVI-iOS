@@ -496,6 +496,8 @@ super::switches! {
         "1: logs a writable view bound over title pages that changed since the submission's look at them";
     GPU_WRITE_GUARD: Bool = "off", Gpu, Experimental, Number,
         "1: a root view's run stops where the title's pages stop following the pool's (past it stores drop, reads give 0)";
+    RAY_HIT_SKIP: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: runs the title's per-material ray-hit dispatches (zero groups each) while the BVH builder is off, as before";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,

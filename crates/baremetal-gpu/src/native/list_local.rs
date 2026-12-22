@@ -2192,7 +2192,8 @@ mod tests {
     }
 
     /// A pipeline's commands that are left out take no title lock and record nothing, on the
-    /// list-local paths; the commands around them and the title's barriers stay as they were.
+    /// list-local paths; the commands around them and the title's barriers stay as they were. Of a
+    /// program for ray hits, that is only the dispatches whose counts the GPU reads.
     #[test]
     fn commands_left_out_record_nothing_while_title_is_held() {
         let Some(_) = glue::with_title(|_| ()) else {
@@ -2202,12 +2203,14 @@ mod tests {
         let out = crate::pipeline::test_compute(b"list_local left out") as usize;
         crate::pipeline::test_leave_out(out as This, super::super::skips::Reason::Listed);
         crate::pipeline::test_leave_out(graphics as This, super::super::skips::Reason::Listed);
+        crate::pipeline::test_leave_out(kept as This, super::super::skips::Reason::NoHits);
         let list = crate::list::new_for_native_test();
         let (before, address) = (super::super::skips::listed(), list as usize);
         run_while_title_held(move || {
             let l = address as This;
             glue::set_pipeline(l, kept as This);
             glue::dispatch(l, 4, 1, 1);
+            assert!(glue::execute_indirect(l, crate::signature::Command::Dispatch, 12, 1, 0x3000, None));
             glue::barrier(l);
             glue::set_pipeline(l, out as This);
             glue::dispatch(l, 5, 1, 1);
