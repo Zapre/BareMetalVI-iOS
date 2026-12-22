@@ -285,7 +285,7 @@ fn without_local_files_only_nothing_changes() {
     let hole = [(at[0] + 20 * 900, at[0] + 24 * 900)];
     let mut pack = open_with("movies.rpf", &image, &hole, Policy::Plain);
     pack.more.as_mut().unwrap().local_only = false;
-    let before = miss_use().movies;
+    let before = clips::made_here();
     let mut seed = 3;
     for _ in 0..400 {
         let from = step(&mut seed) % image.len() as u64;
@@ -300,7 +300,7 @@ fn without_local_files_only_nothing_changes() {
             other => panic!("{from} (+{len}): {other:?}"),
         }
     }
-    assert_eq!(miss_use().movies, before);
+    assert_eq!(clips::made_here(), before);
     assert!(
         More::new(String::new(), "a.gpk.more".into()).gaps == Policy::Plain,
         "the default"
@@ -318,7 +318,7 @@ fn without_local_files_only_nothing_changes() {
     assert_eq!(pack.read_file(0, &mut served).unwrap(), image.len());
     clear_miss_source();
     assert!(served == image);
-    assert_eq!(miss_use().movies, before);
+    assert_eq!(clips::made_here(), before);
 }
 
 /// Loads the clip at `at` as the library does and takes it apart; `clip` is what was put into the archive.
@@ -381,7 +381,7 @@ fn a_whole_movie_is_not_touched() {
         .collect();
     for holes in [&[][..], &padding] {
         let pack = open_with("movies.rpf", &image, holes, ENDS);
-        let before = miss_use();
+        let before = clips::made_here();
         for (clip, &at) in clips.iter().zip(&at) {
             let mut title = Title::of(&pack);
             let Ok(Some(served)) = load(&mut title, at) else {
@@ -392,7 +392,7 @@ fn a_whole_movie_is_not_touched() {
         let mut served = vec![0; image.len()];
         assert_eq!(pack.read_file(0, &mut served).unwrap(), image.len());
         assert!(served == image);
-        assert_eq!(miss_use().movies, before.movies);
+        assert_eq!(clips::made_here(), before);
     }
 }
 
@@ -567,12 +567,12 @@ fn an_unknown_movie_is_a_second_of_nothing() {
     let (image, at) = archive_of(&[clip.clone(), clip.clone(), clip.clone()]);
     let hole = [(at[1], at[1] + clip.len() as u64)];
     let pack = open_with("movies.rpf", &image, &hole, ENDS);
-    let before = miss_use();
+    let before = clips::made_here();
     assert_eq!(
         plays(&pack, at[1], &clip),
         of_kinds(&[(Dark, 1), (Again, 29)])
     );
-    assert_eq!(miss_use().movies, before.movies + 1);
+    assert_eq!(clips::made_here(), before + 1);
     // the clips on both sides are whole
     assert_eq!(plays(&pack, at[0], &clip), [Own; 300]);
     assert_eq!(plays(&pack, at[2], &clip), [Own; 300]);
@@ -832,12 +832,12 @@ fn real_movies_load_without_a_refused_read() {
         let (at, size): (u64, u64) = (at.parse().unwrap(), size.parse().unwrap());
         let (started, before, refused) = (
             std::time::Instant::now(),
-            miss_use().movies,
+            clips::made_here(),
             miss_use().refused,
         );
         let mut title = Title::of(&pack);
         assert!(title.for_library(at, &mut [0; PAGE]).is_ok(), "{at}");
-        let (opened, holes) = (started.elapsed(), miss_use().movies != before);
+        let (opened, holes) = (started.elapsed(), clips::made_here() != before);
         let mut title = Title::of(&pack);
         let Ok(Some(served)) = load(&mut title, at) else {
             panic!("{at} does not play")

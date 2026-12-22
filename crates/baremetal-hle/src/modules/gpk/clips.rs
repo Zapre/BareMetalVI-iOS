@@ -57,6 +57,23 @@ const ALPHA: u32 = 0x10_0000;
 /// Movies with holes that were made whole, since the start.
 pub(super) static MADE_WHOLE: AtomicU64 = AtomicU64::new(0);
 
+fn made_whole() {
+    MADE_WHOLE.fetch_add(1, Relaxed);
+    #[cfg(test)]
+    MADE_HERE.set(MADE_HERE.get() + 1);
+}
+
+/// [`MADE_WHOLE`] by the calling thread alone: tests run side by side.
+#[cfg(test)]
+pub(super) fn made_here() -> u64 {
+    MADE_HERE.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    static MADE_HERE: Cell<u64> = const { Cell::new(0) };
+}
+
 thread_local! {
     static READING: Cell<bool> = const { Cell::new(false) };
 }
@@ -750,7 +767,7 @@ impl<S: Source> Pack<S> {
             clip.left = true;
             return Ok(Some(clip));
         };
-        MADE_WHOLE.fetch_add(1, Relaxed);
+        made_whole();
         tracing::warn!(
             archive = %more.archive,
             offset = at,
@@ -814,7 +831,7 @@ impl<S: Source> Pack<S> {
             tracks: 0,
         };
         let plan = Plan::blank(&head, &head.bytes(), true)?;
-        MADE_WHOLE.fetch_add(1, Relaxed);
+        made_whole();
         tracing::warn!(
             archive = %more.archive,
             offset = at,

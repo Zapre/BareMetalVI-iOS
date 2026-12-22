@@ -260,7 +260,7 @@ fn without_the_setting_a_movie_is_read_as_before() {
     let (image, at) = archive_of(&[clip]);
     let holes = [(at[0], at[0] + 4096), (at[0] + 200_000, at[0] + 230_000)];
     let pack = open_with("movies.rpf", &image, &holes, Policy::Plain);
-    let (before, mut seed, mut refused) = (miss_use().movies, 9, 0);
+    let (before, mut seed, mut refused) = (clips::made_here(), 9, 0);
     for _ in 0..600 {
         let from = step(&mut seed) % image.len() as u64 / PAGE as u64 * PAGE as u64;
         let len = ((1 + step(&mut seed) as usize % 9) * PAGE).min(image.len() - from as usize);
@@ -286,5 +286,5 @@ fn without_the_setting_a_movie_is_read_as_before() {
         assert!(a == b && lines == expected);
     }
     assert!(refused > 50);
-    assert_eq!(miss_use().movies, before);
+    assert_eq!(clips::made_here(), before);
 }

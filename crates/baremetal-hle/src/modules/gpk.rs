@@ -2549,7 +2549,8 @@ mod tests {
     static MISSES: Mutex<()> = Mutex::new(());
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("gpk-test-{}-{name}", std::process::id()));
+        // of this thread's own: tests run side by side, and two that take the same name would clear each other's files
+        let dir = std::env::temp_dir().join(format!("gpk-test-{}-{:?}-{name}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
