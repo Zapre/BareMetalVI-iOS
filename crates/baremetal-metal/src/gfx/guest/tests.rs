@@ -62,7 +62,13 @@ fn guest_descriptors_translate_and_verify() {
     entries.insert(2, cpu_owned);
     let (addresses, addr_ptr) = metal.host_buffer(5 * 32).unwrap();
     let (readback, read_ptr) = metal.host_buffer(5 * 32).unwrap();
-    let (strides, stride_ptr) = metal.host_buffer(HEAP_VIEWS as usize * 8).unwrap();
+    let (strides, stride_ptr) = metal.host_buffer(HEAP_VIEWS as usize * 12).unwrap();
+    // SAFETY: both metadata planes include the first five slots, before any GPU use.
+    unsafe {
+        for at in [HEAP_VIEWS, VIEW_KINDS] {
+            stride_ptr.cast::<u32>().add(at as usize).write_bytes(0xff, 5);
+        }
+    }
     let cpu_words = [1, 2, 3, 4, 5, 6, 7, 8];
     // SAFETY: slot 2 is within each shared buffer.
     unsafe {
@@ -116,6 +122,10 @@ fn guest_descriptors_translate_and_verify() {
     unsafe {
         assert_eq!(read_ptr.cast::<[u32; 8]>().add(2).read(), cpu_words);
         assert_eq!(stride_ptr.cast::<u32>().add(2).read(), 44);
+        for at in [HEAP_VIEWS, VIEW_KINDS] {
+            let plane = stride_ptr.cast::<u32>().add(at as usize);
+            assert_eq!(plane.cast::<[u32; 5]>().read(), [0, 0, u32::MAX, 0, 0]);
+        }
     }
     for (index, words) in descriptors {
         let expected = if index == 3 {
@@ -419,7 +429,13 @@ fn compact_guest_descriptors_translate_and_report_fallbacks() {
         GuestCompactEntry { index: 2, v: struct_v },
     ];
     let (addresses, addr_ptr) = metal.host_buffer(5 * 32).unwrap();
-    let (strides, stride_ptr) = metal.host_buffer(HEAP_VIEWS as usize * 8).unwrap();
+    let (strides, stride_ptr) = metal.host_buffer(HEAP_VIEWS as usize * 12).unwrap();
+    // SAFETY: both metadata planes include the first five slots, before any GPU use.
+    unsafe {
+        for at in [HEAP_VIEWS, VIEW_KINDS] {
+            stride_ptr.cast::<u32>().add(at as usize).write_bytes(0xff, 5);
+        }
+    }
     let job = GuestCompactJob {
         entries: &entries,
         max_index: 3,
@@ -451,6 +467,10 @@ fn compact_guest_descriptors_translate_and_report_fallbacks() {
         assert_eq!(stride_ptr.cast::<u32>().add(0).read(), 4);
         assert_eq!(stride_ptr.cast::<u32>().add(2).read(), 32);
         assert_eq!(stride_ptr.cast::<u32>().add(3).read(), 0);
+        for at in [HEAP_VIEWS, VIEW_KINDS] {
+            let plane = stride_ptr.cast::<u32>().add(at as usize);
+            assert_eq!(plane.cast::<[u32; 5]>().read(), [0, u32::MAX, 0, 0, u32::MAX]);
+        }
     }
     assert_eq!(
         heap.guest.lookup_or_resolve(heap.buf(), 2),

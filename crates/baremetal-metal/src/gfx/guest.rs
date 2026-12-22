@@ -5,7 +5,7 @@ use baremetal_backend::guest_descriptor::{
     CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, GuestDifference, GuestDifferenceKind,
     GuestEntry, GuestFeedback, GuestJob, VIEW_TAG, valid_slot,
 };
-use baremetal_shader::emit::HEAP_VIEWS;
+use baremetal_shader::emit::{HEAP_VIEWS, VIEW_KINDS};
 use objc2_foundation::NSString;
 use std::cell::OnceCell;
 use std::mem::MaybeUninit;
@@ -462,7 +462,7 @@ impl Translator {
     fn kernels(&self, metal: &Metal) -> Result<&[Pipeline; 3], &str> {
         self.kernels.get_or_init(|| {
             let source = format!(
-                "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n{}",
+                "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n#define VIEW_KINDS {VIEW_KINDS}u\n{}",
                 shader::SOURCE
             );
             let lib = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None)
@@ -596,13 +596,9 @@ impl Metal {
             {
                 debug_assert_eq!(old, (first as usize, pair_end as usize));
             }
-            let image_words = job
-                .strides
-                .is_some_and(|b| b.buf.length() as u64 >= (u64::from(HEAP_VIEWS) + stride_end) * 4);
             heap.guest.stage_entries(job.entries, &table.buf, first, pair_end);
-            2 * u32::from(job.addresses.is_some())
-                + 4 * u32::from(job.strides.is_some())
-                + 8 * u32::from(image_words)
+            (2 * u32::from(job.addresses.is_some()))
+                | crate::guest_planes::plane_flags(job.strides.map(|b| b.buf.length() as u64), end)
         };
         Ok(Pending {
             entries,
@@ -680,14 +676,10 @@ impl Metal {
         {
             debug_assert_eq!(old, (first as usize, pair_end as usize));
         }
-        let image_words = job
-            .strides
-            .is_some_and(|b| b.buf.length() as u64 >= (u64::from(HEAP_VIEWS) + stride_end) * 4);
         heap.guest
             .stage_entries_compact(job.entries, job.max_index, &table.buf, first, pair_end);
-        let flags = 2 * u32::from(job.addresses.is_some())
-            + 4 * u32::from(job.strides.is_some())
-            + 8 * u32::from(image_words);
+        let flags = (2 * u32::from(job.addresses.is_some()))
+            | crate::guest_planes::plane_flags(job.strides.map(|b| b.buf.length() as u64), end);
         Ok(Pending {
             entries,
             feedback,

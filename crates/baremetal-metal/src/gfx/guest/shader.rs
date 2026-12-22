@@ -81,6 +81,7 @@ kernel void translate_guest(device const JobEntry *job [[buffer(0)]],
         if ((p.flags & 4u) && index < HEAP_VIEWS) {
             strides[index] = entry.gpu ? stride : 0;
             if (p.flags & 8u) strides[HEAP_VIEWS + index] = 0;
+            if (p.flags & 16u) strides[VIEW_KINDS + index] = 0;
         }
     }
 }
@@ -108,6 +109,7 @@ kernel void translate_guest_compact(device const CompactEntry *job [[buffer(0)]]
     if ((p.flags & 4u) && index < HEAP_VIEWS) {
         strides[index] = entry.gpu ? stride : 0;
         if (p.flags & 8u) strides[HEAP_VIEWS + index] = 0;
+        if (p.flags & 16u) strides[VIEW_KINDS + index] = 0;
     }
 }
 kernel void compare_guest(device const JobEntry *job [[buffer(0)]],
