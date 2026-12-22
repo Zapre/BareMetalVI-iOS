@@ -435,6 +435,10 @@ impl Heap {
     /// Reconcile desired membership with the last commit: one add or one remove per allocation
     /// per commit. Deferred entry-level adds/removes preceded an IOGPUGroupMemory kernel panic.
     fn commit_set(&self, metal: &Metal) {
+        self.commit_membership(metal, false);
+    }
+
+    fn commit_membership(&self, metal: &Metal, gone_run: bool) {
         if let Some(set) = &self.set {
             let Some(_changes) = RESIDENCY.changes() else { return };
             let counts = self.alloc_counts.borrow();
@@ -449,10 +453,13 @@ impl Heap {
             let add = |allocation: &Res| set.addAllocation(ProtocolObject::from_ref(&**allocation));
             let remove = |allocation: &Res| set.removeAllocation(ProtocolObject::from_ref(&**allocation));
             let mut waits = false;
+            let mut measured = None;
+            let retire_only = gone_run && dense.is_some() && self.set_commits.get() != 0;
             let (more_adds, more_removes) = match &mut dense {
                 Some(dense) => {
                     // Room is measured from what Metal counts the set holds (shared memory once).
                     let held = Some(set.allocatedSize());
+                    measured = held;
                     let size = |a: &Res| MTLResource::allocatedSize(&**a) as u64;
                     let kind = |a: &Res| crate::memory_trace::allocation_kind(a);
                     // Nothing is added while the device is low on free memory (`SetLimit::admitting`).
@@ -467,7 +474,8 @@ impl Heap {
                         crate::pool_relief::note_shed(shed, shed_bytes, now);
                     }
                     let held = held.map(|h| h.saturating_sub(shed_bytes));
-                    let r = dense.reconcile_within(limit, held, size, kind, add, remove);
+                    let effective = if retire_only { limit.retirement_only() } else { limit };
+                    let r = dense.reconcile_within(effective, held, size, kind, add, remove);
                     if limit.step == 0 && r.outside != 0 {
                         HELD_LOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -476,7 +484,9 @@ impl Heap {
                         self.slices_dirty.set(true);
                     }
                     note_left_out(&r);
-                    waits = r.again;
+                    // The next bind must reconsider even an allocation larger than
+                    // current headroom. The just-published removes can make room.
+                    waits = r.again || (retire_only && r.outside != 0);
                     (r.adds, r.removes + shed as u64)
                 }
                 None => crate::residency::reconcile(&counts, &mut in_set, &retired, add, remove),
@@ -494,7 +504,12 @@ impl Heap {
             frame_time::count(Metric::SetAdds, adds);
             frame_time::count(Metric::SetRemoves, removes);
             if adds != 0 || removes != 0 {
-                self.publish_set(set);
+                self.publish_set(set, gone_run, adds, removes, measured);
+                // A stream of retirements must not continually postpone the next
+                // ordinary admission. Preserve the previous bind's pacing clock.
+                if !retire_only || !waits {
+                    self.published_at.set(Some(std::time::Instant::now()));
+                }
             }
             // With no difference there is nothing pending in Metal, so retirement is safe too.
             // Only here, after the set is published, do the removed allocations go.
@@ -509,7 +524,9 @@ impl Heap {
             gone.extend(retired.drain().map(|(_, r)| r));
             metal.keep_until_done(gone, views);
             // Left out but may fit (the step, or Metal's new count): committed again a little later.
-            self.step_wait.set(waits.then(std::time::Instant::now));
+            if !retire_only || !waits || self.step_wait.get().is_none() {
+                self.step_wait.set(waits.then(std::time::Instant::now));
+            }
             self.dirty.set(false);
             self.views_dirty.set(false);
         }
@@ -531,11 +548,13 @@ impl Heap {
         }
     }
 
-    fn publish_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
+    fn publish_set(
+        &self, set: &ProtocolObject<dyn MTLResidencySet>, gone_run: bool,
+        adds: u64, removes: u64, measured: Option<u64>,
+    ) {
         let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
-        crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
+        crate::metal::heap_publish(set, gone_run, adds, removes, measured);
         self.set_commits.set(self.set_commits.get() + 1);
-        self.published_at.set(Some(std::time::Instant::now()));
     }
 
     /// Entries that name an allocation.
@@ -652,10 +671,11 @@ impl Heap {
 impl Heap {
     /// The allocations the heap names, split read-only and writable, for an unbounded pass.
     fn with_slices<R>(&self, f: impl FnOnce(&[RawRes], &[RawRes]) -> R) -> R {
-        // A set that leaves nothing out by its limit: only what was named since its last commit,
-        // which waits up to `COMMIT_GAP`. A texture without `ShaderWrite` is read-only, as its
-        // entries say in the look below, which goes over every entry (840,000 at world).
-        if let Some(dense) = self.dense.as_ref().filter(|_| self.set.is_some() && self.outside.get().0 == 0) {
+        // The allocation index covers pending, deferred and shed members. Texture
+        // writability comes from ShaderWrite, as at write_texture. Raw and typed
+        // buffer descriptors name their writable parent buffer. Avoid walking
+        // every slot (840,000 at world) just because a commit left an entry out.
+        if let Some(dense) = self.dense.as_ref().filter(|_| self.set.is_some()) {
             if self.slices_dirty.replace(false) {
                 let mut slices = self.alloc_slices.borrow_mut();
                 let (ro, rw) = &mut *slices;
@@ -2501,6 +2521,14 @@ impl ResourceBackend for Metal {
     fn flush_heap(&self, heap: &Heap) {
         if heap.dirty.get() {
             heap.commit_set(self);
+        }
+    }
+
+    fn flush_gone_heap(&self, heap: &Heap) {
+        if heap.dirty.get() {
+            heap.commit_membership(self, true);
+        } else if heap.views_dirty.get() {
+            heap.flush_retired_views(self);
         }
     }
 
@@ -8897,6 +8925,64 @@ mod heap_set_tests {
     fn set_calls(m: &Metal) -> (u64, u64) {
         let counts = m.residency_counts();
         (counts.set_adds, counts.set_removes)
+    }
+
+    #[test]
+    fn gone_heap_retirement_keeps_every_deferred_resource_visible_to_passes() {
+        let m = Metal::new().unwrap().with_heap_sets();
+        let mut heap = m.create_heap_as(HeapKind::Resource, 4100, true).unwrap();
+        if heap.set.is_none() { return; }
+        heap.limit = crate::dense::SetLimit::NONE;
+        let (old, a) = m.host_buffer(65536).unwrap();
+        let (new, b) = m.host_buffer(65536).unwrap();
+        let desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        let ro = m.create_texture(&desc).unwrap();
+        let rw = m.create_texture(&TextureDesc { unordered_access: true, ..desc }).unwrap();
+        m.write_typed_buffer(&heap, 0, &old, a, 1024, Format::Rgba32Uint, true);
+        m.flush_heap(&heap);
+        let initial = set_calls(&m);
+        m.write_typed_buffer(&heap, 0, &new, b, 1024, Format::Rgba32Uint, true);
+        m.write_buffer(&heap, 1, &new, b, 64);
+        m.write_texture(&heap, 4096, &ro, 0.0);
+        m.write_texture(&heap, 4097, &rw, 0.0);
+        m.flush_gone_heap(&heap);
+        assert_eq!(set_calls(&m), (initial.0, initial.1 + 1));
+        assert_eq!(heap.pending_retired(), (0, 0));
+        assert!(heap.step_wait.get().is_some());
+        let check = |heap: &Heap| {
+            let mut expected = std::collections::BTreeMap::new();
+            heap.each_entry(|index, id| {
+                if !heap.held(id) {
+                    *expected.entry(id).or_insert(false) |= !heap.read_only.borrow().contains(&index);
+                }
+            });
+            heap.with_slices(|ro, rw| {
+                let mut actual = std::collections::BTreeMap::new();
+                for (list, write) in [(ro, false), (rw, true)] {
+                    for ptr in list {
+                        assert!(actual.insert(ptr.as_ptr().cast::<()>() as usize, write).is_none());
+                    }
+                }
+                assert_eq!(actual, expected);
+            });
+        };
+        check(&heap);
+        assert_eq!(heap.outside.get().0, 3);
+        let before = heap.set_commits.get();
+        m.flush_gone_heap(&heap);
+        assert_eq!(heap.set_commits.get(), before);
+        m.clear_entry(&heap, 4097);
+        m.flush_gone_heap(&heap);
+        check(&heap);
+        m.write_texture(&heap, 4098, &rw, 0.0);
+        check(&heap);
+        m.flush_gone_heap(&heap);
+        check(&heap);
+        assert_eq!(heap.set_commits.get(), before, "no committed member went away");
+        heap.step_wait.set(Some(std::time::Instant::now() - STEP_GAP));
+        m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+        assert_set_matches(&heap);
+        check(&heap);
     }
 
     #[test]

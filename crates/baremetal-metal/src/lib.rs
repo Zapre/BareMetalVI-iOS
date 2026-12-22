@@ -17,6 +17,8 @@ pub mod once;
 #[cfg(any(target_vendor = "apple", test))]
 mod residency;
 #[cfg(any(target_vendor = "apple", test))]
+mod heap_commit;
+#[cfg(any(target_vendor = "apple", test))]
 mod dense;
 #[cfg(any(target_os = "ios", test))]
 pub mod display_stats;

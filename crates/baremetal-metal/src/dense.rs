@@ -117,6 +117,12 @@ impl SetLimit {
         }
     }
 
+    /// A gone-run cleanup may retire allocations but should not force pending
+    /// admissions into the driver. A small positive step still admits one large object.
+    pub fn retirement_only(self) -> Self {
+        Self { step: 0, ..self }
+    }
+
     /// The limit `BAREMETAL_METAL_RESIDENCY_SETS` asks for: `heap:<cap>[:<floor>]` (or `pool:`, the
     /// same with the pool's queue set) in MiB, that
     /// much in all ([`Self::STEP`] added a commit) and no adds under that much free (0: never held
@@ -610,7 +616,10 @@ impl<R, V> Dense<R, V> {
         if let Some(held) = held {
             r.bytes = held;
         }
-        wanted.sort_unstable();
+        // Ordering is immaterial when no allocation can be admitted.
+        if limit.step != 0 {
+            wanted.sort_unstable();
+        }
         let mut added = 0u64;
         for (bytes, id) in wanted {
             let a = self.allocations[id as usize].as_mut().expect("a wanted allocation");
@@ -735,6 +744,56 @@ mod tests {
     use super::*;
     use crate::residency::{reconcile, replace};
     use std::{collections::{HashMap, HashSet}, rc::Rc};
+
+    #[test]
+    fn cleanup_retires_old_views_without_admitting_unrelated_allocations() {
+        let mut d = Dense::<u64, usize>::new(4098, true);
+        let full = SetLimit { bytes: 256 << 20, step: 64 << 20, floor: 0 };
+        let none = full.retirement_only();
+        d.set(0, Some(11), || 80 << 20, Some(1));
+        d.set(1, Some(12), || 16 << 20, None);
+        let mut adds = Vec::new();
+        let mut removes = Vec::new();
+        let initial = d.reconcile_within(full, None, |r| *r, |_| 0, |r| adds.push(*r), |_| panic!());
+        assert_eq!(initial.adds, 1);
+        d.finish_commit();
+        let rest = d.reconcile_within(full, None, |r| *r, |_| 0, |r| adds.push(*r), |_| panic!());
+        assert_eq!(rest.adds, 1, "ordinary admission may exceed the step for its first object");
+        d.finish_commit();
+        assert!(d.committed(11) && d.committed(12));
+        d.each_outside(|_, _| panic!());
+        // A new allocation occupies exactly the slot of the old typed view.
+        d.set(0, Some(13), || 90 << 20, Some(2));
+        d.set(4097, Some(14), || 4 << 20, None);
+        let r = d.reconcile_within(none, Some(96 << 20), |r| *r, |_| 0,
+                                   |_| panic!("cleanup admitted an allocation"), |r| removes.push(*r));
+        assert_eq!((r.adds, r.removes, r.outside, r.again), (0, 1, 2, true));
+        assert_eq!(removes, [80 << 20]);
+        assert!(d.committed(12));
+        assert_eq!((d.retired(), d.retired_views()), (1, 1));
+        let kept = d.finish_commit();
+        assert_eq!(kept, (vec![80 << 20], vec![1]));
+        let mut outside = Vec::new();
+        d.each_outside(|k, _| outside.push(k));
+        outside.sort_unstable();
+        assert_eq!(outside, [13, 14]);
+        assert_eq!(d.to_name(0, true), Some(&(90 << 20)));
+        assert_eq!(d.to_name(1, true), None);
+        let r = d.reconcile_within(none, None, |r| *r, |_| 0, |_| panic!(), |_| panic!());
+        assert_eq!((r.adds, r.removes, r.outside, r.again), (0, 0, 2, true));
+        d.finish_commit();
+        // Reuse the released id. An ordinary bind considers the pending work again.
+        d.set(4096, Some(15), || 8 << 20, None);
+        adds.clear();
+        for _ in 0..2 {
+            d.reconcile_within(full, None, |r| *r, |_| 0, |r| adds.push(*r), |_| panic!());
+            d.finish_commit();
+        }
+        assert_eq!(adds, [4 << 20, 8 << 20, 90 << 20]);
+        d.each_outside(|_, _| panic!());
+        assert_eq!(d.to_name(4096, true), None);
+        assert!(d.committed(13) && d.committed(14) && d.committed(15));
+    }
 
     #[test]
     fn scoped_entries_follow_allocation_membership_through_reuse_and_pressure() {

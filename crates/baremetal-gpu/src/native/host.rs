@@ -1078,7 +1078,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             runs_idle: RefCell::new(super::runs_idle::RunsIdle::from_switch(regions.is_some())),
             table_patch: RefCell::default(),
             regions,
-            gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on()).rewriting(baremetal_core::switches::POOL_RELEASE_REWRITE.on())),
+            gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on()).configured(baremetal_core::switches::POOL_RELEASE_REWRITE.var_os().as_deref())),
             page_view: RefCell::default(),
             runs_fresh: Cell::new(u64::MAX),
             texture_pages: RefCell::default(),

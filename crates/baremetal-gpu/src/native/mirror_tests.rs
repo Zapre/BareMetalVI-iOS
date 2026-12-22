@@ -26,6 +26,7 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) work: Cell<Option<(u64, u64)>>,
     reclaims: Cell<u64>,
     flush_calls: Cell<u64>,
+    gone_flushes: Cell<u64>,
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.
     heap_bufs: RefCell<HashMap<(usize, usize), Rc<ReleaseToken>>>,
     retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
@@ -189,6 +190,9 @@ impl ComputeBackend for Recording {
         self.wraps.borrow_mut().push((p as usize, n));
         Ok(RecordedBuffer { _memory: None, release: None, wraps: Some((p as usize, n)) })
     }
+    fn buffer_len(&self, b: &RecordedBuffer) -> u64 {
+        b.wraps.map_or(0, |(_, len)| len as u64)
+    }
     fn buffer_range(&self, b: &RecordedBuffer) -> Option<(usize, usize)> {
         b.wraps
     }
@@ -310,6 +314,10 @@ impl ResourceBackend for Recording {
         self.replace_slot_buf(h, i, None);
         self.named.borrow_mut().remove(&(h as *const Heap as usize, i));
         self.detail(h, i, EntryDetail::Clear);
+    }
+    fn flush_gone_heap(&self, h: &Heap) {
+        self.gone_flushes.set(self.gone_flushes.get() + 1);
+        self.flush_heap(h);
     }
     fn flush_heap(&self, h: &Heap) {
         self.flush_calls.set(self.flush_calls.get() + 1);
@@ -1741,15 +1749,16 @@ fn following_through_the_address_index_mirrors_the_views_a_full_walk_does() {
 fn an_entry_naming_a_gone_run_is_mirrored_again_only_with_no_work_in_flight() {
     use crate::native::release_views::Rewrite;
     const MIB: usize = 1 << 20;
-    for rewriting in [true, false] {
+    for (mode, window, rewriting) in [("1", 4, true), ("0", 4, false), ("paced", 64, false), ("paced", 128, true)] {
         let mut h = NativeHost::new(Recording::default());
-        h.window = 4 * MIB;
-        *h.gone_runs.borrow_mut() = gone_runs::GoneRuns::new(true).rewriting(rewriting);
+        // Only lengths are recorded, so these windows allocate no title memory.
+        h.window = window * MIB;
+        *h.gone_runs.borrow_mut() = gone_runs::GoneRuns::new(true).configured(Some(std::ffi::OsStr::new(mode)));
         gone_runs::REWRITE_LOOKS.with(|l| l.borrow_mut().clear());
         // Work is tracked: mark 10 is the next command buffer's, and 5 of them have finished.
         h.backend.work.set(Some((10, 5)));
-        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 16 * MIB, memory_entry: None };
-        h.memory.mapped(0x7000_0000, 16 * MIB, &pool, 0);
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 2 * window * MIB, memory_entry: None };
+        h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
         h.forget_released();
         let records = [0u32; 64];
         let start = records.as_ptr() as u64;
@@ -1775,6 +1784,7 @@ fn an_entry_naming_a_gone_run_is_mirrored_again_only_with_no_work_in_flight() {
         h.backend.work.set(Some((20, 10)));
         h.release_gone_runs_at(3);
         assert_eq!(h.backend.writes.get(), writes, "no entry is written under work in flight");
+        assert_eq!(h.backend.gone_flushes.get(), 0);
         assert_eq!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)), [1]);
         let looks = gone_runs::REWRITE_LOOKS.with(|l| l.borrow().clone());
         assert_eq!(looks, [(false, Rewrite::Later)]);
@@ -1785,6 +1795,7 @@ fn an_entry_naming_a_gone_run_is_mirrored_again_only_with_no_work_in_flight() {
             h.release_gone_runs_at(frame);
         }
         let looks = gone_runs::REWRITE_LOOKS.with(|l| l.borrow().clone());
+        assert_eq!(h.backend.gone_flushes.get(), u64::from(mode == "paced" && rewriting));
         if rewriting {
             assert_eq!(looks.last(), Some(&(true, Rewrite::Now)));
             assert_eq!(h.backend.writes.get(), writes + 1, "the entry is mirrored again, once");
@@ -1794,7 +1805,7 @@ fn an_entry_naming_a_gone_run_is_mirrored_again_only_with_no_work_in_flight() {
             assert!(Rc::strong_count(&run) < held, "and the host has let the gone run's buffer go");
         } else {
             assert!(looks.iter().all(|l| l.1 == Rewrite::Later));
-            assert_eq!(h.backend.writes.get(), writes, "without the switch no entry is ever written");
+            assert_eq!(h.backend.writes.get(), writes, "no rewrite below the threshold or when off");
             assert_eq!(h.backend.entries_naming(&heap.heap, std::slice::from_ref(&run)), [1]);
             assert_eq!(Rc::strong_count(&run), held, "and the buffer an entry names stays");
         }

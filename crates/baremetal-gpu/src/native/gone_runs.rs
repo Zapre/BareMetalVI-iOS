@@ -34,6 +34,57 @@ use super::*;
 /// Most entries one round of step 2 mirrors again: the round runs at the start of a submission.
 const REWRITE_BATCH: usize = 2048;
 
+/// Only the opt-in paced policy uses these limits. Pressure may shorten the
+/// interval between productive batches, never the wait for completed GPU work.
+const REWRITE_FLOOR: u64 = 64 << 20;
+const REWRITE_URGENT: u64 = 256 << 20;
+const REWRITE_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Default)]
+struct Pace {
+    last: Option<(std::time::Instant, bool)>,
+    after: Option<(usize, usize)>,
+}
+
+impl Pace {
+    fn due(&self, bytes: u64, now: std::time::Instant) -> bool {
+        bytes > REWRITE_FLOOR && self.last.is_none_or(|(at, progress)| {
+            (bytes >= REWRITE_URGENT && progress) || now.saturating_duration_since(at) >= REWRITE_GAP
+        })
+    }
+
+    /// A batch that released nothing must back off even under pressure.
+    fn finished(&mut self, now: std::time::Instant, attempts: usize, failed: usize, freed: usize) {
+        self.last = Some((now, attempts > failed && freed != 0));
+    }
+
+    /// Candidates arrive in (heap ordinal, entry) order. Continue after the
+    /// last attempted entry even on failure, then wrap once. Bound both
+    /// temporary lists even if a heap has hundreds of thousands of entries.
+    fn batch(&mut self, entries: impl Iterator<Item = (usize, usize)>, most: usize) -> Vec<(usize, usize)> {
+        if most == 0 { return Vec::new(); }
+        let (mut tail, mut head) = (Vec::new(), Vec::new());
+        for key in entries {
+            if Some(key) > self.after {
+                tail.push(key);
+                if tail.len() == most {
+                    break;
+                }
+            } else if head.len() < most {
+                head.push(key);
+            }
+        }
+        let left = most - tail.len();
+        tail.extend(head.into_iter().take(left));
+        if let Some(&last) = tail.last() {
+            self.after = Some(last);
+        }
+        // Visit each heap once for the writes and flushes.
+        tail.sort_unstable();
+        tail
+    }
+}
+
 /// From this many bytes held for this long with work in flight at every look, a round would wait
 /// for the GPU first (`release_views::Rewrite::WaitFirst`; counted, not done yet).
 const REWRITE_WAIT: (u64, std::time::Duration) = (512 << 20, std::time::Duration::from_secs(5));
@@ -63,7 +114,9 @@ pub(super) struct GoneRuns<Buf> {
     /// Gone; their entries still have their stamps (step 1 is next).
     gone: Vec<Held<Buf>>,
     /// Unstamped, each with an id of its own for [`Idle`], waiting for step 2.
-    waiting: Vec<(u64, Held<Buf>)>,
+    /// The last field distinguishes a requeued named buffer from a new
+    /// buffer whose entries have not been checked yet.
+    waiting: Vec<(u64, Held<Buf>, bool)>,
     next: u64,
     idle: Idle<u64>,
     /// Nulled, oldest first, waiting for step 3.
@@ -75,6 +128,7 @@ pub(super) struct GoneRuns<Buf> {
     /// `BAREMETAL_POOL_RELEASE_REWRITE`: step 2 mirrors again the entries that name waiting
     /// buffers, where no work is in flight.
     rewrite: bool,
+    pace: Option<Pace>,
     /// Since when a rewrite has found work in flight at every look.
     rewrite_since: Option<std::time::Instant>,
 }
@@ -92,14 +146,45 @@ impl<Buf> GoneRuns<Buf> {
             tally: Default::default(),
             pairs_at: u64::MAX,
             rewrite: false,
+            pace: None,
             rewrite_since: None,
+        }
+    }
+
+    pub(super) fn configured(self, raw: Option<&std::ffi::OsStr>) -> Self {
+        use baremetal_core::switch::{parse, Switch};
+        if raw.and_then(|v| v.to_str()).is_some_and(|v| v.trim() == "paced") {
+            let mut runs = self.rewriting(true);
+            runs.pace = runs.on.then(Pace::default);
+            return runs;
+        }
+        match parse(raw) {
+            Switch::On => self.rewriting(true),
+            Switch::Off => self.rewriting(false),
+            Switch::Unknown => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("BAREMETAL_POOL_RELEASE_REWRITE expects 0, 1 or paced; off"));
+                self.rewriting(false)
+            }
         }
     }
 
     /// With `rewrite` (`BAREMETAL_POOL_RELEASE_REWRITE`), and the switch itself on.
     pub fn rewriting(mut self, rewrite: bool) -> Self {
         self.rewrite = rewrite && self.on;
+        self.pace = None;
         self
+    }
+
+    /// Count the current cohort once, plus previously named buffers waiting
+    /// for another work mark. They count for pressure only: only the ready
+    /// cohort may be rewritten, after checking its actual heap entries.
+    fn retained(&self, named: &[Held<Buf>], bytes: impl Fn(&Buf) -> u64) -> u64 {
+        let held = named.iter().map(|h| bytes(&h.buf)).sum::<u64>();
+        if self.pace.is_none() {
+            return held;
+        }
+        self.waiting.iter().filter(|w| w.2).fold(held, |n, w| n.saturating_add(bytes(&w.1.buf)))
     }
 
     /// What a round of step 2 with `held` bytes of buffers entries name does about those entries
@@ -113,6 +198,9 @@ impl<Buf> GoneRuns<Buf> {
         let what = rewrite_when(idle, held, now.saturating_duration_since(since), REWRITE_WAIT);
         if what == Rewrite::Now {
             self.rewrite_since = None;
+            if self.pace.as_ref().is_some_and(|pace| !pace.due(held, now)) {
+                return Rewrite::Later;
+            }
         }
         what
     }
@@ -138,14 +226,18 @@ impl<Buf> GoneRuns<Buf> {
     pub fn unstamp(&mut self) -> Vec<Rc<Buf>> {
         let gone = std::mem::take(&mut self.gone);
         let bufs = gone.iter().map(|h| h.buf.clone()).collect();
-        self.wait(gone);
+        self.enqueue(gone, false);
         bufs
     }
 
     /// `held`, whose entries were just unstamped (again), wait for step 2 from the start.
     pub fn wait(&mut self, held: Vec<Held<Buf>>) {
+        self.enqueue(held, true);
+    }
+
+    fn enqueue(&mut self, held: Vec<Held<Buf>>, named: bool) {
         for h in held {
-            self.waiting.push((self.next, h));
+            self.waiting.push((self.next, h, named));
             self.next += 1;
         }
     }
@@ -174,7 +266,7 @@ impl<Buf> GoneRuns<Buf> {
             .into_iter()
             .partition(|w| free.contains(&w.0));
         self.waiting = waiting;
-        ready.into_iter().map(|(_, h)| h).collect()
+        ready.into_iter().map(|(_, h, _)| h).collect()
     }
 
     /// Step 2 is done for `held` in frame `frame`: their entries were nulled before work mark
@@ -277,11 +369,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_POOL_RELEASE_REWRITE`: with nothing in flight, the entries that name the
         // waiting buffers are mirrored again, and the buffers no entry names after that go on.
         let (mut kept, mut failed) = (0, 0);
-        let held: u64 = wait.iter().map(|h| self.backend.buffer_len(&h.buf)).sum();
         let idle = self.backend.work_mark().is_some_and(|m| self.backend.work_done(m));
         let rewrite = if wait.is_empty() {
             crate::native::release_views::Rewrite::Later
         } else {
+            let held = self.gone_runs.borrow().retained(&wait, |b| self.backend.buffer_len(b));
             self.gone_runs.borrow_mut().rewrite(idle, held, std::time::Instant::now())
         };
         #[cfg(test)]
@@ -293,7 +385,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 (kept, failed) = (runs, wrote_none);
                 let named = self.named_now(wait.iter().map(|h| h.buf.clone()).collect());
                 let (free, still) = crate::native::release_views::split_named(wait, &named);
-                self.gone_runs.borrow_mut().tally.rewrote(mirrored, free.len());
+                let mut gone = self.gone_runs.borrow_mut();
+                gone.tally.rewrote(mirrored, free.len());
+                if let Some(pace) = &mut gone.pace {
+                    pace.finished(std::time::Instant::now(), mirrored, wrote_none, free.len());
+                }
                 go.extend(free);
                 wait = still;
             }
@@ -379,20 +475,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let runs_bytes = || self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
         let before = runs_bytes();
         let (mut mirrored, mut failed) = (0, 0);
-        for heap in self.gone_heaps() {
+        let heaps = self.gone_heaps();
+        let paced = self.gone_runs.borrow().pace.is_some();
+        let candidates = |heap: &NativeHeap<B>| {
+            let count = heap.count;
+            self.backend.entries_naming(&heap.heap, bufs).into_iter().filter(move |&i| i < count)
+        };
+        let selected = if paced {
+            // Only the ordinal is carried across rounds as a scheduling hint.
+            // Select against this round's actual entries, even if heaps changed.
+            let all = heaps.iter().enumerate().flat_map(|(n, h)| candidates(h).map(move |i| (n, i)));
+            self.gone_runs.borrow_mut().pace.as_mut().map(|p| p.batch(all, most))
+        } else {
+            None
+        };
+        for (n, heap) in heaps.into_iter().enumerate() {
             let left = most - mirrored;
             if left == 0 {
                 break;
             }
-            let found: Vec<usize> =
-                self.backend.entries_naming(&heap.heap, bufs).into_iter().filter(|&i| i < heap.count).take(left).collect();
+            let found: Vec<usize> = match &selected {
+                Some(batch) => {
+                    let from = batch.partition_point(|&(heap, _)| heap < n);
+                    batch[from..].iter().take_while(|&&(heap, _)| heap == n).map(|&(_, i)| i).collect()
+                }
+                None => candidates(&heap).take(left).collect(),
+            };
+            let prior = failed;
             let step = Self::step(heap.kind);
             for &index in &found {
                 self.unstamp(&heap, index);
                 // The title's record as it is now; a failure leaves the entry naming the buffer.
                 failed += usize::from(!matches!(self.mirror(heap.start + index as u64 * step), Ok(true)));
             }
-            if !found.is_empty() {
+            // No new view: keep any unrelated pending changes for the normal
+            // bind, rather than forcing an eager heap commit on every retry.
+            if paced {
+                if failed - prior < found.len() {
+                    self.backend.flush_gone_heap(&heap.heap);
+                }
+            } else if !found.is_empty() {
                 self.backend.flush_heap(&heap.heap);
             }
             mirrored += found.len();
@@ -418,11 +540,117 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GoneRuns, Idle};
+    use super::{GoneRuns, Held, Idle, Pace, REWRITE_BATCH};
+    use crate::native::release_views::Rewrite;
+    use std::ffi::OsStr;
+    use std::time::{Duration, Instant};
     use std::rc::Rc;
 
     const FRAMES: u64 = Idle::<u64>::FRAMES;
     const GRACE: u64 = Idle::<u64>::GRACE;
+
+    fn paced() -> GoneRuns<u64> {
+        GoneRuns::new(true).configured(Some(OsStr::new("paced")))
+    }
+
+    #[test]
+    fn pacing_is_explicit_and_legacy_modes_keep_their_decisions() {
+        let now = Instant::now();
+        for (raw, expected) in [
+            (None, Rewrite::Later),
+            (Some(""), Rewrite::Later),
+            (Some("0"), Rewrite::Later),
+            (Some(" -00 "), Rewrite::Later),
+            (Some("true"), Rewrite::Later),
+            (Some("1"), Rewrite::Now),
+            (Some(" +02 "), Rewrite::Now),
+            (Some("-1"), Rewrite::Now),
+        ] {
+            let mut runs = GoneRuns::<u64>::new(true).configured(raw.map(OsStr::new));
+            assert!(runs.pace.is_none(), "{raw:?}");
+            assert_eq!(runs.rewrite(true, 1, now), expected, "{raw:?}");
+            assert_eq!(runs.rewrite(false, u64::MAX, now), Rewrite::Later);
+        }
+        let mut off = GoneRuns::<u64>::new(false).configured(Some(OsStr::new("paced")));
+        assert!(off.pace.is_none());
+        assert_eq!(off.rewrite(true, u64::MAX, now), Rewrite::Later);
+    }
+
+    #[test]
+    fn paced_rewrite_uses_strict_floor_and_idle_even_under_pressure() {
+        let mut runs = paced();
+        let now = Instant::now();
+        assert_eq!(runs.rewrite(true, 64 << 20, now), Rewrite::Later);
+        assert_eq!(runs.rewrite(true, (64 << 20) + 1, now), Rewrite::Now);
+        assert_eq!(runs.rewrite(false, u64::MAX, now), Rewrite::Later);
+        assert_eq!(runs.rewrite(false, u64::MAX, now + Duration::from_secs(5)), Rewrite::WaitFirst);
+        assert_eq!(runs.rewrite(true, u64::MAX, now + Duration::from_secs(5)), Rewrite::Now);
+    }
+
+    #[test]
+    fn only_a_productive_batch_can_shorten_the_interval_at_256_mib() {
+        let now = Instant::now();
+        let early = now + Duration::from_millis(499);
+        let next = now + Duration::from_millis(500);
+        for (attempts, failed, freed, urgent) in [
+            (0, 0, 0, Rewrite::Later),
+            (2, 2, 0, Rewrite::Later),
+            (2, 0, 0, Rewrite::Later),
+            (2, 1, 1, Rewrite::Now),
+        ] {
+            let mut runs = paced();
+            runs.pace.as_mut().unwrap().finished(now, attempts, failed, freed);
+            assert_eq!(runs.rewrite(true, (256 << 20) - 1, early), Rewrite::Later);
+            assert_eq!(runs.rewrite(true, 256 << 20, early), urgent);
+            assert_eq!(runs.rewrite(false, 256 << 20, next), Rewrite::Later);
+            assert_eq!(runs.rewrite(true, 65 << 20, next), Rewrite::Now);
+        }
+    }
+
+    #[test]
+    fn split_cohorts_count_once_without_advancing_marks_or_counting_unchecked_runs() {
+        let mut runs = paced();
+        let at = Instant::now();
+        let named = |pool| Held { pool, buf: Rc::new(60 << 20) };
+        runs.wait(vec![named(1)]);
+        assert!(runs.ready(0, || Some(1), |_| true).is_empty());
+        runs.wait(vec![named(2)]);
+        runs.hold(3, Rc::new(300 << 20));
+        drop(runs.unstamp());
+        assert!(runs.ready(1, || Some(1), |_| true).is_empty());
+        assert!(runs.ready(FRAMES, || Some(1), |_| false).is_empty());
+        let ready = runs.ready(FRAMES, || Some(1), |_| true);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].pool, 1);
+        let held = runs.retained(&ready, |n| *n);
+        assert_eq!(held, 120 << 20);
+        assert_eq!(runs.rewrite(true, held, at), Rewrite::Now);
+        runs.wait(ready);
+        assert_eq!(runs.retained(&[], |n| *n), 120 << 20);
+        drop(runs.take_pool(1));
+        let held = runs.retained(&[], |n| *n);
+        assert_eq!(held, 60 << 20);
+        assert_eq!(runs.rewrite(true, held, at), Rewrite::Later);
+        drop(runs.take_pool(2));
+        assert_eq!(runs.retained(&[], |n| *n), 0);
+        assert_eq!(runs.take_pool(3).len(), 1);
+    }
+
+    #[test]
+    fn a_failing_prefix_cannot_starve_later_entries_and_wrap_never_repeats() {
+        let mut p = Pace::default();
+        let prefix = || (0..REWRITE_BATCH).map(|i| (0, i));
+        let tail = || (0..70).map(|i| (1, i));
+        assert_eq!(p.batch(prefix().chain(tail()), REWRITE_BATCH), prefix().collect::<Vec<_>>());
+        assert!(p.batch(std::iter::empty(), REWRITE_BATCH).is_empty());
+        let batch = p.batch(prefix().chain(tail()), REWRITE_BATCH);
+        assert_eq!(batch.len(), REWRITE_BATCH);
+        assert!(batch.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(&batch[REWRITE_BATCH - 70..], &tail().collect::<Vec<_>>());
+        assert_eq!(p.batch(prefix(), 1), [(0, REWRITE_BATCH - 70)]);
+        assert_eq!(p.batch(tail(), REWRITE_BATCH), tail().collect::<Vec<_>>());
+        assert!(p.batch(prefix(), 0).is_empty());
+    }
 
     /// Off, a gone run's buffer goes at once, as before the switch, and no step has work.
     #[test]

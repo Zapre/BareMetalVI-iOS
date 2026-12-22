@@ -169,6 +169,20 @@ pub(crate) fn since_start() -> f64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
+/// Keep the watchdog marker live only while the heap's driver call is outstanding.
+pub(crate) fn heap_publish(
+    set: &ProtocolObject<dyn MTLResidencySet>,
+    gone_run: bool,
+    adds: u64,
+    removes: u64,
+    measured: Option<u64>,
+) {
+    residency_timed("heap_commit", Some(set), || {
+        let _active = crate::heap_commit::begin(gone_run, adds, removes, measured);
+        set.commit();
+    });
+}
+
 /// `BAREMETAL_TRACE_RESIDENCY=1`: times residency-set calls and command buffer commits. Each call over
 /// 50 ms is logged at once; once a second a summary gives count, total and longest per kind, with
 /// the bytes and allocations of the last set seen. Lines up the host's calls with wired memory (#79).
@@ -637,6 +651,7 @@ impl Metal {
         crate::gfx::SET_CAP_MB.store(cap_mb, std::sync::atomic::Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            baremetal_core::progress::add_reporter("heap-commit", crate::heap_commit::reporter());
             let mode = match (residency_sets, pool_sets) {
                 (false, _) => "useResource per encoder",
                 (true, false) => "a set per heap",

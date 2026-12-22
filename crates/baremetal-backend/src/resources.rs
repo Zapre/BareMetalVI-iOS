@@ -389,6 +389,11 @@ pub trait ResourceBackend: ComputeBackend {
     /// be bound in another submission), so cleared entries can be released once in-flight work
     /// completes.
     fn flush_heap(&self, _heap: &Self::Heap) {}
+    /// Complete retirement after rewriting views over gone pool runs. A backend that can
+    /// name new allocations directly from each pass may defer admitting them until bind.
+    fn flush_gone_heap(&self, heap: &Self::Heap) {
+        self.flush_heap(heap);
+    }
     /// Entries in `heap` that currently hold a live `texture_buffer` view.
     fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
         0

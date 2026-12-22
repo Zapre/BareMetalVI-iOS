@@ -257,7 +257,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_POOL_PAIRS` | enum | live | value | experimental | With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks |
 | `BAREMETAL_POOL_PAIRS_IDLE` | int | 0 | value | experimental | With BAREMETAL_POOL_PAIRS=commands, frames a chunk keeps its view after the last command that used it; 0: for good |
 | `BAREMETAL_POOL_RELEASE_GONE_RUNS` | bool | off | number | experimental | With POOL_PAIRS=pages, 1: a gone run's buffer goes once no heap entry names it and its work is done |
-| `BAREMETAL_POOL_RELEASE_REWRITE` | bool | off | number | experimental | With POOL_RELEASE_GONE_RUNS, 1: entries naming a gone run's buffer are mirrored again when no GPU work is in flight |
+| `BAREMETAL_POOL_RELEASE_REWRITE` | enum | off | value | experimental | With POOL_RELEASE_GONE_RUNS, 1 rewrites at GPU idle and paced waits for over 64 MiB and normally 500 ms |
 | `BAREMETAL_POOL_RUNS_CUT_AT_WORLD` | bool | off | number | experimental | With POOL_RUNS_IDLE=&lt;frames&gt;: pages the loading left and the world did not mark in its first 8 frames go then |
 | `BAREMETAL_POOL_RUNS_IDLE_LOADING` | bool | off | number | experimental | With POOL_RUNS_IDLE=&lt;frames&gt;: loading-screen frames count too, so runs go during loading (the world reads zeros first) |
 | `BAREMETAL_POOL_RUNS_IDLE_BURST` | bool | off | number | experimental | With POOL_RUNS_IDLE_LOADING: every page's run is made again for the world's first frame (past the working set at p3977) |
