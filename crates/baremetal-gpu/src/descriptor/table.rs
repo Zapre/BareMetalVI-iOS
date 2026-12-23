@@ -761,15 +761,22 @@ mod tests {
         // The title does not make a view of a resource it is releasing.
         let resources: Vec<std::sync::RwLock<()>> = (0..64).map(|_| std::sync::RwLock::new(())).collect();
         let stop = AtomicBool::new(false);
+        // Every view is left alone for a few sweeps in each eight, but for a rare one made at any
+        // time: some go idle however long a sweep takes, and come back while sweeps free them.
+        let sweeps = AtomicU64::new(0);
+        let resting = |n: u64| (n + sweeps.load(Relaxed)) % 8 < 4;
         let (made, decoded, stale, freed, released) = <(AtomicU64, AtomicU64, AtomicU64, AtomicU64, AtomicU64)>::default();
         let run = Duration::from_millis(std::env::var("BAREMETAL_TABLE_TEST_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500));
         std::thread::scope(|s| {
             for thread in 0..4 {
-                let (heap, resources, stop, made) = (&heap, &resources, &stop, &made);
+                let (heap, resources, stop, made, resting) = (&heap, &resources, &stop, &made, &resting);
                 s.spawn(move || {
                     let mut next = rng(100 + thread);
                     while !stop.load(Relaxed) {
                         let n = 1 + next(VIEWS - 1);
+                        if resting(n) && next(4096) != 0 {
+                            continue;
+                        }
                         let view = some(n);
                         let _held = view.resources().iter().find(|&&r| r != 0).map(|r| resources[r - 0x1000].read().unwrap());
                         let mut reading = table.read();
@@ -821,10 +828,13 @@ mod tests {
                                 }
                             }
                         }
+                        // A thread that always reads lets no sweep begin; the real ones read in short bursts.
+                        drop(reading);
+                        std::thread::yield_now();
                     }
                 });
             }
-            let (heap, resources, stop, freed, released) = (&heap, &resources, &stop, &freed, &released);
+            let (heap, resources, stop, freed, released, sweeps) = (&heap, &resources, &stop, &freed, &released, &sweeps);
             s.spawn(move || {
                 let mut next = rng(300);
                 while !stop.load(Relaxed) {
@@ -844,16 +854,19 @@ mod tests {
                     }
                     let named: Vec<(u32, u32)> = heap.iter().map(|r| r.load(SeqCst)).filter(|&r| r != 0).map(|r| (r as u32 >> 10, (r >> 32) as u32)).collect();
                     freed.fetch_add(sweep_named(table, &named), Relaxed);
+                    sweeps.fetch_add(1, Relaxed);
                 }
             });
             let started = Instant::now();
-            while started.elapsed() < run && !std::thread::panicking() {
+            // On a busy machine sweeps are few: on until there were enough to say something.
+            let enough = || freed.load(Relaxed) > 100 && released.load(Relaxed) > 100 && made.load(Relaxed) > 1000 && decoded.load(Relaxed) > 1000;
+            while (started.elapsed() < run || !enough() && started.elapsed() < run * 20) && !std::thread::panicking() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             stop.store(true, Relaxed);
         });
         let n = |c: &AtomicU64| c.load(Relaxed);
-        eprintln!("made {}, decoded {}, stale {}, freed by sweeps {}, released {}, entries {}", n(&made), n(&decoded), n(&stale), n(&freed), n(&released), table.len());
+        eprintln!("made {}, decoded {}, stale {}, freed by {} sweeps {}, released {}, entries {}", n(&made), n(&decoded), n(&stale), n(&sweeps), n(&freed), n(&released), table.len());
         assert!(n(&made) > 1000 && n(&decoded) > 1000 && n(&freed) > 100 && n(&released) > 100);
         assert!(table.len() < 1 << 17, "entries are used again: {}", table.len());
     }
