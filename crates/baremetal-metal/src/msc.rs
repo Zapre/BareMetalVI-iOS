@@ -698,6 +698,13 @@ impl Msc {
         mesh_key(dxil, layout, self.unaligned_typed(dxil), self.applied_target(), &self.id)
     }
 
+    /// The library file a conversion of `dxil` is kept in: with its mesh reflection
+    /// ([`Self::convert_mesh_with`]) if `mesh`, else [`Self::convert_with`]'s without an entry.
+    pub fn library_name(&self, dxil: &[u8], layout: Option<&RootLayout>, dual_source: bool, mesh: bool) -> String {
+        let layout = format!("{layout:?}");
+        if mesh { self.mesh_cache_key(dxil, &layout) } else { self.library_cache_key(dxil, None, &layout, dual_source) }
+    }
+
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
     pub fn convert(&self, dxil: &[u8], entry: Option<&str>) -> Result<(i32, Vec<u8>), ConvError> {
         self.convert_with(dxil, entry, None, false)

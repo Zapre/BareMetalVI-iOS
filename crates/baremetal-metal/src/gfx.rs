@@ -2929,25 +2929,7 @@ impl ResourceBackend for Metal {
     }
 }
 
-/// Identity of all stages and state owned by an off-thread render compile.
-pub(crate) fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
-    let state = format!(
-        "{} {:?}",
-        d.vs.len(),
-        (d.vs_layout, d.ps_layout, d.attributes, d.streams, d.color, d.depth, d.depth_test, d.cull, d.color_state, d.dual_source, d.stencil, d.raster)
-    );
-    let mut key = blake3::Hasher::new();
-    key.update(d.vs).update(d.ps.unwrap_or_default()).update(state.as_bytes());
-    if let Some(m) = &d.mesh {
-        key.update(b"mesh").update(&m.mesh.len().to_le_bytes()).update(m.mesh);
-        for pass in m.more {
-            key.update(b"pass").update(&pass.len().to_le_bytes()).update(pass);
-        }
-        key.update(m.amplification.unwrap_or_default());
-        key.update(format!("{:?} {:?} {:?}", m.layout, m.amplification.map(<[u8]>::len), m.amplification_layout).as_bytes());
-    }
-    *key.finalize().as_bytes()
-}
+pub(crate) use crate::render_record::render_key;
 
 /// What a compiler crash is remembered by: the stages' DXIL and the converter target their
 /// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as

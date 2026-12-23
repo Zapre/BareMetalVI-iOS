@@ -800,6 +800,8 @@ super::switches! {
         "0: render and mesh pipeline descriptions are no longer recorded for the warm-up at boot";
     RENDER_WARM: Int = "0", Metal, Experimental, Value,
         "Threads, 0 to 4, that make the render and mesh pipelines earlier runs recorded, from the first render pipeline on";
+    RENDER_WARM_ONCE: Bool = "off", Metal, Experimental, Number,
+        "1: with RENDER_WARM_USED, recorded pipelines no run asked for are made once, for the archive, and let go of";
     RENDER_WARM_USED: Int = "0", Metal, Experimental, Value,
         "RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8), and stops when room is short";
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,

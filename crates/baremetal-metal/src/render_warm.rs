@@ -21,6 +21,8 @@
 //! `BAREMETAL_RENDER_WARM_USED=<runs>` (0, the default: off) makes only what the last runs asked
 //! for (`render_used`), about a third of the records, the ones most of them used first, and heeds
 //! the app's own room: below 2 GiB nothing more is made, below 1 GiB what waits is let go of.
+//! `BAREMETAL_RENDER_WARM_ONCE=1` makes the other records too, after those: each in one run only,
+//! for the pipeline archive, and lets go of it at once.
 
 use crate::render_record::{self, Hash};
 use crate::render_used::{self, Room};
@@ -152,9 +154,18 @@ fn start(metal: &crate::metal::Metal) {
             return;
         }
         let planned = order.len();
+        let once = render_used::made_once();
+        let mut order = order;
+        if let Some(done) = &once {
+            order.extend(render_used::once(&keys, &order, done));
+        }
+        let extra = order.len() - planned;
         let shared = std::sync::Arc::new(Shared {
             bytes,
             order,
+            planned,
+            once_before: once.unwrap_or_default(),
+            once: Mutex::default(),
             dxil_dir,
             next: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
@@ -162,7 +173,7 @@ fn start(metal: &crate::metal::Metal) {
             running: AtomicUsize::new(n),
             started: std::time::Instant::now(),
         });
-        tracing::info!(records = total, planned, threads = n, "render and mesh pipelines of earlier runs: warm-up started (BAREMETAL_RENDER_WARM)");
+        tracing::info!(records = total, planned, once = extra, threads = n, "render and mesh pipelines of earlier runs: warm-up started (BAREMETAL_RENDER_WARM)");
         for i in 0..n {
             let compiler = match metal.compiler() {
                 Ok(c) => c,
@@ -182,6 +193,10 @@ struct Shared {
     bytes: Vec<u8>,
     /// The records to make, by their place in the file.
     order: Vec<usize>,
+    /// From here on `order` is made for the archive alone (`BAREMETAL_RENDER_WARM_ONCE`).
+    planned: usize,
+    once_before: Vec<Hash>,
+    once: Mutex<Vec<Hash>>,
     dxil_dir: std::path::PathBuf,
     next: AtomicUsize,
     made: AtomicUsize,
@@ -219,8 +234,15 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
         }
         // `BAREMETAL_PREWARM_YIELD`: not while a title thread waits.
         crate::title_wait::give_way();
-        let Some(&(key, desc)) = shared.order.get(shared.next.fetch_add(1, Relaxed)).and_then(|&at| records.get(at)) else { break };
-        match warm_one(compiler, &shared.dxil_dir, &key, desc) {
+        let turn = shared.next.fetch_add(1, Relaxed);
+        let Some(&(key, desc)) = shared.order.get(turn).and_then(|&at| records.get(at)) else { break };
+        let made = warm_one(compiler, &shared.dxil_dir, &key, desc);
+        if turn >= shared.planned {
+            // Asked for by no run yet: it is in the archive now. One that cannot be made is not tried again.
+            shared.once.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+            continue;
+        }
+        match made {
             Some(made) if !STOPPED.load(Relaxed) => {
                 memo().insert(key, crate::archive::Sendable(made));
                 shared.made.fetch_add(1, Relaxed);
@@ -232,10 +254,13 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
         }
     }
     if shared.running.fetch_sub(1, Relaxed) == 1 {
+        let once = std::mem::take(&mut *shared.once.lock().unwrap_or_else(|e| e.into_inner()));
+        render_used::note_once(&shared.once_before, &once);
         let (h1, m1) = crate::archive_counts();
         tracing::info!(
             made = shared.made.load(Relaxed),
             missed = shared.missed.load(Relaxed),
+            once = once.len(),
             taken = TAKEN.load(Relaxed),
             waiting = memo().len(),
             archive_hit = h1.saturating_sub(h0),

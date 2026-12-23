@@ -85,6 +85,43 @@ pub(crate) fn plan(records: &[Hash], wanted: &[Hash]) -> Vec<usize> {
     wanted.iter().filter_map(|key| at.get(key).copied()).collect()
 }
 
+/// `BAREMETAL_RENDER_WARM_ONCE`: the records not in `order` and not in `done`, by their place in the
+/// file. They are made once, for the pipeline archive, and let go of: places no run has been to
+/// yet, from a list made on the PC (`baremetal-gpu/examples/render_list.rs`).
+pub(crate) fn once(records: &[Hash], order: &[usize], done: &[Hash]) -> Vec<usize> {
+    let planned: HashSet<usize> = order.iter().copied().collect();
+    let done: HashSet<&Hash> = done.iter().collect();
+    (0..records.len()).filter(|at| !planned.contains(at) && !done.contains(&records[*at])).collect()
+}
+
+const ONCE_MAGIC: &[u8; 5] = b"BMRO\x01";
+
+/// The keys of the file of those made once; none for a missing or foreign file.
+pub(crate) fn parse_once(file: &[u8]) -> Vec<Hash> {
+    file.strip_prefix(ONCE_MAGIC.as_slice()).map(|body| body.as_chunks::<32>().0.to_vec()).unwrap_or_default()
+}
+
+fn once_path() -> Option<std::path::PathBuf> {
+    Some(crate::disk::dir()?.join("render-once.bin"))
+}
+
+/// The keys made once by earlier runs; `None` without the switch.
+pub(crate) fn made_once() -> Option<Vec<Hash>> {
+    if runs() == 0 || !baremetal_core::switches::RENDER_WARM_ONCE.on() {
+        return None;
+    }
+    Some(parse_once(&std::fs::read(once_path()?).unwrap_or_default()))
+}
+
+/// Notes `new` as made once, after those of `before`. A run ended before this makes them again,
+/// from the archive for the most part.
+pub(crate) fn note_once(before: &[Hash], new: &[Hash]) {
+    let Some(path) = once_path().filter(|_| !new.is_empty()) else { return };
+    let bytes = [ONCE_MAGIC.as_slice(), before.as_flattened(), new.as_flattened()].concat();
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path));
+}
+
 /// What the app's room (`os_proc_available_memory`) lets the warm-up do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Room {
@@ -182,6 +219,21 @@ mod tests {
         let mut key = [1; 32];
         key[..8].copy_from_slice(&(i as u64).to_le_bytes());
         key
+    }
+
+    /// Records nobody asked for yet are made once: not those the plan makes and not those an
+    /// earlier run made, and all again if the file of them is lost.
+    #[test]
+    fn records_no_run_asked_for_are_made_once() {
+        let records: Vec<Hash> = (1..7).map(key).collect();
+        let order = plan(&records, &[key(3), key(1)]);
+        assert_eq!(once(&records, &order, &[]), [1, 3, 4, 5]);
+        let file = [ONCE_MAGIC.as_slice(), [key(2), key(5)].as_flattened(), &[9; 7]].concat();
+        assert_eq!(parse_once(&file), [key(2), key(5)], "a cut key is not read");
+        assert_eq!(once(&records, &order, &parse_once(&file)), [3, 5]);
+        assert!(parse_once(b"other").is_empty());
+        // Nothing known of the last runs: the plan has every record, so none is left for this.
+        assert!(once(&records, &plan(&records, &[]), &[]).is_empty());
     }
 
     fn run(keys: impl IntoIterator<Item = usize>) -> Vec<Hash> {

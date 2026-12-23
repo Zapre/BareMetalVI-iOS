@@ -367,8 +367,9 @@ impl Shader {
 }
 
 /// A mesh program linked to its pixel program for the native host ([`Shader::native_linked`]).
-#[cfg(target_vendor = "apple")]
+#[cfg(any(windows, target_vendor = "apple"))]
 #[derive(Clone)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct Linked {
     /// The mesh program: one translation, or the passes it is drawn in to fit Metal's limit.
     pub passes: Vec<Arc<baremetal_shader::emit::HostShader>>,
@@ -391,7 +392,7 @@ pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linke
     link_fitted(mesh, pixel, fit, linked_options(pixel)).map(Linked::from_fitted)
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(windows, target_vendor = "apple"))]
 fn link_fitted(
     mesh: &[u8],
     pixel: Option<&[u8]>,
@@ -411,7 +412,7 @@ fn link_fitted(
     made.map_err(|e| e.to_string())
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(windows, target_vendor = "apple"))]
 impl Linked {
     fn from_fitted(m: baremetal_shader::emit::FittedMesh) -> Self {
         Self {
@@ -422,7 +423,7 @@ impl Linked {
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(windows, target_vendor = "apple"))]
 fn linked_options(pixel: Option<&[u8]>) -> baremetal_shader::emit::Options {
     let options = crate::native::shaders::options();
     pixel.map_or(options, |pixel| crate::native::exposure::configure(pixel, options))
@@ -442,6 +443,12 @@ pub(crate) fn linked_once(mesh: &[u8], pixel: Option<&[u8]>) -> Result<Linked, S
     let fit = crate::native::shaders::mesh_fit();
     let settings = linked_settings(&options, fit);
     crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options)).map(Linked::from_fitted)
+}
+
+/// [`linked_once`] with no cache at all, for a PC tool (`native::render_list`).
+#[cfg(windows)]
+pub(crate) fn linked_here(mesh: &[u8], pixel: Option<&[u8]>) -> Result<Linked, String> {
+    link_fitted(mesh, pixel, crate::native::shaders::mesh_fit(), linked_options(pixel)).map(Linked::from_fitted)
 }
 
 /// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and
