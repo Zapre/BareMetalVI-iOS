@@ -298,6 +298,11 @@ fn a_copy_whose_pair_is_exempt_is_neither_kept_nor_given_up() {
             assert!(f.title.kept.contains(old));
         }
         f.title.covered_history.exempt(new, old);
+        if !sweeps {
+            // Not even until the looks at the kept ones come to it, which may be many syncs later.
+            f.title.give_up_covered();
+            assert!(!f.title.is_covered(old));
+        }
         f.title.sync_dirty();
         assert!(!f.title.is_covered(old) && heap.shows_texture(old), "kept before: {sweeps}");
         // Kept under a third one now, for which the first pair says nothing.
