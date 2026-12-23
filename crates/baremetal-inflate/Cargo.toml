@@ -1,0 +1,18 @@
+[package]
+name = "baremetal-inflate"
+description = "zlib and raw deflate streams of known size (libdeflate's decompressor), for the title's archives."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+miniz_oxide.workspace = true
+zlib-rs.workspace = true

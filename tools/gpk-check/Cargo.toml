@@ -22,6 +22,7 @@ path = "src/whole_check.rs"
 baremetal-core = { path = "../../crates/baremetal-core" }
 baremetal-formats = { path = "../../crates/baremetal-formats" }
 baremetal-zstd = { path = "../../crates/baremetal-zstd" }
+baremetal-inflate = { path = "../../crates/baremetal-inflate" }
 bcdec_rs = "0.2.1"
 crc32fast = "1.5.6"
 miniz_oxide = "0.9.1"

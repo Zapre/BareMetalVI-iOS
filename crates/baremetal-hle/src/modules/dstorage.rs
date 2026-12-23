@@ -1398,6 +1398,9 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         let (done, status) = zlib_rs::decompress_slice(&mut one, source, config);
         return if status == zlib_rs::ReturnCode::Ok && done.is_empty() { Ok(0) } else { Err(INVALID_DATA) };
     }
+    if let Some(n) = super::gpk::at_once(true, source, out) {
+        return Ok(n);
+    }
     let (done, status) = zlib_rs::decompress_slice(out, source, config);
     if status == zlib_rs::ReturnCode::Ok {
         Ok(done.len())

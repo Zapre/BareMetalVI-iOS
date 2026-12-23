@@ -39,6 +39,13 @@ name = "baremetal-formats"
 version = "0.1.0"
 
 [[package]]
+name = "baremetal-inflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "baremetal-zstd"
 version = "0.1.0"
 dependencies = [
@@ -127,6 +134,7 @@ version = "0.1.0"
 dependencies = [
  "baremetal-core",
  "baremetal-formats",
+ "baremetal-inflate",
  "baremetal-zstd",
  "bcdec_rs",
  "cc",

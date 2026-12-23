@@ -97,6 +97,8 @@ mod held;
 pub(crate) use held::offline;
 #[path = "gpk/views.rs"]
 mod views;
+#[path = "gpk/unshown.rs"]
+mod unshown;
 #[path = "gpk/wait.rs"]
 pub mod wait;
 #[path = "gpk/xz.rs"]
@@ -291,8 +293,20 @@ type Deflater = Box<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Rows of the entry table read and parsed together: 128 rows are 4,096 bytes of the pack.
 pub const PAGE_ROWS: usize = 128;
-/// Parsed pages of the entry table a pack keeps, the most recently used (4 KB each).
+/// Parsed pages of the entry table a pack keeps, the most recently used (4 KB each), when nothing else is said.
 pub const PAGES_KEPT: usize = 8;
+
+/// `BAREMETAL_PACK_PAGES`: pages kept, at least [`PAGES_KEPT`]. A page that is not kept costs a request a second read
+/// of the flash (the packs are read past the file cache) before its own, and with it another wait for a core.
+fn pages_kept_of(asked: Option<&str>) -> usize {
+    asked.and_then(|n| n.trim().parse().ok()).unwrap_or(PAGES_KEPT).clamp(PAGES_KEPT, 1024)
+}
+
+fn pages_kept() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| pages_kept_of(baremetal_core::switches::PACK_PAGES.var().ok().as_deref()))
+}
+
 /// What the store of decoded data may hold when nothing else is said (bytes, all packs together).
 pub const CACHE_DEFAULT: usize = 32 << 20;
 
@@ -1248,6 +1262,8 @@ pub struct Pack<S: Source> {
     count: usize,
     firsts: Vec<u64>,
     pages: Mutex<Vec<(usize, Arc<Vec<Entry>>)>>,
+    /// How many of them, at most ([`pages_kept`]).
+    pages_kept: usize,
     blocks: Vec<(u64, u32, u32)>,
     /// The texture table, left in the pack: where it starts, its kind, and each row's start relative to it
     /// (one more than there are textures: the last is the table's end).
@@ -1264,6 +1280,8 @@ pub struct Pack<S: Source> {
     more: Option<More>,
     /// The movies read so far, with local files only ([`Pack::read_file`]).
     clips: clips::Clips,
+    /// Streams that are answered without being read ([`unshown`]).
+    unshown: unshown::Streams,
 }
 
 /// Backing stays alive until the caller copies the bytes into its own destination.
@@ -1377,6 +1395,9 @@ pub fn inflate(zlib: bool, src: &[u8], want: usize) -> Result<Vec<u8>, Error> {
     use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags as f};
     use miniz_oxide::inflate::TINFLStatus;
     let mut out = vec![0u8; want];
+    if at_once(zlib, src, &mut out) == Some(want) {
+        return Ok(out);
+    }
     let mut d = DecompressorOxide::new();
     let flags = f::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | if zlib { f::TINFL_FLAG_PARSE_ZLIB_HEADER } else { 0 };
     let (status, _, written) = decompress(&mut d, src, &mut out, 0, flags);
@@ -1390,12 +1411,26 @@ pub fn inflate(zlib: bool, src: &[u8], want: usize) -> Result<Vec<u8>, Error> {
 pub fn inflate_into(src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags as f};
     use miniz_oxide::inflate::TINFLStatus;
+    if let Some(n) = at_once(true, src, out) {
+        return Ok(n);
+    }
     let mut d = DecompressorOxide::new();
     let (status, _, written) = decompress(&mut d, src, out, 0, f::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | f::TINFL_FLAG_PARSE_ZLIB_HEADER);
     if status != TINFLStatus::Done {
         return bad(format!("zlib stream: {status:?}"));
     }
     Ok(written)
+}
+
+/// `BAREMETAL_INFLATE_AT_ONCE`: the stream by the decoder that needs it whole, and the bytes written. `None`: the switch
+/// is off, or that decoder refuses the stream, and the one used until now has the word.
+pub(crate) fn at_once(zlib: bool, src: &[u8], out: &mut [u8]) -> Option<usize> {
+    at_once_if(baremetal_core::switch_on!(baremetal_core::switches::INFLATE_AT_ONCE), zlib, src, out)
+}
+
+fn at_once_if(on: bool, zlib: bool, src: &[u8], out: &mut [u8]) -> Option<usize> {
+    let decode = if zlib { baremetal_inflate::zlib } else { baremetal_inflate::raw };
+    on.then(|| decode(src, out).ok())?
 }
 
 /// Undoes the builder's PRDX reordering in place (tools/prdx.py `forward`; same code as ttsynth's and Larp's):
@@ -1533,7 +1568,7 @@ impl<S: Source> Pack<S> {
             });
             dropped.shrink_to_fit();
         }
-        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), version, original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, whole, deflater: None, more: None, clips: clips::Clips::default() })
+        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), version, original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), pages_kept: pages_kept(), blocks, tex_at: tt, tex2, tex_rows, dropped, whole, deflater: None, more: None, clips: clips::Clips::default(), unshown: unshown::Streams::default() })
     }
 
     /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
@@ -1559,7 +1594,7 @@ impl<S: Source> Pack<S> {
         let rows = Arc::new(rows);
         let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
         pages.push((p, rows.clone()));
-        if pages.len() > PAGES_KEPT {
+        if pages.len() > self.pages_kept {
             pages.remove(0);
         }
         Ok(rows)
@@ -1754,6 +1789,9 @@ impl<S: Source> Pack<S> {
     pub(crate) fn request_view(
         &self, offset: u64, source_size: u32, capacity: usize, zlib: bool,
     ) -> Result<Option<Decoded>, Error> {
+        if let Some(answer) = self.unshown.answer(offset, source_size) {
+            return Ok(Some(Decoded::Private(answer)));
+        }
         // The file scheduler retries an unreadable index through ordinary source I/O.
         let Ok(Some((_, e))) = self.row_before(offset) else { return Ok(None) };
         if e.codec == ABSENT && zlib {
@@ -2213,12 +2251,13 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
                     _ => Pack::open(f),
                 }
             })
-            .map(|p| {
+            .map(|mut p| {
                 // what this pack does not hold is looked for in <pack>.gpk.more, fetched if a source is set, and listed
                 let archive = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
                 let mut more = pack.clone();
                 more.push(".more");
                 set_default_miss_list(dir.join("gpk-misses.txt"));
+                p.unshown = unshown::of(dir, &archive).of_size(p.original_size);
                 p.answer_every_read().keep_misses(archive, more.into())
             })
             .map(|p| {
@@ -2263,7 +2302,8 @@ fn marker_missing(pack: &std::ffi::OsStr) {
 
 /// How many texture levels the packs below `dir` leave out because the host never shows them (`"n never shown"` in
 /// their markers, which `tools/gpk-pack/repack.py` writes). A request for one of those is answered with next to
-/// nothing, so with such packs the host must not show them, whatever the settings say.
+/// nothing, so with such packs the host must not show them, whatever the settings say. The same goes for the streams
+/// that are left unread by a list ([`unshown`]).
 pub fn levels_left_out(dir: &std::path::Path) -> u64 {
     fn below(dir: &std::path::Path, deep: u32) -> u64 {
         let Ok(files) = std::fs::read_dir(dir) else { return 0 };
@@ -2278,7 +2318,7 @@ pub fn levels_left_out(dir: &std::path::Path) -> u64 {
             }
         }).sum()
     }
-    below(dir, 8)
+    below(dir, 8) + unshown::total(dir)
 }
 
 /// The number a marker has for `key` (with its quotes).
@@ -2340,6 +2380,70 @@ mod tests {
         assert_eq!(levels_left_out(&dir), 5092);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(levels_left_out(&dir), 0);
+    }
+
+    #[test]
+    fn a_stream_the_quick_decoder_refuses_is_left_to_the_other_one() {
+        let data: Vec<u8> = (0..9_000u32).map(|i| (i * i >> 7) as u8).collect();
+        let (z, d) = (miniz_oxide::deflate::compress_to_vec_zlib(&data, 6), miniz_oxide::deflate::compress_to_vec(&data, 6));
+        let mut out = vec![0; data.len() + 5];
+        for (zlib, stream) in [(true, &z), (false, &d)] {
+            out.fill(0);
+            assert_eq!(at_once_if(false, zlib, stream, &mut out), None);
+            assert!(out.iter().all(|&b| b == 0), "off: untouched");
+            assert_eq!(at_once_if(true, zlib, stream, &mut out), Some(data.len()));
+            assert!(out[..data.len()] == data);
+            assert_eq!(at_once_if(true, zlib, stream, &mut out[..100]), None, "no room");
+            assert_eq!(at_once_if(true, !zlib, stream, &mut out), None, "the other kind");
+        }
+        let mut hurt = z.clone();
+        let last = hurt.len() - 1;
+        hurt[last] ^= 1;
+        assert_eq!(at_once_if(true, true, &hurt, &mut out), None, "another checksum");
+    }
+
+    /// A page that is kept is not read again.
+    #[test]
+    fn pages_of_the_entry_table_are_kept_as_many_as_asked() {
+        assert_eq!([None, Some("x"), Some("3"), Some(" 256 "), Some("99999")].map(pages_kept_of), [8, 8, 8, 256, 1024]);
+        struct Counted(Vec<u8>, std::sync::atomic::AtomicUsize);
+        impl Source for Counted {
+            fn size(&self) -> std::io::Result<u64> {
+                self.0.size()
+            }
+            fn read_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.0.read_at(at, out)
+            }
+        }
+        // 20 pages of rows of 1 byte each
+        let n = 20 * PAGE_ROWS as u32;
+        let mut f = Vec::new();
+        f.extend(b"GPK2");
+        f.extend(2u32.to_le_bytes());
+        f.extend(u64::from(n).to_le_bytes());
+        f.extend(n.to_le_bytes());
+        f.extend(0u32.to_le_bytes());
+        f.extend(48u64.to_le_bytes());
+        f.extend((48 + 32 * u64::from(n)).to_le_bytes());
+        f.extend(0u64.to_le_bytes());
+        for i in 0..n {
+            f.extend(u64::from(i).to_le_bytes());
+            f.extend(1u32.to_le_bytes());
+            f.extend(1u32.to_le_bytes());
+            f.extend(48u64.to_le_bytes());
+            f.extend(1u32.to_le_bytes());
+            f.extend([RAW, 0, 0, 0]);
+        }
+        for (kept, reads) in [(8, 60), (19, 60), (20, 20)] {
+            let mut p = Pack::open(Counted(f.clone(), 0.into())).unwrap();
+            p.pages_kept = kept;
+            let before = p.src.1.load(std::sync::atomic::Ordering::Relaxed);
+            for at in (0..3).flat_map(|_| (0..20u64).map(|k| k * PAGE_ROWS as u64 + 5)) {
+                assert_eq!(p.row_before(at).unwrap().unwrap().1.orig, at);
+            }
+            assert_eq!(p.src.1.load(std::sync::atomic::Ordering::Relaxed) - before, reads, "{kept} pages");
+        }
     }
 
     #[test]
