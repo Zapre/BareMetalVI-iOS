@@ -429,7 +429,8 @@ fn a_jump_ahead_goes_on_where_the_decoder_is() {
     };
     assert_eq!(play(FRAMES as u8, &[0, 9]), 2, "no key frame on the way: on it goes");
     assert_eq!(play(4, &[0, 9]), 4, "a key frame on the way is a short cut");
-    assert_eq!(play(FRAMES as u8, &[0, 9, 4]), 4, "back: from the key frame");
+    assert_eq!(play(FRAMES as u8, &[0, 9, 4]), 2, "over the end the decoder is at the start by itself");
+    assert_eq!(play(FRAMES as u8, &[0, 5, 3]), 4, "back: from the key frame");
 }
 
 /// Any order of frames, asked for as fast as it goes: each picture comes, and it is the right one. The title waits
