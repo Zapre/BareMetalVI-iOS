@@ -40,7 +40,8 @@ pub struct Shown {
 /// Pictures decoded ahead.
 const AHEAD: usize = 3;
 /// A frame at most this far ahead of the next picture is played up to rather than jumped to.
-const NEAR: u32 = 48;
+/// (The tests' clips are ten frames long.)
+const NEAR: u32 = if cfg!(test) { 3 } else { 48 };
 /// Failures in a row, with no picture for the title between them, after which a film is given up; the same for one
 /// that is only tried; and the longest pause between two tries.
 const TRIES: u32 = 40;

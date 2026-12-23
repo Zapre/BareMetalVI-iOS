@@ -395,3 +395,42 @@ fn a_file_that_is_damaged_is_refused() {
     p.unit(&stream.units[2], &mut unit).unwrap();
     assert_eq!(unit, [3]);
 }
+
+/// Any order of frames, asked for as fast as it goes: each picture comes, and it is the right one. The title waits
+/// for a lost wake-up as long as `Patience` lets it, so there must be none.
+#[test]
+fn every_jump_ends_at_its_picture() {
+    let plan = Arc::<Plan>::default();
+    let made = Arc::<AtomicU32>::default();
+    let count = made.clone();
+    let make: Arc<Make> = Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Fake(plan.clone(), Default::default())) as Box<dyn Decoder>)
+    });
+    let pack = Arc::new(pack(&file()).unwrap());
+    let long = std::time::Duration::from_secs(20);
+    let patience = Patience { first: long, due: long, jump: long, late: long };
+    let mut seed = 0x2545_f491u32;
+    let mut next = |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    for clip in &pack.clips {
+        let mut player = super::player::Player::start(pack.clone(), clip.clone(), make.clone(), false).unwrap();
+        let mut frame = 0;
+        for i in 0..5000 {
+            // the next one, one a little further on, or any
+            frame = (frame + [1, 1, 2, 1 + next(FRAMES)][next(4) as usize]) % FRAMES;
+            for _ in 0..next(4) * next(200) {
+                std::hint::spin_loop();
+            }
+            let shown = player.show(frame, patience).unwrap_or_else(|| panic!("step {i}: no picture of {frame}"));
+            shown.colour.look(&mut |raw| assert_eq!(raw.luma[0] >> 6, 64 + 40 * (frame as u16 + 1), "step {i}")).unwrap();
+            assert_eq!(shown.matte.is_some(), clip.has_matte());
+        }
+    }
+    // (a jump makes a decoder: there were many)
+    assert!(made.load(Ordering::Relaxed) > 1000, "{made:?}");
+}
