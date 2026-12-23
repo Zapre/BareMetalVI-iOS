@@ -16,6 +16,10 @@
 //! | 4 | CHUNKED | original bytes in independent chunks (stored / raw deflate / xz); REPLACED: another file image, then zeros |
 //! | 5 | MOVIE | a Bink clip replaced by a transcode: its head, a locator, zeros |
 //! | 6 | ABSENT | a range a sparse (boot) pack does not hold: every read of it is [`Error::Absent`] |
+//! | 7 | ZSTD | a zlib stream stored as zstd of its decoded bytes, filtered and with a dictionary where that helps ([`packed`]) |
+//!
+//! The version in a pack's header says what its rows may be: 2, everything but ZSTD; 3, ZSTD too, and the rows of the
+//! block table that ZSTD rows name are their dictionaries. Everything else is the same in both.
 //!
 //! Flags: 1 LOSSY (the stored decode is not the original's: entropy-reduced texture blocks, zeroed BVH blobs),
 //! 2 PRDX (stored reordered per field, undone here), 4 the builder did not check that libdeflate 12 rebuilds the
@@ -92,6 +96,8 @@ mod views;
 pub mod wait;
 #[path = "gpk/xz.rs"]
 pub mod xz;
+#[path = "gpk/packed.rs"]
+mod packed;
 
 #[allow(unused_imports)] // (tools/gpk-check takes this file without the rest of the crate)
 pub(crate) use clips::{by_the_library, reading};
@@ -216,6 +222,7 @@ pub const BLOCK: u8 = 3;
 pub const CHUNKED: u8 = 4;
 pub const MOVIE: u8 = 5;
 pub const ABSENT: u8 = 6;
+pub const ZSTD: u8 = 7;
 
 pub const LOSSY: u8 = 1;
 pub const PRDX: u8 = 2;
@@ -228,7 +235,7 @@ pub struct Entry {
     /// Offset in the original file, and the bytes of it this entry stands for.
     pub orig: u64,
     pub osz: u32,
-    /// Decoded size (XZ, BLOCK, DROPPED), content size (CHUNKED), head size (MOVIE).
+    /// Decoded size (XZ, BLOCK, ZSTD, DROPPED), content size (CHUNKED), head size (MOVIE).
     pub dsz: u32,
     /// Stored offset; BLOCK: block index.
     pub at: u64,
@@ -1227,6 +1234,8 @@ pub struct Pack<S: Source> {
     src: S,
     /// This pack in the store of decoded data.
     id: u64,
+    /// The header's version: 3 allows ZSTD rows.
+    version: u32,
     original_size: u64,
     /// The entry table, left in the pack: where it starts, its rows, and the original offset of every
     /// [`PAGE_ROWS`]-th row.
@@ -1282,6 +1291,7 @@ impl Decoded {
 
 impl<S: Source> Drop for Pack<S> {
     fn drop(&mut self) {
+        packed::DICTIONARIES_KEPT.forget(self.id);
         let mut k = kept();
         let gone: Vec<(Key, u64)> = k.items.iter().filter(|(key, _)| key.pack == self.id).map(|(key, (used, _))| (*key, *used)).collect();
         for (key, used) in gone {
@@ -1448,7 +1458,8 @@ impl<S: Source> Pack<S> {
     pub fn open(src: S) -> Result<Pack<S>, Error> {
         let mut h = [0u8; 48];
         src.read_at(0, &mut h)?;
-        if &h[..4] != b"GPK2" || u32_at(&h, 4) != 2 {
+        let version = u32_at(&h, 4);
+        if &h[..4] != b"GPK2" || !(2..=3).contains(&version) {
             return bad("not a GPK2 pack");
         }
         let original_size = u64_at(&h, 8);
@@ -1514,7 +1525,7 @@ impl<S: Source> Pack<S> {
             });
             dropped.shrink_to_fit();
         }
-        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None, clips: clips::Clips::default() })
+        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), version, original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None, clips: clips::Clips::default() })
     }
 
     /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
@@ -1659,10 +1670,19 @@ impl<S: Source> Pack<S> {
         })
     }
 
-    /// An XZ/BLOCK entry's bytes as stored (PRDX not undone).
+    /// The dictionary in row `k` of the block table, ready for use.
+    fn dictionary(&self, k: u32) -> Result<Arc<baremetal_zstd::Dictionary>, Error> {
+        packed::DICTIONARIES_KEPT.get(self.id, k, || {
+            let Some(&(at, len, size)) = self.blocks.get(k as usize) else { return bad("no such dictionary") };
+            packed::frame(&self.read(at, len as usize)?, size as usize)
+        })
+    }
+
+    /// An XZ/BLOCK/ZSTD entry's bytes as stored (PRDX not undone).
     fn stored(&self, e: Entry) -> Result<Vec<u8>, Error> {
         match e.codec {
             XZ => Ok(xz::decode_bounded(&self.read(e.at, e.len as usize)?, e.dsz as usize)?),
+            ZSTD if self.version >= 3 => packed::decode(&self.read(e.at, e.len as usize)?, e.dsz as usize, |k| self.dictionary(k)),
             BLOCK => {
                 let b = self.block(e.at as u32)?;
                 b.get(e.len as usize..e.len as usize + e.dsz as usize).map(<[u8]>::to_vec).ok_or_else(|| Error::Format("stream outside its block".into()))
@@ -1713,7 +1733,7 @@ impl<S: Source> Pack<S> {
     ) -> Result<Option<Decoded>, Error> {
         match e.codec {
             DROPPED => self.decode_entry(e),
-            XZ | BLOCK if zlib && e.osz == source_size => {
+            XZ | BLOCK | ZSTD if zlib && e.osz == source_size => {
                 if e.dsz as usize > capacity { return bad("zlib destination too small"); }
                 self.decode_entry(e)
             }
@@ -1725,7 +1745,7 @@ impl<S: Source> Pack<S> {
         let offset = e.orig;
         match e.codec {
             // Reverse PRDX before publishing, never on another reader's buffer.
-            XZ => self.shared.run(shared::Unit::Stream(e.orig), || self.exact(e).map(Arc::new))
+            XZ | ZSTD => self.shared.run(shared::Unit::Stream(e.orig), || self.exact(e).map(Arc::new))
                 .map(|bytes| Some(Decoded::Stream(bytes))),
             BLOCK if e.flags & PRDX == 0 => {
                 let block = self.block(e.at as u32)?;
@@ -1821,7 +1841,7 @@ impl<S: Source> Pack<S> {
                     textures::unpack_stream(codec, &raw, dsize as usize).map_err(Error::Format)?
                 } else {
                     match e.codec {
-                        XZ | BLOCK => self.stored(e)?,
+                        XZ | BLOCK | ZSTD => self.stored(e)?,
                         ABSENT => return Err(Error::Absent { offset: off }),
                         _ => return bad("level 1 stream not stored decoded"),
                     }
@@ -1921,7 +1941,7 @@ impl<S: Source> Pack<S> {
                 // A stream rebuilt for a decoded request cannot reproduce its original compressed
                 // bytes. A previous sparse build may already have the exact original range on disk.
                 // Only accept a complete checked local range. Never send this case to a live source.
-                DROPPED | XZ | BLOCK if (e.codec == DROPPED || e.flags & LOSSY != 0)
+                DROPPED | XZ | BLOCK | ZSTD if (e.codec == DROPPED || e.flags & LOSSY != 0)
                     && self.more.as_ref().is_some_and(|m| m.local_only) => {
                     let more = self.more.as_ref().expect("local overlay");
                     more.read(self.original_size, e.orig, e_end, pos, dst).map_err(|error| match error {
@@ -1929,7 +1949,7 @@ impl<S: Source> Pack<S> {
                         other => other,
                     })?;
                 }
-                XZ | BLOCK => match (self.original_zlib(i, e), &self.more) {
+                XZ | BLOCK | ZSTD => match (self.original_zlib(i, e), &self.more) {
                     (Ok(z), _) => dst.copy_from_slice(&z[a..a + n]),
                     // No compressor to rebuild the stream with: its original bytes are looked for where a range
                     // the pack does not hold is looked for (the overlays, then the source), cut to this stream.
