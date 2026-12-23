@@ -91,6 +91,8 @@ pub(super) struct Capture {
     pub(super) own: RefCell<Vec<OwnSeen>>,
     /// What `check_own` answers, when it is no.
     pub(super) own_refused: std::cell::Cell<bool>,
+    /// A texture of this format is one the function cannot take.
+    pub(super) own_refused_format: std::cell::Cell<Option<Format>>,
 }
 
 pub(super) type OwnSeen = (String, Vec<u32>, Vec<Option<Format>>);
@@ -179,8 +181,10 @@ impl GraphicsBackend for Capture {
         unreachable!()
     }
 
-    fn check_own(&self, _: &baremetal_backend::own_light::OwnPass<Self>) -> Result<(), String> {
-        if self.own_refused.get() { Err("refused for the test".into()) } else { Ok(()) }
+    fn check_own(&self, pass: &baremetal_backend::own_light::OwnPass<Self>) -> Result<(), String> {
+        let format = self.own_refused_format.get();
+        let other = format.is_some() && pass.textures.iter().flatten().any(|t| Some(t.format) == format);
+        if self.own_refused.get() || other { Err("refused for the test".into()) } else { Ok(()) }
     }
 }
 

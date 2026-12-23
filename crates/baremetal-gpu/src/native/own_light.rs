@@ -15,6 +15,13 @@
 //! in the title's own order, whatever threads recorded the lists. A pass is an encoder of its own,
 //! ordered behind all before it and before all after it, and what it takes is bound to it directly,
 //! which also makes it resident. Marks where nothing runs do not end the pass around them.
+//!
+//! # When something a pass takes is gone
+//!
+//! The title's work was left out when the frame was recorded, and frames behind it are recorded
+//! already. So a pass that is to run takes what it cannot find from the frame it last had it
+//! ([`Kept`]): old sun maps for a moment instead of a picture without any light. [`CONTROL`] hears of
+//! it at once, and the title has its work back from the next frame it records.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -106,6 +113,17 @@ fn asked(
 /// A mark that has been read: the frame it was in, its number among all, and itself.
 type Seen<B> = (u64, u64, Rc<Mark<B>>);
 
+/// Frames for which what a pass last took may stand in: more than are ever recorded ahead.
+const KEEP: u64 = 8;
+
+/// What a pass read through one input when it was last put together. Not of buffers: the title may
+/// have given their memory back. Not of what a pass writes: that has to be this frame's.
+enum Kept<B: GraphicsBackend> {
+    /// As bound, and the title's texture it shows with its key: it stands in only while the title has it.
+    Texture { bound: Rc<B::Texture>, of: (usize, Rc<B::Texture>) },
+    Words(Vec<u32>),
+}
+
 /// What a host keeps between submissions.
 pub(super) struct State<B: GraphicsBackend> {
     /// Presents so far.
@@ -117,11 +135,13 @@ pub(super) struct State<B: GraphicsBackend> {
     seen: Vec<Option<Seen<B>>>,
     /// Marks read so far.
     read: u64,
+    /// By its passes and their inputs: what was last taken, and in which frame.
+    kept: Vec<Vec<Option<(u64, Kept<B>)>>>,
 }
 
 impl<B: GraphicsBackend> Default for State<B> {
     fn default() -> Self {
-        State { frame: 0, plan: None, counts: Vec::new(), seen: Vec::new(), read: 0 }
+        State { frame: 0, plan: None, counts: Vec::new(), seen: Vec::new(), read: 0, kept: Vec::new() }
     }
 }
 
@@ -134,9 +154,13 @@ impl<B: GraphicsBackend> State<B> {
         }
         let was = self.plan.replace(plan);
         let (counts, mut seen) = (std::mem::take(&mut self.counts), std::mem::take(&mut self.seen));
+        let mut kept = std::mem::take(&mut self.kept);
         for (p, pass) in plan.passes.iter().enumerate() {
             let same = was.is_some_and(|was| was.passes.get(p).is_some_and(|old| old.anchor == pass.anchor));
             self.counts.push(if same { counts[p] } else { 0 });
+            let same = was.is_some_and(|was| was.passes.get(p).is_some_and(|old| old.inputs == pass.inputs));
+            let old = if same { std::mem::take(&mut kept[p]) } else { Vec::new() };
+            self.kept.push(if same { old } else { pass.inputs.iter().map(|_| None).collect() });
         }
         for program in &plan.programs {
             let at = was.and_then(|was| was.find(program.id));
@@ -218,9 +242,9 @@ impl<'c, B: DescriptorBackend> Step<'c, B> {
                 }
             }
         }
-        let passes = |side: Side| {
+        let mut passes = |side: Side| {
             let here = here.iter().copied().filter(|&p| plan.passes[p].anchor.side == side);
-            here.filter_map(|p| make(host, &state, plan, p, mark.run)).collect::<Vec<_>>()
+            here.filter_map(|p| make(host, &mut state, plan, p, mark.run)).collect::<Vec<_>>()
         };
         let mut now = passes(Side::Before);
         let mut after = passes(Side::After);
@@ -240,10 +264,24 @@ impl<'c, B: DescriptorBackend> Step<'c, B> {
 
 /// Pass `p` of `plan` with what it takes, if it is to run now. One that is not (the plan only
 /// watches), or for which something is missing, is told to [`CONTROL`].
-fn make<B: DescriptorBackend>(host: &NativeHost<B>, state: &State<B>, plan: &'static Plan, p: usize, run: bool) -> Option<OwnPass<B>> {
-    let made = put_together(host, state, plan, p, run).and_then(|pass| host.backend.check_own(&pass).map(|()| pass));
+fn make<B: DescriptorBackend>(host: &NativeHost<B>, state: &mut State<B>, plan: &'static Plan, p: usize, run: bool) -> Option<OwnPass<B>> {
+    let checked = |made: Made<B>| host.backend.check_own(&made.pass).map(|()| made);
+    let mut made = put_together(host, state, plan, p, run, Old::No).and_then(checked);
+    if let Err(why) = &made
+        && run
+    {
+        CONTROL.missing(why.clone());
+        // What is not there first; then, for a texture that is another kind of thing now, all that is kept.
+        made = put_together(host, state, plan, p, run, Old::Missing).and_then(checked);
+        if made.is_err() {
+            made = put_together(host, state, plan, p, run, Old::First).and_then(checked);
+        }
+    }
     match made {
-        Ok(pass) => {
+        Ok(Made { pass, new }) => {
+            for (i, new) in new {
+                state.kept[p][i] = Some((state.frame, new));
+            }
             // One that runs is good only once the backend has it.
             if !run {
                 CONTROL.good(p);
@@ -251,10 +289,28 @@ fn make<B: DescriptorBackend>(host: &NativeHost<B>, state: &State<B>, plan: &'st
             run.then_some(pass)
         }
         Err(why) => {
-            CONTROL.missing(why);
+            if !run {
+                CONTROL.missing(why);
+            }
             None
         }
     }
+}
+
+/// Whether what a pass took in an earlier frame may stand in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Old {
+    No,
+    /// For what is not there.
+    Missing,
+    /// Before what is there.
+    First,
+}
+
+/// A pass, and what of this frame's things in it is to be kept, by input.
+struct Made<B: GraphicsBackend> {
+    pass: OwnPass<B>,
+    new: Vec<(usize, Kept<B>)>,
 }
 
 /// `input`'s programs as the file has them.
@@ -269,8 +325,15 @@ fn put_together<B: DescriptorBackend>(
     plan: &'static Plan,
     p: usize,
     run: bool,
-) -> Result<OwnPass<B>, String> {
+    old: Old,
+) -> Result<Made<B>, String> {
     let pass = &plan.passes[p];
+    let new = RefCell::new(Vec::new());
+    let kept = |i: usize| state.kept[p][i].as_ref().filter(|k| k.0 + KEEP >= state.frame).map(|k| &k.1);
+    let kept_texture = |i: usize| match kept(i)? {
+        Kept::Texture { bound, of } if host.own_shown(of.0).is_some_and(|now| Rc::ptr_eq(&now, &of.1)) => Some(bound.clone()),
+        _ => None,
+    };
     let source = |i: usize| {
         let input = &pass.inputs[i];
         let mark = state.source(plan, input).ok_or_else(|| format!("no command of {} before it", names(input)))?;
@@ -279,15 +342,29 @@ fn put_together<B: DescriptorBackend>(
     let nothing = |input: &Input, what: &str| format!("{:?} of {} is no {what}", input.place, names(input));
     let texture = |from: Origin| {
         let Origin::Title(i) = from else { return Ok(None) };
-        let (input, mark) = source(i)?;
-        let written = input.kind != InputKind::Read;
-        let found = match input.place {
-            Place::Table { slot, entry } => host.own_image(&mark.root, (slot, entry), written, run),
-            Place::Color(n) => mark.targets.color.get(n).cloned(),
-            Place::Depth => mark.targets.depth.clone(),
-            Place::Root { .. } => None,
+        if old == Old::First
+            && let Some(kept) = kept_texture(i)
+        {
+            return Ok(Some(kept));
+        }
+        let now = || {
+            let (input, mark) = source(i)?;
+            let written = input.kind != InputKind::Read;
+            let found = match input.place {
+                Place::Table { slot, entry } => host.own_image(&mark.root, (slot, entry), written, run).map(|(bound, key)| {
+                    if !written && let Some(of) = host.own_shown(key) {
+                        new.borrow_mut().push((i, Kept::Texture { bound: bound.clone(), of: (key, of) }));
+                    }
+                    bound
+                }),
+                Place::Color(n) => mark.targets.color.get(n).cloned(),
+                Place::Depth => mark.targets.depth.clone(),
+                Place::Root { .. } => None,
+            };
+            found.ok_or_else(|| nothing(input, "texture"))
         };
-        found.map(Some).ok_or_else(|| nothing(input, "texture"))
+        let instead = |why| if old == Old::No { Err(why) } else { kept_texture(i).ok_or(why) };
+        now().or_else(instead).map(Some)
     };
     let textures = pass.textures.iter().map(|t| texture(t.from)).collect::<Result<_, _>>()?;
     let targets = pass.targets.iter().map(|t| texture(t.from)).collect::<Result<_, _>>()?;
@@ -318,39 +395,47 @@ fn put_together<B: DescriptorBackend>(
     let mut words = pass.words.clone();
     for (i, input) in pass.inputs.iter().enumerate() {
         let InputKind::Words { at, count, offset } = input.kind else { continue };
-        let (_, mark) = source(i)?;
-        if let Place::Root { slot } = input.place
-            && let Some(Some(Root::Constants(set))) = mark.root.get(slot)
-        {
-            let of = set.get(offset / 4..offset / 4 + count).ok_or_else(|| nothing(input, "row of constants that long"))?;
-            words[at..at + count].copy_from_slice(of);
-            continue;
-        }
-        let (from, len) = memory(input, mark, offset).ok_or_else(|| nothing(input, "constant buffer"))?;
-        let mut bytes = vec![0u8; count * 4];
-        if len.is_some_and(|len| len < bytes.len()) || !super::safe_read(from as *const u8, &mut bytes) {
-            return Err(nothing(input, "constant buffer that long"));
-        }
-        for (word, b) in words[at..].iter_mut().zip(bytes.as_chunks::<4>().0) {
-            *word = u32::from_le_bytes(*b);
-        }
+        let now = || {
+            let (_, mark) = source(i)?;
+            if let Place::Root { slot } = input.place
+                && let Some(Some(Root::Constants(set))) = mark.root.get(slot)
+            {
+                let of = set.get(offset / 4..offset / 4 + count).ok_or_else(|| nothing(input, "row of constants that long"))?;
+                return Ok(of.to_vec());
+            }
+            let (from, len) = memory(input, mark, offset).ok_or_else(|| nothing(input, "constant buffer"))?;
+            let mut bytes = vec![0u8; count * 4];
+            if len.is_some_and(|len| len < bytes.len()) || !super::safe_read(from as *const u8, &mut bytes) {
+                return Err(nothing(input, "constant buffer that long"));
+            }
+            Ok(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<u32>>())
+        };
+        let found = match (now(), old, kept(i)) {
+            (Ok(now), ..) => {
+                new.borrow_mut().push((i, Kept::Words(now.clone())));
+                now
+            }
+            (Err(_), Old::Missing | Old::First, Some(Kept::Words(kept))) => kept.clone(),
+            (Err(why), ..) => return Err(why),
+        };
+        words[at..at + count].copy_from_slice(&found);
     }
     if let Some(at) = pass.frame_at {
         words[at] = state.frame as u32;
     }
-    Ok(OwnPass { plan, pass: p, textures, targets, buffers, words })
+    Ok(Made { pass: OwnPass { plan, pass: p, textures, targets, buffers, words }, new: new.into_inner() })
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
     /// The texture a table shows, for a pass of ours; one it writes counts as the GPU's from now on
-    /// when it runs, as after a dispatch of the title's.
-    fn own_image(&self, root: &[Option<Root<B>>], at: (usize, usize), written: bool, run: bool) -> Option<Rc<B::Texture>> {
+    /// when it runs, as after a dispatch of the title's. With the key of the title's texture it shows.
+    fn own_image(&self, root: &[Option<Root<B>>], at: (usize, usize), written: bool, run: bool) -> Option<(Rc<B::Texture>, usize)> {
         // A program that is left out may have written what ours reads, or read what ours writes.
         let found = self.bound_image(root, at, written).or_else(|| self.bound_image(root, at, !written))?;
         if written && run {
             self.note_own_write(found.1);
         }
-        Some(found.0)
+        Some(found)
     }
 
     /// The title presented the frame whose work was submitted: the next one's is counted from the
@@ -364,6 +449,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // What a mark holds (a heap, targets) is not kept longer than it may be used.
             if seen.as_ref().is_some_and(|s| s.0 + 1 < frame) {
                 *seen = None;
+            }
+        }
+        for kept in state.kept.iter_mut().flatten() {
+            if kept.as_ref().is_some_and(|k| k.0 + KEEP < frame) {
+                *kept = None;
             }
         }
         CONTROL.presented(frame)

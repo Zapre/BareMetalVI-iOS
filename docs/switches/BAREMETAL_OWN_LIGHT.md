@@ -26,6 +26,13 @@ listed work left out and ours run. When the passes find nothing for four frames 
 its work back in the next, and ours is tried again at once; when a pass cannot be encoded, after 16 frames, then 32 and so on,
 at most eight times. A plan without passes only leaves work out, at once.
 
+When a pass's place comes but something it takes does not (a room without sun maps), the title has its work back
+from the next frame it records. The frames recorded before that have no light of the title's any more: in those the
+pass reads the texture or the words it last had, for at most 8 frames, and a texture only while the title still has
+it. For a buffer, or what the pass writes, nothing stands in, and such a frame stays without the work. Ours runs again
+after 8 good frames in a row, after the next loss 16, and so on up to 512; 1,024 frames without a loss start that
+over. The log says each time what was missing.
+
 Whatever is wrong with the files is one line in the log ("own light: ..."), and the title draws as without
 them. A `plan.txt` with one bad line is refused as a whole, and the log says which.
 
@@ -89,6 +96,9 @@ of the function, at most 1,024 words; a word nothing is said about is 0.
 - A draw cannot read its own target through a texture; take it as `[[color(0)]]`.
 
 What a function expects and the plan does not give, or gives of another kind, is said in the log.
+
+- What the title does to the picture later still happens. A sky that is added to the lit picture needs 0 there from
+  ours: write 0 where the depth is 0, unless the plan leaves the title's sky out too.
 
 ## Limits
 

@@ -4581,6 +4581,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// The texture the title has at `key` now (`own_light`).
+    pub(super) fn own_shown(&self, key: usize) -> Option<Rc<B::Texture>> {
+        match self.resources.borrow().get(&key)? {
+            Res::Texture(texture) => Some(texture.clone()),
+            _ => None,
+        }
+    }
+
     /// Notes `key` as [`Self::note_written`] does: a pass of ours writes it (`own_light`).
     pub(super) fn note_own_write(&self, key: usize) {
         if let Some(back) = self.written.borrow_mut().as_mut() {

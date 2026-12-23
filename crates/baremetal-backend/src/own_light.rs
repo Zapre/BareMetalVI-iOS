@@ -13,6 +13,12 @@
 //! every pass was found good in a frame is the listed work left out and ours run
 //! ([`Phase::Run`]). When the anchors stay away (a menu, a film) or a pass fails, the title has its
 //! own work back within a few frames.
+//!
+//! An anchor that comes without what its pass takes (a room without sun maps) is another matter: the
+//! title's work of that frame is gone already. The title has it back from the next frame it records,
+//! the host helps itself over those recorded meanwhile with what the pass took last, and ours comes
+//! back only after more and more good frames in a row, so that an input that comes and goes does not
+//! change the picture's light all the time.
 
 use crate::resources::{Format, GraphicsBackend};
 use std::rc::Rc;
@@ -754,6 +760,11 @@ const SAY_AFTER: u32 = 120;
 /// The shortest and the longest wait after a failure, in frames, and how many are allowed.
 const WAIT: (u32, u32) = (16, 2048);
 const FAILURES: u32 = 8;
+/// Good frames in a row before ours runs again after an input was missing: after the first time, and at
+/// most. They double each time.
+const SETTLE: (u32, u32) = (8, 512);
+/// Frames in use without a missing input after which the times before are forgotten.
+const FORGIVEN: u32 = 1024;
 
 /// The part of [`Control`] only the thread that presents changes.
 #[derive(Debug, Default)]
@@ -764,6 +775,20 @@ struct Steps {
     said: bool,
     wait: u32,
     failures: u32,
+    /// Times an input was missing while the title's work was left out.
+    losses: u32,
+    /// Good frames in a row: watching, those before ours may run; in use, those since it does.
+    good: u32,
+}
+
+impl Steps {
+    /// How many good frames in a row ours waits for.
+    fn settle(&self) -> u32 {
+        match self.losses {
+            0 => 1,
+            n => (SETTLE.0 << (n - 1).min(16)).min(SETTLE.1),
+        }
+    }
 }
 
 /// The plan in use, and whether the title's work may be left out. Read by the threads that record,
@@ -775,6 +800,8 @@ pub struct Control {
     /// A bit for each pass that was found good, or ran, since they were last all there.
     good: AtomicU32,
     failed: AtomicBool,
+    /// A pass whose place came did not find what it takes.
+    lost: AtomicBool,
     /// Commands left out so far.
     left: AtomicU64,
     news: AtomicBool,
@@ -804,10 +831,11 @@ impl Control {
             frame: AtomicU64::new(0),
             good: AtomicU32::new(0),
             failed: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             left: AtomicU64::new(0),
             news: AtomicBool::new(false),
             next: Mutex::new(None),
-            steps: Mutex::new(Steps { missed: 0, watched: 0, said: false, wait: 0, failures: 0 }),
+            steps: Mutex::new(Steps { missed: 0, watched: 0, said: false, wait: 0, failures: 0, losses: 0, good: 0 }),
             missing: Mutex::new(String::new()),
         }
     }
@@ -861,9 +889,11 @@ impl Control {
         self.good.fetch_or(1 << pass, Relaxed);
     }
 
-    /// A pass could not be put together or did not pass its check: `why`.
+    /// A pass whose place came could not be put together from this frame's things, or did not pass its
+    /// check: `why`. The title has its work back from the next frame it records.
     pub fn missing(&self, why: String) {
         *held(&self.missing) = why;
+        self.lost.store(true, Release);
     }
 
     /// A pass that was to run did not: `why`. The title has its work back from the next frame on.
@@ -877,6 +907,7 @@ impl Control {
         self.frame.store(frame, Relaxed);
         let good = self.good.load(Relaxed);
         let failed = self.failed.swap(false, Acquire);
+        let lost = self.lost.swap(false, Acquire);
         let mut steps = held(&self.steps);
         if self.news.swap(false, Acquire) {
             let plan = *held(&self.next);
@@ -924,8 +955,7 @@ impl Control {
             Phase::Run if all == 0 => None,
             Phase::Run if failed => {
                 steps.failures += 1;
-                steps.missed = 0;
-                steps.watched = 0;
+                (steps.missed, steps.watched, steps.good) = (0, 0, 0);
                 enter(Phase::Idle);
                 let why = held(&self.missing).clone();
                 if steps.failures > FAILURES {
@@ -934,8 +964,20 @@ impl Control {
                 steps.wait = (WAIT.0 << (steps.failures - 1)).min(WAIT.1);
                 Some(format!("the title has its work back for {} frames: {why}", steps.wait))
             }
+            Phase::Run if lost => {
+                steps.losses = steps.losses.saturating_add(1);
+                (steps.missed, steps.watched, steps.good) = (0, 0, 0);
+                forget();
+                enter(Phase::Watch);
+                let why = held(&self.missing).clone();
+                Some(format!("the title has its work back until {} frames in a row are good: {why}", steps.settle()))
+            }
             Phase::Run if complete => {
                 steps.missed = 0;
+                steps.good = steps.good.saturating_add(1);
+                if steps.good >= FORGIVEN {
+                    steps.losses = 0;
+                }
                 None
             }
             Phase::Run => {
@@ -943,21 +985,27 @@ impl Control {
                 if steps.missed < PATIENCE {
                     return None;
                 }
-                steps.missed = 0;
-                steps.watched = 0;
+                (steps.missed, steps.watched, steps.good) = (0, 0, 0);
                 forget();
                 enter(Phase::Watch);
                 None
             }
-            Phase::Watch if complete => {
+            Phase::Watch if complete && !lost => {
                 steps.missed = 0;
+                steps.good += 1;
+                if steps.good < steps.settle() {
+                    return None;
+                }
+                steps.good = 0;
                 enter(Phase::Run);
                 (!std::mem::replace(&mut steps.said, true))
                     .then(|| format!("plan {}: every pass found what it takes; in use from frame {frame}", plan.serial))
             }
             Phase::Watch => {
                 steps.watched = steps.watched.saturating_add(1);
-                if steps.watched % PATIENCE == 0 {
+                steps.missed += 1;
+                if lost || steps.missed >= PATIENCE {
+                    (steps.missed, steps.good) = (0, 0);
                     forget();
                 }
                 if steps.watched != SAY_AFTER {

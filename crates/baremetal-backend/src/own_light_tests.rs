@@ -167,6 +167,48 @@ fn the_titles_work_goes_only_while_ours_runs() {
     assert_eq!(c.phase(), Phase::Watch, "tried again");
 }
 
+/// The place of a pass comes and what it takes does not (a room without sun maps): the title's work is
+/// left out of no frame recorded after that is known, and ours waits for more good frames each time.
+#[test]
+fn a_lost_input_gives_the_title_its_work_back_at_once() {
+    let c = control(TWO);
+    let mut frame = 0;
+    let mut step = |good: bool| {
+        let phase = c.phase();
+        c.good(0);
+        if good {
+            c.good(1);
+        } else {
+            c.missing("no sun maps".into());
+        }
+        frame += 1;
+        (phase, c.presented(frame))
+    };
+    step(true);
+    step(true);
+    assert_eq!(step(true).0, Phase::Run);
+    let (phase, said) = step(false);
+    assert_eq!(phase, Phase::Run, "this one was recorded without the title's light");
+    assert_eq!(said.unwrap(), "the title has its work back until 8 frames in a row are good: no sun maps");
+    // It comes and goes: three frames there, six not.
+    let ours = (0..180).filter(|n| step(n % 9 < 3).0 == Phase::Run).count();
+    assert_eq!(ours, 0, "never long enough to take the light over again");
+    // Longer stretches, but never quiet: fewer and fewer changes.
+    let lost = (0..6000).filter(|n| step(n % 60 < 50) == (Phase::Run, None) && n % 60 >= 50).count();
+    assert_eq!(lost, 0);
+    let mut changes = 0;
+    for n in 0..6000 {
+        changes += usize::from(step(n % 60 < 50).1.is_some());
+    }
+    assert_eq!(changes, 0, "given up while it goes on like that");
+    // Quiet again: ours comes back.
+    let wait = (0..2000).take_while(|_| step(true).0 != Phase::Run).count();
+    assert!((8..=512).contains(&wait), "{wait}");
+    // And a long time without a loss makes the next one the first.
+    (0..1100).for_each(|_| assert_eq!(step(true).1, None));
+    assert!(step(false).1.unwrap().contains("until 8 frames"));
+}
+
 #[test]
 fn a_pass_that_keeps_failing_is_given_up_until_the_file_changes() {
     let c = control(TWO);

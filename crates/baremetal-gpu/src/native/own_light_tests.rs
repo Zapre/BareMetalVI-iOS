@@ -125,15 +125,15 @@ fn a_pass_takes_the_place_of_the_titles_once_it_was_found_good() {
     assert_eq!(f.left, 1);
     assert_eq!(f.host.backend.own.borrow()[0], ("light".into(), vec![], vec![Some(Format::Rg11b10Float)]));
 
-    // Its target is gone (a menu): four frames, then the title has its work back.
-    for _ in 0..4 {
-        f.list.set_render_targets(&[], None);
-        f.mark(LIGHT, false);
-        assert_eq!(f.submit(), []);
-        f.present();
-    }
+    // Its target is gone, for which nothing stands in: the title has its work back in the next frame.
+    f.list.set_render_targets(&[], None);
+    f.mark(LIGHT, false);
+    assert_eq!(f.submit(), []);
+    f.present();
     assert_eq!(CONTROL.phase(), Phase::Watch);
-    assert_eq!(frame(&mut f), [("render", 3)]);
+    for _ in 0..8 {
+        assert_eq!(frame(&mut f), [("render", 3)]);
+    }
     assert_eq!(frame(&mut f).len(), 3, "and ours comes again");
     f.host.backend.own_refused.set(true);
     assert_eq!(frame(&mut f), [("render", 2)], "a pass the backend cannot run is not given to it");
@@ -248,6 +248,87 @@ number 0 0.5\nwords 1 2 0011223344556677 r2+4\nwords 3 1 8899aabbccddeeff r4+8\n
     assert_eq!(formats, expected, "one of ours is the backend's to make");
     crate::descriptor::forget(read.0);
     crate::descriptor::forget(written.0);
+}
+
+/// The sun maps are gone while frames without the title's light are recorded already: ours goes on with
+/// the last ones, as long as the title has that texture, and is a picture without light in none of them.
+#[test]
+fn what_a_pass_had_last_stands_in_until_the_title_has_its_work_back() {
+    let mut f = Frame::new(
+        "source s\nleave 0011223344556677\npass light\nkernel k\nbefore 0011223344556677
+texture 0 write 0011223344556677 o0\ntexture 1 read 8899aabbccddeeff r0.0\nwords 0 1 8899aabbccddeeff r1",
+    );
+    let mut slots = [[0u32; 8]; 2];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = f.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let [maps, other] = [Format::Rgba8Unorm, Format::R8Unorm].map(|format| {
+        let t = f.host.texture(&TextureDesc::d2(format, 64, 32)).unwrap();
+        let key = Rc::as_ptr(&t) as usize;
+        f.host.register_texture(key, &t);
+        (key, t)
+    });
+    for (n, (key, dxgi)) in [(maps.0, 28), (other.0, 61)].into_iter().enumerate() {
+        let srv = [dxgi, 4, 5768, 0, 1, 0, 0, 0, 0, 0];
+        crate::descriptor::create_srv(std::ptr::null_mut(), key as _, &srv, start + n as u64 * 32);
+    }
+    let lit = target(Format::Rg11b10Float);
+    // What a frame shows the pass: the sun maps, another texture in their place, or nothing.
+    let record = |f: &mut Frame, entry: Option<usize>| {
+        f.list.set_render_targets(std::slice::from_ref(&lit), None);
+        if let Some(entry) = entry {
+            f.list.set_compute_root_table(0, &heap, entry);
+            f.list.set_compute_root_constants(1, &[7]);
+            f.dispatch(PUT);
+        }
+        f.dispatch(LIGHT);
+        std::mem::take(&mut f.list)
+    };
+    let run = |f: &mut Frame, list| {
+        f.list = list;
+        let ours = f.submit().iter().any(|p| p.0 == "own");
+        f.present();
+        ours
+    };
+    let until_ours = |f: &mut Frame| {
+        let frames = (0..600).take_while(|_| {
+            let list = record(f, Some(0));
+            !run(f, list)
+        });
+        frames.count()
+    };
+    assert_eq!(until_ours(&mut f), 1);
+    // Four frames were recorded before the first of them is submitted; the maps were gone from one on.
+    let ahead: Vec<_> = (0..4).map(|_| record(&mut f, None)).collect();
+    f.host.backend.own.borrow_mut().clear();
+    for list in ahead {
+        assert!(run(&mut f, list), "no light at all");
+    }
+    let seen = f.host.backend.own.borrow().clone();
+    assert!(seen.iter().all(|o| o.1 == [7] && o.2[1] == Some(Format::Rgba8Unorm)), "{seen:?}");
+    assert_eq!(CONTROL.phase(), Phase::Watch);
+    let (left, list) = (f.left, record(&mut f, None));
+    assert_eq!(f.left, left, "the title's light is in what is recorded next");
+    assert!(!run(&mut f, list));
+
+    // Something the function cannot take is bound in their place.
+    f.host.backend.own_refused_format.set(Some(Format::R8Unorm));
+    assert_eq!(until_ours(&mut f), 8);
+    let list = record(&mut f, Some(1));
+    assert!(run(&mut f, list), "no light at all");
+    assert_eq!(CONTROL.phase(), Phase::Watch);
+
+    // Not for ever, and not a texture the title has given back.
+    assert_eq!(until_ours(&mut f), 16);
+    let ahead: Vec<_> = (0..12).map(|_| record(&mut f, None)).collect();
+    let ours: Vec<_> = ahead.into_iter().map(|list| run(&mut f, list)).collect();
+    assert_eq!(ours.iter().filter(|&&ours| ours).count(), 9, "{ours:?}");
+    assert_eq!(until_ours(&mut f), 32);
+    let [first, second, third] = [(); 3].map(|()| record(&mut f, None));
+    assert!(run(&mut f, first) && run(&mut f, second));
+    f.host.register_texture(maps.0, &other.1);
+    assert!(!run(&mut f, third), "another texture lives at its key");
+    crate::descriptor::forget(maps.0);
+    crate::descriptor::forget(other.0);
 }
 
 /// Other numbers in the file count from the next frame, without one of the title's own between.
