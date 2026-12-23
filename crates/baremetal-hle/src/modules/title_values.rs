@@ -461,6 +461,9 @@ pub(crate) fn start(data_root: &Path) {
         }
         return;
     };
+    if let Some(growth) = &growth {
+        tracing::info!("streamed memory: {}", growth.begins());
+    }
     let spawned = std::thread::Builder::new()
         .name("title values".into())
         .spawn(move || {

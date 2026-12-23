@@ -151,6 +151,16 @@ impl Growth {
         Growth { most, ..Growth::default() }
     }
 
+    /// The line of the start: that the budget is to grow. Its raises are the next one, and there may be none.
+    pub(crate) fn begins(&self) -> String {
+        format!(
+            "the pool's budget is to grow by need, {} MiB at a time to {} MiB at most (BAREMETAL_STREAM_GROW); first after {} s in the world",
+            STEP / MIB,
+            self.most / MIB,
+            SETTLED.as_secs()
+        )
+    }
+
     /// The budget asked for, in bytes; 0 while none is.
     pub(crate) fn wish(&self) -> u64 {
         self.wish

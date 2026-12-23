@@ -636,3 +636,13 @@ fn the_switch_is_a_number_of_mib_or_off() {
         assert!(parse(Some(bad)).is_err_and(|why| why.contains(bad)), "{bad}");
     }
 }
+
+/// A start says that the budget is to grow and how far: a run without a raise is not one without the switch. The
+/// line is not one of a raise, which the tools count by "pool raised from".
+#[test]
+fn a_start_says_how_far_the_budget_is_to_grow() {
+    let most = parse(Some("2560")).unwrap().unwrap();
+    let line = Growth::new(most).begins();
+    assert!(line.contains("2560 MiB at most (BAREMETAL_STREAM_GROW)"), "{line}");
+    assert!(!line.contains(" from "), "{line}");
+}
