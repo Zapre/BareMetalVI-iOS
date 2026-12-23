@@ -402,7 +402,7 @@ super::switches! {
         "MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none";
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
-    BUDGET_RECOUNT: Int = "256", Gpu, KillSwitch, Value,
+    BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
         "Submissions between counts of the copies the budget cannot give up; 64 at once when copies moved 32 MiB; 64: before";
     TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,
         "% over the texture budget past which shown textures idle 16 submissions shrink at once (expires 14 days after merge)";
