@@ -517,6 +517,8 @@ pub struct Buffer {
     pub(crate) gpu: std::cell::Cell<u64>,
     /// The residency set it is in (so that dropping it leaves the set).
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Over title memory: what `BAREMETAL_WIRE_READY` keeps of its pages.
+    title: Option<std::sync::Arc<crate::wire_ready::Range>>,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
     pub(crate) views: std::cell::RefCell<baremetal_core::recent::Recent<
@@ -541,9 +543,14 @@ impl Drop for Buffer {
             }
         }
         self.views.get_mut().clear();
+        if let Some(title) = &self.title {
+            title.dropped();
+        }
         if let Some(set) = self.resident.get_mut().take() {
+            crate::wire_ready::left(self.title.as_ref());
             let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
             set.removeAllocation(ProtocolObject::from_ref(&*self.buf));
+            crate::wire_ready::set_commit();
             residency_timed("pool_commit", Some(&set), || set.commit());
         }
     }
@@ -557,9 +564,23 @@ impl Buffer {
     /// The allocation heap entries over this buffer name, raw or through a typed view of it (the
     /// key of a heap's ownership, `gfx::Heap`).
     pub fn allocation(&self) -> usize {
-        let allocation: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*self.buf);
-        (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize
+        allocation_of(&self.buf)
     }
+}
+
+fn allocation_of(buf: &ProtocolObject<dyn MTLBuffer>) -> usize {
+    let allocation: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(buf);
+    (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize
+}
+
+/// [`Buffer::title`] of a no-copy buffer over `[at, at + len)`, whose deallocator sets `gone`.
+fn title_range(
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    at: *const u8,
+    len: usize,
+    gone: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<std::sync::Arc<crate::wire_ready::Range>> {
+    crate::wire_ready::made(allocation_of(buf), at as usize, len, gone.cloned())
 }
 
 /// `MTLResidencySet` exists (macOS 15 and later).
@@ -1513,6 +1534,7 @@ impl ComputeBackend for Metal {
         .ok_or_else(|| refused_wrap(&self.dev, ptr, len))?;
         let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
+            title: title_range(&buf, ptr, len, None),
             buf,
             base: ptr,
             pool: true,
@@ -1574,6 +1596,7 @@ impl ComputeBackend for Metal {
         let compute_pool_range = if pool { self.compute_pool_ranges.track(&buf, ptr, len) } else { None };
         Ok((
             Buffer {
+                title: title_range(&buf, ptr, len, Some(&gone)),
                 buf,
                 base: ptr,
                 pool,
@@ -1610,6 +1633,7 @@ impl ComputeBackend for Metal {
         }
         .ok_or_else(|| refused_wrap(&self.dev, ptr, len))?;
         Ok(Buffer {
+            title: title_range(&buf, ptr, len, Some(&released)),
             buf,
             base: ptr,
             // Short-lived host buffers stay encoder-named instead of joining the queue pool set,
@@ -1648,6 +1672,7 @@ impl ComputeBackend for Metal {
         };
         Ok((
             Buffer {
+                title: title_range(&buf, ptr, len, None),
                 buf,
                 base: ptr,
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
@@ -1676,6 +1701,7 @@ impl ComputeBackend for Metal {
         }
         .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
         Ok(Buffer {
+            title: title_range(&buf, ptr, len, None),
             buf,
             base: ptr,
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
@@ -1695,6 +1721,7 @@ impl ComputeBackend for Metal {
             .ok_or("no host buffer")?;
         let base = buf.contents().as_ptr().cast::<u8>();
         let buffer = Buffer {
+            title: None,
             buf,
             base,
             pool: false,
@@ -1715,6 +1742,9 @@ impl ComputeBackend for Metal {
     }
 
     fn make_resident(&self, queue: &Queue, buffers: &[&Buffer]) -> Result<(), String> {
+        // Before the set's commit below, or the command buffers that name them, has one wired.
+        let unwired = buffers.iter().filter(|b| !b.is_resident());
+        crate::wire_ready::submission(unwired.filter_map(|b| Some((b.pool && self.pool_sets, b.title.as_ref()?))));
         if !self.pool_sets {
             return Ok(());
         }
@@ -1756,6 +1786,7 @@ impl ComputeBackend for Metal {
                     let b = unsafe { &*(key as *const Buffer) };
                     set.removeAllocation(ProtocolObject::from_ref(&*b.buf));
                     b.resident.borrow_mut().take();
+                    crate::wire_ready::left(b.title.as_ref());
                     m.gone(key);
                     left += 1;
                     bytes += b.buf.length() as u64;
@@ -1776,6 +1807,9 @@ impl ComputeBackend for Metal {
             }
             set.addAllocation(ProtocolObject::from_ref(&*b.buf));
             *b.resident.borrow_mut() = Some(set.clone());
+            if let Some(title) = &b.title {
+                title.joined();
+            }
             self.count(|c| c.added += 1);
             joined = true;
         }

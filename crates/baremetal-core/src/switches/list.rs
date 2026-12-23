@@ -864,6 +864,8 @@ super::switches! {
         "Times residency-set calls and commits; logs calls over 50 ms and a summary once a second";
     TRACE_VALUE_WRITES: Enum = "unset", Metal, Diagnostic, Value,
         "1: logs value writes into the range the system layer watches, and fence signals paid on the CPU; all: every write";
+    WIRE_READY: Bool = "on on iOS, else off", Metal, Experimental, Value,
+        "0: title pages not in memory are left for the driver to read in as it wires a buffer (a start froze the phone so)";
 
     // Shader
     DEBUG_MISSING: Bool = "off", Shader, Diagnostic, Set,

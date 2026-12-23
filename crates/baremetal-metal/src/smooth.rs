@@ -553,6 +553,7 @@ impl Hub {
             });
             // SAFETY: Metal keeps the block until it has run.
             unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
+            crate::wire_ready::present();
             cb.commit();
             Ok(())
         })

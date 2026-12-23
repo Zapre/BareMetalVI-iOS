@@ -288,6 +288,10 @@ pub struct Heap {
     /// When a commit last changed the set ([`Heap::publish_set`]): a commit of entry changes waits
     /// [`COMMIT_GAP`] after it (`Metal::commit_heap`).
     published_at: Cell<Option<std::time::Instant>>,
+    /// When a submission last used the heap, and when what its passes name is next gone through
+    /// (`crate::wire_ready`'s time).
+    used: Cell<u64>,
+    named_next: Cell<u64>,
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
@@ -457,8 +461,16 @@ impl Heap {
                 set.addAllocation(ProtocolObject::from_ref(&**self.buf()));
                 adds += 1;
             }
-            let add = |allocation: &Res| set.addAllocation(ProtocolObject::from_ref(&**allocation));
-            let remove = |allocation: &Res| set.removeAllocation(ProtocolObject::from_ref(&**allocation));
+            let (added, removed) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+            let key = |allocation: &Res| Retained::as_ptr(allocation).cast::<()>() as usize;
+            let add = |allocation: &Res| {
+                added.borrow_mut().push(key(allocation));
+                set.addAllocation(ProtocolObject::from_ref(&**allocation));
+            };
+            let remove = |allocation: &Res| {
+                removed.borrow_mut().push(key(allocation));
+                set.removeAllocation(ProtocolObject::from_ref(&**allocation));
+            };
             let mut waits = false;
             let mut measured = None;
             let retire_only = gone_run && dense.is_some() && self.set_commits.get() != 0;
@@ -511,6 +523,7 @@ impl Heap {
             frame_time::count(Metric::SetAdds, adds);
             frame_time::count(Metric::SetRemoves, removes);
             if adds != 0 || removes != 0 {
+                crate::wire_ready::heap_commit(&self.used, &added.borrow(), &removed.borrow());
                 self.publish_set(set, gone_run, adds, removes, measured);
                 // A stream of retirements must not continually postpone the next
                 // ordinary admission. Preserve the previous bind's pacing clock.
@@ -683,7 +696,8 @@ impl Heap {
         // buffer descriptors name their writable parent buffer. Avoid walking
         // every slot (840,000 at world) just because a commit left an entry out.
         if let Some(dense) = self.dense.as_ref().filter(|_| self.set.is_some()) {
-            if self.slices_dirty.replace(false) {
+            let changed = self.slices_dirty.replace(false);
+            if changed {
                 let mut slices = self.alloc_slices.borrow_mut();
                 let (ro, rw) = &mut *slices;
                 ro.clear();
@@ -694,9 +708,11 @@ impl Heap {
                 });
             }
             let slices = self.alloc_slices.borrow();
+            self.ready_to_name(changed, &slices);
             return f(&slices.0, &slices.1);
         }
-        if self.slices_dirty.replace(false) {
+        let changed = self.slices_dirty.replace(false);
+        if changed {
             // An allocation is writable when any entry naming it is.
             let read_only = self.read_only.borrow();
             let mut writable = FastSet::default();
@@ -720,7 +736,13 @@ impl Heap {
             });
         }
         let slices = self.alloc_slices.borrow();
+        self.ready_to_name(changed, &slices);
         f(&slices.0, &slices.1)
+    }
+
+    fn ready_to_name(&self, changed: bool, (ro, rw): &(Vec<RawRes>, Vec<RawRes>)) {
+        let key = |r: &RawRes| r.as_ptr().cast::<()>() as usize;
+        crate::wire_ready::entries(&self.named_next, changed, || ro.iter().chain(rw).map(key));
     }
 }
 
@@ -1772,6 +1794,8 @@ impl Metal {
             outside: Cell::new((0, 0)),
             step_wait: Cell::new(None),
             published_at: Cell::new(None),
+            used: Cell::new(0),
+            named_next: Cell::new(0),
             kept: Rc::downgrade(&self.kept_until_done),
         };
         heap.commit_set(self);
@@ -2286,6 +2310,7 @@ fn emit_scoped_ranges(
             false
         }
     });
+    crate::wire_ready::some_entries(items.iter().map(|x| x.0));
     let distinct = items.len() as u64;
     if let Some((raw, w, st)) = extra_first {
         items.push((raw.as_ptr() as usize, raw, w, st));
@@ -3533,6 +3558,7 @@ impl GraphicsBackend for Metal {
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        crate::wire_ready::commit(false);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
@@ -3837,6 +3863,7 @@ impl Metal {
         };
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        crate::wire_ready::commit(true);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
