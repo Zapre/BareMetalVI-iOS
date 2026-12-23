@@ -9,6 +9,8 @@ use baremetal_backend::guest_descriptor::GuestEntry;
 mod policy_slot_tests;
 #[path = "mirror_keep_tests.rs"]
 mod mirror_keep_tests;
+#[path = "long_study.rs"]
+mod long_study;
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
