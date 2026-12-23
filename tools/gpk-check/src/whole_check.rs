@@ -30,7 +30,7 @@ mod said;
 use modules::gpk::{self, Error, Pack};
 
 /// Part of every journal's key: raise it when a check changes.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Windows of plain reads: not a power of two, and one byte shared with the next, so that every entry
 /// border lies inside a window.
 const WINDOW: u64 = (1 << 20) - 15;
@@ -42,12 +42,24 @@ const KINDS: usize = 6;
 const TALLY: usize = 4 + 2 * KINDS;
 /// The reductions a set may be allowed to have.
 const REDUCTIONS: [(&str, &str); KINDS] = [
-    ("texture-top", "a dropped top texture level, rebuilt from the next one"),
+    (
+        "texture-top",
+        "a dropped top texture level, rebuilt from the next one",
+    ),
     ("texture-blocks", "texture data packed again with loss"),
-    ("bvh-zero", "ray tracing data the host builds itself, stored as zeros"),
+    (
+        "bvh-zero",
+        "ray tracing data the host builds itself, stored as zeros",
+    ),
     ("sound", "sound files encoded again, smaller"),
-    ("film", "films encoded again: the reader gives a head, a locator and zeros"),
-    ("texture-unseen", "texture levels the app never shows, answered empty"),
+    (
+        "film",
+        "films encoded again: the reader gives a head, a locator and zeros",
+    ),
+    (
+        "texture-unseen",
+        "texture levels the app never shows, answered empty",
+    ),
 ];
 
 type Deflate = Box<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
@@ -88,7 +100,10 @@ impl Tally {
     }
 
     fn text(&self) -> String {
-        let mut s = format!("{} {} {} {}", self.same, self.same_bytes, self.missing, self.missing_bytes);
+        let mut s = format!(
+            "{} {} {} {}",
+            self.same, self.same_bytes, self.missing, self.missing_bytes
+        );
         for k in 0..KINDS {
             let _ = write!(s, " {} {}", self.reduced[k], self.reduced_bytes[k]);
         }
@@ -97,7 +112,13 @@ impl Tally {
 
     fn parse(w: &[&str]) -> Option<Tally> {
         let n: Vec<u64> = w.iter().map(|x| x.parse().ok()).collect::<Option<_>>()?;
-        let mut t = Tally { same: *n.first()?, same_bytes: *n.get(1)?, missing: *n.get(2)?, missing_bytes: *n.get(3)?, ..Tally::default() };
+        let mut t = Tally {
+            same: *n.first()?,
+            same_bytes: *n.get(1)?,
+            missing: *n.get(2)?,
+            missing_bytes: *n.get(3)?,
+            ..Tally::default()
+        };
         for k in 0..KINDS {
             t.reduced[k] = *n.get(4 + 2 * k)?;
             t.reduced_bytes[k] = *n.get(5 + 2 * k)?;
@@ -116,7 +137,8 @@ struct Options {
     game: PathBuf,
     index: PathBuf,
     state: PathBuf,
-    sound: Vec<PathBuf>,
+    /// By archive.
+    sound: BTreeMap<String, PathBuf>,
     unseen: Option<PathBuf>,
     only: Vec<String>,
     allow: BTreeSet<String>,
@@ -127,20 +149,39 @@ struct Options {
 
 fn options() -> Result<Options, String> {
     let mut o = Options {
-        packs: vec![], layers: None, game: PathBuf::new(), index: PathBuf::new(), state: PathBuf::new(), sound: vec![],
-        unseen: None, only: vec![], allow: BTreeSet::new(), threads: 2, seconds: u64::MAX, deflate: None,
+        packs: vec![],
+        layers: None,
+        game: PathBuf::new(),
+        index: PathBuf::new(),
+        state: PathBuf::new(),
+        sound: BTreeMap::new(),
+        unseen: None,
+        only: vec![],
+        allow: BTreeSet::new(),
+        threads: 2,
+        seconds: u64::MAX,
+        deflate: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
-        let number = || value.parse::<u64>().map_err(|_| format!("{name}: not a number: {value}"));
+        let number = || {
+            value
+                .parse::<u64>()
+                .map_err(|_| format!("{name}: not a number: {value}"))
+        };
         match name.as_str() {
             "--packs" => o.packs.push(value.into()),
             "--layers" => o.layers = Some(value.into()),
             "--game" => o.game = value.into(),
             "--index" => o.index = value.into(),
             "--state" => o.state = value.into(),
-            "--sound" => o.sound.push(value.into()),
+            "--sound" => {
+                let (archive, dir) = value
+                    .split_once('=')
+                    .ok_or("--sound needs <archive>=<folder>")?;
+                o.sound.insert(archive.to_owned(), dir.into());
+            }
             "--unseen" => o.unseen = Some(value.into()),
             "--only" => o.only.push(value),
             "--deflate" => o.deflate = Some(value.into()),
@@ -149,7 +190,10 @@ fn options() -> Result<Options, String> {
             "--allow" => {
                 for word in value.split(',').filter(|w| !w.is_empty()) {
                     if !REDUCTIONS.iter().any(|r| r.0 == word) {
-                        return Err(format!("no reduction is called {word}; there are {:?}", REDUCTIONS.map(|r| r.0)));
+                        return Err(format!(
+                            "no reduction is called {word}; there are {:?}",
+                            REDUCTIONS.map(|r| r.0)
+                        ));
                     }
                     o.allow.insert(word.to_owned());
                 }
@@ -157,7 +201,11 @@ fn options() -> Result<Options, String> {
             _ => return Err(format!("unknown option {name}")),
         }
     }
-    for (what, path) in [("--game", &o.game), ("--index", &o.index), ("--state", &o.state)] {
+    for (what, path) in [
+        ("--game", &o.game),
+        ("--index", &o.index),
+        ("--state", &o.state),
+    ] {
         if path.as_os_str().is_empty() {
             return Err(format!("{what} is needed"));
         }
@@ -178,7 +226,11 @@ fn archives(dir: &Path) -> Result<Vec<(String, u64)>, String> {
             if meta.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|x| x == "rpf" || x == "ttpf") {
-                let name = path.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+                let name = path
+                    .strip_prefix(dir)
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 found.push((name, meta.len()));
             }
         }
@@ -196,8 +248,15 @@ fn with(path: &Path, end: &str) -> PathBuf {
 
 /// The pack size a marker names, read as the app's `marker_pack_size` reads it.
 fn marker_size(text: &str) -> Option<u64> {
-    let rest = text[text.find("\"pack\"")? + 6..].trim_start().strip_prefix(':')?.trim_start();
-    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+    let rest = text[text.find("\"pack\"")? + 6..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    rest[..rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len())]
+        .parse()
+        .ok()
 }
 
 /// The pack of `archive` in the set, by the app's rules: a pack without its marker is not there, and
@@ -208,10 +267,13 @@ fn find_pack(o: &Options, archive: &str) -> Result<PathBuf, String> {
         if !pack.exists() {
             continue;
         }
-        let done = std::fs::read(with(&pack, ".done")).map_err(|_| "the pack has no .done marker: the app does not use it")?;
+        let done = std::fs::read(with(&pack, ".done"))
+            .map_err(|_| "the pack has no .done marker: the app does not use it")?;
         let len = std::fs::metadata(&pack).map_err(|e| e.to_string())?.len();
         return match std::str::from_utf8(&done).ok().and_then(marker_size) {
-            Some(n) if n != len => Err(format!("the pack is {len} bytes and its marker says {n}: the app refuses it")),
+            Some(n) if n != len => Err(format!(
+                "the pack is {len} bytes and its marker says {n}: the app refuses it"
+            )),
             _ => Ok(pack),
         };
     }
@@ -239,13 +301,25 @@ fn records(file: &mut File, size: u64) -> Result<Vec<Stream>, String> {
     let mut out = Vec::new();
     for w in rows.windows(2) {
         let (at, v) = w[0];
-        let packed = w[1].0.checked_sub(at + (v >> 52)).ok_or("the original's record table does not ascend")?;
+        let packed = w[1]
+            .0
+            .checked_sub(at + (v >> 52))
+            .ok_or("the original's record table does not ascend")?;
         let codec = (v >> 26) as u8 & 15;
         if codec != 0 && packed != 0 {
             // whole 4 KB pages: exact for BCPack, an upper bound for zlib
             let pages = ((w[1].1 >> 30) & 0x3F_FFFF).saturating_sub((v >> 30) & 0x3F_FFFF);
-            let decoded = if codec == 8 { 0 } else { u32::try_from(pages * 4096).map_err(|_| "a record is too large")? };
-            out.push(Stream { at, packed: packed as u32, decoded, codec });
+            let decoded = if codec == 8 {
+                0
+            } else {
+                u32::try_from(pages * 4096).map_err(|_| "a record is too large")?
+            };
+            out.push(Stream {
+                at,
+                packed: packed as u32,
+                decoded,
+                codec,
+            });
         }
     }
     Ok(out)
@@ -254,14 +328,17 @@ fn records(file: &mut File, size: u64) -> Result<Vec<Stream>, String> {
 /// The original's bytes at `at`; a range outside the file is an error, never a short read.
 fn original(file: &mut File, at: u64, n: usize) -> Result<Vec<u8>, String> {
     let mut data = vec![0; n];
-    file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut data)).map_err(|e| format!("the original at {at}: {e}"))?;
+    file.seek(SeekFrom::Start(at))
+        .and_then(|_| file.read_exact(&mut data))
+        .map_err(|e| format!("the original at {at}: {e}"))?;
     Ok(data)
 }
 
 /// The decoder the app's requests go through (`dstorage.rs`, `inflate`).
 fn inflate(source: &[u8], room: usize) -> Result<Vec<u8>, String> {
     let mut out = vec![0; room];
-    let (done, status) = zlib_rs::decompress_slice(&mut out, source, zlib_rs::InflateConfig::default());
+    let (done, status) =
+        zlib_rs::decompress_slice(&mut out, source, zlib_rs::InflateConfig::default());
     if status != zlib_rs::ReturnCode::Ok {
         return Err(format!("zlib: {status:?}"));
     }
@@ -305,7 +382,8 @@ struct Archive<'a> {
     /// Borders of the index and of the pack under test: where a failed window is cut.
     borders: Vec<u64>,
     groups: Vec<(u64, u64)>,
-    sound: &'a HashMap<u64, PathBuf>,
+    /// The encoder's files by original offset, when the caller has them.
+    sound: Option<HashMap<u64, PathBuf>>,
     /// Streams that serve only texture levels the app never shows.
     unseen: BTreeSet<u64>,
 }
@@ -359,7 +437,12 @@ impl Archive<'_> {
             } else {
                 match miniz_oxide::inflate::decompress_to_vec_zlib(packed) {
                     Ok(d) => decoded.insert(d).len(),
-                    Err(e) => return Verdict::Missing(format!("the-original-does-not-inflate {:?}", e.status)),
+                    Err(e) => {
+                        return Verdict::Missing(format!(
+                            "the-original-does-not-inflate {:?}",
+                            e.status
+                        ));
+                    }
                 }
             }
         } else {
@@ -371,7 +454,9 @@ impl Archive<'_> {
                 if zlib {
                     let want = match decoded.map_or_else(|| inflate(packed, room), Ok) {
                         Ok(w) => w,
-                        Err(e) => return Verdict::Missing(format!("the-original-does-not-inflate {e}")),
+                        Err(e) => {
+                            return Verdict::Missing(format!("the-original-does-not-inflate {e}"));
+                        }
                     };
                     if have[..] == want[..] {
                         return Verdict::Same;
@@ -410,13 +495,17 @@ impl Archive<'_> {
             Ok(true) => Verdict::Missing("differs".into()),
             Ok(false) => match row {
                 Some(e) if e.codec == gpk::MOVIE => Verdict::Reduced(4),
-                Some(e) if e.codec == gpk::CHUNKED && e.flags & gpk::REPLACED != 0 => self.sound(&e, at, &have),
+                Some(e) if e.codec == gpk::CHUNKED && e.flags & gpk::REPLACED != 0 => {
+                    self.sound(&e, at, &have)
+                }
                 _ => Verdict::Missing("differs".into()),
             },
-            Err(e @ Error::NoOriginal { .. }) => match row.as_ref().and_then(|e| self.stream_reduction(e)) {
-                Some(k) => Verdict::Reduced(k),
-                None => Verdict::Missing(reason(&e).into()),
-            },
+            Err(e @ Error::NoOriginal { .. }) => {
+                match row.as_ref().and_then(|e| self.stream_reduction(e)) {
+                    Some(k) => Verdict::Reduced(k),
+                    None => Verdict::Missing(reason(&e).into()),
+                }
+            }
             Err(e) => Verdict::Missing(reason(&e).into()),
         }
     }
@@ -424,20 +513,32 @@ impl Archive<'_> {
     /// A replaced sound file: its image, then zeros. With `--sound` the image must be the encoder's file.
     fn sound(&self, e: &gpk::Entry, at: u64, have: &[u8]) -> Verdict {
         let a = (at - e.orig) as usize;
-        let image = match self.sound.get(&e.orig) {
-            Some(path) => match std::fs::read(path) {
+        let image = match self.sound.as_ref().map(|s| s.get(&e.orig)) {
+            Some(Some(path)) => match std::fs::read(path) {
                 Ok(b) => b,
                 Err(_) => return Verdict::Missing("sound-file-unreadable".into()),
             },
-            None if self.sound.is_empty() => {
+            None => {
                 let mut head = [0; 4];
                 let ok = self.pack.read_plain(e.orig, &mut head).is_ok() && &head == b"ADAT";
-                return if ok { Verdict::Reduced(3) } else { Verdict::Missing("replaced-and-not-a-sound-file".into()) };
+                return if ok {
+                    Verdict::Reduced(3)
+                } else {
+                    Verdict::Missing("replaced-and-not-a-sound-file".into())
+                };
             }
-            None => return Verdict::Missing("replaced-without-an-encoded-file".into()),
+            Some(None) => return Verdict::Missing("replaced-without-an-encoded-file".into()),
         };
-        let ok = image.len() == e.dsz as usize && have.iter().enumerate().all(|(i, &b)| b == image.get(a + i).copied().unwrap_or(0));
-        if ok { Verdict::Reduced(3) } else { Verdict::Missing("not-the-encoded-sound-file".into()) }
+        let ok = image.len() == e.dsz as usize
+            && have
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == image.get(a + i).copied().unwrap_or(0));
+        if ok {
+            Verdict::Reduced(3)
+        } else {
+            Verdict::Missing("not-the-encoded-sound-file".into())
+        }
     }
 
     /// The pack's row that holds `at`.
@@ -454,7 +555,11 @@ impl Archive<'_> {
         lo
     }
 
-    fn group(&self, file: &mut File, (lo, hi): (u64, u64)) -> Result<(Tallies, Vec<String>), String> {
+    fn group(
+        &self,
+        file: &mut File,
+        (lo, hi): (u64, u64),
+    ) -> Result<(Tallies, Vec<String>), String> {
         let (mut t, mut list) = (Tallies::default(), vec![]);
         // windows reach into the next group, so that the border between two groups is crossed too
         let end = (hi + WINDOW).min(self.size);
@@ -471,7 +576,14 @@ impl Archive<'_> {
                 &own
             };
             let k = usize::from(s.codec != 8);
-            note(&mut t[k], &mut list, k, s.at, u64::from(s.packed), self.request(s, packed));
+            note(
+                &mut t[k],
+                &mut list,
+                k,
+                s.at,
+                u64::from(s.packed),
+                self.request(s, packed),
+            );
         }
         let (mut at, mut have, mut bad) = (lo, vec![0; WINDOW as usize], Vec::<(u64, u64)>::new());
         while at < hi {
@@ -505,7 +617,14 @@ impl Archive<'_> {
                 if answered[i] && answered[i + 1] {
                     let mut have = vec![0; (w[2] - w[0]) as usize];
                     if self.pack.read_plain(w[0], &mut have).is_err() || have != part(w[0], w[2]) {
-                        note(&mut t[2], &mut list, 2, w[0], w[2] - w[0], Verdict::Missing("only-in-one-read".into()));
+                        note(
+                            &mut t[2],
+                            &mut list,
+                            2,
+                            w[0],
+                            w[2] - w[0],
+                            Verdict::Missing("only-in-one-read".into()),
+                        );
                     }
                 }
             }
@@ -517,23 +636,53 @@ impl Archive<'_> {
 /// What a journal is good for: the same files, the same tool, the same question.
 fn key(o: &Options, archive: &str, pack: &Path, layer: &Path) -> String {
     let mut s = format!("whole_check {VERSION} | {archive}");
-    let mut files = vec![o.game.join(archive), with(&o.index.join(archive), ".gpk"), pack.to_owned()];
+    let mut files = vec![
+        o.game.join(archive),
+        with(&o.index.join(archive), ".gpk"),
+        pack.to_owned(),
+    ];
     files.extend(o.unseen.as_ref().map(|d| unseen_list(d, archive)));
-    files.extend([".done", ".add", ".more", ".extra"].map(|e| with(if e == ".done" { pack } else { layer }, e)));
+    files.extend(
+        [".done", ".add", ".more", ".extra"]
+            .map(|e| with(if e == ".done" { pack } else { layer }, e)),
+    );
     for f in files {
         let m = std::fs::metadata(&f).ok().map(|m| {
-            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            let t = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
             (m.len(), t)
         });
         let _ = write!(s, " | {} {m:?}", f.display());
     }
-    let _ = write!(s, " | compressor {:?} | sound {:?}", o.deflate, o.sound);
+    let _ = write!(
+        s,
+        " | compressor {:?} | sound {:?}",
+        o.deflate,
+        o.sound.get(archive)
+    );
     s
 }
 
 /// Where `--unseen` has the streams of `archive`: one original offset per line.
 fn unseen_list(dir: &Path, archive: &str) -> PathBuf {
     dir.join(archive.replace('/', "_") + ".txt")
+}
+
+/// The encoder's sound files in `dir`, `awc_<original offset in hex>.awc`.
+fn sound_files(dir: &Path) -> Result<HashMap<u64, PathBuf>, String> {
+    let files = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .flatten();
+    Ok(files
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let at = name.strip_prefix("awc_")?.strip_suffix(".awc")?;
+            Some((u64::from_str_radix(at, 16).ok()?, e.path()))
+        })
+        .collect())
 }
 
 /// Finished groups of an earlier run with the same key, and the list lines they wrote.
@@ -556,7 +705,11 @@ fn journal(path: &Path, key: &str) -> Option<(BTreeMap<usize, Tallies>, u64)> {
         at += n as u64;
         let w: Vec<&str> = line.split_ascii_whitespace().collect();
         if w.first() == Some(&"group") && w.len() == 2 + 3 * TALLY {
-            let t = [Tally::parse(&w[2..2 + TALLY])?, Tally::parse(&w[2 + TALLY..2 + 2 * TALLY])?, Tally::parse(&w[2 + 2 * TALLY..])?];
+            let t = [
+                Tally::parse(&w[2..2 + TALLY])?,
+                Tally::parse(&w[2 + TALLY..2 + 2 * TALLY])?,
+                Tally::parse(&w[2 + 2 * TALLY..])?,
+            ];
             done.insert(w[1].parse().ok()?, t);
             good = at;
         }
@@ -571,26 +724,41 @@ struct Outcome {
     tallies: Tallies,
 }
 
-fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop: Instant) -> Result<Outcome, String> {
-    let none = |why: String| Outcome { line: format!("NOT COMPLETE {name}: nothing of it can be read, {size} bytes: {why}"), complete: false, finished: true, tallies: Tallies::default() };
+fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, String> {
+    let none = |why: String| Outcome {
+        line: format!("NOT COMPLETE {name}: nothing of it can be read, {size} bytes: {why}"),
+        complete: false,
+        finished: true,
+        tallies: Tallies::default(),
+    };
     let path = match find_pack(o, name) {
         Ok(p) => p,
         Err(why) => return Ok(none(why)),
     };
-    let layer = o.layers.as_ref().map_or_else(|| path.clone(), |d| with(&d.join(name), ".gpk"));
-    let opened = File::open(&path).map_err(|e| e.to_string()).and_then(|f| Pack::open(f).map_err(|e| e.to_string()));
+    let layer = o
+        .layers
+        .as_ref()
+        .map_or_else(|| path.clone(), |d| with(&d.join(name), ".gpk"));
+    let opened = File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| Pack::open(f).map_err(|e| e.to_string()));
     let mut pack = match opened {
         Ok(p) => p.keep_misses(name, with(&layer, ".more")),
         Err(why) => return Ok(none(why)),
     };
     if pack.original_size() != size {
-        return Ok(none(format!("the pack stands for {} bytes", pack.original_size())));
+        return Ok(none(format!(
+            "the pack stands for {} bytes",
+            pack.original_size()
+        )));
     }
     if let Some(dll) = &o.deflate {
         pack.set_deflater(compressor(dll)?);
     }
     let index_path = with(&o.index.join(name), ".gpk");
-    let index = Pack::open(File::open(&index_path).map_err(|e| format!("{}: {e}", index_path.display()))?).map_err(|e| format!("{}: {e}", index_path.display()))?;
+    let index =
+        Pack::open(File::open(&index_path).map_err(|e| format!("{}: {e}", index_path.display()))?)
+            .map_err(|e| format!("{}: {e}", index_path.display()))?;
     if index.original_size() != size {
         return Err(format!("the index of {name} is for another file"));
     }
@@ -599,7 +767,12 @@ fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop
     for e in index.entries().iter() {
         borders.push(e.orig);
         if !name.ends_with(".ttpf") && matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::DROPPED) {
-            streams.push(Stream { at: e.orig, packed: e.osz, decoded: e.dsz, codec: 8 });
+            streams.push(Stream {
+                at: e.orig,
+                packed: e.osz,
+                decoded: e.dsz,
+                codec: 8,
+            });
         }
     }
     drop(index);
@@ -608,7 +781,11 @@ fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop
     }
     streams.sort_by_key(|s| s.at);
     borders.extend(pack.entries().iter().map(|e| e.orig));
-    borders.extend(streams.iter().flat_map(|s| [s.at, s.at + u64::from(s.packed)]));
+    borders.extend(
+        streams
+            .iter()
+            .flat_map(|s| [s.at, s.at + u64::from(s.packed)]),
+    );
     borders.sort_unstable();
     borders.dedup();
     let mut groups = vec![];
@@ -617,25 +794,55 @@ fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop
         // cut at a border where there is one near, so that a stream is decoded by one worker
         let want = lo + GROUP;
         let i = borders.partition_point(|&b| b < want);
-        let hi = borders.get(i).copied().filter(|&b| b < want + GROUP).unwrap_or(want).min(size);
+        let hi = borders
+            .get(i)
+            .copied()
+            .filter(|&b| b < want + GROUP)
+            .unwrap_or(want)
+            .min(size);
         groups.push((lo, hi));
         lo = hi;
     }
     let base = o.state.join(name.replace('/', "_"));
     let (journal_path, key) = (with(&base, ".journal"), key(o, name, &path, &layer));
     let (done, keep) = journal(&journal_path, &key).unwrap_or_default();
-    let mut log = File::options().create(true).truncate(false).write(true).open(&journal_path).map_err(|e| format!("{}: {e}", journal_path.display()))?;
-    log.set_len(keep).and_then(|()| log.seek(SeekFrom::End(0))).map_err(|e| e.to_string())?;
+    let mut log = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&journal_path)
+        .map_err(|e| format!("{}: {e}", journal_path.display()))?;
+    log.set_len(keep)
+        .and_then(|()| log.seek(SeekFrom::End(0)))
+        .map_err(|e| e.to_string())?;
     if keep == 0 {
         writeln!(log, "{key}").map_err(|e| e.to_string())?;
     }
     let mut unseen = BTreeSet::new();
-    if let Some(list) = o.unseen.as_ref().and_then(|d| std::fs::read_to_string(unseen_list(d, name)).ok()) {
+    if let Some(list) = o
+        .unseen
+        .as_ref()
+        .and_then(|d| std::fs::read_to_string(unseen_list(d, name)).ok())
+    {
         for l in list.lines() {
-            unseen.insert(l.trim().parse().map_err(|_| format!("the list of unseen streams of {name} has a line `{l}`"))?);
+            unseen.insert(
+                l.trim().parse().map_err(|_| {
+                    format!("the list of unseen streams of {name} has a line `{l}`")
+                })?,
+            );
         }
     }
-    let a = Archive { name, size, pack, streams, borders, groups, sound, unseen };
+    let sound = o.sound.get(name).map(|d| sound_files(d)).transpose()?;
+    let a = Archive {
+        name,
+        size,
+        pack,
+        streams,
+        borders,
+        groups,
+        sound,
+        unseen,
+    };
     let (log, done, next) = (Mutex::new(log), Mutex::new(done), AtomicUsize::new(0));
     let (failed, late) = (Mutex::new(None), AtomicBool::new(false));
     std::thread::scope(|s| {
@@ -662,8 +869,17 @@ fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop
                         for l in list {
                             let _ = writeln!(text, "miss {l}");
                         }
-                        let _ = writeln!(text, "group {i} {} {} {}", t[0].text(), t[1].text(), t[2].text());
-                        log.lock().expect("lock").write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                        let _ = writeln!(
+                            text,
+                            "group {i} {} {} {}",
+                            t[0].text(),
+                            t[1].text(),
+                            t[2].text()
+                        );
+                        log.lock()
+                            .expect("lock")
+                            .write_all(text.as_bytes())
+                            .map_err(|e| e.to_string())?;
                         done.lock().expect("lock").insert(i, t);
                         Ok(())
                     });
@@ -697,7 +913,11 @@ fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop
     if missing != 0 {
         let from = BufReader::new(File::open(&journal_path).map_err(|e| e.to_string())?);
         let mut to = std::io::BufWriter::new(File::create(&list).map_err(|e| e.to_string())?);
-        for l in from.lines().map_while(Result::ok).filter(|l| l.starts_with("miss ")) {
+        for l in from
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| l.starts_with("miss "))
+        {
             writeln!(to, "{}", &l[5..]).map_err(|e| e.to_string())?;
         }
         to.flush().map_err(|e| e.to_string())?;
@@ -705,12 +925,22 @@ fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop
         File::create(&list).map_err(|e| e.to_string())?;
     }
     let complete = finished && missing == 0 && refused.is_empty();
-    let word = if !finished && missing == 0 && refused.is_empty() { "NOT FINISHED" } else if complete { "complete" } else { "NOT COMPLETE" };
+    let word = if !finished && missing == 0 && refused.is_empty() {
+        "NOT FINISHED"
+    } else if complete {
+        "complete"
+    } else {
+        "NOT COMPLETE"
+    };
     let mut line = format!("{word} {name}:");
     for k in 0..3 {
         let _ = write!(line, " {} {} the original's", SHAPES[k], t[k].same);
         if t[k].missing != 0 {
-            let _ = write!(line, ", {} MISSING ({} bytes)", t[k].missing, t[k].missing_bytes);
+            let _ = write!(
+                line,
+                ", {} MISSING ({} bytes)",
+                t[k].missing, t[k].missing_bytes
+            );
         }
         for (r, n) in REDUCTIONS.iter().zip(t[k].reduced).filter(|x| x.1 != 0) {
             let _ = write!(line, ", {n} {}", r.0);
@@ -726,7 +956,12 @@ fn check(o: &Options, name: &str, size: u64, sound: &HashMap<u64, PathBuf>, stop
     if !finished {
         let _ = write!(line, " {} of {} parts done", done.len(), a.groups.len());
     }
-    Ok(Outcome { line, complete, finished, tallies: t })
+    Ok(Outcome {
+        line,
+        complete,
+        finished,
+        tallies: t,
+    })
 }
 
 /// libdeflate's level 12, from its DLL: what the title's archives were packed with. The app has no such
@@ -754,7 +989,11 @@ fn compressor(dll: &Path) -> Result<Deflate, String> {
     let get = |name: &CStr| {
         // SAFETY: a loaded module and a name that ends in a zero.
         let p = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
-        if p.is_null() { Err(format!("{} has no {name:?}", dll.display())) } else { Ok(p) }
+        if p.is_null() {
+            Err(format!("{} has no {name:?}", dll.display()))
+        } else {
+            Ok(p)
+        }
     };
     // SAFETY: libdeflate's documented signatures.
     let alloc: Alloc = unsafe { std::mem::transmute(get(c"libdeflate_alloc_compressor")?) };
@@ -785,26 +1024,23 @@ fn compressor(_: &Path) -> Result<Deflate, String> {
 fn all() -> Result<bool, String> {
     let o = options()?;
     let begun = Instant::now();
-    let stop = begun.checked_add(Duration::from_secs(o.seconds)).unwrap_or_else(|| begun + Duration::from_secs(86_400 * 365));
+    let stop = begun
+        .checked_add(Duration::from_secs(o.seconds))
+        .unwrap_or_else(|| begun + Duration::from_secs(86_400 * 365));
     std::fs::create_dir_all(&o.state).map_err(|e| e.to_string())?;
     gpk::use_local_overlays_only();
     gpk::set_cache_budget(o.threads.max(2) * (96 << 20));
-    let mut sound = HashMap::new();
-    for d in &o.sound {
-        for e in std::fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()))?.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(at) = name.strip_prefix("awc_").and_then(|n| n.strip_suffix(".awc")).and_then(|n| u64::from_str_radix(n, 16).ok()) {
-                sound.insert(at, e.path());
-            }
-        }
-    }
     let every = archives(&o.game)?;
     let of = every.len();
-    let chosen: Vec<_> = every.into_iter().filter(|(n, _)| o.only.is_empty() || o.only.iter().any(|w| n.contains(w.as_str()))).collect();
-    let (mut whole, mut open, mut sum, mut bytes, mut lines) = (0, 0, Tallies::default(), 0, vec![]);
+    let chosen: Vec<_> = every
+        .into_iter()
+        .filter(|(n, _)| o.only.is_empty() || o.only.iter().any(|w| n.contains(w.as_str())))
+        .collect();
+    let (mut whole, mut open, mut sum, mut bytes, mut lines) =
+        (0, 0, Tallies::default(), 0, vec![]);
     for (name, size) in &chosen {
         let t = Instant::now();
-        let r = check(&o, name, *size, &sound, stop)?;
+        let r = check(&o, name, *size, stop)?;
         println!("{} [{:.0} s]", r.line, t.elapsed().as_secs_f64());
         lines.push(r.line);
         whole += usize::from(r.complete);
@@ -815,22 +1051,49 @@ fn all() -> Result<bool, String> {
         }
     }
     let missing: u64 = sum.iter().map(|t| t.missing).sum();
-    let word = if whole == chosen.len() { "COMPLETE" } else if whole + open == chosen.len() { "NOT FINISHED" } else { "NOT COMPLETE" };
-    let scope = if chosen.len() == of { "the game".to_owned() } else { format!("a part of the game ({} of {of} archives)", chosen.len()) };
-    let mut last = format!("{word}: {scope}: {whole} of {} archives whole, {bytes} bytes of the original, {missing} answers missing", chosen.len());
+    let word = if whole == chosen.len() {
+        "COMPLETE"
+    } else if whole + open == chosen.len() {
+        "NOT FINISHED"
+    } else {
+        "NOT COMPLETE"
+    };
+    let scope = if chosen.len() == of {
+        "the game".to_owned()
+    } else {
+        format!("a part of the game ({} of {of} archives)", chosen.len())
+    };
+    let mut last = format!(
+        "{word}: {scope}: {whole} of {} archives whole, {bytes} bytes of the original, {missing} answers missing",
+        chosen.len()
+    );
     for (k, r) in REDUCTIONS.iter().enumerate() {
-        let n: u64 = sum[..2].iter().map(|t| t.reduced[k]).sum::<u64>() + if k == 3 || k == 4 { sum[2].reduced[k] } else { 0 };
+        let n: u64 = sum[..2].iter().map(|t| t.reduced[k]).sum::<u64>()
+            + if k == 3 || k == 4 {
+                sum[2].reduced[k]
+            } else {
+                0
+            };
         if n != 0 {
             let _ = write!(last, "; {n} x {} ({})", r.0, r.1);
         }
     }
     // a missing range is in the list already; what else the reader said must not pass unseen
-    for l in said::take().iter().filter(|l| !l.contains("required range is missing")).take(40) {
+    for l in said::take()
+        .iter()
+        .filter(|l| !l.contains("required range is missing"))
+        .take(40)
+    {
         println!("reader: {l}");
     }
-    println!("{last}; {:.0} s on {} threads", begun.elapsed().as_secs_f64(), o.threads);
+    println!(
+        "{last}; {:.0} s on {} threads",
+        begun.elapsed().as_secs_f64(),
+        o.threads
+    );
     lines.push(last);
-    std::fs::write(o.state.join("verdict.txt"), lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+    std::fs::write(o.state.join("verdict.txt"), lines.join("\n") + "\n")
+        .map_err(|e| e.to_string())?;
     Ok(word == "COMPLETE")
 }
 
@@ -869,7 +1132,11 @@ mod tests {
         out.extend(at.to_le_bytes());
         out.extend((rows.len() as u32).to_le_bytes());
         out.extend(0u32.to_le_bytes());
-        out.extend([table as u64, data as u64, 0].iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(
+            [table as u64, data as u64, 0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes()),
+        );
         out.extend(head);
         out.extend(body);
         out
@@ -894,17 +1161,46 @@ mod tests {
         let whole = [&head[..], &stream, &tail].concat();
         std::fs::write(game.join("a.rpf"), &whole).expect("game");
         let (h, z, t) = (head.len() as u32, stream.len() as u32, tail.len() as u32);
-        std::fs::write(index.join("a.rpf.gpk"), pack(&[(h, 0, gpk::RAW, b""), (z, text.len() as u32, gpk::XZ, b""), (t, 0, gpk::RAW, b"")])).expect("index");
+        std::fs::write(
+            index.join("a.rpf.gpk"),
+            pack(&[
+                (h, 0, gpk::RAW, b""),
+                (z, text.len() as u32, gpk::XZ, b""),
+                (t, 0, gpk::RAW, b""),
+            ]),
+        )
+        .expect("index");
         let mut o = Options {
-            packs: vec![set.clone()], layers: None, game, index, state, sound: vec![], unseen: None, only: vec![], allow: BTreeSet::new(),
-            threads: 2, seconds: 60, deflate: None,
+            packs: vec![set.clone()],
+            layers: None,
+            game,
+            index,
+            state,
+            sound: BTreeMap::new(),
+            unseen: None,
+            only: vec![],
+            allow: BTreeSet::new(),
+            threads: 2,
+            seconds: 60,
+            deflate: None,
         };
         let run = |o: &Options| {
-            let r = check(o, "a.rpf", whole.len() as u64, &HashMap::new(), Instant::now() + Duration::from_secs(60)).expect("check");
-            let list = std::fs::read_to_string(o.state.join("a.rpf.missing.txt")).unwrap_or_default();
+            let r = check(
+                o,
+                "a.rpf",
+                whole.len() as u64,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .expect("check");
+            let list =
+                std::fs::read_to_string(o.state.join("a.rpf.missing.txt")).unwrap_or_default();
             (r.complete, r.line, list)
         };
-        let good = pack(&[(h, h, gpk::RAW, &head), (z, z, gpk::RAW, &stream), (t, t, gpk::RAW, &tail)]);
+        let good = pack(&[
+            (h, h, gpk::RAW, &head),
+            (z, z, gpk::RAW, &stream),
+            (t, t, gpk::RAW, &tail),
+        ]);
         assert!(run(&o).1.contains("no pack in the set"));
         std::fs::write(set.join("a.rpf.gpk"), &good).expect("pack");
         assert!(run(&o).1.contains("no .done marker"));
@@ -912,7 +1208,11 @@ mod tests {
         let (complete, line, list) = run(&o);
         assert!(complete && list.is_empty(), "{line} {list}");
 
-        let gap = pack(&[(h, h, gpk::RAW, &head), (z, 0, gpk::ABSENT, b""), (t, t, gpk::RAW, &tail)]);
+        let gap = pack(&[
+            (h, h, gpk::RAW, &head),
+            (z, 0, gpk::ABSENT, b""),
+            (t, t, gpk::RAW, &tail),
+        ]);
         std::fs::write(set.join("a.rpf.gpk"), gap).expect("pack");
         let (complete, line, list) = run(&o);
         assert!(!complete, "{line}");

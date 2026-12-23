@@ -19,3 +19,34 @@ lines before it are what the reader logged, so a layer it refuses or a torn tail
 
 The program needs your own copy of the game. Packs, layers and command lists are game data: they stay outside the
 repository.
+
+# whole_check
+
+Is a folder of packs the whole game? It opens every archive of the original with the reader above and asks for
+everything, in each shape the title uses: every zlib stream as a zlib request, every BCPack record of a `.ttpf` as a
+BCPack request, and every byte as a plain read, in windows that cross every entry border. Requests go the way
+`dstorage.rs` sends them (`request_view`, then a plain read of the packed bytes).
+
+```bash
+whole_check --packs <folder> [--packs <folder> ...] --game <original folder> --index <folder> --state <folder> \
+            [--threads N] [--seconds N] [--only <part of a name> ...] [--allow <reduction,...>] \
+            [--layers <folder>] [--unseen <folder>] [--sound <archive>=<folder>] [--deflate <libdeflate.dll>]
+```
+
+- `--packs`: the set. The first folder with `<archive>.gpk` counts; a pack without its `.done`, or with a marker of
+  another size, is refused as the app refuses it. Layers are taken from beside the pack or from `--layers`.
+- `--index`: packs whose entry tables name every zlib stream (the full index). A `.ttpf` uses the original's own
+  record table for that. Bytes the index calls plain are still read, so a gap in the index cannot hide a gap in the set.
+- `--state`: journals, one per archive. A run that was stopped goes on where it was; a changed file, option or tool
+  version starts that archive again. `--seconds` ends a run cleanly.
+- `--allow`: answers that are not the original's pass only as one of these: `texture-top` (a dropped level, rebuilt),
+  `texture-blocks` (packed with loss), `texture-unseen` (levels the app never shows, answered empty; only streams
+  listed in `--unseen`, one offset per line in `<archive with _ for />.txt`), `bvh-zero` (checked: only the tree's
+  bytes are zero), `sound` (with `--sound`: checked against the encoder's file), `film`.
+- `--deflate`: also give the reader a libdeflate 12 compressor. The app has none unless it calls `set_deflater`, and
+  without one a plain read over a stream that is stored decoded fails (`needs-compressor`).
+
+Output: a line per archive, then `COMPLETE`, `NOT COMPLETE` or `NOT FINISHED`; also in `<state>/verdict.txt`. The
+exact list is `<state>/<archive>.missing.txt`: shape, original offset, length, reason. Exit status 0 only for
+`COMPLETE`. What it cannot say: whether a rebuilt texture, a new sound file or a film is good enough to look at or
+listen to. It holds about 200 MB of memory for each thread.
