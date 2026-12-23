@@ -1121,10 +1121,22 @@ fn texture_compress() -> u8 {
     *LEVEL.get_or_init(|| crate::texture_usage::level(baremetal_core::switches::TEXTURE_COMPRESS.var().ok().as_deref()))
 }
 
+/// The colour targets of a fixed format, and which of them the title shows in another one.
+static SHOWN: crate::texture_usage::Shown = crate::texture_usage::Shown::new();
+
 /// Whether `tex`, made as `from`, was declared for a view in `to`. Every texture is unless
 /// `BAREMETAL_TEXTURE_COMPRESS` took that usage from it; the first refusals are logged.
 fn views_in(tex: &ProtocolObject<dyn MTLTexture>, from: Format, to: Format) -> bool {
-    if crate::texture_usage::plain_view(from, to) || tex.usage().contains(MTLTextureUsage::PixelFormatView) {
+    if crate::texture_usage::plain_view(from, to) {
+        return true;
+    }
+    let usage = tex.usage();
+    if usage.contains(MTLTextureUsage::RenderTarget)
+        && let Some(classes) = SHOWN.shown((from, tex.width(), tex.height()), to)
+    {
+        tracing::info!(?from, ?to, width = tex.width(), height = tex.height(), classes, "a target of a fixed format is shown in another one: new ones like it keep their format views");
+    }
+    if usage.contains(MTLTextureUsage::PixelFormatView) {
         return true;
     }
     static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2669,7 +2681,7 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let declared = crate::texture_usage::usage(d, texture_compress());
+        let declared = SHOWN.made(d, crate::texture_usage::usage(d, texture_compress()));
         static TARGETS: crate::texture_usage::Tally = crate::texture_usage::Tally::new();
         if let Some(line) = TARGETS.add(d, declared) {
             tracing::info!("{line}");
@@ -2708,7 +2720,7 @@ impl ResourceBackend for Metal {
         if format != source && !stencil && !castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
-        // `BAREMETAL_TEXTURE_COMPRESS=2`: a target declared without format views.
+        // `BAREMETAL_TEXTURE_COMPRESS=2` or `3`: a target declared without format views.
         if !stencil && !is_depth(source) && !views_in(&t.tex, t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} target made for its own format", v.format, t.format));
         }
