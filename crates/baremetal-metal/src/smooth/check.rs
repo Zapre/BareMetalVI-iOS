@@ -8,6 +8,8 @@ use super::*;
 use baremetal_backend::smooth::warp::{Field, Image, Older, Pair, Planes, Way, Ways, shown};
 
 const SIZE: [usize; 2] = [96, 54];
+/// How high a film's black bars are above and below, in texels.
+const BARS: usize = 4;
 
 /// The camera at `eye`, `yaw` radians round.
 fn camera(eye: [f32; 3], yaw: f32) -> View {
@@ -42,8 +44,9 @@ struct Frame {
     colours: Vec<[u8; 4]>,
 }
 
-/// A floor, two walls standing on it that move, and the sky, seen from `now` and before from `was`.
-/// `t`: how many frames the walls have moved.
+/// A floor, two walls standing on it that move, and the sky, seen from `now` and before from `was`,
+/// between a film's black bars, of which the planes know nothing. `t`: how many frames the walls have
+/// moved.
 fn scene(now: &View, was: &View, t: f32) -> Frame {
     let texel = |at: [usize; 2]| {
         let uv = middle(at);
@@ -79,7 +82,12 @@ fn scene(now: &View, was: &View, t: f32) -> Frame {
         let moved = [there[0] - uv[0], there[1] - uv[1]];
         ((1.0 / distance, Some(moved)), colour)
     };
-    let (texels, colours) = cells().map(texel).unzip();
+    let (texels, mut colours): (_, Vec<_>) = cells().map(texel).unzip();
+    for ([_, y], colour) in cells().zip(&mut colours) {
+        if y.min(SIZE[1] - 1 - y) < BARS {
+            *colour = [0, 0, 0, 255];
+        }
+    }
     Frame { texels, colours }
 }
 
@@ -253,7 +261,7 @@ fn compare(
             let want = planes.tested(&before[which], at(*cell), pair);
             (got.near - want.near).abs() > want.near * 0.002
                 || off(got.own, want.own, 0.05)
-                || (got.hidden, got.stands) != (want.hidden, want.stands)
+                || (got.hidden, got.stands, got.bar) != (want.hidden, want.stands, want.bar)
                 || (got.doubt - want.doubt).abs() > 0.03
         };
         cells().zip(got).filter(differs).count()
@@ -273,16 +281,18 @@ fn compare(
     let got: Vec<Way> = (texels::<8>(&ways).iter().zip(texels::<4>(&known)))
         .map(|(ways, known)| {
             let ([x, y, u, v], [trust, seen]) = (halves(ways), halves(known));
+            let seen = seen as u32;
             Way {
                 to: [[x, y], [u, v]],
-                seen: [seen == 1.0 || seen == 3.0, seen >= 2.0],
+                seen: [seen & 1 != 0, seen & 2 != 0],
                 trust,
+                bar: seen & 4 != 0,
             }
         })
         .collect();
     let ways_differ = cells().zip(&got).filter(|(cell, got)| {
         let want = field.settle(&warp, &older, &marks, at(*cell));
-        want.seen != got.seen
+        (want.seen, want.bar) != (got.seen, got.bar)
             || (0..2).any(|i| off(want.to[i], got.to[i], 0.5))
             || (want.trust - got.trust).abs() > 0.03
     });

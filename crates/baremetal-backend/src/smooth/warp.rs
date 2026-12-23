@@ -49,9 +49,13 @@ const UNSEEN: f32 = 0.27;
 /// So much less unlike must a texel be if it stands on the screen, to take that for the title's
 /// movement.
 const BETTER: f32 = 0.03;
-/// What is no brighter than this in both pictures stands too: a film's black bars, which move with
-/// nothing though the planes tell of the things behind them.
+/// A film's black bars move with nothing, though the planes tell of the things behind them. No part
+/// of them is brighter than `BLACK` in either picture, they lie within `BAR` of the picture from two
+/// opposite edges, and they reach from one side to the other: that is asked at `ACROSS` points. A
+/// night is black too, but not at the top and at the bottom at once.
 const BLACK: f32 = 0.03;
+const BAR: f32 = 1.0 / 6.0;
+const ACROSS: i32 = 8;
 /// The texels compared: one, and four of the same surface this far from it.
 const AROUND: i32 = 3;
 /// Two carried pictures that differ at a pixel by the first are still one thing, by both together
@@ -85,18 +89,22 @@ pub struct Flow {
     pub hidden: bool,
     /// It stands on the screen, whatever the title says.
     pub stands: bool,
+    /// A film's black bar is here or in the texel beside it.
+    pub bar: bool,
 }
 
 impl Flow {
-    /// As the flow texture holds it: the last number has `stands`, `along`, `hidden` and `doubt`.
+    /// As the flow texture holds it: the last number has `bar`, `stands`, `along`, `hidden` and
+    /// `doubt`.
     pub fn texel(&self) -> [f32; 4] {
         let flag = |of: bool, worth: f32| if of { worth } else { 0.0 };
-        let flags = flag(self.stands, 8.0) + self.along * 4.0 + flag(self.hidden, 2.0);
+        let stands = flag(self.bar, 16.0) + flag(self.stands, 8.0);
+        let flags = stands + self.along * 4.0 + flag(self.hidden, 2.0);
         [self.own[0], self.own[1], self.near, flags + self.doubt]
     }
 
     pub fn of([x, y, near, mut rest]: [f32; 4]) -> Flow {
-        let [stands, along, hidden] = [8.0, 4.0, 2.0].map(|worth| {
+        let [bar, stands, along, hidden] = [16.0, 8.0, 4.0, 2.0].map(|worth| {
             let set = rest >= worth;
             rest -= if set { worth } else { 0.0 };
             set
@@ -108,6 +116,7 @@ impl Flow {
             doubt: rest,
             hidden,
             stands,
+            bar,
         }
     }
 
@@ -280,6 +289,32 @@ pub struct Pair<'a> {
     pub flows: &'a [Flow],
 }
 
+/// Whether both pictures are black at `p`.
+fn both_black(now: &Image, was: &Image, p: [f32; 2]) -> bool {
+    apart(now.at(p), [0.0; 3]).max(apart(was.at(p), [0.0; 3])) < BLACK
+}
+
+impl Pair<'_> {
+    /// Whether a film's black bar is in the texel `at` of planes of `size`, or in the next one on
+    /// the way to the edge: a bar may end inside a texel.
+    fn bar(&self, size: [i32; 2], at: [i32; 2]) -> bool {
+        let black = |p| both_black(&self.now, &self.was, p);
+        (0..2).any(|axis| {
+            let (n, i) = (size[axis], at[axis]);
+            let next = if 2 * i < n { i - 1 } else { i + 1 };
+            let line = (next.clamp(0, n - 1) as f32 + 0.5) / n as f32;
+            line.min(1.0 - line) < BAR
+                && (0..ACROSS).all(|k| {
+                    let mut p = [(k as f32 + 0.5) / ACROSS as f32; 2];
+                    p[axis] = line;
+                    let mut opposite = p;
+                    opposite[axis] = 1.0 - line;
+                    black(p) && black(opposite)
+                })
+        })
+    }
+}
+
 /// The title's planes as the flow pass reads them: of each texel, one over the distance and the
 /// movement [`flow`] takes.
 pub struct Planes<'a> {
@@ -340,7 +375,6 @@ impl Planes<'_> {
         // How unlike the pictures are if it moves as the title says, and if it stands on the
         // screen; how many texels say so.
         let (mut moving, mut standing) = ([0.0, 0.0], [0.0, 0.0]);
-        let mut black = false;
         for step in [[0, 0], [AROUND, 0], [-AROUND, 0], [0, AROUND], [0, -AROUND]] {
             let beside = self.beside(best, step);
             if rank(self.texel(beside).0).abs_diff(rank(near)) > SAME {
@@ -349,7 +383,6 @@ impl Planes<'_> {
             let q = centre(self.size, beside);
             let there = [q[0] + moves[0], q[1] + moves[1]];
             let (colour, old) = (pair.now.at(q), pair.was.at(q));
-            black |= step == [0, 0] && apart(colour, [0.0; 3]).max(apart(old, [0.0; 3])) < BLACK;
             standing = [standing[0] + apart(colour, old), standing[1] + 1.0];
             if !covered(there) {
                 moving = [
@@ -358,15 +391,8 @@ impl Planes<'_> {
                 ];
             }
         }
-        // A film's bars are black from one side to the other; clothes and cars are not.
-        let across = |axis: usize| {
-            (0..8).all(|k| {
-                let mut q = p;
-                q[axis] = (k as f32 + 0.5) / 8.0;
-                apart(pair.now.at(q), [0.0; 3]) < BLACK
-            })
-        };
-        let black = black && (across(0) || across(1));
+        let bar = pair.bar(self.size, at);
+        let black = bar && both_black(&pair.now, &pair.was, p);
         let doubt = |unlike: f32| (unlike / UNLIKE).min(1.0);
         let stands = standing[0] / standing[1];
         let goes = if moving[1] > 0.0 {
@@ -378,12 +404,14 @@ impl Planes<'_> {
             return Flow {
                 doubt: doubt(stands),
                 stands: true,
+                bar,
                 ..flow(before, p, Some([0.0; 2]), near)
             };
         }
         Flow {
             doubt: doubt(goes),
             hidden: covered(was),
+            bar,
             ..told
         }
     }
@@ -544,6 +572,7 @@ impl Field<'_> {
     /// closed.
     pub fn settle(&self, warp: &Warp, older: &Older, marks: &[u32], cell: [i32; 2]) -> Way {
         let q = centre(self.size, cell);
+        let bar = self.flow_at(cell).bar;
         // A thing at `p` in the title's picture, and where the one before had it.
         let way = |p: [f32; 2], flow: Flow, seen: [bool; 2]| {
             let (was, _) = older.before.lands(p, flow);
@@ -551,6 +580,7 @@ impl Field<'_> {
                 to: [p, was].map(|p| [p[0] - q[0], p[1] - q[1]]),
                 seen,
                 trust: flow.trust(warp.ahead),
+                bar,
             }
         };
         let mark = self.mark_at(marks, cell);
@@ -587,7 +617,10 @@ impl Field<'_> {
             }
         }
         if steps == 0 {
-            return Way::default();
+            return Way {
+                bar,
+                ..Way::default()
+            };
         }
         // It goes on here as beside here, and the picture before has it where that says, unless
         // something nearer is there, or something that stands while this moves (a film's bars).
@@ -653,6 +686,9 @@ pub struct Way {
     pub seen: [bool; 2],
     /// How far the movement is to be trusted, 0 to 1.
     pub trust: f32,
+    /// A film's black bar is here or beside it: what both pictures show black stays so, whatever
+    /// lands on it.
+    pub bar: bool,
 }
 
 /// Ways that differ by more than this many cells lead to different things.
@@ -698,6 +734,7 @@ impl Ways {
             to,
             seen: own.seen,
             trust: mixed(&|w: &Way| w.trust),
+            bar: own.bar,
         }
     }
 }
@@ -724,12 +761,10 @@ pub fn shown(
             .filter(|_| part < 0.5)
             .map_or(now.at(q), |was| was.at(q));
     }
-    // What is black in both pictures is black between them, whatever lands there: a film's bars.
-    let black = |c: [f32; 3]| apart(c, [0.0; 3]) < BLACK;
-    if black(now.at(q)) && was.is_none_or(|was| black(was.at(q))) {
+    let way = ways.at(q);
+    if way.bar && both_black(now, was.unwrap_or(now), q) {
         return plain;
     }
-    let way = ways.at(q);
     let from = way.to.map(|to| [q[0] + to[0], q[1] + to[1]]);
     let within = |p: [f32; 2]| p.iter().all(|v| (0.0..=1.0).contains(v));
     let new = (way.seen[0] && within(from[0])).then(|| now.at(from[0]));
@@ -996,6 +1031,7 @@ mod tests {
                 to: [[to * cell, 0.0], [-to * cell, 0.0]],
                 seen: [x < 32, true],
                 trust: if x < 32 { 1.0 } else { 0.0 },
+                bar: false,
             }
         };
         let ways = Ways {
@@ -1017,7 +1053,7 @@ mod tests {
 
     #[test]
     fn a_flow_goes_through_its_texture() {
-        for flags in 0..8 {
+        for flags in 0..16 {
             for doubt in [0.0, 0.25, 0.5, 1.0] {
                 let flow = Flow {
                     own: [0.25, -0.5],
@@ -1026,6 +1062,7 @@ mod tests {
                     doubt,
                     hidden: flags & 2 != 0,
                     stands: flags & 4 != 0,
+                    bar: flags & 8 != 0,
                 };
                 assert_eq!(Flow::of(flow.texel()), flow);
             }
@@ -1489,6 +1526,62 @@ mod tests {
         println!("lost of its width half way: dark grey {grey:.3}, black {black:.3}");
         assert!(grey.abs() < 0.08, "dark grey lost {grey}");
         assert!(black.abs() < 0.08, "black lost {black}");
+    }
+
+    /// How bright a lamp is where it should be, `ahead` of the second of two pictures (the least of
+    /// its pixels, but for its edges), and how bright the night is behind it (the most). It moves by
+    /// more than its own width a step before what `night` says is there: black, or something else.
+    fn lamp(height: [f32; 2], night: &dyn Fn([f32; 2]) -> [f32; 3], ahead: f32) -> [f32; 2] {
+        let by = 8.0 / SIZE[0] as f32;
+        let holds = |p: [f32; 2], t: f32, more: f32| {
+            (0.42 + by * t - more..0.5 + by * t + more).contains(&p[0])
+                && (height[0] - more..height[1] + more).contains(&p[1])
+        };
+        let paint = |p: [f32; 2], t: f32| match holds(p, t, 0.0) {
+            true => [1.0, 0.9, 0.6],
+            false => night(p),
+        };
+        let says = |p: [f32; 2], t: f32| match holds(p, t, 0.0) {
+            true => (0.2, Some([-by, 0.0])),
+            false => (0.02, Some([0.0; 2])),
+        };
+        let all = Two::new(paint, says).shown(ahead, false);
+        let t = 1.0 + ahead;
+        let edge = 1.5 / SIZE[1] as f32;
+        let within = (all.iter()).filter(|(q, _)| holds(*q, t, -0.5 * edge));
+        let lit = within.fold(1.0, |least, (_, c)| c[0].min(least));
+        let rows = height[0] + edge..height[1] - edge;
+        let near = |q: [f32; 2]| rows.contains(&q[1]) && !holds(q, t, edge);
+        let beside = all.iter().filter(|(q, _)| near(*q));
+        [lit, beside.fold(0.0, |most, (_, c)| c[0].max(most))]
+    }
+
+    /// At night a lamp passes before what is black in both pictures at the places it is shown at
+    /// between them. It is there all the same, and nothing of it stays where it was.
+    #[test]
+    fn a_light_at_night_does_not_go_out_between_the_pictures() {
+        // Black from one side to the other, or only the sky.
+        let black = |_: [f32; 2]| [0.0f32; 3];
+        let sky = |p: [f32; 2]| match p[1] < 0.5 {
+            true => [0.0; 3],
+            false => cloth(p),
+        };
+        let mut wrong = vec![];
+        let nights: [(_, _, &dyn Fn([f32; 2]) -> _); 2] = [
+            ("in the middle", [0.4, 0.6], &black),
+            ("high up", [0.03, 0.15], &sky),
+        ];
+        for (what, height, night) in nights {
+            for ahead in [-0.6, -0.5, -0.4] {
+                let [lit, beside] = lamp(height, night, ahead);
+                if lit < 0.9 || beside > 0.1 {
+                    wrong.push(format!(
+                        "{what} at {ahead}: {lit:.2}, beside it {beside:.2}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "a lamp of 1.00: {wrong:#?}");
     }
 
     /// The sky is farther than anything: a crack in it has nothing behind it to be nearer than.
