@@ -21,7 +21,7 @@ type Streams = Vec<(usize, u64, u32)>;
 fn draw(root: Vec<Option<Root<Capture>>>, vertex: Streams, targets: Targets<Capture>) -> Cmd<Capture> {
     let mut list = NativeList::<Capture>::default();
     list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::default(), Topology::Triangles);
     list.draw_instanced(3, 1, 0, 0).unwrap();
     let Some(Cmd::Draw { pso, binding, topology, heaps, index, state, call, indirect, count, records, .. }) = list.cmds.pop() else {
         unreachable!()

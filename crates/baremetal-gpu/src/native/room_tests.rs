@@ -67,7 +67,7 @@ fn a_submission_takes_the_buffers_of_the_one_before_and_nothing_of_what_they_hel
         let mut l = NativeList::default();
         l.set_heaps(Some(&heap), None);
         l.set_render_targets(std::slice::from_ref(&target), None);
-        l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        l.set_graphics_pipeline(&Rc::default(), Topology::Triangles);
         for _ in 0..r.below(30) {
             let words: Vec<u32> = (0..r.below(30)).map(|_| r.below(1 << 30) as u32).collect();
             let at = |r: &mut Random| title + r.below(0xf_0000) as u64 / 16 * 16;
