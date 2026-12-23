@@ -453,8 +453,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.drop_wish(key);
             return;
         }
+        // Whole instead of the size it had. It stays listed as cut until it is: its memory may be gone.
         if self.incoming.wishes.get(&key).is_some_and(|w| w.why == Why::Uncut && w.made.is_none()) {
-            self.incoming.wishes.remove(&key);
+            self.drop_wish(key);
         }
         if !self.may_wish(key) {
             return;

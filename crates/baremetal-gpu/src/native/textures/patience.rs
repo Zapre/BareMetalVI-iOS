@@ -14,20 +14,25 @@
 //!   once a submission and turned into a number of submissions, so a texture costs one comparison
 //!   as before. A pause between submissions counts as [`PAUSE`] at most: nothing is idle because
 //!   the title stood still.
-//! - the last resort acts once every look at wired memory for [`HOLD`] found it past its ceiling,
-//!   at once when it is more than [`FAR_PAST`] past it, and at once for a while after the system
-//!   warned ([`WARNED`]). What a warning itself makes the host give up (`pressure.rs`) waits for
-//!   nothing, as before.
-//! - what the last resort cut gets back the size it had, the last named first, while wired memory
-//!   is [`ROOM`] below its ceiling: a few at a time ([`STEP_COPIES`], [`STEP_BYTES`]), with a new
-//!   look at wired memory before each step, and none right after a warning. Nothing else the
-//!   budget restores comes before it.
+//! - the last resort acts once wired memory was past its ceiling for [`HOLD`] of the last
+//!   [`WITHIN`], at once when it is more than [`FAR_PAST`] past it, and at once for a while after
+//!   the system warned ([`WARNED`]). When it acts at once it takes what is idle for [`FAR_IDLE`].
+//!   What a warning itself makes the host give up (`pressure.rs`) waits for nothing, as before.
+//! - what the last resort cut gets back the size it had, the last named first, once every look at
+//!   wired memory for [`CALM`] found it [`ROOM`] below its ceiling: a few at a time
+//!   ([`STEP_COPIES`], [`STEP_BYTES`]), with a new look before each step, and none right after a
+//!   warning. Nothing else the budget restores comes before it.
 //!
-//! The numbers are guesses from three runs of one phone.
+//! One look alone decides neither. In 19 logged runs of a phone one look in thirty, in one run one
+//! in ten, found 700 MiB or more less than the looks around it, and mostly for that look only: a
+//! rule that starts again at each of them would never act on memory that stays past its ceiling,
+//! and one that takes each for room would bring back what it is about to cut again.
+//!
+//! The numbers are guesses from the runs of one phone.
 
 use super::super::host::DescriptorBackend;
 use super::super::title::Title;
-use super::{host_texture_bytes, incoming, shrink};
+use super::{FastSet, host_texture_bytes, incoming, shrink};
 use baremetal_backend::resources::PresentBackend;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -41,9 +46,11 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// The submissions whose time is kept are at least this far apart.
 const GRAIN: Duration = Duration::from_millis(100);
 
-/// How long wired memory is past its ceiling before the last resort acts, and how far past it is
-/// when it does so at once.
-pub(super) const HOLD: Duration = Duration::from_secs(10);
+/// How long wired memory was past its ceiling, of the last [`WITHIN`], before the last resort acts,
+/// and how far past it is when it does so at once. The longest peak in the logs that went by itself
+/// took about 10 s (two values in a row, 5.3 s apart, so between 5 and 16 s).
+pub(super) const HOLD: Duration = Duration::from_secs(15);
+const WITHIN: Duration = Duration::from_secs(20);
 pub(super) const FAR_PAST: u64 = 512 << 20;
 /// Looks further apart than this say nothing of the time between them.
 const APART: Duration = Duration::from_secs(5);
@@ -51,9 +58,11 @@ const APART: Duration = Duration::from_secs(5);
 /// back.
 const WARNED: Duration = Duration::from_secs(10);
 
-/// How far wired memory is below its ceiling when a step brings back what the last resort cut; how
-/// far apart steps are (wired memory is read twice a second); and what one brings back at most.
+/// How far wired memory is below its ceiling when a step brings back what the last resort cut, and
+/// for how long at every look; how far apart steps are (wired memory is read twice a second); and
+/// what one brings back at most.
 const ROOM: u64 = 256 << 20;
+const CALM: Duration = Duration::from_secs(5);
 const STEP: Duration = Duration::from_millis(500);
 const STEP_COPIES: usize = 64;
 const STEP_BYTES: u64 = 8 << 20;
@@ -92,8 +101,11 @@ pub(in crate::native) struct Patience {
     busy: Duration,
     /// Submissions and `busy` at each, [`GRAIN`] apart, the oldest first: back to [`IDLE`].
     seen: VecDeque<(u64, Duration)>,
-    /// Since when every look found wired memory past its ceiling, and the time of the last look.
-    past_since: Option<Duration>,
+    /// From when to when look after look found wired memory past its ceiling, the oldest first: back
+    /// to [`WITHIN`].
+    past: VecDeque<(Duration, Duration)>,
+    /// Since when every look found [`ROOM`] below the ceiling, and the time of the last look.
+    room_since: Option<Duration>,
     looked: Duration,
     warned: Option<Duration>,
     /// What the last resort cut, the last named last. Some may be whole again, or gone, by now.
@@ -113,7 +125,7 @@ enum Undone {
     Back(u64),
     /// It does not fit in this step any more.
     Full,
-    /// Its memory does not hold the levels now.
+    /// Its memory does not hold the levels now, or another copy of it is on its way.
     Later,
     /// Not cut any more, or gone.
     Over,
@@ -157,14 +169,23 @@ impl Patience {
         then.map_or(u64::MAX, |&(then, _)| least.max(serial.saturating_sub(then)))
     }
 
-    /// Wired memory is `excess` bytes past its ceiling now.
-    fn look(&mut self, excess: u64) {
-        let apart = self.now.saturating_sub(self.looked) > APART;
-        self.looked = self.now;
-        if excess == 0 {
-            self.past_since = None;
-        } else if self.past_since.is_none() || apart {
-            self.past_since = Some(self.now);
+    /// What the look at wired memory of this submission found.
+    fn look(&mut self, wired: Wired) {
+        let last = std::mem::replace(&mut self.looked, self.now);
+        let apart = self.now.saturating_sub(last) > APART;
+        if wired.excess() > 0 {
+            match self.past.back_mut().filter(|span| span.1 == last && !apart) {
+                Some(span) => span.1 = self.now,
+                None => self.past.push_back((self.now, self.now)),
+            }
+        }
+        while self.past.front().is_some_and(|span| self.now.saturating_sub(span.1) >= WITHIN) {
+            self.past.pop_front();
+        }
+        if wired.room() < ROOM {
+            self.room_since = None;
+        } else if self.room_since.is_none() || apart {
+            self.room_since = Some(self.now);
         }
     }
 
@@ -174,17 +195,25 @@ impl Patience {
         self.warned = Some(self.now);
     }
 
-    /// How long every look has found wired memory past its ceiling.
+    /// How long wired memory was past its ceiling in the last [`WITHIN`].
     pub(super) fn past_for(&self) -> Duration {
-        self.past_since.map_or(Duration::ZERO, |since| self.now.saturating_sub(since))
+        let from = self.now.saturating_sub(WITHIN);
+        self.past.iter().map(|&(began, ended)| ended.saturating_sub(began.max(from))).sum()
     }
 
     /// Whether the last resort may act with wired memory `excess` bytes past its ceiling.
     pub(super) fn acts(&self, excess: u64) -> bool {
-        !self.on
-            || excess > FAR_PAST
-            || self.past_since.is_some() && self.past_for() >= HOLD
-            || self.warned_lately()
+        !self.on || self.urgent(excess) || self.past_for() >= HOLD
+    }
+
+    /// Whether memory is so short that the last resort waits for nothing.
+    fn urgent(&self, excess: u64) -> bool {
+        excess > FAR_PAST || self.warned_lately()
+    }
+
+    /// Whether every look for [`CALM`] found room for what the last resort cut.
+    fn calm(&self) -> bool {
+        self.room_since.is_some_and(|since| self.now.saturating_sub(since) >= CALM)
     }
 
     fn warned_lately(&self) -> bool {
@@ -213,17 +242,25 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return;
         }
         self.patience.submission(self.budget.serial);
-        let excess = self.wired().excess();
-        self.patience.look(excess);
+        let wired = self.wired();
+        self.patience.look(wired);
     }
 
-    /// The last resort cut `keys`, the last named last.
+    /// The submissions a shown texture goes unnamed before the last resort may cut it: `least`, and
+    /// as many as took [`IDLE`], or [`FAR_IDLE`] when it acts at once.
+    pub(super) fn cold_idle(&self, least: u64) -> u64 {
+        let urgent = self.patience.urgent(self.wired().excess());
+        self.patience.idle(least, self.budget.serial, urgent)
+    }
+
+    /// The last resort cut `keys`, the last named last. One that was cut before and whole in between
+    /// is in the list once.
     pub(super) fn note_cuts(&mut self, keys: Vec<usize>) {
         if !self.patience.on || self.wired().ceiling == 0 {
             return;
         }
-        let shrunk = &self.shrunk;
-        self.patience.cut.retain(|k| shrunk.contains(k));
+        let (shrunk, new) = (&self.shrunk, keys.iter().copied().collect::<FastSet<usize>>());
+        self.patience.cut.retain(|k| shrunk.contains(k) && !new.contains(k));
         self.patience.cut.extend(keys);
     }
 
@@ -232,14 +269,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.patience.cut.iter().filter(|k| self.shrunk.contains(k)).count()
     }
 
-    /// While wired memory has room below its ceiling, a few textures the last resort cut get back
-    /// the size they had. Whether the rest of what the budget made smaller waits: some still come
-    /// back, or wait for room.
+    /// Once wired memory has had room below its ceiling for a while, a few textures the last resort
+    /// cut get back the size they had. Whether the rest of what the budget made smaller waits: some
+    /// still come back, or wait for room.
     pub(super) fn undo_cuts(&mut self) -> bool {
         if self.patience.cut.is_empty() {
             return false;
         }
-        if self.wired().room() < ROOM || self.patience.warned_lately() {
+        if !self.patience.calm() || self.patience.warned_lately() {
             return true;
         }
         let now = self.patience.now;
@@ -278,6 +315,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// the budget shrinks larger ones to that before its last resort looks at them. Not one that
     /// takes more than `left` bytes, unless it is the `first` of the step.
     fn undo_cut(&mut self, key: usize, left: u64, first: bool) -> Undone {
+        // The smaller copy is not there yet: the texture still has its levels, and is about to lose
+        // them (`incoming.rs`).
+        if self.incoming.is_wished(key) {
+            return Undone::Later;
+        }
         let Some(t) = self.textures.get(&key).filter(|t| self.shrunk.contains(&key) && !t.kept_from_memory()) else {
             return Undone::Over;
         };

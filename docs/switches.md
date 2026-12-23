@@ -345,7 +345,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
 | `BAREMETAL_TEXTURE_KEEP_PLACED_SRV` | bool | off | only 1 | experimental | Keeps a compatible placed texture SRV until its evicted replacement is ready (#627) |
 | `BAREMETAL_TEXTURE_MARKS` | bool | off | only 1 | experimental | 1: writes, mappings and placements the host hears of say which textures are read again, before work names them |
-| `BAREMETAL_TEXTURE_PATIENCE` | bool | off | only 1 | experimental | 1: the budget shrinks shown textures after 5 s unnamed, its last resort after 10 s past the wired ceiling, undone first |
+| `BAREMETAL_TEXTURE_PATIENCE` | bool | off | only 1 | experimental | 1: the budget shrinks shown textures after 5 s unnamed; its last resort waits 15 of 20 s past the ceiling and is undone |
 | `BAREMETAL_TEXTURE_SCAN_MBPS` | int | 300 | value | experimental | MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit |
 | `BAREMETAL_TEXTURE_SUBRESOURCE_SYNC` | bool | off | only 1 | experimental | 1 hashes, uploads and copies back texture memory by mip and array slice, only the changed ones (#14, expires 2026-12-17) |
 | `BAREMETAL_TEXTURE_TOPS_WHEN_NAMED` | bool | off | number | experimental | A texture made without its finest mips gets them once work names it, not when the title maps them (loading) |

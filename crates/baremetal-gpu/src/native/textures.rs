@@ -5562,7 +5562,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // default because compute dispatches or missed bindless reads can sample an unchanged
         // heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
-        let cold_idle = self.patience.idle(COLD_HEAP_IDLE, serial, false);
+        let cold_idle = self.cold_idle(COLD_HEAP_IDLE);
         let (mut candidates, mut cold_heap, mut shrinkable, mut shown) = (Vec::new(), Vec::new(), Vec::new(), 0);
         // Visit in map order, retaining only the keys that need a new stamp. No other
         // texture's eligibility depends on that stamp.

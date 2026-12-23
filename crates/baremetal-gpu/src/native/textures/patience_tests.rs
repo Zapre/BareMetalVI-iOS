@@ -116,12 +116,17 @@ fn patient() -> Patience {
     Patience { on: true, ..Patience::default() }
 }
 
+/// Wired memory of `bytes` under the phone's ceiling.
+fn wired(bytes: u64) -> Wired {
+    Wired { ceiling: CEILING, now: Some(bytes) }
+}
+
 /// Wired memory passes its ceiling in all three runs, and the last resort cut 6,411, 3,199 and 1,502
-/// textures there, in `cuts-1` for one look 34 MiB past it. It is never past it for ten seconds.
+/// textures there, in `cuts-1` for one look 34 MiB past it. The longest peak takes ten seconds.
 #[test]
 fn the_last_resort_does_not_act_at_the_peaks_of_three_logged_runs() {
     for run in &RUNS {
-        let (mut p, mut serial, mut at, mut read) = (patient(), 0, 0.0, (f64::MIN, 0));
+        let (mut p, mut serial, mut at, mut read) = (patient(), 0, 0.0, (f64::MIN, wired(0)));
         let (mut before, mut now, mut longest) = (0, 0, Duration::ZERO);
         while at < run.seconds() {
             serial += 1;
@@ -129,28 +134,61 @@ fn the_last_resort_does_not_act_at_the_peaks_of_three_logged_runs() {
             p.submission(serial);
             // The host reads it twice a second.
             if at - read.0 >= 0.5 {
-                read = (at, run.wired_at(at).saturating_sub(CEILING));
+                read = (at, wired(run.wired_at(at)));
             }
             p.look(read.1);
             longest = longest.max(p.past_for());
             // A check over the budget may come at any submission.
-            if read.1 > 0 {
-                before += usize::from(Patience::default().acts(read.1));
-                now += usize::from(p.acts(read.1));
+            if read.1.excess() > 0 {
+                before += usize::from(Patience::default().acts(read.1.excess()));
+                now += usize::from(p.acts(read.1.excess()));
             }
             at += run.step(at);
         }
         eprintln!("{}: {before} submissions past the ceiling, for {longest:?} at a time; acts at {now}", run.name);
         assert!(before > 0, "{}: without the wait it may act", run.name);
         assert_eq!(now, 0, "{}: a peak that falls again by itself", run.name);
-        assert!(longest < HOLD, "{}: {longest:?}", run.name);
+        assert!(longest + secs(5.0) < HOLD, "{}: by five seconds, not by a hair: {longest:?}", run.name);
     }
 }
 
-/// Memory that stays past its ceiling, or is far past it, is acted on; one look at or below it
-/// begins the wait again.
+/// `cuts-1` stays between 5,218 and 5,623 MiB for six minutes, but for six looks of its own between 1,548
+/// and 4,843, each no longer than the five seconds to the next one. Under a ceiling of 5,200 MiB the
+/// last resort acts once, and at none of the six what it cut comes back.
 #[test]
-fn the_last_resort_acts_after_ten_seconds_at_once_far_past_and_after_a_warning() {
+fn the_low_looks_of_a_logged_run_decide_nothing() {
+    let run = &RUNS[2];
+    let ceiling = 5200 * MIB;
+    let (mut p, mut serial, mut at) = (patient(), 0, 116.0 * EVERY);
+    let (mut cut, mut cuts, mut back, mut low, mut last) = (false, Vec::new(), 0, 0, 0);
+    while at < 188.0 * EVERY {
+        let row = (at / EVERY) as usize;
+        let now = Wired { ceiling, now: Some(u64::from(run.wired[row]) * MIB) };
+        low += usize::from(now.excess() == 0 && last != row);
+        last = row;
+        serial += 1;
+        p.clock = Some(secs(at));
+        p.submission(serial);
+        p.look(now);
+        if !cut && now.excess() > 0 && p.acts(now.excess()) {
+            cut = true;
+            cuts.push(at - 116.0 * EVERY);
+        }
+        if cut && p.calm() {
+            cut = false;
+            back += 1;
+        }
+        at += run.step(at);
+    }
+    eprintln!("cut after {cuts:.1?} s, brought back {back} times at {low} low looks");
+    assert_eq!((low, cuts.len(), back), (6, 1, 0));
+    assert!((15.0..15.1).contains(&cuts[0]));
+}
+
+/// Memory that stays past its ceiling, or is far past it, is acted on. A look or two at or below it
+/// are not counted, and do not begin the wait again.
+#[test]
+fn the_last_resort_acts_after_15_of_20_seconds_at_once_far_past_and_after_a_warning() {
     for pace in PACES {
         let step = 1.0 / (pace * PER_PICTURE);
         // The seconds at which it first may act, with memory `past` its ceiling at each time.
@@ -160,7 +198,7 @@ fn the_last_resort_acts_after_ten_seconds_at_once_far_past_and_after_a_warning()
                 serial += 1;
                 p.clock = Some(secs(at));
                 p.submission(serial);
-                p.look(past(at));
+                p.look(wired(CEILING + past(at)));
                 if warned.is_some_and(|w| at >= w && at < w + step) {
                     p.warn();
                 }
@@ -171,21 +209,25 @@ fn the_last_resort_acts_after_ten_seconds_at_once_far_past_and_after_a_warning()
             }
             None
         };
-        let near = |at: Option<f64>, want: f64| at.is_some_and(|at| at >= want - 1e-6 && at <= want + 2.0 * step);
-        assert!(near(first(&|_| 34 * MIB, None), 10.0), "past it all the time, {pace} pictures a second");
-        assert!(near(first(&|_| 512 * MIB, None), 10.0), "not more than 512 MiB past it");
+        let near = |at: Option<f64>, want: f64| at.is_some_and(|at| at >= want - 1e-6 && at <= want + 3.0 * step);
+        assert!(near(first(&|_| 34 * MIB, None), 15.0), "past it all the time, {pace} pictures a second");
+        assert!(near(first(&|_| 512 * MIB, None), 15.0), "not more than 512 MiB past it");
         assert!(near(first(&|at| if at < 3.0 { 34 * MIB } else { 513 * MIB }, None), 3.0), "far past it: at once");
-        assert!(near(first(&|at| if (9.0..9.5).contains(&at) { 0 } else { 34 * MIB }, None), 19.5), "a break: ten seconds more");
-        assert_eq!(first(&|at| if at % 10.0 < 9.0 { 400 * MIB } else { 0 }, None), None, "peaks of nine seconds");
+        assert!(near(first(&|at| if (9.0..9.5).contains(&at) { 0 } else { 34 * MIB }, None), 15.5), "a low look: half a second more");
+        // One look in ten, or five seconds of twenty: about as often as in the worst run, and worse than any.
+        let every = first(&|at| if at % 5.0 >= 4.5 { 0 } else { 34 * MIB }, None).unwrap();
+        assert!((16.0..18.0).contains(&every), "one look in ten is low: {every}");
+        assert_eq!(first(&|at| if at % 20.0 < 14.9 { 400 * MIB } else { 0 }, None), None, "14.9 of 20 seconds");
+        assert_eq!(first(&|at| if at % 2.0 < 1.0 { 400 * MIB } else { 0 }, None), None, "half of the time");
         assert!(near(first(&|_| 34 * MIB, Some(4.0)), 4.0), "the system warned: at once");
-        assert!(near(first(&|at| if at < 15.0 { 0 } else { 34 * MIB }, Some(4.0)), 25.0), "it warned long ago");
+        assert!(near(first(&|at| if at < 15.0 { 0 } else { 34 * MIB }, Some(4.0)), 30.0), "it warned long ago");
     }
     // Nobody looked for a while (the app was away): nothing is known of that time.
     let mut p = patient();
-    for (serial, at) in [(1, 0.0), (2, 1.0), (3, 60.0), (4, 61.0)] {
+    for (serial, at) in [0.0, 1.0, 10.0, 20.0, 30.0, 60.0, 61.0].into_iter().enumerate() {
         p.clock = Some(secs(at));
-        p.submission(serial);
-        p.look(MIB);
+        p.submission(serial as u64);
+        p.look(wired(CEILING + MIB));
         assert!(!p.acts(MIB), "at {at} s");
     }
     // Off: as without the wait.
@@ -300,12 +342,12 @@ pub(in crate::native::textures) fn shown(n: usize, side: u32) -> (Title<Recordin
 }
 
 /// The phone's wired memory is `now` MiB.
-fn wire(t: &mut Title<Recording>, now: u64) {
-    t.patience.wired = Some(Wired { ceiling: CEILING, now: Some(now * MIB) });
+pub(in crate::native::textures) fn wire(t: &mut Title<Recording>, now: u64) {
+    t.patience.wired = Some(wired(now * MIB));
 }
 
 /// Submissions from time `at` for `long` seconds at `pace` pictures a second, until `done`. The time.
-fn run(t: &mut Title<Recording>, at: f64, long: f64, pace: f64, mut done: impl FnMut(&mut Title<Recording>) -> bool) -> f64 {
+pub(in crate::native::textures) fn run(t: &mut Title<Recording>, at: f64, long: f64, pace: f64, mut done: impl FnMut(&mut Title<Recording>) -> bool) -> f64 {
     let step = 1.0 / (pace * PER_PICTURE);
     let mut now = at;
     while now < at + long {
@@ -350,9 +392,9 @@ fn a_shown_texture_keeps_its_levels_for_seconds_at_either_pace() {
     }
 }
 
-/// The budget is full and wired memory 34 MiB past its ceiling: the last resort waits ten seconds
-/// in which every look finds it so. Below the ceiling the texture gets its size back, though the
-/// budget is as full as before.
+/// The budget is full and wired memory 34 MiB past its ceiling: the last resort waits until it was so
+/// for 15 seconds, a low look in between or not. Once there was room for five seconds the texture
+/// gets its size back, though the budget is as full as before.
 #[test]
 fn the_last_resort_waits_and_what_it_cut_comes_back() {
     for pace in PACES {
@@ -363,16 +405,17 @@ fn the_last_resort_waits_and_what_it_cut_comes_back() {
         wire(&mut t, 7000);
         let at = run(&mut t, 0.0, 20.0, pace, |t| t.textures[&1].dropped != 0);
         assert!(at >= 20.0, "wired memory below its ceiling: never");
-        // Nine seconds past it, one look below, then past it for good.
+        // Fourteen seconds past it, a look that finds little (the GPU stood still), then past it for good.
         wire(&mut t, 7202);
-        let at = run(&mut t, at, 9.0, pace, |t| t.textures[&1].dropped != 0);
-        assert_eq!(t.textures[&1].dropped, 0, "{pace}: nine seconds are not enough");
-        wire(&mut t, 7168);
-        let at = run(&mut t, at, 0.01, pace, |_| true);
+        let since = at;
+        let at = run(&mut t, at, 14.0, pace, |t| t.textures[&1].dropped != 0);
+        assert_eq!(t.textures[&1].dropped, 0, "{pace}: fourteen seconds are not enough");
+        wire(&mut t, 1700);
+        let at = run(&mut t, at, 0.5, pace, |_| false);
         wire(&mut t, 7202);
-        let cut = run(&mut t, at, 60.0, pace, |t| t.textures[&1].dropped != 0) - at;
+        let cut = run(&mut t, at, 60.0, pace, |t| t.textures[&1].dropped != 0) - since;
         let check = 64.0 / (pace * PER_PICTURE) + 0.2;
-        assert!((10.0 - 0.1..10.0 + check).contains(&cut), "{pace}: {cut}");
+        assert!((15.5 - 0.1..15.5 + check).contains(&cut), "{pace}: {cut}");
         assert_eq!(t.textures[&1].dropped, 6, "256 texels a side down to 4");
         assert_eq!(t.patience.cut, [1]);
         assert!(t.textures[&1].host_bytes * 100 < whole && t.host.texture_in_use(1));
@@ -380,9 +423,18 @@ fn the_last_resort_waits_and_what_it_cut_comes_back() {
         wire(&mut t, 7000);
         let at = run(&mut t, 100.0, 10.0, pace, |t| t.textures[&1].dropped != 6);
         assert_eq!(t.textures[&1].dropped, 6, "168 MiB of room: not yet");
+        // Nor at a low look now and then, or at 4.9 seconds of them.
+        let mut at = at;
+        for (low, high) in [(0.5, 2.0), (0.5, 0.5), (4.9, 0.5)] {
+            wire(&mut t, 1700);
+            at = run(&mut t, at, low, pace, |_| false);
+            wire(&mut t, 7202);
+            at = run(&mut t, at, high, pace, |_| false);
+            assert_eq!(t.textures[&1].dropped, 6, "{pace}: {low} s of room");
+        }
         wire(&mut t, 7168 - 256);
         let back = run(&mut t, at, 10.0, pace, |t| t.textures[&1].dropped != 6) - at;
-        assert!(back < 0.6, "{pace}: {back}");
+        assert!((4.99..5.6).contains(&back), "{pace}: {back}");
         assert_eq!(t.textures[&1].dropped, 0, "the size it had");
         assert_eq!(t.textures[&1].host_bytes, whole);
         assert!(!t.shrunk.contains(&1) && t.patience.cut.is_empty());
@@ -410,10 +462,56 @@ fn the_last_resort_does_not_wait_far_past_the_ceiling_or_after_a_warning() {
     // The next check over the budget is at most 64 submissions away.
     let check = 64.0 / (2.5 * PER_PICTURE) + 0.1;
     assert!(cut_after(7202, false, false) <= check, "without the switch: at one look");
-    assert!(cut_after(7202, false, true) >= 10.0);
-    assert!(cut_after(7168 + 512, false, true) >= 10.0);
+    assert!(cut_after(7202, false, true) >= 15.0);
+    assert!(cut_after(7168 + 512, false, true) >= 15.0);
     assert!(cut_after(7168 + 513, false, true) <= check);
     assert!(cut_after(7202, true, true) <= check);
+}
+
+/// When the last resort acts at once it takes what work named no more for a second, and as many
+/// submissions as without the switch, not for five.
+#[test]
+fn in_an_emergency_a_second_without_a_name_is_enough() {
+    for pace in PACES {
+        for (now, warned, urgent) in [(7168 + 513, false, true), (7202, true, true), (7202, false, false)] {
+            let (mut t, _memory) = shown(1, 256);
+            t.set_texture_budget(1);
+            wire(&mut t, 7202);
+            // Past its ceiling for long, with the texture named all the time.
+            let at = run(&mut t, 0.0, 30.0, pace, |t| {
+                let serial = t.budget.serial;
+                t.textures.get_mut(&1).unwrap().used = serial;
+                false
+            });
+            assert_eq!(t.textures[&1].dropped, 0, "named: never");
+            wire(&mut t, now);
+            if warned {
+                t.patience.warn();
+            }
+            let cut = run(&mut t, at, 60.0, pace, |t| t.textures[&1].dropped != 0) - at;
+            let (submission, idle) = (1.0 / (pace * PER_PICTURE), if urgent { 1.0 } else { 5.0 });
+            let least = f64::max(idle, 128.0 * submission);
+            let check = 64.0 * submission + 0.2;
+            assert!((least - 0.1..least + check).contains(&cut), "{pace}, {now} MiB, warned {warned}: {cut}");
+        }
+    }
+}
+
+/// A texture that is cut, named (whole again) and cut once more is one texture to bring back.
+#[test]
+fn a_texture_cut_twice_is_listed_once() {
+    let (mut t, _memory) = shown(3, 64);
+    wire(&mut t, 7202);
+    for _ in 0..20 {
+        assert!(t.shrink_deep_to(vec![(1, 0, 1), (2, 0, 2), (3, 0, 3)], u64::MAX) > 0);
+        t.restore_shrunk(1);
+        assert!(!t.shrunk.contains(&1));
+        assert!(t.shrink_deep_to(vec![(1, 0, 4)], u64::MAX) > 0);
+        assert_eq!(t.patience.cut, [2, 3, 1], "the last named last");
+        t.restore_shrunk(2);
+        t.restore_shrunk(3);
+        t.restore_shrunk(1);
+    }
 }
 
 /// What was cut comes back a few at a time, what was named last first, each step after a look at
@@ -496,10 +594,11 @@ fn a_cut_copy_comes_back_filled_and_no_larger_than_it_was() {
     let size = s.info.size;
     s.unmap(0, size);
     wire(&mut s.t, 6000);
-    for i in 0..4 {
+    for i in 0..12 {
         s.t.patience.clock = Some(secs(100.0 + f64::from(i)));
         s.t.sync_dirty();
     }
+    assert!(s.t.patience.stepped.is_some(), "it was looked at");
     assert_eq!((s.dropped(), s.shown(), s.t.cut_now()), (8, small, 1), "nothing to read it from");
     s.map(0, size);
     s.memory.fill(0x33);
@@ -531,6 +630,75 @@ fn a_cut_copy_comes_back_filled_and_no_larger_than_it_was() {
     assert_eq!(s.dropped(), floor);
 }
 
+/// A scene with filled-first textures and patience, its texture cut by the last resort: smaller at the
+/// next sync, not yet.
+fn cut_scene() -> Scene {
+    let mut s = Scene::with(None, |t| {
+        t.incoming.fill_first = true;
+        t.marks = marks::Marks::new(false);
+        t.patience = patient();
+        t.cold_heap_evict = true;
+    });
+    s.t.shrink(KEY);
+    s.t.sync_dirty();
+    wire(&mut s.t, 7202);
+    s.t.patience.clock = Some(secs(100.0));
+    s.t.keep_to_budget();
+    assert!(s.t.shrink_deep_to(vec![(KEY, 0, 0)], u64::MAX) > 0);
+    s
+}
+
+/// With `BAREMETAL_TEXTURE_FILL_FIRST=1` a cut texture has its levels until the smaller copy is
+/// filled. A step that comes in between leaves it on the list: it is cut all the same.
+#[test]
+fn a_cut_that_is_not_there_yet_is_undone_later() {
+    let mut s = cut_scene();
+    let tail = s.dropped();
+    assert!(tail < 8 && s.t.incoming.is_wished(KEY));
+    // Room for ten seconds before the next sync.
+    wire(&mut s.t, 1700);
+    for i in 0..20 {
+        s.t.patience.clock = Some(secs(101.0 + f64::from(i) / 2.0));
+        s.t.keep_to_budget();
+    }
+    assert!(s.t.patience.stepped.is_some(), "steps were made");
+    assert_eq!((s.dropped(), &s.t.patience.cut), (tail, &[KEY].into()), "still listed");
+    s.t.sync_dirty();
+    assert_eq!(s.dropped(), 8, "cut");
+    for i in 0..20 {
+        s.t.patience.clock = Some(secs(120.0 + f64::from(i)));
+        s.t.sync_dirty();
+    }
+    assert_eq!((s.dropped(), s.texel(tail)), (tail, 0x33), "back at the size it had");
+}
+
+/// A cut texture is on its way back when it is named, and its memory is gone at that moment: it
+/// stays small, and stays listed for when the memory is there.
+#[test]
+fn a_cut_texture_named_without_its_memory_is_still_brought_back() {
+    let mut s = cut_scene();
+    let tail = s.dropped();
+    s.t.sync_dirty();
+    assert_eq!(s.dropped(), 8);
+    let key = s.t.patience.cut.pop_back();
+    assert_eq!(key, Some(KEY));
+    assert!(s.t.wish_uncut(KEY, tail));
+    let size = s.info.size;
+    s.unmap(0, size);
+    s.t.restore_shrunk(KEY);
+    s.t.sync_dirty();
+    assert_eq!((s.dropped(), s.t.incoming.is_wished(KEY), &s.t.patience.cut), (8, false, &[KEY].into()));
+    // The memory comes back, and nobody names it.
+    s.map(0, size);
+    s.memory.fill(0x33);
+    wire(&mut s.t, 6000);
+    for i in 0..40 {
+        s.t.patience.clock = Some(secs(110.0 + f64::from(i)));
+        s.t.sync_dirty();
+    }
+    assert_eq!((s.dropped(), s.texel(tail)), (tail, 0x33), "the size it had");
+}
+
 /// Off, nothing of this is done: no time, no list of what was cut.
 #[test]
 fn off_the_budget_acts_as_before() {
@@ -541,6 +709,6 @@ fn off_the_budget_acts_as_before() {
     wire(&mut t, 7169);
     t.keep_to_budget();
     assert_eq!(t.textures[&1].dropped, 6, "one look past the ceiling");
-    assert!(t.patience.cut.is_empty() && t.patience.seen.is_empty());
-    assert_eq!(t.patience.idle(128, 500, false), 128);
+    assert!(t.patience.cut.is_empty() && t.patience.seen.is_empty() && t.patience.past.is_empty());
+    assert_eq!((t.patience.idle(128, 500, false), t.cold_idle(128)), (128, 128));
 }

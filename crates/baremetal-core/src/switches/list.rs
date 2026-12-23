@@ -625,7 +625,7 @@ super::switches! {
     TEXTURE_MARKS: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: writes, mappings and placements the host hears of say which textures are read again, before work names them";
     TEXTURE_PATIENCE: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: the budget shrinks shown textures after 5 s unnamed, its last resort after 10 s past the wired ceiling, undone first";
+        "1: the budget shrinks shown textures after 5 s unnamed; its last resort waits 15 of 20 s past the ceiling and is undone";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_SUBRESOURCE_SYNC: Bool = "off", Gpu, Experimental, OnlyOne,
