@@ -1,13 +1,14 @@
 //! `BAREMETAL_TABLE_AHEAD` and the quick run change nothing but time: hosts told the same random life of a title
 //! hold the same in every slot after every table.
 use super::mirror_cache::PrepMode;
-use super::mirror_tests::Recording;
+use super::mirror_tests::{EntryDetail, Recording};
 use super::*;
 use crate::descriptor::View;
 use crate::native::list::Records;
 use crate::native::memory::{PoolInfo, PoolObserver};
 use crate::native::regions::Regions;
 use crate::native::table_ahead::Ahead;
+use crate::native::typed_entries::{Rule, TypedEntries};
 
 const PAGE: u64 = 1 << 16;
 /// The title's addresses the views lie at, and how many 64 KiB pages of them.
@@ -39,6 +40,9 @@ struct World {
     next_pool: usize,
     keys: [usize; 6],
     frame: u64,
+    /// The programs say which entries they open as typed buffers, which the hosts after the first
+    /// go by (`BAREMETAL_TYPED_VIEWS=entry`).
+    by_entry: bool,
 }
 
 /// What a slot holds. Memory a host made for itself has no address both know.
@@ -80,7 +84,7 @@ impl World {
         let base = 0x5e00_0000_0000 + (seed as usize & 0xffff) * 0x1_0000;
         let mut w = World {
             rng: Rng(seed | 1), hosts, records, views: Vec::new(), pools: Vec::new(), next_pool: 0,
-            keys: std::array::from_fn(|n| base + n * 0x100), frame: 100,
+            keys: std::array::from_fn(|n| base + n * 0x100), frame: 100, by_entry: false,
         };
         (0..3).for_each(|_| w.make_pool());
         (0..14).for_each(|_| w.map());
@@ -267,6 +271,57 @@ impl World {
         Ok(())
     }
 
+    /// What a program opens as typed buffers, of a table of `width` entries; `None`: nobody knows.
+    fn opened(&mut self, width: usize) -> Option<TypedEntries> {
+        let mut set = TypedEntries::default();
+        set.elsewhere = self.rng.below(3) == 0;
+        for _ in 0..self.rng.below(5) {
+            assert!(set.add(0, self.rng.below(width as u64 + 9) as u32));
+        }
+        (self.rng.below(12) != 0).then_some(set)
+    }
+
+    /// Whether every host shows a program what the first does, which gives a texture to all it may
+    /// open: the entries it opens as typed buffers with theirs, the others but for theirs.
+    fn opened_alike(&self, binding: &Binding, at: usize) -> Result<(), String> {
+        let texture = |n: usize, i: usize| {
+            let (h, heap) = &self.hosts[n];
+            h.backend.details.borrow().get(&(std::ptr::from_ref(&heap.heap) as usize, i)).copied()
+        };
+        // Any other is mirrored again before a table's program reads it, or is a view the title freed.
+        let current = |n: usize, i: usize| {
+            let (h, heap) = &self.hosts[n];
+            heap.mirrored.borrow().get(&i).is_some_and(|s| {
+                s.record == h.entry_record(heap, i)
+                    && h.stamp_current(s, h.memory.generation(), h.resources_epoch.get())
+                    && crate::descriptor::view_records().get(s.record).is_ok()
+            })
+        };
+        let reach = at..(at + binding.table_entries[0].1.max(16)).min(SLOTS);
+        let wanted = |i: usize| {
+            binding.typed_buffers
+                && reach.contains(&i)
+                && binding.typed_entries.is_none_or(|set| set.list().contains(&(0, i - at)))
+        };
+        let anywhere = binding.heap_typed_buffers && binding.typed_entries.is_none_or(|set| set.elsewhere);
+        for (n, i) in (1..self.hosts.len()).flat_map(|n| (0..SLOTS).map(move |i| (n, i))) {
+            let (first, here) = (self.slot(0, i), self.slot(n, i));
+            let (all, mark) = (first.typed, here.typed);
+            let (given, shown) = (texture(0, i), texture(n, i));
+            let same = (first.entry, first.words) == (here.entry, here.words);
+            let right = match (current(0, i), current(n, i)) {
+                (true, true) if given == shown => same && mark == all,
+                // Left without its texture, it keeps its mark for the program that needs it.
+                (true, true) => same && shown == Some(EntryDetail::Buffer(None)) && mark.0 && !wanted(i),
+                (a, b) => a == b || !reach.contains(&i),
+            };
+            if !right || wanted(i) && mark.0 || anywhere && mark.1 {
+                return Err(format!("host {n}, slot {i} of {reach:?}, wanted: {}\n{given:?} {all:?} {first:x?}\n{shown:?} {mark:?} {here:x?}", wanted(i)));
+            }
+        }
+        Ok(())
+    }
+
     fn step(&mut self) -> Result<(), String> {
         self.frame += 1;
         self.write();
@@ -283,13 +338,17 @@ impl World {
         });
         for _ in 0..1 + self.rng.below(5) {
             let (at, width) = (self.rng.below(SLOTS as u64) as usize, 1 + self.rng.below(90) as usize);
-            let binding = Binding { table_entries: vec![(0, width)], typed_buffers: self.rng.below(2) == 0, ..Binding::default() };
+            let mut binding = Binding { table_entries: vec![(0, width)], typed_buffers: self.rng.below(2) == 0, ..Binding::default() };
+            if self.by_entry {
+                binding.typed_entries = self.opened(width);
+                binding.heap_typed_buffers = binding.typed_buffers && self.rng.below(3) == 0;
+            }
             for (h, heap) in &self.hosts {
                 let root = [Some(Root::Table(heap.clone(), at))];
                 h.remirror_tables(&root, Some(&binding));
                 h.materialize_typed_buffers(&root, Some(&binding), Some(heap));
             }
-            self.alike()?;
+            if self.by_entry { self.opened_alike(&binding, at)? } else { self.alike()? }
             if self.rng.below(2) == 0 {
                 self.event();
             }
@@ -324,4 +383,63 @@ fn looking_ahead_leaves_every_slot_as_it_was() {
 fn both_ways_to_keep_a_slot_leave_every_slot_as_it_was() {
     let mut w = World::new(0x3c6e_f372_fe94_f82b, &[(PrepMode::On, 0), (PrepMode::Off, 0)], true);
     w.live(800).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A program with computed indices gives an entry the texture of the record the title has there now.
+/// The record it was mirrored from, put back, shows its own view again.
+#[test]
+fn an_entry_written_twice_since_a_table_shows_its_own_view() {
+    let mut w = World::new(5, &[(PrepMode::On, 0)], false);
+    let (h, heap) = &w.hosts[0];
+    h.backend.capture_details.set(true);
+    let pool = PoolInfo { id: 9, base: BASE + 0x9000_0000, len: 1 << 20, memory_entry: None };
+    h.memory.mapped(AT as usize, pool.len, &pool, 0);
+    let view = |page: u64, format: u32| {
+        let (mut res, mut d) = ([0u32; 14], [0u32; 16]);
+        let address = AT + page * PAGE;
+        res[0] = 1;
+        (d[0], d[1], d[6], d[10], d[11]) = (format, 1, 16, address as u32, (address >> 32) as u32);
+        View::Placed(false, res, d)
+    };
+    let at = w.records[3 * 8..].as_mut_ptr();
+    // SAFETY: a record's bytes in the heap the test holds.
+    let bytes = || unsafe { at.cast::<[u8; 12]>().read_volatile() };
+    let root = |first| [Some(Root::Table(heap.clone(), first))];
+    let table = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+    let shown = || (heap.heap.borrow()[&3].0, h.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, 3)]);
+    crate::descriptor::record(at as u64, view(1, 41));
+    let first = bytes();
+    h.remirror_tables(&root(0), Some(&table));
+    assert_eq!(shown(), (pool.base + PAGE as usize, EntryDetail::Buffer(None)));
+    crate::descriptor::record(at as u64, view(2, 10));
+    let computed = Binding { typed_buffers: true, heap_typed_buffers: true, ..table.clone() };
+    h.materialize_typed_buffers(&root(100), Some(&computed), Some(heap));
+    assert_eq!(shown(), (pool.base + 2 * PAGE as usize, EntryDetail::Buffer(Some((Format::Rgba16Float, false)))));
+    // SAFETY: as above.
+    unsafe { at.cast::<[u8; 12]>().write_volatile(first) };
+    let typed = Binding { typed_buffers: true, ..table };
+    h.remirror_tables(&root(0), Some(&typed));
+    h.materialize_typed_buffers(&root(0), Some(&typed), Some(heap));
+    assert_eq!(shown(), (pool.base + PAGE as usize, EntryDetail::Buffer(Some((Format::R32Float, false)))));
+}
+
+/// `BAREMETAL_TYPED_VIEWS=entry`: fewer textures, and none that a program opens is missing.
+#[test]
+fn a_program_finds_every_entry_it_opens_as_typed_with_its_texture() {
+    use PrepMode::{Off, On};
+    let worlds = std::env::var("BAREMETAL_TABLE_WORLDS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4);
+    for n in 1..=worlds {
+        let seed = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut w = World::new(seed, &[(On, 0), (On, 0), (Off, 0)], n % 2 == 0);
+        w.by_entry = true;
+        let rules = [None, Some("entry"), Some("entry")];
+        for ((h, _), rule) in w.hosts.iter_mut().zip(rules) {
+            h.backend.capture_details.set(true);
+            h.replay_in_run = true;
+            h.typed_rule = Rule::of(rule);
+        }
+        w.live(1500).unwrap_or_else(|e| panic!("seed {seed:x}: {e}"));
+        let made: Vec<_> = w.hosts.iter().map(|(h, _)| h.typed_views()).collect();
+        assert!(made[0] > 5_000 && made[1..].iter().all(|&n| n > 500 && n * 2 < made[0]), "textures of each host: {made:?}");
+    }
 }

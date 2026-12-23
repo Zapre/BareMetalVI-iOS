@@ -27,8 +27,8 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
-    details: RefCell<HashMap<(usize, usize), EntryDetail>>,
-    capture_details: Cell<bool>,
+    pub(super) details: RefCell<HashMap<(usize, usize), EntryDetail>>,
+    pub(super) capture_details: Cell<bool>,
     /// What the title's threads do as the host writes entries: at that count of [`Self::writes`], earliest last.
     #[allow(clippy::type_complexity)]
     meanwhile: RefCell<Vec<(u64, Box<dyn FnOnce()>)>>,

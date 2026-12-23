@@ -110,12 +110,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         deps: (u64, u64),
         mode: PrepMode,
-        promote_typed: bool,
+        promote: &TypedPromote,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
             if mode == PrepMode::On && (self.replay_in_run || !matches!(kind, Quick::General)) {
-                let n = self.quick_run_prefix(heap, entries, views, deps, promote_typed);
+                let n = self.quick_run_prefix(heap, entries, views, deps, promote);
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -145,7 +145,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         entries: &[Classified],
         views: &Views,
         (memory, epoch): (u64, u64),
-        promote_typed: bool,
+        promote: &TypedPromote,
     ) -> usize {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
@@ -302,6 +302,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !mirrored.get(&index).is_some_and(|s| s.quick_buffer) {
                         forget_views(index);
                     }
+                    let promote_typed = promote.wants(index);
                     self.replay_in_place(heap, index, kept, promote_typed, (addresses.as_deref(), strides.as_deref()));
                     match kept.title {
                         Some(view) => drop(title.insert(index, view)),

@@ -4,6 +4,9 @@
 //! constant buffers, 19,000 plain buffer views, 14,000 bytes that are no view, 17,000 views with a
 //! kept snapshot. The frame study of the notes binds 136 tables over and over and shows none of it.
 //!
+//! `BAREMETAL_STUDY_TYPED=1`: every second command is of a program with typed buffers that opens one
+//! of its entries so, and a sixth of the placed views are structured ones of 4, 8 and 16 bytes, some
+//! 1,900 a frame (that build: 1,970 a frame through the general path, 1,540 asked for a texture).
 //! `BAREMETAL_STUDY_PROFILE=<file>`: the addresses this thread was at, a thousand times a second.
 use super::mirror_tests::{Flat, Recording};
 use super::*;
@@ -168,12 +171,22 @@ fn fresh_tables_study() {
         (d[1], d[6], d[7], d[10], d[11]) = (1, 64, 48, address as u32, (address >> 32) as u32);
         View::Placed(false, res, d)
     };
+    let structured = |r: usize, at: usize| {
+        let (mut res, mut d) = ([0; 14], [0; 16]);
+        let address = place(at) as u64;
+        res[0] = 1;
+        (d[1], d[6], d[7], d[10], d[11]) = (1, 64, 4 << (r % 3), address as u32, (address >> 32) as u32);
+        View::Placed(false, res, d)
+    };
     let mut random = Random(0x243f_6a88_85a3_08d3);
     let textures: Vec<_> = (0..TEXTURES).map(|i| words(View::Shader(resource(BUFFERS + i), None))).collect();
     let typed: Vec<_> = (0..800).map(|i| words(shader(i % BUFFERS, i * 64, 64, 0, 41))).collect();
     let mut constants: Vec<_> = (0..1_600).map(|_| words(constant(random.next()))).collect();
     let mut placeds: Vec<_> = (0..4_000).map(|_| words(placed(random.next()))).collect();
     let mut shaders: Vec<_> = (0..3_000).map(|_| words(shader(page(random.next()) % BUFFERS, random.next() % 1000, 16, 48, 0))).collect();
+
+    let small = number("BAREMETAL_STUDY_TYPED", 0) != 0;
+    let mut smalls: Vec<_> = (0..if small { 2_400 } else { 0 }).map(|_| words(structured(random.next(), random.next()))).collect();
 
     let color = {
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
@@ -183,8 +196,12 @@ fn fresh_tables_study() {
     // Of each fresh table the shader names four entries; what follows may be anything.
     let mut binding = super::mirror_tests::reading(4);
     binding.table_entries = vec![(0, 4), (1, SHARED_WIDTH)];
-    let compute = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding.clone()) });
-    let (graphics, binding) = (Rc::new(()), Rc::new(binding));
+    let mut opens = super::super::typed_entries::TypedEntries::default();
+    assert!(opens.add(0, 1));
+    let typed_binding = Binding { typed_buffers: true, typed_entries: Some(opens), ..binding.clone() };
+    let [compute, typed_compute] =
+        [&binding, &typed_binding].map(|b| Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(b.clone()) }));
+    let (graphics, binding, typed_binding) = (Rc::new(()), Rc::new(binding), Rc::new(typed_binding));
     let fence = Cell::new(0u64);
     let mut signal = 0;
     let mut at = 0;
@@ -199,13 +216,14 @@ fn fresh_tables_study() {
     };
     for frame in 0..warm + frames {
         // Half the views of a frame are new ones.
-        for (list, k) in [(&mut constants, 0), (&mut placeds, 1), (&mut shaders, 2)] {
+        for (list, k) in [(&mut constants, 0), (&mut placeds, 1), (&mut shaders, 2), (&mut smalls, 3)] {
             let half = list.len() / 2;
             for i in 0..half {
                 let view = match k {
                     0 => constant(random.next()),
                     1 => placed(random.next()),
-                    _ => shader(page(random.next()) % BUFFERS, random.next() % 1000, 16, 48, 0),
+                    2 => shader(page(random.next()) % BUFFERS, random.next() % 1000, 16, 48, 0),
+                    _ => structured(random.next(), random.next()),
                 };
                 list[(frame % 2) * half + i] = words(view);
             }
@@ -236,6 +254,7 @@ fn fresh_tables_study() {
                     // A submission's textures are few and come again; the next one's are others.
                     let w = match k {
                         0..11 => constants[r / 65 % constants.len()],
+                        11..23 if small && r / 65 % 6 == 0 => smalls[r / 390 % smalls.len()],
                         11..23 => placeds[r / 65 % placeds.len()],
                         23..31 => shaders[r / 65 % shaders.len()],
                         31..45 => [0x0bad_0000 + (r / 65 % 3) as u32, 7, (table + i) as u32 / 3, 0, 0, 0, 0, 0],
@@ -246,6 +265,11 @@ fn fresh_tables_study() {
                     put(&mut records, table + i, w);
                 }
                 let shared = random.next() % SHARED * SHARED_WIDTH;
+                if small {
+                    let typed = c % 2 != 0;
+                    list.set_graphics_binding(Some(if typed { &typed_binding } else { &binding }.clone()));
+                    list.set_compute_pipeline(if typed { &typed_compute } else { &compute });
+                }
                 if c % 8 < 3 {
                     list.set_compute_root_table(0, &heap, table);
                     list.set_compute_root_table(1, &heap, shared);
@@ -307,7 +331,8 @@ fn fresh_tables_study() {
     let writes = h.backend.writes.get();
     let followed = heap.title_views.borrow().len();
     let list = times.iter().map(u128::to_string).collect::<Vec<_>>().join(",");
-    println!("RESULT {{\"found\":{},\"ns\":[{list}],\"digest\":\"{digest:016x}\",\"writes\":{writes},\"quick\":{quick},\"followed\":{followed}}}", h.page_hits.get());
+    let typed = h.typed_views();
+    println!("RESULT {{\"found\":{},\"ns\":[{list}],\"digest\":\"{digest:016x}\",\"writes\":{writes},\"quick\":{quick},\"followed\":{followed},\"typed\":{typed}}}", h.page_hits.get());
     h.drop_heap(start);
     std::hint::black_box(&backing);
 }

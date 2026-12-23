@@ -34,6 +34,7 @@ pub enum EntryView {
     Image(usize),
 }
 use super::twin::{self, Twin};
+use super::typed_entries::{self, TypedPromote};
 #[cfg(target_vendor = "apple")]
 use baremetal_metal::frame_time::{self, Metric, Timer};
 
@@ -348,6 +349,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `BAREMETAL_TABLE_AHEAD`, and how far the last look went: the heap's address and the entry.
     pub(super) table_ahead: super::table_ahead::Ahead,
     pub(super) looked: Cell<(u64, usize)>,
+    /// `BAREMETAL_TYPED_VIEWS`.
+    pub(super) typed_rule: typed_entries::Rule,
     #[cfg(test)]
     pub(super) looked_at: Cell<usize>,
     /// Counts submission preparations: what a title-placed heap's readability is asked once for.
@@ -1092,6 +1095,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
             table_ahead: super::table_ahead::Ahead::read(),
             looked: Cell::new((0, 0)),
+            typed_rule: typed_entries::Rule::read(),
             #[cfg(test)]
             looked_at: Cell::new(0),
             prep_scope: Cell::new(0),
@@ -4854,9 +4858,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let program = binding.map_or("no binding", |b| &*b.name);
         let promote_typed = binding
             .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
+        let opened = self.typed_rule.opened(binding);
         let mut views = quick_run::Views::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
+            let promote = TypedPromote::of(promote_typed, opened, slot, *at);
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
@@ -4963,7 +4969,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else if self.cache_mirrors {
                     #[cfg(target_vendor = "apple")]
                     let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
-                    self.mirror_record_typed(h, index, record, pool_gen, res_gen, promote_typed)
+                    self.mirror_record_typed(h, index, record, pool_gen, res_gen, promote.wants(index))
                 } else {
                     self.mirror_bound_index(h, index)
                 };
@@ -5028,7 +5034,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes::<true>(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
+                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, &promote, |(index, record, kind)| {
                     mirror_entry(index, record, true, kind, classified);
                 }).unwrap_or(end);
                 checked += (exact_from - *at) as u64;
@@ -5096,9 +5102,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Promotes unmaterialized buffer entries to `texture_buffer` views lazily when the bound
-    /// shader uses DXIL `TypedBuffer` operations: only the bound `Root::Table` spans, plus
-    /// explicit (`stride == 0`) typed buffer views in `heap` when the shader also indexes
-    /// `ResourceDescriptorHeap` directly.
+    /// shader uses DXIL `TypedBuffer` operations: only the bound `Root::Table` spans (of them, by
+    /// `BAREMETAL_TYPED_VIEWS`, only the entries it opens so), plus explicit (`stride == 0`) typed
+    /// buffer views in `heap` when the shader also indexes `ResourceDescriptorHeap` directly.
     fn materialize_typed_buffers(
         &self,
         root: &[Option<Root<B>>],
@@ -5168,6 +5174,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         };
         let (mut indices, mut decoded) = (Vec::new(), Vec::new());
+        let opened = self.typed_rule.opened(binding);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             if h.kind != HeapKind::Resource {
@@ -5179,7 +5186,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptors::note_typed_use(h.start, *at, end, binding.map_or("?", |b| &b.name));
             }
             indices.clear();
-            h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
+            TypedPromote::of(true, opened, slot, *at).drain((*at, end), &mut h.typed_pending.borrow_mut(), &mut indices);
             decode_typed(h, &indices, &mut decoded);
             for entry in decoded.drain(..) {
                 promote(h, entry);
@@ -5187,13 +5194,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
-        });
+        }) && opened.is_none_or(|o| o.elsewhere);
         if heap_typed
             && let Some(h) = heap
             && h.typed_pending.borrow().has_explicit()
         {
             indices.clear();
             h.typed_pending.borrow_mut().drain_explicit(&mut indices);
+            // Unlike a table's, such an entry may hold another record than when it was mirrored, and
+            // shows that one's view from here on: with its stamp gone the next table mirrors it
+            // again, also if the title has put the first record back by then.
+            for &index in &indices {
+                let record = self.entry_record(h, index);
+                let mut mirrored = h.mirrored.borrow_mut();
+                if mirrored.get(&index).is_some_and(|s| s.record != record) {
+                    mirrored.remove(&index);
+                }
+            }
             decode_typed(h, &indices, &mut decoded);
             for entry in decoded.drain(..) {
                 promote(h, entry);

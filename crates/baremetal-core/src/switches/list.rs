@@ -432,6 +432,8 @@ super::switches! {
         "Wired memory past its ceiling counts only as far as less than this many MiB are free or in file pages; serve 1280";
     TABLE_AHEAD: String = "0", Gpu, Experimental, Value,
         "Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none";
+    TYPED_VIEWS: Enum = "program", Gpu, Experimental, Value,
+        "entry: a Metal texture only for the table entries a program opens as typed buffers; program: for all its tables reach";
     BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
         "Submissions between counts of the copies the budget cannot give up; 64 at once when copies moved 32 MiB; 64: before";
     TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,

@@ -16,6 +16,7 @@
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
 use super::title::{why, MeshRefusal, Pipe, Title};
+use super::typed_entries::TypedEntries;
 use std::collections::HashMap;
 use std::rc::Rc;
 use baremetal_backend::resources::*;
@@ -784,7 +785,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(p) = &ps_full {
             vs_binding.typed_buffers |= p.typed_buffers;
             vs_binding.heap_typed_buffers |= p.heap_typed_buffers;
+            vs_binding.typed_entries = TypedEntries::join(vs_binding.typed_entries, p.typed_entries);
             vs_binding.ps_heap_access = Some(p.heap_access.clone());
+        }
+        // The passes after the first have no binding of their own.
+        if !more.is_empty() {
+            vs_binding.typed_entries = None;
         }
         // As for compute: without the host's layout the converter makes the user-data block a
         // root CBV (a pointer), while the host writes its dwords inline, so the shader reads its
