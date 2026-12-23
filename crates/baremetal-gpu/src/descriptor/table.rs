@@ -264,6 +264,16 @@ impl Table {
         unsafe { &*self.views[chunk].load(SeqCst).add(at) }
     }
 
+    /// Asks for the memory of entry `i`, which may be any number (`native::table_ahead`).
+    pub(super) fn touch(&self, i: usize) {
+        use crate::native::table_ahead::{touch, touch_all};
+        if i < self.len.load(Relaxed) as usize {
+            let (chunk, at) = place(i);
+            touch(self.words[chunk].load(Relaxed).wrapping_add(at));
+            touch_all(self.views[chunk].load(Relaxed).wrapping_add(at), size_of::<View>());
+        }
+    }
+
     /// Entry `i`'s view.
     ///
     /// # Safety
@@ -854,9 +864,11 @@ mod tests {
                         other(table);
                         tell.send(()).unwrap();
                     });
-                    let alone = came.recv_timeout(PATIENCE / 5).is_err();
-                    // The last one waits for this reader in any case.
-                    assert_eq!(alone, lock || n == 2, "use {n}, lock {lock}");
+                    // The last one waits for this reader in any case. One that need not wait gets long enough to
+                    // come up on a busy machine; had it waited for the lock instead, `without` would say so below.
+                    let waits = lock || n == 2;
+                    let alone = came.recv_timeout(if waits { PATIENCE / 5 } else { Duration::from_secs(20) }).is_err();
+                    assert_eq!(alone, waits, "use {n}, lock {lock}");
                     assert_eq!(reading.get(i, generation).map(|(v, _)| v), Some(&view));
                     drop(reading);
                     assert!(!alone || came.recv_timeout(Duration::from_secs(20)).is_ok(), "its turn comes");

@@ -26,7 +26,7 @@ impl<S: Source> Pack<S> {
     }
 
     /// Whether the overlays cover `[a, b)`.
-    fn beside(&self, a: u64, b: u64) -> bool {
+    pub(super) fn beside(&self, a: u64, b: u64) -> bool {
         let Some(m) = &self.more else { return false };
         let mut st = m.state.lock().unwrap_or_else(|e| e.into_inner());
         m.load(&mut st, self.original_size);

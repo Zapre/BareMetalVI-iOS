@@ -41,7 +41,7 @@ pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 type HeapRef = (Res, Option<TextureObject>);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
-const BUFFER_VIEWS: usize = 8192;
+pub(crate) const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 64;
 const RETIRED_OBJECTS: usize = 512;
 /// The retired objects past which a bind commits a heap's set itself (`crate::dense::on_retired`):
@@ -980,6 +980,9 @@ pub struct RenderPipeline {
     /// Made for no colour and no depth target ([`targetless_samples`]): its draws run in a pass
     /// without attachments, and in no other.
     targetless: bool,
+    /// Made for a depth attachment the title does not have ([`scratch_depth`]): its draws run in
+    /// a pass that is given one, and in no other.
+    scratch_depth: bool,
     mesh: Option<MeshDispatch>,
     object_static: Option<StaticSamplers>,
     /// Each stage's static samplers, which the stage's argument buffer points at.
@@ -2485,7 +2488,7 @@ impl ResourceBackend for Metal {
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
-            tex.clone()
+            tex
         } else {
             let _texbuf = Timer::new(Metric::Texbuf);
             let td = MTLTextureDescriptor::new();
@@ -2509,9 +2512,6 @@ impl ResourceBackend for Metal {
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
-            if views.len() >= BUFFER_VIEWS {
-                views.clear();
-            }
             views.insert(key, tex.clone());
             tex
         };
@@ -2952,25 +2952,7 @@ impl ResourceBackend for Metal {
     }
 }
 
-/// Identity of all stages and state owned by an off-thread render compile.
-pub(crate) fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
-    let state = format!(
-        "{} {:?}",
-        d.vs.len(),
-        (d.vs_layout, d.ps_layout, d.attributes, d.streams, d.color, d.depth, d.depth_test, d.cull, d.color_state, d.dual_source, d.stencil, d.raster)
-    );
-    let mut key = blake3::Hasher::new();
-    key.update(d.vs).update(d.ps.unwrap_or_default()).update(state.as_bytes());
-    if let Some(m) = &d.mesh {
-        key.update(b"mesh").update(&m.mesh.len().to_le_bytes()).update(m.mesh);
-        for pass in m.more {
-            key.update(b"pass").update(&pass.len().to_le_bytes()).update(pass);
-        }
-        key.update(m.amplification.unwrap_or_default());
-        key.update(format!("{:?} {:?} {:?}", m.layout, m.amplification.map(<[u8]>::len), m.amplification_layout).as_bytes());
-    }
-    *key.finalize().as_bytes()
-}
+pub(crate) use crate::render_record::render_key;
 
 /// What a compiler crash is remembered by: the stages' DXIL and the converter target their
 /// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
@@ -3027,6 +3009,10 @@ impl GraphicsBackend for Metal {
 
     fn render_pipeline_targetless(&self, p: &RenderPipeline) -> bool {
         p.targetless
+    }
+
+    fn render_pipeline_scratch_depth(&self, p: &RenderPipeline) -> bool {
+        p.scratch_depth
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
@@ -3578,6 +3564,16 @@ fn targetless_samples(dev: &ProtocolObject<dyn MTLDevice>) -> usize {
     if dev.supportsTextureSampleCount(4) { 4 } else { 1 }
 }
 
+/// The depth format of pipelines that export depth into no target, and of their passes.
+const SCRATCH_DEPTH: MTLPixelFormat = MTLPixelFormat::Depth32Float;
+
+/// Whether pipeline `d` exports depth into no target and is made for a depth attachment of
+/// [`SCRATCH_DEPTH`] instead (`BAREMETAL_DEPTH_EXPORT_TARGET`): `depth_export`.
+fn scratch_depth(d: &RenderPipelineDesc<'_>) -> bool {
+    let on = baremetal_core::switch_on!(baremetal_core::switches::DEPTH_EXPORT_TARGET);
+    crate::depth_export::needs_scratch(on, d.depth, d.ps)
+}
+
 /// Formats, write masks and blending of the colour targets.
 fn color_attachments(arr: &MTLRenderPipelineColorAttachmentDescriptorArray, d: &RenderPipelineDesc<'_>) {
     for (i, f) in d.color.iter().enumerate() {
@@ -3842,7 +3838,9 @@ impl Metal {
     /// The pipeline of a compiled state `pso`: what the passes set beside it.
     fn finish_render(&self, d: &RenderPipelineDesc<'_>, pso: RenderState, mesh: Option<MeshDispatch>) -> Result<RenderPipeline, String> {
         let has_stencil = d.depth == Some(Format::D32FloatS8);
-        let depth = if d.depth_test.is_some() || (d.stencil.is_some() && has_stencil) {
+        let scratch_depth = scratch_depth(d);
+        // Without a depth target the title's depth test passes and writes nothing.
+        let depth = if scratch_depth { None } else if d.depth_test.is_some() || (d.stencil.is_some() && has_stencil) {
             let dd = MTLDepthStencilDescriptor::new();
             let (write, cmp) = d.depth_test.unwrap_or((false, Compare::Always));
             dd.setDepthCompareFunction(compare(cmp));
@@ -3870,6 +3868,7 @@ impl Metal {
             stencil: has_stencil,
             // (A mesh pipeline is not given the pass's sample count: it stays a pipeline with targets.)
             targetless: d.mesh.is_none() && d.color.is_empty() && d.depth.is_none(),
+            scratch_depth,
             mesh,
             vs_static: self.static_samplers(d.mesh.as_ref().map_or(d.vs_layout, |m| m.layout))?,
             object_static: match d.mesh.as_ref().filter(|m| m.amplification.is_some()) {
@@ -4122,6 +4121,8 @@ impl crate::metal::Compiler {
             if d.depth == Some(Format::D32FloatS8) {
                 pd.setStencilAttachmentPixelFormat(pixel_format(f));
             }
+        } else if scratch_depth(d) {
+            pd.setDepthAttachmentPixelFormat(SCRATCH_DEPTH);
         }
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
@@ -6230,6 +6231,35 @@ impl Metal {
                 }
             }
         }
+        // Pipelines that export depth into no target: the pass has a depth attachment of its own
+        // for them, in tile memory only.
+        let scratch = rp.depth.is_none() && layers <= 1 && rp.draws.iter().any(|d| d.pipeline.scratch_depth);
+        if scratch {
+            let samples = if targetless { targetless_samples(&self.dev) } else { samples.unwrap_or(1) };
+            let td = MTLTextureDescriptor::new();
+            td.setTextureType(if samples > 1 { MTLTextureType::Type2DMultisample } else { MTLTextureType::Type2D });
+            td.setPixelFormat(SCRATCH_DEPTH);
+            td.setStorageMode(MTLStorageMode::Memoryless);
+            td.setUsage(MTLTextureUsage::RenderTarget);
+            // SAFETY: the pass's own extent, at most 16384, and a sample count the device has.
+            unsafe {
+                td.setWidth(rt_size.0.max(1));
+                td.setHeight(rt_size.1.max(1));
+                td.setSampleCount(samples);
+            }
+            let tex = self.dev.newTextureWithDescriptor(&td).ok_or("no depth attachment for a pass without one")?;
+            let a = desc.depthAttachment();
+            a.setTexture(Some(&tex));
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                eprintln!(
+                    "metal: a pass of {} draws that export depth into no target is given one that is not stored: {}x{}, {} colour targets (BAREMETAL_DEPTH_EXPORT_TARGET)",
+                    rp.draws.len(), rt_size.0, rt_size.1, rp.color.len()
+                );
+            });
+        }
         if let Some(s) = self.samples.borrow_mut().as_mut() {
             let ids = crate::pass_timing::tally(rp.draws.iter().map(|d| Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
@@ -6263,7 +6293,7 @@ impl Metal {
                 (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect) => STAGE_BIT_VERTEX,
                 _ => return None,
             };
-            if d.pipeline.targetless != targetless || (d.indirect.is_none() && empty_draw(&d.call)) {
+            if d.pipeline.targetless != targetless || d.pipeline.scratch_depth != scratch || (d.indirect.is_none() && empty_draw(&d.call)) {
                 return None;
             }
             if matches!(d.state.viewport, Some(v) if v.width <= 0.0 || v.height <= 0.0) {
@@ -6314,6 +6344,11 @@ impl Metal {
             if d.pipeline.targetless != targetless {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| eprintln!("metal: a draw whose pipeline and pass disagree about having targets is dropped"));
+                continue;
+            }
+            if d.pipeline.scratch_depth != scratch {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("metal: a draw whose pipeline and pass disagree about a depth attachment of the pass's own is dropped"));
                 continue;
             }
             if set_if_changed(&mut sent.heaps, heap_key(&d.heaps)) {
@@ -6760,6 +6795,8 @@ impl crate::metal::Compiler {
         if let Some(f) = d.depth {
             pd.setDepthAttachmentPixelFormat(pixel_format(f));
             if has_stencil { pd.setStencilAttachmentPixelFormat(pixel_format(f)); }
+        } else if scratch_depth(d) {
+            pd.setDepthAttachmentPixelFormat(SCRATCH_DEPTH);
         }
         // The mesh output footprint goes with a failure: it says how near Metal's limit the
         // programs are that its compiler fails on.
@@ -7224,6 +7261,7 @@ mod render_target_tests {
             raster: Raster::default(),
             stencil: false,
             targetless: false,
+            scratch_depth: false,
             mesh: None,
             object_static: None,
             vs_static: None,

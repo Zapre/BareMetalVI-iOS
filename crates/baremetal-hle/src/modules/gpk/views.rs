@@ -87,6 +87,9 @@ impl Directory {
         uncache(&file);
         let mut h = [0; 48];
         file.read_at(0, &mut h)?;
+        if u32_at(&h, 4) != 2 {
+            return bad("a views pack is version 2");
+        }
         let (n, nb) = (u64::from(u32_at(&h, 16)), u64::from(u32_at(&h, 20)));
         let (et, bt) = (u64_at(&h, 24), u64_at(&h, 32));
         let len = u64_at(&self.data, 16);

@@ -907,7 +907,7 @@ fn submission_retries_an_unchanged_buffer_descriptor_after_mapping() {
     crate::descriptor::create_cbv(std::ptr::null_mut(), &[address, 0, 256, 0], handle);
 
     let mut list = NativeList::default();
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
     list.set_render_targets(
         &[Rc::new(baremetal_backend::resources::TextureDesc::d2(baremetal_backend::resources::Format::Rgba8Unorm, 1, 1))],
         None,
@@ -955,7 +955,7 @@ fn a_null_buffer_view_is_not_retried_when_the_pool_table_changes() {
     crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], handle);
 
     let mut list = NativeList::default();
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
     list.set_render_targets(
         &[Rc::new(baremetal_backend::resources::TextureDesc::d2(baremetal_backend::resources::Format::Rgba8Unorm, 1, 1))],
         None,
@@ -1027,7 +1027,7 @@ fn submission_retries_an_unrealized_resource_descriptor_once_registered() {
     host.memory().mapped(0x80000, pool.len, &pool, 0);
 
     let mut list = NativeList::default();
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
     list.set_render_targets(
         &[Rc::new(baremetal_backend::resources::TextureDesc::d2(baremetal_backend::resources::Format::Rgba8Unorm, 1, 1))],
         None,

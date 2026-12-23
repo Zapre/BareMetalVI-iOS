@@ -39,15 +39,18 @@ pub struct Pressure {
 /// The app's entry: call it when the system sends a memory warning. Safe on any thread.
 pub fn system_warning() {
     TOTAL.fetch_add(1, Relaxed);
+    HARD_TOTAL.fetch_add(1, Relaxed);
     COUNTS[0].fetch_add(1, Relaxed);
     RAISED.fetch_or(WARNING, Relaxed);
 }
 
 /// Memory warnings, GPU out-of-memory failures and refused allocations so far, whoever took them:
 /// for a reader that must not take the pressure from the host (`render_warm` stops at the first).
+/// Never reset, unlike the counts [`take`] gives out: one raised and taken between two looks of
+/// such a reader is still seen.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn raised_so_far() -> u32 {
-    COUNTS.iter().map(|c| c.load(Relaxed)).sum()
+    HARD_TOTAL.load(Relaxed)
 }
 
 /// A command buffer failed with `MTLCommandBufferErrorOutOfMemory`.
@@ -55,6 +58,7 @@ pub(crate) fn raised_so_far() -> u32 {
 pub(crate) fn gpu_out_of_memory() {
     TOTAL.fetch_add(1, Relaxed);
     GPU_TOTAL.fetch_add(1, Relaxed);
+    HARD_TOTAL.fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(1, Relaxed);
     RAISED.fetch_or(GPU, Relaxed);
 }
@@ -70,6 +74,8 @@ pub fn running_low() {
 /// never reset ([`take`] resets what it gives out), so a reader that compares sees each new one.
 static TOTAL: AtomicU32 = AtomicU32::new(0);
 static GPU_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// Without running low.
+static HARD_TOTAL: AtomicU32 = AtomicU32::new(0);
 
 /// Pressures of every kind so far, running low included: what the pool set's relief acts on.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -87,6 +93,7 @@ pub(crate) fn gpu_failures_so_far() -> u32 {
 /// Safe on any thread.
 pub fn allocation_refused() {
     TOTAL.fetch_add(1, Relaxed);
+    HARD_TOTAL.fetch_add(1, Relaxed);
     COUNTS[2].fetch_add(1, Relaxed);
     RAISED.fetch_or(ALLOCATION, Relaxed);
 }
@@ -141,5 +148,16 @@ mod tests {
         raised.fetch_or(ALLOCATION, Relaxed);
         counts[2].fetch_add(1, Relaxed);
         assert_eq!(take_at(&raised, &taken, &counts, 6_100), Some(Pressure { warnings: 0, gpu_failures: 0, refused_allocations: 1 }));
+    }
+
+    #[test]
+    fn a_warning_the_host_has_taken_is_still_counted_for_the_warm_ups() {
+        let before = raised_so_far();
+        running_low();
+        assert_eq!(raised_so_far(), before, "running low is no warning");
+        system_warning();
+        // Whether or not the host's second since its last release is over, it takes it at some time.
+        COUNTS.iter().for_each(|c| c.store(0, Relaxed));
+        assert_eq!(raised_so_far(), before + 1);
     }
 }

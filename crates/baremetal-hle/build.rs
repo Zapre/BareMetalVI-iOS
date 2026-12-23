@@ -410,9 +410,13 @@ fn close_brace(s: &[u8], open: usize) -> usize {
     s.len()
 }
 
+include!("build_c.rs");
+
 fn main() {
+    build_c(Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()));
     let src = Path::new("src");
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=build_c.rs");
     // Only the arm64 host reads the table.
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
         let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

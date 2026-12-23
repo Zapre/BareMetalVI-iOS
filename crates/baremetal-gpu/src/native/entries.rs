@@ -101,6 +101,20 @@ impl<T> Entries<T> {
         self.page_live.fill(0);
     }
 
+    /// Asks for the memory of the slots `range` (`table_ahead`); a page not made is left out.
+    pub fn touch(&self, range: Range<usize>) {
+        let Some(d) = &self.dense else { return };
+        let mut at = range.start;
+        while at < range.end {
+            let end = range.end.min((at / PAGE + 1) * PAGE);
+            if let Some((first, page)) = d.page_of(at) {
+                let slots = &page[at - first..(end - first).min(page.len())];
+                super::table_ahead::touch_all(slots.as_ptr(), size_of_val(slots));
+            }
+            at = end;
+        }
+    }
+
     /// Reads of neighbouring entries (a table's span) that find a dense page once.
     pub fn cursor(&self) -> Cursor<'_, T> {
         Cursor { entries: self, first: usize::MAX, page: None }

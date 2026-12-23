@@ -337,6 +337,8 @@ super::switches! {
         "0 disables colour twins of depth planes for unordered views and later colour reads";
     DRAIN_DEFERRED_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 batches deferred view_records lookups and skips superseded slot mirrors (#1, expires 2026-12-17)";
+    DEPTH_EXPORT_TARGET: Bool = "off", Gpu, Experimental, Number,
+        "1: a pipeline whose pixel program exports depth into no depth target is made, its pass given one never stored";
     DSV_SUBRESOURCES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: draws use base depth and clears reject non-base views (#528, expires 7 days after merge)";
     DUMP_ALL_SHADERS: Bool = "off", Gpu, Diagnostic, Set,
@@ -410,6 +412,8 @@ super::switches! {
         "MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none";
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
+    TABLE_AHEAD: String = "0", Gpu, Experimental, Value,
+        "Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none";
     BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
         "Submissions between counts of the copies the budget cannot give up; 64 at once when copies moved 32 MiB; 64: before";
     TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,
@@ -812,10 +816,16 @@ super::switches! {
         "Without residency sets, a command buffer waits on the GPU for the one before it before its signals and value writes";
     GPU_STALL_S: Int = "45", Metal, Experimental, Value,
         "Seconds with nothing finished and a command buffer that long in flight before the GPU counts as stopped; 0: never";
+    COMPUTE_READY_MOST: Int = "0", Metal, Experimental, Value,
+        "Compute pipelines made at boot that wait for their use while the app has 1 GiB left; 0: 768, fewer when room is short";
     RENDER_RECORD: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0: render and mesh pipeline descriptions are no longer recorded for the warm-up at boot";
     RENDER_WARM: Int = "0", Metal, Experimental, Value,
         "Threads, 0 to 4, that make the render and mesh pipelines earlier runs recorded, from the first render pipeline on";
+    RENDER_WARM_ONCE: Bool = "off", Metal, Experimental, Number,
+        "1: with RENDER_WARM_USED, recorded pipelines no run asked for are made once, for the archive, and let go of";
+    RENDER_WARM_USED: Int = "0", Metal, Experimental, Value,
+        "RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8), and stops when room is short";
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,
         "Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never";
     ORDER_ENCODERS: Bool = "off", Metal, Experimental, Number,

@@ -149,9 +149,63 @@ pub fn graphics(state: &[(u32, &[u8])]) -> Option<Graphics> {
     Some(g)
 }
 
+/// [`graphics`] of a stream with an input layout too: the list has the layout as a count, then an
+/// element's name behind its length and the six words that follow the name's pointer in
+/// `D3D12_INPUT_ELEMENT_DESC`. `None` where that is cut short.
+pub fn graphics_with_inputs(state: &[(u32, &[u8])]) -> Option<Graphics> {
+    let plain: Vec<(u32, &[u8])> = state.iter().copied().filter(|s| s.0 != INPUT_LAYOUT).collect();
+    let mut g = graphics(&plain)?;
+    let Some(&(_, mut rest)) = state.iter().rev().find(|s| s.0 == INPUT_LAYOUT) else { return Some(g) };
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let (head, tail) = (rest.get(..n)?, rest.get(n..)?);
+        rest = tail;
+        Some(head)
+    };
+    let number = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("four bytes"));
+    let count = number(take(4)?);
+    let (mut names, mut words) = (Vec::new(), Vec::new());
+    for _ in 0..count {
+        let len = number(take(4)?) as usize;
+        names.push(std::ffi::CString::new(take(len)?).ok()?);
+        words.push(take(24)?.to_vec());
+    }
+    let mut elements: Vec<u8> = Vec::new();
+    for (name, words) in names.iter().zip(&words) {
+        elements.extend((name.as_ptr() as u64).to_le_bytes());
+        elements.extend(words);
+    }
+    let mut subobject = vec![0u8; SUBOBJECT_LEAST];
+    subobject[..4].copy_from_slice(&INPUT_LAYOUT.to_le_bytes());
+    subobject[8..16].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+    subobject[16..20].copy_from_slice(&count.to_le_bytes());
+    // SAFETY: an input layout of `count` elements that live through the call, as their names do;
+    // the reader copies what it keeps.
+    unsafe { g.read(INPUT_LAYOUT, subobject.as_ptr()) };
+    Some(g)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input layout in the list's form reads as the title's own does.
+    #[test]
+    fn a_listed_input_layout_is_read_with_its_names_formats_and_offsets() {
+        let mut layout = 2u32.to_le_bytes().to_vec();
+        // R32G32B32_FLOAT at 0 of slot 1, then R8G8B8A8_UNORM appended, a step an instance.
+        for (name, words) in [("POSITION", [0u32, 6, 1, 0, 0, 0]), ("TEXCOORD", [3, 28, 1, u32::MAX, 1, 1])] {
+            layout.extend((name.len() as u32).to_le_bytes());
+            layout.extend(name.as_bytes());
+            words.iter().for_each(|w| layout.extend(w.to_le_bytes()));
+        }
+        let depth = 40u32.to_le_bytes();
+        let g = graphics_with_inputs(&[(16, &depth), (INPUT_LAYOUT, &layout)]).expect("reads");
+        let seen: Vec<_> = g.inputs().iter().map(|i| (i.name.as_str(), i.index, i.format, i.slot, i.offset, i.per_instance)).collect();
+        assert_eq!(seen, [("POSITION", 0, 6, 1, 0, false), ("TEXCOORD", 3, 28, 1, 12, true)]);
+        assert_eq!(g.depth_format(), Ok(Some(Format::D32Float)));
+        assert!(graphics_with_inputs(&[(INPUT_LAYOUT, &layout[..layout.len() - 1])]).is_none(), "cut short");
+        assert!(graphics(&[(INPUT_LAYOUT, &layout)]).is_none(), "the mesh list still refuses one");
+    }
     use baremetal_backend::resources::{Cull, Format};
 
     /// A record: its shaders (stage number, hash), then its subobjects (type, words) if a stream.
