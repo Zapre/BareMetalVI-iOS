@@ -54,6 +54,7 @@ inline int abs(int v) { return v < 0 ? -v : v; }
 template <typename T> T max(T a, T b) { return a < b ? b : a; }
 template <typename T> T min(T a, T b) { return b < a ? b : a; }
 inline float max(float a, double b) { return max<float>(a, float(b)); }
+inline float min(float a, double b) { return min<float>(a, float(b)); }
 template <typename T> T clamp(T v, T lo, T hi) { return min(max(v, lo), hi); }
 inline float clamp(float v, double lo, double hi) { return clamp<float>(v, float(lo), float(hi)); }
 inline float clamp(double v, double lo, double hi) { return clamp<float>(float(v), float(lo), float(hi)); }
@@ -63,6 +64,7 @@ enum memory_order { memory_order_relaxed };
 inline void atomic_fetch_max_explicit(atomic_uint *at, uint v, memory_order) {
     if (v > *at) *at = v;
 }
+inline void atomic_fetch_add_explicit(atomic_uint *at, uint v, memory_order) { *at += v; }
 
 enum class access { sample, read, write };
 enum class filter { nearest, linear };

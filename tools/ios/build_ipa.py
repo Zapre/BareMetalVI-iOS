@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 r"""Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMetal.ipa.
 
-    python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [-j N] [--lto fat|off]
+    python tools/ios/build_ipa.py [--out DIR] [--target-dir DIR] [--features F] [-j N] [--lto fat|whole|off] [--host-profile FILE]
                                   [--lift DIR ...] [--data NAME=DIR ...] [--blob-mb N]
                                   [--offline] [--link-key FILE] [--server HOST[:PORT]] [--server-fallback ADDRESS]
 
 1. cargo builds `baremetal-ios` for aarch64-apple-ios as a static library (tools/ios/ios_env.py sets
-   the compiler, archiver and header root). By default with fat LTO and one codegen unit (`--lto off`:
+   the compiler, archiver and header root). By default with one codegen unit per crate (`--lto off`:
    the workspace's plain release profile): the release profile, overridden for this build only, so the
    repository's Cargo.toml and the PC tools built in the same target folder are unchanged.
 2. ld64.lld links it once with undefined symbols allowed; what remains undefined is exactly what the
@@ -28,6 +28,7 @@ owner's phone only and never goes anywhere else.
 The result is unsigned: sign it with the owner's signing service, or locally with zsign (README).
 """
 import argparse
+import hashlib
 import plistlib
 import re
 import shutil
@@ -232,6 +233,25 @@ def configure_link(env, a):
         print(f"link: no key file at {a.link_key}: this build has no network link")
 
 
+def use_profile(env, profile, work):
+    """Compile the phone's crates with a profile: *.profdata has counts, any other file is a sample profile. Counts from
+    a --pgo-record build go to every crate; counts made on a PC (a file *.crates beside them names the crates they
+    know) only to those. Returns the rustc flag, which also makes cargo rebuild for a new profile."""
+    crates = profile.with_suffix(".crates")
+    if profile.suffix == ".profdata" and not crates.is_file():
+        return f"-Cprofile-use={profile.as_posix()}"
+    exe = work / ("with_profile.exe" if sys.platform == "win32" else "with_profile")
+    work.mkdir(parents=True, exist_ok=True)
+    run(["rustc", "-O", REPO / "tools/ios/host-profile/with_profile.rs", "-o", exe], cwd=REPO)
+    env["RUSTC_WRAPPER"] = str(exe.resolve())
+    env["HOST_PROFILE"] = profile.as_posix()
+    stamp = hashlib.sha256(profile.read_bytes())
+    if profile.suffix == ".profdata":
+        env["HOST_PROFILE_CRATES"] = ",".join(crates.read_text(encoding="utf-8").split())
+        stamp.update(env["HOST_PROFILE_CRATES"].encode())
+    return "--cfg=host_profile_" + stamp.hexdigest()[:12]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", type=Path, default=REPO / "target" / "ios", help="work and output folder")
@@ -252,9 +272,18 @@ def main():
     ap.add_argument("--server", default="port-pc", help="the PC's name on the private network, optionally :port")
     ap.add_argument("--server-fallback", default=None, help="numeric address tried after the name (default: tailscale ip -4)")
     ap.add_argument("-j", type=int, default=4)
-    ap.add_argument("--lto", choices=("fat", "off"), default="fat",
-                    help="fat (default): the app's Rust code with fat LTO and codegen-units=1; off: the plain release profile")
+    ap.add_argument("--lto", choices=("fat", "whole", "off"), default="fat",
+                    help="fat (default): codegen-units=1; cargo is asked for fat LTO too but does none, see below; "
+                         "whole: really one LTO across all crates; off: the plain release profile")
+    ap.add_argument("--host-profile", type=Path, default=None, metavar="FILE",
+                    help="profile of the app's own code from the phone (tools/ios/host-profile/README.md)")
+    ap.add_argument("--pgo-record", action="store_true",
+                    help="a build that counts its own branches and writes Documents/pgo/host.profraw (slow, for one recording)")
     a = ap.parse_args()
+    if a.host_profile and not a.host_profile.is_file():
+        sys.exit(f"--host-profile {a.host_profile}: no such file")
+    if a.host_profile and a.lto == "whole":
+        sys.exit("--host-profile with --lto whole: the last rustc passed 11 GB and 19 minutes unfinished; use --lto fat")
     variants = []
     for item in a.variant:
         name, _, src = item.partition("=")
@@ -274,12 +303,18 @@ def main():
     remaps = [(cargo_home, "/cargo"), (rustup_home, "/rustup"), (REPO, "/baremetal")]
     if a.target_dir:
         remaps.append((a.target_dir.resolve(), "/target"))
-    env["CARGO_ENCODED_RUSTFLAGS"] = "".join(f"--remap-path-prefix={a}={b}" for a, b in remaps)
+    flags = [f"--remap-path-prefix={old}={new}" for old, new in remaps]
+    if a.host_profile:
+        flags.append(use_profile(env, a.host_profile.resolve(), a.out))
+    if a.pgo_record:
+        flags.append("-Cprofile-generate")
+        a.features = " ".join(filter(None, [a.features, "pgo-record"]))
+    env["CARGO_ENCODED_RUSTFLAGS"] = "".join(flags)
 
-    # The app's own code is CPU-bound under the title lock: one optimisation unit across all our crates
-    # lets the compiler inline across them (VODKA, the study cpu-frame made, ships the same settings).
+    # The app's own code is CPU-bound under the title lock: one optimisation unit per crate, and with
+    # `--lto whole` one across all our crates.
     # Set for this cargo run only, through cargo's profile variables.
-    if a.lto == "fat":
+    if a.lto != "off":
         env["CARGO_PROFILE_RELEASE_LTO"] = "fat"
         env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "1"
     else:
@@ -287,6 +322,10 @@ def main():
         env.pop("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", None)
     print(f"cargo build (lto {a.lto})")
     cargo = ["cargo", "build", "--release", "-p", "baremetal-ios", "--target", ios_env.TARGET, "-j", a.j]
+    if a.lto == "whole":
+        # The crate is also an rlib (for its tests on the PC), and cargo silently leaves LTO out of
+        # every library that has an rlib form. Asked for the static library alone, it does it.
+        cargo[1:2] = ["rustc", "--lib", "--crate-type", "staticlib"]
     if a.features:
         cargo += ["--features", a.features]
     if a.target_dir:
@@ -302,6 +341,9 @@ def main():
         shutil.rmtree(app.parent)
     (app / "Frameworks").mkdir(parents=True)
     common = ["-dead_strip", "-e", "_main", "-rpath", "@executable_path/Frameworks", lib]
+    if a.pgo_record:
+        # rustc leaves its counting runtime out of a static library.
+        common += sorted((ios_env.rust_llvm_tools().parents[1] / ios_env.TARGET / "lib").glob("libprofiler_builtins-*.rlib"))
     # Pass 1: let everything the system provides stay undefined, then read back what that was.
     lld(env, ["-undefined", "dynamic_lookup", "-o", "probe_link.bin", *common], cwd=work)
     imports = undefined(env, work / "probe_link.bin")
