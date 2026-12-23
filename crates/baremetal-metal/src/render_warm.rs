@@ -230,7 +230,7 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
         crate::title_wait::give_way();
         let turn = shared.next.fetch_add(1, Relaxed);
         let Some(&(key, desc)) = shared.launch.order.get(turn).and_then(|&at| records.get(at)) else { break };
-        let made = warm_one(compiler, &shared.dxil_dir, &key, desc);
+        let made = objc2::rc::autoreleasepool(|_| warm_one(compiler, &shared.dxil_dir, &key, desc));
         if turn >= shared.launch.planned {
             // Asked for by no run yet: it is in the archive now.
             shared.once.fetch_add(1, Relaxed);

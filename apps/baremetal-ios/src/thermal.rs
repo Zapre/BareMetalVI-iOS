@@ -41,7 +41,7 @@ fn report(change: bool) {
 fn minutes() {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
-        report(false);
+        objc2::rc::autoreleasepool(|_| report(false));
     }
 }
 

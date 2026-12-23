@@ -776,7 +776,8 @@ impl Metal {
 
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
-        self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
+        // On whichever thread makes the first pipeline, a title's too: it has no autorelease pool.
+        self.archive.get_or_init(|| objc2::rc::autoreleasepool(|_| crate::archive::Archive::open(&self.dev))).as_ref()
     }
 
     /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`); off if the GPU
@@ -1807,6 +1808,7 @@ impl ComputeBackend for Metal {
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
+        let _pool = crate::gfx::SubmitPool::push();
         let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
         Ok(Pipeline(self.compiler()?.compute(dxil, None, deadline)?, self.static_samplers(None)?, false))
     }
@@ -1816,6 +1818,7 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
+        let _pool = crate::gfx::SubmitPool::push();
         let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
         Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout), deadline)?, self.static_samplers(Some(layout))?, layout.bounds_checked))
     }

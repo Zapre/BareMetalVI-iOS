@@ -22,6 +22,7 @@
 //! resets many lists and then queues nothing would keep what they name (textures, heaps) in
 //! memory: past [`WAITING`] notes a job of their own takes them.
 
+use baremetal_core::autorelease::drained;
 use baremetal_core::fast_hash::HashMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -133,7 +134,8 @@ pub(super) fn run_with<J>(
     after.into_iter().for_each(forget);
 }
 
-/// A bounded queue with one consumer thread, which runs the jobs in the order they were pushed.
+/// A bounded queue with one consumer thread, which runs the jobs in the order they were pushed,
+/// each in an autorelease pool of its own.
 pub(super) struct Fifo<J: Send + 'static> {
     tx: SyncSender<J>,
     /// Jobs pushed and not yet finished.
@@ -177,11 +179,13 @@ impl<J: Send + 'static> Fifo<J> {
                 let mut next = None;
                 while let Some(job) = next.take().or_else(|| next_job(&rx, &mut slept)) {
                     let mut taken = 0;
-                    run(job, &mut |accept| {
-                        next = next.take().or_else(|| rx.try_recv().ok());
-                        let take = next.as_ref().is_some_and(accept);
-                        taken += usize::from(take);
-                        if take { next.take() } else { None }
+                    drained(|| {
+                        run(job, &mut |accept| {
+                            next = next.take().or_else(|| rx.try_recv().ok());
+                            let take = next.as_ref().is_some_and(accept);
+                            taken += usize::from(take);
+                            if take { next.take() } else { None }
+                        })
                     });
                     queued.fetch_sub(1 + taken, Ordering::AcqRel);
                 }
@@ -244,6 +248,27 @@ mod tests {
             .expect("all jobs ran");
         assert_eq!(ran, (0..20).collect::<Vec<_>>());
         settles(&q);
+    }
+
+    /// The thread has no autorelease pool but the one of each job.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn what_a_job_autoreleases_goes_with_it() {
+        let object = Arc::new(());
+        let theirs = object.clone();
+        let (seen, counts) = std::sync::mpsc::channel();
+        let q = Fifo::spawn("test submit", 4, move |_: u32, _| {
+            seen.send(Arc::strong_count(&theirs)).unwrap();
+            baremetal_core::autorelease::autorelease(theirs.clone());
+        })
+        .expect("worker thread");
+        for n in 0..4 {
+            q.push(n, |_| ()).expect("consumer alive");
+        }
+        let counts: Vec<usize> = (0..4).map(|_| counts.recv_timeout(Duration::from_secs(10)).expect("all jobs ran")).collect();
+        assert_eq!(counts, [2; 4], "what the jobs before left is still there");
+        settles(&q);
+        assert_eq!(Arc::strong_count(&object), 2);
     }
 
     /// A job may take the next one along only if it is queued already and accepted; one it does not
