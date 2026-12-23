@@ -1,10 +1,11 @@
 //! Two small made-up pictures through the presenter's kernels when it starts, against the mathematics
 //! they repeat (`baremetal_backend::smooth::warp`). `tests/smooth_shader.rs` compares the two where
 //! the shader is compiled as C++; here Metal's compiler and this GPU have their say, in one line of
-//! the log.
+//! the log. A GPU that does something else altogether shows none of its pictures.
 
 use super::screen::{Carrier, Of};
 use super::*;
+use baremetal_backend::smooth::Kernels;
 use baremetal_backend::smooth::warp::{Field, Image, Older, Pair, Planes, Way, Ways, shown};
 
 const SIZE: [usize; 2] = [96, 54];
@@ -312,24 +313,39 @@ fn compare(
     Ok([flows_differ, ways_differ, share(made_differ.count())])
 }
 
+/// `Err`: the pictures of these kernels are not to be shown.
 pub(super) fn run(
     dev: &ProtocolObject<dyn MTLDevice>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     flows: &[Kernel; 2],
     carrier: &mut Carrier,
-) {
+) -> Result<(), String> {
+    let mut checked = false;
     for format in [MTLPixelFormat::R32Float, MTLPixelFormat::Depth32Float] {
-        match autoreleasepool(|_| compare(dev, queue, flows, carrier, format)) {
-            // A number at the edge of a cell may fall to either side of it: a few in a thousand.
-            Ok([flows, ways, made]) if flows.max(ways).max(made) <= 0.01 => {
+        let [flows, ways, made] =
+            match autoreleasepool(|_| compare(dev, queue, flows, carrier, format)) {
+                Ok(shares) => shares,
+                Err(error) => {
+                    tracing::warn!(depth = ?format, %error, "smooth: the kernels were not checked");
+                    continue;
+                }
+            };
+        checked = true;
+        match Kernels::of(&[flows, ways, made]) {
+            Kernels::Right => {
                 tracing::info!(depth = ?format, flows, ways, made, "smooth: the GPU does what the mathematics says");
             }
-            Ok([flows, ways, made]) => {
+            Kernels::Rough => {
                 tracing::error!(depth = ?format, flows, ways, made, "smooth: the GPU does something else than the mathematics (shares of cells)");
             }
-            Err(error) => {
-                tracing::warn!(depth = ?format, %error, "smooth: the kernels were not checked")
+            Kernels::Wrong => {
+                return Err(format!(
+                    "the GPU does something else than the mathematics, from a depth of {format:?} in \
+                     these shares: flows {flows:.3}, ways {ways:.3}, pictures {made:.3}"
+                ));
             }
         }
     }
+    let why = || "the kernels could not be checked".to_string();
+    checked.then_some(()).ok_or_else(why)
 }
