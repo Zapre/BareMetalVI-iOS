@@ -10,7 +10,8 @@
 //! Format (`render-used.bin` beside the records): `BMRU` and a version byte, then 32-byte keys
 //! (`render_key`) in the order asked for, each once a run; 32 zero bytes begin a run. Nothing
 //! else is in it, so a file cut short loses one key, and a missing or foreign file means that
-//! nothing is known: the warm-up then makes every record, as without the switch.
+//! nothing is known: the warm-up then makes every record, as without the switch. So does a run
+//! whose keys are no longer in the record file ([`of_this_file`]).
 
 use crate::render_record::Hash;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,8 @@ const MAGIC: &[u8; 5] = b"BMRU\x01";
 const RUN: Hash = [0; 32];
 /// A run that asked for fewer never reached the world: it says nothing about the next one.
 const FULL_RUN: usize = 256;
+/// Of a run's keys, the quarters the record file must hold for the run to count ([`of_this_file`]).
+const KNOWN_QUARTERS: usize = 3;
 /// Runs the file keeps, and the most the switch can ask for.
 pub(crate) const MOST_RUNS: usize = 8;
 
@@ -85,6 +88,34 @@ pub(crate) fn plan(records: &[Hash], wanted: &[Hash]) -> Vec<usize> {
     wanted.iter().filter_map(|key| at.get(key).copied()).collect()
 }
 
+/// The runs whose keys are for the most part in this record file. The host records what it is
+/// asked for, so a run's keys are missing only when the file was replaced or the shaders were
+/// translated anew: such a run says nothing about these records.
+pub(crate) fn of_this_file(records: &[Hash], mut runs: Vec<Vec<Hash>>) -> Vec<Vec<Hash>> {
+    let records: HashSet<&Hash> = records.iter().collect();
+    runs.retain(|run| 4 * run.iter().filter(|key| records.contains(key)).count() >= KNOWN_QUARTERS * run.len());
+    runs
+}
+
+/// What the warm-up of one launch makes, by place in the record file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Launch {
+    pub order: Vec<usize>,
+    /// From here on `order` is made for the archive alone (`BAREMETAL_RENDER_WARM_ONCE`).
+    pub planned: usize,
+}
+
+/// The launch after `runs`, of which the last `last` count; `done`: the keys of `render-once.bin`,
+/// `None` without `BAREMETAL_RENDER_WARM_ONCE`.
+pub(crate) fn launch(records: &[Hash], runs: Vec<Vec<Hash>>, last: usize, done: Option<&[Hash]>) -> Launch {
+    let mut order = plan(records, &wanted(&of_this_file(records, runs), last));
+    let planned = order.len();
+    if let Some(done) = done {
+        order.extend(once(records, &order, done));
+    }
+    Launch { order, planned }
+}
+
 /// `BAREMETAL_RENDER_WARM_ONCE`: the records not in `order` and not in `done`, by their place in the
 /// file. They are made once, for the pipeline archive, and let go of: places no run has been to
 /// yet, from a list made on the PC (`baremetal-gpu/examples/render_list.rs`).
@@ -113,11 +144,23 @@ pub(crate) fn made_once() -> Option<Vec<Hash>> {
     Some(parse_once(&std::fs::read(once_path()?).unwrap_or_default()))
 }
 
-/// Notes `new` as made once, after those of `before`. A run ended before this makes them again,
-/// from the archive for the most part.
-pub(crate) fn note_once(before: &[Hash], new: &[Hash]) {
-    let Some(path) = once_path().filter(|_| !new.is_empty()) else { return };
-    let bytes = [ONCE_MAGIC.as_slice(), before.as_flattened(), new.as_flattened()].concat();
+impl Launch {
+    /// The file of those made once after the first `turns` of `order`: the keys `before` and then
+    /// what this launch made, planned or not (it is in the archive either way), each once. `None`
+    /// if that adds nothing.
+    fn once_file(&self, records: &[Hash], turns: usize, before: &[Hash]) -> Option<Vec<u8>> {
+        let mut known: HashSet<Hash> = before.iter().copied().collect();
+        let made = self.order.iter().take(turns).filter_map(|&at| records.get(at));
+        let new: Vec<Hash> = made.filter(|key| known.insert(**key)).copied().collect();
+        (!new.is_empty()).then(|| [ONCE_MAGIC.as_slice(), before.as_flattened(), new.as_flattened()].concat())
+    }
+}
+
+/// Notes the first `turns` of `launch` as made once, after those of `before`. One that could not
+/// be made is noted too: it is tried again only if a run asks for it. A run ended before this
+/// makes them again, from the archive for the most part.
+pub(crate) fn note_once(launch: &Launch, records: &[Hash], turns: usize, before: &[Hash]) {
+    let (Some(path), Some(bytes)) = (once_path(), launch.once_file(records, turns, before)) else { return };
     let tmp = path.with_extension("tmp");
     let _ = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path));
 }
@@ -190,9 +233,9 @@ pub(crate) fn note(key: &Hash) {
     });
 }
 
-/// The keys the last runs asked for ([`wanted`]); empty without the switch.
-pub(crate) fn from_last_runs() -> Vec<Hash> {
-    with_notes(|n| wanted(&n.before, runs())).unwrap_or_default()
+/// The runs before this one that the file holds; none without the switch.
+pub(crate) fn runs_before() -> Vec<Vec<Hash>> {
+    with_notes(|n| n.before.clone()).unwrap_or_default()
 }
 
 /// The writer thread: the file made anew with the runs it keeps, then each key as it comes. The
@@ -234,6 +277,49 @@ mod tests {
         assert!(parse_once(b"other").is_empty());
         // Nothing known of the last runs: the plan has every record, so none is left for this.
         assert!(once(&records, &plan(&records, &[]), &[]).is_empty());
+    }
+
+    /// A record file made anew beside the notes of runs with the old one: every record is made,
+    /// not none; and one run with the new file is enough to know again, whatever older runs asked for.
+    #[test]
+    fn notes_of_another_record_file_say_nothing() {
+        let records = run(10_000..13_000);
+        let old: Vec<_> = (0..4).map(|_| run(0..1000)).collect();
+        let all: Vec<usize> = (0..3000).collect();
+        assert_eq!(launch(&records, old.clone(), 4, None), Launch { order: all.clone(), planned: 3000 });
+        assert_eq!(launch(&records, old.clone(), 4, Some(&run(0..1000))), Launch { order: all.clone(), planned: 3000 });
+        // A few pipelines the change left as they were do not make an old run count.
+        let few = run((0..900).chain(10_000..10_100));
+        assert_eq!(launch(&records, vec![few], 4, None).order, all);
+        let since = [old, vec![run(10_500..11_500)]].concat();
+        assert_eq!(launch(&records, since, 4, None).order, (500..1500).collect::<Vec<_>>());
+        // A file that lost a few records is still the runs' own.
+        assert_eq!(launch(&run(100..3000), vec![run(0..1000)], 4, None).order, (0..900).collect::<Vec<_>>());
+    }
+
+    /// Launch after launch with `BAREMETAL_RENDER_WARM_ONCE`: what the first one made, knowing
+    /// nothing, is not made again by the second.
+    #[test]
+    fn each_record_is_made_once_beside_those_the_last_runs_asked_for() {
+        let mut records = run(0..3000);
+        let (mut runs, mut done, mut made) = (Vec::new(), Vec::new(), Vec::new());
+        for turn in 0..5 {
+            if turn == 3 {
+                records.extend(run(3000..3200));
+            }
+            let l = launch(&records, runs.clone(), 4, Some(&done));
+            if let Some(file) = l.once_file(&records, l.order.len(), &done) {
+                done = parse_once(&file);
+            }
+            made.push((l.planned, l.order.len() - l.planned));
+            runs.push(run(500..1500));
+        }
+        assert_eq!(made, [(3000, 0), (1000, 0), (1000, 0), (1000, 200), (1000, 0)]);
+        assert_eq!(done, run(0..3200), "each noted once");
+        let l = launch(&records, Vec::new(), 4, Some(&[]));
+        assert_eq!(l.once_file(&records, 3200, &done), None);
+        // A launch stopped early notes only what it came to.
+        assert_eq!(parse_once(&l.once_file(&records, 7, &[]).expect("something new")), run(0..7));
     }
 
     fn run(keys: impl IntoIterator<Item = usize>) -> Vec<Hash> {

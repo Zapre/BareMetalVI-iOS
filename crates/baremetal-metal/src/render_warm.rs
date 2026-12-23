@@ -22,7 +22,8 @@
 //! for (`render_used`), about a third of the records, the ones most of them used first, and heeds
 //! the app's own room: below 2 GiB nothing more is made, below 1 GiB what waits is let go of.
 //! `BAREMETAL_RENDER_WARM_ONCE=1` makes the other records too, after those: each in one run only,
-//! for the pipeline archive, and lets go of it at once.
+//! for the pipeline archive, and lets go of it at once. The first launch knows nothing and makes
+//! every record; those count as made.
 
 use crate::render_record::{self, Hash};
 use crate::render_used::{self, Room};
@@ -149,27 +150,22 @@ fn start(metal: &crate::metal::Metal) {
         let Ok(bytes) = std::fs::read(&records) else { return };
         let keys: Vec<Hash> = render_record::records(&bytes).iter().map(|r| r.0).collect();
         let total = keys.len();
-        let order = render_used::plan(&keys, &render_used::from_last_runs());
-        if order.is_empty() {
+        let once_before = render_used::made_once();
+        let launch = render_used::launch(&keys, render_used::runs_before(), render_used::runs(), once_before.as_deref());
+        if launch.order.is_empty() {
             return;
         }
-        let planned = order.len();
-        let once = render_used::made_once();
-        let mut order = order;
-        if let Some(done) = &once {
-            order.extend(render_used::once(&keys, &order, done));
-        }
-        let extra = order.len() - planned;
+        let planned = launch.planned;
+        let extra = launch.order.len() - planned;
         let shared = std::sync::Arc::new(Shared {
             bytes,
-            order,
-            planned,
-            once_before: once.unwrap_or_default(),
-            once: Mutex::default(),
+            launch,
+            once_before,
             dxil_dir,
             next: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
             missed: AtomicUsize::new(0),
+            once: AtomicUsize::new(0),
             running: AtomicUsize::new(n),
             started: std::time::Instant::now(),
         });
@@ -191,16 +187,14 @@ fn start(metal: &crate::metal::Metal) {
 /// What the warm-up threads share: the records file, the next record to make and the counts.
 struct Shared {
     bytes: Vec<u8>,
-    /// The records to make, by their place in the file.
-    order: Vec<usize>,
-    /// From here on `order` is made for the archive alone (`BAREMETAL_RENDER_WARM_ONCE`).
-    planned: usize,
-    once_before: Vec<Hash>,
-    once: Mutex<Vec<Hash>>,
+    launch: render_used::Launch,
+    /// The keys earlier launches made; `None` without `BAREMETAL_RENDER_WARM_ONCE`.
+    once_before: Option<Vec<Hash>>,
     dxil_dir: std::path::PathBuf,
     next: AtomicUsize,
     made: AtomicUsize,
     missed: AtomicUsize,
+    once: AtomicUsize,
     running: AtomicUsize,
     started: std::time::Instant,
 }
@@ -235,11 +229,11 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
         // `BAREMETAL_PREWARM_YIELD`: not while a title thread waits.
         crate::title_wait::give_way();
         let turn = shared.next.fetch_add(1, Relaxed);
-        let Some(&(key, desc)) = shared.order.get(turn).and_then(|&at| records.get(at)) else { break };
+        let Some(&(key, desc)) = shared.launch.order.get(turn).and_then(|&at| records.get(at)) else { break };
         let made = warm_one(compiler, &shared.dxil_dir, &key, desc);
-        if turn >= shared.planned {
-            // Asked for by no run yet: it is in the archive now. One that cannot be made is not tried again.
-            shared.once.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+        if turn >= shared.launch.planned {
+            // Asked for by no run yet: it is in the archive now.
+            shared.once.fetch_add(1, Relaxed);
             continue;
         }
         match made {
@@ -254,13 +248,15 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
         }
     }
     if shared.running.fetch_sub(1, Relaxed) == 1 {
-        let once = std::mem::take(&mut *shared.once.lock().unwrap_or_else(|e| e.into_inner()));
-        render_used::note_once(&shared.once_before, &once);
+        if let Some(before) = &shared.once_before {
+            let keys: Vec<Hash> = records.iter().map(|r| r.0).collect();
+            render_used::note_once(&shared.launch, &keys, shared.next.load(Relaxed), before);
+        }
         let (h1, m1) = crate::archive_counts();
         tracing::info!(
             made = shared.made.load(Relaxed),
             missed = shared.missed.load(Relaxed),
-            once = once.len(),
+            once = shared.once.load(Relaxed),
             taken = TAKEN.load(Relaxed),
             waiting = memo().len(),
             archive_hit = h1.saturating_sub(h0),
