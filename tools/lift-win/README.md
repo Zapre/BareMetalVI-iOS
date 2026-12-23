@@ -430,6 +430,32 @@ call leaves the functions translated, faults after different partial writes, and
 differs from A and does not side with the x86 code. It says nothing about time or about the order other threads see.
 Allow a minute of clang per hundred functions and side at 8 jobs.
 
+### A finished library against its DLL: `check/dll_run.c`
+
+`check/dll_run.c` plays real clips through the video decoder DLL and prints a hash of every decoded picture, of the sound
+and of the picture copied out. Built three ways it runs the DLL's own x86-64 code (`-DORIG`), the lifted C (`-DLIFT`), or
+the arm64 machine code of the finished library (`-DARM`), which `check/a64_to_c.py` translates to C instruction by
+instruction. So what is compared is the file that goes to the phone, not a build that resembles it.
+
+    clang --target=x86_64-pc-windows-msvc -O2 -w -DORIG dll_run.c -o orig.exe
+    python a64_to_c.py <libname.dylib> lib.c -v
+    clang --target=x86_64-pc-windows-msvc -O1 -fno-strict-aliasing -w -mcx16 -msse4.1 -DARM -I . dll_run.c lib.c -o arm.exe
+    clang --target=x86_64-pc-windows-msvc -O2 -w -mcx16 -msse4.1 -mf16c -DLIFT -DRT_TSO -DRT_NEON_HELPERS ^
+        -isystem ..\..\..\crates\baremetal-recomp\tests\win-compat -I <folder of the lift's rt.h> dll_run.c <tu_*.c> <table.c> win_compat.c -o lift.exe
+    orig.exe <dll> <file> <start> <end> 40 threads=2            and the same for the others (arm.exe also takes dylib=<path>)
+
+- An output counts only if it has picture lines: two programs that both stop at once print the same line too.
+- Compare without `mem=1`, unless `threads=0`, and even then the reading thread can be at another place in one run of many.
+- Plant a fault now and then. Two of the four tried on the decoder changed no picture, for a reason: it averages only
+  even numbers, so the rounding of `vpavgw` cannot show, and its filters never reach the saturation of `vpmaddubsw`.
+  Pictures do not prove a helper; `check/vec_arm64.py` does.
+- The PC orders memory more strictly than the phone. Nothing here tests order.
+- `prof=1` counts instructions, barriers and ordered accesses for each function of the arm64 code.
+
+`check/vec_arm64.py <work folder>` runs the arm64 code of the integer vector helpers against this PC's SSE instructions:
+edge values and random bits, every word in every lane for the packs, and all 2^32 inputs a result word of `vpmaddubsw`
+depends on.
+
 ## Measured (2026-12-10, this PC, 6 jobs beside other work)
 
 | | |

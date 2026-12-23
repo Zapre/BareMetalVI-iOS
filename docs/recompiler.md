@@ -144,6 +144,20 @@ Instructions of 30 functions that lead the title's profile (static count, withou
 | this header | 47,174 | 4,086 | 12,732 |
 | and `tighten.py` | 39,011 | 1,802 | 11,268 |
 
+#### Lists of functions whose accesses need no order
+
+`tighten.py --private <file>` and `--data <file>` take names of functions (`f_<rva>`, one a line). The first makes their accesses at `rsp` plain, also under `RT_TSO_ALL`. The second makes every access of theirs plain. The text of a unit does not show that this is right, so a list needs evidence from a run, and it belongs to one build of one image. Lists are kept with the lift, not here.
+
+What `--data` relies on: threads hand data over with an ordered access, a locked instruction or a lock of the system, and that instruction stands in a function that is not on the list. A release orders every earlier access of its thread, the plain ones too, and an acquire orders every later one. So a kernel that only computes on pictures and tables needs no order of its own. A function that reads or writes a flag another thread waits for must stay off the list.
+
+How the video decoder's lists were made (73 functions on the second, 192 on the first):
+
+- The lifted C was run on this PC with every access recorded, over clips of all 67 formats in the packages, with 1 to 4 decoder threads. No access reached another thread's stack.
+- On the data list are functions with no call out of the list, no locked instruction, no `gs`, that ran in those clips and touched only their stack, read-only data and the decoder's buffers. Those that read the decoder's control block or the flag words of a row are off it.
+- A second run kept a vector clock for each thread and checked, for every word a listed function touches, that an ordered handoff lies between it and the last access of another thread. With the handoffs ignored the same run reports every one of these accesses, so the check does see them.
+
+Code that did not run is not covered, which is why a function that never ran is on neither list.
+
 #### Litmus results
 
 `tests/litmus.rs` lifts hand-assembled thread functions (message passing, store buffering with and without `mfence`, load buffering, IRIW, each shared variable on its own 256-byte line, a random 0 to 47 spin before each run) and runs them on 2 or 4 pthreads, against the same bytes executed as x86-64 under Rosetta 2. 5,000,000 iterations per test on an Apple M5 Pro (macOS 27.2.1), numbers are weak outcomes seen:

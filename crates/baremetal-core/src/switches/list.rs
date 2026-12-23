@@ -37,6 +37,8 @@ super::switches! {
         "Background threads that make stored pipelines at boot, 1 to 4, below the title's priority";
     POOL_BACKING: Enum = "anon", Host, Experimental, Value,
         "Pools: anon; file = temp files, outside the footprint; file:<MiB> large ones; file-below:<MiB> small ones; ,clean";
+    QUEUE_YIELD: Bool = "on", Host, KillSwitch, UnlessZero,
+        "The title's job queue gives its core away while it waits for another thread's push; 0 = it spins; needs a new lift";
     SOUND_ROUND_MS: Int = "the title's", Host, Experimental, Value,
         "Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,

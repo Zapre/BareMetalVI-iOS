@@ -3,12 +3,15 @@
 
     python tools/lift-win/rebuild.py <work folder> <base dist folder> <out dist folder>
         --units <folder> [--units <folder> ...] [--flag=-DX ...] [--drop=-DX ...] [--librt <dylib>]
-        [--order <file>] [--jobs 8] [--compile-only]
+        [--order <file>] [--reuse <work folder>] [--jobs 8] [--compile-only]
 
 --units   folders that hold tu_*.c, table.c and rt_unit.c of one image (tighten.py writes the tu_*.c). A file in a later
           folder stands in for the one of the same name in an earlier folder.
 --flag    a compile flag on top of FLAGS below; --drop takes one of FLAGS away (-DRT_TSO_ALL).
 --order   an lld order file: function symbols, one per line, in the order the image shall hold them.
+--reuse   the work folder of an earlier build, only read: a unit whose text, with that build's own header and flags, is what
+          an object there was made from is not compiled, the object is linked. For a change of a few units (and of helpers
+          that give the same results): the other units keep the older header's code.
 --librt   the runtime to link against and to pack, instead of the base dist's.
 
 The header is crates/baremetal-recomp/src/rt.h and rt_vec.h of this checkout, joined as the lifter joins them. A unit is
@@ -24,6 +27,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +40,6 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / 'tools' / 'ios'
 import link_stubs  # noqa: E402
 import recompile as R  # noqa: E402  its tools, link flags and symbol helpers
 
-STEM = 'game_scarlett_master'
 # The shipping lift's flags (docs/recompiler.md, "Memory ordering"), and two for this header. Without vector-combine a
 # scalar float compare stays an fcmp and a branch; with it clang moves the test into a vector and back (7 to 9
 # instructions instead of 4, and one more each time the result is used).
@@ -54,6 +57,8 @@ def main():
     ap.add_argument('--drop', action='append', default=[])
     ap.add_argument('--librt', type=lambda p: Path(p).resolve())
     ap.add_argument('--order', type=lambda p: Path(p).resolve())
+    ap.add_argument('--reuse', type=lambda p: Path(p).resolve())
+    ap.add_argument('--stem', default='game_scarlett_master', help='the library to build, lib<stem>.dylib')
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--compile-only', action='store_true')
     a = ap.parse_args()
@@ -103,9 +108,21 @@ def main():
         rc, wall, cpu, out = R.run([R.CLANG] + own + ['-I', hdr, '-c', c, '-o', o])
         c.unlink()
         return n, stamp, wall, cpu, out if rc else None
+    reused = {}
+    if a.reuse:
+        old_text = (a.reuse / 'hdr' / 'rt.h').read_bytes()
+        old_flags = re.search(r'flags: (.*)', (a.reuse / 'report.txt').read_text())[1].strip()
+        old = json.loads((a.reuse / 'stamps.json').read_text())
+        for n in names:
+            own = old_flags + ('' if n == 'rt_unit.c' else ' -DRT_IMG_CONST')
+            o = a.reuse / 'obj' / n.replace('.c', '.o')
+            if old.get(n) == hashlib.sha256(b'\0'.join([src[n].read_bytes(), old_text, own.encode()])).hexdigest() and o.exists():
+                reused[n] = o
+        R.note(f'{len(reused)} objects from {a.reuse} (header {hashlib.sha256(old_text).hexdigest()[:16]})')
+    todo = [n for n in names if n not in reused]
     start, cpu_total, slowest, made = time.monotonic(), 0.0, (0.0, ''), 0
     with cf.ThreadPoolExecutor(a.jobs) as pool:
-        for n, stamp, wall, cpu, err in pool.map(compile_one, sorted(names, key=lambda n: -src[n].stat().st_size)):
+        for n, stamp, wall, cpu, err in pool.map(compile_one, sorted(todo, key=lambda n: -src[n].stat().st_size)):
             if err is not None:
                 sys.exit(f'{n} failed:\n{err}')
             stamps[n] = stamp
@@ -116,19 +133,19 @@ def main():
                 slowest = max(slowest, (wall, n))
                 if made % 20 == 0:
                     R.log(f'{made} units compiled')
-    R.note(f'compiled {made} units, {len(names) - made} unchanged, in {(time.monotonic() - start) / 60:.1f} min at {a.jobs} jobs '
+    R.note(f'compiled {made} units, {len(todo) - made} unchanged, in {(time.monotonic() - start) / 60:.1f} min at {a.jobs} jobs '
            f'({cpu_total / 60:.1f} CPU minutes; slowest {slowest[1]} {slowest[0]:.0f} s)')
     if a.compile_only:
         return
     rt = a.librt or a.dist / 'librt.dylib'
-    objects = [obj / n.replace('.c', '.o') for n in names]
+    objects = [reused.get(n, obj / n.replace('.c', '.o')) for n in names]
     system = R.undefined(objects) - R.defined(rt) - R.defined(*objects)
     link = a.work / 'link'
     link.mkdir(exist_ok=True)
     tbds = link_stubs.write_tbds(link / 'stubs', link_stubs.classify(system))
     lst = link / 'objects.txt'
     lst.write_text('\n'.join(str(o) for o in objects) + '\n')
-    lib = link / f'lib{STEM}.dylib'
+    lib = link / f'lib{a.stem}.dylib'
     order = ['-order_file', a.order] if a.order else []
     t = time.monotonic()
     out = R.must([R.LLD] + R.LINK + ['-install_name', f'@rpath/{lib.name}', '-o', lib, '-filelist', lst] + order + [rt] + tbds)
