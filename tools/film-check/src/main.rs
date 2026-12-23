@@ -197,6 +197,7 @@ impl Check<'_> {
         let started = Instant::now();
         let (mut frames, mut skipped, mut longest) = (1, 0, Duration::ZERO);
         let mut last = Instant::now();
+        let mut each = Vec::new();
         while started.elapsed().as_secs_f64() < seconds {
             if f.does("BinkWait", &[]) as u32 == 0 {
                 while f.does("BinkShouldSkip", &[]) as u32 != 0 && skipped < 100_000 {
@@ -211,9 +212,13 @@ impl Check<'_> {
                 longest = longest.max(last.elapsed());
                 last = Instant::now();
             }
+            if started.elapsed().as_secs() as usize / 2 > each.len() {
+                each.push(frames);
+            }
             // (the title comes by once a frame of its own)
             std::thread::sleep(Duration::from_millis(4));
         }
+        println!("frames after every 2 s: {each:?}");
         let done = self.films.done(f.at).unwrap_or_default();
         (frames, skipped, longest, done)
     }
@@ -237,12 +242,18 @@ fn main() {
     let bink = Bink::load(Path::new(library), archives);
     let faults: Arc<ffmpeg::Faults> = Arc::default();
     let mut films = Films::new(pack, bink.library, ffmpeg::maker(ffmpeg.clone(), faults.clone()), |_, _| ());
-    // (FFmpeg takes its time to start, and to come up to a frame in software)
+    // The pictures are compared with all the time FFmpeg wants, so "0 late" there says nothing about time. How a clip
+    // plays in time (`title`, `faults`) is seen with the app's own waits; only the first picture may take longer.
     let long = Duration::from_secs(60);
     films.patience.first = long;
-    if what != "faults" {
+    if what == "clips" {
         films.patience = films::player::Patience { first: long, due: long, jump: long, late: long };
     }
+    if what == "faults" {
+        // (the first picture after opening is a jump; starting FFmpeg took up to 1.3 s here, which is not what is tested)
+        films.patience.jump = Duration::from_secs(4);
+    }
+    println!("waits: {:?}", films.patience);
     let films = films::install(films);
     let check = Check { bink: &bink, films };
     let mut failed = 0;
@@ -274,6 +285,7 @@ fn main() {
             }
         }
         "title" => {
+            println!("(no sound system: BinkShouldSkip is always 0 here, so nothing can be skipped)");
             let c = films.pack.clips[find(films, &more[0])].clone();
             let seconds = more.get(1).map_or(10.0, |s| s.parse().unwrap());
             for ours in [false, true] {
@@ -326,13 +338,14 @@ fn faulty(check: &Check<'_>, faults: &ffmpeg::Faults, i: usize) -> usize {
     let s = Duration::from_secs;
     play("nothing wrong", 90, s(3), &|d, _| d.late == 0);
     faults.after.store(25, Relaxed);
-    play("a decoder that fails after 25 pictures", 40, s(3), &|d, made| made >= 2 && d.shown == 40 && d.waited < s(4));
+    play("a decoder that fails after 25 pictures", 40, s(3), &|d, made| made >= 2 && d.shown == 40 && d.waited < s(8));
     faults.dead.store(true, Relaxed);
     play("and none can be made after that", 60, s(3), &|d, _| d.late > 20 && d.shown == 60);
     faults.dead.store(false, Relaxed);
     faults.after.store(0, Relaxed);
     faults.slow.store(60, Relaxed);
-    play("a slow decoder", 60, s(3), &|d, _| d.shown == 60);
+    // (each picture is waited for, so nearly all are there)
+    play("a slow decoder", 60, s(3), &|d, _| d.shown == 60 && d.late <= 6);
     faults.slow.store(0, Relaxed);
     play("nothing wrong again", 90, s(3), &|d, _| d.late == 0);
     // a clip whose first picture never comes is the library's: its own bytes are read
