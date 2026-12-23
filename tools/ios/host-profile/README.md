@@ -53,7 +53,7 @@ folders of the PC they were written on. What they do:
    Code that only exists on the phone, such as the Metal encoder, gets its counts from the samples alone.
 5. A function that neither the tests nor the samples show gets a small count: neither hot nor cold.
 
-Three things the compiler does without a message, found while making this:
+Four things the compiler does without a message, found while making this:
 
 - With over 12,500 hot counts it takes the program for one with a large working set and builds everything that is only
   warm for size. The profile has to stay below (`llvm-profdata show --detailed-summary`, the line for 99%).
@@ -61,6 +61,9 @@ Three things the compiler does without a message, found while making this:
   must name every function of a crate, or the crate must not get it. `host.crates` lists the crates it is meant for;
   `with_profile.rs` leaves the others alone.
 - A function whose counts are all zero is built as cold: small and slow.
+- A loop that seems to run fewer than 16 rounds gets no vectors. On the phone such a loop did several rounds at once, so
+  the samples show too few of them. Loops that have vector sums in a build without a profile and that only the samples
+  know are set to at least 32 rounds, which is what the compiler assumes on its own.
 
 A profile fits the commit it was made for. In a later commit the functions that changed have no record, which costs them
 the rules above; make a new one for a release.
