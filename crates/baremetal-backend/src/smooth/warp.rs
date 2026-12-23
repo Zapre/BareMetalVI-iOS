@@ -358,6 +358,15 @@ impl Planes<'_> {
                 ];
             }
         }
+        // A film's bars are black from one side to the other; clothes and cars are not.
+        let across = |axis: usize| {
+            (0..8).all(|k| {
+                let mut q = p;
+                q[axis] = (k as f32 + 0.5) / 8.0;
+                apart(pair.now.at(q), [0.0; 3]) < BLACK
+            })
+        };
+        let black = black && (across(0) || across(1));
         let doubt = |unlike: f32| (unlike / UNLIKE).min(1.0);
         let stands = standing[0] / standing[1];
         let goes = if moving[1] > 0.0 {
@@ -714,6 +723,11 @@ pub fn shown(
         return was
             .filter(|_| part < 0.5)
             .map_or(now.at(q), |was| was.at(q));
+    }
+    // What is black in both pictures is black between them, whatever lands there: a film's bars.
+    let black = |c: [f32; 3]| apart(c, [0.0; 3]) < BLACK;
+    if black(now.at(q)) && was.is_none_or(|was| black(was.at(q))) {
+        return plain;
     }
     let way = ways.at(q);
     let from = way.to.map(|to| [q[0] + to[0], q[1] + to[1]]);

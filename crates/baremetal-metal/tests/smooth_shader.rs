@@ -490,6 +490,24 @@ fn the_shader_goes_without_a_camera_from_a_depth_format_and_without_the_older_pi
     compare("alone", &shot(moves, 0.05, -0.5, false), false, false);
 }
 
+/// A film's bars, and a black thing between them.
+#[test]
+fn the_shader_agrees_on_what_is_black() {
+    for (name, ahead) in [("bars_back", -0.5), ("bars_on", 0.5)] {
+        let mut case = shot([0.5, 0.2, 0.0], 0.05, ahead, false);
+        for l in &mut case.layers {
+            for ([x, y], c) in cells(PICTURE).zip(&mut l.frame.picture) {
+                let bar = y < PICTURE[1] / 9 || y >= PICTURE[1] - PICTURE[1] / 9;
+                let thing = (x - PICTURE[0] / 2).abs() < PICTURE[0] / 8;
+                if bar || thing && y < PICTURE[1] / 2 {
+                    *c = [0.01, 0.0, 0.02, 1.0];
+                }
+            }
+        }
+        compare(name, &case, false, ahead < 0.0);
+    }
+}
+
 /// Planes no title draws: every texel its own distance and movement, so that marks fall everywhere,
 /// far outside too, and cracks and ties are the rule. The pictures are nearly even, so that some
 /// movements explain them and some do not; or not at all, as two shots.
