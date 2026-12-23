@@ -237,7 +237,8 @@ pub struct Ready<P> {
     /// When a buffer last left the queues' set.
     left_at: AtomicU64,
     encoding: Mutex<Encoding>,
-    /// [`Encoding::since`], for [`Self::named`], which every draw asks.
+    /// When the submission being encoded named its buffers (0: none is), for [`Self::named`], which
+    /// every draw asks. What was good then is good at the end too: [`Self::commit`] sees to it.
     since: AtomicU64,
 }
 
@@ -440,7 +441,6 @@ impl<P: Pages> Ready<P> {
                 });
                 self.look_at(Path::Late, &old);
                 (e.since, e.looked_at) = (now, now);
-                self.since.store(now, Release);
                 if let_go {
                     e.heaps_used = now;
                 }
