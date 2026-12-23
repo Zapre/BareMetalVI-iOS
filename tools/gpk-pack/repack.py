@@ -145,9 +145,6 @@ def cold(o, group):
                 at += len(x)
         run, n = [], 0
     for g in group:
-        if len(g[1]) > SOLID // 2:
-            o.payload(g[0], len(g[1]), xz(g[1]), g[2], 'xz')
-            continue
         if n + len(g[1]) > SOLID:
             close()
         run.append(g)
@@ -248,7 +245,7 @@ def work(job):
             o.row(r, 0, o.put(s), osz, RAW)
             o.st['plain'] += osz
             continue
-        if codec == XZ and off not in asked and not flags & UNVERIFIED and dsz > SMALL:
+        if codec == XZ and off not in asked and not flags & UNVERIFIED and dsz > SOLID // 2:
             s = b.at(int(r['at']), int(r['len']))
             o.payload(r, dsz, s, flags, 'taken over')
             continue
@@ -272,7 +269,7 @@ def work(job):
                 o.st['not rebuilt'] += osz
                 continue
             flags &= ~UNVERIFIED
-        if dsz <= SMALL:
+        if dsz <= (SMALL if off in asked else SOLID // 2):
             if flags & PRDX:
                 x, flags = prdx.inverse(x), flags & ~PRDX
             if group and (sum(len(g[1]) for g in group) + dsz > GROUP):
@@ -426,7 +423,7 @@ def main():
         open(a.out + '.rows', 'wb').close()
         open(journal, 'w', encoding='utf-8', newline='\n').write(key + '\n')
     with open(part, 'r+b') as o, open(a.out + '.rows', 'r+b') as rf, open(journal, 'a', encoding='utf-8', newline='\n') as j, \
-            mp.Pool(a.jobs, start, (a.pack, a.original, asked, plain, never, films, a.solid << 10)) as pool:
+            mp.Pool(max(1, min(a.jobs, len(jobs) - done)), start, (a.pack, a.original, asked, plain, never, films, a.solid << 10)) as pool:
         o.seek(end); o.truncate(); rf.seek(rows_end); rf.truncate()
         for k, (rows, bl, data, named, s, marks) in enumerate(pool.imap(work, jobs[done:]), done):
             data = bytearray(data)
