@@ -12,15 +12,34 @@ fn parse(value: Option<&str>) -> (usize, bool) {
     }
 }
 
+static LEFT_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call before the title starts, if its archives do not hold the levels that `2,retained` never shows: from then on
+/// `BAREMETAL_TEXTURE_DROP_TOP_MIP` cannot ask for them (they would show whatever memory holds).
+pub fn levels_are_left_out() {
+    LEFT_OUT.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// What `asked` comes to when the archives lack those levels: at least two dropped, and never read.
+fn possible(asked: (usize, bool), left_out: bool) -> (usize, bool) {
+    if left_out { (2, true) } else { asked }
+}
+
 pub(super) fn setting() -> (usize, bool) {
     static VALUE: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| {
-        parse(
+        let asked = parse(
             baremetal_core::switches::TEXTURE_DROP_TOP_MIP
                 .var()
                 .ok()
                 .as_deref(),
-        )
+        );
+        let left_out = LEFT_OUT.load(std::sync::atomic::Ordering::Acquire);
+        let is = possible(asked, left_out);
+        if is != asked {
+            tracing::warn!(?asked, "textures: the archives lack the levels that were asked for: BAREMETAL_TEXTURE_DROP_TOP_MIP is 2,retained");
+        }
+        is
     })
 }
 

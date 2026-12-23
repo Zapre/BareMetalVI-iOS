@@ -2256,6 +2256,33 @@ fn marker_missing(pack: &std::ffi::OsStr) {
     );
 }
 
+/// How many texture levels the packs below `dir` leave out because the host never shows them (`"n never shown"` in
+/// their markers, which `tools/gpk-pack/repack.py` writes). A request for one of those is answered with next to
+/// nothing, so with such packs the host must not show them, whatever the settings say.
+pub fn levels_left_out(dir: &std::path::Path) -> u64 {
+    fn below(dir: &std::path::Path, deep: u32) -> u64 {
+        let Ok(files) = std::fs::read_dir(dir) else { return 0 };
+        files.flatten().map(|f| {
+            let path = f.path();
+            match f.file_type() {
+                Ok(t) if t.is_dir() && deep > 0 => below(&path, deep - 1),
+                Ok(t) if t.is_file() && path.to_string_lossy().ends_with(".gpk.done") => {
+                    std::fs::read(&path).ok().and_then(|m| marker_number(&m, "\"n never shown\"")).unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }).sum()
+    }
+    below(dir, 8)
+}
+
+/// The number a marker has for `key` (with its quotes).
+fn marker_number(marker: &[u8], key: &str) -> Option<u64> {
+    let text = std::str::from_utf8(marker).ok()?;
+    let rest = text[text.find(key)? + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+}
+
 /// The pack size a marker records (`"pack": <bytes>`, what `bootpack.py` writes); `None` for the other markers
 /// (empty files, or JSON without that field).
 fn marker_pack_size(marker: &[u8]) -> Option<u64> {
@@ -2292,6 +2319,22 @@ mod tests {
     }
     mod payload_tests {
         include!("gpk/payload_tests.rs");
+    }
+
+    #[test]
+    fn levels_left_out_are_counted_from_the_markers() {
+        let dir = std::env::temp_dir().join(format!("gpk-left-out-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data/ttdb")).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        put("levels.rpf.gpk.done", r#"{"pack": 5, "entries": 3}"#);
+        put("b.rpf.gpk.done", "");
+        assert_eq!(levels_left_out(&dir), 0);
+        put("data/ttdb/a.ttpf.gpk.done", r#"{"original": 9, "n never shown": 5090, "n zstd": 3515}"#);
+        put("data/ttdb/b.ttpf.gpk.done", r#"{"n never shown": 2}"#);
+        put("data/ttdb/c.ttpf.gpk.done.prior-1", r#"{"n never shown": 100}"#);
+        assert_eq!(levels_left_out(&dir), 5092);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(levels_left_out(&dir), 0);
     }
 
     #[test]

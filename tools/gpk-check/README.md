@@ -47,11 +47,19 @@ whole_check --packs <folder> [--packs <folder> ...] --game <original folder> --i
 - `--allow`: answers that are not the original's pass only as one of these: `texture-top` (a dropped level, rebuilt),
   `texture-blocks` (packed with loss), `texture-unseen` (levels the app never shows, answered empty; only streams
   listed in `--unseen`, one offset per line in `<archive with _ for />.txt`), `bvh-zero` (checked: only the tree's
-  bytes are zero), `sound` (with `--sound`: checked against the encoder's file), `film`.
+  bytes are zero), `sound` (with `--sound`: checked against the encoder's file), `film`, `film-file` (a film that was
+  cut out of the archive and is whole only in the film file). A reduced answer must also be the very one the pack in
+  `--index` gives, so `--index` has to be the finished packs the set was made from; levels never shown must be zeros.
+- `--films`: the film file that goes with the set. All its checksums are compared and each clip's first page is held
+  against the original; a cut film passes only if this file holds that clip and the pack has its first 64 KB.
 - `--deflate`: also give the reader a libdeflate 12 compressor. The app has none unless it calls `set_deflater`, and
   without one a plain read over a stream that is stored decoded fails (`needs-compressor`).
 
 Output: a line per archive, then `COMPLETE`, `NOT COMPLETE` or `NOT FINISHED`; also in `<state>/verdict.txt`. The
 exact list is `<state>/<archive>.missing.txt`: shape, original offset, length, reason. Exit status 0 only for
 `COMPLETE`. What it cannot say: whether a rebuilt texture, a new sound file or a film is good enough to look at or
-listen to. It holds about 200 MB of memory for each thread.
+listen to, and whether the phone's decoder plays the film file. A set with `film-file` needs `films.bin`, `films.alone`
+and `BAREMETAL_FILMS=on` on the phone too; `whole_set.py seal` puts the film file on its list. It holds about 200 MB of memory for each thread.
+
+`whole_set.py seal` writes the list of the proven files with their SHA-256, `whole_set.py check` compares a receipt of
+what is on the phone with it (see its head).
