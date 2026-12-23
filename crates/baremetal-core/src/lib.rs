@@ -21,7 +21,6 @@ pub mod logging;
 pub mod policy;
 pub mod pool_runs;
 pub mod progress;
-pub mod recent;
 pub mod sandbox;
 pub mod spans;
 pub mod stripe;
@@ -29,6 +28,7 @@ pub mod switch;
 pub mod switches;
 pub mod title_memory;
 pub mod title_pages;
+pub mod together;
 pub mod trace_counters;
 pub mod warm;
 

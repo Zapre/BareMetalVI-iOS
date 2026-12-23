@@ -52,6 +52,8 @@ pub mod metal;
 #[cfg(target_vendor = "apple")]
 pub mod metalfx_temporal;
 #[cfg(target_vendor = "apple")]
+mod buffer_views;
+#[cfg(target_vendor = "apple")]
 pub mod memory_trace;
 #[cfg(target_vendor = "apple")]
 pub mod smooth;
