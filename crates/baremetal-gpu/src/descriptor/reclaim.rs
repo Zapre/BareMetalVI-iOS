@@ -1,7 +1,7 @@
 //! `BAREMETAL_VIEWS_RECLAIM` (#53): frees unnamed memory/constant views after two sweeps in a row.
 //! Details: `docs/switches/BAREMETAL_VIEWS_RECLAIM.md`.
 
-use super::table::Locked;
+use super::table::{Locked, Table};
 use super::{VIEW_TAG, View};
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -502,9 +502,21 @@ pub(crate) fn stats() -> (Mode, [u64; 13]) {
     (mode(), STATS.each_ref().map(|s| s.load(Relaxed)))
 }
 
+/// One whole sweep of `table` in its holds, with the records `named` found in view heaps; how
+/// many entries it freed ([`super::check`]).
+pub(super) fn sweep_named(table: &Table, named: &[(u32, u32)]) -> u64 {
+    let mut sweep = Sweep::begin(&mut table.lock(), false);
+    sweep.steps(named, |step| {
+        let done = step(&mut table.lock());
+        std::thread::yield_now();
+        done
+    });
+    sweep.freed
+}
+
 #[cfg(test)]
-pub(super) mod tests {
-    use super::super::table::{Table, hash};
+mod tests {
+    use super::super::table::hash;
     use super::*;
 
     fn table(views: &[View]) -> Table {
@@ -517,18 +529,6 @@ pub(super) mod tests {
             }
         }
         t
-    }
-
-    /// One whole sweep of `table` in its holds, with the records `named` found in view heaps; how
-    /// many entries it freed.
-    pub(in super::super) fn sweep_named(table: &Table, named: &[(u32, u32)]) -> u64 {
-        let mut sweep = Sweep::begin(&mut table.lock(), false);
-        sweep.steps(named, |step| {
-            let done = step(&mut table.lock());
-            std::thread::yield_now();
-            done
-        });
-        sweep.freed
     }
 
     fn placed(address: u32) -> View {
