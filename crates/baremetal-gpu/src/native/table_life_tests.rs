@@ -281,6 +281,22 @@ impl World {
         (self.rng.below(12) != 0).then_some(set)
     }
 
+    /// The first entry of the table at `at` that `binding` opens as a typed buffer, over memory that is mapped, and
+    /// that host `n` shows without its texture.
+    fn left_without(&self, n: usize, binding: &Binding, at: usize) -> Option<usize> {
+        let (h, heap) = &self.hosts[n];
+        let (views, resources) = (crate::descriptor::view_records(), h.resources.borrow());
+        let reach = at..(at + binding.table_entries[0].1.max(16)).min(SLOTS);
+        let wanted = |i: &usize| binding.typed_buffers && binding.typed_entries.is_none_or(|set| set.list().contains(&(0, i - at)));
+        reach.filter(wanted).find(|&i| {
+            views.get(h.entry_record(heap, i)).is_ok_and(|view| {
+                matches!(decode(view, &resources), Some(Decoded::Buffer { addr, size })
+                    if addr != 0 && size != 0 && h.memory.signature(addr & !(PAGE - 1), PAGE).is_some())
+                    && typed_buffer(view, &resources).is_some()
+            }) && !matches!(h.backend.details.borrow().get(&(std::ptr::from_ref(&heap.heap) as usize, i)), Some(EntryDetail::Buffer(Some(_))))
+        })
+    }
+
     /// Whether every host shows a program what the first does, which gives a texture to all it may
     /// open: the entries it opens as typed buffers with theirs, the others but for theirs.
     fn opened_alike(&self, binding: &Binding, at: usize) -> Result<(), String> {
@@ -304,12 +320,20 @@ impl World {
                 && binding.typed_entries.is_none_or(|set| set.list().contains(&(0, i - at)))
         };
         let anywhere = binding.heap_typed_buffers && binding.typed_entries.is_none_or(|set| set.elsewhere);
+        if let Some((n, i)) = (0..self.hosts.len()).find_map(|n| Some((n, self.left_without(n, binding, at)?))) {
+            return Err(format!("host {n}, slot {i} of {reach:?} is opened as typed and has no texture: {:x?}", self.slot(n, i)));
+        }
         for (n, i) in (1..self.hosts.len()).flat_map(|n| (0..SLOTS).map(move |i| (n, i))) {
             let (first, here) = (self.slot(0, i), self.slot(n, i));
             let (all, mark) = (first.typed, here.typed);
             let (given, shown) = (texture(0, i), texture(n, i));
             let same = (first.entry, first.words) == (here.entry, here.words);
+            // With `ranges` a mirror stays while no page under it changes, also with what an earlier program made of it,
+            // or could not make while its memory was gone: which hosts have a texture then is chance. That none is
+            // missing is looked at above.
+            let kept = self.hosts[0].0.buffer_follow == buffer_epoch::Mode::Ranges;
             let right = match (current(0, i), current(n, i)) {
+                (a, b) if kept => same || !(a && b),
                 (true, true) if given == shown => same && mark == all,
                 // Left without its texture, it keeps its mark for the program that needs it.
                 (true, true) => same && shown == Some(EntryDetail::Buffer(None)) && mark.0 && !wanted(i),
@@ -465,7 +489,8 @@ fn a_structured_view_opened_as_typed_keeps_its_texture() {
 fn a_program_finds_every_entry_it_opens_as_typed_with_its_texture() {
     use PrepMode::{Off, On};
     let worlds = std::env::var("BAREMETAL_TABLE_WORLDS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4);
-    for n in 1..=worlds {
+    // Each with the mirrors kept as the environment has it and as the phone has it (`BAREMETAL_REMIRROR=ranges`).
+    for (n, ranges) in (1..=worlds).flat_map(|n| [(n, false), (n, true)]) {
         let seed = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut w = World::new(seed, &[(On, 0), (On, 0), (Off, 0), (On, 0), (Off, 0), (PrepMode::Verify, 0)], n % 2 == 0);
         w.by_entry = true;
@@ -474,8 +499,11 @@ fn a_program_finds_every_entry_it_opens_as_typed_with_its_texture() {
             h.backend.capture_details.set(true);
             h.replay_in_run = true;
             h.typed_rule = Rule::of(rule);
+            if ranges {
+                h.buffer_follow = buffer_epoch::Mode::Ranges;
+            }
         }
-        w.live(1500).unwrap_or_else(|e| panic!("seed {seed:x}: {e}"));
+        w.live(1500).unwrap_or_else(|e| panic!("seed {seed:x}, ranges {ranges}: {e}"));
         let made: Vec<_> = w.hosts.iter().map(|(h, _)| h.typed_views()).collect();
         assert!(made[0] > 5_000 && made[1..].iter().all(|&n| n > 500 && n * 2 < made[0]), "textures of each host: {made:?}");
         // Structured views that only get a mark take the quick path, which says itself what it does.
