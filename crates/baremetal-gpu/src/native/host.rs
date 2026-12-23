@@ -7843,6 +7843,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
+        // Each command's arguments go to its draw or dispatch, copied only while a later record of
+        // the same command still needs them (a pair of allocations each command otherwise).
+        let roots: Vec<Cell<(RootArgs, Option<RootArgs>)>> = preps.iter_mut()
+            .map(|p| Cell::new((std::mem::take(&mut p.root), p.ps_root.take())))
+            .collect();
+        let take_roots = |k: usize| {
+            let at = slots[k].prep;
+            let held = roots[at].take();
+            if slots.get(k + 1).is_some_and(|next| next.prep == at) {
+                roots[at].set(held.clone());
+            }
+            held
+        };
         let mut buffers: Vec<&B::Buffer> = Vec::with_capacity(preps.iter().map(|p| p.bufs.len() + 1).sum());
         for p in &preps {
             buffers.extend(p.bufs.iter().map(|b| &**b));
@@ -7890,9 +7903,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                         let entry = &slots[k];
                         let prep = &preps[entry.prep];
+                        let (root, _) = take_roots(k);
                         Dispatch {
                             pipeline: &pso.pso,
-                            root: prep.root.clone(),
                             resources: prep.bufs.iter().map(|b| &**b).collect(),
                             heaps: match &prep.heap {
                                 Some(m) => Heaps {
@@ -7910,7 +7923,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
                             },
                             root_heap_views: pso.binding.as_ref().filter(|_| track_hazards)
-                                .and_then(|b| b.heap_access.bound_root_pairs(&prep.root)),
+                                .and_then(|b| b.heap_access.bound_root_pairs(&root)),
+                            root,
                             groups: *groups,
                             threads_per_group: pso.threads,
                             indirect: entry.indirect(prep.indirect.as_ref()),
@@ -8148,12 +8162,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 };
                                 let entry = &slots[k];
                                 let prep = &preps[entry.prep];
+                                let (root, fragment_root) = take_roots(k);
                                 Draw {
                                     pipeline: &**pso,
                                     topology: *topology,
                                     state: *state,
-                                    root: prep.root.clone(),
-                                    fragment_root: prep.ps_root.clone(),
+                                    root,
+                                    fragment_root,
                                     object_root: None,
                                     heaps: match &prep.heap {
                                         Some(m) => Heaps {
