@@ -561,6 +561,21 @@ fn a_long_pause_is_not_spent_looking() {
     assert!((200..=3 * 300).contains(&c.buffers), "{c:?}");
 }
 
+/// Reading everything back takes longer than a look is good for. It is not done twice for that.
+#[test]
+fn everything_read_back_is_looked_at_once() {
+    let mut w = World::new(true);
+    let runs: Vec<usize> = (0..200).map(|_| w.buffer(true, 40)).collect();
+    w.submit(&runs);
+    w.wait(2000);
+    w.short_of_memory();
+    let before = w.now();
+    w.submit(&runs);
+    let c = w.count(Path::Pause);
+    assert_eq!((c.buffers, c.missing, w.driver_read), (200, 200 * 40, 0));
+    assert!(w.now() - before > STAYS);
+}
+
 /// Any order of all of it, with memory short most of the time.
 #[test]
 fn any_order_of_it_all() {

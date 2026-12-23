@@ -443,8 +443,9 @@ impl<P: Pages> Ready<P> {
             return now;
         }
         let all = self.held(|r| r.in_queue_set.load(Acquire) || r.heap_sets.load(Acquire) != 0);
-        self.look_at(Path::Pause, &all);
-        self.whole_look.store(now, Release);
+        // Reading it all back may take seconds: the time counts from the last pass over it.
+        let from = self.look_at(Path::Pause, &all).unwrap_or(now);
+        self.whole_look.store(from, Release);
         self.pages.now()
     }
 
@@ -454,14 +455,15 @@ impl<P: Pages> Ready<P> {
     }
 
     /// Looks at every page of `ranges` and reads in what is missing. They count as good only once
-    /// that is done: another thread may be about to have one of them wired.
-    fn look_at(&self, path: Path, ranges: &[Arc<Range>]) {
+    /// that is done: another thread may be about to have one of them wired. When the last pass over
+    /// them began (`None`: there are none).
+    fn look_at(&self, path: Path, ranges: &[Arc<Range>]) -> Option<u64> {
         if ranges.is_empty() {
-            return;
+            return None;
         }
         let begun = self.pages.now();
         let mut count = Count { buffers: ranges.len() as u64, ..Default::default() };
-        // The last look's start, which the first pages' time counts from, and its end.
+        // The last pass's start, which the first pages' time counts from, and its end.
         let (mut from, mut to) = (begun, begun);
         for _ in 0..PASSES {
             let missing = count.missing;
@@ -481,6 +483,7 @@ impl<P: Pages> Ready<P> {
         count.longest = count.ns;
         lock(&self.tally).by[path as usize].add(&count);
         self.counted.store(true, Relaxed);
+        Some(from)
     }
 
     fn look(&self, r: &Range, count: &mut Count) {
