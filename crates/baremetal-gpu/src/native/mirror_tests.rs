@@ -10,6 +10,9 @@ mod policy_slot_tests;
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
+    /// `Some`: heap entries go into plain words by index, as Metal's argument buffer takes them,
+    /// and not into the maps below (one heap; `table_study`).
+    pub(in crate::native) flat: RefCell<Option<Vec<Flat>>>,
     /// The value of every fence signal submitted (and not refused), in order (#486).
     pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
@@ -98,6 +101,19 @@ impl Recording {
     }
 }
 
+/// A heap entry of [`Recording::flat`]: its words and what they name.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(in crate::native) struct Flat(pub [u64; 3], pub usize);
+impl Recording {
+    #[inline]
+    fn flat_write(&self, i: usize, words: [u64; 3], names: usize) -> bool {
+        let mut flat = self.flat.borrow_mut();
+        let Some(flat) = flat.as_mut() else { return false };
+        self.writes.set(self.writes.get() + 1);
+        flat[i] = Flat(words, names);
+        true
+    }
+}
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {
     fn drop(&mut self) {
@@ -173,11 +189,15 @@ impl DescriptorBackend for Recording {
     }
 
     fn capture_descriptor(&self, heap: &Heap, index: usize) -> Self::Descriptor {
+        if let Some(flat) = &*self.flat.borrow() {
+            return RecordedEntry(flat[index].0[0] as usize, flat[index].0[2] as u32, None);
+        }
         let (a, b) = heap.borrow()[&index];
         let detail = self.capture_details.get().then(|| Rc::new(self.details.borrow()[&(heap as *const _ as usize, index)]));
         RecordedEntry(a, b, detail)
     }
     fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Self::Descriptor) {
+        if self.flat_write(index, [entry.0 as u64, 0, u64::from(entry.1)], 1) { return; }
         self.writes.set(self.writes.get() + 1);
         self.replays.set(self.replays.get() + 1);
         heap.borrow_mut().insert(index, (entry.0, entry.1));
@@ -286,6 +306,7 @@ impl ResourceBackend for Recording {
         h as *const Heap as u64 + i as u64 * 32
     }
     fn write_buffer(&self, h: &Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
+        if self.flat_write(i, [p as u64, 0, u64::from(n)], b as *const RecordedBuffer as usize) { return; }
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (p as usize, n));
         self.replace_slot_buf(h, i, b.release.clone());
@@ -311,6 +332,7 @@ impl ResourceBackend for Recording {
         true
     }
     fn write_texture(&self, h: &Heap, i: usize, t: &usize, lod: f32) {
+        if self.flat_write(i, [*t as u64, 0, u64::from(u32::MAX)], 2) { return; }
         self.writes.set(self.writes.get() + 1);
         let (source, view) = if *t & (1usize << 63) != 0 {
             let (source, view) = self.views.borrow()[(*t & !(1usize << 63)) - 1];
@@ -330,6 +352,7 @@ impl ResourceBackend for Recording {
         self.detail(h, i, EntryDetail::Sampler(*s, bias.to_bits()));
     }
     fn clear_entry(&self, h: &Heap, i: usize) {
+        if self.flat_write(i, [0; 3], 0) { return; }
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, 0));
         self.replace_slot_buf(h, i, None);
@@ -4119,7 +4142,7 @@ fn views_in(h: &NativeHost<Recording>, slots: &mut [u32; 8 * 32]) -> Rc<NativeHe
 }
 
 /// A binding whose one stage takes views from table slot 0 at entries `0..reach` only (#15).
-fn reading(reach: u32) -> Binding {
+pub(super) fn reading(reach: u32) -> Binding {
     Binding {
         heap_access: StageHeapAccess {
             unbounded: false,

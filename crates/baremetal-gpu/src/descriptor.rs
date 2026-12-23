@@ -485,6 +485,14 @@ impl ViewRecords {
     }
 }
 
+/// Asks for the memory [`ViewRecords::get`] of `record` will read, if it is a view's.
+#[inline]
+pub(crate) fn touch_view(record: &[u8; 12]) {
+    if record[..4] == VIEW_TAG.to_le_bytes() {
+        VIEWS.touch(u32::from_le_bytes([record[4], record[5], record[6], record[7]]) as usize);
+    }
+}
+
 /// Decode the exact record already read by a native table scan. Re-reading the title's slot
 /// here could pair a newer view with the older bytes saved in its mirror stamp.
 pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {

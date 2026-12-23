@@ -333,6 +333,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`BAREMETAL_RECORD_LOADS=0`, or `BAREMETAL_DENSE_ENTRIES=0`: always through the kernel).
     record_loads: bool,
+    /// `BAREMETAL_TABLE_AHEAD`, and how far the last look went: the heap's address and the entry.
+    pub(super) table_ahead: super::table_ahead::Ahead,
+    pub(super) looked: Cell<(u64, usize)>,
+    #[cfg(test)]
+    pub(super) looked_at: Cell<usize>,
     /// Counts submission preparations: what a title-placed heap's readability is asked once for.
     prep_scope: Cell<u64>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
@@ -1051,6 +1056,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache_working: RefCell::default(),
             dense_entries: std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"),
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
+            table_ahead: super::table_ahead::Ahead::read(),
+            looked: Cell::new((0, 0)),
+            #[cfg(test)]
+            looked_at: Cell::new(0),
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
             entry_cache: RefCell::default(),
@@ -3511,7 +3520,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn step(kind: HeapKind) -> u64 {
+    pub(super) fn step(kind: HeapKind) -> u64 {
         u64::from(crate::descriptor::increment(u32::from(kind == HeapKind::Sampler)).unwrap_or(32))
     }
 
@@ -4872,6 +4881,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
+            if loads && self.table_ahead.entries != 0 { self.look_ahead(h, *at, end); }
             let mut span = Vec::new();
             let whole = loads || {
                 span.resize(end.saturating_sub(*at) * step, 0u8);
@@ -8975,6 +8985,10 @@ mod tests {
 #[cfg(test)]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
+
+#[cfg(test)]
+#[path = "table_study.rs"]
+mod table_study;
 
 /// With windows, the length of the chunks of a pool that shaders computing addresses are given
 /// views of ([`addr::Pairs::chunked`]) and that are live or not ([`super::live`]):

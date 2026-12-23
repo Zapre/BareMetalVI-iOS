@@ -25,7 +25,7 @@ use super::View;
 use std::cell::UnsafeCell;
 use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Mutex, MutexGuard};
 
 /// An entry's word: its generation in the high half, then these.
@@ -151,6 +151,16 @@ impl Table {
         let (chunk, at) = place(i);
         // SAFETY: as `word_of`.
         unsafe { &*self.views[chunk].load(SeqCst).add(at) }
+    }
+
+    /// Asks for the memory of entry `i`, which may be any number (`native::table_ahead`).
+    pub(super) fn touch(&self, i: usize) {
+        use crate::native::table_ahead::{touch, touch_all};
+        if i < self.len.load(Relaxed) as usize {
+            let (chunk, at) = place(i);
+            touch(self.words[chunk].load(Relaxed).wrapping_add(at));
+            touch_all(self.views[chunk].load(Relaxed).wrapping_add(at), size_of::<View>());
+        }
     }
 
     /// Entry `i`'s view.
