@@ -911,3 +911,72 @@ fn verify_takes_the_titles_next_writes_for_what_they_are() {
     descriptor::forget(key);
     descriptor::forget(key + 64);
 }
+
+/// The title may map other memory where it placed a heap: what was found in it before is refused.
+#[test]
+fn a_placed_heap_mapped_anew_is_read_again() {
+    let mut w = World::new(0x91ac, false);
+    let list = Recorded { heaps: vec![1], ..draw(Binding::default(), vec![FastRootEntry::Table(0, 3)], Vec::new()) };
+    w.submission(0);
+    let (env, work, mut memo) = (w.env(), [Some(w.work(&list))], Memo::default());
+    let d = draws(&env, &work, &mut memo, &GO_ON).unwrap();
+    let n = names(&env, &work, &mut memo, &GO_ON).unwrap();
+    let holds = || (d.still_true(&w.memory, &w.title.host.copy_buffers()), n.still_true(&w.memory, &w.title.host.copy_buffers()));
+    assert_eq!(holds(), (true, true));
+    w.memory.mapped(w.heaps[1].start as usize & !(PAGE - 1), PAGE, &w.pools[1], 0);
+    assert_eq!(holds(), (false, false));
+}
+
+/// As [`memory_of_a_resource_is_not_trusted_after_a_release`], for the single word an index is in: the
+/// buffer around it is too long to be looked through.
+#[test]
+fn a_word_of_a_resource_is_not_trusted_after_a_release() {
+    let w = World::new(0x0b58, false);
+    let own = vec![9u32; 16_384];
+    let (mut res, mut d) = ([0; 14], [0; 16]);
+    res[0] = 1;
+    (d[0], d[1], d[4], d[6], d[8]) = (39, 1, 0, 16_384, 1);
+    let place = own.as_ptr() as u64;
+    (d[10], d[11]) = (place as u32, (place >> 32) as u32);
+    // SAFETY: entries of the heap.
+    (0..64).for_each(|at| unsafe { ((w.heaps[0].start + at * STEP) as *mut [u32; 8]).write([0; 8]) });
+    descriptor::record(w.heaps[0].start, View::Placed(false, res, d));
+    let index = StageTextureIndex { table: 0, entry: 0, constants: 1, dword: 0, mask: !3, byte_offset: 0, base_view: None, stride: 0, wide: false };
+    let binding = Binding { texture_indices: vec![index], ..Binding::default() };
+    let list = draw(binding, vec![FastRootEntry::Table(0, 0), FastRootEntry::Constants(Span { start: 0, len: 1 })], vec![8]);
+    let d = draws(&w.env(), &[Some(w.work(&list))], &mut Memo::default(), &GO_ON).unwrap();
+    assert!(d.found[0].indices.contains(&9), "{:?}", d.found[0].indices);
+    let holds = || d.still_true(&w.memory, &w.title.host.copy_buffers());
+    assert!(holds());
+    crate::resource::object_changed();
+    assert!(!holds());
+}
+
+/// A scan waited for in vain says that the helper has no core: the submit thread waits for no other until
+/// it met none half done in 32 submissions.
+#[test]
+fn after_a_late_scan_none_is_waited_for() {
+    let mut w = World::new(0x1a7e, false);
+    let quickest = (0..5).map(|_| {
+        let line = Line::new(w.env());
+        // No helper: a scan is begun and never done, or not begun.
+        let mut begin = |state: State<Draws>| {
+            let lists = w.submission(0);
+            let a = Ahead::new(Stamp::next(), lists.iter().map(|l| Some(w.work(l))).collect());
+            *a.draws.state() = state;
+            line.push(a.clone());
+            let from = Instant::now();
+            assert!(line.begin(a.stamp).draws.is_none());
+            from.elapsed()
+        };
+        assert!(begin(State::Running) >= PATIENCE);
+        let none = (0..NO_CORE).map(|_| begin(State::Running)).sum::<Duration>();
+        for _ in 0..NO_CORE {
+            begin(State::Open);
+        }
+        assert!(begin(State::Running) >= PATIENCE, "one more try");
+        none
+    });
+    let quickest = quickest.min().unwrap();
+    assert!(quickest < PATIENCE * NO_CORE / 2, "{quickest:?}");
+}
