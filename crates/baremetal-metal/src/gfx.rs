@@ -5117,7 +5117,7 @@ impl Metal {
             match op {
                 BlitOp::Copy { src, dst, len } => {
                     crate::value_trace::touches("a copy from a buffer", dst.1 as usize, *len, &format_args!("from {:#x}", src.1 as usize));
-                    [src, dst].map(|b| b.0.named());
+                    [src, dst].iter().for_each(|b| b.0.named());
                     // SAFETY: both ranges lie inside live buffers (the caller resolved them).
                     unsafe {
                         e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(

@@ -995,7 +995,7 @@ fn the_metal_code_asks_before_it_wires() {
         (gfx, "fn ready_to_name(", "crate::wire_ready::entries(&self.named_next, changed,", "|| ro.iter().chain(rw).map(key)"),
         (gfx, "fn emit_scoped_ranges(", "crate::wire_ready::some_entries(items.iter().map(|x| x.0));", "use_batch(&batch"),
         (gfx, "fn names(&self, b: &Buffer", "if needed {", "b.named();"),
-        (gfx, "fn encode_blit(", "[src, dst].map(|b| b.0.named());", "e.copyFromBuffer_sourceOffset_toBuffer_"),
+        (gfx, "fn encode_blit(", "[src, dst].iter().for_each(|b| b.0.named());", "e.copyFromBuffer_sourceOffset_toBuffer_"),
         (gfx, "fn encode_blit(", "dst.0.named();", "e.fillBuffer_range_value("),
         (gfx, "fn encode_blit(", "src.0.named();", "&src.0.buf, src_off,"),
         (gfx, "fn encode_blit(", "&src.format); dst.0.named();", "&dst.0.buf, dst_off,"),
