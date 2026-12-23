@@ -80,29 +80,38 @@ pub fn by_mapping(value: Option<&str>, default: bool) -> bool {
 /// (the title maps its streaming pool whole for the GPU, and pages of it again, one by one,
 /// into the address space it made for the CPU).
 pub fn reachable(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
-    let mut spans: Vec<Span> = pieces.iter().filter(|p| p.len != 0).map(Span::of).collect();
-    // One wide number, which costs less to compare than a pair.
-    spans.sort_unstable_by_key(|s| (s.pool as u128) << 64 | u128::from(s.order));
-    spans.chunk_by(|a, b| a.pool == b.pool).map(|of| (of[0].pool, shown(of))).collect()
+    // The pools by number, which keeps a span small: with 20,000 of them that halves the time.
+    let (mut numbers, mut pools) = (FxHashMap::default(), Vec::new());
+    let mut spans = Vec::with_capacity(pieces.len());
+    for of in pieces.chunk_by(|a, b| a.pool == b.pool) {
+        let pool = *numbers.entry(of[0].pool).or_insert_with(|| {
+            pools.push(of[0].pool);
+            pools.len() as u32 - 1
+        });
+        spans.extend(of.iter().filter(|p| p.len != 0).map(|p| Span::of(pool, p)));
+    }
+    spans.sort_unstable_by_key(|s| u64::from(s.pool) << 32 | u64::from(s.order));
+    spans.chunk_by(|a, b| a.pool == b.pool).map(|of| (pools[of[0].pool as usize], shown(of))).collect()
 }
 
 /// The pages of a piece, and its place among those of its pool.
 struct Span {
-    pool: usize,
+    pool: u32,
     /// The shortest CPU-only piece over a page decides, so they come by length: twice that and one. A
     /// piece for the GPU counts over CPU-only ones of `pages / SPECIFIC + 1` pages and more, and comes
     /// right before those.
-    order: u64,
-    first: u64,
-    last: u64,
+    order: u32,
+    first: u32,
+    last: u32,
 }
 
 impl Span {
-    fn of(p: &Piece) -> Self {
-        let (first, last) = (p.offset / PAGE, (p.offset + (p.len - 1)) / PAGE);
+    fn of(pool: u32, p: &Piece) -> Self {
+        // A pool has fewer than 2^31 pages: that would be 128 TiB.
+        let (first, last) = ((p.offset / PAGE) as u32, ((p.offset + (p.len - 1)) / PAGE) as u32);
         let pages = last - first + 1;
-        let order = if p.cpu_only { pages * 2 + 1 } else { (pages / SPECIFIC + 1) * 2 };
-        Self { pool: p.pool, order, first, last }
+        let order = if p.cpu_only { pages * 2 + 1 } else { (pages / SPECIFIC as u32 + 1) * 2 };
+        Self { pool, order, first, last }
     }
 
     /// The words of a pool's bits the pages are in, with their bits.
@@ -784,12 +793,12 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 24) % n
         };
-        for lengths in [1u64, 4, 16, 40, 60, 100, 200] {
+        for (count, lengths) in [(7000, 1u64), (7000, 4), (7000, 16), (7000, 40), (7000, 60), (7000, 100), (7000, 200), (20_000, 4), (20_000, 100)] {
             let pools = [63_632u64, 20_432, 8_000, 5_000];
             let mut maps: Vec<Piece> = pools.iter().enumerate().map(|(i, &n)| piece(i + 1, 0, n * PAGE, false)).collect();
-            for i in 0..7000 {
+            for i in 0..count {
                 let pool = if next(4) != 0 { 1 } else { 2 };
-                maps.push(piece(pool, next(pools[pool - 1] - 200) * PAGE, (1 + next(lengths)) * PAGE, i < 6726));
+                maps.push(piece(pool, next(pools[pool - 1] - 200) * PAGE, (1 + next(lengths)) * PAGE, i % 26 != 0));
             }
             assert_eq!(reachable(&maps), reachable_by_length(&maps));
             let mut rows = [Vec::new(), Vec::new()];
@@ -801,8 +810,8 @@ mod tests {
                 }
             }
             rows.iter_mut().for_each(|row| row.sort_unstable());
-            println!("{lengths} lengths: {:?} by words, {:?} page by page (best {:?} and {:?})", rows[0][30], rows[1][30], rows[0][0], rows[1][0]);
-            assert!(rows[0][0] < rows[1][0], "{lengths} lengths");
+            println!("{count} mappings, {lengths} lengths: {:?} by words, {:?} page by page (best {:?} and {:?})", rows[0][30], rows[1][30], rows[0][0], rows[1][0]);
+            assert!(rows[0][0] < rows[1][0], "{count} mappings, {lengths} lengths");
         }
     }
 
