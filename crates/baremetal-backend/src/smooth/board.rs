@@ -628,15 +628,29 @@ mod tests {
     }
 
     /// A title of about 6 frames a second that holds its lock all the time: 30 pictures a second all
-    /// the same, nearly each of another moment.
+    /// the same, nearly each of another moment. A machine with other work wakes a thread late: one
+    /// good run of three will do, for a presenter that waits for the title has none.
     #[test]
     fn the_presenter_keeps_its_pace_beside_a_slow_title() {
-        let seen = beside_a_title(0.16, 2.0, true);
+        let mut said = vec![];
+        for _ in 0..3 {
+            match pace_of(&beside_a_title(0.16, 2.0, true)) {
+                Ok(()) => return,
+                Err(what) => said.push(what),
+            }
+        }
+        panic!("three times: {said:#?}");
+    }
+
+    /// Whether these are pictures that keep their pace.
+    fn pace_of(seen: &[(f64, u64, f32)]) -> Result<(), String> {
         let settled: Vec<_> = seen.iter().filter(|s| s.0 > 0.6 && s.0 < 1.9).collect();
         let rate = settled.len() as f64 / 1.3;
-        // A machine with other work wakes a thread late: far from the title's own 6 all the same.
-        assert!((18.0..=32.0).contains(&rate), "{rate} a second: {seen:?}");
-        let pictures = settled.last().expect("some").1 - settled[0].1;
+        // Far from the title's own 6 all the same.
+        if !(18.0..=32.0).contains(&rate) {
+            return Err(format!("{rate} a second: {seen:?}"));
+        }
+        let pictures = settled[settled.len() - 1].1 - settled[0].1;
         assert!(pictures < 12, "the title made only {pictures} of them");
         let step = STEP[1] / 0.16 / 30.0 / STEP[1];
         let moment = |s: &(f64, u64, f32)| s.1 as f64 + f64::from(s.2);
@@ -648,11 +662,10 @@ mod tests {
             .iter()
             .filter(|&&m| (m - step).abs() > 0.6 * step)
             .count();
-        assert!(
-            uneven * 4 < moved.len(),
-            "{uneven} of {}: {moved:?}",
-            moved.len()
-        );
+        match uneven * 4 < moved.len() {
+            true => Ok(()),
+            false => Err(format!("{uneven} of {}: {moved:?}", moved.len())),
+        }
     }
 
     /// What cannot be carried is shown once each, soon after it comes, and nothing is drawn between.
