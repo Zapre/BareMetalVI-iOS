@@ -534,7 +534,7 @@ enum FastCmd {
     /// `Cmd::Planes` behind the dispatch recorded just before (`smooth::recorded`).
     Planes { number: u64, roots: Span },
     /// `Cmd::Own` before the dispatch or draw about to be recorded, or in its place.
-    Own { plan: &'static Plan, program: u32, left: bool, run: bool, roots: Span, targets: u32 },
+    Own { plan: &'static Plan, programs: Named, left: bool, run: bool, roots: Span, targets: u32 },
     /// A clear of the one attachment of target set `set`.
     Clear { set: u32, to: ClearTo },
     /// The commands of a call the lock's next holder makes.
@@ -1023,9 +1023,9 @@ impl FastCmd {
             FastCmd::Planes { number, roots } => {
                 Cmd::Planes { number: *number, root: fast.resolve_roots_span(t, *roots) }
             }
-            FastCmd::Own { plan, program, left, run, roots, targets } => Cmd::Own(Rc::new(super::own_light::Mark {
+            FastCmd::Own { plan, programs, left, run, roots, targets } => Cmd::Own(Rc::new(super::own_light::Mark {
                 plan,
-                program: *program as usize,
+                programs: *programs,
                 left: *left,
                 run: *run,
                 root: fast.resolve_roots_span(t, *roots),
@@ -1072,7 +1072,7 @@ fn record_draw_roots_and_vertex(l: &mut MetalList, mesh: bool) -> (Span, Span, O
 }
 
 /// The mark of `own_light` for the command about to be recorded, or left out.
-pub(super) fn own_mark(l: &mut MetalList, compute: bool, plan: &'static Plan, program: usize, left: bool, run: bool) {
+pub(super) fn own_mark(l: &mut MetalList, compute: bool, plan: &'static Plan, programs: Named, left: bool, run: bool) {
     let (seg, pos) = (l.done.len(), l.list.cmds_len());
     let roots = if compute {
         record_compute_roots(l)
@@ -1081,7 +1081,7 @@ pub(super) fn own_mark(l: &mut MetalList, compute: bool, plan: &'static Plan, pr
         l.fast.record_roots(false, scalars, epoch)
     };
     let targets = l.sets.current();
-    l.fast.cmds.push((seg, pos, FastCmd::Own { plan, program: program as u32, left, run, roots, targets }));
+    l.fast.cmds.push((seg, pos, FastCmd::Own { plan, programs, left, run, roots, targets }));
 }
 
 /// `smooth::after` for the dispatch recorded just before.
@@ -1196,9 +1196,9 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
                 FastCmd::Dispatch { pso, roots, .. } => {
                     (*roots, l.fast.compute_pipes[*pso as usize].get(t).binding.as_ref())
                 }
-                FastCmd::Own { plan, program, roots, .. } => {
+                FastCmd::Own { plan, programs, roots, .. } => {
                     let entries = &l.fast.root_entries[roots.range()];
-                    for (slot, entry) in super::own_light::entries(plan, *program as usize) {
+                    for (slot, entry) in super::own_light::entries(plan, *programs) {
                         if let Some(&FastRootEntry::Table(heap, at)) = entries.get(slot) {
                             push_entry(&mut tables, l.fast.heaps[heap as usize].get(t), at + entry);
                         }

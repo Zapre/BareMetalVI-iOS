@@ -2,7 +2,7 @@
 # up: put in those of the title's programs. This lights the picture in one kernel, in place of a program
 # that wrote the lit picture, and adds a haze with a draw behind it.
 on 1
-source light.metal
+source light.metal.txt
 
 # The title's lighting, and what only it needs.
 leave 1111111111111111 2222222222222222
@@ -18,7 +18,7 @@ pass sun
   texture 1 read 1111111111111111 r1.0          # colour of the surface
   texture 2 read 1111111111111111 r1.1          # its normal, 0 to 1
   texture 3 read 4444444444444444 depth         # the depth target of a draw that stays
-  # The constants, in the order of struct Sun in light.metal.
+  # The constants, in the order of struct Sun in light.metal.txt.
   words 0 16 1111111111111111 r1.8+0x40         # clip space to world, from the title's own buffer
   number 16 0.3 0.8 0.5 0                       # towards the sun
   number 20 3.0 2.8 2.5 0                       # sunlight

@@ -35,12 +35,16 @@ impl Frame {
 
     /// What `recording::record` leaves in a list with the title's lock held.
     fn mark(&mut self, id: u64, compute: bool) -> bool {
+        self.mark_all(&[id], compute)
+    }
+
+    fn mark_all(&mut self, ids: &[u64], compute: bool) -> bool {
         let Some((plan, phase)) = CONTROL.plan() else { return false };
         let target = |_| self.list.current_targets().color.first().map(|t| (t.format, Some([t.width, t.height])));
-        let Some((program, left)) = asked(plan, phase, &[id], target) else { return false };
+        let (programs, left) = asked(plan, phase, ids, target);
         let root = if compute { self.list.compute_args() } else { self.list.graphics_args().0 }.to_vec();
         let targets = self.list.current_targets().clone();
-        self.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, program, left, run: phase == Phase::Run, root, targets, taken: RefCell::default() })));
+        self.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, programs, left, run: phase == Phase::Run, root, targets, taken: RefCell::default() })));
         self.left += usize::from(left);
         left
     }
@@ -54,10 +58,17 @@ impl Frame {
     }
 
     fn draw(&mut self, id: u64) {
-        if !self.mark(id, false) {
+        self.draw_all(&[id]);
+    }
+
+    /// A draw of a pipeline of these programs; whether it was left out.
+    fn draw_all(&mut self, ids: &[u64]) -> bool {
+        let left = self.mark_all(ids, false);
+        if !left {
             self.list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
             self.list.draw_instanced(3, 1, 0, 0).unwrap();
         }
+        left
     }
 
     fn submit(&mut self) -> Vec<(&'static str, usize)> {
@@ -84,14 +95,13 @@ target 0 0011223344556677 o0\n";
 fn a_program_is_found_by_any_stage_and_left_out_only_while_the_plan_runs() {
     let plan = Plan::parse("leave 0011223344556677 into Rgba8Unorm 64x32\nleave 8899aabbccddeeff").unwrap();
     let into = |format| move |_| Some((format, Some([64, 32])));
-    let at = plan.find(LIGHT).unwrap();
     let light = |phase, format| asked(&plan, phase, &[OTHER, LIGHT], into(format));
-    assert_eq!(light(Phase::Run, Format::Rgba8Unorm), Some((at, true)), "its second stage");
-    assert_eq!(light(Phase::Run, Format::R8Unorm), Some((at, false)), "another target");
-    assert_eq!(light(Phase::Watch, Format::Rgba8Unorm), Some((at, false)), "ours has not been found good");
-    assert_eq!(asked(&plan, Phase::Run, &[PUT], |_| None), Some((plan.find(PUT).unwrap(), true)));
-    assert_eq!(asked(&plan, Phase::Run, &[OTHER], |_| None), None);
-    assert_eq!(asked(&plan, Phase::Run, &[], |_| None), None);
+    assert_eq!(light(Phase::Run, Format::Rgba8Unorm), (Named::default(), true), "its second stage");
+    assert_eq!(light(Phase::Run, Format::R8Unorm), Default::default(), "another target");
+    assert_eq!(light(Phase::Watch, Format::Rgba8Unorm), Default::default(), "ours has not been found good");
+    assert_eq!(asked(&plan, Phase::Run, &[PUT], |_| None), (Named::default(), true));
+    assert_eq!(asked(&plan, Phase::Run, &[OTHER], |_| None), Default::default());
+    assert_eq!(asked(&plan, Phase::Run, &[], |_| None), Default::default());
 }
 
 /// The title's frame is whole until ours was put together once; then ours stands in its place, and a
@@ -308,4 +318,24 @@ texture 1 write 0011223344556677 o0");
     assert_eq!(frame(), [("compute", 1)], "watching");
     assert_eq!(frame(), [("blit", 1), ("own", 0), ("compute", 1)]);
     assert_eq!(frame(), [("own", 0), ("compute", 1)], "both sides are the same now");
+}
+
+/// A plan may leave a pipeline out by its vertex program and stand at its pixel program, or name both
+/// at one place: the command counts for each, and once for a pass.
+#[test]
+fn every_program_of_a_pipeline_counts() {
+    let mut f = Frame::new(
+        "source s\nleave 0011223344556677\npass p\nkernel k\nbefore 8899aabbccddeeff
+texture 0 write 8899aabbccddeeff o0\npass q\nkernel k\nbefore 0011223344556677|8899aabbccddeeff 2
+texture 0 write 0011223344556677 o0",
+    );
+    f.list.set_render_targets(&[target(Format::R32Float)], None);
+    let mut frame = || {
+        let left: Vec<bool> = (0..2).map(|_| f.draw_all(&[LIGHT, PUT])).collect();
+        let passes = f.submit();
+        f.present();
+        (left, passes)
+    };
+    assert_eq!(frame().0, [false; 2]);
+    assert_eq!(frame(), (vec![true; 2], vec![("own", 0), ("own", 1)]));
 }

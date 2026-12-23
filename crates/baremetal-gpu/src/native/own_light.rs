@@ -7,7 +7,7 @@
 //! programs up in the plan before anything else is done for it. A command the plan leaves out costs
 //! that look and no more. One a pass needs, for its place or for something it has bound, leaves a
 //! mark in the list ([`Cmd::Own`]): what was bound, whether or not the command itself follows. The
-//! first of a pipeline's programs the plan names is the one that counts.
+//! plan may name any of a pipeline's programs, and several of them.
 //!
 //! # Submission
 //!
@@ -20,17 +20,41 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use baremetal_backend::backend::ComputeBackend;
-use baremetal_backend::own_light::{Anchor, CONTROL, Input, InputKind, Origin, OwnPass, Phase, Place, Plan, Side};
+use baremetal_backend::own_light::{CONTROL, Input, InputKind, Origin, OwnPass, Phase, Place, Plan, Side};
 use baremetal_backend::resources::{Format, GraphicsBackend};
 
 use super::host::{DescriptorBackend, NativeHost};
 use super::list::{Cmd, NativeHeap, Root, Targets};
 
+/// The programs of one pipeline the plan has something to say about: indices into its programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Named {
+    at: [u32; Named::MOST],
+    count: u8,
+}
+
+impl Named {
+    /// A pipeline has at most this many programs that count.
+    const MOST: usize = 4;
+
+    fn of(programs: impl Iterator<Item = usize>) -> Self {
+        let mut named = Named::default();
+        for (to, program) in named.at.iter_mut().zip(programs) {
+            *to = program as u32;
+            named.count += 1;
+        }
+        named
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.at[..usize::from(self.count)].iter().map(|&at| at as usize)
+    }
+}
+
 /// A title command the plan names, as it was recorded.
 pub struct Mark<B: GraphicsBackend> {
     pub(super) plan: &'static Plan,
-    /// An index into its programs.
-    pub(super) program: usize,
+    pub(super) programs: Named,
     /// The command itself is not in the list.
     pub(super) left: bool,
     /// The plan was in use: its passes here run; else they are only put together and checked.
@@ -46,24 +70,37 @@ impl<B: GraphicsBackend> Mark<B> {
     /// The table entries passes of ours read through this: heap and index. Their textures are made
     /// before the submission, as those of the title's own commands are.
     pub(super) fn tables(&self) -> impl Iterator<Item = (&Rc<NativeHeap<B>>, usize)> {
-        entries(self.plan, self.program).filter_map(|(slot, entry)| match self.root.get(slot) {
+        entries(self.plan, self.programs).filter_map(|(slot, entry)| match self.root.get(slot) {
             Some(Some(Root::Table(heap, at))) => Some((heap, at + entry)),
             _ => None,
         })
     }
+
+    /// The hashes of its programs.
+    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.programs.iter().map(|at| self.plan.programs[at].id)
+    }
 }
 
-/// What a plan does with a command of `ids`' pipeline that draws into `target`: the program's
-/// index, and whether the command is left out.
+/// What a plan does with a command of `ids`' pipeline that draws into `target`: whether it is left
+/// out, and the programs a mark is needed for.
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
 fn asked(
     plan: &Plan,
     phase: Phase,
     ids: &[u64],
     target: impl Fn(bool) -> Option<(Format, Option<[usize; 2]>)>,
-) -> Option<(usize, bool)> {
-    let at = ids.iter().find_map(|&id| plan.find(id))?;
-    Some((at, phase == Phase::Run && plan.programs[at].leaves(target)))
+) -> (Named, bool) {
+    let mut named = ids.iter().filter_map(|&id| plan.find(id)).peekable();
+    if named.peek().is_none() {
+        return Default::default();
+    }
+    let left = phase == Phase::Run && named.clone().any(|at| plan.programs[at].leaves(&target));
+    let marked = named.filter(|&at| {
+        let p = &plan.programs[at];
+        !(p.reads.is_empty() && p.before.is_empty() && p.after.is_empty())
+    });
+    (Named::of(marked), left)
 }
 
 /// A mark that has been read: the frame it was in, its number among all, and itself.
@@ -74,8 +111,9 @@ pub(super) struct State<B: GraphicsBackend> {
     /// Presents so far.
     frame: u64,
     plan: Option<&'static Plan>,
-    /// By the plan's programs: how many commands this frame has had, and the last one.
+    /// By its passes: how many commands of the pass's place this frame has had.
     counts: Vec<u32>,
+    /// By its programs: the last command.
     seen: Vec<Option<Seen<B>>>,
     /// Marks read so far.
     read: u64,
@@ -96,9 +134,12 @@ impl<B: GraphicsBackend> State<B> {
         }
         let was = self.plan.replace(plan);
         let (counts, mut seen) = (std::mem::take(&mut self.counts), std::mem::take(&mut self.seen));
+        for (p, pass) in plan.passes.iter().enumerate() {
+            let same = was.is_some_and(|was| was.passes.get(p).is_some_and(|old| old.anchor == pass.anchor));
+            self.counts.push(if same { counts[p] } else { 0 });
+        }
         for program in &plan.programs {
             let at = was.and_then(|was| was.find(program.id));
-            self.counts.push(at.map_or(0, |at| counts[at]));
             self.seen.push(at.and_then(|at| seen[at].take()));
         }
         plan
@@ -115,9 +156,9 @@ impl<B: GraphicsBackend> State<B> {
 pub(super) struct Step<'c, B: GraphicsBackend> {
     /// Passes that wait for the title's command after the mark, whether it has come.
     after: Option<(&'c Cmd<B>, Vec<OwnPass<B>>, bool)>,
-    /// The program of the last mark, until its command comes: a command recorded again (it could
-    /// not be without the title's lock) leaves its mark twice.
-    open: Option<u64>,
+    /// The last mark, until its command comes: a command recorded again (it could not be without the
+    /// title's lock) leaves its mark twice.
+    open: Option<&'c Mark<B>>,
 }
 
 impl<B: GraphicsBackend> Default for Step<'_, B> {
@@ -135,7 +176,7 @@ impl<'c, B: DescriptorBackend> Step<'c, B> {
 
     /// The passes that run before `c`; `None`: the list ends.
     pub(super) fn before(&mut self, c: Option<&Cmd<B>>) -> Option<(&'c Cmd<B>, Vec<OwnPass<B>>)> {
-        let again = matches!(c, Some(Cmd::Own(mark)) if self.open == Some(mark.plan.programs[mark.program].id));
+        let again = matches!(c, Some(Cmd::Own(mark)) if self.again(mark));
         let come = self.after.as_ref().is_some_and(|a| a.2);
         if c.is_none() || come || (matches!(c, Some(Cmd::Own(_))) && !again) {
             self.open = None;
@@ -150,24 +191,35 @@ impl<'c, B: DescriptorBackend> Step<'c, B> {
         None
     }
 
+    /// Whether `mark` is of the command the one before it was of.
+    fn again(&self, mark: &Mark<B>) -> bool {
+        self.open.is_some_and(|open| open.ids().eq(mark.ids()))
+    }
+
     /// Reads the mark `c` is: the passes that run here.
-    pub(super) fn mark(&mut self, host: &NativeHost<B>, c: &'c Cmd<B>, mark: &Rc<Mark<B>>) -> Vec<OwnPass<B>> {
-        let id = mark.plan.programs[mark.program].id;
-        if self.open == Some(id) {
+    pub(super) fn mark(&mut self, host: &NativeHost<B>, c: &'c Cmd<B>, mark: &'c Rc<Mark<B>>) -> Vec<OwnPass<B>> {
+        if self.again(mark) {
             return Vec::new();
         }
-        self.open = (!mark.left).then_some(id);
+        self.open = (!mark.left).then_some(&**mark);
         let mut state = host.own_light.borrow_mut();
         let plan = state.take(mark.plan);
-        let Some(program) = plan.find(id) else { return Vec::new() };
-        state.counts[program] += 1;
         state.read += 1;
-        state.seen[program] = Some((state.frame, state.read, mark.clone()));
-        let count = |anchor: &Anchor| anchor.programs.iter().filter_map(|&id| plan.find(id)).map(|at| state.counts[at]).sum::<u32>();
+        for at in mark.ids().filter_map(|id| plan.find(id)) {
+            state.seen[at] = Some((state.frame, state.read, mark.clone()));
+        }
+        // The passes that stand at this command: once each, whichever of its programs they name.
+        let mut here = Vec::new();
+        for (p, pass) in plan.passes.iter().enumerate() {
+            if mark.ids().any(|id| pass.anchor.programs.contains(&id)) {
+                state.counts[p] += 1;
+                if state.counts[p] == pass.anchor.nth {
+                    here.push(p);
+                }
+            }
+        }
         let passes = |side: Side| {
-            let named = &plan.programs[program];
-            let of = if side == Side::Before { &named.before } else { &named.after };
-            let here = of.iter().copied().filter(|&p| plan.passes[p].anchor.nth == count(&plan.passes[p].anchor));
+            let here = here.iter().copied().filter(|&p| plan.passes[p].anchor.side == side);
             here.filter_map(|p| make(host, &state, plan, p, mark.run)).collect::<Vec<_>>()
         };
         let mut now = passes(Side::Before);
@@ -318,9 +370,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 }
 
-/// The places in tables of `program`'s that passes of `plan` take textures from: root slot, entry.
-pub(super) fn entries(plan: &Plan, program: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-    plan.programs[program].reads.iter().filter_map(|&(p, i)| match plan.passes[p].inputs[i] {
+/// The places in tables of `programs`' that passes of `plan` take textures from: root slot, entry.
+pub(super) fn entries(plan: &'static Plan, programs: Named) -> impl Iterator<Item = (usize, usize)> {
+    let reads = (0..usize::from(programs.count)).flat_map(move |n| &plan.programs[programs.at[n] as usize].reads);
+    reads.filter_map(|&(p, i)| match plan.passes[p].inputs[i] {
         Input { place: Place::Table { slot, entry }, kind: InputKind::Read | InputKind::Write | InputKind::Target, .. } => Some((slot, entry)),
         _ => None,
     })
@@ -397,23 +450,22 @@ mod recording {
             Some((format?, size))
         };
         let ids = crate::pipeline::program_ids(l.pipeline as This);
-        let Some((program, left)) = asked(plan, phase, ids, target) else { return false };
-        let named = &plan.programs[program];
+        let (programs, left) = asked(plan, phase, ids, target);
         let run = phase == Phase::Run;
-        if !(named.reads.is_empty() && named.before.is_empty() && named.after.is_empty()) {
+        if programs != Named::default() {
             let compute = kind != Kind::Draw;
             if fast {
-                super::super::list_local::own_mark(l, compute, plan, program, left, run);
+                super::super::list_local::own_mark(l, compute, plan, programs, left, run);
             } else {
                 let root = if compute { l.list.compute_args() } else { l.list.graphics_args().0 }.to_vec();
                 let targets = l.list.current_targets().clone();
-                l.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, program, left, run, root, targets, taken: RefCell::default() })));
+                l.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, programs, left, run, root, targets, taken: RefCell::default() })));
             }
             let drawn = |&(p, i): &(usize, usize)| {
                 let input = &plan.passes[p].inputs[i];
                 input.kind == InputKind::Target && matches!(input.place, Place::Color(_))
             };
-            if run && named.reads.iter().any(drawn) {
+            if run && programs.iter().any(|at| plan.programs[at].reads.iter().any(drawn)) {
                 glue::mark_targets_drawn(&l.target_keys);
             }
         }

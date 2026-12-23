@@ -47,8 +47,8 @@ A line is a word and what belongs to it; `#` starts a comment. Before the first 
 | `image <name> <format> <w>x<h>` | a texture of ours, kept from frame to frame. What is in it before ours writes it is not said |
 | `pass <name>` | starts a pass (at most 8); the lines below belong to it |
 
-A hash is the 16 digits a shader has in the log. A pipeline of several shaders is looked up by each of them, and
-the first the plan names counts. Formats have the names of `Format` in `baremetal-backend`
+A hash is the 16 digits a shader has in the log. A pipeline may be named by any of its shaders, or by several: it is
+left out when one of them is, and counts once for a pass. Formats have the names of `Format` in `baremetal-backend`
 (`Rg11b10Float`, `Rgba16Float`, `R32Float`, `D32Float`, ...), in any case.
 
 In a pass:
