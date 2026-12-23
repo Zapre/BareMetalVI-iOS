@@ -284,7 +284,7 @@ mod mirror_cache;
 #[path = "mirror_keep.rs"]
 mod mirror_keep;
 #[path = "named.rs"]
-mod named;
+pub(super) mod named;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "null_textures.rs"]

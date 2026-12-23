@@ -34,7 +34,7 @@
 //! after the execute, too. `verify` makes both scans and counts the submissions that differ.
 
 use super::descriptors::{decode, Decoded, Res};
-use super::host::DescriptorBackend;
+use super::host::{named, DescriptorBackend};
 use super::list::{Binding, StageHeapElem, StageTextureIndex, View as RootView, TEXTURE_INDEX_SLOTS};
 use super::memory::PoolTable;
 use super::submit_queue::Stamp;
@@ -464,6 +464,9 @@ pub(super) struct Names {
     pub(super) covered: Vec<bool>,
     /// Placed textures, and the resource objects that are not registered as buffers.
     pub(super) keys: HashSet<usize>,
+    /// What was gone over, for the look at it as the work is encoded (`NativeHost::walked_ahead`).
+    pub(super) tables: Vec<(u64, usize, usize)>,
+    pub(super) tickets: Box<named::Tickets>,
     read: Read,
 }
 
@@ -533,7 +536,7 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
     let live = live();
     tables(env, &live, lists, &mut memo.tables, &mut read)?;
     let (mut keys, mut objects) = (HashSet::default(), HashMap::<usize, Record>::default());
-    let mut looked_up = [0u64; 512];
+    let mut tickets: Box<named::Tickets> = Box::new([0; _]);
     for &(heap, start, end) in &memo.tables {
         if stop.load(Ordering::Relaxed) {
             return None;
@@ -548,7 +551,7 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
                 continue;
             }
             let ticket = ticket(&record);
-            let seen = &mut looked_up[(ticket ^ ticket >> 9) as usize % 512];
+            let seen = &mut tickets[named::place(ticket)];
             if ticket != 0 && std::mem::replace(seen, ticket) == ticket {
                 continue;
             }
@@ -571,7 +574,7 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
     drop(buffers);
     read.seal();
     let covered = lists.iter().map(Option::is_some).collect();
-    Some(Names { covered, keys, read })
+    Some(Names { covered, keys, tables: memo.tables.clone(), tickets, read })
 }
 
 /// Whether the entry at `handle` holds a buffer descriptor of the title's own form.

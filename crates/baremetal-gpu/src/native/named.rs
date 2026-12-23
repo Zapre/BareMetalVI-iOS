@@ -6,8 +6,15 @@
 use super::*;
 use crate::descriptor::View;
 
-/// Views remembered by ticket. One pushed out by another is only asked for again.
 const TICKETS: usize = 4096;
+
+/// Views remembered by ticket, each at its [`place`]. One pushed out by another is only asked for
+/// again. 0 is no ticket.
+pub(in crate::native) type Tickets = [u64; TICKETS];
+
+pub(in crate::native) fn place(ticket: u64) -> usize {
+    (ticket ^ ticket >> 12) as usize % TICKETS
+}
 
 /// Entries of the heap at `heap`: a bit each, and the words of `bits` that are not 0.
 #[derive(Default)]
@@ -47,8 +54,7 @@ impl Marked {
 /// The last walk over tables.
 pub(super) struct Walked {
     heaps: Vec<Marked>,
-    /// 0 is no ticket.
-    tickets: Box<[u64; TICKETS]>,
+    tickets: Box<Tickets>,
     /// Walks so far, and whether the last one is all here (it read every record in place).
     walks: u64,
     whole: bool,
@@ -113,6 +119,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         walked.whole = false;
     }
 
+    /// The last walk was over what another thread had left of a submission's tables: that one went over
+    /// `tables`, and asked for the views of `tickets`.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(in crate::native) fn walked_ahead(&self, tables: &[(u64, usize, usize)], tickets: &Tickets) {
+        let mut walked = self.walked.borrow_mut();
+        tables.iter().for_each(|&(heap, at, end)| walked.mark(heap, at, end));
+        walked.tickets.iter_mut().zip(tickets).filter(|(seen, _)| **seen == 0).for_each(|(seen, &ticket)| *seen = ticket);
+    }
+
     /// Which walk over tables was the last, if [`Self::named_since`] can look at its entries again.
     pub(in crate::native) fn last_walk(&self) -> Option<u64> {
         let walked = self.walked.borrow();
@@ -165,7 +180,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
                     let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
                     // One ticket names the same resource for as long as it names any.
-                    let seen = &mut tickets[(ticket ^ ticket >> 12) as usize % TICKETS];
+                    let seen = &mut tickets[place(ticket)];
                     if ticket != 0 && *seen == ticket {
                         continue;
                     }
