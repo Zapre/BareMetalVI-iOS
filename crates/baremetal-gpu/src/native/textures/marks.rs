@@ -284,9 +284,9 @@ pub(in crate::native) struct Marks {
     pub(in crate::native) on: bool,
     index: Index,
     mapped: Option<Cursor>,
-    suspects: FastMap<usize, Suspect>,
+    pub(super) suspects: FastMap<usize, Suspect>,
     /// Suspects still to be seen in this round whether a scan names them or not, the newest last.
-    waiting: Vec<usize>,
+    pub(super) waiting: Vec<usize>,
     /// To be compared at the next sync.
     looks: Vec<usize>,
     /// The later looks at placed textures, by how long after the last one; and the textures in
@@ -387,14 +387,24 @@ impl Marks {
     }
 
     /// The next few suspects of the round, the newest first; the next round begins with all there
-    /// are.
-    fn next_waiting(&mut self) -> Vec<usize> {
+    /// are. The `kept` ones among them are passed over: they stay suspect until work names them.
+    pub(super) fn next_waiting(&mut self, kept: &kept::Kept) -> Vec<usize> {
         if self.waiting.is_empty() || self.waiting.len() > 2 * self.suspects.len() + 1024 {
             self.waiting = self.suspects.keys().copied().collect();
         }
-        let rest = self.waiting.len().saturating_sub(SPARE_LOOKS);
-        let next = self.waiting.split_off(rest);
-        next.into_iter().rev().filter(|k| self.suspects.contains_key(k)).collect()
+        let (mut next, mut passed) = (Vec::new(), 0);
+        while next.len() < SPARE_LOOKS
+            && passed < LOOKS
+            && let Some(key) = self.waiting.pop()
+        {
+            if kept.contains(key) {
+                passed += 1;
+            } else {
+                next.push(key);
+            }
+        }
+        next.retain(|k| self.suspects.contains_key(k));
+        next
     }
 
     /// Texture `key` is looked at from the sync after `serial` on.
@@ -490,7 +500,7 @@ fn done(i: usize, n: usize) {
     }
 }
 
-fn say(suspects: usize) {
+fn say(suspects: usize, kept: &mut kept::Kept) {
     static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.is_some_and(|t| t.elapsed().as_secs() < 10) {
@@ -498,6 +508,10 @@ fn say(suspects: usize) {
     }
     *said = Some(std::time::Instant::now());
     let n = |i: usize| DONE[i].swap(0, Relaxed);
+    // Counted since the start, or since another line took the count (`keep_to_budget`'s trace).
+    static CLEARED: AtomicU64 = AtomicU64::new(0);
+    let cleared = OVERLAP_TRACE[2].load(Relaxed);
+    let before = CLEARED.swap(cleared, Relaxed);
     tracing::info!(
         written = n(0),
         remapped = n(1),
@@ -509,6 +523,10 @@ fn say(suspects: usize) {
         read_again_kib = n(7) >> 10,
         found_otherwise = n(8),
         suspects,
+        covered_kept = kept.len(),
+        covered_kept_kib = kept.bytes() >> 10,
+        covered_let_go = kept.take_let_go(),
+        covered_cleared = cleared.checked_sub(before).unwrap_or(cleared),
         "texture marks since the last line"
     );
 }
@@ -564,7 +582,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Whether the submission being made may name texture `key`.
-    fn named_now(&self, key: usize) -> bool {
+    pub(super) fn named_now(&self, key: usize) -> bool {
         self.is_named(key) || self.heap_read.get(&key).is_some_and(|&s| s + STAMPED_WITHIN >= self.sync_serial)
     }
 
@@ -619,8 +637,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             done(3, usize::from(!self.marks.suspects.contains_key(&key)));
             self.marks.suspect(key, why);
             // One nobody shows waits until it is named: its block may be anything by now, such as
-            // a buffer the title writes for every submission.
-            if self.named_now(key) || why == Suspect::Written && kept <= SMALL && self.copy_shown(key) {
+            // a buffer the title writes for every submission. So does a kept covered one.
+            if self.named_now(key)
+                || why == Suspect::Written && kept <= SMALL && !self.kept.contains(key) && self.copy_shown(key)
+            {
                 self.marks.looks.push(key);
             }
         }
@@ -658,8 +678,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
         }
         let mut left = Left { looks: SPARE_LOOKS, bytes: SPARE_READ };
-        for key in self.marks.next_waiting() {
-            if !self.covered.contains_key(&key)
+        for key in self.marks.next_waiting(&self.kept) {
+            if !self.is_covered(key)
                 && self.copy_shown(key)
                 && self.differs(key, &mut left) == Some(true)
                 && !self.read_anew(key)
@@ -667,7 +687,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 dirty.insert(key);
             }
         }
-        say(self.marks.suspects.len());
+        say(self.marks.suspects.len(), &mut self.kept);
     }
 
     /// Whether texture `key` is to be read again: bytes it is read from were written, or it was
@@ -715,23 +735,25 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// The memory of texture `key` changed: its new contents go into a new host texture, which is
     /// shown once it is filled. `false` when they are to go into the one it has: that one shows
     /// nothing yet, or is written all the time.
-    fn read_anew(&mut self, key: usize) -> bool {
+    pub(super) fn read_anew(&mut self, key: usize) -> bool {
         let plain = self.marks.plain.remove(&key);
         let Some(t) = self.textures.get(&key).filter(|t| follows(t)) else { return false };
-        if self.covered.contains_key(&key) && !self.named_now(key) {
+        if self.is_covered(key) && !self.named_now(key) {
             // The bytes of the texture placed over it, which its own entries never show.
             self.marks.suspect(key, Suspect::Written);
             return true;
         }
-        // One that waits for its first write or was written in place already goes on so.
-        let hot = t.hot_until == u64::MAX || t.hot_until != 0 && t.uploads > 1;
+        // One that waits for its first write or was written in place already goes on so. A kept
+        // covered one never does: what it shows is not what its block holds.
+        let kept = self.kept.contains(key);
+        let hot = !kept && (t.hot_until == u64::MAX || t.hot_until != 0 && t.uploads > 1);
         // Not one whose finest levels are gone: what is there now does not fill the copy it has,
         // which would keep the last picture ([`incoming::lost`]).
         let size = t.sync_size();
         let pools = self.host.memory();
         let short = pools.any_mapped(t.info.memory as u64, t.info.size as u64)
             && pools.mapped_len(t.info.memory as usize, size) < t.filled.held().min(size);
-        if plain || t.blank || hot && !short || t.info.written_kind() || t.is_glyph_cache() || subresource::on() {
+        if plain || t.blank && !kept || hot && !short || t.info.written_kind() || t.is_glyph_cache() || subresource::on() {
             return false;
         }
         if self.incoming.is_wished(key) {
@@ -781,7 +803,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
 #[cfg(test)]
 #[path = "marks_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "review_tests.rs"]

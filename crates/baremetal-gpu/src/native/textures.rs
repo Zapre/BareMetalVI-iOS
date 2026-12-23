@@ -43,7 +43,9 @@ pub(crate) mod bake;
 #[cfg(all(test, not(target_vendor = "apple")))]
 mod untimed;
 pub(super) mod incoming;
+pub(super) mod kept;
 pub(super) mod marks;
+pub(super) mod patience;
 mod retained;
 pub use retained::levels_are_left_out;
 mod staging;
@@ -2340,7 +2342,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.host.record_sampled_range(key, info.memory as u64, info.size as u64);
             } else if info.dimension == Dimension::Tex2d && info.depth_or_layers == 1
                 && dropped == info.dropped_levels() && !self.barrier_owned.contains(&key)
-                && !self.covered.contains_key(&key)
+                && !self.is_covered(key)
                 && (!is_placed_key(key) || pool_origin.is_some_and(|(pool, _)| {
                     self.placed.get(&(info.memory as u64)) == Some(&(key, pool))
                 }))
@@ -2433,13 +2435,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// With `BAREMETAL_PLACED_SHARE` a GPU-written copy is shared too: it is that memory's
     /// texture on the console, and a view of it made after a GPU copy went into it (a
     /// compressor's result) must show the result, which title memory never gets here.
+    /// Never a kept covered copy: it shows what its memory held before (`kept.rs`).
     fn identical_copy(&self, info: &TextureInfo, pool_origin: Option<(usize, u64)>) -> Option<usize> {
         let desc = info.desc()?;
         if info.render_target() || desc.format.is_depth() {
             return None;
         }
         let matches = |k: &usize| -> bool {
-            let Some(texture) = self.textures.get(k) else {
+            let Some(texture) = self.textures.get(k).filter(|_| !self.kept.contains(*k)) else {
                 return false;
             };
             let o = &texture.info;
@@ -2916,7 +2919,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
         let was_sharer = self.copies_of.remove(&key).map(|(owner, _)| owner);
-        self.covered.remove(&key);
+        self.uncover(key);
         self.full.remove(&key);
         if !self.alias_copies.is_empty() {
             self.alias_copies.remove(&key);
@@ -3073,7 +3076,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.host.placed_again(key);
         // Placed again while another placement covers it and its copy is still resident: the
         // title uses both views. The pair is exempt before either is cleared.
-        if let Some(by) = self.covered.remove(&key)
+        if let Some(by) = self.uncover(key)
             && self.covered_clear
         {
             self.covered_history.exempt(by, key);
@@ -3195,7 +3198,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.covered_clear {
             return false;
         }
-        let Some(by) = self.covered.remove(&key) else { return false };
+        let Some(by) = self.uncover(key) else { return false };
         self.covered_history.exempt(by, key);
         OVERLAP_TRACE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -3225,10 +3228,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .collect();
         for old in over {
             self.host.forget_policy_range(old);
-            if !self.covered_clear || self.covered_history.placed_over(key, old) {
+            if self.covered_clear && !self.covered_history.placed_over(key, old) {
+                self.uncover(old);
+            } else if !self.kept.covered_by(old, key) {
                 self.covered.insert(old, key);
-            } else {
-                self.covered.remove(&old);
             }
         }
     }
@@ -3237,7 +3240,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// naming them and no list holding them. Guess: entries left showing a memory-only copy are
     /// stale; keep their records null until the title places it again. BAREMETAL_COVERED_CLEAR=0
     /// keeps upstream's wait: one still shown waits until the title writes another record over
-    /// that entry. One named again later is made again from title memory.
+    /// that entry. One named again later is made again from title memory. A small one waits like
+    /// that in either case with `BAREMETAL_COVERED_KEEP_KIB` (`kept.rs`).
     ///
     /// shortcut: a sync checks at most [`COVERED_CHECKS`] of them, round-robin (a world keeps ~9,000
     /// covered copies in use, and checking them all took ~8 ms of each submission under the host's
@@ -3255,6 +3259,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for k in keys {
             // Covered no more since the sweep began, or by another placement now.
             let Some(&by) = self.covered.get(&k) else { continue };
+            if self.keep_covered(k, by) {
+                continue;
+            }
             let Some(t) = self.textures.get(&k) else {
                 self.covered.remove(&k);
                 continue;
@@ -3289,6 +3296,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.texture_released(k);
             self.pending.insert(k, info);
         }
+        self.give_up_kept();
     }
 
     /// A placed R9G9B9E5 texture `key` over a live R32_UINT resource object at the same memory
@@ -3589,6 +3597,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         frame: u64,
     ) -> Vec<Job> {
         let mut dirty = self.begin_sync();
+        let marked = if self.kept.is_empty() { FastSet::default() } else { dirty.clone() };
         let pools = self.host.memory();
         let phase_started = std::time::Instant::now();
         let (glyph_elapsed, glyph_visited, glyph_count) =
@@ -3633,6 +3642,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             SyncCost { probe: probe_spent, hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
+        self.leave_kept(&mut dirty, &marked);
         let unloaded = self.take_unloaded();
         self.jobs(keys_to_sync(&unloaded, &dirty))
     }
@@ -3760,8 +3770,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         finer.dedup();
         keys.append(&mut finer);
         for key in keys {
-            // The queue may outlive an owner or an intervening full-level copy.
-            if !self.trimmed.contains(&key) {
+            // The queue may outlive an owner or an intervening full-level copy. The pages of a kept
+            // covered copy are another texture's (`kept.rs`).
+            if !self.trimmed.contains(&key) || self.keeps_picture(key) {
                 continue;
             }
             // `BAREMETAL_TEXTURE_TOPS_WHEN_NAMED=1`: not before work names it (`tops`).
@@ -4035,6 +4046,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
                 .log(self.shared.len());
         }
+        self.leave_kept(&mut dirty, &FastSet::default());
         self.jobs(dirty.into_iter().collect())
     }
 
@@ -5286,7 +5298,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if self.host.texture_in_use(key) {
                 add(&mut in_use, host, title);
             }
-            if self.covered.contains_key(&key) {
+            if self.is_covered(key) {
                 add(&mut covered, host, title);
                 if self.host.texture_in_use(key) {
                     add(&mut covered_used, host, title);
@@ -5512,6 +5524,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn keep_to_budget(&mut self) {
         self.trace_memory();
         self.budget.serial += 1;
+        self.count_patience();
         super::pool_trace_sink::textures(self.budget.live, self.budget_counted());
         if !self.pending_epochs.is_empty() {
             self.retire_gpu_epochs();
@@ -5524,6 +5537,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // that can be made again goes, whatever the budget.
         #[cfg(target_vendor = "apple")]
         if let Some(pressure) = baremetal_metal::pressure::take() {
+            self.patience.warn();
             self.release_under_pressure(pressure);
         }
         let serial = self.budget.serial;
@@ -5537,7 +5551,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let over = counted.saturating_sub(limit);
         let (shrink_idle, due) = self.shrink_pace(COLD_HEAP_IDLE, limit, counted);
         let check = limit > 0 && over > 0 && due;
-        if over == 0 {
+        if !self.undo_cuts() && over == 0 {
             self.restore_with_room();
         }
         if !check && !trace {
@@ -5548,6 +5562,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // default because compute dispatches or missed bindless reads can sample an unchanged
         // heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
+        let cold_idle = self.patience.idle(COLD_HEAP_IDLE, serial, false);
         let (mut candidates, mut cold_heap, mut shrinkable, mut shown) = (Vec::new(), Vec::new(), Vec::new(), 0);
         // Visit in map order, retaining only the keys that need a new stamp. No other
         // texture's eligibility depends on that stamp.
@@ -5582,7 +5597,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             {
                 shrinkable.push((key, t.host_bytes, t.used));
             }
-            if self.cold_heap_evict && age >= COLD_HEAP_IDLE {
+            if self.cold_heap_evict && age >= cold_idle {
                 cold_heap.push((key, t.host_bytes, t.used));
             }
         }
@@ -5779,7 +5794,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     late_examples.push(format!(
                         "{key:#x}@{:#x} f{} {}x{} {}B uploads={} watched={} dirty={} hot={} blank={} partial={} covered={}",
                         t.info.memory as usize, t.info.format, t.info.width, t.info.height, t.info.size, t.uploads,
-                        is_watched, dirty.contains(&key), t.hot_until != 0, t.blank, t.partial, self.covered.contains_key(&key)
+                        is_watched, dirty.contains(&key), t.hot_until != 0, t.blank, t.partial, self.is_covered(key)
                     ));
                 }
             }

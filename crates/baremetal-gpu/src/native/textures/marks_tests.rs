@@ -11,21 +11,21 @@ use baremetal_backend::resources::HeapKind;
 use baremetal_formats::texture::{Desc, Swizzle};
 
 /// Colour tables in title memory, seen through placed views that the entries of a heap show.
-pub(super) struct Tables {
-    pub(super) t: Title<Recording>,
+pub(in crate::native::textures) struct Tables {
+    pub(in crate::native::textures) t: Title<Recording>,
     pools: Arc<PoolTable>,
     pool: PoolInfo,
-    pub(super) memory: Vec<u8>,
+    pub(in crate::native::textures) memory: Vec<u8>,
     heap: Rc<NativeHeap<Recording>>,
     records: Box<[[u32; 8]; ENTRIES]>,
-    pub(super) keys: Vec<usize>,
+    pub(in crate::native::textures) keys: Vec<usize>,
 }
 
-pub(super) const ENTRIES: usize = 4;
+pub(in crate::native::textures) const ENTRIES: usize = 4;
 const WIDTH: u32 = 13;
 
 impl Tables {
-    pub(super) fn new(on: bool) -> Self {
+    pub(in crate::native::textures) fn new(on: bool) -> Self {
         take_notes();
         let memory = vec![0x11u8; 1 << 20];
         let pool = PoolInfo { id: 1, base: memory.as_ptr() as usize, len: memory.len(), memory_entry: None };
@@ -41,25 +41,25 @@ impl Tables {
         Self { t, pools, pool, memory, heap, records, keys: Vec::new() }
     }
 
-    pub(super) fn address(&self, at: usize) -> usize {
+    pub(in crate::native::textures) fn address(&self, at: usize) -> usize {
         self.memory.as_ptr() as usize + at
     }
 
     /// The title makes a view of a table at `at` and writes its record into entry `entry`.
-    pub(super) fn place(&mut self, entry: usize, at: usize) -> usize {
+    pub(in crate::native::textures) fn place(&mut self, entry: usize, at: usize) -> usize {
         self.place_slices(entry, at, 1, Self::layout(1)).0
     }
 
     /// The same for an array of `slices` tables. Its key and the bytes of a slice.
-    pub(super) fn place_array(&mut self, entry: usize, at: usize, slices: u32) -> (usize, usize) {
+    pub(in crate::native::textures) fn place_array(&mut self, entry: usize, at: usize, slices: u32) -> (usize, usize) {
         self.place_slices(entry, at, slices, Self::layout(slices))
     }
 
-    pub(super) fn unmap(&self, at: usize, len: usize) {
+    pub(in crate::native::textures) fn unmap(&self, at: usize, len: usize) {
         self.pools.unmapped(self.address(at), len);
     }
 
-    pub(super) fn map(&self, at: usize, len: usize) {
+    pub(in crate::native::textures) fn map(&self, at: usize, len: usize) {
         self.pools.mapped(self.address(at), len, &self.pool, at);
     }
 
@@ -78,7 +78,7 @@ impl Tables {
         .unwrap()
     }
 
-    pub(super) fn array_slice(&self) -> usize {
+    pub(in crate::native::textures) fn array_slice(&self) -> usize {
         Self::layout(2).slice_size as usize
     }
 
@@ -109,18 +109,18 @@ impl Tables {
     }
 
     /// The title's own stores: nobody hears of them.
-    pub(super) fn fill(&mut self, at: usize, value: u8) {
+    pub(in crate::native::textures) fn fill(&mut self, at: usize, value: u8) {
         self.memory[at..at + 256].fill(value);
     }
 
     /// A submission whose work names `named`: its scans run, its textures are synced, and what the
     /// entries show then is what its work reads.
-    pub(super) fn submit(&mut self, named: &[usize]) {
+    pub(in crate::native::textures) fn submit(&mut self, named: &[usize]) {
         submit(&mut self.t, named);
     }
 
     /// Nothing was named, placed or written for a long time, and the scanner is far behind.
-    pub(super) fn rest(&mut self) {
+    pub(in crate::native::textures) fn rest(&mut self) {
         for &key in &self.keys {
             watch(|w| w.released(key));
         }
@@ -129,15 +129,15 @@ impl Tables {
         }
     }
 
-    pub(super) fn shown(&self, entry: usize) -> usize {
+    pub(in crate::native::textures) fn shown(&self, entry: usize) -> usize {
         self.heap.heap.borrow()[&entry].0
     }
 
-    pub(super) fn texel_of(&self, texture: usize) -> u8 {
+    pub(in crate::native::textures) fn texel_of(&self, texture: usize) -> u8 {
         self.t.host.backend.texels.borrow().get(&(texture, 0, 0)).map_or(0, |t| t[0])
     }
 
-    pub(super) fn texel(&self, entry: usize) -> u8 {
+    pub(in crate::native::textures) fn texel(&self, entry: usize) -> u8 {
         self.texel_of(self.shown(entry))
     }
 }
@@ -152,7 +152,7 @@ impl Drop for Tables {
     }
 }
 
-pub(super) fn submit(t: &mut Title<Recording>, named: &[usize]) {
+pub(in crate::native::textures) fn submit(t: &mut Title<Recording>, named: &[usize]) {
     let stamp = t.sync_serial + 1;
     for &key in named {
         let last = t.heap_read.insert(key, stamp);
