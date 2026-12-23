@@ -335,8 +335,9 @@ pub(crate) const RAISED_BY_NAME: &[&str] = &["baremetal submit", "baremetal nati
 
 /// With `path`, raised too, by how their names begin: the threads that read textures for the submit thread, which
 /// waits until they are done (3 to 7% of a frame of the recordings of 2026-12-22 went to them waiting for a core),
-/// and the one that sweeps the descriptor views under the lock the recording and submit threads take.
-const RAISED_ON_PATH: &[&str] = &["baremetal texture helper", "baremetal views reclaim"];
+/// the one that sweeps the descriptor views under the lock the recording and submit threads take, and the one that
+/// looks through queued submissions for the submit thread (`BAREMETAL_SUBMIT_AHEAD`).
+const RAISED_ON_PATH: &[&str] = &["baremetal texture helper", "baremetal views reclaim", "baremetal submit ahead"];
 
 /// Whether the host thread called `name` is raised to the frame class from outside.
 pub(crate) fn raised(name: &str) -> bool {
@@ -393,6 +394,7 @@ mod tests {
             assert!(raised_with("baremetal submit", path) && !raised_with("dstorage 1", path));
             assert_eq!(raised_with("baremetal texture helper 3", path), path);
             assert_eq!(raised_with("baremetal views reclaim", path), path);
+            assert_eq!(raised_with("baremetal submit ahead", path), path);
         }
     }
 

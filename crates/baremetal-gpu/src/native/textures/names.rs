@@ -44,17 +44,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         scan: impl FnOnce(&Self) -> HashSet<usize>,
     ) -> HashSet<usize> {
         let give_ups = self.host.texture_give_ups();
-        let budget = &mut self.budget;
-        let budget_due = budget.limit > 0
-            && budget.live > budget.limit
-            && budget.serial.saturating_add(1) >= budget.next_check;
-        let cached = &budget.frame_names;
-        if frame == 0
-            || frame != cached.frame
-            || give_ups != cached.give_ups
-            || budget_due
-            || budget.trace_due()
-        {
+        if frame == 0 || frame != self.budget.frame_names.frame || self.names_due() {
             let keys = scan(self);
             self.realize_names(&keys);
             self.pin_names(&keys);
@@ -90,6 +80,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let keys = self.budget.frame_names.keys.clone();
         self.pin_names(&keys);
         keys
+    }
+
+    /// Whether the next submission takes its names anew even in the frame of the last ones.
+    pub(in crate::native) fn names_due(&self) -> bool {
+        let budget = &self.budget;
+        let budget_due = budget.limit > 0
+            && budget.live > budget.limit
+            && budget.serial.saturating_add(1) >= budget.next_check;
+        self.host.texture_give_ups() != budget.frame_names.give_ups || budget_due || budget.trace_due()
+    }
+
+    /// The frame the names were taken in last.
+    pub(in crate::native) fn names_frame(&self) -> u64 {
+        self.budget.frame_names.frame
     }
 
     pub(in crate::native) fn finish_submission_names(&mut self, named: HashSet<usize>) {

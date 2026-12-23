@@ -18,6 +18,7 @@
 
 use super::host::DescriptorBackend;
 use super::list::{Cmd, NativeList, Targets};
+use super::submit_ahead::{self, Facts};
 use super::title::{TargetFormats, Title, TitleList};
 use crate::descriptor::RtvRecord;
 use baremetal_backend::resources::{ClearRect, GraphicsBackend, PresentBackend};
@@ -30,6 +31,8 @@ use std::sync::{Arc, RwLock};
 pub(crate) struct TitleOwned<T> {
     inner: Option<Rc<T>>,
     retire: fn(Rc<T>),
+    /// What may be read of it without the lock (`BAREMETAL_SUBMIT_AHEAD`).
+    facts: Option<Facts>,
 }
 
 // SAFETY: `inner` is private and only accessed through `new`/`get`, which by convention on the
@@ -53,7 +56,25 @@ impl<T> TitleOwned<T> {
         Arc::new(Self {
             inner: Some(rc),
             retire,
+            facts: None,
         })
+    }
+
+    /// [`Self::new`], with the facts [`submit_ahead`] needs of `rc` while it is on.
+    pub(super) fn with_facts<P: PresentBackend + DescriptorBackend>(
+        locked: &Title<P>,
+        rc: Rc<T>,
+        retire: fn(Rc<T>),
+        facts: impl FnOnce(&T) -> Facts,
+    ) -> Arc<Self> {
+        let known = (submit_ahead::mode() != submit_ahead::Mode::Off).then(|| facts(&rc));
+        let mut owned = Self::new(locked, rc, retire);
+        Arc::get_mut(&mut owned).expect("new").facts = known;
+        owned
+    }
+
+    pub(super) fn facts(&self) -> Option<&Facts> {
+        self.facts.as_ref()
     }
 
     pub(super) fn get<P: PresentBackend + DescriptorBackend>(&self, _locked: &Title<P>) -> &Rc<T> {

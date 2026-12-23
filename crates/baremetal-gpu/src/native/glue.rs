@@ -651,6 +651,12 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
                 title.set_texture_budget(budget);
                 super::list_local::reset_all();
                 title.published = super::list_local::published_targets();
+                super::submit_ahead::open(|| super::submit_ahead::Env {
+                    memory: pools().clone(),
+                    guest: title.host.guest_descriptors_on(),
+                    buffers: title.host.copy_buffers(),
+                    readable: super::readable,
+                });
                 *guard = Some(Shared(title));
                 TITLE_READY.store(true, Ordering::Release);
                 start_timer();
@@ -1198,6 +1204,7 @@ fn run_job_then(queued: Queued<Job>, then: Option<Queued<Job>>) {
 }
 
 fn submit_job(queue: usize, lists: Vec<Handed<MetalList>>, then: Option<(usize, u64, u64)>) {
+    let _ahead = super::submit_ahead::begin(&lists);
     KEPT.with_borrow_mut(|kept| {
         let (keys, replaced) = kept.store(lists);
         replaced.into_iter().for_each(super::list_local::retire_list);
@@ -1241,6 +1248,13 @@ pub(super) enum Lists<'a> {
 }
 
 impl Lists<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Lists::Live(lists) => lists.len(),
+            Lists::Owned(lists) => lists.len(),
+        }
+    }
+
     pub(super) fn each(&self, mut f: impl FnMut(&MetalList)) {
         match self {
             Lists::Live(lists) => {
@@ -1265,7 +1279,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     super::smooth::submitted(lists);
     if let Some(w) = submit_worker() {
         let live = || lists.iter().filter(|l| !l.is_null());
-        let taken = live()
+        let taken: Vec<Handed<MetalList>> = live()
             .map(|&l| {
                 let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(stamp) = list.fast.taken {
@@ -1280,6 +1294,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 (l as usize, stamp, Some(recording))
             })
             .collect();
+        if let Some(line) = super::submit_ahead::line()
+            && let Some(ahead) = super::list_local::ahead_of(&taken)
+        {
+            line.push(ahead);
+        }
         // What these draws wrote is the GPU's now, before a CPU write that follows (`texture_cpu_written`).
         apply_drew();
         enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
@@ -1424,6 +1443,9 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
     }
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
+        if let Some(line) = super::submit_ahead::line() {
+            line.synced(t.names_frame(), t.names_due());
+        }
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
             if !unlocked {
@@ -2968,6 +2990,9 @@ static HEAPS: RwLock<Vec<(u64, u64, bool, usize, bool)>> = RwLock::new(Vec::new(
 
 pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool) {
     let step = if samplers { 16 } else { 32 };
+    if !samplers && super::submit_ahead::mode() != super::submit_ahead::Mode::Off {
+        super::submit_ahead::heap_made(start, count);
+    }
     HEAPS
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -2975,6 +3000,7 @@ pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool
 }
 
 pub(crate) fn heap_released(start: u64) {
+    super::submit_ahead::heap_gone(start);
     HEAPS
         .write()
         .unwrap_or_else(|e| e.into_inner())

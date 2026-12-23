@@ -46,10 +46,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 mod scan_tests;
 
 /// Maximum bytes of a constant buffer scanned for candidate indices.
-const CBV_BYTES: usize = 4096;
+pub(in crate::native) const CBV_BYTES: usize = 4096;
 /// Maximum bytes of a fragment-stage parameter SRV buffer (`sbuf1.1` = 68 B, `sbuf1.3` = 288 B)
 /// scanned for candidate indices; skips larger geometry/instance buffers.
-const SBUF_BYTES: usize = 512;
+pub(in crate::native) const SBUF_BYTES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FastMode {
@@ -358,7 +358,7 @@ unsafe fn load_vvie_head(handle: u64) -> Option<([u8; 12], u32)> {
 }
 
 #[inline]
-unsafe fn decode_guest_buf(handle: u64, check: u32) -> Option<(u64, u64, bool)> {
+pub(in crate::native) unsafe fn decode_guest_buf(handle: u64, check: u32) -> Option<(u64, u64, bool)> {
     if check == 0 {
         return None;
     }
@@ -562,7 +562,7 @@ fn texture_index_addresses<'a, B: PresentBackend + DescriptorBackend + 'a>(
     texture_index_slots(source).map_while(move |s| texture_index_address(host, memory, s, roots.clone(), None))
 }
 
-fn texture_index(word: [u8; 4]) -> usize {
+pub(in crate::native) fn texture_index(word: [u8; 4]) -> usize {
     // The translated handle is (word << 5) >> 5. It discards the five high bits.
     ((u32::from_le_bytes(word) << 5) >> 5) as usize
 }
@@ -601,7 +601,7 @@ fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &
     (at + max_e).min(th.count)
 }
 
-fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
+pub(in crate::native) fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
     if out.is_empty() || addr == 0 {
         return false;
     }
@@ -924,7 +924,7 @@ fn hash_ptr_fast_and_scan_matches_scalar_across_lengths_and_alignments() {
 
 /// Reads a buffer the way a scan does (`max_len` bytes, else the first 256 when `fallback_256`),
 /// returning the number of bytes read.
-fn read_buffer(memory: &PoolTable, buf: &mut Vec<u8>, addr: u64, max_len: usize, fallback_256: bool) -> usize {
+pub(in crate::native) fn read_buffer(memory: &PoolTable, buf: &mut Vec<u8>, addr: u64, max_len: usize, fallback_256: bool) -> usize {
     if buf.len() < max_len {
         buf.resize(max_len, 0);
     }
@@ -991,7 +991,7 @@ struct CachedRawView {
 pub(crate) type HeapFound<B> = Vec<(Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64, Work)>;
 
 #[inline]
-fn push_bit_index(idx: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>, count: usize) {
+pub(in crate::native) fn push_bit_index(idx: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>, count: usize) {
     if idx >= count {
         return;
     }
@@ -1042,7 +1042,7 @@ fn resolve_linear(
 }
 
 #[inline]
-fn scan_ptr_words(ptr: *const u8, len: usize, count: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>) {
+pub(in crate::native) fn scan_ptr_words(ptr: *const u8, len: usize, count: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>) {
     let limit = (count.min(u32::MAX as usize) as u32).saturating_sub(1);
     if limit == 0 || len < 4 {
         return;
@@ -1339,7 +1339,7 @@ fn hash_ptr_legacy_matches_slice_across_lengths() {
 }
 
 #[inline]
-fn scan_slice_words(bytes: &[u8], count: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>) {
+pub(in crate::native) fn scan_slice_words(bytes: &[u8], count: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>) {
     let limit = (count.min(u32::MAX as usize) as u32).saturating_sub(1);
     if limit == 0 || bytes.len() < 4 {
         return;
@@ -3853,7 +3853,7 @@ pub(crate) fn tracing_heap_draws() -> bool {
     heap_draw_trace_spec().is_some()
 }
 
-fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {
+pub(in crate::native) fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {
     static SPEC: std::sync::OnceLock<Option<(Vec<String>, bool)>> = std::sync::OnceLock::new();
     SPEC.get_or_init(|| {
         let raw = std::env::var("BAREMETAL_TRACE_HEAP_DRAWS").ok()?;

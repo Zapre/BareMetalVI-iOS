@@ -146,6 +146,9 @@ pub(crate) mod options;
 pub mod silent;
 pub mod state;
 #[cfg(any(test, target_vendor = "apple"))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod submit_ahead;
+#[cfg(any(test, target_vendor = "apple"))]
 mod submit_queue;
 pub mod textures;
 #[cfg(target_vendor = "apple")]

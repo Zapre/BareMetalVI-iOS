@@ -13,7 +13,6 @@
 
 use baremetal_core::fast_hash::HashMap;
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
@@ -28,6 +27,7 @@ use super::list::{
 };
 use super::later::Late;
 use super::off_lock::{self, ClearTo, Published, TitleOwned};
+use super::submit_ahead::{self, BindingFacts, Facts, FastRootEntry, HeapFacts, ListWork, Piece, Span};
 use super::title::{why, MeshRefusal, Pipe, TargetFormats};
 use crate::descriptor::RtvRecord;
 use crate::object::This;
@@ -218,7 +218,14 @@ pub(super) fn publish_heap(
         end,
         step,
         sampler,
-        heap: TitleOwned::new(t, heap.clone(), retire_heap),
+        heap: TitleOwned::with_facts(t, heap.clone(), retire_heap, |h| {
+            Facts::Heap(HeapFacts {
+                start: h.start,
+                count: h.count,
+                resource: !sampler,
+                owned: h.records.get() == super::list::Records::Owned,
+            })
+        }),
     });
     PUBLISHED_HEAPS_GEN.fetch_add(1, Ordering::Release);
 }
@@ -322,7 +329,9 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
     Some(match p {
         Pipe::Compute(pso) => PublishedPipe::Compute {
             threads: pso.threads,
-            pso: TitleOwned::new(t, pso.clone(), retire_compute),
+            pso: TitleOwned::with_facts(t, pso.clone(), retire_compute, |p| {
+                Facts::Binding(p.binding.as_ref().map(BindingFacts::of))
+            }),
         },
         Pipe::Render(pso, binding) => {
             let rect_strip = binding.as_ref().is_some_and(|b| b.rect_strip);
@@ -330,7 +339,9 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
                 is_mesh: pso.mesh_threads().is_some(),
                 mesh_split: pso.mesh_passes() > 1,
                 pso: TitleOwned::new(t, pso.clone(), retire_render),
-                binding: binding.as_ref().map(|b| TitleOwned::new(t, b.clone(), retire_binding)),
+                binding: binding.as_ref().map(|b| {
+                    TitleOwned::with_facts(t, b.clone(), retire_binding, |b| Facts::Binding(Some(BindingFacts::of(b))))
+                }),
                 rect_strip,
             }
         }
@@ -472,27 +483,6 @@ struct GraphicsLookupKey {
     strides_idx: u16,
     rect: bool,
     one: bool,
-}
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Span {
-    start: u32,
-    len: u16,
-}
-
-impl Span {
-    fn range(self) -> Range<usize> {
-        let s = self.start as usize;
-        s..s + usize::from(self.len)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum FastRootEntry {
-    None,
-    View(u64),
-    Table(u32, usize),
-    Constants(Span),
 }
 
 /// The interned compute pipeline slot and root-entry span an ambient pass after a dispatch reads.
@@ -1120,8 +1110,92 @@ pub(super) fn build_segments(
     out
 }
 
+/// What [`submit_ahead`] needs of a recording that is executed. `None`: something in it was
+/// published without its facts, so the submit thread scans it itself.
+fn work_of(l: &MetalList) -> Option<ListWork> {
+    let fast = &l.fast;
+    let binding = |facts: Option<&Facts>| match facts {
+        Some(Facts::Binding(b)) => Some(b.clone()),
+        _ => None,
+    };
+    let heap = |facts: Option<&Facts>| match facts {
+        Some(Facts::Heap(h)) => Some(Some(*h)),
+        _ => None,
+    };
+    let mut work = ListWork {
+        heaps: fast.heaps.iter().map(|h| heap(h.facts())).collect::<Option<_>>()?,
+        compute: fast.compute_pipes.iter().map(|p| binding(p.facts())).collect::<Option<_>>()?,
+        graphics: fast
+            .render_pipes
+            .iter()
+            .map(|(_, b)| b.as_ref().map_or(Some(None), |b| binding(b.facts())))
+            .collect::<Option<_>>()?,
+        roots: fast.root_entries.clone(),
+        words: fast.root_words.clone(),
+        pieces: Vec::new(),
+    };
+    for (_, _, cmd) in &fast.cmds {
+        let (dispatch, pipe, heap, roots) = match cmd {
+            FastCmd::Draw { pipe, roots, heaps, .. } => (false, *pipe, heaps.0, *roots),
+            FastCmd::Dispatch { pso, roots, heaps, .. } => (true, *pso, heaps.0, *roots),
+            _ => continue,
+        };
+        work.add(Piece { dispatch, pipe, heap: heap.unwrap_or(submit_ahead::NONE), roots });
+    }
+    Some(work)
+}
+
+/// The submission of `lists` for the thread that looks at it ahead of the submit thread.
+pub(super) fn ahead_of(lists: &[super::submit_queue::Handed<MetalList>]) -> Option<Arc<submit_ahead::Ahead>> {
+    let (_, stamp, _) = lists.iter().find(|(_, _, recording)| recording.is_some())?;
+    let work = lists.iter().map(|(_, _, recording)| recording.as_ref().and_then(work_of)).collect();
+    Some(submit_ahead::Ahead::new(*stamp, work))
+}
+
+/// Adds what was found ahead in the draws and dispatches of `lists`' own commands to `scan`.
+fn absorb_ahead(
+    t: &MetalTitle,
+    lists: &[&MetalList],
+    scan: &mut super::textures::bake::HeapDrawScan<Metal>,
+    draws: &submit_ahead::Draws,
+) {
+    use super::textures::bake::Work;
+    let found = draws.found.iter().map(|f| {
+        let l = &lists[f.list as usize].fast;
+        let (binding, work) = if f.dispatch {
+            (l.compute_pipes[f.pipe as usize].get(t).binding.as_ref(), Work::Dispatches)
+        } else {
+            (l.render_pipes[f.pipe as usize].1.as_ref().map(|b| &**b.get(t)), Work::Draws)
+        };
+        let name = binding.map(|b| b.name.clone()).unwrap_or_default();
+        (l.heaps[f.heap as usize].get(t).clone(), f.indices.clone(), name, f.commands, work)
+    });
+    scan.absorb(t, &found.collect());
+}
+
 /// Scans `lists` and any held segments for texture names without cloning/merging `NativeList` segments.
 pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
+    let ahead = submit_ahead::take_names(t, lists.len());
+    let Some(ahead) = ahead else { return scan_names(t, lists, &[]) };
+    let mut named = scan_names(t, lists, &ahead.covered);
+    if named.is_empty() {
+        named = ahead.keys;
+    } else {
+        named.extend(ahead.keys);
+    }
+    if submit_ahead::mode() == submit_ahead::Mode::Verify {
+        let own = scan_names(t, lists, &[]);
+        if own != named {
+            submit_ahead::differs("names", own.len(), named.len());
+        }
+        return own;
+    }
+    named
+}
+
+/// [`scan_names_for_lists`] but for the fast commands of the lists `covered` marks.
+fn scan_names(t: &MetalTitle, lists: &glue::Lists, covered: &[bool]) -> baremetal_core::fast_hash::HashSet<usize> {
+    let mut covered = covered.iter().copied();
     let mut tables = Vec::new();
     let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
                            h: &Rc<NativeHeap<Metal>>,
@@ -1154,6 +1228,9 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
             push_list_cmds(&mut tables, seg_list);
         }
         push_list_cmds(&mut tables, &l.list);
+        if covered.next().unwrap_or(false) {
+            return;
+        }
         for (_, _, fcmd) in &l.fast.cmds {
             let (roots, binding) = match fcmd {
                 FastCmd::Draw { pipe, roots, .. } => {
@@ -1178,6 +1255,43 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
     t.host.resources_named_from_tables(tables)
 }
 
+/// The heap-reading draws and dispatches among `l`'s fast commands.
+fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::bake::HeapDrawScan<Metal>) {
+    use super::textures::bake::{RootRef, is_heap_draw};
+    let fast = &l.fast;
+    for (_, _, cmd) in &fast.cmds {
+        let (b, roots, heap, indirect, dispatch) = match cmd {
+            FastCmd::Draw { pipe, roots, heaps: (Some(heap), _), indirect, .. } => {
+                let Some(b) = &fast.render_pipes[*pipe as usize].1 else { continue };
+                (&**b.get(t), *roots, heap, indirect, false)
+            }
+            FastCmd::Dispatch { pso, roots, heaps: (Some(heap), _), indirect, .. } => {
+                let Some(b) = &fast.compute_pipes[*pso as usize].get(t).binding else { continue };
+                (b, *roots, heap, indirect, true)
+            }
+            _ => continue,
+        };
+        if !is_heap_draw(b) {
+            continue;
+        }
+        let heap = fast.heaps[*heap as usize].get(t);
+        let roots = fast.root_entries[roots.range()].iter().enumerate().filter_map(|(slot, entry)| {
+            let root = match *entry {
+                FastRootEntry::None => return None,
+                FastRootEntry::View(a) => RootRef::View(a),
+                FastRootEntry::Table(heap, at) => RootRef::Table(fast.heaps[heap as usize].get(t), at),
+                FastRootEntry::Constants(words) => RootRef::Constants(&fast.root_words[words.range()]),
+            };
+            Some((slot, root))
+        });
+        if dispatch {
+            scan.visit_dispatch(t, b, heap, roots, *indirect);
+        } else {
+            scan.visit_draw(t, b, heap, roots, *indirect);
+        }
+    }
+}
+
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
 pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
@@ -1187,7 +1301,39 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_heap_draw, scan_fast_mode};
     let fast_mode = scan_fast_mode();
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
+    if let Some(ahead) = submit_ahead::take_draws(t, lists.len())
+        && let glue::Lists::Owned(recordings) = lists
     {
+        let _list_scan = baremetal_metal::frame_time::Timer::new(
+            baremetal_metal::frame_time::Metric::SyncNamedListScan,
+        );
+        let with_ahead = |scan: &mut HeapDrawScan<Metal>| {
+            for (l, &covered) in recordings.iter().zip(&ahead.covered) {
+                l.done.iter().for_each(|(seg_list, _)| scan.visit_native_list(t, seg_list));
+                scan.visit_native_list(t, &l.list);
+                if !covered {
+                    visit_fast_cmds(t, l, scan);
+                }
+            }
+            absorb_ahead(t, recordings, scan, &ahead);
+        };
+        if submit_ahead::mode() == submit_ahead::Mode::Verify {
+            let mut made = HeapDrawScan::new_fast(t.host.memory(), true);
+            with_ahead(&mut made);
+            for l in *recordings {
+                l.done.iter().for_each(|(seg_list, _)| scan.visit_native_list(t, seg_list));
+                scan.visit_native_list(t, &l.list);
+                visit_fast_cmds(t, l, &mut scan);
+            }
+            let sum = |f: &[Vec<(u64, Vec<usize>)>; 2]| f.iter().flatten().map(|(_, v)| v.len()).sum();
+            let (own, made) = (scan.found_sorted_by_work(), made.found_sorted_by_work());
+            if own != made {
+                submit_ahead::differs("draws", sum(&own), sum(&made));
+            }
+        } else {
+            with_ahead(&mut scan);
+        }
+    } else {
         let _list_scan = baremetal_metal::frame_time::Timer::new(
             baremetal_metal::frame_time::Metric::SyncNamedListScan,
         );

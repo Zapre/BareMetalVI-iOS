@@ -477,6 +477,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
+    /// A copy of the buffers among them, for the thread that looks at submissions ahead.
+    #[cfg(any(test, target_vendor = "apple"))]
+    copied_buffers: std::cell::OnceCell<Arc<super::submit_ahead::Buffers>>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
     own: OwnBuffers<B::Buffer>,
@@ -1151,6 +1154,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             followed: Cell::new(0),
             maps: RefCell::default(),
             resources: RefCell::default(),
+            #[cfg(any(test, target_vendor = "apple"))]
+            copied_buffers: Default::default(),
             own: RefCell::default(),
             pending_own: RefCell::default(),
             own_made: Cell::new(0),
@@ -3075,7 +3080,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.clearable.borrow_mut().remove(&key);
     }
 
+    /// Where resource `key` lies if it is registered as a buffer.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) fn buffer_of(&self, key: usize) -> Option<(u64, u64)> {
+        match self.resources.borrow().get(&key) {
+            Some(Res::Buffer(addr, len)) => Some((*addr, *len)),
+            _ => None,
+        }
+    }
+
+    /// The registered buffers, kept up to date from here on.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) fn copy_buffers(&self) -> Arc<super::submit_ahead::Buffers> {
+        let copy = || {
+            let copy = super::submit_ahead::Buffers::default();
+            self.resources.borrow().keys().for_each(|&key| copy.set(key, self.buffer_of(key)));
+            Arc::new(copy)
+        };
+        self.copied_buffers.get_or_init(copy).clone()
+    }
+
     fn resources_changed(&self, key: usize) {
+        #[cfg(any(test, target_vendor = "apple"))]
+        if let Some(copy) = self.copied_buffers.get() {
+            copy.set(key, self.buffer_of(key));
+        }
         self.forget_key_snapshots(key);
         self.forget_policy_range(key);
         self.sampled_ranges.borrow_mut().remove(&key);
@@ -3109,7 +3138,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.guest_mode != PrepMode::Off
     }
 
-    #[cfg(all(test, target_vendor = "apple"))]
+    #[cfg(test)]
     pub(crate) fn set_guest_mode_on_for_tests(&mut self) {
         self.guest_mode = PrepMode::On;
     }
