@@ -752,6 +752,8 @@ super::switches! {
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
+    VIEW_TABLE: Enum = "open", Gpu, Diagnostic, Value,
+        "How the view table is shared: open = without a lock; lock = one lock per use; check = lock until this device tested it";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
         "Frees memory/constant views no view heap names; measure: counts them, frees none (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,

@@ -381,6 +381,44 @@ impl TitleViews {
         self.held += 1;
     }
 
+    /// Whether so much of the index is stale that the next look makes it anew.
+    fn overfull(&self) -> bool {
+        self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK
+    }
+
+    /// Makes the index anew from the entries: what [`Self::place`] makes of them one by one, in their order.
+    /// One look in about 70 does it, for all 800,000 views: on the phone, build 2141, that was 13 to 15% of the
+    /// time of all looks, in one frame of a recording. So the lists of the short views keep their memory, and
+    /// a view finds its list by a hash of the bucket, not down the tree.
+    fn reindex(&mut self) {
+        self.large.clear();
+        self.large_ranges.clear();
+        self.flat_large = false;
+        (self.held, self.rebuild) = (0, false);
+        let mut lists: Vec<(u64, Vec<usize>)> = std::mem::take(&mut self.small).into_iter().collect();
+        lists.iter_mut().for_each(|(_, list)| list.clear());
+        let mut list_of: baremetal_core::fast_hash::FxHashMap<u64, usize> = lists.iter().enumerate().map(|(n, &(mib, _))| (mib, n)).collect();
+        let mut large = Vec::new();
+        let mut last = (u64::MAX, 0);
+        for (i, &view) in self.entries.iter() {
+            let Some(mib) = Self::bucket(view.0, view.1) else {
+                large.push((i, view));
+                continue;
+            };
+            if last.0 != mib {
+                let n = *list_of.entry(mib).or_insert_with(|| {
+                    lists.push((mib, Vec::new()));
+                    lists.len() - 1
+                });
+                last = (mib, n);
+            }
+            lists[last.1].1.push(i);
+            self.held += 1;
+        }
+        self.small = lists.into_iter().filter(|(_, list)| !list.is_empty()).collect();
+        large.into_iter().for_each(|(i, view)| self.place(i, view));
+    }
+
     /// Pages reached by [first, last] in a two-MiB window, in bytes relative to its start.
     /// A view shorter than one MiB can cross into the next bucket, but no farther.
     #[inline]
@@ -507,15 +545,7 @@ impl TitleViews {
     ) -> Vec<usize> {
         if !self.rebuild { self.place_moved(); }
         self.moved.clear();
-        if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
-            self.small.clear();
-            self.large.clear();
-            self.large_ranges.clear();
-            self.flat_large = false;
-            (self.held, self.rebuild) = (0, false);
-            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
-            all.into_iter().for_each(|(i, v)| self.place(i, v));
-        }
+        if self.overfull() { self.reindex(); }
         let entries = &self.entries;
         let before = self.large.len();
         let mut found = Vec::new();
@@ -4043,8 +4073,12 @@ mod title_view_cost {
         for i in 0..35_000 { v.insert(800_000 + i, large[(next() % ranges) as usize]); }
         let change = [(0x7_0800_0000usize, 0x7_0800_4000usize), (0x7_4800_0000, 0x7_4808_0000)];
         v.near_moved(&change, |_, _| Some(1));
+        let number = |name: &str, usual: usize| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(usual);
+        let one_by_one = number("BENCH_ONE_BY_ONE", 0) != 0;
+        // Enough for some looks that make the index anew: one in about 70, and it costs many times a usual one.
         let mut looks = Vec::new();
-        for _ in 0..200 {
+        let mut anew = Vec::new();
+        for _ in 0..number("BENCH_LOOKS", 800) {
             let mut written = 0;
             for _ in 0..600 { v.insert(800_000 + (next() % 35_000) as usize, large[(next() % ranges) as usize]); }
             while written < 12_000 {
@@ -4054,16 +4088,90 @@ mod title_view_cost {
                     written += 1;
                 }
             }
+            let due = v.rebuild || v.held + v.moved.len() > 2 * v.entries.len() + TitleViews::SLACK;
             let t = Instant::now();
+            // As it was made anew before: every entry placed by itself.
+            if due && one_by_one {
+                v.place_all();
+                v.moved.clear();
+            }
             // What the host does with what a look gives it.
             let mut known = baremetal_core::fast_hash::HashMap::<(u64, u64), Option<u64>>::default();
             let got = v.near_moved(&change, |a, l| *known.entry((a, l)).or_insert(Some(1)));
             let moved = got.iter().filter(|i| v.get(i).is_some_and(|&(a, l, was)| *known.entry((a, l)).or_insert(Some(1)) != was)).count();
             looks.push(t.elapsed().as_nanos() as f64 / 1e6);
+            if due { anew.push(*looks.last().unwrap()); }
             assert_eq!(moved, 0);
         }
         looks.sort_by(f64::total_cmp);
-        println!("RESULT a look: median {:.3} ms, best {:.3} ms", looks[100], looks[0]);
+        let sum = |ms: &[f64]| ms.iter().sum::<f64>();
+        // A frame pays the mean: the median leaves out the looks that make the index anew.
+        println!(
+            "RESULT a look: mean {:.3} ms, median {:.3} ms, best {:.3} ms; {} of {} made the index anew, {:.1} ms each, {:.0}% of all the time",
+            sum(&looks) / looks.len() as f64, looks[looks.len() / 2], looks[0],
+            anew.len(), looks.len(), sum(&anew) / anew.len().max(1) as f64, 100.0 * sum(&anew) / sum(&looks),
+        );
+        let mut both = [Vec::new(), Vec::new()];
+        for _ in 0..5 {
+            for (one_by_one, ms) in both.iter_mut().enumerate() {
+                let t = Instant::now();
+                if one_by_one == 1 { v.place_all() } else { v.reindex() }
+                ms.push(t.elapsed().as_nanos() as f64 / 1e6);
+            }
+        }
+        let [ours, one_by_one] = both.map(|mut ms| { ms.sort_by(f64::total_cmp); ms[2] });
+        println!("RESULT the index anew: {ours:.1} ms, one by one {one_by_one:.1} ms (median of 5)");
+    }
+
+    impl TitleViews {
+        /// [`Self::reindex`] as it was: every entry placed by itself.
+        fn place_all(&mut self) {
+            self.small.clear();
+            self.large.clear();
+            self.large_ranges.clear();
+            self.flat_large = false;
+            (self.held, self.rebuild) = (0, false);
+            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
+            all.into_iter().for_each(|(i, v)| self.place(i, v));
+        }
+    }
+
+    /// The index made anew is the one that placing every entry by itself makes, whatever it held before: views
+    /// that moved or went, buckets nothing is in any more, few large ranges or more than are kept apart.
+    #[test]
+    fn an_index_made_anew_is_the_one_of_every_entry_placed() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (round, ranges) in [(0, 0u64), (1, 40), (2, 2000)] {
+            let mut v = TitleViews::new(20_000, round != 1);
+            for step in 0..4 {
+                // The buckets of a step are only partly those of the step before.
+                for _ in 0..30_000 {
+                    let slot = next() as usize % 20_000;
+                    let r = next();
+                    match r % 8 {
+                        0 => { v.remove(&slot); }
+                        1 if ranges > 0 => { v.insert(slot, (0x9_0000_0000 + (r >> 8) % ranges * (4 << 20), 2 << 20, Some(r))); }
+                        // Kept with the large ones: no memory, or none at all.
+                        2 => { v.insert(slot, (0, 256, None)); }
+                        _ => { v.insert(slot, (0x7_0000_0000 + (step * 100 + (r >> 8) % 300) * (1 << 20) + (r >> 40) % (1 << 20), 256, Some(r))); }
+                    }
+                }
+                if step % 2 == 0 { v.place_moved(); }
+                v.moved.clear();
+                let of = |v: &TitleViews| (v.small.clone(), v.large_ranges.clone(), v.large.clone(), v.flat_large, v.held, v.rebuild);
+                v.reindex();
+                let ours = of(&v);
+                assert!(ours.0.len() > 200 && ours.4 == v.entries.len() && ours.3 == (ranges == 2000), "round {round}, step {step}");
+                v.place_all();
+                assert!(ours == of(&v), "round {round}, step {step}");
+            }
+        }
     }
 
     /// What the mirror path pays per `title_views` write (`TitleViews::insert` and `remove`)

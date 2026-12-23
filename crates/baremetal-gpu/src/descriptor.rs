@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 use baremetal_backend::guest_descriptor::VIEW_TAG;
 
 // Also built for tests, which run where `host` cannot.
+mod check;
 pub(crate) mod paged;
 pub(crate) mod reclaim;
 mod table;
