@@ -115,6 +115,33 @@ const IMAGE_LEAST: usize = ROUND_WANTED + 1;
 static LONGEST_MS: AtomicU32 = AtomicU32::new(0);
 static ROUND_MS: AtomicU32 = AtomicU32::new(0);
 
+/// The longest step while the world comes in (`BAREMETAL_WORLD_STEP_WAITS`): the title's own, so that it does not go
+/// further in a frame than its reads can follow. From more than `from` waiting reads on, until none has waited for
+/// [`LOADED_FOR`]; `from` is 0 where the switch is off.
+#[derive(Debug, Default)]
+struct Loading {
+    on: bool,
+    /// Since when no read has waited.
+    empty: Option<std::time::Duration>,
+}
+
+const LOADED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Loading {
+    fn longest(&mut self, asked: u32, from: usize, waiting: usize, now: std::time::Duration) -> u32 {
+        if from == 0 {
+            return asked;
+        }
+        if waiting > 0 {
+            self.empty = None;
+            self.on |= waiting > from;
+        } else if self.on && now.saturating_sub(*self.empty.get_or_insert(now)) >= LOADED_FOR {
+            self.on = false;
+        }
+        if self.on { 0 } else { asked }
+    }
+}
+
 /// The longest step of the world in one frame, from now on: `ms` milliseconds, 0 for the title's own 66.7.
 pub fn set_longest_step(ms: u32) {
     LONGEST_MS.store(if ms <= 66 { 0 } else { ms.min(MOST_STEP_MS) }, Ordering::Relaxed);
@@ -358,6 +385,25 @@ mod imports {
     static CUT: Mutex<Option<Cut>> = Mutex::new(None);
     /// Whether somebody waits for one more round of the sound.
     static WAITED_FOR: AtomicBool = AtomicBool::new(false);
+    /// `BAREMETAL_WORLD_STEP_WAITS`, and the state of what it asks for.
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+    static LOADING: Mutex<(Option<Instant>, Loading)> = Mutex::new((None, Loading { on: false, empty: None }));
+
+    /// The longest step of this frame.
+    fn longest() -> u32 {
+        let (asked, from) = (LONGEST_MS.load(Ordering::Relaxed), WAITS.load(Ordering::Relaxed));
+        if from == 0 {
+            return asked;
+        }
+        let mut held = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = held.0.get_or_insert_with(Instant::now).elapsed();
+        let was = held.1.on;
+        let longest = held.1.longest(asked, from, crate::modules::dstorage::waiting(), now);
+        if held.1.on != was {
+            tracing::info!(loading = held.1.on, longest_ms = longest, "title clock: the world's longest step (BAREMETAL_WORLD_STEP_WAITS)");
+        }
+        longest
+    }
     /// When the sound thread's last rest ended.
     static RESTED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -383,7 +429,7 @@ mod imports {
             let cut;
             // SAFETY: the frame's reading, in the image of the known build (checked before the import was ours).
             (now, cut) =
-                unsafe { frame_read(BASE.load(Ordering::Relaxed), now, LONGEST_MS.load(Ordering::Relaxed), &mut leasts) };
+                unsafe { frame_read(BASE.load(Ordering::Relaxed), now, longest(), &mut leasts) };
             CUTTING.store(if cut.is_some() { thread } else { 0 }, Ordering::Relaxed);
             *CUT.lock().unwrap_or_else(PoisonError::into_inner) = cut;
             drop(leasts);
@@ -457,7 +503,8 @@ mod imports {
                 0
             })
         };
-        use baremetal_core::switches::{SOUND_ROUND_MS, WORLD_STEP_MS};
+        use baremetal_core::switches::{SOUND_ROUND_MS, WORLD_STEP_MS, WORLD_STEP_WAITS};
+        WAITS.store(WORLD_STEP_WAITS.var().ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0), Ordering::Relaxed);
         set_longest_step(read("BAREMETAL_WORLD_STEP_MS", WORLD_STEP_MS.var().ok(), MOST_STEP_MS));
         set_sound_round(read("BAREMETAL_SOUND_ROUND_MS", SOUND_ROUND_MS.var().ok(), MOST_ROUND_MS));
         let base = image.base();
@@ -629,6 +676,18 @@ mod tests {
 
     fn near(got: f32, want: f32) -> bool {
         (got - want).abs() <= want.abs() * 1e-5
+    }
+
+    /// The step is the title's own from the first long queue on until no read has waited for a second.
+    #[test]
+    fn the_world_steps_as_the_titles_own_while_it_comes_in() {
+        let ms = std::time::Duration::from_millis;
+        let mut l = Loading::default();
+        let steps = [(0, 0), (90, 100), (400, 200), (30, 300), (0, 400), (5, 900), (0, 1000), (0, 1900), (0, 2000), (90, 2100)]
+            .map(|(waiting, at)| l.longest(100, 100, waiting, ms(at)));
+        assert_eq!(steps, [100, 100, 0, 0, 0, 0, 0, 0, 100, 100]);
+        let mut off = Loading::default();
+        assert_eq!(off.longest(100, 0, 4000, ms(0)), 100, "off: whatever waits");
     }
 
     #[test]

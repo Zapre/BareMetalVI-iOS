@@ -43,6 +43,10 @@ pub(crate) enum Class {
     Jobs,
     /// The DirectStorage workers.
     Storage,
+    /// The next two only with `load` too ([`load_of`]): a DirectStorage worker while reads wait, and the
+    /// title's streaming thread.
+    Loading,
+    Streaming,
 }
 
 impl Class {
@@ -55,6 +59,8 @@ impl Class {
             Class::Audio => "audio (user-initiated)",
             Class::Jobs => "jobs (default)",
             Class::Storage => "storage (default, low)",
+            Class::Loading => "loading (user-initiated, low)",
+            Class::Streaming => "streaming (default)",
         }
     }
 }
@@ -127,6 +133,56 @@ fn path() -> bool {
     *PATH
 }
 
+/// Whether `load` is among the words too: the threads that bring the world in run by need. The phone's second start
+/// of 2026-12-23 took 130 s to empty its queue of reads: with `path` the workers stand under the title's job
+/// workers and the thread that asks for the reads under those, all behind one performance core.
+pub(crate) fn load_of(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| path_of(raw) && baremetal_core::switches::has_word(v, "load"))
+}
+
+/// [`load_of`] of the switch as the process starts.
+fn load() -> bool {
+    static LOAD: LazyLock<bool> =
+        LazyLock::new(|| load_of(baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref()));
+    *LOAD
+}
+
+/// Reads that wait before a storage worker is raised: fewer are done before it matters.
+const LOADING_FROM: usize = 8;
+
+/// Whether a storage worker is raised, `waiting` reads being behind the one it takes: from [`LOADING_FROM`] on until
+/// none is left, so that it does not go up and down with every read.
+fn raised_for(raised: bool, waiting: usize) -> bool {
+    waiting >= if raised { 1 } else { LOADING_FROM }
+}
+
+/// The class of the calling storage worker, by need.
+#[derive(Default)]
+pub(crate) struct ByNeed {
+    raised: bool,
+}
+
+impl ByNeed {
+    /// Before a read, or a rest, with `waiting` reads behind it.
+    pub(crate) fn before(&mut self, waiting: usize) {
+        if !(on() && load()) {
+            return;
+        }
+        let raised = raised_for(self.raised, waiting);
+        if raised != std::mem::replace(&mut self.raised, raised) {
+            apply(if raised { Class::Loading } else { Class::Storage });
+        }
+    }
+}
+
+/// [`on_path`], and with `load` the streaming thread level with the title's other threads.
+pub(crate) fn on_path_with(function: Option<usize>, priority: i32, load: bool) -> Option<Class> {
+    if load && function == Some(STREAMING) {
+        return Some(Class::Streaming);
+    }
+    on_path(function, priority)
+}
+
 /// With `path`: the class of a title thread by its role on the frame's critical path. The title's priority
 /// decides only for the functions not known here, and then under the submit thread.
 pub(crate) fn on_path(function: Option<usize>, priority: i32) -> Option<Class> {
@@ -172,7 +228,9 @@ fn level(class: Class, io: bool) -> (Qos, i32) {
         Class::Frame => (Qos::Interactive, 0),
         Class::Path => (Qos::Interactive, -2),
         Class::Work | Class::Audio => (Qos::Initiated, 0),
-        Class::Jobs => (Qos::Default, 0),
+        // Right under the mixer: its deadline is the only one here.
+        Class::Loading => (Qos::Initiated, -5),
+        Class::Jobs | Class::Streaming => (Qos::Default, 0),
         // Not utility: its disk I/O is throttled, and these threads read.
         Class::Storage => (Qos::Default, -5),
         // The default class's disk I/O is not throttled, and the workers of that class still go first.
@@ -298,7 +356,7 @@ pub(crate) fn title_thread_started(start: usize, param: usize, priority: i32) {
     }
     let function = title_function(start, param);
     FUNCTION.set(function);
-    let class = if path() { on_path(function, priority) } else { of_title_thread(function, priority) };
+    let class = if path() { on_path_with(function, priority, load()) } else { of_title_thread(function, priority) };
     if let Some(class) = class {
         apply(class);
     }
@@ -320,7 +378,7 @@ pub(crate) fn title_priority_set(priority: i32) {
     if !for_title() {
         return;
     }
-    let class = if path() { on_path(FUNCTION.get(), priority) } else { of_priority(priority) };
+    let class = if path() { on_path_with(FUNCTION.get(), priority, load()) } else { of_priority(priority) };
     if let Some(class) = class {
         apply(class);
     }
@@ -467,6 +525,25 @@ mod tests {
         // A thread of another build has no known function: its priority decides, under the submit thread.
         assert_eq!(on_path(None, 15), Some(Path));
         assert_eq!(on_path(None, 0), None);
+    }
+
+    /// `load` asks for both words, and raises the workers over the title's jobs only while reads wait.
+    #[test]
+    fn storage_goes_up_while_reads_wait_and_down_when_none_does() {
+        assert!(load_of(Some("io,path,load")) && !load_of(Some("io,load")) && !load_of(Some("io,path")) && !load_of(None));
+        let mut raised = false;
+        let steps = [0, 7, 8, 40, 3, 1, 0, 1, 7].map(|waiting| {
+            raised = raised_for(raised, waiting);
+            raised
+        });
+        assert_eq!(steps, [false, false, true, true, true, true, false, false, false]);
+        for io in [false, true] {
+            assert!(base(Class::Audio, io) > base(Class::Loading, io) && base(Class::Loading, io) > base(Class::Jobs, io));
+        }
+        assert_eq!(base(Class::Streaming, true), 31);
+        assert_eq!(on_path_with(Some(STREAMING), -1, true), Some(Class::Streaming));
+        assert_eq!(on_path_with(Some(STREAMING), -1, false), Some(Class::Bookkeeping), "off: as before");
+        assert_eq!(on_path_with(Some(JOBS), 2, true), Some(Class::Jobs));
     }
 
     #[test]
