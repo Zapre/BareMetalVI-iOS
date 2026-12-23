@@ -461,6 +461,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// The walk that named what every segment held and the submission being made read, with the
     /// segments queued until then ([`Self::lend_names`]).
     pub(super) names_walked: Option<(u64, u64)>,
+    /// `BAREMETAL_NAMES_LEND`: [`Self::lend_names`] does.
+    pub(super) names_lend: bool,
     /// This pump's work was all walked for names, and those are kept (`Budget::named`).
     names_lent: bool,
     /// Textures heap entries show that the budget made again as their mip tails (`shrink.rs`).
@@ -675,6 +677,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             named_firsts: 0,
             trimmed_named: 0,
             names_walked: None,
+            names_lend: baremetal_core::switches::NAMES_LEND.on(),
             names_lent: false,
             shrunk: Default::default(),
             incoming: super::textures::incoming::Incoming::from_env(),
@@ -898,7 +901,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn lend_names(&mut self) {
         let walked = self.names_walked.take();
         self.names_lent = walked.is_some_and(|(walk, segments)| {
-            self.host.last_walk() == Some(walk) && self.stats.segments == segments
+            self.names_lend && self.host.last_walk() == Some(walk) && self.stats.segments == segments
         });
     }
 

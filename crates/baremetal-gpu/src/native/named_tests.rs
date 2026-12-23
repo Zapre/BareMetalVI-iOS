@@ -155,6 +155,17 @@ fn a_walk_in_place_names_what_every_record_does() {
 /// What gets one besides was named then.
 #[test]
 fn a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
+    pieces_give_their_epochs(true);
+}
+
+/// `BAREMETAL_NAMES_LEND=0`: a piece's own tables are walked as it runs, and no other texture gets
+/// its epoch.
+#[test]
+fn without_names_lent_a_piece_gives_its_epoch_to_no_other_texture() {
+    pieces_give_their_epochs(false);
+}
+
+fn pieces_give_their_epochs(lend: bool) {
     const N: usize = 3000;
     const GATE: usize = 0x3_0000_0000;
     let _in_place = InPlace::on();
@@ -169,6 +180,7 @@ fn a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
     let open = |on: bool| unsafe { (base as *mut u32).write_volatile(u32::from(on)) };
     let mut t = Title::new(Recording::default(), pools);
     t.cold_heap_evict = true;
+    t.names_lend = lend;
     t.set_texture_budget(1);
     t.host.backend.complete_on_submit.set(true);
     let layout = Layout::new(&Desc {
@@ -266,7 +278,12 @@ fn a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
         t.lend_names();
         t.submit_synced(queue, lists);
         let all = queued.next;
-        let new = queued.ran(&t, all, &records, before, Some(&known)).into_iter().filter(|k| !named.contains(k)).count();
+        let ran = queued.ran(&t, all, &records, before, Some(&known));
+        if !lend {
+            let mut stamped = t.textures.iter().filter(|(_, x)| x.last_named_epoch > before);
+            assert!(stamped.all(|(k, _)| ran.contains(k)), "only what the work that ran names is stamped");
+        }
+        let new = ran.into_iter().filter(|k| !named.contains(k)).count();
         t.let_named_go(named);
         if t.gpu_epoch != before {
             let same = walk.is_some() && t.host.last_walk() == walk;
@@ -275,7 +292,8 @@ fn a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
             late += if same { new } else { 0 };
         }
     }
-    assert!(lent > 200 && alone > 50 && late > 200, "{lent} {alone} {late}");
+    let as_meant = if lend { lent > 200 && alone > 50 && late > 200 } else { lent == 0 && alone > 250 };
+    assert!(as_meant, "{lent} {alone} {late}");
 }
 
 /// Lists made and not run yet, by number (the first vertex of their draws): the queue of each, and
