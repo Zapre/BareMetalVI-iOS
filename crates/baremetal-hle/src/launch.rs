@@ -740,6 +740,9 @@ fn prepare(start: Start) -> Result<Running> {
             resolution::Requested::from_switches(),
         );
     }
+    // A render scale under the one in the lift (`BAREMETAL_RENDER_SCALE_LOW`).
+    // SAFETY: mapped, relocated and attached; nothing of the title has run.
+    unsafe { crate::modules::render_scale::start(image.base(), image.info().size_of_image as usize) };
     if let Some(tls) = image.tls() {
         teb::register_tls(tls);
     }

@@ -139,6 +139,8 @@ super::switches! {
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
+    RENDER_SCALE_LOW: Float = "unset", Loader, Experimental, Value,
+        "Render scale 0.2 to 1.0 without another lift, in place of the lift's RENDER_SCALE; the picture gets softer; 0 = off";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs every call of every import bound to a host function, with its DLL and name";
     UPSCALER: Enum = "unset", Loader, Stable, Value,
@@ -816,6 +818,8 @@ super::switches! {
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
+    TEXTURE_COMPRESS: Enum = "off", Metal, Experimental, Value,
+        "1: depth textures drop usages that stop lossless compression; 2: typed colour targets too, other views refused";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,

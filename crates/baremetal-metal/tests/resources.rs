@@ -850,6 +850,7 @@ fn texture_blit_ops_copy_between_textures_and_buffers() {
         mips: 1,
         render_target: false,
         unordered_access: false,
+        recast: true,
     };
     let tex_a = m.create_texture(&desc).unwrap();
     let mut srgb_desc = desc;

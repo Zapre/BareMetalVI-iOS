@@ -176,6 +176,9 @@ pub struct TextureDesc {
     pub render_target: bool,
     /// `ALLOW_UNORDERED_ACCESS`.
     pub unordered_access: bool,
+    /// The title may view it in another format of the same texel size: it was made in a typeless
+    /// one, or nobody said it was not.
+    pub recast: bool,
 }
 
 impl TextureDesc {
@@ -189,6 +192,7 @@ impl TextureDesc {
             mips: 1,
             render_target: false,
             unordered_access: false,
+            recast: true,
         }
     }
 }

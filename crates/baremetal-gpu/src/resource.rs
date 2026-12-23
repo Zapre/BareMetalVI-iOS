@@ -296,6 +296,12 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether a texture made in `format` may be viewed in the other formats of its [`family`]: only
+/// one made in the typeless format may, by D3D12's rules.
+pub(crate) fn typeless(format: u32) -> bool {
+    family(format) == format && family(format + 1) == format
+}
+
 /// Mip levels, the full chain for 0.
 fn mip_count(desc: &ResourceDesc) -> u32 {
     let depth = if desc.dimension == TEXTURE_3D {
@@ -2029,6 +2035,18 @@ mod tests {
     }
 
     use crate::object::slot;
+
+    #[test]
+    fn typeless_formats_are_the_first_of_their_family() {
+        // R32G32B32A32, R16G16B16A16, R10G10B10A2, R8G8B8A8, R32, R16, R8, BC1, BC7, B8G8R8A8.
+        for f in [1, 9, 23, 27, 39, 53, 60, 70, 97, 90] {
+            assert!(typeless(f), "{f}");
+        }
+        // Typed ones, and those without a typeless format: R11G11B10, A8, R9G9B9E5, B5G5R5A1.
+        for f in [2, 10, 24, 28, 29, 41, 42, 56, 61, 62, 71, 87, 91, 98, 26, 65, 67, 86] {
+            assert!(!typeless(f), "{f}");
+        }
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
