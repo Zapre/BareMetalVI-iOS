@@ -247,6 +247,17 @@ static Flow flow_of(texture2d<float, access::read> motion, Depth depth, texture2
             moving = float2(moving.x + unlike(colour, colour_at(was, there)), moving.y + 1.0);
         }
     }
+    if (black) {
+        // A film's bars are black from one side to the other; clothes and cars are not.
+        bool across = true, down = true;
+        for (int k = 0; k < 8; k++) {
+            float part = (float(k) + 0.5) / 8.0;
+            float4 none = float4(0.0, 0.0, 0.0, 0.0);
+            across = across && unlike(colour_at(now, float2(part, p.y)), none) < BLACK;
+            down = down && unlike(colour_at(now, float2(p.x, part)), none) < BLACK;
+        }
+        black = across || down;
+    }
     float stands = standing.x / standing.y;
     float goes = moving.y > 0.0 ? moving.x / moving.y : UNSEEN * UNLIKE;
     if (black || stands + BETTER < goes) {
@@ -497,6 +508,14 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
         shown.write(float4(one.x, one.y, one.z, 1.0), cell);
         return;
     }
+    // What is black in both pictures is black between them, whatever lands there: a film's bars.
+    float4 here = colour_at(now, q), there = two ? colour_at(was, q) : here;
+    float4 plain = two ? mix_of(there, here, m.part) : here;
+    float4 none = float4(0.0, 0.0, 0.0, 0.0);
+    if (max(unlike(here, none), unlike(there, none)) < BLACK) {
+        shown.write(float4(plain.x, plain.y, plain.z, 1.0), cell);
+        return;
+    }
     float4 between = ways.sample(mixed, q), own = ways.sample(single, q);
     float2 to = way_at(float2(between.x, between.y), float2(own.x, own.y), m.cells);
     float2 back = way_at(float2(between.z, between.w), float2(own.z, own.w), m.cells);
@@ -517,14 +536,7 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
     } else {
         trust = 0.0;
     }
-    // Where the movement is beyond doubt the pictures are not looked at a second time.
-    if (trust < 1.0) {
-        float4 plain = colour_at(now, q);
-        if (two) {
-            plain = mix_of(colour_at(was, q), plain, m.part);
-        }
-        made = mix_of(plain, made, trust);
-    }
+    made = mix_of(plain, made, trust);
     shown.write(float4(made.x, made.y, made.z, 1.0), cell);
 }
 
