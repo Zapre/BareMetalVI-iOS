@@ -437,7 +437,7 @@ super::switches! {
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 takes the title lock at each device descriptor creation and copy instead of deferring it";
     NAMES_LEND: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 walks a piece's tables again for texture names, not only what changed since the walk before (expires 2027-01-06)";
+        "0 asks for every texture a piece of work names again as it runs, without what is remembered (expires 2027-01-06)";
     NAMES_ONCE_A_FRAME: Enum = "1", Gpu, Experimental, Value,
         "1: scan texture names once a frame, reuse them after; verify: also full scan (#912, expires 2026-12-17)";
     NAMES_SKIP_PROTECTED: Bool = "on", Gpu, KillSwitch, UnlessZero,

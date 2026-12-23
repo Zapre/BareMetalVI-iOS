@@ -2581,11 +2581,13 @@ fn covered_clear_keeps_copies_named_by_submissions_in_flight() {
     assert_eq!(heap.heap.borrow()[&0], (0, 0));
 }
 
-#[cfg(target_vendor = "apple")]
 #[test]
 fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
+    use super::super::textures::bake::{FastMode, SCAN_FAST_HERE};
     use super::super::textures::names::Mode;
 
+    // `BAREMETAL_BAKE_SCAN_FAST=1` hands no names out again: they are all protected instead.
+    SCAN_FAST_HERE.set(Some(FastMode::Off));
     let mut f = CoveredCopies::new();
     let old = f.place(0, 32);
     let heap = f.show(old);
@@ -2605,9 +2607,9 @@ fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
     let next = t.names_for_frame(2, Mode::On, |_| Default::default());
     assert!(next.is_empty(), "new frame replaced the cached set");
     t.finish_submission_names(next);
+    SCAN_FAST_HERE.set(None);
 }
 
-#[cfg(target_vendor = "apple")]
 #[test]
 fn frame_names_rescan_after_a_give_up_even_if_the_texture_is_back() {
     use super::super::textures::names::Mode;
@@ -2627,7 +2629,6 @@ fn frame_names_rescan_after_a_give_up_even_if_the_texture_is_back() {
     t.finish_submission_names(second);
 }
 
-#[cfg(target_vendor = "apple")]
 #[test]
 fn cached_frame_names_defer_reclamation_of_newly_named_textures() {
     use super::super::textures::names::Mode;
