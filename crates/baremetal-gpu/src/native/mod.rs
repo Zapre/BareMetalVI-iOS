@@ -61,6 +61,7 @@ pub(crate) mod descriptor_trace;
 mod gpu_write_span;
 mod held_trace;
 mod stale_views;
+pub(crate) mod table_ahead;
 pub(crate) mod compute_warm;
 #[cfg(any(test, target_vendor = "apple"))]
 pub mod boot_warm;

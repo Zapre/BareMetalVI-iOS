@@ -264,6 +264,16 @@ impl Table {
         unsafe { &*self.views[chunk].load(SeqCst).add(at) }
     }
 
+    /// Asks for the memory of entry `i`, which may be any number (`native::table_ahead`).
+    pub(super) fn touch(&self, i: usize) {
+        use crate::native::table_ahead::{touch, touch_all};
+        if i < self.len.load(Relaxed) as usize {
+            let (chunk, at) = place(i);
+            touch(self.words[chunk].load(Relaxed).wrapping_add(at));
+            touch_all(self.views[chunk].load(Relaxed).wrapping_add(at), size_of::<View>());
+        }
+    }
+
     /// Entry `i`'s view.
     ///
     /// # Safety

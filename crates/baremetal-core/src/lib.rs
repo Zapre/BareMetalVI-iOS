@@ -21,6 +21,7 @@ pub mod logging;
 pub mod policy;
 pub mod pool_runs;
 pub mod progress;
+pub mod recent;
 pub mod sandbox;
 pub mod spans;
 pub mod stripe;

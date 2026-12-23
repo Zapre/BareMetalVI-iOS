@@ -41,7 +41,7 @@ pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 type HeapRef = (Res, Option<TextureObject>);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
-const BUFFER_VIEWS: usize = 8192;
+pub(crate) const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 64;
 const RETIRED_OBJECTS: usize = 512;
 /// The retired objects past which a bind commits a heap's set itself (`crate::dense::on_retired`):
@@ -2485,7 +2485,7 @@ impl ResourceBackend for Metal {
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
-            tex.clone()
+            tex
         } else {
             let _texbuf = Timer::new(Metric::Texbuf);
             let td = MTLTextureDescriptor::new();
@@ -2509,9 +2509,6 @@ impl ResourceBackend for Metal {
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
-            if views.len() >= BUFFER_VIEWS {
-                views.clear();
-            }
             views.insert(key, tex.clone());
             tex
         };
