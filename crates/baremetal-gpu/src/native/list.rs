@@ -508,16 +508,13 @@ impl TitleViews {
         if !self.rebuild { self.place_moved(); }
         self.moved.clear();
         if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
-            // The lists' memory stays: most views stand in the MiB they stood in.
-            self.small.values_mut().for_each(Vec::clear);
+            self.small.clear();
             self.large.clear();
             self.large_ranges.clear();
             self.flat_large = false;
             (self.held, self.rebuild) = (0, false);
-            let entries = std::mem::replace(&mut self.entries, Entries::new(0, false));
-            entries.iter().for_each(|(i, &v)| self.place(i, v));
-            self.entries = entries;
-            self.small.retain(|_, list| !list.is_empty());
+            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
+            all.into_iter().for_each(|(i, v)| self.place(i, v));
         }
         let entries = &self.entries;
         let before = self.large.len();
