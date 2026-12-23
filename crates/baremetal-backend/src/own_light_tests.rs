@@ -1,0 +1,260 @@
+use super::*;
+
+const A: u64 = 0x0011_2233_4455_6677;
+const B: u64 = 0x8899_aabb_ccdd_eeff;
+
+/// A plan with one kernel and one draw that uses every kind of line.
+const FULL: &str = "
+# numbers first
+source light.metal
+image half rgba16float 640x360
+leave 0011223344556677 0123456789abcdef
+leave 8899aabbccddeeff into Rg11b10Float 1280x720
+pass shade
+  kernel shade_main
+  group 16 8 1
+  grid written/2
+  before 8899aabbccddeeff 2
+  texture 0 read 0011223344556677 r3.12
+  texture 1 read 8899aabbccddeeff depth
+  texture 2 write image half
+  buffer 1 0011223344556677 r4.2
+  buffer 2 0011223344556677 r5+0x20 256
+  number 2 0.5 -1
+  integer 4 7 0x10
+  words 8 16 0011223344556677 r1+0x40
+  frame 24
+pass put
+  draw put_main
+  after 8899aabbccddeeff
+  blend add
+  texture 0 read image half
+  target 0 8899aabbccddeeff o0
+  target 1 8899aabbccddeeff o1 any
+";
+
+#[test]
+fn a_plan_file_says_what_goes_and_what_comes() {
+    let plan = Plan::parse(FULL).unwrap();
+    assert!(plan.on);
+    assert_eq!(plan.source.as_deref(), Some("light.metal"));
+    let [shade, put] = &plan.passes[..] else { panic!("two passes") };
+    assert_eq!(shade.run, Run::Kernel { name: "shade_main".into(), group: [16, 8, 1], grid: Grid::Written(2) });
+    assert_eq!(shade.anchor, Anchor { program: B, side: Side::Before, nth: 2 });
+    assert_eq!(shade.inputs[0], Input { program: A, place: Place::Table { slot: 3, entry: 12 }, kind: InputKind::Read });
+    assert_eq!(shade.inputs[1].place, Place::Depth);
+    assert_eq!(shade.textures[2], TextureArg { index: 2, write: true, from: Origin::Image(0) });
+    assert_eq!(shade.inputs[shade.buffers[0].input].kind, InputKind::Buffer { offset: 0, bytes: 0 });
+    assert_eq!(shade.inputs[shade.buffers[1].input].kind, InputKind::Buffer { offset: 0x20, bytes: 256 });
+    assert_eq!(shade.words.len(), 25, "up to the frame's number");
+    assert_eq!(shade.words[2..6], [0.5f32.to_bits(), (-1f32).to_bits(), 7, 16]);
+    assert_eq!(shade.inputs[4].kind, InputKind::Words { at: 8, count: 16, offset: 0x40 });
+    assert_eq!(shade.inputs[4].place, Place::Root { slot: 1 });
+    assert_eq!(shade.frame_at, Some(24));
+    assert_eq!(put.run, Run::Draw { vertex: None, fragment: "put_main".into(), blend: Blend::Add });
+    assert_eq!(put.anchor, Anchor { program: B, side: Side::After, nth: 1 });
+    assert_eq!(put.targets.iter().map(|t| t.load).collect::<Vec<_>>(), [Load::Load, Load::Any]);
+
+    assert_eq!(plan.programs.len(), 3);
+    let a = &plan.programs[plan.find(A).unwrap()];
+    assert_eq!((a.reads.len(), a.before.len(), a.after.len()), (4, 0, 0));
+    assert!(a.leaves(|_| None), "a dispatch, always");
+    let b = &plan.programs[plan.find(B).unwrap()];
+    assert_eq!((&b.before[..], &b.after[..]), (&[0][..], &[1][..]));
+    let into = |format, size| b.leaves(|depth| (!depth).then_some((format, Some(size))));
+    assert!(into(Format::Rg11b10Float, [1280, 720]));
+    assert!(!into(Format::Rg11b10Float, [640, 360]) && !into(Format::Rgba8Unorm, [1280, 720]));
+    assert!(!b.leaves(|_| None), "no target");
+    assert_eq!(plan.find(A ^ 1), None);
+}
+
+#[test]
+fn a_line_that_cannot_be_used_refuses_the_file_and_says_where() {
+    let wrong = |text: &str| Plan::parse(text).unwrap_err();
+    assert_eq!(wrong("on 1\nleave 1234"), "line 2: \"1234\" is no program's hash (16 hexadecimal digits)");
+    assert!(wrong("leave 0011223344556677 into nothing").contains("no format"));
+    assert!(wrong("nonsense").starts_with("line 1:"));
+    assert!(wrong("on 1 2").contains("too much"));
+    assert!(wrong("source ../x").contains("beside"));
+    let pass = |lines: &str| wrong(&format!("source s\npass p\n{lines}"));
+    let good = "kernel k\nbefore 0011223344556677\ntexture 0 write 0011223344556677 r0.0\n";
+    assert!(Plan::parse(&format!("source s\npass p\n{good}")).is_ok());
+    assert!(wrong(&format!("pass p\n{good}")).contains("source"));
+    assert_eq!(pass("kernel k\ntexture 0 write 0011223344556677 r0.0"), "line 2: pass p: no place in the frame (before or after)");
+    assert!(pass("kernel k\nbefore 0011223344556677").contains("writes no texture"));
+    assert!(pass("draw f\nbefore 0011223344556677").contains("without a target"));
+    for (line, says) in [
+        ("texture 0 read 0011223344556677 o1", "twice"),
+        ("texture 31 read 0011223344556677 o1", "index"),
+        ("texture 1 read 0011223344556677 r1", "root slot"),
+        ("texture 1 read image none", "no image"),
+        ("texture 1 read 0011223344556677 x1", "no place"),
+        ("number 1024 1", "0 to 1023"),
+        ("number 1 one", "is no number"),
+        ("number 1", "0 to 1023"),
+        ("words 0 4 0011223344556677 r1+2", "multiple of 4"),
+        ("words 0 4 0011223344556677 o1", "constants"),
+        ("buffer 0 0011223344556677 r1.1", "constants'"),
+        ("buffer 1 0011223344556677 r1", "needs its bytes"),
+        ("group 64 64 1", "at most"),
+        ("grid written/0", "written/"),
+        ("target 0 0011223344556677 o0", "for draw"),
+        ("after 0011223344556677", "already"),
+        ("blend sideways", "none, add"),
+    ] {
+        let said = pass(&format!("{good}{line}"));
+        assert!(said.contains(says), "{line}: {said}");
+    }
+}
+
+fn control(text: &str) -> Control {
+    let control = Control::new();
+    control.offer(Some(Plan::parse(text).unwrap()));
+    control
+}
+
+const TWO: &str = "source s\npass a\nkernel k\nbefore 0011223344556677\ntexture 0 write 0011223344556677 r0.0\nnumber 0 1
+pass b\nkernel k\nbefore 0011223344556677\ntexture 0 write 0011223344556677 r0.0\nleave 8899aabbccddeeff";
+
+/// The title keeps its work until every pass of ours was found good, and has it back when they stay
+/// away or one fails.
+#[test]
+fn the_titles_work_goes_only_while_ours_runs() {
+    let c = control(TWO);
+    assert!(c.plan().is_none(), "before the first frame");
+    assert!(c.presented(1).unwrap().contains("1 programs left out, 2 passes"));
+    assert_eq!(c.plan().unwrap().1, Phase::Watch);
+    c.good(0);
+    assert_eq!((c.presented(2), c.phase()), (None, Phase::Watch), "one of two");
+    c.good(1);
+    assert!(c.presented(3).unwrap().contains("in use"));
+    assert_eq!(c.phase(), Phase::Run);
+    for frame in 4..20 {
+        c.good(0);
+        c.good(1);
+        assert_eq!((c.presented(frame), c.phase()), (None, Phase::Run));
+    }
+    for frame in 20..23 {
+        c.presented(frame);
+        assert_eq!(c.phase(), Phase::Run, "a frame without them is no reason yet");
+    }
+    c.presented(23);
+    assert_eq!(c.phase(), Phase::Watch, "a menu: the title draws all of its own");
+    c.good(0);
+    c.good(1);
+    assert_eq!(c.presented(24), None, "said once");
+    assert_eq!(c.phase(), Phase::Run);
+    c.failed("no texture".into());
+    assert!(c.presented(25).unwrap().contains("16 frames: no texture"));
+    assert!(c.plan().is_none());
+    for frame in 26..41 {
+        assert_eq!(c.presented(frame), None);
+        assert_eq!(c.phase(), Phase::Idle);
+    }
+    c.presented(41);
+    assert_eq!(c.phase(), Phase::Watch, "tried again");
+}
+
+#[test]
+fn a_pass_that_keeps_failing_is_given_up_until_the_file_changes() {
+    let c = control(TWO);
+    c.presented(0);
+    let (mut frame, mut last) = (0, None);
+    while last.as_ref().is_none_or(|s: &String| !s.contains("until the file changes")) {
+        frame += 1;
+        assert!(frame < 100_000, "never given up");
+        match c.phase() {
+            Phase::Watch => (0..2).for_each(|p| c.good(p)),
+            Phase::Run => c.failed("again".into()),
+            Phase::Idle => {}
+        }
+        last = c.presented(frame).or(last);
+    }
+    for frame in 0..5000 {
+        assert_eq!(c.presented(frame), None);
+    }
+    assert!(c.plan().is_none());
+    c.offer(Some(Plan::parse(TWO).unwrap()));
+    c.presented(0);
+    assert_eq!(c.phase(), Phase::Watch);
+}
+
+#[test]
+fn numbers_change_without_a_frame_of_the_titles() {
+    let c = control(TWO);
+    let run = |c: &Control| {
+        c.presented(0);
+        (0..2).for_each(|p| c.good(p));
+        c.presented(1);
+        assert_eq!(c.phase(), Phase::Run);
+    };
+    run(&c);
+    c.offer(Some(Plan::parse(&TWO.replace("number 0 1", "number 0 2")).unwrap()));
+    c.presented(2);
+    let (plan, phase) = c.plan().unwrap();
+    assert_eq!((phase, plan.passes[0].words[0]), (Phase::Run, 2f32.to_bits()));
+    c.offer(Some(Plan::parse(&TWO.replace("r0.0", "r0.1")).unwrap()));
+    c.presented(3);
+    assert_eq!(c.phase(), Phase::Watch, "another input: looked for first");
+    run(&c);
+    c.offer(Some(Plan { text: "other".into(), ..Plan::parse(TWO).unwrap() }));
+    c.presented(4);
+    assert_eq!(c.phase(), Phase::Watch, "another source: compiled first");
+    c.offer(Some(Plan::parse(&format!("on 0\n{TWO}")).unwrap()));
+    assert!(c.presented(5).unwrap().contains("off"));
+    assert!(c.plan().is_none());
+    c.offer(None);
+    assert!(c.presented(6).unwrap().contains("no plan"));
+    // Nothing to wait for: work only left out.
+    c.offer(Some(Plan::parse("leave 0011223344556677").unwrap()));
+    c.presented(7);
+    assert_eq!(c.phase(), Phase::Run);
+    (8..50).for_each(|f| assert_eq!(c.presented(f), None));
+    assert_eq!(c.phase(), Phase::Run);
+}
+
+#[test]
+fn what_is_missing_is_said_once() {
+    let c = control(TWO);
+    c.presented(0);
+    let mut said = Vec::new();
+    for frame in 1..1000 {
+        c.good(0);
+        c.missing("r0.0 shows no texture".into());
+        said.extend(c.presented(frame));
+    }
+    assert_eq!(said, ["not in use, the title does its own work: pass b: r0.0 shows no texture"]);
+}
+
+#[test]
+fn files_are_read_when_they_changed_and_stand_still() {
+    let folder = std::env::temp_dir().join(format!("own-light-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).unwrap();
+    let mut files = Files::new(folder.clone());
+    assert!(files.look().is_none(), "no plan yet");
+    write("light.metal", "one");
+    write(PLAN_FILE, "source light.metal\nleave 0011223344556677");
+    assert!(files.look().is_none(), "just written");
+    let read = files.look().unwrap().unwrap().unwrap();
+    assert_eq!((&*read.text, read.programs.len()), ("one", 1));
+    assert!(files.look().is_none(), "nothing new");
+    write("light.metal", "another");
+    assert!(files.look().is_none(), "it may still be written");
+    assert_eq!(&*files.look().unwrap().unwrap().unwrap().text, "another");
+    write(PLAN_FILE, "nonsense");
+    assert!(files.look().is_none());
+    assert!(files.look().unwrap().unwrap().is_err());
+    assert!(files.look().is_none(), "said once");
+    write(PLAN_FILE, "source missing.metal");
+    files.look();
+    assert!(files.look().unwrap().unwrap().unwrap_err().contains("missing.metal"));
+    std::fs::remove_file(folder.join(PLAN_FILE)).unwrap();
+    files.look();
+    assert!(files.look().unwrap().is_none(), "taken away");
+    assert!(files.look().is_none());
+    // At launch both stand there: read at the first look.
+    write(PLAN_FILE, "leave 0011223344556677");
+    assert!(Files::new(folder.clone()).look().unwrap().unwrap().is_ok());
+    std::fs::remove_dir_all(&folder).unwrap();
+}

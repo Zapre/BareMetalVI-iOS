@@ -9,6 +9,7 @@ pub mod clear_fold;
 mod clear_fold_tests;
 pub mod dxil;
 pub mod guest_descriptor;
+pub mod own_light;
 pub mod resources;
 #[cfg(test)]
 mod resources_tests;
