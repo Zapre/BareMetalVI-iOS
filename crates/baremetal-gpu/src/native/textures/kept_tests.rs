@@ -299,9 +299,9 @@ fn a_copy_whose_pair_is_exempt_is_neither_kept_nor_given_up() {
         }
         f.title.covered_history.exempt(new, old);
         if !sweeps {
-            // Not even until the looks at the kept ones come to it, which may be many syncs later.
-            f.title.give_up_covered();
-            assert!(!f.title.is_covered(old));
+            // The sweep is done with it and has not kept it: the looks at the kept ones would let it
+            // go again, but many syncs later where many are kept.
+            assert!(f.title.keep_covered(old, new) && !f.title.is_covered(old));
         }
         f.title.sync_dirty();
         assert!(!f.title.is_covered(old) && heap.shows_texture(old), "kept before: {sweeps}");
