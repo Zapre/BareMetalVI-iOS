@@ -577,7 +577,7 @@ super::switches! {
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SMOOTH: String = "off", Gpu, Experimental, Value,
-        "<pictures a second>[:<steps behind>], as 30:0.5: shows the title's pictures carried to now (expires 2027-01-06)";
+        "<pictures a second>[:<steps behind, 1 or less>], as 30: makes pictures between the title's own (expires 2027-01-06)";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Submissions, queue signals and waits, presents on a \"baremetal submit\" thread; fold: a Signal joins the work's buffer";
     SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,

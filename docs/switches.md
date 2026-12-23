@@ -321,7 +321,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |
 | `BAREMETAL_SKIP_GROUPS` | list | unset | value | experimental | &lt;name&gt;:[off,][&lt;run&gt;/&lt;of&gt;,]&lt;hash&gt;,...;&lt;name&gt;:...: shader groups left out, or run in &lt;run&gt; of &lt;of&gt; frames; off = later |
 | `BAREMETAL_SKIP_PIPELINES` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one |
-| `BAREMETAL_SMOOTH` | string | off | value | experimental | &lt;pictures a second&gt;[:&lt;steps behind&gt;], as 30:0.5: shows the title's pictures carried to now (expires 2027-01-06) |
+| `BAREMETAL_SMOOTH` | string | off | value | experimental | &lt;pictures a second&gt;[:&lt;steps behind, 1 or less&gt;], as 30: makes pictures between the title's own (expires 2027-01-06) |
 | `BAREMETAL_SUBMIT_THREAD` | bool | on | unless 0 | kill switch | Submissions, queue signals and waits, presents on a "baremetal submit" thread; fold: a Signal joins the work's buffer |
 | `BAREMETAL_SPAN_PRUNE` | bool | off | only 1 | experimental | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |
 | `BAREMETAL_SUBMIT_TIMING` | bool | off | set | diagnostic | Logs each submission's CPU time, split into prep and encode+commit |
