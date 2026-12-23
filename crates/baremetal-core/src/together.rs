@@ -295,9 +295,13 @@ mod tests {
         assert_eq!(room(&ring), 0, "a table with none in it");
     }
 
-    /// The phone's numbers: the bound, and the new views of a picture that nothing asks for again.
-    const PHONE: usize = 32_768;
+    /// The new views of a picture that nothing asks for again, as on the phone.
     const NEW: usize = 900;
+
+    /// The bound the phone has (`BAREMETAL_TEXBUF_KEPT`).
+    fn phone() -> usize {
+        crate::switches::TEXBUF_KEPT.default.parse().unwrap()
+    }
 
     /// Pictures that each ask for the same `set` values and for [`NEW`] ones of their own, with
     /// `quiet` pictures between two of them that ask only for their own: how many of the set are
@@ -329,19 +333,26 @@ mod tests {
     /// values costs nothing, one a little larger is made anew in every picture.
     #[test]
     fn a_set_a_little_over_the_bound_is_all_made_again_in_every_picture() {
-        assert_eq!(made_again(PHONE, PHONE - NEW, 0), [0; 5]);
-        assert_eq!(made_again(PHONE, PHONE - NEW + 1, 0), [PHONE - NEW + 1; 5]);
-        assert_eq!(made_again(PHONE, 36_227, 0), [36_227; 5], "the most one picture of the phone asked for again");
-        assert_eq!(made_again(2 * PHONE, 36_227, 0), [0; 5]);
+        assert_eq!(made_again(32_768, 32_768 - NEW, 0), [0; 5]);
+        assert_eq!(made_again(32_768, 32_768 - NEW + 1, 0), [32_768 - NEW + 1; 5]);
+    }
+
+    /// So the bound has to hold what one picture asks for, with room to spare. 36,227 is the most
+    /// of the phone's runs of 23 December; the pictures of the next build draw more.
+    #[test]
+    fn the_bound_holds_the_most_a_picture_of_the_phone_asked_for() {
+        const LARGEST: usize = 36_227;
+        assert_eq!(made_again(phone(), LARGEST, 0), [0; 5]);
+        assert_eq!(made_again(phone(), LARGEST * 3 / 2, 0), [0; 5]);
     }
 
     /// The rings' views, never asked for again, push out what is asked for again after some pictures.
     #[test]
     fn a_set_not_asked_for_during_some_pictures_is_made_again() {
-        assert_eq!(made_again(PHONE, 20_000, 13), [0; 5]);
-        assert_eq!(made_again(PHONE, 20_000, 14), [20_000; 5]);
-        assert_eq!(made_again(2 * PHONE, 20_000, 49), [0; 5]);
-        assert_eq!(made_again(2 * PHONE, 20_000, 50), [20_000; 5]);
+        assert_eq!(made_again(32_768, 20_000, 13), [0; 5]);
+        assert_eq!(made_again(32_768, 20_000, 14), [20_000; 5]);
+        assert_eq!(made_again(65_536, 20_000, 49), [0; 5]);
+        assert_eq!(made_again(65_536, 20_000, 50), [20_000; 5]);
     }
 
     /// What someone else holds too (a heap entry) does not go with its place: the bound says how
