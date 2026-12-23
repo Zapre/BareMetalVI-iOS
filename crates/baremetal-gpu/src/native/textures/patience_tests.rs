@@ -227,7 +227,7 @@ fn idle_takes_seconds_at_every_pace_of_three_logged_runs() {
     }
 }
 
-/// The title stands still for a minute: what work named last before that is not idle after it.
+/// The title stands still for a minute: what work named shortly before that is not idle after it.
 #[test]
 fn a_pause_makes_nothing_idle() {
     let mut p = patient();
@@ -238,18 +238,16 @@ fn a_pause_makes_nothing_idle() {
         p.submission(serial);
         serial
     };
-    let mut named = 0;
-    for i in 0..400 {
-        named = submit(&mut p, f64::from(i) * 0.02);
-    }
-    // Eight seconds of work, then a minute without any.
-    for i in 0..190 {
+    // Eight seconds of work, then a minute without any. It was named half a second before that.
+    let work: Vec<u64> = (0..400).map(|i| submit(&mut p, f64::from(i) * 0.02)).collect();
+    let named = work[375];
+    for i in 0..170 {
         let serial = submit(&mut p, 68.0 + f64::from(i) * 0.02);
         assert!(serial - named < p.idle(16, serial, false), "{i}: idle after the pause");
     }
-    // The pause counted as one second, and by as much it may take longer.
-    let last = (0..65).map(|i| submit(&mut p, 71.8 + f64::from(i) * 0.02)).last().unwrap();
-    assert!(last - named >= p.idle(16, last, false), "five seconds of work later it is");
+    // The pause counted as one second: three and a half more of work.
+    let last = (0..15).map(|i| submit(&mut p, 71.4 + f64::from(i) * 0.02)).last().unwrap();
+    assert!(last - named >= p.idle(16, last, false), "five seconds after it was named it is");
     assert!(p.seen.len() < 60, "the record stays short: {}", p.seen.len());
 }
 

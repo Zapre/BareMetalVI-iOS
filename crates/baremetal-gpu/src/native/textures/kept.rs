@@ -3,11 +3,11 @@
 //! The host takes a placed view for stale once another placement overlaps its memory, and clears
 //! the entries that show it ([`Title::give_up_covered`]). A shader that still reads one through an
 //! index the host does not see then reads nothing: a character's colour tables are about 8 KiB
-//! each, and cloth drawn without its table came out dark. Waiting for the entries instead
-//! (`BAREMETAL_COVERED_CLEAR=0`) kept hundreds of MiB of large copies as well, and runs ended with
-//! GPU errors. A small copy costs next to nothing, so with this switch only small ones wait: one
-//! is kept until no entry shows it, then given up like one the budget evicts, and made again when
-//! a record names it. Larger ones go as before.
+//! each, and cloth drawn without its table came out dark. Waiting for the entries of all of them
+//! instead (`BAREMETAL_COVERED_CLEAR=0`) kept about 3 GiB more copies on a Mac, and three runs with
+//! it had GPU hangs, whose cause is not known. With this switch only small ones wait: one is kept
+//! until no entry shows it, then given up like one the budget evicts, and made again when a record
+//! names it. Larger ones go as before.
 //!
 //! A kept copy is out of [`Title::covered`]: the sweep over the covered ones does not meet it
 //! again, and submissions are not walked for names on its account. A few kept ones are looked at
