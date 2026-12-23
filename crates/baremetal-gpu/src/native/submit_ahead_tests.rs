@@ -417,7 +417,7 @@ impl World {
     }
 }
 
-const GO_ON: AtomicBool = AtomicBool::new(false);
+static GO_ON: AtomicBool = AtomicBool::new(false);
 
 /// What is found ahead is what the submit thread finds when it gets there, or it is refused: whatever
 /// is mapped, unmapped, released, made and moved in between. Without the question whether it still
