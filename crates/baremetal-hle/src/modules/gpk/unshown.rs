@@ -1,7 +1,8 @@
 //! Streams of texture levels the host never shows, answered without reading them (`BAREMETAL_PACK_UNSHOWN`).
 //!
 //! With `BAREMETAL_TEXTURE_DROP_TOP_MIP=2,retained` the host textures lack the finest one or two levels of large
-//! textures, yet the title goes on asking for their streams: about a fifth of what it unpacks while the world loads. A
+//! textures, yet the title goes on asking for their streams: about a seventh of the bytes it unpacks
+//! while the world loads. A
 //! pack built for that setting answers them with next to nothing ([`super::levels_left_out`]). For the archives still in
 //! their old form this list does the same: `gpk-unshown.bin` in the pack folder, made on the PC by
 //! `tools/gpk-pack/unshown.py` from the packs that leave them out. A request for a stream of the list, with exactly its

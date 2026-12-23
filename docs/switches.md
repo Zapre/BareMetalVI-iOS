@@ -135,7 +135,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MUTE` | bool | off | number | stable | Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device |
 | `BAREMETAL_OFFLINE_GAPS` | enum | off | value | experimental | Offline, at data the packs lack: on = a movie ends or goes dark, other reads wait; length = dark to its end; wait |
 | `BAREMETAL_OFFLINE_GAPS_ASKER` | bool | off | number | experimental | Knows the movie library's reads from others, for clips outside movies.rpf without a first page (needs `BAREMETAL_OFFLINE_GAPS`) |
-| `BAREMETAL_PACK_PAGES` | int | 8 | value | experimental | Pages (4 KB) of a pack's entry table kept in memory, 8 to 1024; each miss is one more read of the flash |
+| `BAREMETAL_PACK_PAGES` | int | 8 | value | experimental | 4 KB pages of each pack's entry table kept in memory, 8 to 1024. 256: about 8 MB with old packs, 40 MB with new ones |
 | `BAREMETAL_PACK_UNSHOWN` | bool | off | only 1 | experimental | Streams in &lt;pack folder&gt;/gpk-unshown.bin (texture levels never shown) are not read; sets TEXTURE_DROP_TOP_MIP=2,retained |
 | `BAREMETAL_READ_CACHE` | string | unset | value | experimental | &lt;dir&gt;:&lt;prefix&gt;: keeps 64 KiB DirectStorage read blocks of files under &lt;prefix&gt; in &lt;dir&gt; across runs |
 | `BAREMETAL_REPORT_HDR` | bool | off | only 1 | experimental | Reports HDR to the title and presents 10-bit output as PQ/BT.2020 |

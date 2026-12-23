@@ -206,7 +206,7 @@ super::switches! {
     OFFLINE_GAPS_ASKER: Bool = "off", Hle, Experimental, Number,
         "Knows the movie library's reads from others, for clips outside movies.rpf without a first page", requires OFFLINE_GAPS;
     PACK_PAGES: Int = "8", Hle, Experimental, Value,
-        "Pages (4 KB) of a pack's entry table kept in memory, 8 to 1024; each miss is one more read of the flash";
+        "4 KB pages of each pack's entry table kept in memory, 8 to 1024. 256: about 8 MB with old packs, 40 MB with new ones";
     PACK_UNSHOWN: Bool = "off", Hle, Experimental, OnlyOne,
         "Streams in <pack folder>/gpk-unshown.bin (texture levels never shown) are not read; sets TEXTURE_DROP_TOP_MIP=2,retained";
     READ_CACHE: String = "unset", Hle, Experimental, Value,
