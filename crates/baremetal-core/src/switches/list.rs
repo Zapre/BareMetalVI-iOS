@@ -837,7 +837,7 @@ super::switches! {
     RENDER_WARM_ONCE: Bool = "off", Metal, Experimental, Number,
         "1: with RENDER_WARM_USED, recorded pipelines no run asked for are made once, for the archive, and let go of";
     RENDER_WARM_USED: Int = "0", Metal, Experimental, Value,
-        "RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8), and stops when room is short";
+        "RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8)";
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,
         "Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never";
     ORDER_ENCODERS: Bool = "off", Metal, Experimental, Number,

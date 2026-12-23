@@ -470,6 +470,7 @@ mod tests {
     use super::*;
     use crate::descriptor::View;
     use crate::native::host::mirror_tests::Recording;
+    use crate::native::host::PrepMode;
     use baremetal_backend::resources::HeapKind;
 
     const N: usize = 8;
@@ -480,6 +481,7 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn host_as(mode: Mode, quick: bool) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>, Rc<NativeHeap<Recording>>, Vec<u32>, Vec<u32>) {
         let mut h = NativeHost::new(Recording::default());
+        h.mirror_keep = PrepMode::Off;
         h.buffer_follow = mode;
         h.fast_buffers = quick;
         let (views, samplers) = (vec![0u32; 8 * N], vec![0u32; 8 * N]);
@@ -612,6 +614,7 @@ mod tests {
     fn mixed_generation_remirror_benchmark() {
         const COUNT: usize = 4096;
         let mut h = NativeHost::new(Recording::default());
+        h.mirror_keep = PrepMode::Off;
         h.buffer_follow = Mode::Ranges;
         let mut records = vec![0u32; 8 * COUNT];
         let heap = h.heap(HeapKind::Resource, records.as_mut_ptr() as u64, COUNT).unwrap();
@@ -884,6 +887,7 @@ mod tests {
 
     fn sampled(mode: Mode, n: usize, tracked: bool) -> (NativeHost<Recording>, Rc<NativeHeap<Recording>>, Vec<u32>, PoolInfo) {
         let mut h = NativeHost::new(Recording::default());
+        h.mirror_keep = PrepMode::Off;
         h.buffer_follow = mode;
         h.dense_entries = true;
         h.fast_buffers = true;

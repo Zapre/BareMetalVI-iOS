@@ -69,6 +69,14 @@ const CASCADES: usize = 0x84D_E7DA;
 /// In the phase: whether its part of the scene is to be found, and its viewport of this frame.
 const WANTED: usize = 0x752;
 const VIEWPORT: usize = 0x7A8;
+/// In the phase: 1 while it takes part in frames, what must be 0 for that too, and whether there was a sun when it
+/// last did. The step that gives the phases their draw lists (+0xc630b0) goes by the first two and has the third
+/// written (+0x7b509b). So a frame that draws no world, a loading screen or a menu over a still picture, leaves all
+/// three as they are, while bit 0 of [`FLAGS`] is decided apart from it and may change. A new phase has in the third
+/// what the memory held (69 was seen).
+const TAKES_PART: usize = 0x753;
+const LEFT_OUT: usize = 0x751;
+const HAD_SUN: usize = 0x4A05;
 /// In a viewport: right, up, back and place of the camera, four floats each, and what half its width and
 /// height are at a distance of one.
 const AXES: usize = 0xC0;
@@ -309,6 +317,32 @@ impl Sun {
         format!(
             "kept in {kept} frames, drawn in {turn} at their turn, {camera} as the camera moved, {sun} as the sun or its map changed; {none} without sun shadows"
         )
+    }
+}
+
+/// The shadow map of the title's last frame, by the address of its object (0: the frame drew none), and whether
+/// the title cleared it whole in that frame, as it does without a sun (+0xd29a00). It is the map the frame's block
+/// names, which only an update with a sun writes. With `take` the phase's note of it is taken back: a frame after
+/// this one that draws no world does not pass for one that cleared a map.
+///
+/// # Safety
+/// `base` is the mapped image of the known build and `phase` its phase, on the title's render thread between two
+/// frames.
+pub(super) unsafe fn last_map(base: usize, phase: usize, take: bool) -> (usize, bool) {
+    // SAFETY: bytes of the phase, and aligned words of the image.
+    unsafe {
+        let byte = |at: usize| ((phase + at) as *const u8).read();
+        let index = AtomicU32::from_ptr((base + INDEX) as *mut u32).load(Ordering::Acquire) as usize;
+        if byte(TAKES_PART) != 1 || byte(LEFT_OUT) != 0 || index > 1 {
+            return (0, false);
+        }
+        let map = (base + SUN + FIRST + (index ^ 1) * BLOCK + MAPS) as *const usize;
+        let cleared = byte(HAD_SUN) == 0;
+        if cleared && take {
+            // Nobody misses it: a frame that draws has it written before its cascades look at it (+0x111c5ce).
+            ((phase + HAD_SUN) as *mut u8).write(1);
+        }
+        (map.read(), cleared)
     }
 }
 
