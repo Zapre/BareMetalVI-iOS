@@ -61,9 +61,11 @@ Four things the compiler does without a message, found while making this:
   must name every function of a crate, or the crate must not get it. `host.crates` lists the crates it is meant for;
   `with_profile.rs` leaves the others alone.
 - A function whose counts are all zero is built as cold: small and slow.
-- A loop that seems to run fewer than 16 rounds gets no vectors. On the phone such a loop did several rounds at once, so
-  the samples show too few of them. Loops that have vector sums in a build without a profile and that only the samples
-  know are set to at least 32 rounds, which is what the compiler assumes on its own.
+- A loop that seems short gets no vectors. On the phone a loop with vectors did several rounds at once, so the samples
+  show too few of them: one filter of the audio decoder lost all of its vector code. Raising the rounds in the counts did
+  not bring it back. So a function that calculates with vectors in a build without a profile, and that the tests never
+  ran, gets no record on purpose. It is then built exactly as without a profile. Code inlined into it still brings its own
+  short loops along; a crate that consists mostly of such functions (`opus_pure`) is therefore left out of `host.crates`.
 
 A profile fits the commit it was made for. In a later commit the functions that changed have no record, which costs them
 the rules above; make a new one for a release.
