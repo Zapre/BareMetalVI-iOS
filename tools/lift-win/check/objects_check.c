@@ -7,11 +7,13 @@
  * bytes are, headers, whole and cut objects and objects without a file. A part of them has bytes that are not here,
  * and of a few the read fails though they seemed to be here. Objects are asked for, let go of and removed at random
  * for many rounds. A round is the title's own code: the walk of every shard (+0x258b150), the merge (+0x5441dc0),
- * the giving back (+0x9da750), and for every item that is read its last step (+0x2593560).
+ * the giving back (+0x9da750), and for every item that is read its last steps (+0x2593560). An object that the title
+ * decodes itself (as its +0x2a8a870 says) is read as it is stored, in pieces, and goes through the title's queue for
+ * that (+0x2a8ca50) and its worker (+0x19b4ec0).
  *
- * Models stand in for the choice of the next object to read, the reads, the drawing side and the allocators.
+ * Models stand in for the choice of the next object to read, the reads, the decoder, the drawing side and the allocators.
  *
- * Checked: no object is made of bytes that did not arrive, or before what it needs is there; an entry counts exactly
+ * Checked: no object is made of bytes that did not arrive, or decoded from them (the title stops there), or before what it needs is there; an entry counts exactly
  * the entries that need it, after every round; when nothing is asked for any more, no entry, item or count is left,
  * but for objects whose read failed; nothing is read again and again; an object that is complete is loaded; each
  * missing object is told once; the descriptors of streams are read as the title reads them (+0x550db40).
@@ -56,6 +58,8 @@ Loader *loader_new(u64 base, u32 hold);
 void loader_free(Loader *);
 u32 loader_watch(Loader *, const u64 *ours);
 u64 loader_call(Loader *, u32 method, u64 sp, const u64 *args);
+u32 loader_guard(Loader *, u64 ours);
+u64 loader_size(Loader *, u64 sp, const u64 *args);
 void loader_frame(Loader *);
 void loader_read(Loader *, u64 file, u64 offset, u32 len);
 void loader_read_failed(Loader *, u64 file, u64 offset, u32 len);
@@ -101,7 +105,9 @@ typedef struct {
   u8 absent, damaged;                 /* parts not here; parts whose read fails though they seem to be */
   u8 wanted, loaded, placed, arrived, in_table, told, late, reading;
   u32 reads, drops;
-  u32 rec[4]; u64 cuts[8];
+  u32 rec[6]; u64 cuts[8];
+  u32 codec, hashes, raw;             /* decoded by the title: a codec for all of it, or one of two records */
+  u64 flags[8];
 } Obj;
 static Obj ob[N];
 static u64 mgr, ctx, pool, module[KINDS], device, info, file_object, props;
@@ -109,10 +115,12 @@ static u64 mgr, ctx, pool, module[KINDS], device, info, file_object, props;
 #define FILE_ID 0x77770000ull
 #define METHOD(k) (R(0xB800000) + (k) * 16)
 #define OURS(k) (R(0xB900000) + (k) * 16)
+#define OUR_SIZE R(0xB980000)
 static u32 first_of(u32 kind) { return 0x1000 * (kind + 1); }
 static Obj *of(u32 id) { id &= 0xfffffff; u32 k = id / 0x1000 - 1; return k < KINDS && id % 0x1000 < PER ? &ob[k * PER + id % 0x1000] : 0; }
 static Obj *obj(u32 id) { Obj *o = of(id); if (!o) { printf("id %x\n", id); rt_trap("an id of no object"); } return o; }
-static u32 present, made_of_nothing, made_early, places, told_twice;
+static u32 present, made_of_nothing, made_early, places, told_twice, decoded, decoded_nothing, not_decoded;
+static u64 jobs;
 
 static void m_place(Cpu *c, Obj *o) {
   places++;
@@ -155,6 +163,22 @@ void f_4fd5f70(Cpu *c) {
   leave(c, e);
 }
 
+/* ---- the decoder of whole objects: its two forms (streams, and one piece) ---- */
+static void decode(Cpu *c) {
+  u64 d = c->r[2]; Obj *o = &ob[M16(d + 0x58)];
+  if (!o->raw) rt_trap("an object is decoded that the title does not decode");
+  /* (the title takes a header off the size in the first form alone, and there always) */
+  if (M64(d + 8) != o->size + (o->headed ? 0x10 : 0) - (o->form ? 0 : 0x10)) CHECK(0, "object %x is decoded from %llx bytes, it has %x", o->id, M64(d + 8), o->size);
+  decoded++;
+  /* the title's decoder fails here, and its worker stops the title */
+  if (o->arrived != (1u << o->nparts) - 1) { decoded_nothing++; if (hold) CHECK(0, "object %x is decoded from bytes that did not arrive", o->id); }
+  M64(d + 0x10) = M64(d + 8);
+  leave(c, 1);
+}
+STUB(1330cd0, decode(c))
+STUB(1331380, decode(c))
+STUB(5930, leave(c, 1))
+
 /* ---- the archive ---- */
 void f_4efca30(Cpu *c) { leave(c, (u32)c->r[2] >> 16 == 3 ? device : 0); }
 static u64 record(u64 hash, u32 handle) {
@@ -162,9 +186,11 @@ static u64 record(u64 hash, u32 handle) {
   u64 at = o->offset - (o->headed ? 0x10 : 0), size = o->size + (o->headed ? 0x10 : 0);
   if (at & 15 || size & 15) rt_trap("a place in the archive that is not aligned");
   if (hash == 0xe0c12d7a5d4884c5ull) return o->cut ? (u64)o->cuts : 0;
-  if (hash == 0xba180afb232d1b4bull && o->form == 0) { o->rec[2] = size >> 4; o->rec[3] = at >> 4; return (u64)o->rec; }
-  if (hash == 0x33f70dfaf2c50989ull && o->form == 1) { M64(o->rec) = at >> 4 | 0xabull << 40; M64(o->rec + 2) = size >> 4 | 0xcdull << 40; return (u64)o->rec; }
-  if (hash == 0x4eaa16dd829995bcull && o->form == 2) { o->rec[0] = size >> 4; o->rec[1] = at >> 4; return (u64)o->rec; }
+  if (hash == 0x286030a358a789fbull) { if (o->hashes == 3) o->flags[7] = 4; return o->hashes & 1 ? (u64)o->flags : 0; }
+  if (hash == 0xa096526ac706b66bull) return o->hashes & 2 ? (u64)o->flags : 0;
+  if (hash == 0xba180afb232d1b4bull && o->form == 0) { o->rec[2] = size >> 4; o->rec[3] = at >> 4; o->rec[4] = o->codec << 8; return (u64)o->rec; }
+  if (hash == 0x33f70dfaf2c50989ull && o->form == 1) { M64(o->rec) = at >> 4 | 0xabull << 40 | (u64)o->codec << 48; M64(o->rec + 2) = size >> 4 | 0xcdull << 40; return (u64)o->rec; }
+  if (hash == 0x4eaa16dd829995bcull && o->form == 2) { o->rec[0] = size >> 4; o->rec[1] = at >> 4; o->rec[3] = o->codec << 24; return (u64)o->rec; }
   return 0;
 }
 void f_38300(Cpu *c) { leave(c, record(c->r[2], (u32)c->r[8])); }
@@ -185,6 +211,12 @@ static void dispatch(Cpu *c, u64 at) {
       CHECK(o->told, "object %x was not made and not told", o->id);
       o->late = 1;
     }
+    cur = was; c->r[4] += 8; return;
+  }
+  if (at == OUR_SIZE) {
+    Cpu *was = cur; cur = c;
+    u64 a[4] = {c->r[1], c->r[2], c->r[8], c->r[9]};
+    c->r[0] = loader_size(L, c->r[4], a);
     cur = was; c->r[4] += 8; return;
   }
   u64 rva = at - (u64)IMG;
@@ -218,7 +250,10 @@ static int in_part(Obj *o, u64 offset, u32 len) { for (u32 i = 0; i < o->nparts;
 static u32 asked_elsewhere;
 u32 host_held(u64 file, u64 offset, u32 len) {
   if (file != FILE_ID) return 2;
-  for (u32 i = 0; i < N; i++) { int p = ob[i].nofile ? -1 : in_part(&ob[i], offset, len); if (p >= 0) return !(ob[i].absent >> p & 1); }
+  for (u32 i = 0; i < N; i++) {
+    if (ob[i].raw) { if (ob[i].part[0].offset == offset && ob[i].size == len) return !ob[i].absent; continue; }
+    int p = ob[i].nofile ? -1 : in_part(&ob[i], offset, len); if (p >= 0) return !(ob[i].absent >> p & 1);
+  }
   asked_elsewhere++;
   CHECK(0, "bytes of no object were worked out: %llx +%x", offset, len);
   return 2;
@@ -231,6 +266,7 @@ void host_missing(u32 id, u32 kind, u32 ranges, u64 bytes, u32 need, u32 late) {
   if (ranges) {
     u64 want = 0; u32 n = 0;
     for (u32 i = 0; i < o->nparts; i++) if (((late ? o->absent | o->damaged : o->absent) >> i & 1) || (!late && o->damaged >> i & 1)) { want += o->part[i].len; n++; }
+    if (o->raw && n) { want = o->size; if (late) want += 0x10; }
     CHECK(n && bytes <= want, "object %x: %u ranges, %llu bytes told, %u, %llu missing", id, ranges, bytes, n, want);
   } else CHECK(need, "object %x told without a reason", id);
 }
@@ -254,7 +290,7 @@ static void item_free(u64 item) {
   M16(item) = M32(pool + 0x38); M32(pool + 0x38) = i; M64(pool + 0x28)--;
 }
 
-typedef struct { u64 item; u32 rec[4]; u32 wait; } Read;
+typedef struct { u64 item, second; u32 rec[4]; u32 wait; } Read;
 static Read reading[ITEMS]; static u32 nreading;
 
 static void cut_up(Obj *o) {
@@ -295,6 +331,15 @@ static void set_up(void) {
   M64(pool + 0x18) = take(ITEMS * ITEM); M32(pool + 0x20) = ITEM; M64(pool + 0x40) = take(64); M64(pool + 0x50) = take(64);
   for (u32 i = 0; i < ITEMS; i++) M16(item_at(i)) = i + 1 < ITEMS ? i + 1 : 0xfffe;
   /* the archive's device, over one plain file */
+  M64(R(0x62fd480) + 0x2e0) = R(0x1330ad0); M64(R(0x62fd480) + 0x2e8) = R(0x1331670); M64(R(0x62fd480) + 0x2f0) = R(0x4f885c0);
+  M64(R(0x62fd480) + 0x2f8) = R(0xf62e0); M64(R(0x62fd480) + 0x308) = R(0x5523db0); M64(R(0x62fd480) + 0x318) = R(0x4efca60);
+  /* the queue of objects to decode: a ring of free jobs and one of jobs that wait */
+  jobs = take(0xa41b8); M64(R(0x7bc7f88)) = jobs; M64(jobs + 0xa4190) = take(0x100);
+  for (u32 q = 0; q < 2; q++) {
+    u64 ring = jobs + (q ? 0x9c028 : 0x9c000); u32 room = 0x800;
+    M32(ring) = room; M32(ring + 8) = q ? 0 : room; M64(ring + 0x10) = take(4 * room); M64(ring + 0x18) = take(4 * room);
+    for (u32 i = 0; i < room; i++) { M32(M64(ring + 0x10) + 4 * i) = q ? i : i + 1; M32(M64(ring + 0x18) + 4 * i) = q ? 0 : i | 0x10000; }
+  }
   device = take(0x100); info = take(0x100); file_object = take(0x40); u64 plain = take(0x40), plain_table = take(0x300);
   M64(device) = R(0x62fd480); M64(device + 8) = info; M64(device + 0x58) = device;
   M64(info + 0x10) = plain; M64(info + 0x18) = file_object; M64(info + 0x20) = rnd() % 64 << 12; M64(plain) = plain_table; M64(plain_table + 0x1f8) = R(0x55b1fb0);
@@ -317,6 +362,8 @@ static void set_up(void) {
     o->kind = i / PER; o->id = first_of(o->kind) + i % PER;
     o->form = rnd() % 3; o->headed = one_in(2); o->nofile = o->kind == 2 && one_in(3); o->cut = one_in(2);
     o->offset = at + 0x10; cut_up(o);
+    /* (one that is no longer than a header leaves nothing to decode) */
+    if (!o->nofile && o->size > 0x10 && one_in(4)) { if (one_in(2)) o->codec = 1 + rnd() % 3; else o->hashes = 1 + rnd() % 3; }
     M32(M64(R(0xabcc598)) + 4 * o->id) = o->nofile ? 0x3ffff : 3 << 16 | i;
     if (o->headed) M32(M64(R(0xabcc5b0)) + (o->id >> 5) * 4) |= 1u << (o->id & 31);
     at += (o->size + 0x40 + 15) & ~15ull;
@@ -335,6 +382,11 @@ static void set_up(void) {
   }
   /* the part of the archive's directory that lies in front: its base */
   for (u32 i = 0; i < N; i++) for (u32 p = 0; p < ob[i].nparts; p++) ob[i].part[p].offset += M64(info + 0x20);
+  /* the title's own word for which objects it decodes itself */
+  for (u32 i = 0; i < N; i++) if (!ob[i].nofile) {
+    ob[i].raw = RUN(0x2a8a870, 3 << 16 | i) & 0xff;
+    CHECK(ob[i].raw == (ob[i].codec || ob[i].cut && ob[i].hashes >= 2), "object %x is raw %u, codec %u, records %u, cut %u", ob[i].id, ob[i].raw, ob[i].codec, ob[i].hashes, ob[i].cut);
+  }
 }
 
 /* ---- a round ---- */
@@ -358,7 +410,23 @@ static void issue(void) {
     if (!item) continue;
     RUN(0x9db920, e, 4);
     o->reading = 1; o->reads++; o->arrived = 0;
-    for (u32 p = 0; p < o->nparts; p++) {
+    u64 second = 0;
+    if (o->raw) {
+      /* read as it is stored, over its streams and what lies between them */
+      second = RUN(0x9db960, pool, id, 0);
+      if (!second) rt_trap("no item is left");
+      u64 at = o->part[0].offset, end = at + o->size;
+      u32 step = 16 * (1 + rnd() % 0x1000), gone = 0;
+      if (step < o->size / 64) step = o->size / 64 + 15 & ~15u;
+      for (; at < end; at += step) {
+        u32 len = min(step, end - at), lost = 0;
+        for (u32 p = 0; p < o->nparts; p++) if (((o->absent | o->damaged) >> p & 1) && at < o->part[p].offset + o->part[p].len && o->part[p].offset < at + len) lost = 1;
+        loader_read(L, FILE_ID, at, len);
+        if (lost) { loader_read_failed(L, FILE_ID, at, len); gone = 1; }
+      }
+      if (!gone) o->arrived = (1u << o->nparts) - 1;
+      M8(second + 8) = 1; M8(second + 9) = 0; M64(second + 0x18) = 0x30000; M64(second + 0x20) = 0x40000; M64(second + 0x28) = o->size + 0x100;
+    } else for (u32 p = 0; p < o->nparts; p++) {
       /* an object that is not cut is read in pieces */
       u32 step = o->cut ? o->part[p].len : one_in(2) ? o->part[p].len : (o->part[p].len / 32 + 1) * 16;
       int lost = (o->absent | o->damaged) >> p & 1;
@@ -370,7 +438,7 @@ static void issue(void) {
       if (!lost) o->arrived |= 1 << p;
     }
     M8(item + 8) = 1; M8(item + 9) = 0; M64(item + 0x18) = 0x10000; M64(item + 0x20) = 0x20000; M64(item + 0x28) = o->size;
-    reading[nreading++] = (Read){item, {id, 0, 9 | o->kind << 5, slot_of(item) | 0xffff0000}, rnd() % 4};
+    reading[nreading++] = (Read){item, second, {id, 3 << 16 | (u32)(o - ob), (o->raw ? 8 | 0x200000 : 9) | o->kind << 5, slot_of(item) | (o->raw ? slot_of(second) << 16 : 0xffff0000)}, rnd() % 4};
   }
 }
 static u32 retries;
@@ -383,7 +451,17 @@ static void finish_reads(void) {
     if (up && !up->loaded && !up->placed && !up->late) { reading[left++] = r; continue; }
     if (r.wait) { r.wait--; reading[left++] = r; continue; }
     u8 done[16] = {0};
+    u32 all = decoded, step = r.rec[2] & 31;
     RUN(0x2593560, pool, (u64)r.rec, (u64)done, (u64)done);
+    if (r.second && M8(r.second + 0xa0) == 3) { item_free(r.second); r.second = 0; }
+    if (step == 8) {
+      /* its job is queued; the title's worker takes it, now or while the item is asked again */
+      CHECK(!done[0] && (r.rec[2] & 31) == 9, "the item of %x is at step %u after the decoder's queue", r.rec[0], r.rec[2] & 31);
+      if (one_in(2)) { u8 again[16] = {0}; RUN(0x2593560, pool, (u64)r.rec, (u64)again, (u64)again); CHECK(!again[0] && (r.rec[2] & 31) == 9, "the item of %x did not wait for the decoder", r.rec[0]); }
+      RUN(0x19b4ec0, jobs);
+      CHECK(M32(jobs + 0x9c02c) == M32(jobs + 0x9c030) && M32(jobs + 0x9c008) - M32(jobs + 0x9c004) == 0x800, "a job is left");
+      if (decoded == all) { not_decoded++; CHECK(hold && obj(r.rec[0])->absent | obj(r.rec[0])->damaged, "object %x is complete and not decoded", r.rec[0]); }
+    }
     if (!done[0]) { retries++; reading[left++] = r; continue; }
     CHECK(M8(r.item + 0xa0) == 8, "an item is in state %x", M8(r.item + 0xa0));
     obj(r.rec[0])->reading = 0;
@@ -460,14 +538,15 @@ static void round_of(int asking) {
   CHECK(!locked, "the lock is still held");
 }
 
-static u32 total[5], total_made, base_made, total_told, kept, rounds, loaded_all, proven_cases;
+static u32 total[5], total_made, base_made, base_decoded, total_told, kept, rounds, loaded_all, proven_cases;
 static void one(u64 seed, u32 with) {
-  rng = seed; hold = with; round_no = 0; made_of_nothing = made_early = 0;
+  rng = seed; hold = with; round_no = 0; made_of_nothing = made_early = decoded_nothing = 0;
   set_up();
   L = loader_new((u64)IMG, with);
   u64 ours[7]; for (u32 i = 0; i < 7; i++) ours[i] = OURS(i);
   u32 n = loader_watch(L, ours);
   CHECK(n == 3 && loader_watch(L, ours) == 3, "%u tables watched", n);
+  CHECK(loader_guard(L, OUR_SIZE), "the archive's table is not as expected");
   u32 most = 60 + rnd() % 200;
   while (round_no < most) round_of(1);
   /* everything that is complete, with all it needs, is loaded when it is asked for */
@@ -497,6 +576,7 @@ static void one(u64 seed, u32 with) {
     for (u32 i = 0; i < N; i++) CHECK(!entry(ob[i].id) || kept_by[i], "object %x is left, state %u", ob[i].id, st(entry(ob[i].id)));
     for (u32 i = 0; i < ITEMS; i++) items += M8(M64(pool + 0x40) + i / 8) >> i % 8 & 1;
     CHECK(items == late, "%u items are left, %u reads failed", items, late);
+    CHECK(!decoded_nothing, "%u objects were decoded from missing bytes", decoded_nothing);
     CHECK(!made_of_nothing && !made_early, "%u objects were made of missing bytes", made_of_nothing);
     u32 c[5]; loader_counts(L, c); for (u32 i = 0; i < 5; i++) total[i] += c[i];
     CHECK(c[4] == 0, "%u things were not as expected", c[4]);
@@ -504,7 +584,7 @@ static void one(u64 seed, u32 with) {
     proven_cases += loader_proven(L);
     for (u32 i = 0; i < N; i++) total_told += ob[i].told;
     kept += late; rounds += round_no;
-  } else base_made += made_of_nothing;
+  } else { base_made += made_of_nothing; base_decoded += decoded_nothing; }
   loader_free(L);
 }
 
@@ -553,10 +633,11 @@ int main(int argc, char **argv) {
     one(s, 1);
   }
   printf("%u cases of %u objects, %u rounds of the title's loader\n", cases, N, rounds);
-  printf("without the host's part: %u objects made of bytes that did not arrive\n", base_made);
+  printf("without the host's part: %u objects made of bytes that did not arrive, %u decoded from such bytes\n", base_made, base_decoded);
+  printf("decoded by the title's worker: %u; queued with nothing to decode: %u\n", decoded, not_decoded);
   printf("with it: 0 expected; held %u times, given up %u, removed by the title while held %u, failed reads %u, told %u, relied on in %u cases\n", total[0], total[1], removed_by_title, total[2], total_told, proven_cases);
   printf("complete objects asked for and loaded at the end: %u; items that waited for what they need: %u\n", loaded_all, retries);
-  CHECK(base_made, "the check never saw the fault it is for");
+  CHECK(base_made && base_decoded && not_decoded, "the check never saw the faults it is for");
   printf("%llu checks, %llu failed\n", checks, bad);
   return bad != 0;
 }

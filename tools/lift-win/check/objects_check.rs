@@ -54,6 +54,15 @@ pub unsafe extern "C" fn loader_watch(l: &Loader, ours: &[u64; METHODS.len()]) -
 pub unsafe extern "C" fn loader_call(l: &Loader, method: u32, sp: u64, args: &[u64; 4]) -> u64 {
     l.on_call(&C, METHODS[method as usize], sp, *args)
 }
+/// Whether the archive's table is as expected; `ours` answers with `loader_size`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn loader_guard(l: &Loader, ours: u64) -> u32 {
+    u32::from(unsafe { l.guard_decoding(ours) })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn loader_size(l: &Loader, sp: u64, args: &[u64; 4]) -> u64 {
+    l.on_size(&C, sp, *args)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn loader_frame(l: &Loader) {
     l.frame(&C);

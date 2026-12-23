@@ -20,11 +20,12 @@ ROOT = HERE.parents[2]
 RECOMP = ROOT / 'crates' / 'baremetal-recomp'
 CLANG = os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe')
 # The walk of a shard with the step of an entry, the merge behind it, the list of objects to give back, the removal
-# of an entry, the step of an item, and what they call.
+# of an entry, the step of an item, the queue and the worker for objects it decodes itself, and what they call.
 REAL = '''258b150 258be00 5441dc0 5442100 9dafb0 9da750 e9520 2593560 2591de0 9db960 9db920 55ae730 4e4f360 4e4f4a0 4e4f490
 4e4f4f0 4e4f4e0 4e4f4b0 4da2470 4d9df60 4d9e070 4d9e090 4d9eda0 4db64d0 4db6ef0 4db65a0 4f82ed0 14b2b20 14b2b40 2576980
 25768c0 2576ce0 2577030 2577090 5245ac0 54bde90 e8c20 b87a0 5441bc0 507b460 4efc9f0 4efc8e0 1330ad0 c6950 4f60a40 4f60ab0
-4f60a90 28ce0a0 28ce0b0 55aecb0 55b2780 55b1fb0 550db40'''.split()
+4f60a90 28ce0a0 28ce0b0 55aecb0 55b2780 55b1fb0 550db40
+2a8a870 2a8ca50 19b4ec0 13315f0 1330a50 1331670 9df7f0 25945b0 f62e0 4f885c0 5523db0 4efca60 28ceb90 154f2b0 154f2d0'''.split()
 START = re.compile(rb'^__attribute__\(\(noinline\)\) void f_([0-9a-f]+)\(Cpu \*c\) \{', re.M)
 
 

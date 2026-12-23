@@ -28,6 +28,9 @@
 //! If a read of a started load fails (before that, or a record that is damaged), the object is not made: the
 //! methods that make it (+0x2593e8e and on) are not run, its item goes back to its list and its entry to state 6
 //! for as long as the title runs. That one keeps its memory and its item.
+//!
+//! Some objects are read as they are stored and decoded by a worker of the title's before that, which stops the
+//! title when the decoder fails (+0x19b5024). Such a job is queued with nothing to decode ([`Loader::on_size`]).
 // Ported from nothing: the offsets were read in the title's executable.
 
 // Outside the phone and the Mac only the tests and the check program use what follows.
@@ -133,6 +136,16 @@ mod host {
     }
     methods!(place Place, pointer Pointer, finish Finish, give_back Drop, loaded Loaded, depends Depends, remade Remade);
 
+    /// # Safety
+    /// Called by the runtime with the Cpu of the title's call of the method.
+    unsafe extern "C" fn stored_size(cpu: *mut Cpu) {
+        // SAFETY: the caller's.
+        let cpu = unsafe { &mut *cpu };
+        if let Some((l, _)) = LOADER.get() {
+            cpu.r[RAX] = l.on_size(&Title, cpu.r[RSP], [cpu.r[RCX], cpu.r[RDX], cpu.r[R8], cpu.r[R9]]);
+        }
+    }
+
     /// Once the main image's imports are bound, before the title starts.
     pub(crate) fn watch(image: &baremetal_loader::native::NativeImage) {
         let raw = baremetal_core::switches::OFFLINE_OBJECTS.var().ok();
@@ -155,7 +168,14 @@ mod host {
                 Err(e) => return tracing::warn!("offline objects: no thunk for {m:?}: {e:#}"),
             }
         }
-        let _ = LOADER.set((Loader::new(image.base() as u64, mode == Mode::On), ours));
+        let loader = Loader::new(image.base() as u64, mode == Mode::On);
+        match baremetal_rt::import_thunk("object stored size (offline objects)", baremetal_rt::Binding::Raw(stored_size)) {
+            // SAFETY: the known build's image, writable; the thunk is the runtime's for `on_size`.
+            Ok(thunk) if unsafe { loader.guard_decoding(thunk) } => {}
+            Ok(_) => tracing::warn!("offline objects: the archive's method table is not as expected: objects are decoded even if a read failed"),
+            Err(e) => tracing::warn!("offline objects: no thunk for the stored size: {e:#}"),
+        }
+        let _ = LOADER.set((loader, ours));
         tracing::info!(?mode, "offline objects: objects whose bytes are not on this device are {} (BAREMETAL_OFFLINE_OBJECTS)",
             if mode == Mode::On { "not loaded" } else { "listed, and loaded as ever" });
     }
