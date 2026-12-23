@@ -412,6 +412,24 @@ What it does not check:
 
 A bug planted in the lifted C (one constant of `f_4d9da60`) shows as differing lines in the cases that reach it.
 
+`FNDIFF_NUMBERS=1` in the environment fills memory with ordinary finite floats only. A function of vector code that
+differs on random words and not on these differs in which NaN it hands on, not in its numbers.
+
+### The arm64 code of two dylibs against each other: `check/a64run.py`
+
+`check/fndiff.py` runs the lifted C as x86 code. `check/a64run.py` runs the arm64 code of the linked dylibs on this PC:
+it writes each arm64 instruction of the functions asked for (and of what they call) as C and runs that on the cases of
+`check/fndiff_driver.c`. Use it before a new lift dylib ships, with the shipping one as A:
+
+    python tools/lift-win/check/a64run.py <lift input exe> <work folder> <shipping dylib> <new dylib> ^
+        --table <units>\table.c --list <file of rvas> --cases 400 --closure 700 --jobs 6
+
+Per function it prints how the cases ended, where A, B and the title's x86 code differ, and the instructions, barriers,
+loads and stores both dylibs executed. "A = B, x86 not" is a difference the shipping dylib has too (mostly cases where a
+call leaves the functions translated, faults after different partial writes, and signalling NaNs). It exits 1 when B
+differs from A and does not side with the x86 code. It says nothing about time or about the order other threads see.
+Allow a minute of clang per hundred functions and side at 8 jobs.
+
 ## Measured (2026-12-10, this PC, 6 jobs beside other work)
 
 | | |

@@ -21,7 +21,9 @@
 
 #define IMAGE_BASE_VA 0x140000000ull
 #define ARENA 0x10000000ull
+#ifndef ARENA_SZ
 #define ARENA_SZ (4ull << 20)
+#endif
 #define FAKE_IMPORTS 0x3000000000ull
 
 #ifndef LIFTED
@@ -29,6 +31,7 @@ u8 *IMG;
 #endif
 
 static u64 rng;
+static int numbers; /* FNDIFF_NUMBERS set: memory holds ordinary floats only, so that no NaN comes in from outside */
 static u64 rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
 
 /* A word as the arena holds them: pointers into the arena, small numbers, zero, pairs of small dwords, any 64
@@ -36,6 +39,10 @@ static u64 rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; retu
  * dword): the relations structures check (a sequence word equal to a position plus one, a count equal to a
  * limit), which unrelated random words almost never meet. `prev` points at the words generated so far. */
 static u64 word_at(const u64 *prev, u64 n) {
+  if (numbers) { /* two ordinary finite floats: 2^-20 to 2^20, either sign */
+    u64 w = rnd(), e = rnd();
+    return (w & 0x807FFFFF807FFFFFull) | (107 + e % 40) << 23 | (107 + (e >> 32) % 40) << 55;
+  }
   u64 k = rnd() % 100;
   if (k < 25 && n > 0) {
     u64 w = prev[n - 1 - rnd() % (n < 32 ? n : 32)];
@@ -120,11 +127,54 @@ static _Alignas(16) u8 fake_teb[0x2000];
 static void outside(Cpu *c, u64 target) { (void)c; end_kind = END_CALL; end_a = target; running = 0; resumed = 1; RtlRestoreContext(&resume_ctx, 0); }
 /* rt_host.c is built with -Drt_trap=rt_trap_host: lifted code's traps land here. */
 void rt_trap(const char *why) { (void)why; end_kind = END_TRAP; running = 0; resumed = 1; RtlRestoreContext(&resume_ctx, 0); }
+#ifdef A64RUN
+/* a64run.py: the lifted functions are the arm64 code of a dylib, written as C. Both sides of its comparison have the
+ * guest stack, the arm64 stack and the dylib at the same addresses, and random values in the registers an x86 caller
+ * expects back or leaves undefined, so that a wrong save, restore or spill shows. */
+#define STACK_AT 0x20000000ull
+#define STACK_SZ (1ull << 20)
+#define A64_STACK_AT 0x24000000ull
+#define DYLIB_AT 0x400000000ull
+#define guest_stack ((u8 *)STACK_AT)
+u8 *DL = (u8 *)DYLIB_AT;
+u64 a64_n[6];
+static u64 a64_total[6];
+static char end_why[128];
+void a64_enter(u64 sp);
+static u64 stack_guard = 0x5ca1ab1e0badc0deull;
+enum { END_STOP = 100 };
+static Cpu cpu_out;
+void a64_stop(const char *why) { snprintf(end_why, sizeof end_why, "%s", why); end_kind = END_STOP; running = 0; resumed = 1; RtlRestoreContext(&resume_ctx, 0); }
+void a64_divide(void) { end_kind = END_FAULT; end_a = 0xc0000094; end_b = end_c = 0; running = 0; resumed = 1; RtlRestoreContext(&resume_ctx, 0); }
+void a64_outside(u64 rva) { end_kind = END_CALL; end_a = IMAGE_BASE_VA + rva; running = 0; resumed = 1; RtlRestoreContext(&resume_ctx, 0); }
+static u64 env64(const char *n) { const char *s = getenv(n); return s ? strtoull(s, 0, 0) : 0; }
+static void a64_map(void) {
+  HANDLE f = CreateFileA(getenv("A64_DYLIB"), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+  HANDLE m = CreateFileMappingA(f, 0, PAGE_WRITECOPY, 0, 0, 0);
+  /* Its segments have the same offsets in the file as in memory; what the loader would bind is set here. */
+  if (MapViewOfFileEx(m, FILE_MAP_COPY, 0, 0, 0, DL) != DL) { fprintf(stderr, "cannot map the dylib\n"); ExitProcess(2); }
+  *(u8 **)(DL + env64("A64_IMG")) = IMG;
+  if (env64("A64_GUARD")) *(u64 **)(DL + env64("A64_GUARD")) = &stack_guard;
+  if (VirtualAlloc((void *)STACK_AT, STACK_SZ, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != (void *)STACK_AT ||
+      VirtualAlloc((void *)A64_STACK_AT, 8 * STACK_SZ, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != (void *)A64_STACK_AT) {
+    fprintf(stderr, "cannot map the stacks\n"); ExitProcess(2);
+  }
+}
+#else
+#define STACK_SZ sizeof guest_stack
 static _Alignas(16) u8 guest_stack[1 << 20];
+#endif
 static u64 call(u32 rva, u64 a, u64 b, u64 cc, u64 d) {
   Cpu c; memset(&c, 0, sizeof c);
-  memset(guest_stack + sizeof guest_stack - 0x2000, 0, 0x2000);
-  u64 top = (u64)(guest_stack + sizeof guest_stack) - 0x1048; /* 8 mod 16 at entry, zeroed shadow and stack arguments */
+  memset(guest_stack + STACK_SZ - 0x2000, 0, 0x2000);
+  u64 top = (u64)(guest_stack + STACK_SZ) - 0x1048; /* 8 mod 16 at entry, zeroed shadow and stack arguments */
+#ifdef A64RUN
+  static const u8 kept[] = { 3, 5, 6, 7, 12, 13, 14, 15 };
+  for (int i = 0; i < 8; i++) c.r[kept[i]] = rnd();
+  for (int i = 6; i < 16; i++) { c.x[i].q[0] = rnd(); c.x[i].q[1] = rnd(); }
+  a64_enter(A64_STACK_AT + 8 * STACK_SZ - 0x1000);
+  memset(a64_n, 0, sizeof a64_n);
+#endif
   c.r[4] = top; c.r[1] = a; c.r[2] = b; c.r[8] = cc; c.r[9] = d;
   memcpy(fake_teb, NtCurrentTeb(), 0x1800);
   *(u64 *)(fake_teb + 0x30) = (u64)fake_teb; /* the TEB's pointer to itself */
@@ -133,6 +183,10 @@ static u64 call(u32 rva, u64 a, u64 b, u64 cc, u64 d) {
   *(u64 *)(fake_teb + TEB_TID) = FIXED_TID;
   c.gs_base = (u64)fake_teb;
   rt_dispatch(&c, (u64)(IMG + rva));
+#ifdef A64RUN
+  cpu_out = c;
+  for (int i = 0; i < 6; i++) a64_total[i] += a64_n[i];
+#endif
   return c.r[0];
 }
 #else
@@ -183,6 +237,7 @@ static int changed(u8 *base, u64 size, const u8 *before, char *out, size_t cap, 
 }
 
 int main(int argc, char **argv) {
+  numbers = getenv("FNDIFF_NUMBERS") != 0;
   if (argc < 7) { fprintf(stderr, "usage: driver image.bin iat.txt rva cases seed timeout_ms [rva:len ...]\n"); return 2; }
   setvbuf(stdout, 0, _IOFBF, 1 << 16);
   FILE *f = fopen(argv[1], "rb");
@@ -209,6 +264,9 @@ int main(int argc, char **argv) {
   u8 *image_before = malloc(size), *arena_before = malloc(ARENA_SZ);
   memcpy(image_before, img, size);
 #ifdef LIFTED
+#ifdef A64RUN
+  a64_map();
+#endif
   rt_init(img, size);
   rt_set_fallback(outside);
 #endif
@@ -265,10 +323,28 @@ int main(int argc, char **argv) {
       case END_FAULT: printf("%d fault %llx %llx %llx", k, (unsigned long long)end_a, (unsigned long long)end_b, (unsigned long long)end_c); break;
       case END_CALL: printf("%d call %llx", k, (unsigned long long)end_a); break;
       case END_TRAP: printf("%d trap", k); break;
+#ifdef A64RUN
+      case END_STOP: printf("%d stop %s", k, end_why); break;
+#endif
       default: printf("%d timeout", k); break;
     }
-    printf(" args %llx %llx %llx %llx changed %d %d%s\n", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, wi, wa, line);
+    printf(" args %llx %llx %llx %llx changed %d %d%s", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, wi, wa, line);
+#ifdef A64RUN
+    /* The Cpu as a caller finds it: every register but the upper halves of ymm6-15, which the ABI leaves undefined. */
+    if (end_kind == END_RET) {
+      printf(" cpu");
+      for (int i = 0; i < 16; i++) printf(" %llx", (unsigned long long)cpu_out.r[i]);
+      for (int i = 0; i < 16; i++) printf(" %llx:%llx", (unsigned long long)cpu_out.x[i].q[0], (unsigned long long)cpu_out.x[i].q[1]);
+      for (int i = 0; i < 6; i++) printf(" %llx:%llx", (unsigned long long)cpu_out.xh[i].q[0], (unsigned long long)cpu_out.xh[i].q[1]);
+    }
+#endif
+    printf("\n");
   }
+#ifdef A64RUN
+  printf("counts");
+  for (int i = 0; i < 6; i++) printf(" %llu", (unsigned long long)a64_total[i]);
+  printf("\n");
+#endif
   fflush(stdout);
   ExitProcess(0);
 }
