@@ -322,7 +322,7 @@ super::switches! {
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     COVERED_KEEP_KIB: Int = "0", Gpu, Experimental, Value,
-        "Covered copies of at most this many KiB keep their heap entries until none shows them (16 to try); 0: none do";
+        "Covered copies of at most this many KiB keep their entries (16 to try; needs TEXTURE_MARKS=1); 0: none do";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,

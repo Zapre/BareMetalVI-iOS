@@ -1,7 +1,8 @@
 //! Small covered copies that keep their entries (`textures/kept.rs`).
 
-use super::super::marks::{self, note, tests::Tables};
-use super::super::patience::tests::shown as shown_textures;
+use super::super::incoming::{self, tests::{KEY, Scene}};
+use super::super::marks::{self, note, tests::{Tables, submit}};
+use super::super::patience::tests::{run, shown as shown_textures, wire};
 use super::*;
 use baremetal_backend::resources::HeapKind;
 use crate::native::host::mirror_tests::{CoveredCopies, Recording, Step};
@@ -166,6 +167,59 @@ fn a_kept_copy_shows_its_own_bytes_until_work_names_it_and_never_half_of_two() {
     }
 }
 
+/// Without the marks the scanner reads the bytes of the other texture into a kept table, which then
+/// shows them. So none is kept then: its entry is cleared, as without the switch.
+#[test]
+fn none_is_kept_without_the_marks() {
+    for marks in [true, false] {
+        let mut s = Tables::new(marks);
+        s.t.covered_clear = true;
+        s.t.kept = Kept::new(most_kept(Some(" 16 "), marks));
+        let table = s.place(0, 0x3000);
+        s.submit(&[]);
+        s.rest();
+        s.place(1, 0x3080);
+        s.submit(&[]);
+        assert_eq!(s.t.kept.contains(table), marks);
+        s.memory[0x3000..0x3034].fill(0x66);
+        watch(|w| w.dirty.insert(table));
+        for _ in 0..3 {
+            s.submit(&[]);
+        }
+        assert_eq!(s.texel(0), if marks { 0x11 } else { 0 }, "its own bytes, or none; never the other's");
+    }
+    for (kib, marks, most) in [(None, true, 0), (Some("0"), true, 0), (Some("many"), true, 0), (Some("16"), true, KEEP), (Some("16"), false, 0)] {
+        assert_eq!(most_kept(kib, marks), most);
+    }
+}
+
+/// The pages of finer levels that are mapped under a kept copy are another texture's. The copy keeps
+/// what it has, and gets all of it once work names it.
+#[test]
+fn finer_levels_are_not_read_into_a_kept_copy() {
+    let whole = Scene::with(None, |_| {});
+    let (floor, coarse) = (whole.floor(), incoming::kept_end(&whole.info.layout, whole.floor() + 1));
+    drop(whole);
+    let mut s = Scene::with(Some(coarse), |t| {
+        t.incoming.fill_first = true;
+        t.marks = marks::Marks::new(true);
+    });
+    assert_eq!(s.dropped(), floor + 1, "its finest level is not mapped");
+    s.t.kept = Kept::new(KEEP);
+    s.t.kept.keep(KEY, 99, s.t.textures[&KEY].host_bytes);
+    let own = s.shown();
+    s.memory.fill(0x66);
+    s.map(coarse, s.info.size);
+    for _ in 0..40 {
+        s.t.sync_dirty();
+        assert_eq!((s.shown(), s.dropped(), s.texel(floor + 1)), (own, floor + 1, 0x33));
+    }
+    for _ in 0..4 {
+        submit(&mut s.t, &[KEY]);
+    }
+    assert_eq!((s.dropped(), s.texel(floor), s.texel(floor + 1)), (floor, 0x66, 0x66), "named: what is there now");
+}
+
 /// Kept copies whose blocks were written wait for work to name them, and the other suspects do not
 /// wait behind them.
 #[test]
@@ -228,6 +282,37 @@ fn a_pair_the_title_uses_by_turns_is_exempt() {
     assert_eq!(f.title.covered_history.ping_pong, 1);
 }
 
+/// The pair is exempt by the time the sweep looks at the covered one, or at the kept one, or when the
+/// other is placed over it once more: it stays, and is not taken for one that waits to be given up.
+#[test]
+fn a_copy_whose_pair_is_exempt_is_neither_kept_nor_given_up() {
+    for sweeps in [false, true] {
+        let mut f = CoveredCopies::new();
+        f.title.kept = Kept::new(KEEP);
+        let old = f.place(0, 64);
+        let heap = f.show(old);
+        let new = f.place(0x800, 16);
+        assert!(f.title.covered.contains_key(&old));
+        if sweeps {
+            f.title.sync_dirty();
+            assert!(f.title.kept.contains(old));
+        }
+        f.title.covered_history.exempt(new, old);
+        f.title.sync_dirty();
+        assert!(!f.title.is_covered(old) && heap.shows_texture(old), "kept before: {sweeps}");
+        // Kept under a third one now, for which the first pair says nothing.
+        f.place(0x1000, 16);
+        f.title.sync_dirty();
+        assert!(f.title.kept.contains(old));
+        f.place(0x800, 16);
+        f.title.sync_dirty();
+        assert!(!f.title.is_covered(old) && heap.shows_texture(old), "placed over it once more");
+        hide(&mut f, &heap);
+        f.title.sync_dirty();
+        assert!(f.title.host.knows(old), "nothing waits to give it up");
+    }
+}
+
 /// A covered copy another texture shares stays as without the switch: neither kept nor given up.
 /// And a texture made at the memory of a kept copy gets its own, with what the memory holds now.
 #[test]
@@ -285,7 +370,85 @@ fn the_budget_does_not_read_a_kept_copy_again() {
     assert_eq!(t.textures[&2].dropped, 0, "named: whole, from what its memory holds now");
 }
 
-/// Kept copies hold a bounded number of bytes: past it a covered copy goes as without the switch.
+/// What the last resort cut and another texture covered since does not come back: its levels are not
+/// in its memory any more.
+#[test]
+fn a_cut_copy_that_is_kept_stays_cut() {
+    let (mut t, _memory) = shown_textures(2, 64);
+    wire(&mut t, 7202);
+    assert!(t.shrink_deep_to(vec![(1, 0, 1), (2, 0, 2)], u64::MAX) > 0);
+    t.kept = Kept::new(64 << 10);
+    t.kept.keep(2, 99, t.textures[&2].host_bytes);
+    wire(&mut t, 6000);
+    run(&mut t, 0.0, 10.0, 2.5, |_| false);
+    assert_eq!((t.textures[&1].dropped, t.textures[&2].dropped), (0, 4));
+}
+
+/// Past the most bytes the copy kept longest goes, its entry cleared as without the switch, and the
+/// new one is kept. One that work uses counts as kept just now, and where work uses all of them the new
+/// one goes.
+#[test]
+fn past_the_most_bytes_the_copy_kept_longest_goes() {
+    // 4 KiB on the host, 8 in the title's memory.
+    const EACH: u64 = 32 * 32 * 4;
+    const APART: usize = 0x2000;
+    let mut f = CoveredCopies::new();
+    f.title.kept = Kept::new(KEEP);
+    let records = vec![[0u32; 8]; 6];
+    let heap = f.title.host.heap(HeapKind::Resource, records.as_ptr() as u64, 6).unwrap();
+    let keys: Vec<usize> = (0..6).map(|i| f.place(APART * i, 32)).collect();
+    for (i, &key) in keys.iter().enumerate() {
+        heap.shows(i, Some(key));
+    }
+    // Room for three of them.
+    f.title.kept.bytes = MOST - 3 * EACH;
+    let mut cover = |i: usize, used: &[usize]| {
+        for &i in used {
+            f.title.heap_read.insert(keys[i], f.title.sync_serial + 1);
+        }
+        f.place(APART * i + 0x800, 8);
+        f.title.sync_dirty();
+        assert!(f.title.kept.bytes() <= MOST);
+        for (i, &key) in keys.iter().enumerate() {
+            // An entry loses its texture with the copy, and only so.
+            assert_eq!(heap.shows_texture(key), !f.title.host.is_covered(key), "{i}");
+        }
+        let kept: Vec<usize> = (0..6).filter(|&i| f.title.kept.contains(keys[i])).collect();
+        let cleared: Vec<usize> = (0..6).filter(|&i| f.title.host.is_covered(keys[i])).collect();
+        (kept, cleared)
+    };
+    assert_eq!(cover(0, &[]), (vec![0], vec![]));
+    assert_eq!(cover(1, &[]), (vec![0, 1], vec![]));
+    assert_eq!(cover(2, &[]), (vec![0, 1, 2], vec![]));
+    assert_eq!(cover(3, &[]), (vec![1, 2, 3], vec![0]), "the first goes");
+    assert_eq!(cover(4, &[1]), (vec![1, 3, 4], vec![0, 2]), "work reads the second: the third goes");
+    assert_eq!(cover(5, &[1, 3, 4]), (vec![1, 3, 4], vec![0, 2, 5]), "work reads all of them");
+}
+
+/// The list of what was kept when does not grow with each one that comes and goes.
+#[test]
+fn the_order_of_the_kept_copies_stays_short() {
+    let mut kept = Kept::new(KEEP);
+    for i in 0..10_000 {
+        kept.keep(i % 7, 99, 1);
+        if i % 3 == 0 {
+            kept.forget(i % 7);
+        }
+        assert!(kept.order.len() <= 2 * 7 + LOOKS + 1 && kept.bytes() == kept.len() as u64);
+    }
+    for key in [3, 5, 1] {
+        kept.keep(key, 99, 1);
+    }
+    let mut order = Vec::new();
+    while let Some(key) = kept.oldest() {
+        kept.forget(key);
+        order.push(key);
+    }
+    assert!(order.ends_with(&[3, 5, 1]) && kept.bytes() == 0, "{order:?}");
+}
+
+/// Kept copies hold a bounded number of bytes: past it, with none to let go of, a covered copy goes as
+/// without the switch.
 #[test]
 fn past_the_most_bytes_a_covered_copy_goes_as_before() {
     for (held, kept) in [(MOST - (16 << 10), true), (MOST - (16 << 10) + 1, false)] {

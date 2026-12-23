@@ -198,7 +198,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_CONSOLE_COMPUTE` | bool | off | number | experimental | Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0 |
 | `BAREMETAL_CONSOLE_PIPELINES` | bool | on | unless 0 | kill switch | Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines |
 | `BAREMETAL_COVERED_CLEAR` | bool | on | unless 0 | kill switch | Clears heap entries of a copy a newer placed view covers; 0 keeps them |
-| `BAREMETAL_COVERED_KEEP_KIB` | int | 0 | value | experimental | Covered copies of at most this many KiB keep their heap entries until none shows them (16 to try); 0: none do |
+| `BAREMETAL_COVERED_KEEP_KIB` | int | 0 | value | experimental | Covered copies of at most this many KiB keep their entries (16 to try; needs TEXTURE_MARKS=1); 0: none do |
 | `BAREMETAL_DEBUG_DEPTH_ALWAYS` | list | unset | value | diagnostic | Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS |
 | `BAREMETAL_DEBUG_FILL_INPUT` | string | unset | value | diagnostic | `<hash>:<slot>.<entry>:<byte>`: fills that compute shader's input texture with the byte before each dispatch |
 | `BAREMETAL_DEBUG_NO_DEPTH` | bool | off | set | diagnostic | Disables the depth test of pipelines with guessed state |
