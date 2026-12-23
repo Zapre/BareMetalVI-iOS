@@ -66,10 +66,11 @@ const TURN_OF_FUNCTION: usize = 0x5EA_6BF0;
 const TURN_OF_LIST: usize = 0x5EA_6C00;
 /// Requests that are not there yet, as of the last walk.
 const PENDING: usize = 0x7BD_24F8;
-/// The loader, and what a walk counts in it: objects and bytes by kind and step, then the streaming thread's own counts.
+/// The loader, and what a walk counts in it: objects and bytes by kind and step. The 0x1A0 bytes behind them are the
+/// streaming thread's own counts, which the walk copies there: they change while other reads go on and no object moves.
 const LOADER: usize = 0x764_B240;
 const COUNTED: usize = 0x13A80;
-const COUNTED_LEN: usize = 0x2C48;
+const COUNTED_LEN: usize = 0x2AA8;
 /// The image is at least this long (it has every offset here).
 const IMAGE_LEAST: usize = PENDING + 8;
 

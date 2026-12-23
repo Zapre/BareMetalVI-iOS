@@ -358,7 +358,8 @@ fn what_a_walk_counts_tells_a_step() {
         assert_ne!(of(&loader), was, "+{at:#x}");
         loader[at / 8] -= 1;
     }
-    for at in [COUNTED - 8, COUNTED + COUNTED_LEN] {
+    // (from +0x16528 to +0x166C8 the streaming thread's counts: no object is at another step when they change)
+    for at in [COUNTED - 8, COUNTED + COUNTED_LEN, 0x16528, 0x165F8, 0x166C0] {
         loader[at / 8] += 1;
         assert_eq!(of(&loader), was, "+{at:#x}");
     }
