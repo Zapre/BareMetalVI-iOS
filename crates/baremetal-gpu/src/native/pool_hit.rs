@@ -36,7 +36,9 @@ pub(super) struct Indexed {
 }
 
 impl Index {
-    const SLOTS: usize = 128;
+    /// A frame's fresh views start in a few thousand title pages and the title edits its pool table
+    /// in most submissions, which empties this: 7,000 views a frame found no entry with 128.
+    const SLOTS: usize = 1024;
 
     #[inline]
     fn slot(addr: u64) -> usize {

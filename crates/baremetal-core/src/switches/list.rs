@@ -512,6 +512,8 @@ super::switches! {
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
+    QUICK_REPLAY: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a kept descriptor snapshot is replayed by the ordered mirror path, not inside the run that reaches it";
     QUICK_NULL_EMPTY: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the quick mirror path leaves a slot whose new record is no view showing its earlier buffer view, as before";
     GPU_WRITE_CHECK: Bool = "off", Gpu, Diagnostic, Number,

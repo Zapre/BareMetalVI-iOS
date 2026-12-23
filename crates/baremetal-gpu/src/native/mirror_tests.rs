@@ -5756,3 +5756,128 @@ fn wide_guest_view_takes_the_cpu_path_and_narrow_replacement_reclaims_the_slot()
     assert_eq!(heap.heap.borrow()[&0], (pool.base + 32, PAGE as u32));
     std::hint::black_box(records);
 }
+
+/// `BAREMETAL_QUICK_REPLAY`: kept snapshots replayed inside a quick run leave the backend entries,
+/// the side tables, the stamps and every per-slot note as the ordered path does, while the title
+/// copies the same records about, maps other pages and makes its textures again.
+#[test]
+fn replays_inside_a_run_match_the_ordered_path_through_random_copies() {
+    use crate::descriptor::View;
+    const N: usize = 256;
+    const A: u64 = 0x7000_0000;
+    let keys: [Box<u64>; 3] = std::array::from_fn(|i| Box::new(i as u64));
+    let keys = keys.each_ref().map(|b| &**b as *const u64 as usize);
+    let raw = |first: u32, n: u32| View::Shader(keys[0], Some([0, 1, 0, 0, first, 0, n, 0, 1, 0]));
+    let mut kept = vec![
+        View::Shader(keys[0], Some([41, 1, 0, 0, 4, 0, 16, 0, 0, 0])),
+        View::Shader(keys[0], Some([0, 1, 0, 0, 4, 0, 16, 4, 0, 0])),
+        View::Unordered(keys[0], 0, Some([0, 1, 4, 0, 16, 16, 0, 0, 0, 0])),
+        View::Unordered(keys[0], 0, Some([42, 1, 4, 0, 16, 0, 0, 0, 0, 0])),
+        View::Shader(keys[1], None),
+        View::Shader(keys[1], Some([29, 5, 0, 0, 2, 3, 1, 2, 0, 0])),
+        View::Shader(keys[1], Some([28, 4, 0, 0, 0, u32::MAX, 0, 1.5f32.to_bits(), 0, 0])),
+        View::Unordered(keys[1], 0, Some([28, 4, 1, 0, 0, 0, 0, 0, 0, 0])),
+        View::Unordered(keys[2], 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
+        View::Shader(keys[2], Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
+        View::Constant(0, 512),
+        View::Constant(A + 0xfff0, 64), // two mappings: a span
+        raw(8, 16),
+        raw(64, 4),
+    ];
+    kept.extend((0..6).map(|i| View::Constant(A + 0x100 * i, 64)));
+    let mut source = vec![0u32; kept.len() * 8];
+    for (i, view) in kept.iter().enumerate() {
+        crate::descriptor::record(source[i * 8..].as_mut_ptr() as u64, view.clone());
+    }
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let pools = [0x3000_0000usize, 0x3100_0000, 0x3200_0000]
+        .map(|base| PoolInfo { id: base >> 20, base, len: 0x20000, memory_entry: None });
+    let hosts = [false, true].map(|inside| {
+        let mut h = NativeHost::new(Recording::default());
+        (h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean, h.sampled_replay, h.strict_sampled) = (true, true, true, true, true, true);
+        h.quick_run = quick_run::Switch::new(mirror_cache::PrepMode::On);
+        h.replay_in_run = inside;
+        h.backend.capture_details.set(true);
+        h.memory.mapped(A as usize, 0x10000, &pools[0], 0);
+        h.memory.mapped(A as usize + 0x10000, 0x10000, &pools[1], 0);
+        h.register_buffer(keys[0], A, 0x10000);
+        h.register_texture(keys[1], &Rc::new(50));
+        let depth = h.texture(&TextureDesc::d2(Format::D32FloatS8, 8, 8)).unwrap();
+        h.register_texture(keys[2], &depth);
+        h.register_depth(keys[2], &depth, &TextureDesc::d2(Format::D32FloatS8, 8, 8));
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        h.view_addresses(&heap).unwrap();
+        h.view_strides(&heap).unwrap();
+        (h, heap)
+    });
+    let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
+        let own = |p: usize| if (0x3000_0000..0x3300_0000).contains(&p) || p < 1 << 20 { p } else { 1 };
+        let details = h.backend.details.borrow();
+        let id = &heap.heap as *const Heap as usize;
+        let typed = heap.typed_pending.borrow();
+        let slots: Vec<_> = (0..N).map(|i| (
+            heap.heap.borrow().get(&i).map(|&(p, n)| (own(p), n)),
+            details.get(&(id, i)).copied(),
+            heap.mirrored.borrow().get(&i).cloned(),
+            heap.pending_mirror.borrow().get(&i).copied(),
+            heap.title_views.borrow().get(&i).copied(),
+            heap.spanned.borrow().get(&i).copied(),
+            (typed.contains(i), typed.is_explicit(i), heap.shown(i)),
+            (heap.twin_uavs.borrow().get(&i).copied(), heap.twin_srvs.borrow().get(&i).copied(), heap.depth_srvs.borrow().get(&i).copied()),
+        )).collect();
+        let words = |pages: &Option<Rc<Pages<Recording>>>, at: usize, n: usize| {
+            // SAFETY: these are initialized dwords allocated by view_addresses / view_strides.
+            unsafe { std::slice::from_raw_parts(pages.as_ref().unwrap().ptr().cast::<u32>().add(at), n) }.to_vec()
+        };
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        let strides = heap.strides.borrow();
+        let tables = (words(&strides, 0, N), words(&strides, views, N), words(&heap.addresses.borrow(), 0, 8 * N));
+        (slots, tables, h.backend.writes.get(), h.backend.replays.get(), h.typed_views.get(), h.resources_epoch.get())
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize
+    };
+    for step in 0..1200 {
+        for _ in 0..next() % 48 {
+            let slot = next() % N;
+            match next() % 10 {
+                0 => records[slot * 8..][..3].fill(0),
+                1 => records[slot * 8..][..3].copy_from_slice(&[0x3f80_0000, next() as u32, 7]),
+                _ => {
+                    let from = next() % kept.len();
+                    let bytes: [u32; 3] = source[from * 8..][..3].try_into().unwrap();
+                    records[slot * 8..][..3].copy_from_slice(&bytes);
+                }
+            }
+        }
+        let event = next() % 24;
+        let texture = Rc::new(next() % 50 + 100);
+        let first = next() % (N - 64);
+        let binding = Binding { table_entries: vec![(0, 64)], typed_buffers: next().is_multiple_of(2), ..Binding::default() };
+        for (h, heap) in &hosts {
+            match event {
+                0 => h.memory.mapped(A as usize, 0x10000, &pools[step % 3], 0),
+                1 => h.memory.mapped(A as usize + 0x10000, 0x10000, &pools[step % 3], 0x10000),
+                2 => h.memory.mapped(A as usize + 0x200_0000, 0x10000, &pools[2], 0),
+                3 => h.register_texture(keys[1], &texture),
+                4 => h.refresh_spans(),
+                _ => {}
+            }
+            let root = [Some(Root::Table(heap.clone(), first))];
+            let _tables = h.clean_tables.begin(h.table_clean);
+            h.remirror_tables(&root, Some(&binding));
+            h.materialize_typed_buffers(&root, Some(&binding), Some(heap));
+        }
+        assert_eq!(state(&hosts[1]), state(&hosts[0]), "step {step}, event {event}");
+    }
+    assert_eq!(hosts[0].0.replayed_in_run.get(), 0);
+    let (inside, all) = (hosts[1].0.replayed_in_run.get(), hosts[1].0.backend.replays.get());
+    assert!(inside > 2_000 && inside * 2 > all, "{inside} of {all} replays were made inside a run");
+    for key in keys { crate::descriptor::forget(key); }
+}

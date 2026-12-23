@@ -317,6 +317,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     cache_mirrors: bool,
     strict_sampled: bool,
     sampled_replay: bool,
+    /// `BAREMETAL_QUICK_REPLAY`: kept snapshots are replayed inside a quick run.
+    replay_in_run: bool,
     disjoint_slots: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -341,6 +343,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Buffer views answered from `entry_cache`, and verified answers that differed.
     entry_hits: Cell<u64>,
     entry_missed: Cell<u64>,
+    /// Snapshots replayed inside a quick run, for tests.
+    #[cfg(test)]
+    replayed_in_run: Cell<u64>,
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
@@ -480,7 +485,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
-    spans: RefCell<HashMap<(usize, usize), Span<B>>>,
+    spans: RefCell<CacheMap<(usize, usize), Span<B>>>,
     /// Span buffers whose range the title has mapped differently since, with the submission
     /// count they were replaced at and the backend's work mark then. The heap entries that showed
     /// one are written again at the next submission ([`Self::refresh_spans`]); the buffer is kept
@@ -1030,6 +1035,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             strict_sampled: baremetal_core::switches::STRICT_SAMPLED.on(),
             sampled_replay: baremetal_core::switches::SAMPLED_REPLAY.on(),
+            replay_in_run: baremetal_core::switches::QUICK_REPLAY.on(),
             disjoint_slots: baremetal_core::switches::DISJOINT_SLOTS.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
@@ -1050,6 +1056,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }),
             entry_hits: Cell::new(0),
             entry_missed: Cell::new(0),
+            #[cfg(test)]
+            replayed_in_run: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
             quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
@@ -4948,7 +4956,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes::<true>(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, |(index, record, kind)| {
+                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
                     mirror_entry(index, record, true, kind, classified);
                 }).unwrap_or(end);
                 checked += (exact_from - *at) as u64;

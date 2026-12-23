@@ -331,6 +331,35 @@ impl TitleViews {
         self.held += 1;
     }
 
+    /// [`Self::place`] for the entries written since the last look, in the order written, some twice.
+    /// Neither matters: a look drops stale members and orders what it finds. Ring writes jump
+    /// between a few upload MiB, so a short view waits in a small table of open lists instead of
+    /// walking the ordered index each time.
+    fn place_all(&mut self, moved: &[usize]) {
+        const OPEN: usize = 32;
+        let mut open: [(u64, Vec<usize>); OPEN] = std::array::from_fn(|_| (u64::MAX, Vec::new()));
+        let mut last = usize::MAX;
+        for &index in moved {
+            if index == last { continue; }
+            last = index;
+            let Some(&view) = self.entries.get(&index) else { continue };
+            let Some(mib) = Self::bucket(view.0, view.1) else {
+                self.place(index, view);
+                continue;
+            };
+            let (at, list) = &mut open[mib as usize % OPEN];
+            if *at != mib {
+                if !list.is_empty() { self.small.entry(*at).or_default().append(list); }
+                *at = mib;
+            }
+            list.push(index);
+            self.held += 1;
+        }
+        for (at, mut list) in open {
+            if !list.is_empty() { self.small.entry(at).or_default().append(&mut list); }
+        }
+    }
+
     /// Pages reached by [first, last] in a two-MiB window, in bytes relative to its start.
     /// A view shorter than one MiB can cross into the next bucket, but no farther.
     #[inline]
@@ -456,10 +485,7 @@ impl TitleViews {
     ) -> Vec<usize> {
         let mut moved = std::mem::take(&mut self.moved);
         if !self.rebuild {
-            Self::ordered_unique(&mut moved);
-            for &index in &moved {
-                if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
-            }
+            self.place_all(&moved);
         }
         moved.clear();
         self.moved = moved;
@@ -663,7 +689,7 @@ impl SlotOwners {
         }
     }
 
-    fn set(&mut self, index: usize, resource: Option<usize>) {
+    pub(super) fn set(&mut self, index: usize, resource: Option<usize>) {
         let Some(resource) = resource else { return self.remove(&index) };
         if self.get(&index) == Some(&resource) { return; }
         let slots = self.reverse.entry(resource).or_insert_with(|| Holders::Small { used: 0, slots: [0; 4] });
