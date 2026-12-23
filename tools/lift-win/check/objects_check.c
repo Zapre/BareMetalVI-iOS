@@ -399,12 +399,13 @@ static void ask(Obj *o) {
 }
 static void let_go(Obj *o) { u64 e = entry(o->id); o->wanted = 0; if (e) M8(e + 0x19) &= ~0x10; }
 
+static u32 exact;                       /* steps_check.c: every read is chosen at once and arrives when it says */
 static void issue(void) {
   /* the title's choice among what can be read: all of it here, a few left for a later round */
   u32 n = M32(ctx + 0x14); M32(ctx + 0x14) = 0;
   for (u32 i = 0; i < n; i++) {
     u32 id = M32(M64(ctx + 0x18) + 12 * i); Obj *o = obj(id); u64 e = entry(id);
-    if (!e || st(e) != 3 || o->reading || one_in(4)) continue;
+    if (!e || st(e) != 3 || o->reading || (!exact && one_in(4))) continue;
     CHECK(!o->loaded, "object %x is read though it is there", id);
     u64 item = RUN(0x9db960, pool, id, 0);
     if (!item) continue;
@@ -438,7 +439,7 @@ static void issue(void) {
       if (!lost) o->arrived |= 1 << p;
     }
     M8(item + 8) = 1; M8(item + 9) = 0; M64(item + 0x18) = 0x10000; M64(item + 0x20) = 0x20000; M64(item + 0x28) = o->size;
-    reading[nreading++] = (Read){item, second, {id, 3 << 16 | (u32)(o - ob), (o->raw ? 8 | 0x200000 : 9) | o->kind << 5, slot_of(item) | (o->raw ? slot_of(second) << 16 : 0xffff0000)}, rnd() % 4};
+    reading[nreading++] = (Read){item, second, {id, 3 << 16 | (u32)(o - ob), (o->raw ? 8 | 0x200000 : 9) | o->kind << 5, slot_of(item) | (o->raw ? slot_of(second) << 16 : 0xffff0000)}, exact ? ~0u : rnd() % 4};
   }
 }
 static u32 retries;

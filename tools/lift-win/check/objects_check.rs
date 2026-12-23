@@ -3,6 +3,9 @@
 
 #[path = "../../../crates/baremetal-hle/src/modules/offline_objects/loader.rs"]
 mod loader;
+#[cfg(steps)]
+#[path = "../../../crates/baremetal-hle/src/modules/load_steps.rs"]
+mod load_steps;
 
 use loader::{Host, Loader, METHODS, Missing, Range, Why};
 
@@ -89,4 +92,50 @@ pub extern "C" fn loader_counts(l: &Loader, out: &mut [u32; 5]) {
 pub extern "C" fn loader_stream(d: u64, form: u32, out: &mut [u32; 2]) {
     let (len, space) = loader::stream(d, form as u8).unwrap_or_default();
     *out = [len, space];
+}
+
+/// The rule for more walks in a long frame (steps_check.c).
+#[cfg(steps)]
+mod steps {
+    use super::load_steps;
+    struct Title(u64);
+    unsafe extern "C" {
+        fn steps_now() -> u64;
+        fn steps_pending() -> u32;
+        fn steps_rest();
+        fn steps_walk();
+    }
+    impl load_steps::Title for Title {
+        fn now_us(&self) -> u64 {
+            unsafe { steps_now() }
+        }
+        fn pending(&self) -> u32 {
+            unsafe { steps_pending() }
+        }
+        fn state(&self) -> u64 {
+            steps_state(self.0)
+        }
+        fn rest(&self) {
+            unsafe { steps_rest() }
+        }
+        fn walk(&self) {
+            unsafe { steps_walk() }
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn steps_new() -> *mut load_steps::Steps {
+        Box::into_raw(Box::default())
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn steps_free(s: *mut load_steps::Steps) {
+        drop(unsafe { Box::from_raw(s) });
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn steps_after_walk(s: &mut load_steps::Steps, loader: u64, budget_us: u64) -> u32 {
+        s.after_walk(&Title(loader), budget_us)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn steps_state(loader: u64) -> u64 {
+        unsafe { load_steps::counted(loader as usize) }
+    }
 }

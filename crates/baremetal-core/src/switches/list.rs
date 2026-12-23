@@ -25,6 +25,8 @@ super::switches! {
         "Host heap blocks from this many KiB are followed by who asked for them, a stack walk each; 128 names more owners";
     LAZY_BLOCKS: Bool = "on", Host, KillSwitch, UnlessZero,
         "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
+    LOAD_STEPS: String = "off", Host, Experimental, Value,
+        "Long frames walk the title's object loader more than once: ms a frame it may take (on = 25); off = one walk a frame";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     MAP_FAST: Bool = "off", Host, Experimental, OnlyOne,
