@@ -787,6 +787,14 @@ fn prepare(start: Start) -> Result<Running> {
     // Offline, a movie of which nothing is there is known by who reads it (`BAREMETAL_OFFLINE_GAPS_ASKER`).
     #[cfg(target_arch = "aarch64")]
     crate::modules::movie_reads::watch(&image);
+    // Packs without the texture levels the host never shows: no setting may ask for them.
+    if let Some(dir) = std::env::var_os("BAREMETAL_GPK_DIR") {
+        let levels = crate::modules::gpk::levels_left_out(std::path::Path::new(&dir));
+        if levels != 0 {
+            tracing::info!(levels, "gpk: the packs leave out the texture levels that are never shown");
+            baremetal_gpu::native::textures::levels_are_left_out();
+        }
+    }
     stage("imports bound");
 
     // The manifest names the title and its storage; the console's fixed drives are the package

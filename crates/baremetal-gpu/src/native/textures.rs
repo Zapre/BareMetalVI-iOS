@@ -43,6 +43,7 @@ pub(crate) mod bake;
 pub(super) mod incoming;
 pub(super) mod marks;
 mod retained;
+pub use retained::levels_are_left_out;
 mod staging;
 mod subresource;
 
