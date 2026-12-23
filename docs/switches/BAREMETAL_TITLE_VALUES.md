@@ -45,6 +45,8 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `far_faces` | 20 | Metres from which a face seen only in a shadow keeps a plain shape |
 | `hair_step` | 0 | Lower thins hair out with the distance: `-4`, at the least `-8` |
 | `anim_far`, `anim_far_8` | 50, 1000 | Metres from which people are animated every third frame |
+| `people_every` | 1 | `4`: people far away get a new pose in one of four frames at least, and walk on in between; 1 to 16 |
+| `people_from` | 25 | Metres from which `people_every` counts, 5 to 1000 |
 | `motion` | 1 | 0 to 4; with `0` people's motion turns simple at the shortest distances |
 | `people`, `scenario_people` | 1 | Factors on the people that walk about, that stand in scenes. Story people stay |
 | `people2`, `scenario2` | 0.75, 1 | Set by the title with the two above. Nothing was found that reads them |
@@ -57,6 +59,11 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `voices` | 235 | Sounds that are mixed at once |
 | `voice_budget` | 1500 | What they may cost together |
 | `sound_low_now`, `sound_mask` | 0, 0 | `1` and `3` together: a sound gets its full update every fourth time (`7`: every eighth). The title clears the mask in every frame, so it works only while it is held here. `1` as the mask takes other paths that never run in this build |
+
+`task:<hex offset of its graph's word>/<hex hash>=<n>` has one task of the title's frame run in one of n frames,
+2 to 16, or in none with `0`. What comes after it in the graph runs all the same. Most tasks hand something
+over to others, often by turns between two buffers: leave a task out only when it is known what reads its work.
+`task:9F13F20/9E079FC7=4` works out the rooms and openings around the sounds in one of four frames.
 
 ## What it does
 
@@ -82,6 +89,13 @@ value back.
   the title is refused every load, as at any full budget: to go lower, a new launch is gentler.
 - `meters` is a word of each loudness meter. They are looked for every 60 frames, as the title makes more of them
   at a load; one that does not look like a meter is not written. The log says how many there were at the change.
+- `people_every` uses the title's own way for people who are not in the picture: a pose is worked out in some
+  frames only, for all the time since the last one. The title does that for eight people a frame; here everyone
+  beyond `people_from` is among them, and whoever was drawn and has waited n frames gets a pose. People the title
+  keeps out of it (stories do) stay out, and so does everyone nearer. At few frames a second it is seen. Together
+  with `task:` it is taken back in a loading screen and before a reset, for as long as they last.
+- A `task:` that is not found exactly once, or that the title itself leaves out at times, gives one warning and is
+  looked for again every 120 frames.
 - `rt_off` is a byte in one of the title's drawing phases. The phase is looked for in the title's list (30 to
   60 phases, each address checked before it is read); a list that looks different gives one warning, and the
   other values are held.

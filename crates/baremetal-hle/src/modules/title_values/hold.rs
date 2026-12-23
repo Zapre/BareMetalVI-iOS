@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 use super::table::{Item, Kind, Place, Rule, parse, put};
+use super::turns::Turns;
 use super::{MIXER, PHASES, POOL_SIZE, POOL_USED};
 
 /// In the manager: the list of the phases (eight bytes each) and how many there are.
@@ -475,6 +476,7 @@ pub(super) struct Holder {
     leaving: Option<Held>,
     phases: Phases,
     meters: Meters,
+    turns: Turns,
 }
 
 impl Holder {
@@ -498,6 +500,7 @@ impl Holder {
                 wait: 0,
                 set: 0,
             },
+            turns: Turns::new(read),
         }
     }
 
@@ -533,6 +536,8 @@ impl Holder {
         // SAFETY: the image's word.
         let manager = unsafe { word(self.base + PHASES) };
         if manager == 0 {
+            // SAFETY: the caller's promise.
+            unsafe { self.turns.rest(self.base) };
             return None;
         }
         let items = self.due(next());
@@ -541,13 +546,19 @@ impl Holder {
         // SAFETY: the caller's promise, with a renderer.
         if items.is_none() && unsafe { self.as_left(manager) } {
             // SAFETY: as above.
-            unsafe { self.meters.frame(self.base) };
+            unsafe {
+                self.meters.frame(self.base);
+                self.turns.frame(self.base);
+            }
             return None;
         }
         // SAFETY: as above.
         let back = items.and_then(|items| unsafe { self.change(items, manager) });
         // SAFETY: as above.
-        unsafe { self.meters.frame(self.base) };
+        unsafe {
+            self.meters.frame(self.base);
+            self.turns.frame(self.base);
+        }
         let pool = Pool(self.base);
         self.left.clear();
         for held in &mut self.held {
@@ -560,7 +571,7 @@ impl Holder {
                     phase + at
                 }
                 // Not among these (`change`).
-                Place::Meters => continue,
+                _ => continue,
             };
             // SAFETY: a place of the known build's writable data (`table`), or the phase found above.
             self.left.push(unsafe { held.hold(at, pool) });
@@ -599,7 +610,8 @@ impl Holder {
         }
         // A cascade that was drawn until now is left out: what was held stays for a while, without a sun.
         let held = self.held.iter().map(|h| &h.item);
-        let mut first: Vec<Item> = held.chain(&self.meters.asked).cloned().collect();
+        let held = held.chain(&self.meters.asked).chain(self.turns.items());
+        let mut first: Vec<Item> = held.cloned().collect();
         for mut sun in parse(NO_SUN).items {
             sun.name = NO_SUN_NAME.into();
             put(&mut first, sun);
@@ -617,6 +629,7 @@ impl Holder {
         let mut gone = std::mem::take(&mut self.held);
         gone.extend(self.leaving.take());
         let mut meters = None;
+        let (turns, items): (Vec<_>, Vec<_>) = items.into_iter().partition(Turns::takes);
         for item in items {
             if item.place == Place::Meters {
                 meters = Some(item);
@@ -633,7 +646,10 @@ impl Holder {
             self.held.push(held);
         }
         // SAFETY: the caller's promise.
-        let meters = unsafe { self.meters.change(meters, self.base) };
+        let (meters, turns) = unsafe {
+            let meters = self.meters.change(meters, self.base);
+            (meters, self.turns.change(turns, self.base))
+        };
         let mut back = Vec::new();
         for mut held in gone {
             let stands = match held.item.place {
@@ -644,7 +660,7 @@ impl Holder {
                         .phase(manager, kind, at)
                         .is_some_and(|p| p + at == held.at)
                 },
-                Place::Meters => false,
+                _ => false,
             };
             if !stands {
                 continue;
@@ -669,6 +685,7 @@ impl Holder {
             }
         }
         back.extend(meters);
+        back.extend(turns);
         let phase = |h: &Held| matches!(h.item.place, Place::Phase { .. });
         if !self.held.iter().any(phase) {
             self.phases.found = Found::default();
@@ -690,6 +707,17 @@ impl Holder {
             // SAFETY: a place of the image that was held before.
             unsafe { held.give_back() };
         }
+        // SAFETY: the caller's promise.
+        unsafe { self.rest() };
+    }
+
+    /// Nothing is done in turns until the next frame's end: the title is about to load, or loads.
+    ///
+    /// # Safety
+    /// `base` is the mapped image of the known build.
+    pub(super) unsafe fn rest(&mut self) {
+        // SAFETY: the caller's image.
+        unsafe { self.turns.rest(self.base) };
     }
 
     /// What is held and what the title had there, for the log.
@@ -723,7 +751,13 @@ impl Holder {
                 meters.name, self.meters.set
             );
         }
-        let held = match self.held.len() + usize::from(self.meters.asked.is_some()) {
+        let turns = self.turns.line();
+        for turn in &turns {
+            let sep = if line.is_empty() { "" } else { ", " };
+            let _ = write!(line, "{sep}{turn}");
+        }
+        let meters = usize::from(self.meters.asked.is_some());
+        let held = match self.held.len() + meters + turns.len() {
             0 => "none held".to_owned(),
             n => format!("{n} held: {line}"),
         };

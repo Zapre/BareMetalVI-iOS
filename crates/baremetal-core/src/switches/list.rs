@@ -68,7 +68,7 @@ super::switches! {
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
     TITLE_VALUES: List = "unset", Host, Experimental, Value,
-        "Numbers held in the title's data: names (sun_min=1e9,rt_off=1) or @<hex offset>:<f32|i32|u32|u64|u8>=<n>; off = none";
+        "Numbers held in the title's data: names (sun_min=1e9), @<hex offset>:<f32|i32|u32|u64|u8>=<n>, task:...; off = none";
     TITLE_VALUES_FILE: String = "title-values.txt in Documents on iOS, else unset", Host, Experimental, Value,
         "File with more of them, read again in play when it changes; an item in it wins over the switch's; off = no file";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
