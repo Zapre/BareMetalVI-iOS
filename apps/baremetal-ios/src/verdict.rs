@@ -12,6 +12,9 @@
 //! 4. `exit()` or a close iOS announced;
 //! 5. nothing said: the heartbeat's memory figures decide between a kill for memory and a close.
 //!
+//! A game that had stood at one frame for a minute or more was frozen (`standing.rs`): a close after
+//! that is not how the run ended, and the verdict says so.
+//!
 //! A GPU the host had stopped (`baremetal_metal::revoked::stopped_line`) is named whatever ended
 //! the run after it: a run that stands after a stop is the stop's aftermath, and whoever closed it,
 //! by hand or a watchdog, did not cause it.
@@ -151,10 +154,16 @@ impl Previous {
         })
     }
 
+    /// For how many seconds the game had stood at one frame, when that is long enough to be frozen.
+    fn stood(&self) -> Option<u64> {
+        field(self.alive.as_deref()?, "stood").filter(|&s| s >= u64::from(crate::standing::FROZEN_S))
+    }
+
     /// The verdict, as log lines. `unfinished` is the stage the run was in when it ended.
     pub fn lines(&self, unfinished: Option<&str>) -> Vec<String> {
         let mut out = Vec::new();
         let stage = unfinished.unwrap_or("no stage");
+        let stood = self.stood();
         if let Some(unhandled) = &self.unhandled {
             out.push(format!(
                 "LAST RUN: the title crashed (unhandled exception) during '{stage}': a fault in the title's own code that nothing handled. Not a memory kill. Its last words:"
@@ -183,6 +192,8 @@ impl Previous {
             if unfinished.is_some() {
                 out.push(if self.gpu_stopped.is_some() {
                     format!("LAST RUN: CLOSED AFTER THE GPU STOPPED during '{stage}': the run was over at the stop; iOS told the app it was being closed.")
+                } else if stood.is_some() {
+                    format!("LAST RUN: THE GAME FROZE during '{stage}'; then iOS told the app it was being closed (swiped away, or ended by the system).")
                 } else {
                     format!("LAST RUN: CLOSED during '{stage}': iOS told the app it was being closed (swiped away, or ended by the system).")
                 });
@@ -199,6 +210,8 @@ impl Previous {
                         "ENDED AFTER THE GPU STOPPED (the run was over at the stop; then closed by hand or ended by iOS)"
                     } else if available < LOW_MB || recent {
                         "most likely KILLED BY iOS FOR MEMORY"
+                    } else if stood.is_some() {
+                        "THE GAME FROZE (then it was closed by hand or ended by iOS)"
                     } else if get("foreground") == 0 {
                         "ended while in the background (iOS ends background apps freely)"
                     } else {
@@ -228,6 +241,9 @@ impl Previous {
             // The stop, whatever ended the run after it.
             if let Some(stopped) = &self.gpu_stopped {
                 out.push(format!("LAST RUN:   {stopped}"));
+            }
+            if let Some(stood) = stood {
+                out.push(format!("LAST RUN:   the game had stood at one frame for {stood} s"));
             }
             out.push("LAST RUN: nothing starts by itself now. MetricKit lines below, if any, are the system's own account.".to_owned());
         }
@@ -537,6 +553,45 @@ mod tests {
             ["last run: ended in order (or this is the first)"]
         );
         assert_eq!(Previous::read("", None, None).lines(None).len(), 1);
+    }
+
+    #[test]
+    fn a_frozen_game_is_not_put_down_as_closed_by_hand() {
+        let tail = format!("{START}\n INFO something\n");
+        let closed = format!("{tail}CLOSED: iOS told the app it is being closed (applicationWillTerminate)\n");
+        let verdict = |tail: &str, alive: &str, stop: Option<&str>| {
+            Previous::read(tail, Some(alive.into()), stop.map(str::to_owned)).lines(Some("boot"))
+        };
+        let stands = |s: u32| format!("{ALIVE_SPARE} stood={s}");
+        for (tail, first) in [
+            (&tail, "LAST RUN: THE GAME FROZE (then it was closed by hand or ended by iOS) during 'boot'"),
+            (&closed, "LAST RUN: THE GAME FROZE during 'boot'; then iOS told the app it was being closed"),
+        ] {
+            let lines = verdict(tail, &stands(90), None);
+            assert!(lines[0].starts_with(first), "{lines:#?}");
+            assert!(lines.iter().any(|l| l == "LAST RUN:   the game had stood at one frame for 90 s"), "{lines:#?}");
+        }
+        // Left first, closed then: it was frozen all the same.
+        let away = stands(90).replace("foreground=1", "foreground=0");
+        assert!(verdict(&tail, &away, None)[0].starts_with("LAST RUN: THE GAME FROZE"));
+        // A slow moment is no frozen game.
+        assert!(verdict(&tail, &stands(59), None)[0].starts_with("LAST RUN: KILLED OR CLOSED WITH MEMORY TO SPARE"));
+        assert!(verdict(&closed, &stands(59), None)[0].starts_with("LAST RUN: CLOSED during 'boot'"));
+        // What really ended the run comes first, and the stand is named with it.
+        let full = "unix=100 footprint_mb=6400 available_mb=120 warnings=0 last_warning=0 foreground=1 stood=90";
+        for (lines, first) in [
+            (verdict(&tail, full, None), "LAST RUN: most likely KILLED BY iOS FOR MEMORY"),
+            (verdict(&tail, &stands(90), Some(STOP)), "LAST RUN: ENDED AFTER THE GPU STOPPED"),
+            (verdict(&unhandled_tail(), &stands(90), None), "LAST RUN: the title crashed (unhandled exception)"),
+        ] {
+            assert!(lines[0].starts_with(first), "{lines:#?}");
+            assert!(lines.iter().any(|l| l.contains("stood at one frame for 90 s")), "{lines:#?}");
+        }
+        // The game ended in order: its last frame stands for as long as the app stays open.
+        assert_eq!(
+            Previous::read(&tail, Some(stands(900)), None).lines(None),
+            ["last run: ended in order (or this is the first)"]
+        );
     }
 
     #[test]

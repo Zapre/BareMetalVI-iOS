@@ -9,7 +9,8 @@
 //! - a heartbeat, `Documents/logs/alive.txt`, rewritten every second with the footprint, the
 //!   memory left before the limit, the count and time of memory warnings and whether the app was in
 //!   front. A run that ends with no last words, little memory left and warnings just before was
-//!   killed for memory; one that ends with plenty left was not;
+//!   killed for memory; one that ends with plenty left was not. It also says for how many seconds the
+//!   game had stood at one frame (`standing.rs`): a frozen game ends with somebody closing it;
 //! - MetricKit, which hands the app the system's own diagnostics (a crash report with its signal
 //!   and termination reason, usually at the next launch) and exit counts by cause (memory limit,
 //!   memory pressure, watchdog, bad access: about once a day). Each payload is saved as JSON
@@ -74,6 +75,7 @@ pub fn start_heartbeat() {
         };
         let mut stop_noted = false;
         let mut meter = crate::display_rate::Meter::default();
+        let mut standing = crate::standing::Standing::default();
         loop {
             // A GPU stop, once: the next launch's verdict names it (`read_previous`).
             if !stop_noted && let Some(line) = baremetal_metal::revoked::stopped_line() {
@@ -97,8 +99,12 @@ pub fn start_heartbeat() {
                     display.over_100_ms, io.from_overlay, io.refused, io.fetches, crate::miss::libraries(), crate::data::offline()
                 );
             }
+            let stood = standing.look(baremetal_hle::stall::title_frame(), uninterrupted);
+            if stood == crate::standing::FROZEN_S {
+                logln!("frozen: the game has stood at one frame for {stood} s");
+            }
             let record = format!(
-                "unix={} footprint_mb={footprint} available_mb={available} warnings={} last_warning={} foreground={}",
+                "unix={} footprint_mb={footprint} available_mb={available} warnings={} last_warning={} foreground={} stood={stood}",
                 now(),
                 WARNINGS.load(Ordering::Relaxed),
                 LAST_WARNING.load(Ordering::Relaxed),
