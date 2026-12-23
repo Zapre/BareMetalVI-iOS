@@ -656,6 +656,20 @@ fn the_index_finds_every_texture_a_range_touches() {
 /// edited all along gives the same picture whether snapshots are kept or not.
 #[test]
 fn mr_gpu_kept_mirrors_show_what_dropped_ones_do_while_textures_are_made_again() {
+    kept_and_dropped_mirrors_live_alike(1..25);
+}
+
+/// The same with many more lives, a quarter of an hour in one process: the seeds of
+/// `KEPT_MIRROR_SEEDS=<from>-<to>`, so that several processes can share them.
+#[test]
+#[ignore = "takes a quarter of an hour, run it before a release"]
+fn mr_gpu_kept_mirrors_show_what_dropped_ones_do_for_many_lives() {
+    let seeds = std::env::var("KEPT_MIRROR_SEEDS").unwrap_or_else(|_| "25-400".into());
+    let (from, to) = seeds.split_once('-').expect("<from>-<to>");
+    kept_and_dropped_mirrors_live_alike(from.parse().unwrap()..to.parse().unwrap());
+}
+
+fn kept_and_dropped_mirrors_live_alike(seeds: std::ops::Range<u64>) {
     use crate::native::command_verify::PrepMode;
     let life = |seed: u64, keep: PrepMode, fill_first: bool| {
         let mut s = Tables::new(true);
@@ -744,7 +758,7 @@ fn mr_gpu_kept_mirrors_show_what_dropped_ones_do_while_textures_are_made_again()
         (seen, s.t.host.mr_different())
     };
     let mut differ = [0usize; 3];
-    for seed in 1..400 {
+    for seed in seeds {
         for fill_first in [false, true] {
             let (off, _) = life(seed, PrepMode::Off, fill_first);
             for (n, keep) in [PrepMode::Off, PrepMode::On, PrepMode::Verify].into_iter().enumerate() {
