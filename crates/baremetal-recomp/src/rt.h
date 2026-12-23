@@ -292,6 +292,55 @@ RT_INL X128 y_ld128(const u8 *p) { return ld128(p); }
 RT_INL void y_st128(u8 *p, X128 v) { st128(p, v); }
 RT_INL X128 yt_ld128(const u8 *p) { return ld128(p); }
 RT_INL void yt_st128(u8 *p, X128 v) { st128(p, v); }
+/*   n_ld*, n_st* no order at all, for a function on one of tighten.py's lists: its stack is seen by no other thread, or
+ *                all it touches is data that threads hand over with an ordered access elsewhere. nt_*, ns_*, na_* are
+ *                the same; the letter says which form stood there. */
+RT_INL void n_st8(u8 *p, u64 v) { *p = (u8)v; }
+RT_INL void n_st16(u8 *p, u64 v) { st16(p, v); }
+RT_INL void n_st32(u8 *p, u64 v) { st32(p, v); }
+RT_INL void n_st64(u8 *p, u64 v) { st64(p, v); }
+RT_INL void n_st128(u8 *p, X128 v) { st128(p, v); }
+#define n_ld8 k_ld8
+#define n_ld16 k_ld16
+#define n_ld32 k_ld32
+#define n_ld64 k_ld64
+#define n_ld128 k_ld128
+#define n_ldx8 k_ldx8
+#define n_ldx16 k_ldx16
+#define n_ldx32 k_ldx32
+#define n_ldx64 k_ldx64
+#define nt_ld16 n_ld16
+#define nt_ld32 n_ld32
+#define nt_ld64 n_ld64
+#define nt_ldx16 n_ldx16
+#define nt_ldx32 n_ldx32
+#define nt_ldx64 n_ldx64
+#define nt_st16 n_st16
+#define nt_st32 n_st32
+#define nt_st64 n_st64
+#define na_ld16 n_ld16
+#define na_ld32 n_ld32
+#define na_ld64 n_ld64
+#define na_ldx16 n_ldx16
+#define na_ldx32 n_ldx32
+#define na_ldx64 n_ldx64
+#define na_st16 n_st16
+#define na_st32 n_st32
+#define na_st64 n_st64
+#define ns_ld8 n_ld8
+#define ns_ld16 n_ld16
+#define ns_ld32 n_ld32
+#define ns_ld64 n_ld64
+#define ns_ld128 n_ld128
+#define ns_ldx8 n_ldx8
+#define ns_ldx16 n_ldx16
+#define ns_ldx32 n_ldx32
+#define ns_ldx64 n_ldx64
+#define ns_st8 n_st8
+#define ns_st16 n_st16
+#define ns_st32 n_st32
+#define ns_st64 n_st64
+#define ns_st128 n_st128
 /* A block copy the lifter wrote with plain loads (rep movs, a masked load) is ordered before what follows. */
 #if defined(RT_TSO) || defined(RT_TSO_ALL)
 #define RT_BLOCK_LOADED() RT_ORD_LD()
