@@ -19,6 +19,8 @@ pub mod display;
 pub mod dsp;
 #[cfg(target_vendor = "apple")]
 pub mod dstorage;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) mod films;
 pub mod gpk;
 #[cfg(target_vendor = "apple")]
 mod read_cache;
