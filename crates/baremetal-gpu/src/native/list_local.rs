@@ -1103,7 +1103,9 @@ pub(super) fn build_segments(
         return vec![(l.list.with_cmds_and_notes(cmds), l.waits_slice().to_vec())];
     }
     let done_len = l.done.len();
-    let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
+    let mut counts = vec![0; done_len + 1];
+    l.fast.cmds.iter().for_each(|(seg, ..)| counts[(*seg).min(done_len)] += 1);
+    let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = counts.into_iter().map(Vec::with_capacity).collect();
     for (seg, pos, fcmd) in &l.fast.cmds {
         fcmd.each_cmd(l, t, |cmd| by_seg[(*seg).min(done_len)].push((*pos, cmd)));
     }
