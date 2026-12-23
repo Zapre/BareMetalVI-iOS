@@ -32,6 +32,8 @@ pub(in crate::native) enum Why {
     Upgraded,
     /// One the budget had shrunk is named again or fits again ([`Title::restore_shrunk`]).
     Restored,
+    /// One the budget's last resort had cut gets back the size it had (`patience.rs`).
+    Uncut,
     /// Its memory holds something else (`marks.rs`).
     Changed,
 }
@@ -410,9 +412,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// The wish for texture `key` comes to nothing: it keeps the copy it has.
     fn drop_wish(&mut self, key: usize) {
-        if self.incoming.wishes.remove(&key).is_some_and(|w| w.why == Why::Shrunk) {
-            self.shrunk.remove(&key);
-            self.trim_if_coarser(key);
+        match self.incoming.wishes.remove(&key).map(|w| w.why) {
+            Some(Why::Shrunk) => {
+                self.shrunk.remove(&key);
+                self.trim_if_coarser(key);
+            }
+            Some(Why::Uncut) => self.patience.cut_again(key),
+            _ => {}
         }
     }
 
@@ -447,6 +453,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.drop_wish(key);
             return;
         }
+        if self.incoming.wishes.get(&key).is_some_and(|w| w.why == Why::Uncut && w.made.is_none()) {
+            self.incoming.wishes.remove(&key);
+        }
         if !self.may_wish(key) {
             return;
         }
@@ -464,6 +473,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             None => self.ask_later(key),
         }
+    }
+
+    /// Texture `key`, which the last resort cut, gets back its levels from `levels` down once they
+    /// are filled. `false` when it may not be asked for now.
+    pub(super) fn wish_uncut(&mut self, key: usize, levels: usize) -> bool {
+        self.may_wish(key) && self.wish(key, Why::Uncut, levels)
     }
 
     /// The memory of texture `key` holds other bytes than its copy (`marks.rs`): the copy is made
@@ -520,7 +535,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let dropped = match found {
             // The GPU's or another switch's by now: read again whole at the next sync.
             Found::New(d) if t.sync_size_at(d) != r.bytes => return None,
-            Found::New(d) if d >= t.dropped && matches!(why, Why::Upgraded | Why::Restored) => {
+            Found::New(d) if d >= t.dropped && matches!(why, Why::Upgraded | Why::Restored | Why::Uncut) => {
                 // The finer levels are mapped and still empty.
                 if d == t.dropped {
                     r.own = None;
@@ -607,6 +622,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.put_in_place(key, tex, dropped, &desc, floor)?;
         match why {
             Why::Shrunk => {}
+            // Still smaller on purpose, until it is named, unless that was its whole size.
+            Why::Uncut => {
+                if dropped <= floor {
+                    self.shrunk.remove(&key);
+                }
+            }
             Why::Restored | Why::Upgraded => {
                 self.shrunk.remove(&key);
                 self.trimmed.remove(&key);
@@ -628,7 +649,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
         }
         DONE[match why {
-            Why::Restored => 0,
+            Why::Restored | Why::Uncut => 0,
             Why::Upgraded => 1,
             Why::Shrunk => 2,
             Why::Changed => 6,
