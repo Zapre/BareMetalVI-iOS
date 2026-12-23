@@ -409,7 +409,9 @@ fn what_stays_of_a_game_that_goes_on() {
                 t.completed();
             }
         }
-        // The recording keeps what it was shown.
+        // The recording keeps what it was shown, and so does the host's list for tests, which the
+        // game's build does not have: 16 MiB after 17,280 frames.
+        FOLLOW_MIRRORED.with(|m| m.borrow_mut().clear());
         t.host.backend.take_shown();
         t.host.backend.signalled.borrow_mut().clear();
         t.host.backend.buffers.borrow_mut().clear();
