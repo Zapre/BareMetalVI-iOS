@@ -456,6 +456,84 @@ mod tests {
             / moved.len() as f64
     }
 
+    /// Whatever the title does (frames in any rhythm, pictures and planes that never come, cuts, a
+    /// stop): the moment shown never goes back, is one the pictures can show, and once the title
+    /// stops its last picture is shown as it is.
+    #[test]
+    fn whatever_the_title_does_the_moment_shown_is_a_possible_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f64 / (1u64 << 24) as f64
+        };
+        for round in 0..300 {
+            let behind = [1.0, 0.8, 0.5, 0.0][round % 4];
+            let (mut line, mut pacer) = (Timeline::new(30.0, behind, 4.0), Pacer::new(30.0));
+            let (typical, lead) = (0.03 + 0.4 * next(), 0.7 * next());
+            let mut at = 1.0;
+            let mut turned = 0.0;
+            let mut frames = vec![];
+            for number in 0..60u64 {
+                at += typical * (0.2 + 2.0 * next()) + if next() < 0.03 { 3.0 } else { 0.0 };
+                turned += if next() < 0.05 { 2.0 } else { 0.05 };
+                let (planes, lost, late) = (next() > 0.05, next() < 0.07, 0.3 * lead * next());
+                frames.push((
+                    number,
+                    at,
+                    at + lead + late,
+                    turned,
+                    planes,
+                    lost && number < 59,
+                ));
+            }
+            let end = frames.last().map_or(0.0, |f| f.2) + 4.0;
+            let (mut over, mut now, mut before) = (0, 1.0, f64::MIN);
+            let mut came = vec![false; frames.len()];
+            let mut last = None;
+            while now < end {
+                now = pacer.due(false).max(now);
+                while over < frames.len() && frames[over].1 <= now {
+                    let (number, at, _, turned, planes, _) = frames[over];
+                    let view = camera([0.0, 0.0, 2.0], turned, 0.0);
+                    assert_eq!(line.handed_over(at, Some(view), planes), number);
+                    over += 1;
+                }
+                for f in &frames[..over] {
+                    if f.2 <= now && !f.5 && !came[f.0 as usize] {
+                        came[f.0 as usize] = true;
+                        line.arrived(f.2, f.0);
+                    }
+                }
+                let Some(shown) = line.show(pacer.went(now)) else {
+                    continue;
+                };
+                let moment = line.shown.expect("just shown").1;
+                // The next step may be twice as long as the last.
+                let most = if behind == 1.0 { 0.0 } else { 2.0 };
+                let what = format!("round {round}, behind {behind}, at {now:.3}: {shown:?}");
+                assert!(shown.ahead.is_finite(), "{what}");
+                assert!((-1.001..=most + 0.001).contains(&shown.ahead), "{what}");
+                assert!(shown.before.is_none() || shown.ahead < 0.0, "{what}");
+                assert!(
+                    moment >= before - 1e-9,
+                    "back by {}: {what}",
+                    before - moment
+                );
+                before = moment;
+                last = Some((shown.number, shown.ahead));
+            }
+            // It comes to rest there ever more slowly.
+            let (number, ahead) = last.expect("something was shown");
+            assert_eq!(number, 59, "round {round}, behind {behind}");
+            assert!(
+                ahead.abs() < 0.05,
+                "round {round}, behind {behind}: {ahead}"
+            );
+        }
+    }
+
     #[test]
     fn even_frames_are_shown_evenly_half_a_step_around_each_picture() {
         for per_second in [6.0, 10.0, 15.0] {

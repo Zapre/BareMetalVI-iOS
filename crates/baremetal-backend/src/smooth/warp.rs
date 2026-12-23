@@ -1342,6 +1342,141 @@ mod tests {
         }
     }
 
+    /// The picture `ahead` of the second of two, all of them `size` texels, as [`Two`] makes it at
+    /// its own small size: there the five points compared are as far apart as a film's bar is high.
+    fn made(
+        size: [i32; 2],
+        paint: &dyn Fn([f32; 2], f32) -> [f32; 3],
+        says: &dyn Fn([f32; 2], f32) -> (f32, Option<[f32; 2]>),
+        ahead: f32,
+    ) -> Vec<([f32; 2], [f32; 3])> {
+        let n = size[0] * size[1];
+        let cell = |i: i32| [i % size[0], i / size[0]];
+        let points = || (0..n).map(|i| centre(size, cell(i)));
+        let pictures: [Vec<[f32; 4]>; 2] = [0.0, 1.0].map(|t| {
+            let texel = |q| {
+                let [r, g, b] = paint(q, t);
+                [r, g, b, 1.0]
+            };
+            points().map(texel).collect()
+        });
+        let texels = [0.0, 1.0].map(|t| points().map(|p| says(p, t)).collect::<Vec<_>>());
+        let [was, now] = [0, 1].map(|i: usize| Image {
+            size,
+            texels: &pictures[i],
+        });
+        let before = Warp::straight(-1.0);
+        let all = |i: usize, pair: Option<&Pair>| -> Vec<Flow> {
+            let planes = Planes {
+                size,
+                texels: &texels[i],
+            };
+            (0..n)
+                .map(|i| planes.tested(&before, cell(i), pair))
+                .collect()
+        };
+        let first = all(0, None);
+        let pair = Pair {
+            now,
+            was,
+            flows: &first,
+        };
+        let flows = all(1, Some(&pair));
+        let field = Field {
+            size,
+            flows: &flows,
+        };
+        let warp = Warp::straight(ahead);
+        let marks = field.close_all(&field.land_all(&warp));
+        let older = Older {
+            before: &before,
+            warp: &Warp::straight(1.0 + ahead),
+            flows: &first,
+        };
+        let ways = (0..n).map(|i| field.settle(&warp, &older, &marks, cell(i)));
+        let ways = Ways {
+            size,
+            ways: ways.collect(),
+        };
+        points()
+            .map(|q| (q, shown(&now, Some(&was), &ways, false, ahead, q)))
+            .collect()
+    }
+
+    /// As [`black_bars_stay_out_of_the_picture`], but the picture between the bars moves by more
+    /// than a bar is high in one step of the title, as it does at three to five pictures a second,
+    /// or the title has something nearer behind the bar: what comes out of the bar was hidden.
+    #[test]
+    fn black_bars_stay_black_when_the_picture_moves_fast() {
+        // As high as the title's own: 40 of 720 lines.
+        const BAR: f32 = 40.0 / 720.0;
+        let bars = |p: [f32; 2]| !(BAR..1.0 - BAR).contains(&p[1]);
+        let mut lit = vec![];
+        for (what, up, ground) in [("fast", 0.08, 0.02), ("ground", 0.04, 0.5)] {
+            for by in [[0.05, up], [-0.05, up], [0.05, -up], [-0.05, -up]] {
+                let paint = |p: [f32; 2], t: f32| match bars(p) {
+                    true => [0.0; 3],
+                    false => cloth([p[0] + by[0] * t, p[1] + by[1] * t]).map(|c| 0.3 + 0.7 * c),
+                };
+                // Behind the bars the title has the sky too, or ground.
+                let says = |p: [f32; 2], _| (if bars(p) { ground } else { 0.02 }, Some(by));
+                for ahead in [-0.75, -0.5, -0.25] {
+                    let deep = |q: [f32; 2]| q[1].min(1.0 - q[1]) < BAR - 0.01;
+                    let all: Vec<_> = (made([320, 180], &paint, &says, ahead).into_iter())
+                        .filter(|(q, _)| deep(*q))
+                        .collect();
+                    let bright = |c: [f32; 3]| c[0].max(c[1]).max(c[2]) >= 0.2;
+                    let n = all.iter().filter(|(_, c)| bright(*c)).count();
+                    if n > 0 {
+                        lit.push(format!(
+                            "{what} {by:?} at {ahead}: {:.1} % of the bars",
+                            100.0 * n as f32 / all.len() as f32
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            lit.is_empty(),
+            "lit inside the bars, black in both pictures: {lit:#?}"
+        );
+    }
+
+    /// How much of the way a thing of one colour, `dark` bright, that moves by eight texels a step
+    /// before a bright wall has lost of its width half way between the two pictures.
+    fn lost_of(dark: f32) -> f32 {
+        let by = 8.0 / SIZE[0] as f32;
+        let holds = |p: [f32; 2], t: f32| {
+            (0.35 + by * t..0.55 + by * t).contains(&p[0]) && (0.25..0.8).contains(&p[1])
+        };
+        let paint = |p: [f32; 2], t: f32| match holds(p, t) {
+            true => [dark; 3],
+            false => cloth([p[1], p[0]]).map(|c| 0.5 + 0.5 * c),
+        };
+        let says = |p: [f32; 2], t: f32| match holds(p, t) {
+            true => (0.5, Some([-by, 0.0])),
+            false => (0.05, Some([0.0; 2])),
+        };
+        let two = Two::new(paint, says);
+        let row: Vec<_> = (two.shown(-0.5, false).into_iter())
+            .filter(|(q, _)| (q[1] - 0.5).abs() < 0.5 / FINE[1] as f32 + 1e-6)
+            .collect();
+        let rows = row.len() / FINE[0] as usize;
+        let width = row.iter().filter(|(_, c)| c[0] < 0.3).count() as f32
+            / (rows * FINE[0] as usize) as f32;
+        1.0 - width / 0.2
+    }
+
+    /// Black clothes, a black car, anything in the shade: it is as wide between the two pictures as
+    /// in them.
+    #[test]
+    fn a_black_thing_that_moves_keeps_its_width() {
+        let [grey, black] = [0.06, 0.02].map(lost_of);
+        println!("lost of its width half way: dark grey {grey:.3}, black {black:.3}");
+        assert!(grey.abs() < 0.08, "dark grey lost {grey}");
+        assert!(black.abs() < 0.08, "black lost {black}");
+    }
+
     /// The sky is farther than anything: a crack in it has nothing behind it to be nearer than.
     #[test]
     fn the_sky_has_no_cracks_either() {
