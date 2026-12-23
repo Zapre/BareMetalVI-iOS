@@ -30,7 +30,7 @@ mod said;
 use modules::gpk::{self, Error, Pack};
 
 /// Part of every journal's key: raise it when a check changes.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// Windows of plain reads: not a power of two, and one byte shared with the next, so that every entry
 /// border lies inside a window.
 const WINDOW: u64 = (1 << 20) - 15;
@@ -779,6 +779,24 @@ fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, S
     if name.ends_with(".ttpf") {
         streams = records(&mut file, size)?;
     }
+    streams.sort_by_key(|s| s.at);
+    // what the pack under test answers decoded is asked for too, also where the index knows no stream
+    let known = streams.len();
+    for e in pack.entries().iter() {
+        if matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::DROPPED)
+            && streams[..known]
+                .binary_search_by_key(&e.orig, |s| s.at)
+                .is_err()
+        {
+            streams.push(Stream {
+                at: e.orig,
+                packed: e.osz,
+                decoded: 0,
+                codec: 8,
+            });
+        }
+    }
+    streams.sort_by_key(|s| s.at);
     streams.sort_by_key(|s| s.at);
     borders.extend(pack.entries().iter().map(|e| e.orig));
     borders.extend(
