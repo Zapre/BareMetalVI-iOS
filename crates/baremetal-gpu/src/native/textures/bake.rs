@@ -35,9 +35,15 @@ use crate::native::memory::PoolTable;
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
 use baremetal_core::fast_hash::{HashMap, HashSet};
+#[cfg(target_vendor = "apple")]
 use baremetal_metal::frame_time::{self as ft, Metric};
+#[cfg(not(target_vendor = "apple"))]
+use super::untimed::{self as ft, Metric};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+#[cfg(test)]
+mod scan_tests;
 
 /// Maximum bytes of a constant buffer scanned for candidate indices.
 const CBV_BYTES: usize = 4096;
@@ -62,7 +68,17 @@ impl FastMode {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The mode a test chose for its thread.
+    pub(crate) static SCAN_FAST_HERE: std::cell::Cell<Option<FastMode>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn scan_fast_mode() -> FastMode {
+    #[cfg(test)]
+    if let Some(mode) = SCAN_FAST_HERE.get() {
+        return mode;
+    }
     static MODE: std::sync::OnceLock<FastMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| FastMode::read(&baremetal_core::switches::BAKE_SCAN_FAST))
 }

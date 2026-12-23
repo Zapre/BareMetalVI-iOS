@@ -1035,9 +1035,15 @@ fn unregister_live_resource(addr: usize) {
 }
 
 /// Monotonic epoch bumped whenever a [`Resource`] COM object is created or released.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) fn object_epoch() -> u64 {
     RESOURCE_OBJECT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// An object made or released, as far as [`object_epoch`] tells.
+#[cfg(test)]
+pub(crate) fn object_changed() {
+    RESOURCE_OBJECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 #[inline]
@@ -1336,7 +1342,7 @@ pub(crate) fn texture_info(this: This) -> Option<crate::native::textures::Textur
 /// changes, so it is kept per description: the bindless draw-source scan asks it of every
 /// shader-resource view a heap-indexed draw's words name, a few hundred a world frame, and the
 /// layout took about 80 us each under Rosetta (#345).
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) fn is_texture_described(this: This) -> bool {
     /// Descriptions answered; cleared when full (they are a few thousand in a world run).
     static DESCRIBED: std::sync::Mutex<std::collections::BTreeMap<ResourceDesc, bool>> =

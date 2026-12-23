@@ -952,7 +952,7 @@ pub struct MirrorStamp {
     follows: buffer_epoch::Follows,
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 impl MirrorStamp {
     #[inline]
     pub(crate) fn carries(&self, record: &[u8; 12], key: usize, version: u64) -> bool {
@@ -2746,7 +2746,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The texture the title's record in entry `index` of `heap` names for sampling: its key,
     /// and for a texture the title placed itself the address and description. `None` for any
     /// other record (a buffer, an unordered access view, nothing).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn entry_texture(&self, heap: &NativeHeap<B>, index: usize) -> Option<(usize, Option<(u64, [u32; 14])>)> {
         let record = self.entry_record(heap, index);
         if &record[..4] != b"vVIE" {
@@ -2786,7 +2786,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or Past
     /// the heap), and for `BAREMETAL_TRACE_HEAP_DRAWS` how its mirror stands against `key`.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn entry_mirror_status(
         &self,
         heap: &NativeHeap<B>,
@@ -2814,14 +2814,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn mirror_carries(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12], key: usize, version: u64) -> bool {
         heap.mirrored.borrow().get(&index).is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
     }
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
     /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     /// Folds the records of entries `at..end` with `f`, each read as [`Self::entry_record`] reads
     /// it, but with the choice between plain loads and kernel reads made once for the range.
     pub(crate) fn fold_entry_records<T>(&self, heap: &NativeHeap<B>, at: usize, end: usize, init: T, mut f: impl FnMut(T, &[u8; 12]) -> T) -> T {
@@ -2864,7 +2864,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Title address and byte length of a buffer view in entry `index` of `heap`.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
         let rec = self.entry_record(heap, index);
         if &rec[..4] != b"vVIE" {
@@ -2875,17 +2875,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
     /// view already decoded from the entry's record).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn view_buffer(&self, view: &crate::descriptor::View) -> Option<(u64, u32)> {
         Self::view_buffer_with_resources(view, &self.resources.borrow())
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(in crate::native) fn resources_borrow(&self) -> std::cell::Ref<'_, CacheMap<usize, Res<Rc<B::Texture>>>> {
         self.resources.borrow()
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(in crate::native) fn view_buffer_with_resources(
         view: &crate::descriptor::View,
         resources: &CacheMap<usize, Res<Rc<B::Texture>>>,
@@ -3094,17 +3094,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resource_versions.borrow().get(&key).copied().unwrap_or(0)
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn resource_versions_borrow(&self) -> std::cell::Ref<'_, CacheMap<usize, u64>> {
         self.resource_versions.borrow()
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn resources_epoch(&self) -> u64 {
         self.resources_epoch.get()
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn guest_descriptors_on(&self) -> bool {
         self.guest_mode != PrepMode::Off
     }
@@ -3114,12 +3114,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.guest_mode = PrepMode::On;
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn records_readable_heap(&self, heap: &NativeHeap<B>) -> bool {
         self.records_readable(heap)
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn step_bytes(kind: HeapKind) -> u64 {
         Self::step(kind)
     }
@@ -3816,7 +3816,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         same_record(&record, &want)
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn begin_mirror_scope(&self) {
         self.prep_scope.set(self.prep_scope.get() + 1);
     }
@@ -4685,16 +4685,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         mut tables: Vec<(u64, usize, usize, bool)>,
     ) -> CacheSet<usize> {
         use crate::descriptor::View;
-        #[cfg(target_vendor = "apple")]
-        let fast_mode = super::textures::bake::scan_fast_mode();
-        #[cfg(not(target_vendor = "apple"))]
-        let fast_mode_on = false;
-        #[cfg(target_vendor = "apple")]
-        let fast_mode_on = fast_mode == super::textures::bake::FastMode::On;
-        #[cfg(target_vendor = "apple")]
-        let guest_on = self.guest_descriptors_on();
-        #[cfg(not(target_vendor = "apple"))]
-        let guest_on = false;
+        #[cfg(any(test, target_vendor = "apple"))]
+        let (fast_mode_on, guest_on) = (
+            super::textures::bake::scan_fast_mode() == super::textures::bake::FastMode::On,
+            self.guest_descriptors_on(),
+        );
+        #[cfg(not(any(test, target_vendor = "apple")))]
+        let (fast_mode_on, guest_on) = (false, false);
 
         tables.sort_unstable();
         tables.dedup();

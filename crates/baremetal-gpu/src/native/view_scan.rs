@@ -10,7 +10,7 @@ const CHUNK: usize = 1024;
 /// What an entry shows for sampling, decoded under the view table's lock: a resource object's
 /// key, or a placed texture's address and description. [`NativeHost::shown_texture`] resolves it
 /// once that lock is dropped.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) type Shown = std::result::Result<(u64, [u32; 14]), usize>;
 
 impl<B: DescriptorBackend> NativeHost<B> {
@@ -44,7 +44,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// resource is asked), decoded [`CHUNK`] records per lock of the view table. Callers read the
     /// slots outside the lock so no memory probe runs while the view table is locked. Resolve each
     /// with [`Self::shown_texture`].
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn records_shown(records: &[[u8; 12]]) -> Vec<Option<Shown>> {
         if records.is_empty() {
             return Vec::new();
@@ -60,7 +60,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The texture an entry shows ([`Self::records_shown`]): its key, and for a texture the title
     /// placed itself the address and description. Asks the resource with no lock of the view
     /// table held.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn shown_texture(shown: Shown) -> Option<(usize, Option<(u64, [u32; 14])>)> {
         match shown {
             // What `texture_info_of` would answer, without building the layout each time (#345).
@@ -81,7 +81,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 /// What `record` shows for sampling, read in place under `views`: a shader-resource view's
 /// object, or a placed texture's address and description. `None` for any other record (a buffer
 /// placed as memory, an unordered access view, nothing).
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(super) fn shown(views: &ViewRecords, record: [u8; 12]) -> Option<Shown> {
     match views.get(record).ok()? {
         View::Shader(r, _) => Some(Err(*r)),
