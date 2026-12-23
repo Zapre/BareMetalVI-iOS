@@ -1846,8 +1846,9 @@ impl Metal {
     fn commit_heap(&self, heap: &Heap) {
         let Some(set) = &heap.set else { return };
         let step_due = heap.step_wait.get().is_some_and(|at| at.elapsed() >= STEP_GAP);
-        let waits = crate::dense::commit_may_wait(heap.published_at.get().map(|at| at.elapsed()), COMMIT_GAP);
-        if (heap.dirty.get() || step_due) && !waits {
+        // The clock is read only for a set that changed: this runs for every heap of every pass.
+        let waits = || crate::dense::commit_may_wait(heap.published_at.get().map(|at| at.elapsed()), COMMIT_GAP);
+        if (heap.dirty.get() || step_due) && !waits() {
             let added_before = self.counts.get().set_adds;
             heap.commit_set(self);
             // `pool-relief`: only a commit that added something asks for residency. One that only

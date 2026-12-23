@@ -528,8 +528,13 @@ impl Table {
         (0..STRIPES).filter(|&n| seen >> n & 1 == 0 && self.readers[n].0.load(SeqCst) == 0).fold(0, |bits, n| bits | 1 << n)
     }
 
-    /// Waits until every reader that is there now has gone, asking `tries` times with `pause` between.
-    pub(super) fn wait_for_readers(&self, tries: usize, mut pause: impl FnMut()) -> bool {
+    /// `f`, once every reader that is there now has gone: what they were about to write into a heap
+    /// is there for `f` to read. None if one is still there after `tries` looks, `pause` between.
+    pub(super) fn after_readers<R>(&self, tries: usize, pause: impl FnMut(), f: impl FnOnce() -> R) -> Option<R> {
+        self.wait_for_readers(tries, pause).then(f)
+    }
+
+    fn wait_for_readers(&self, tries: usize, mut pause: impl FnMut()) -> bool {
         let mut seen = 0;
         for n in 0..tries {
             if n != 0 {
@@ -647,6 +652,34 @@ mod tests {
     }
     fn swept(view: &View) -> bool {
         matches!(view, View::Constant(..) | View::Placed(..))
+    }
+
+    /// A thread that found a view again, but has not written its record yet, is waited for before a
+    /// sweep reads the heaps; one that does not go ends the sweep instead.
+    #[test]
+    fn a_sweep_reads_the_heaps_after_the_records_of_views_made_again() {
+        let table: &'static Table = Box::leak(Box::new(Table::new()));
+        let view = View::Constant(256, 256);
+        let i = table.lock().make(hash(&view), &view, true).0;
+        let (record, asked) = (AtomicU64::new(0), AtomicU64::new(0));
+        let (tell, there) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let reading = table.read();
+                tell.send(()).unwrap();
+                let from = std::time::Instant::now();
+                while asked.load(SeqCst) < 3 && from.elapsed().as_millis() < 500 {
+                    std::thread::yield_now();
+                }
+                record.store(u64::from(i) + 1, SeqCst);
+                drop(reading);
+            });
+            there.recv().unwrap();
+            let seen = table.after_readers(usize::MAX, || { asked.fetch_add(1, SeqCst); std::thread::yield_now(); }, || record.load(SeqCst));
+            assert_eq!(seen, Some(u64::from(i) + 1));
+        });
+        let _here = table.read();
+        assert_eq!(table.after_readers(3, || (), || ()), None);
     }
 
     #[test]

@@ -196,15 +196,14 @@ fn sweep_now() {
     let started = Instant::now();
     *last = Some(started);
     // Whoever made a view again before now has written the descriptor when the heaps are read.
-    if !super::VIEWS.wait_for_readers(100, || std::thread::sleep(GAP)) {
-        STATS[2].fetch_add(1, Relaxed);
-        return;
-    }
-    let (list, changes) = {
-        let h = heaps();
-        (h.0.clone(), h.1)
-    };
-    let Some(named) = read_records(&list) else {
+    let read = super::VIEWS.after_readers(100, || std::thread::sleep(GAP), || {
+        let (list, changes) = {
+            let h = heaps();
+            (h.0.clone(), h.1)
+        };
+        read_records(&list).map(|named| (named, changes))
+    });
+    let Some((named, changes)) = read.flatten() else {
         STATS[2].fetch_add(1, Relaxed);
         return;
     };
