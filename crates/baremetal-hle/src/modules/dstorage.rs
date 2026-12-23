@@ -1940,7 +1940,8 @@ mod tests {
     }
 
     /// One synthetic GPK2 row. Both the standalone stream and the one-entry block
-    /// contain the XZ encoding of 64 copies of 'A' (LZMA2, CHECK_NONE).
+    /// contain the XZ encoding of 64 copies of 'A' (LZMA2, CHECK_NONE); a ZSTD row the same bytes as a
+    /// frame, behind the byte that says there is no filter and no dictionary.
     fn packed_zlib_file(codec: u8, original: &[u8], can_rebuild: bool) -> Instance<File> {
         use super::super::gpk;
         let xz: &[u8] = &[
@@ -1948,11 +1949,16 @@ mod tests {
             229, 163, 224, 0, 63, 0, 6, 93, 0, 32, 238, 86, 0, 0, 0, 0, 0, 0, 0, 1, 26, 64, 96, 14,
             119, 230, 6, 114, 158, 122, 1, 0, 0, 0, 0, 0, 89, 90,
         ];
+        let frame: &[u8] = &[
+            0, 40, 181, 47, 253, 36, 64, 69, 0, 0, 16, 65, 65, 1, 0, 147, 0, 22, 189, 222, 176, 173,
+        ];
+        let zstd = codec == gpk::ZSTD;
+        let xz = if zstd { frame } else { xz };
         let block = codec == gpk::BLOCK;
         let table = 48 + xz.len();
         let mut data = vec![0u8; table + 32];
         data[..4].copy_from_slice(b"GPK2");
-        data[4] = 2;
+        data[4] = if zstd { 3 } else { 2 };
         data[8..16].copy_from_slice(&(original.len() as u64).to_le_bytes());
         data[16] = 1;
         data[20] = u8::from(block);
@@ -1994,7 +2000,7 @@ mod tests {
     fn packed_zlib_requires_room_for_the_whole_stream() {
         use super::super::gpk;
         let source = miniz_oxide::deflate::compress_to_vec_zlib(&[b'A'; 64], 6);
-        for codec in [gpk::XZ, gpk::BLOCK] {
+        for codec in [gpk::XZ, gpk::BLOCK, gpk::ZSTD] {
             let file = packed_zlib_file(codec, &source, false);
             let src = std::ptr::from_ref(&file).cast();
             for size in [0, 63, 64, 77] {
@@ -2021,7 +2027,7 @@ mod tests {
         let mut source = miniz_oxide::deflate::compress_to_vec_zlib(&[b'A'; 64], 6);
         let complete = source.len();
         source.push(0); // one byte of padding beyond the actual zlib stream
-        for codec in [gpk::XZ, gpk::BLOCK] {
+        for codec in [gpk::XZ, gpk::BLOCK, gpk::ZSTD] {
             let file = packed_zlib_file(codec, &source, true);
             let src = std::ptr::from_ref(&file).cast();
             let mut buffer = Vec::new();
@@ -2045,7 +2051,7 @@ mod tests {
     fn packed_zlib_does_not_substitute_decoded_data_for_missing_originals() {
         use super::super::gpk;
         let source = miniz_oxide::deflate::compress_to_vec_zlib(&[b'A'; 64], 6);
-        for codec in [gpk::XZ, gpk::BLOCK] {
+        for codec in [gpk::XZ, gpk::BLOCK, gpk::ZSTD] {
             let file = packed_zlib_file(codec, &source, false);
             let src = std::ptr::from_ref(&file).cast();
             for n in [source.len() - 1, source.len() + 1] {
