@@ -4751,7 +4751,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
                 Cmd::Own(mark) => {
                     let shown = mark.tables().filter(|(h, at)| h.kind == HeapKind::Resource && *at < h.count);
-                    tables.extend(shown.map(|(h, at)| (h.start, at, at + 1, self.records_readable(h))));
+                    shown.for_each(|(h, at)| f(h, at..at + 1));
                     continue;
                 }
                 _ => continue,
