@@ -26,7 +26,8 @@
 //! # Why the title allows it
 //!
 //! It does the same itself: where it waits for the loader it calls that function again and again with a sleep of a
-//! millisecond, on the same thread (+0x2596530, +0x1c82b20, +0x1e10090). The function does the steps of the graph in
+//! millisecond, on the same thread (+0x2596530, +0x1c82b20, +0x1e10090), and so does its loop while a world is made
+//! (+0x21b7970). In play that function never ran on the phone (three recordings, no sample of it). The function does the steps of the graph in
 //! the graph's order, takes the same locks, and says to the streaming thread that there is something new. Nothing in it
 //! counts frames: requests that run out do so by a tick (+0x764aa00) that a walk does not move. The most reads under way
 //! (512) are counted anew in each walk. The place is the one where the title is sure that no job of a walk runs.
