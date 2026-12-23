@@ -408,8 +408,6 @@ super::switches! {
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables the bounded descriptor-content cache, so each changed slot is decoded again";
-    MIRROR_KEEP: Enum = "0", Gpu, Experimental, Value,
-        "1: descriptor snapshots, image slots outlive pool edits off their pages; verify compares (expires 14 days after merge)";
     STRICT_SAMPLED: Bool = "off", Gpu, Experimental, OnlyOne,
         "1 checks sampled image tickets and clears a mismatched sampled image on a failed replacement with REMIRROR=ranges";
     SAMPLED_REPLAY: Bool = "off", Gpu, Experimental, OnlyOne,

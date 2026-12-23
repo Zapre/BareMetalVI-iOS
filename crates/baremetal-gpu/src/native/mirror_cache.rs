@@ -48,12 +48,6 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn names_any(&self, _entry: &Self::Descriptor, _buffers: &[Rc<Self::Buffer>]) -> bool {
         true
     }
-
-    /// Whether two entries are the same to the GPU (`mirror_keep`'s verify mode): `Some(false)` where they show the
-    /// same part of the same allocation through different backend objects, `None` where they show different things.
-    fn same_descriptor(&self, _a: &Self::Descriptor, _b: &Self::Descriptor) -> Option<bool> {
-        None
-    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -86,11 +80,6 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn names_any(&self, entry: &Self::Descriptor, buffers: &[Rc<Self::Buffer>]) -> bool {
         entry.allocation().is_some_and(|a| buffers.iter().any(|b| b.allocation() == a))
-    }
-    fn same_descriptor(&self, a: &Self::Descriptor, b: &Self::Descriptor) -> Option<bool> {
-        let (x, y) = (a.words(), b.words());
-        // A texture view (word 1) made again after its texture's view cache let it go has another id.
-        (x == y || a.allocation() == b.allocation() && (x[0], x[2]) == (y[0], y[2])).then_some(x == y)
     }
 }
 
@@ -128,13 +117,13 @@ impl Drop for MissCounter {
     }
 }
 
-pub(super) struct CachedMirror<E, Buf = ()> {
-    pub(super) stamp: Rc<MirrorStamp>,
-    pub(super) kind: HeapKind,
-    pub(super) entry: E,
-    pub(super) typed: Option<(E, bool)>,
+pub(super) struct CachedMirror<E> {
+    stamp: Rc<MirrorStamp>,
+    kind: HeapKind,
+    entry: E,
+    typed: Option<(E, bool)>,
     pending: (bool, bool),
-    pub(super) span: Option<SpanRef>,
+    span: Option<SpanRef>,
     title: Option<super::super::list::TitleView>,
     /// The pool trace's buffer for the view (`BAREMETAL_POOL_TRACE`; the descriptor does not say).
     traced_buffer: Option<u64>,
@@ -148,11 +137,6 @@ pub(super) struct CachedMirror<E, Buf = ()> {
     /// The view-kind word (`descriptors::kind_word`; 0 without the heap kind guard).
     kind_word: u32,
     address: [u32; 8],
-    /// What it follows with `BAREMETAL_MIRROR_KEEP`; the generation of the pool table it was last found current at,
-    /// and the frame it was last written into a slot (`mirror_keep`).
-    pub(super) depends: mirror_keep::Depends<Buf>,
-    pub(super) proven: Cell<u64>,
-    pub(super) used: Cell<u32>,
 }
 
 /// During a burst of releases without any new snapshots, the first scan discards all
@@ -169,7 +153,7 @@ impl ReleaseIndex {
     const SCANS: u8 = 8;
     const BUCKETS: usize = 1024;
 
-    fn insert<E, Buf>(&mut self, cache: &mut CacheMap<[u8; 12], CachedMirror<E, Buf>>, entry: CachedMirror<E, Buf>) {
+    fn insert<E>(&mut self, cache: &mut CacheMap<[u8; 12], CachedMirror<E>>, entry: CachedMirror<E>) {
         // Invalidate before every insertion, including a replacement at the same cache length.
         self.scans = 0;
         cache.insert(entry.stamp.record, entry);
@@ -181,7 +165,7 @@ impl ReleaseIndex {
     }
 
     #[inline(never)]
-    fn build<E, Buf>(&mut self, cache: &CacheMap<[u8; 12], CachedMirror<E, Buf>>) {
+    fn build<E>(&mut self, cache: &CacheMap<[u8; 12], CachedMirror<E>>) {
         self.heads.clear();
         self.heads.resize(Self::BUCKETS, 0);
         self.links.clear();
@@ -196,9 +180,9 @@ impl ReleaseIndex {
     }
 
     #[inline]
-    fn release<E, Buf>(
+    fn release<E>(
         &mut self,
-        cache: &mut CacheMap<[u8; 12], CachedMirror<E, Buf>>,
+        cache: &mut CacheMap<[u8; 12], CachedMirror<E>>,
         key: usize,
         mut removed: impl FnMut([u8; 12]),
     ) {
@@ -227,21 +211,9 @@ impl ReleaseIndex {
     }
 }
 
-impl<E, Buf> CachedMirror<E, Buf> {
+impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
         self.stamp.fixed_null || self.stamp.memory == memory
-    }
-
-    /// Whether `now` is all this is besides the backend's entry (`mirror_keep`'s verify mode). A title view's
-    /// signature is that of the mappings its pages are in, which an edit beside them can cut: the pages count.
-    pub(super) fn same_metadata(&self, now: &Self) -> bool {
-        let title = |t: Option<super::super::list::TitleView>| t.map(|(addr, len, sig)| (addr, len, sig.is_some()));
-        self.kind == now.kind
-            && self.pending == now.pending
-            && self.span == now.span
-            && title(self.title) == title(now.title)
-            && (self.image, self.twin_uav, self.twin_srv, self.depth_srv) == (now.image, now.twin_uav, now.twin_srv, now.depth_srv)
-            && (self.stride, self.image_word, self.kind_word, self.address) == (now.stride, now.image_word, now.kind_word, now.address)
     }
 }
 
@@ -306,9 +278,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Eviction/release must let cached allocations go too, even if the record is never read
     /// again. Multi-resource stamps use the global epoch and cannot outlive any release.
     pub(super) fn forget_cached_resource(&self, key: usize) {
-        if self.keeps_mirrors() {
-            return self.forget_released_snapshots(key);
-        }
         self.mirror_releases.borrow_mut().release(&mut self.mirror_cache.borrow_mut(), key, |record| {
             self.note_cache_removal(record, false);
         });
@@ -319,11 +288,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn forget_cached_buffers(&self, buffers: &[Rc<B::Buffer>]) {
         self.mirror_cache.borrow_mut().retain(|record, c| {
             let names = |e: &B::Descriptor| self.backend.names_any(e, buffers);
-            let keep = if self.keeps_mirrors() {
-                !self.names_buffer(c, buffers)
-            } else {
-                !names(&c.entry) && !c.typed.as_ref().is_some_and(|(e, _)| names(e))
-            };
+            let keep = !names(&c.entry) && !c.typed.as_ref().is_some_and(|(e, _)| names(e));
             self.note_cache_removal(*record, keep);
             keep
         });
@@ -346,7 +311,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn reusable_sampled_image(
         &self,
         heap: &NativeHeap<B>,
-        cached: &CachedMirror<B::Descriptor, B::Buffer>,
+        cached: &CachedMirror<B::Descriptor>,
         memory: u64,
         epoch: u64,
     ) -> bool {
@@ -397,25 +362,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(c) = cache.get_mut(&record) else {
             return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
         };
-        let current = if self.keeps_mirrors() {
-            self.kept_current(heap, c, memory, epoch)
-        } else {
-            c.kind == heap.kind
-                && self.sampled_ticket_live(&c.stamp)
-                && (self.stamp_current(&c.stamp, memory, epoch) || self.sampled_replay && self.reusable_sampled_image(heap, c, memory, epoch))
-                && self.span_current(c)
-        };
-        // `verify`: what only the new rule keeps is made again, and compared.
-        let compare = current
-            && self.mirror_keep == PrepMode::Verify
-            && !matches!(c.depends, mirror_keep::Depends::Table)
-            && !c.current_memory(memory);
-        if !current || compare {
+        if c.kind != heap.kind || !self.sampled_ticket_live(&c.stamp) || (!self.stamp_current(&c.stamp, memory, epoch)
+            && !(self.sampled_replay && self.reusable_sampled_image(heap, c, memory, epoch)))
+            || c.span.is_some_and(|(key, version)| self.spans.borrow().get(&key).is_none_or(|s| s.version != version))
+        {
             self.note_cache_removal(record, false);
-            let was = cache.remove(&record);
-            if compare {
-                *self.mirror_compare.borrow_mut() = was;
-            }
+            cache.remove(&record);
             return Err(Miss::Stale);
         }
         self.observe_cache_record(record);
@@ -457,27 +409,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tp.set(index, false, false);
             }
         }
-        let stamp = if self.keeps_mirrors() {
-            self.note_kept_use(c, memory);
-            self.kept_stamp(heap, c, memory, epoch)
-        } else {
-            let mut stamp = (*c.stamp).clone();
-            if let buffer_epoch::Follows::Sampled { tables, .. } = &mut stamp.follows {
-                *tables = Self::image_tables(heap);
-            }
-            stamp
-        };
+        let mut stamp = (*c.stamp).clone();
+        if let buffer_epoch::Follows::Sampled { tables, .. } = &mut stamp.follows {
+            *tables = Self::image_tables(heap);
+        }
         heap.mark_mirrored(index, stamp);
         #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         Ok(())
     }
 
-    /// `shown`: the pool's buffer a buffer view was written over, and the view's address in it (`mirror_keep`).
-    pub(super) fn cache_mirror(
-        &self, heap: &NativeHeap<B>, index: usize, stamp: &Rc<MirrorStamp>, view: &crate::descriptor::View, decoded: &Decoded,
-        shown: Option<&(Rc<B::Buffer>, *const u8)>,
-    ) {
+    pub(super) fn cache_mirror(&self, heap: &NativeHeap<B>, index: usize, stamp: &Rc<MirrorStamp>, view: &crate::descriptor::View, decoded: &Decoded) {
         if !self.cache_mirrors { return; }
         self.observe_cache_record(stamp.record);
         let pending = heap.typed_pending.borrow();
@@ -498,14 +440,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             image_word: self.decoded_image_word(view, Some(decoded)),
             kind_word: self.decoded_kind_word(Some(decoded)),
             address: self.address_words(Some(view)),
-            depends: self.depends_on(view, decoded, stamp, shown),
-            proven: Cell::new(stamp.memory),
-            used: Cell::new(mirror_keep::frame()),
         };
         let mut cache = self.mirror_cache.borrow_mut();
-        if self.keeps_mirrors() && cache.len() >= self.mirror_cache_limit {
-            self.evict_unused(&mut cache);
-        }
         // A fixed bound on retained allocations as well as CPU metadata. Resetting on overflow
         // avoids a second hash lookup / LRU mutation on every hit.
         if cache.len() >= self.mirror_cache_limit {
@@ -517,11 +453,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache.clear();
         }
         self.mirror_misses.borrow_mut().remove(&stamp.record);
-        if self.keeps_mirrors() {
-            self.insert_kept(&mut cache, c);
-        } else {
-            self.mirror_releases.borrow_mut().insert(&mut cache, c);
-        }
+        self.mirror_releases.borrow_mut().insert(&mut cache, c);
         #[cfg(target_vendor = "apple")]
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
     }
@@ -569,11 +501,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.cache_mirrors { return false; }
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else { return false };
-        if self.keeps_mirrors() {
-            if !self.kept_current(heap, c, memory, epoch) { return false; }
-        } else if !self.stamp_current(&c.stamp, memory, epoch) {
-            return false;
-        }
+        if !self.stamp_current(&c.stamp, memory, epoch) { return false; }
         let Some((entry, typed)) = &c.typed else { return false };
         self.backend.write_descriptor(&heap.heap, index, entry);
         self.typed_views.set(self.typed_views.get() + u64::from(*typed));
@@ -584,10 +512,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], typed: bool) {
         if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow_mut().get_mut(&record) {
-            // A snapshot that lives on must not take a view of pages mapped since it was made.
-            if self.keeps_mirrors() && !self.kept_current(heap, c, self.memory.generation(), self.resources_epoch.get()) {
-                return;
-            }
             c.typed = Some((self.backend.capture_descriptor(&heap.heap, index), typed));
         }
     }
@@ -615,7 +539,6 @@ mod release_tests {
             kind: HeapKind::Resource, entry: Rc::new(i), typed: None, pending: (false, false),
             span: None, title: None, traced_buffer: None, image: None, twin_uav: None,
             twin_srv: None, depth_srv: None, stride: 0, image_word: 0, kind_word: 0, address: [0; 8],
-            depends: mirror_keep::Depends::Table, proven: Cell::new(0), used: Cell::new(0),
         }
     }
 

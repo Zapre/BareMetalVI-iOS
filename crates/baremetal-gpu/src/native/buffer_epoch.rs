@@ -89,9 +89,6 @@ pub(crate) enum Follows {
     PolicySlot { tables: u8 },
     /// Only an already published quick buffer in this very slot.
     ObjectSlot { tables: u8 },
-    /// `BAREMETAL_MIRROR_KEEP`: a published image. It follows the texture it names (the stamp's `resources`), not the
-    /// pool table; last found current at generation `proven` of it (`mirror_keep`).
-    Image { tables: u8, proven: Cell<u64> },
     /// Nothing: a sampler.
     Nothing,
 }
@@ -248,7 +245,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// including when no pool mapping has changed since the prior write.
     pub(super) fn published_tables_match(heap: &NativeHeap<B>, stamp: &MirrorStamp) -> bool {
         match stamp.follows {
-            Follows::ObjectSlot { tables } | Follows::PolicySlot { tables } | Follows::Image { tables, .. } => tables == Self::image_tables(heap),
+            Follows::ObjectSlot { tables } | Follows::PolicySlot { tables } => tables == Self::image_tables(heap),
             _ => true,
         }
     }
@@ -259,9 +256,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self, heap: &NativeHeap<B>, index: usize, stamp: &MirrorStamp, memory: u64, epoch: u64,
         ticket_live: impl FnOnce() -> bool,
     ) -> bool {
-        if matches!(stamp.follows, Follows::Image { .. }) {
-            return self.image_slot_current(heap, index, stamp, memory, epoch, ticket_live);
-        }
         if stamp.memory != memory && let Follows::ObjectSlot { tables } = stamp.follows {
             let Some((key, version)) = stamp.resources else { return false };
             let from = stamp.memory;
@@ -392,7 +386,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// before (the resources). Under `buffers-verify` it answers as before and counts what `buffers` would have kept.
     pub(super) fn follows_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> Option<bool> {
         let mode = self.buffer_follow;
-        if mode == Mode::Off || matches!(stamp.follows, Follows::Resources | Follows::Sampled { .. } | Follows::PolicySlot { .. } | Follows::ObjectSlot { .. } | Follows::Image { .. }) {
+        if mode == Mode::Off || matches!(stamp.follows, Follows::Resources | Follows::Sampled { .. } | Follows::PolicySlot { .. } | Follows::ObjectSlot { .. }) {
             return None;
         }
         // These name no single resource: before, the stamp held while the pool table and the resources epoch did.

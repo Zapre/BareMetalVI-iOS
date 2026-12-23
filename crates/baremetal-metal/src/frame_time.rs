@@ -219,12 +219,6 @@ metrics! {
     CacheEntriesMax => ("cache_entries_max", Count),
     CacheEvictions => ("cache_evictions", Count),
     MirrorCached => ("mirror_cached", Count),
-    // `BAREMETAL_MIRROR_KEEP`: snapshots written after an edit of the pool table that would have dropped them, image
-    // slots left alone after one, and what `verify` compared.
-    MirrorKept => ("mirror_kept", Count),
-    MirrorSlotKept => ("mirror_slot_kept", Count),
-    MirrorKeepCompared => ("mirror_keep_compared", Count),
-    MirrorKeepDiffer => ("mirror_keep_differ", Count),
     MirrorSame => ("mirror_same", Count),
     SampledWriteReused => ("sampled_write_reused", Count),
     StampRevalidated => ("stamp_revalidated", Count),

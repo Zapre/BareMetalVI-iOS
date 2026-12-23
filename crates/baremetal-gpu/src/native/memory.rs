@@ -413,13 +413,6 @@ pub fn range_verify_counts() -> (u64, u64, u64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor(u64);
 
-impl Cursor {
-    /// The generation of the pool table it stands at.
-    pub(super) fn generation(self) -> u64 {
-        self.0
-    }
-}
-
 impl Inner {
     /// The clipped layout used both to build a span and to check one in place.
     fn covering(&self, start: usize, end: usize) -> impl Iterator<Item = (usize, usize, usize, usize)> + '_ {
