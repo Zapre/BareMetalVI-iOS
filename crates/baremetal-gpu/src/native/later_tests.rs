@@ -428,6 +428,196 @@ fn a_queued_call_does_what_a_waiting_one_does() {
     assert!(recorded > 2000 && skipped > 50, "{counts:?}");
 }
 
+/// Random calls to twin titles, one of which queues what need not wait and has its lock taken at
+/// random moments: the same host textures made in the same order, the same marks, the same
+/// commands in the same places. Addresses are used again, for textures and for buffers.
+#[test]
+fn mr_gpu_a_queued_call_does_the_same_while_textures_are_filled_first() {
+    let _one = one();
+    let keys = keys(12);
+    let mut counts = [0usize; 6];
+    let mut done = [0usize; 4];
+    for seed in 1..=40u64 {
+        let mut rng = Rng(seed * 0x9e37_79b9_7f4a);
+        let mut t = Twins {
+            now: Side::new(),
+            later: Side::new(),
+            queue: Later::new(),
+        };
+        t.now.w.title.mr_fill_first();
+        t.later.w.title.mr_fill_first();
+        let free = Arc::new(Mutex::new(keys.clone()));
+        let mut alive: Vec<(usize, Option<Kind>)> = Vec::new();
+        let calls: Vec<Views> = (0..40).map(|_| Views::random(&mut rng, &keys)).collect();
+        for n in 0..1500usize {
+            let list = rng.below(3);
+            match rng.below(30) {
+                // A resource is made, and maybe a view of it or a barrier that gives it to the GPU.
+                0..=3 => {
+                    let Some(key) = free.lock().unwrap().pop() else {
+                        continue;
+                    };
+                    let kinds = [Kind::Color, Kind::Color, Kind::Depth, Kind::Sampled];
+                    let kind = (rng.below(4) != 0).then(|| *rng.pick(&kinds));
+                    let place = rng.below(8);
+                    match kind {
+                        Some(kind) => {
+                            t.change(move |t| t.texture_created(key, info_in(place, kind)))
+                        }
+                        None => t.change(move |t| t.host.register_buffer(key, 0x10_0000, 64)),
+                    }
+                    if kind.is_some() && rng.below(4) == 0 {
+                        t.change(move |t| t.gpu_owned_by_barrier(key));
+                    }
+                    alive.push((key, kind));
+                }
+                // A view: its texture is made.
+                4 | 5 => {
+                    let key = *rng.pick(&keys);
+                    t.now.w.title.realize(key);
+                    t.queue.mirror([key]);
+                }
+                // The last reference to a resource goes: only a texture's waits for the lock.
+                6 | 7 if !alive.is_empty() => {
+                    let (key, kind) = alive.swap_remove(rng.below(alive.len()));
+                    for side in [&t.now, &t.later] {
+                        side.drew.lock().unwrap().remove(key);
+                    }
+                    if kind.is_some() {
+                        t.locked(|side| release_texture(&mut side.w.title, key));
+                        free.lock().unwrap().push(key);
+                    } else {
+                        release_buffer(
+                            &mut t.now.w.title,
+                            Object {
+                                key,
+                                free: Arc::default(),
+                            },
+                        );
+                        let object = Object {
+                            key,
+                            free: free.clone(),
+                        };
+                        t.queue.work(Box::new(move |t| release_buffer(t, object)));
+                        counts[0] += 1;
+                    }
+                }
+                // The host makes a texture again without its top level.
+                8 => {
+                    let key = *rng.pick(&keys);
+                    t.locked(|side| {
+                        side.w.title.realize(key);
+                        let desc = info(Kind::Color).host_desc_without(1).unwrap();
+                        side.w.title.replace_levels(key, 1, &desc, 0)
+                    });
+                }
+                9..=13 => {
+                    let copy = copy(&mut rng, &keys, n);
+                    t.copy_now(list, &copy());
+                    t.copy_later(list, copy());
+                }
+                14 | 15 => {
+                    let call = rng.pick(&calls);
+                    let made = t.now.lists[list].bind(&mut t.now.w.title, call);
+                    if t.later.lists[list].try_bind(&t.later.w.published, call) {
+                        assert!(made);
+                        counts[1] += usize::from(!t.queue.is_empty());
+                    } else {
+                        t.lock();
+                        let bound = t.later.lists[list].bind(&mut t.later.w.title, call);
+                        assert_eq!(bound, made);
+                    }
+                }
+                16 => {
+                    let (key, n) = (*rng.pick(&keys), n as u32);
+                    let depth = rng.below(3) == 0;
+                    let view = match depth {
+                        true => view(key, *rng.pick(&DEPTH_VIEWS), true),
+                        false => view(key, *rng.pick(&COLOR_VIEWS), false),
+                    };
+                    let to = || clear_to(depth, n);
+                    let made = t.now.lists[list].clear(&mut t.now.w.title, &view, to());
+                    if t.later.lists[list].try_clear(&t.later.w.published, &view, to()) {
+                        assert!(made);
+                    } else {
+                        t.lock();
+                        let cleared = t.later.lists[list].clear(&mut t.later.w.title, &view, to());
+                        assert_eq!(cleared, made);
+                    }
+                    if made {
+                        t.now.drew.lock().unwrap().insert(key);
+                        t.later.drew.lock().unwrap().insert(key);
+                    }
+                }
+                17 | 18 => {
+                    t.now.lists[list].draw_under_lock(&t.now.w.title, n as u32);
+                    t.later.lists[list].draw(n as u32);
+                }
+                // `ExecuteCommandLists`: the marks are taken at the call, the recording goes to
+                // the submit thread.
+                19 => {
+                    let drew = std::mem::take(&mut *t.now.drew.lock().unwrap());
+                    drew.apply(&mut t.now.w.title);
+                    let drew = std::mem::take(&mut *t.later.drew.lock().unwrap());
+                    if !drew.is_empty() {
+                        t.queue.work(Box::new(move |t| drew.apply(t)));
+                    }
+                    for side in [&mut t.now, &mut t.later] {
+                        let recorded = std::mem::take(&mut side.lists[list]);
+                        side.submitted.push(recorded);
+                    }
+                }
+                // The submit thread takes the lock, and while it holds it another copy is called,
+                // which finds the lock taken: it comes after.
+                20 | 21 => {
+                    t.lock();
+                    let copy = copy(&mut rng, &keys, n);
+                    t.copy_later(list, copy());
+                    t.later.take_marks();
+                    t.now.take_marks();
+                    let submitted =
+                        [&mut t.now, &mut t.later].map(|s| std::mem::take(&mut s.submitted));
+                    let [mut now, mut later] = submitted;
+                    for (now, later) in now.iter_mut().zip(&mut later) {
+                        let now = now.commands(&t.now.w.title, |t| **t);
+                        assert_eq!(later.commands(&t.later.w.title, |t| **t), now);
+                        counts[2] += now.len();
+                    }
+                    t.copy_now(list, &copy());
+                }
+                22 => {
+                    let (key, unmapped) = (*rng.pick(&keys), rng.below(2) == 0);
+                    t.locked(|side| side.w.title.cpu_wrote_texture(key, unmapped));
+                }
+                24..=28 => {
+                    let (what, key) = ([0, 0, 1, 2, 3][rng.below(5)], *rng.pick(&keys));
+                    let did = t.locked(|side| side.w.title.mr_do(what, key));
+                    done[what] += usize::from(did != 0);
+                }
+                _ => {
+                    reset(&mut t.now.lists[list]);
+                    reset(&mut t.later.lists[list]);
+                }
+            }
+            counts[3] = counts[3].max(t.queue.len());
+            if rng.below(6) == 0 {
+                t.lock();
+                assert_eq!(
+                    t.later.state(&keys, &calls),
+                    t.now.state(&keys, &calls),
+                    "seed {seed}, call {n}"
+                );
+            }
+        }
+        t.lock();
+        drain();
+        let copied = t.now.copied.lock().unwrap();
+        counts[4] += copied.iter().filter(|c| **c == Copied::Recorded).count();
+        counts[5] += copied.iter().filter(|c| **c == Copied::Skipped).count();
+    }
+    println!("{counts:?} {done:?} {:?}", Title::<Recording>::mr_done());
+}
+
 /// The title behind its lock and the queue in front of it, as `glue` keeps them.
 struct Host {
     title: Mutex<Shared>,

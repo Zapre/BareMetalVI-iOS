@@ -5794,3 +5794,14 @@ fn wide_guest_view_takes_the_cpu_path_and_narrow_replacement_reclaims_the_slot()
     assert_eq!(heap.heap.borrow()[&0], (pool.base + 32, PAGE as u32));
     std::hint::black_box(records);
 }
+
+impl NativeHost<Recording> {
+    pub(in crate::native) fn mr_set(&mut self, keep: crate::native::command_verify::PrepMode) {
+        (self.mirror_keep, self.strict_sampled, self.sampled_replay) = (keep, true, true);
+    }
+
+    pub(in crate::native) fn mr_different(&self) -> (u64, u64) {
+        let c = self.mirror_compared.get();
+        (c.same, c.different)
+    }
+}
