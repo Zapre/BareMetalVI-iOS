@@ -688,9 +688,9 @@ pub fn host_memory() -> Option<HostMemory> {
         .then(|| host_memory_of(&words, page_size() as u64))
 }
 
-/// The host heap (every malloc zone): bytes in blocks in use, and bytes the allocator holds
-/// from the system for them. `None` where the system gives no such numbers.
-pub fn heap() -> Option<(usize, usize)> {
+/// The host heap (every malloc zone): blocks in use, the bytes in them, and the bytes the
+/// allocator holds from the system for them. `None` where the system gives no such numbers.
+pub fn heap() -> Option<(usize, usize, usize)> {
     #[repr(C)]
     #[derive(Default)]
     struct Statistics {
@@ -705,7 +705,7 @@ pub fn heap() -> Option<(usize, usize)> {
     let mut stats = Statistics::default();
     // SAFETY: a null zone asks for the sum over all zones; the structure is ours.
     unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
-    (stats.size_allocated != 0).then_some((stats.size_in_use, stats.size_allocated))
+    (stats.size_allocated != 0).then_some((stats.blocks_in_use as usize, stats.size_in_use, stats.size_allocated))
 }
 
 /// Asks every malloc zone to give the free memory it holds back to the system; returns the bytes it says it

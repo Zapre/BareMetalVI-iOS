@@ -32,7 +32,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FIDELITYFX_DIR` | string | unset | value | deprecated | Folder of the user's FidelityFX for PC, used instead of the title's console upscaler (Windows host only) |
 | `BAREMETAL_FOOTPRINT` | int | 5 on iOS, else off | value | diagnostic | Logs the memory footprint and (iOS) what is left before the limit every N seconds and at boot milestones; 0 = off |
 | `BAREMETAL_GAME_DIR` | string | unset | value | stable | Folder of the user's dump of the title |
-| `BAREMETAL_HEAP_OWNERS_KIB` | int | 1024 | value | diagnostic | Host heap blocks from this many KiB are followed by who asked for them, a stack walk each; 128 names more owners |
+| [`BAREMETAL_HEAP_OWNERS_KIB`](#baremetal_heap_owners_kib) | list | 1024 | value | diagnostic | Host heap blocks from this many KiB are followed by who asked for them; &lt;KiB&gt;,&lt;minutes&gt; also counts all blocks by kind |
 | `BAREMETAL_LAZY_BLOCKS` | bool | on | unless 0 | kill switch | Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks |
 | `BAREMETAL_LOAD_STEPS` | string | off | value | experimental | Long frames walk the title's object loader more than once: ms a frame it may take (on = 25); off = one walk a frame |
 | `BAREMETAL_LOG` | string | default level | value | stable | Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG |
@@ -466,7 +466,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PASS_SPANS` | bool | off | number | diagnostic | With BAREMETAL_PASS_TIMING: each pass's start and end on the GPU goes to pass-spans.txt, 128 MiB at most |
 | `BAREMETAL_PASS_TIMING` | bool | off | set, not empty, not 0 | diagnostic | Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds |
 | `BAREMETAL_REQUIRE_GPU` | bool | off | set, not empty, not 0 | diagnostic | Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead |
-| `BAREMETAL_TEXBUF_KEPT` | int | 32768 | value | experimental | Textures of typed buffer views kept over all buffers; past it one goes for each made, the longest unasked first |
+| `BAREMETAL_TEXBUF_KEPT` | int | 65536 | value | experimental | Textures of typed buffer views kept over all buffers; past it one goes for each made, the longest unasked first |
 | [`BAREMETAL_TEXBUF_WINDOW`](#baremetal_texbuf_window) | bool | off | number | experimental | Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23) |
 | `BAREMETAL_TEXTURE_COMPRESS` | enum | off | value | experimental | 1: depth textures drop usages that stop lossless compression; 2: typed colour targets too, other views refused |
 | `BAREMETAL_TRACE_ARCHIVE` | bool | off | number | diagnostic | Logs one line per pipeline archive writer round with what was added and what is left |
@@ -895,6 +895,39 @@ See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
 ## Origin
 
 The native ambient port extends the dispatch hooks from #246. See #54.
+
+### BAREMETAL_HEAP_OWNERS_KIB
+
+Names who holds the host heap: the large blocks of Rust code by the place that asked for them, and
+on request every block by size and Objective-C class. It adds to the lines of `BAREMETAL_FOOTPRINT`
+(Apple hosts) and does nothing when those are off.
+
+## Default
+
+Unset: blocks of 1 MiB and more are followed, and the 12 places that hold 8 MiB or more are named.
+
+## Values
+
+- `<KiB>`: follow blocks from this size, 128 at least. Under 1024 the report names up to 40 places,
+  from 1 MiB of live blocks on. Each block followed costs a stack walk.
+- `<KiB>,<minutes>`: also go through every block in use once in so many minutes.
+
+`BAREMETAL_HEAP_OWNERS_KIB=128,5` is meant for a long run that has to say what grows.
+
+## What it logs
+
+- `footprint: heap owner`: live MiB, blocks made and the functions that asked, with every sixth
+  footprint line (`crates/baremetal-hle/src/heap_watch.rs`).
+- `footprint: heap kinds`: all blocks and MiB in use; then the 16 sizes and the 24 classes that
+  changed the most since the first count, as `name: blocks MiB (change of blocks, of MiB)`
+  (`crates/baremetal-hle/src/heap_kinds.rs`). A size is the allocator's own. The classes are an
+  estimate from one page in sixteen.
+
+## Cost
+
+While a zone is walked, every thread that allocates waits: tenths of a second for a heap of a
+gigabyte (a guess, not measured; the line says how long it was). The first count has the
+Objective-C runtime set up every class there is, which takes some MiB for good, before the walk.
 
 ### BAREMETAL_NATIVE_F16
 
@@ -1525,7 +1558,7 @@ On macOS it also writes:
 - `view table`: its entries and free ones, about how many bytes it holds (its list, index and free list), and the sweeps of `BAREMETAL_VIEWS_RECLAIM`: on or off, sweeps run, entries freed, sweeps given up, the last sweep (with its read of the view heaps and its holds of the table), the longest sweep, the longest hold of the table, and memory and constant views written outside every view heap (#53).
 - `texture budget`: the budget (0: none) and the bytes of the texture copies it counts.
 - `dense pages`: the pages (and MiB) the dense descriptor heaps have made.
-- `texture views of buffers`: the textures typed buffer views are shown through that are kept for the next time, over all buffers (`BAREMETAL_TEXBUF_KEPT`), and how many were made since launch. Each is an object of Metal's on the process heap.
+- `texture views of buffers`: the textures typed buffer views are shown through that are kept for the next time, over all buffers (`BAREMETAL_TEXBUF_KEPT`), and how many were made since launch. Each is an object of Metal's on the process heap. The footprint line has both numbers too (`buffer_views_kept`, `buffer_views_made`).
 - `residency sets`: the live residency sets (each descriptor heap's and the pool's), the bytes of the largest and of all of them, as Metal counts them at each set's last commit (an allocation in several sets counts in each).
 - `footprint`: the process's footprint again, for its change per minute.
 - `shader activity`: title-shader library loads and compute, vertex render and mesh pipeline states obtained since the previous sample, prewarm included in the first. Archive hits count when they return a state. These are counts of activity, not live objects or bytes. `system_wired_mib` is wired memory across macOS at the sample, or `None` if unavailable.
