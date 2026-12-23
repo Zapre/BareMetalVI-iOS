@@ -59,16 +59,16 @@ const CALLS: [(&str, Raw); 5] = [
 /// Takes the place of the five imports if `BAREMETAL_FILMS` asks for it and the film file is there. Call once, when
 /// the executable's imports are bound and before the title starts. Everything is found before anything is changed.
 pub(crate) fn watch(image: &baremetal_loader::native::NativeImage) {
-    if !baremetal_core::switches::FILMS.on() {
+    let Some(any) = super::asked(baremetal_core::switches::FILMS.var().ok().as_deref()) else {
         return;
-    }
-    match take(image) {
+    };
+    match take(image, any) {
         Ok(()) => {}
         Err(e) => tracing::warn!("films: off, the title's library plays every clip: {e}"),
     }
 }
 
-fn take(image: &baremetal_loader::native::NativeImage) -> Result<(), String> {
+fn take(image: &baremetal_loader::native::NativeImage, any: bool) -> Result<(), String> {
     let dir = std::env::var_os("BAREMETAL_GPK_DIR").ok_or("there is no pack folder")?;
     let path = std::path::Path::new(&dir).join("films").join("films.bin");
     let pack = FilmPack::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -105,9 +105,11 @@ fn take(image: &baremetal_loader::native::NativeImage) -> Result<(), String> {
         wait_async: slots[4].1,
     };
     let clips = pack.clips.len();
-    install(Films::new(pack, library, Arc::from(make), |at, len| {
+    let mut films = Films::new(pack, library, Arc::from(make), |at, len| {
         crate::modules::xmem_physical::report_bytes(at, len)
-    }));
+    });
+    films.any_samples = any;
+    install(films);
     for (slot, _, thunk) in slots {
         // Lifted code reads the slot whole, and the title has not started.
         slot.store(thunk, Ordering::Release);

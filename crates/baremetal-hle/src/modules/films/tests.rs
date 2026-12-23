@@ -230,6 +230,16 @@ fn a_decoder_that_changes_the_samples_is_not_used() {
     films.pack = Arc::new(pack(&bytes).unwrap());
     assert_eq!(read(&films, CLIP, 200), plain(CLIP, 200));
     assert_eq!(read(&films, CLIP + 0x5000, 80), [0xa1; 80]);
+    // but for somebody who wants to see it
+    films.any_samples = true;
+    films.choice[0].store(OPEN, Ordering::Relaxed);
+    assert_eq!(read(&films, CLIP, 80), [0xa0; 80]);
+}
+
+#[test]
+fn films_are_off_unless_asked_for() {
+    assert_eq!([None, Some(""), Some("0"), Some("off"), Some("yes")].map(asked), [None; 5]);
+    assert_eq!([Some("1"), Some(" on"), Some("any")].map(asked), [Some(false), Some(false), Some(true)]);
 }
 
 /// `BINKFRAMEBUFFERS` with three buffers of 32 by 16.
@@ -361,7 +371,7 @@ fn a_file_that_is_damaged_is_refused() {
     let mut bytes = good.clone();
     bytes[64 + 3] ^= 1;
     let p = pack(&bytes).unwrap();
-    assert!(p.read_sound(&p.clips[0], 0, &mut [0; 80]).is_err());
+    assert!(p.check_sound(&p.clips[0]).is_err() && p.check_sound(&p.clips[1]).is_ok());
     let stream = p.stream(&p.clips[1], true).unwrap();
     assert!(stream.full && stream.units.iter().filter(|u| u.key).count() == 3);
     assert!(p.stream(&p.clips[0], true).is_err());

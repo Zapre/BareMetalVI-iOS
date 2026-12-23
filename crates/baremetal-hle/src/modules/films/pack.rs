@@ -202,11 +202,21 @@ impl FilmPack {
         if held == 0 {
             return Ok(());
         }
-        read_at(&self.file, sound, clip.sound_at + at)?;
-        if at == 0 && held == clip.sound as usize && crc32fast::hash(sound) != clip.sound_crc {
-            return Err(io::Error::other("the sound clip is damaged"));
+        read_at(&self.file, sound, clip.sound_at + at)
+    }
+
+    /// Reads the whole sound clip once, to know that it is good.
+    pub fn check_sound(&self, clip: &Clip) -> Result<(), String> {
+        let mut sum = crc32fast::Hasher::new();
+        let mut part = vec![0; 1 << 18];
+        let (mut at, end) = (clip.sound_at, clip.sound_at + u64::from(clip.sound));
+        while at < end {
+            let part = &mut part[..(end - at).min(1 << 18) as usize];
+            read_at(&self.file, part, at).map_err(|e| e.to_string())?;
+            sum.update(part);
+            at += part.len() as u64;
         }
-        Ok(())
+        need(sum.finalize() == clip.sound_crc, "the sound clip is damaged")
     }
 
     /// The stream of a clip's pictures, or of its matte.

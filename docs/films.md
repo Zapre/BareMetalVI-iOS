@@ -1,6 +1,6 @@
 # Films from the phone's video hardware
 
-`BAREMETAL_FILMS` (off by default) plays the title's films from converted files with the system's AV1 decoder. The
+`BAREMETAL_FILMS=on` (off by default) plays the title's films from converted files with the system's AV1 decoder. The
 title's own film library (`Bink2Scarlett.dll`) decodes pictures in lifted code on the processor; with this it does
 everything but the pictures.
 
@@ -9,7 +9,7 @@ everything but the pictures.
 1. The title opens a clip of an archive. The library reads it through the title's functions, which end in `ReadFile`
    (`host_posix/files.rs`). The first read of a clip that is in the film file decides who plays it: three pictures are
    decoded, and the samples of the third must be exactly those FFmpeg gave on the PC. If they are, the clip is ours
-   until the app ends, if not the library's.
+   until the app ends, if not the library's. `BAREMETAL_FILMS=any` plays it all the same, for a look at what is wrong.
 2. Reads of a clip that is ours are answered with its *sound clip*: the clip's own header, tracks, key frame marks and
    sound packets, and 8 bytes in place of each picture. Bytes between clips come from the archive or its pack.
 3. After `BinkOpenWithOptions` the library's video is switched off (`HBINK+0x44`, what `BinkSetVideoOnOff` writes).
@@ -35,7 +35,8 @@ Little-endian.
 | For each clip | the sound clip; the table and units of its pictures; the same for its matte |
 | Index | 64 bytes for each archive's name below the game's folder, 128 bytes for each clip, by archive and place |
 
-A clip's record: archive, bit 0 of the flags (it has a matte), the bytes `[from, to)` of the archive it stands for, its
+A clip's record: archive, flags (bit 0: it has a matte; bits 1 and 2: how many times its colours were changed from
+BT.601 to BT.709), the bytes `[from, to)` of the archive it stands for, its
 size, the sound clip's place, length and CRC-32, width, height, frames, rate and its divisor, the size of the coded
 pictures, where the sound clip's second frame starts, the places of the two tables, their lengths and CRC-32s, the
 CRC-32 of the clip's first page, its tracks, and the CRC-32s of the third picture's samples and matte. A table is the
@@ -44,6 +45,14 @@ frame) and CRC-32.
 
 The library's handle does not say which clip it is of. The place of the second frame does: the packer makes it
 different for any two clips of the same size and length.
+
+## Converting
+
+`tools/films/convert.py` makes the clips from the planes the title's own library decodes, without a change of matrix.
+The converter of 10 Dec 2026 did change it: once for long clips, twice for the 604 it searched on as a whole (FFmpeg put
+a second conversion in front of the encoder, because the raw file between two steps had lost its colour tags), and in
+the same way it widened the range of all 61 mattes, which cannot be undone. The packer writes down how often, and
+`picture.rs` turns it back.
 
 ## Checks
 

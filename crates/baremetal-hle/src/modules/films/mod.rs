@@ -87,6 +87,16 @@ pub struct Library {
     pub wait_async: usize,
 }
 
+/// What `BAREMETAL_FILMS` asks for: nothing, or films, and whether any samples will do.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+fn asked(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" => Some(false),
+        "any" => Some(true),
+        _ => None,
+    }
+}
+
 /// What is decided for a clip.
 const OPEN: u8 = 0;
 const OURS: u8 = 1;
@@ -123,6 +133,8 @@ pub struct Films {
     make: Arc<Make>,
     /// How long the title waits for pictures.
     pub patience: player::Patience,
+    /// Clips whose samples are not the exact ones are played all the same (`BAREMETAL_FILMS=any`, to look at them).
+    pub any_samples: bool,
     /// Tells the graphics side of bytes that were written.
     wrote: fn(usize, usize),
     choice: Vec<AtomicU8>,
@@ -180,6 +192,7 @@ impl Films {
             library,
             make,
             patience: player::Patience::default(),
+            any_samples: false,
             wrote,
             choice: pack.clips.iter().map(|_| AtomicU8::new(OPEN)).collect(),
             choosing: Mutex::new(()),
@@ -213,14 +226,18 @@ impl Films {
         }
         let started = Instant::now();
         let clip = &self.pack.clips[i];
-        let mut sound = vec![0; clip.sound as usize];
         let player = self
             .pack
-            .read_sound(clip, 0, &mut sound)
-            .map_err(|e| e.to_string())
+            .check_sound(clip)
             .and_then(|()| Player::start(self.pack.clone(), clip.clone(), self.make.clone(), true))
             .and_then(|p| {
-                p.works(self.patience.first, clip.checked(), |shown| exact(clip, shown))?;
+                p.works(self.patience.first, clip.checked(), |shown| match exact(clip, shown) {
+                    Err(why) if self.any_samples => {
+                        tracing::warn!(at = clip.from, "films: played all the same: {why}");
+                        Ok(())
+                    }
+                    result => result,
+                })?;
                 Ok(p)
             });
         let ms = started.elapsed().as_millis() as u64;
@@ -228,7 +245,7 @@ impl Films {
         let archive = &self.pack.archives[clip.archive as usize];
         match player {
             Ok(player) => {
-                tracing::info!(%archive, at, size, frames = clip.frames, ms, "films: the video hardware plays this clip, its pictures are exact");
+                tracing::info!(%archive, at, size, frames = clip.frames, ms, "films: the video hardware plays this clip");
                 *lock(&self.spare) = Some((i, player, Instant::now()));
                 self.choice[i].store(OURS, Ordering::Release);
                 true
@@ -274,7 +291,7 @@ impl Films {
                 let part = &mut out[(start - at) as usize..(stop - at) as usize];
                 let clip = &self.pack.clips[self.pack.within(archive, start, stop).start];
                 if let Err(e) = self.pack.read_sound(clip, start - clip.from, part) {
-                    // (the sound clip has been read whole once; the library ends a clip it cannot read)
+                    // (it has been read whole once)
                     tracing::error!(at = clip.from, "films: the film file cannot be read: {e}");
                     part.fill(0);
                 }
