@@ -1,7 +1,8 @@
 //! `BAREMETAL_SMOOTH`: pictures between the title's own frames. The title's presents only copy
-//! their picture (its scene and its interface apart); a thread of its own ([`screen`]) shows one
-//! every 1/30 s, carried to the moment it is shown at. `baremetal_backend::smooth` has the
-//! mathematics and the clock, [`shader`] what the GPU does.
+//! their picture (its scene and its interface apart) and hold its motion vectors against it and the
+//! picture before; a thread of its own ([`screen`]) shows one every 1/30 s, made of the two for the
+//! moment it is shown at. `baremetal_backend::smooth` has the mathematics and the clock, [`shader`]
+//! what the GPU does. The interface is never carried: it is drawn over each picture as it is.
 //!
 //! The title is never held: its present takes no drawable and waits for nothing, and without a free
 //! texture its picture is left out. The presenter has a command queue of its own and takes none of
@@ -79,6 +80,15 @@ enum Role {
     Flow,
 }
 
+/// The picture taken last, while the next one's motion vectors may be held against it: only on the
+/// queue that made it, which runs one after the other.
+struct Last {
+    number: u64,
+    queue: usize,
+    scene: Held,
+    flow: Held,
+}
+
 /// The title's motion vectors and depth as its upscaler read them, and the part of both, from the
 /// upper left corner, that it drew into.
 struct Drawn {
@@ -114,6 +124,8 @@ struct Tally {
     draw: Spread,
     wait: Spread,
     fit: Option<Fit>,
+    /// The share of the texels looked at whose movement does not explain the title's two pictures.
+    unexplained: f32,
 }
 
 /// Where the title's threads leave their pictures.
@@ -122,6 +134,7 @@ pub struct Hub {
     board: Board<Picture>,
     pool: Pool,
     planes: Mutex<Kept<Drawn>>,
+    last: Mutex<Option<Last>>,
     /// The flow pass, from a depth plane of a colour format and of a depth format.
     flows: [Kernel; 2],
     taken: AtomicU32,
@@ -246,20 +259,26 @@ fn kernel(
         .map_err(|e| format!("{name}: {}", e.localizedDescription()))
 }
 
-/// The flow pass: `planes` are the motion vectors and the depth.
+/// The flow pass: `planes` are the motion vectors and the depth of the picture `scene`, `older` the
+/// picture before it and its flow, of the same size, if there is one.
 fn encode_flow(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     flows: &[Kernel; 2],
-    planes: &[Held; 2],
+    (planes, scene): (&[Held; 2], &Held),
+    older: Option<[&Held; 2]>,
     flow: &Held,
     (before, depth): (&Warp, [f32; 2]),
 ) {
     e.setComputePipelineState(&flows[usize::from(is_depth(planes[1].0.pixelFormat()))]);
-    for (i, t) in [&planes[0], &planes[1], flow].into_iter().enumerate() {
+    // Without one before, its slots hold something else: none may be empty, and it is not read.
+    let [was, its] = older.unwrap_or([scene, &planes[0]]);
+    let bound = [&planes[0], &planes[1], flow, scene, was, its];
+    for (i, t) in bound.into_iter().enumerate() {
         set_texture(e, t, i);
     }
     let mut words = before.words().to_vec();
-    words.extend([depth[0], depth[1], 0.0, 0.0]);
+    let compared = f32::from(u8::from(older.is_some()));
+    words.extend([depth[0], depth[1], compared, 0.0]);
     set_bytes(e, &words, 0);
     dispatch(e, size_of(&flow.0));
 }
@@ -328,8 +347,9 @@ impl Sample {
         })
     }
 
-    /// Once the GPU has written them.
-    fn fit(&self) -> Option<Fit> {
+    /// Once the GPU has written them: what they say of the camera, and the share of them whose
+    /// movement does not explain the pictures.
+    fn fit(&self) -> (Option<Fit>, f32) {
         let [width, height] = self.size;
         let rows = self.rows.0.contents().cast::<[u16; 4]>();
         // SAFETY: the shared buffer holds `ROWS` rows of texels of four 16-bit floats and nothing
@@ -337,21 +357,16 @@ impl Sample {
         let texels = unsafe { std::slice::from_raw_parts(rows.as_ptr(), width * ROWS) };
         let middle = |at: usize, of: usize| (at as f32 + 0.5) / of as f32;
         let flows = texels.iter().enumerate().map(|(i, t)| {
-            let [x, y, near, along] = t.map(half);
             let p = [
                 middle(i % width, width),
                 middle(row(i / width, height), height),
             ];
-            (
-                p,
-                Flow {
-                    own: [x, y],
-                    near,
-                    along,
-                },
-            )
+            (p, Flow::of(t.map(half)))
         });
-        fit(flows, self.size.map(|n| n as i32), &self.used, &self.judged)
+        let not = flows.clone().filter(|f| !f.1.explained()).count();
+        let size = self.size.map(|n| n as i32);
+        let fit = fit(flows, size, &self.used, &self.judged);
+        (fit, not as f32 / texels.len().max(1) as f32)
     }
 }
 
@@ -423,6 +438,8 @@ impl Hub {
     ) -> Result<(), String> {
         let taken = self.board.take(self.now());
         let number = taken.number;
+        // The picture before this one, unless one was left out between them.
+        let last = lock(&self.last).take();
         let flow = taken
             .flow
             .and_then(|of| Some((of, lock(&self.planes).take(of.planes)?)));
@@ -453,6 +470,11 @@ impl Hub {
         if flow.is_none() {
             self.board.not_carried(number);
         }
+        let on = std::ptr::from_ref(&*queue.0).cast::<()>() as usize;
+        let older = last.filter(|l| {
+            let fits = |f: &(_, _, Held)| size_of(&f.2.0) == size_of(&l.flow.0);
+            l.number + 1 == number && l.queue == on && flow.as_ref().is_some_and(fits)
+        });
         autoreleasepool(|_| {
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             cb.setLabel(Some(&NSString::from_str("smooth: take")));
@@ -471,7 +493,9 @@ impl Hub {
             let mut sample = None;
             if let Some((of, planes, flow)) = &flow {
                 let e = Encoding::new(cb.computeCommandEncoder().ok_or("no compute encoder")?);
-                encode_flow(&e, &self.flows, planes, flow, (&of.before, of.depth));
+                let older = older.as_ref().map(|l| [&l.scene, &l.flow]);
+                let way = (&of.before, of.depth);
+                encode_flow(&e, &self.flows, (planes, &scene), older, flow, way);
                 e.end();
                 if self.taken.fetch_add(1, Relaxed).is_multiple_of(JUDGE_EVERY) {
                     sample = Sample::copy(m, &cb, flow, of);
@@ -479,6 +503,12 @@ impl Hub {
             }
             // The planes are free for another frame once this one's flow is made.
             let (planes, flow) = flow.map(|(_, planes, flow)| (planes, flow)).unzip();
+            *lock(&self.last) = flow.clone().map(|flow| Last {
+                number,
+                queue: on,
+                scene: scene.clone(),
+                flow,
+            });
             let picture = Picture {
                 scene,
                 interface,
@@ -486,7 +516,7 @@ impl Hub {
             };
             let timing = frame_time::start().map(frame_time::GpuSubmission::begin);
             let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                let _ = &planes;
+                let _ = (&planes, &older);
                 // SAFETY: Metal passes the command buffer that completed.
                 let cb = unsafe { cb.as_ref() };
                 let (from, to) = (cb.GPUStartTime(), cb.GPUEndTime());
@@ -498,13 +528,15 @@ impl Hub {
                     return;
                 }
                 self.board.arrived(self.now(), number, picture.clone());
-                let fit = sample.as_ref().and_then(Sample::fit);
+                let told = sample.as_ref().map(Sample::fit);
+                let fit = told.and_then(|t| t.0);
                 if let Some(fit) = fit {
                     self.board.judge(fit);
                 }
                 let mut tally = lock(&self.tally);
                 tally.take.note(to - from);
                 tally.fit = fit.or(tally.fit);
+                tally.unexplained = told.map_or(tally.unexplained, |t| t.1);
             });
             // SAFETY: Metal keeps the block until it has run.
             unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
@@ -534,6 +566,7 @@ impl Hub {
             left_out = t.left_out, failed = t.failed, flat = state.flat,
             interval_ms = interval, lead_ms = lead,
             camera = state.believed, moved_px = fit[0], unexplained_px = fit[1], follow_m = state.follow,
+            unlike_percent = (t.unexplained * 100.0).round(),
             draw_ms = ?t.draw.ms(), wait_ms = ?t.wait.ms(), take_ms = ?t.take.ms(),
             "smooth: shown"
         );
@@ -555,6 +588,7 @@ fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings) -> Result<(), Strin
         board: Board::new(settings.per_second, settings.behind, FOLLOW),
         pool: Pool::default(),
         planes: Mutex::default(),
+        last: Mutex::default(),
         flows,
         taken: AtomicU32::new(0),
         tally: Mutex::default(),

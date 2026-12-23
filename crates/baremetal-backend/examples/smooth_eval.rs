@@ -8,7 +8,7 @@
 //! is one such step whatever the rate; a slower title only needs more pictures inside a step.
 
 use baremetal_backend::smooth::view::{Rows, View, carry};
-use baremetal_backend::smooth::warp::{self, Field, Flow, Planes, Warp, Ways};
+use baremetal_backend::smooth::warp::{self, Field, Flow, Image, Pair, Planes, Warp, Ways};
 use baremetal_backend::smooth::{FOLLOW, judge};
 use std::io::Write;
 
@@ -531,11 +531,11 @@ enum Way {
     Depth,
     /// `Depth`, and what goes along with the camera kept with it.
     Follow,
-    /// `Follow`, each texel of the planes sent to where it lands (the nearest wins), and what is
-    /// uncovered filled from what lies behind.
+    /// `Follow`, each texel of the planes sent to where it lands (the nearest wins).
     Send,
-    /// `Send`, and what is uncovered taken from the picture before where that shows it.
-    Both,
+    /// What the presenter shows ([`warp::shown`]): `Send` with the movements held against the two
+    /// pictures, made of both between them.
+    Made,
     /// An ideal picture halfway between two frames (MetalFX frame interpolation at its best): only
     /// moments at whole and half steps.
     Halfway,
@@ -641,27 +641,66 @@ fn followed(shot: Shot) -> f32 {
     follow
 }
 
-/// The ways back from the camera `to`, `ahead` steps on, to the picture of step `n`.
-fn sent(shot: Shot, n: f32, frame: &Frame, ahead: f32, to: &View) -> Ways {
-    let (now, was) = (camera(shot, n), camera(shot, n - 1.0));
-    let warp = Warp::new(&now, to, ahead, frame.follow);
-    let before = Warp::new(&now, &was, -1.0, frame.follow);
-    let flows = flows(&frame.planes, &before, true);
+/// The ways from the camera `to`, `ahead` steps after step `FRAME`, to the picture of that step and
+/// to the one before, by the flows of the one before and of this; and whether the two are taken for
+/// two shots.
+fn sent(
+    shot: Shot,
+    [older, flows]: [&[Flow]; 2],
+    follow: f32,
+    ahead: f32,
+    to: &View,
+) -> (Ways, bool) {
+    let (now, was) = (camera(shot, FRAME), camera(shot, FRAME - 1.0));
+    let warp = Warp::new(&now, to, ahead, follow);
+    let before = Warp::new(&now, &was, -1.0, follow);
     let field = Field {
         size: PLANES.map(|n| n as i32),
-        flows: &flows,
+        flows,
     };
     let marks = field.close_all(&field.land_all(&warp));
-    let mut ways = vec![([0f32; 2], false); flows.len()];
+    let mut ways = vec![warp::Way::default(); flows.len()];
     rows(PLANES[1], &mut ways, PLANES[0], |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
-            *out = field.settle(&warp, &marks, [x as i32, y as i32]);
+            *out = field.settle(&warp, (&before, older), &marks, [x as i32, y as i32]);
         }
     });
-    Ways {
-        size: field.size,
-        ways,
-    }
+    let size = field.size;
+    (Ways { size, ways }, field.another_shot())
+}
+
+/// The flows of the last of `frames`, held against its picture and the one before
+/// ([`Planes::tested`]).
+fn tested(shot: Shot, frames: [&Frame; 2], pictures: [Image; 2]) -> [Vec<Flow>; 2] {
+    let run = |which: usize, pair: Option<&Pair>| {
+        let n = FRAME - 1.0 + which as f32;
+        let before = Warp::new(
+            &camera(shot, n),
+            &camera(shot, n - 1.0),
+            -1.0,
+            frames[which].follow,
+        );
+        let planes = Planes {
+            size: PLANES.map(|n| n as i32),
+            texels: &frames[which].planes,
+        };
+        let mut out = vec![Flow::default(); planes.texels.len()];
+        rows(PLANES[1], &mut out, PLANES[0], |y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = planes.tested(&before, [x as i32, y as i32], pair);
+            }
+        });
+        out
+    };
+    let flows = run(0, None);
+    let [was, now] = pictures;
+    let pair = Pair {
+        now,
+        was,
+        flows: &flows,
+    };
+    let new = run(1, Some(&pair));
+    [flows, new]
 }
 
 /// The picture of the last of `frames` (step `FRAME`; the one before is of the step before) carried
@@ -670,19 +709,33 @@ fn carried(shot: Shot, frames: [&Frame; 2], way: Way, ahead: f32, to: &View) -> 
     let [w, h] = PICTURE;
     let mut out = vec![[0f32; 3]; w * h];
     let middle = |x: usize, y: usize| [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
-    if matches!(way, Way::Send | Way::Both) {
-        let ways = sent(shot, FRAME, frames[1], ahead, to);
-        let before =
-            (way == Way::Both).then(|| sent(shot, FRAME - 1.0, frames[0], ahead + 1.0, to));
+    if matches!(way, Way::Send | Way::Made) {
+        let texels = frames.map(|f| -> Vec<[f32; 4]> {
+            let texel = |c: &V3| [c[0], c[1], c[2], 1.0];
+            f.picture.px.iter().map(texel).collect()
+        });
+        let [was, now] = texels.each_ref().map(|texels| Image {
+            size: PICTURE.map(|n| n as i32),
+            texels,
+        });
+        let frame = frames[1];
+        let [older, flows] = if way == Way::Made {
+            tested(shot, frames, [was, now])
+        } else {
+            let (now, was) = (camera(shot, FRAME), camera(shot, FRAME - 1.0));
+            let before = Warp::new(&now, &was, -1.0, frame.follow);
+            [(); 2].map(|()| flows(&frame.planes, &before, true))
+        };
+        let (ways, cut) = sent(shot, [&older, &flows], frame.follow, ahead, to);
+        let older = (ahead < 0.0).then_some(&was);
         rows(h, &mut out, w, |y, row| {
             for (x, out) in row.iter_mut().enumerate() {
                 let q = middle(x, y);
-                let ((way, landed), other) = (ways.at(q), before.as_ref().map(|b| b.at(q)));
-                *out = match other {
-                    Some((other, true)) if !landed => {
-                        sample(&frames[0].picture, [q[0] + other[0], q[1] + other[1]])
-                    }
-                    _ => sample(&frames[1].picture, [q[0] + way[0], q[1] + way[1]]),
+                *out = if way == Way::Made {
+                    warp::shown(&now, older, &ways, cut, ahead, q)
+                } else {
+                    let [to, _] = ways.at(q).to;
+                    now.at([q[0] + to[0], q[1] + to[1]])
                 };
             }
         });
@@ -793,7 +846,7 @@ fn main() {
         Way::Depth,
         Way::Follow,
         Way::Send,
-        Way::Both,
+        Way::Made,
         Way::Halfway,
     ];
     let moments: &[f32] = if quick {

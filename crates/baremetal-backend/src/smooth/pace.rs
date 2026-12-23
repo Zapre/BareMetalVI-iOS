@@ -2,10 +2,12 @@
 //! Every time is given in seconds, so that tests and recorded runs can drive it.
 //!
 //! The title hands a frame over (its PresentX) long before the picture of it is there: its camera
-//! is known from then on, and that a picture is on its way. [`Timeline`] uses both. It shows moments
-//! on both sides of each picture, half a step before it to half a step after, so that on average
-//! the moment shown is as old as with every picture held until the next, and no picture is carried
-//! far. It never guesses a camera: a moment is shown only between two cameras the title has given.
+//! is known from then on, and that a picture is on its way. [`Timeline`] uses both. It shows the
+//! moments of one step for each picture. A whole step behind they all lie between two pictures of
+//! the title's, which show what is wrong with either ([`super::warp::shown`]); half a step behind
+//! they lie on both sides of the picture, and on average the moment shown is as old as with every
+//! picture held until the next. It never guesses a camera: a moment is shown only between two
+//! cameras the title has given.
 
 use super::view::View;
 use super::warp::Warp;
@@ -67,8 +69,8 @@ pub struct Shown {
     pub ahead: f32,
     /// What carries the picture there; `None`: it is shown as it is.
     pub warp: Option<Warp>,
-    /// On the way to the picture, what carries the one before it to the same moment: that shows
-    /// what the picture itself does not.
+    /// On the way to the picture, what carries it to the camera of the one before (`ahead` -1):
+    /// there that one shows the same, and what the picture itself does not.
     pub before: Option<Warp>,
 }
 
@@ -110,7 +112,7 @@ pub struct Timeline {
 impl Timeline {
     /// `per_second`: how many pictures the presenter shows. `behind`: how many steps before a new
     /// picture's own moment the moment shown is when it comes: 0 shows what is newest and carries
-    /// pictures farthest, 1 never carries one on.
+    /// pictures farthest, 1 never carries one on, however late the next is.
     pub fn new(per_second: f64, behind: f64, follow: f32) -> Timeline {
         Timeline {
             frames: VecDeque::new(),
@@ -260,7 +262,10 @@ impl Timeline {
         } else {
             picture.title
         };
-        let last = next.map_or(picture.title, |f| f.title);
+        // Beyond the picture by twice what was asked for while the next one is late, and by no
+        // more than a step.
+        let beyond = (2.0 - 2.0 * self.behind).min(1.0);
+        let last = picture.title + beyond * next.map_or(0.0, |f| f.step);
         let to = match (self.shown, self.means()) {
             (Some((then, shown)), Some((interval, lead))) => {
                 let passed = (now - then).max(0.0);
@@ -306,9 +311,8 @@ impl Timeline {
             (Some(view), Some(to)) => Warp::new(&view, &to, ahead, from.follow),
             _ => Warp::straight(ahead),
         };
-        // Its own movement is measured in steps of its own.
         let before = last.filter(|f| since < 0.0 && f.carried);
-        let before = before.map(|f| warp(f, ((to - f.title) / f.step) as f32));
+        let before = before.map(|_| self.before(number));
         Some(Shown {
             number,
             ahead,
@@ -513,6 +517,24 @@ mod tests {
         assert!(run.ahead.iter().all(|a| (-1.0..=1.0).contains(a)));
     }
 
+    /// A whole step behind, every moment lies between two pictures, though some come late: there
+    /// the last one stands until the next is there. Most of the time it moves all the same.
+    #[test]
+    fn a_whole_step_behind_nothing_is_carried_on() {
+        let intervals: Vec<f64> = (0..200)
+            .map(|i| [0.2, 0.31, 0.17, 0.2, 0.24, 0.15][i % 6])
+            .collect();
+        for lead in [0.05, 0.2, 0.3] {
+            let run = run(&intervals, lead, 1.0);
+            let ahead = &run.ahead[30..];
+            assert!(ahead.iter().all(|a| (-1.0..=0.0).contains(a)), "{ahead:?}");
+            let moved = &run.moved[30..];
+            let stands = moved.iter().filter(|&&m| m == 0.0).count();
+            assert!(stands * 5 < moved.len(), "{stands} of {}", moved.len());
+            assert!(moved.iter().all(|&m| (0.0..0.04).contains(&m)), "no jump");
+        }
+    }
+
     #[test]
     fn the_camera_shown_is_on_the_way_between_the_titles() {
         let mut line = Timeline::new(30.0, 0.5, 4.0);
@@ -538,26 +560,15 @@ mod tests {
         for (got, want) in warp.rows.iter().flatten().zip(want.rows.iter().flatten()) {
             assert!((got - want).abs() < 1e-3, "{got}, not {want}");
         }
-        // On the way to the picture, the one before is carried to the same camera.
+        // On the way to the picture, the one before is found by the way its motion vectors go: one
+        // step back.
         let (at, k) = (2.2 + 1.0 / 30.0, 11);
         line.handed_over(at, Some(turning(12.0 * STEP[1])), true);
         line.arrived(at, k);
         let shown = line.show(at + 0.001).expect("a picture");
         assert!(shown.number == k && shown.ahead < 0.0, "{shown:?}");
-        let before = shown.before.expect("on the way to the picture");
-        assert!((before.ahead - shown.ahead - 1.0).abs() < 1e-5);
-        let from = turning(10.0 * STEP[1]);
-        let want = Warp::new(
-            &from,
-            &turning((11.0 + f64::from(shown.ahead)) * STEP[1]),
-            before.ahead,
-            4.0,
-        );
-        for (got, want) in before.rows.iter().flatten().zip(want.rows.iter().flatten()) {
-            assert!((got - want).abs() < 1e-3, "{got}, not {want}");
-        }
-        // The way its motion vectors go: one step back.
         let (before, depth) = line.flow_of(k).expect("carried");
+        assert_eq!(shown.before, Some(before));
         assert_eq!(before.ahead, -1.0);
         assert!(
             (depth[0] - 1.0 / 5000.0).abs() < 1e-6 && (depth[0] + depth[1] - 10.0).abs() < 1e-4

@@ -16,37 +16,57 @@ type Drawing = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 /// What carrying a picture needs, for flow textures of one size.
 struct Grid {
     size: [usize; 2],
+    /// A word a cell, and one after them that counts the texels a movement explains.
     marks: Buffer,
     closed: Buffer,
-    /// The way from each cell back to the newest picture, and to the one before.
+    /// The ways from each cell to the newest picture and to the one before, and what is known of
+    /// them.
     ways: [Held; 2],
 }
 
+/// The pictures made: finer than what the display shows, and every GPU of Apple's writes it.
+const MADE: MTLPixelFormat = MTLPixelFormat::RGB10A2Unorm;
+
 impl Grid {
     fn new(dev: &ProtocolObject<dyn MTLDevice>, size: [usize; 2]) -> Result<Grid, String> {
-        let words = size[0] * size[1] * size_of_val(&0u32);
+        let words = (size[0] * size[1] + 1) * size_of_val(&0u32);
         let buffer = || {
             dev.newBufferWithLength_options(words, MTLResourceOptions::StorageModePrivate)
                 .ok_or("no grid")
         };
         let usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
-        let way = || texture(dev, MTLPixelFormat::RGBA16Float, size, usage).ok_or("no way texture");
+        let way = |format| texture(dev, format, size, usage).ok_or("no way texture");
         Ok(Grid {
             size,
             marks: buffer()?,
             closed: buffer()?,
-            ways: [way()?, way()?],
+            ways: [
+                way(MTLPixelFormat::RGBA16Float)?,
+                way(MTLPixelFormat::RG16Float)?,
+            ],
         })
     }
 }
 
-/// The kernels that carry a picture to another moment.
+/// The kernels that make a picture for another moment.
 pub(super) struct Carrier {
     clear: Kernel,
     land: Kernel,
     close: Kernel,
     settle: Kernel,
+    between: Kernel,
     grid: Option<Grid>,
+    made: Option<Held>,
+}
+
+/// The title's pictures one is made of.
+pub(super) struct Of<'a> {
+    pub scene: &'a Held,
+    pub flow: &'a Held,
+    /// What carries it to the moment shown.
+    pub warp: &'a Warp,
+    /// The picture before it, its flow, and what carries this one to that one's camera.
+    pub older: Option<(&'a Held, &'a Held, &'a Warp)>,
 }
 
 impl Carrier {
@@ -60,48 +80,89 @@ impl Carrier {
             land: kernel("smooth_land")?,
             close: kernel("smooth_close")?,
             settle: kernel("smooth_settle")?,
+            between: kernel("smooth_between")?,
             grid: None,
+            made: None,
         })
     }
 
-    /// The way from each cell back to the picture whose flow this is, into way texture `which`
-    /// (returned).
+    /// The ways from each cell to the pictures (returned): `smooth_settle` says what they hold.
     pub(super) fn encode(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        flow: &Held,
-        warp: &Warp,
-        which: usize,
-    ) -> Result<Held, String> {
-        let size = size_of(&flow.0);
+        of: &Of,
+    ) -> Result<[Held; 2], String> {
+        let size = size_of(&of.flow.0);
         if self.grid.as_ref().is_none_or(|g| g.size != size) {
             self.grid = Some(Grid::new(dev, size)?);
         }
         let grid = self.grid.as_ref().ok_or("no grid")?;
-        let buffer = |b: &Buffer, at: usize| {
-            // SAFETY: a live buffer of a word a cell, in a slot the kernels index by cell.
-            unsafe { e.setBuffer_offset_atIndex(Some(b), 0, at) };
-        };
-        let words = warp.words();
+        let words = of.warp.words();
         e.setComputePipelineState(&self.clear);
-        buffer(&grid.marks, 0);
-        dispatch(e, [size[0] * size[1], 1]);
+        set_buffer(e, &grid.marks, 0);
+        dispatch(e, [size[0] * size[1] + 1, 1]);
         e.setComputePipelineState(&self.land);
-        set_texture(e, flow, 0);
+        set_texture(e, of.flow, 0);
         set_bytes(e, &words, 1);
         dispatch(e, size);
         e.setComputePipelineState(&self.close);
-        buffer(&grid.closed, 1);
+        set_buffer(e, &grid.closed, 1);
         set_bytes(e, &size.map(|n| n as u32), 2);
         dispatch(e, size);
         e.setComputePipelineState(&self.settle);
-        set_texture(e, &grid.ways[which], 1);
-        buffer(&grid.closed, 0);
+        for (i, ways) in grid.ways.iter().enumerate() {
+            set_texture(e, ways, 1 + i);
+        }
+        // Without an older picture its slot holds this one's flow: none may be empty.
+        let (its, before) = of
+            .older
+            .map_or((of.flow, Warp::straight(-1.0)), |(_, its, before)| {
+                (its, *before)
+            });
+        set_texture(e, its, 3);
+        set_buffer(e, &grid.closed, 0);
         set_bytes(e, &words, 1);
+        set_bytes(e, &before.words(), 2);
         dispatch(e, size);
-        Ok(grid.ways[which].clone())
+        Ok(grid.ways.clone())
     }
+
+    /// The picture for the moment `of.warp` says (returned), as large as the title's.
+    pub(super) fn make(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        of: &Of,
+    ) -> Result<Held, String> {
+        let ways = self.encode(dev, e, of)?;
+        let size = size_of(&of.scene.0);
+        let made = self.made.take().filter(|t| size_of(&t.0) == size);
+        let usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        let made = made.or_else(|| texture(dev, MADE, size, usage));
+        let made = made.ok_or("no texture for the picture")?;
+        e.setComputePipelineState(&self.between);
+        // Without the older picture its slot holds the other: none may be empty, and it is not read.
+        let older = of.older.map_or(of.scene, |o| o.0);
+        let bound = [of.scene, older, &ways[0], &ways[1], &made];
+        for (i, t) in bound.into_iter().enumerate() {
+            set_texture(e, t, i);
+        }
+        let grid = self.grid.as_ref().ok_or("no grid")?;
+        set_buffer(e, &grid.marks, 0);
+        let part = of.older.map_or(1.0, |_| 1.0 + of.warp.ahead);
+        let two = f32::from(u8::from(of.older.is_some()));
+        let [width, height] = grid.size.map(|n| n as f32);
+        set_bytes(e, &[width, height, part, two], 1);
+        dispatch(e, size);
+        self.made = Some(made.clone());
+        Ok(made)
+    }
+}
+
+fn set_buffer(e: &ProtocolObject<dyn MTLComputeCommandEncoder>, b: &Buffer, at: usize) {
+    // SAFETY: a live buffer of a word a cell and one more, in a slot the kernels index by cell.
+    unsafe { e.setBuffer_offset_atIndex(Some(b), 0, at) };
 }
 
 /// Draws the pictures into the layer's drawables.
@@ -151,20 +212,22 @@ impl Screen {
         let cb = self.queue.commandBuffer().ok_or("no command buffer")?;
         cb.setLabel(Some(&NSString::from_str("smooth: show")));
         let shot = &next.shot;
-        // The way back to the picture, and the picture before it with the way there.
-        let (mut ways, mut helper) = (None, None);
+        // The picture for this moment, if it is not one of the title's own.
+        let (mut made, mut helped) = (None, false);
         if let Some((warp, flow)) = next.shown.warp.as_ref().zip(shot.flow.as_ref()) {
+            // Both are looked up on one grid.
+            let fits = |its: &&Held| size_of(&its.0) == size_of(&flow.0);
+            let older = next.older.as_ref().zip(next.shown.before.as_ref());
+            let of = Of {
+                scene: &shot.scene,
+                flow,
+                warp,
+                older: older
+                    .and_then(|(o, way)| Some((&o.scene, o.flow.as_ref().filter(fits)?, way))),
+            };
+            helped = of.older.is_some();
             let e = Encoding::new(cb.computeCommandEncoder().ok_or("no compute encoder")?);
-            ways = Some(self.carrier.encode(&self.dev, &e, flow, warp, 0)?);
-            // Both ways are looked up on one grid.
-            let older = next
-                .older
-                .as_ref()
-                .and_then(|o| Some((&o.scene, o.flow.as_ref()?)));
-            let older = older.filter(|o| size_of(&o.1.0) == size_of(&flow.0));
-            if let Some((warp, (scene, flow))) = next.shown.before.as_ref().zip(older) {
-                helper = Some((scene, self.carrier.encode(&self.dev, &e, flow, warp, 1)?));
-            }
+            made = Some(self.carrier.make(&self.dev, &e, &of)?);
             e.end();
         }
         let pass = MTLRenderPassDescriptor::new();
@@ -178,37 +241,19 @@ impl Screen {
                 .ok_or("no render encoder")?,
         );
         e.setRenderPipelineState(&state);
-        // What the shader does not read this time holds the picture: no slot may be empty.
-        let bound = [
-            Some(&shot.scene),
-            ways.as_ref(),
-            helper.as_ref().map(|h| h.0),
-            helper.as_ref().map(|h| &h.1),
-            shot.interface.as_ref(),
-        ];
+        // Without an interface its slot holds the picture: none may be empty.
+        let bound = [made.as_ref(), shot.interface.as_ref()];
         for (i, t) in bound.into_iter().enumerate() {
             // SAFETY: a live texture in a slot the shader samples.
             unsafe { e.setFragmentTexture_atIndex(Some(&t.unwrap_or(&shot.scene).0), i) };
         }
-        let flag = |on: bool| f32::from(u8::from(on));
-        let cells = ways
-            .as_ref()
-            .map_or([1; 2], |w| size_of(&w.0))
-            .map(|n| n as f32);
-        let sheet = [
-            cells[0],
-            cells[1],
-            flag(ways.is_some()),
-            flag(helper.is_some()),
-            flag(shot.interface.is_some()),
-            0.0,
-            0.0,
-            0.0,
-        ];
-        // SAFETY: the 32 bytes of `Sheet`, copied before the call returns; then three vertices, no
+        let interface = f32::from(u8::from(shot.interface.is_some()));
+        let planes = [interface, 0.0, 0.0, 0.0];
+        // SAFETY: the 16 bytes of `planes`, copied before the call returns; then three vertices, no
         // vertex buffers.
         unsafe {
-            e.setFragmentBytes_length_atIndex(NonNull::from(&sheet).cast(), size_of_val(&sheet), 0);
+            let bytes = NonNull::from(&planes).cast();
+            e.setFragmentBytes_length_atIndex(bytes, size_of_val(&planes), 0);
             e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }
         e.end();
@@ -238,10 +283,10 @@ impl Screen {
         cb.commit();
         let mut tally = lock(&hub.tally);
         tally.drawn += 1;
-        if ways.is_some() {
+        if made.is_some() {
             let ahead = f64::from(next.shown.ahead);
             tally.carried += 1;
-            tally.helped += u32::from(helper.is_some());
+            tally.helped += u32::from(helped);
             let [sum, from, to] = tally.ahead;
             tally.ahead = [sum + ahead, from.min(ahead), to.max(ahead)];
         }
