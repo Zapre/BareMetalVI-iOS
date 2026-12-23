@@ -182,7 +182,7 @@ fn rules() -> &'static Rules {
 /// What is asked of the groups, kept where a tool attached to the running title can change it (the
 /// log has the address): first a bit for each group to leave out, then for each its turn,
 /// `run | of << 16`. A change counts from the next frame.
-static LIVE: [AtomicU32; 1 + GROUPS] = [const { AtomicU32::new(0) }; 1 + GROUPS];
+pub(super) static LIVE: [AtomicU32; 1 + GROUPS] = [const { AtomicU32::new(0) }; 1 + GROUPS];
 /// The groups left out in the frame the title records now.
 static OUT: AtomicU32 = AtomicU32::new(0);
 

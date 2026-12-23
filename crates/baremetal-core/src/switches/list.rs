@@ -25,6 +25,8 @@ super::switches! {
         "Host heap blocks from this many KiB are followed by who asked for them, a stack walk each; 128 names more owners";
     LAZY_BLOCKS: Bool = "on", Host, KillSwitch, UnlessZero,
         "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
+    LOAD_STEPS: String = "off", Host, Experimental, Value,
+        "Long frames walk the title's object loader more than once: ms a frame it may take (on = 25); off = one walk a frame";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     MAP_FAST: Bool = "off", Host, Experimental, OnlyOne,
@@ -68,7 +70,7 @@ super::switches! {
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
     TITLE_VALUES: List = "unset", Host, Experimental, Value,
-        "Numbers held in the title's data: names (sun_min=1e9,rt_off=1) or @<hex offset>:<f32|i32|u32|u64|u8>=<n>; off = none";
+        "Numbers held in the title's data: names (sun_min=1e9), @<hex offset>:<f32|i32|u32|u64|u8>=<n>, task:...; off = none";
     TITLE_VALUES_FILE: String = "title-values.txt in Documents on iOS, else unset", Host, Experimental, Value,
         "File with more of them, read again in play when it changes; an item in it wins over the switch's; off = no file";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
@@ -752,6 +754,8 @@ super::switches! {
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
+    VIEW_TABLE: Enum = "open", Gpu, Diagnostic, Value,
+        "How the view table is shared: open = without a lock; lock = one lock per use; check = lock until this device tested it";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
         "Frees memory/constant views no view heap names; measure: counts them, frees none (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -816,6 +820,8 @@ super::switches! {
         "1: a command buffer's encoders are chained by fences; 2: across buffers too, and a set's queue waits on no event";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
+    PASS_SPANS: Bool = "off", Metal, Diagnostic, Number,
+        "With BAREMETAL_PASS_TIMING: each pass's start and end on the GPU goes to pass-spans.txt, 128 MiB at most";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
