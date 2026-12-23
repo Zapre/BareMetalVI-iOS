@@ -1204,7 +1204,6 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
     let ahead = submit_ahead::take_names(t, lists.len());
     let Some(ahead) = ahead else { return scan_names(t, lists, &[]) };
     let mut named = scan_names(t, lists, &ahead.covered);
-    t.host.walked_ahead(&ahead.tables, &ahead.tickets);
     if named.is_empty() {
         named = ahead.keys;
     } else {
