@@ -59,19 +59,23 @@ const CALLS: [(&str, Raw); 5] = [
 /// Takes the place of the five imports if `BAREMETAL_FILMS` asks for it and the film file is there. Call once, when
 /// the executable's imports are bound and before the title starts. Everything is found before anything is changed.
 pub(crate) fn watch(image: &baremetal_loader::native::NativeImage) {
-    let Some(any) = super::asked(baremetal_core::switches::FILMS.var().ok().as_deref()) else {
+    let path = std::env::var_os("BAREMETAL_GPK_DIR").map(|d| std::path::Path::new(&d).join("films").join("films.bin"));
+    let alone = path.as_ref().is_some_and(|p| p.with_extension("alone").exists());
+    let Some(any) = super::wanted(baremetal_core::switches::FILMS.var().ok().as_deref(), alone) else {
+        if alone {
+            tracing::error!("films: switched off, and the packs hold zeros in place of these clips (films.alone)");
+        }
         return;
     };
-    match take(image, any) {
+    match path.ok_or("there is no pack folder".to_owned()).and_then(|path| take(image, any, alone, &path)) {
         Ok(()) => {}
+        Err(e) if alone => tracing::error!("films: off, and the packs hold zeros in place of these clips (films.alone): {e}"),
         Err(e) => tracing::warn!("films: off, the title's library plays every clip: {e}"),
     }
 }
 
-fn take(image: &baremetal_loader::native::NativeImage, any: bool) -> Result<(), String> {
-    let dir = std::env::var_os("BAREMETAL_GPK_DIR").ok_or("there is no pack folder")?;
-    let path = std::path::Path::new(&dir).join("films").join("films.bin");
-    let pack = FilmPack::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn take(image: &baremetal_loader::native::NativeImage, any: bool, alone: bool, path: &std::path::Path) -> Result<(), String> {
+    let pack = FilmPack::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let make = video_toolbox::maker()?;
     let mut slots = Vec::new();
     for (name, ours) in CALLS {
@@ -109,8 +113,7 @@ fn take(image: &baremetal_loader::native::NativeImage, any: bool) -> Result<(), 
         crate::modules::xmem_physical::report_bytes(at, len)
     });
     films.any_samples = any;
-    films.alone = path.with_extension("alone").exists();
-    let alone = films.alone;
+    films.alone = alone;
     install(films);
     for (slot, _, thunk) in slots {
         // Lifted code reads the slot whole, and the title has not started.

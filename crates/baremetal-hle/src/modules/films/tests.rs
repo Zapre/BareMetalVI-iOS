@@ -13,6 +13,11 @@ const CLIP: u64 = 0x4000;
 /// Two clips of an archive, at `0x4000` and `0x9000`, each `0x4000` long; the second has a matte. A unit is its
 /// frame's number, and a key frame every four; the sound clip of clip `i` is 80 bytes of `0xa0 + i`.
 fn file() -> Vec<u8> {
+    file_with(4)
+}
+
+/// The same with a key frame every `keys`.
+fn file_with(keys: u8) -> Vec<u8> {
     let mut f = vec![0; 64];
     let mut records = Vec::new();
     let u = |v: u32| v.to_le_bytes();
@@ -26,7 +31,7 @@ fn file() -> Vec<u8> {
             let mut table = [u(4), [0x81, 1, 2, 3]].concat();
             let units: Vec<u8> = (0..FRAMES as u8).map(|n| n + 1).collect();
             for n in &units {
-                let key = u32::from((n - 1) % 4 == 0);
+                let key = u32::from((n - 1) % keys == 0);
                 table.extend(u(1 | key << 31));
                 table.extend(u(crc32fast::hash(&[*n])));
             }
@@ -240,6 +245,9 @@ fn a_decoder_that_changes_the_samples_is_not_used() {
 fn films_are_off_unless_asked_for() {
     assert_eq!([None, Some(""), Some("0"), Some("off"), Some("yes")].map(asked), [None; 5]);
     assert_eq!([Some("1"), Some(" on"), Some("any")].map(asked), [Some(false), Some(false), Some(true)]);
+    // where the films have no other form they are on without being asked for
+    assert_eq!([None, Some(""), Some("0"), Some("any")].map(|v| wanted(v, true)), [Some(false), Some(false), None, Some(true)]);
+    assert_eq!([None, Some("on")].map(|v| wanted(v, false)), [None, Some(false)]);
 }
 
 #[test]
@@ -394,6 +402,34 @@ fn a_file_that_is_damaged_is_refused() {
     let mut unit = Vec::new();
     p.unit(&stream.units[2], &mut unit).unwrap();
     assert_eq!(unit, [3]);
+}
+
+/// A film that has fallen behind is asked for one frame after the other, each too far on for the last: as long as no
+/// key frame lies between, the decoder keeps what it has done instead of beginning again at the same key frame.
+#[test]
+fn a_jump_ahead_goes_on_where_the_decoder_is() {
+    let made = Arc::<AtomicU32>::default();
+    let count = made.clone();
+    let make: Arc<Make> = Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Fake(Arc::default(), Default::default())) as Box<dyn Decoder>)
+    });
+    let long = std::time::Duration::from_secs(20);
+    let patience = Patience { first: long, due: long, jump: long, late: long };
+    let play = |keys: u8, frames: &[u32]| {
+        made.store(0, Ordering::Relaxed);
+        let pack = Arc::new(pack(&file_with(keys)).unwrap());
+        // (the second clip has a matte: two decoders)
+        let mut player = super::player::Player::start(pack.clone(), pack.clips[1].clone(), make.clone(), false).unwrap();
+        for &frame in frames {
+            let shown = player.show(frame, patience).unwrap();
+            shown.colour.look(&mut |raw| assert_eq!(raw.luma[0] >> 6, 64 + 40 * (frame as u16 + 1))).unwrap();
+        }
+        made.load(Ordering::Relaxed)
+    };
+    assert_eq!(play(FRAMES as u8, &[0, 9]), 2, "no key frame on the way: on it goes");
+    assert_eq!(play(4, &[0, 9]), 4, "a key frame on the way is a short cut");
+    assert_eq!(play(FRAMES as u8, &[0, 9, 4]), 4, "back: from the key frame");
 }
 
 /// Any order of frames, asked for as fast as it goes: each picture comes, and it is the right one. The title waits

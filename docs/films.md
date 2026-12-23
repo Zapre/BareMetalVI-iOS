@@ -18,10 +18,19 @@ everything but the pictures.
    registered: full range BT.601 as the library writes it, at the clip's own size, the matte included.
 
 A file `films.alone` beside the film file says that the title's own form of its clips is not on the device any more. Then
-a clip that does not play here is dark, with its sound, instead of a read that fails.
+a clip that does not play here is dark, with its sound, instead of a read that fails. `BAREMETAL_FILMS` is then on
+unless it is switched off by name, so that a lost settings file does not leave the title with zeros to play.
 
 If a decoder fails later it is made anew at the key frame before; until it is back the last picture stays up. The
-title waits 250 ms for a picture that is late, 1.2 s after a jump, and 20 ms for each one after that.
+title waits 250 ms for a picture that is late, 1.2 s after a jump, and 20 ms for each one after that. The film file of
+23 Dec 2026 has a key frame at least every 300 frames (the median clip's longest gap is 218), so after a jump far
+behind a key frame, or a decoder lost there, the picture can stand still for 1 to 3 seconds (measured on a PC with
+FFmpeg). A film that falls further behind meanwhile goes on from where the decoder is; it does not begin again. Only
+more key frames in the film file would make the pause shorter.
+
+What this saves on the phone's processor is not known. The copy in `picture.rs` runs there for every picture, and with a
+change of size it cost more time on a PC than the title's whole library did for the same clip. The reason for the film
+file is storage.
 
 The code is in `crates/baremetal-hle/src/modules/films`: `mod.rs` (the library's calls), `pack.rs` (the film file),
 `player.rs` (the thread that decodes ahead), `picture.rs` (range, matrix, size), `video_toolbox.rs` (the decoder; the
@@ -60,4 +69,6 @@ the same way it widened the range of all 61 mattes, which cannot be undone. The 
 ## Checks
 
 `tools/film-check` runs this code on Windows with the title's own library and FFmpeg in place of the hardware. See the
-head of its `src/main.rs`. Film files and everything else made from the game stay outside the repository.
+head of its `src/main.rs`. `clips` compares pictures and gives the decoder all the time it wants (60 s), so its "0 late"
+says nothing about time; `title` and `faults` use the app's own waits. The tool has no sound system, and without one the
+library never asks the title to skip pictures: skipping, and playing with sound, are not tested by it. Film files and everything else made from the game stay outside the repository.

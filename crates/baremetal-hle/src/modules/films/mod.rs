@@ -97,6 +97,16 @@ fn asked(value: Option<&str>) -> Option<bool> {
     }
 }
 
+/// The same where the packs hold no other form of these clips (`films.alone`): on, unless somebody has switched it
+/// off by name. A lost settings file must not leave the title with zeros to play.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+fn wanted(value: Option<&str>, alone: bool) -> Option<bool> {
+    match value.map(str::trim) {
+        None | Some("") if alone => Some(false),
+        value => asked(value),
+    }
+}
+
 /// What is decided for a clip.
 const OPEN: u8 = 0;
 const OURS: u8 = 1;

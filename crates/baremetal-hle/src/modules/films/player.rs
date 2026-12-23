@@ -266,17 +266,21 @@ impl Work {
             .collect()
     }
 
-    /// Starts the lanes at the last frame up to `frame` where all of them have a key frame; which one that is.
-    fn restart(&self, lanes: &mut [Lane], frame: u32) -> Result<u32, String> {
+    /// The last frame up to `frame` where all lanes have a key frame.
+    fn key(lanes: &[Lane], frame: u32) -> u32 {
         let mut at = frame;
         loop {
             let key = lanes.iter().map(|l| l.key_before(at)).min().unwrap_or(0) as u32;
             if key == at || key == 0 {
-                at = key;
-                break;
+                return key;
             }
             at = key;
         }
+    }
+
+    /// Starts the lanes at the key frame of `frame`; which one that is.
+    fn restart(&self, lanes: &mut [Lane], frame: u32) -> Result<u32, String> {
+        let at = Self::key(lanes, frame);
         for lane in lanes {
             lane.decoder = (self.make)(&lane.stream)?;
             lane.unit = at as usize;
@@ -306,7 +310,9 @@ impl Work {
                     state.ready.clear();
                     state.next = frame;
                     useful = frame;
-                    anew = true;
+                    // Lanes that are between that frame and its key frame go on: beginning again would only repeat
+                    // what they have done. (A film that has fallen behind asks for one jump after the other.)
+                    anew |= lanes.is_empty() || at > frame || at < Self::key(&lanes, frame);
                 }
             }
             match self.step(&mut lanes, &mut anew, &mut at, useful) {
