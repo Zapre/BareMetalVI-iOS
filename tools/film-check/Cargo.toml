@@ -1,0 +1,20 @@
+# The phone's film player (`baremetal-hle`'s `modules/films`) on Windows, with the title's own film library run as it
+# is and FFmpeg in place of the phone's video hardware. See src/main.rs. Not a workspace member:
+#   cargo build --release --locked --offline --manifest-path tools/film-check/Cargo.toml
+#   cargo test --release --locked --offline --manifest-path tools/film-check/Cargo.toml
+[package]
+name = "film-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "film_check"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast = "1.5.6"
+tracing = "0.1.44"
+
+[workspace]
