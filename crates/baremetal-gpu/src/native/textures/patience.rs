@@ -34,6 +34,7 @@ use super::super::host::DescriptorBackend;
 use super::super::title::Title;
 use super::{FastSet, host_texture_bytes, incoming, shrink};
 use baremetal_backend::resources::PresentBackend;
+use baremetal_metal::wired_room::{self, Wired};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -68,27 +69,6 @@ const STEP_COPIES: usize = 64;
 const STEP_BYTES: u64 = 8 << 20;
 /// Cut textures one step looks at, at most.
 const STEP_LOOKS: usize = 4 * STEP_COPIES;
-
-/// The system's wired memory and the ceiling set for it, in bytes, as last read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::native) struct Wired {
-    /// 0: none is set.
-    pub(super) ceiling: u64,
-    /// `None`: it could not be read.
-    pub(super) now: Option<u64>,
-}
-
-impl Wired {
-    /// Bytes past the ceiling.
-    pub(super) fn excess(self) -> u64 {
-        self.now.filter(|_| self.ceiling != 0).map_or(0, |now| now.saturating_sub(self.ceiling))
-    }
-
-    /// Bytes left below the ceiling.
-    fn room(self) -> u64 {
-        self.now.map_or(0, |now| self.ceiling.saturating_sub(now))
-    }
-}
 
 /// What the budget waits for. Times are since the first submission.
 #[derive(Default)]
@@ -227,13 +207,13 @@ impl Patience {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
-    /// Wired memory against its ceiling, read at most twice a second.
+    /// Wired memory as it counts against its ceiling, read at most twice a second.
     pub(super) fn wired(&self) -> Wired {
         #[cfg(test)]
         if let Some(wired) = self.patience.wired {
             return wired;
         }
-        shrink::wired()
+        wired_room::wired()
     }
 
     /// The time of the submission being made, and its look at wired memory.

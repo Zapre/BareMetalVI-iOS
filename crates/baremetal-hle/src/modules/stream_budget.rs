@@ -531,6 +531,7 @@ pub(crate) fn growth() -> Option<grow::Growth> {
 pub(crate) fn seen(after: std::time::Duration) -> Option<grow::Look> {
     let ([used, budget, _], refused) = figures()?;
     let (_, pool) = pager_view()??;
+    let wired = baremetal_gpu::native::wired_room::wired();
     Some(grow::Look {
         after,
         frame: crate::stall::title_frame()?,
@@ -539,8 +540,9 @@ pub(crate) fn seen(after: std::time::Duration) -> Option<grow::Look> {
         budget,
         refused,
         pool: pool as u64,
-        wired: baremetal_platform::mem::host_memory()?.wired,
-        ceiling: baremetal_gpu::native::wired_ceiling(),
+        wired: wired.now?,
+        ceiling: wired.ceiling,
+        hidden: wired.hidden,
         left: baremetal_platform::mem::available().map_or(u64::MAX, |bytes| bytes as u64),
         warnings: crate::relief::warnings(),
         relief: RELIEVING.load(Ordering::Relaxed),

@@ -91,6 +91,7 @@ fn replay(rows: &[Row], most: u64) -> Replay {
             pool: POOL * MIB,
             wired: wired * MIB,
             ceiling: CEILING * MIB,
+            hidden: false,
             left: (row.left as f64 - 0.27 * more) as u64 * MIB,
             warnings,
             relief: false,
@@ -276,6 +277,7 @@ fn calm() -> Look {
         pool: POOL * MIB,
         wired: 5700 * MIB,
         ceiling: CEILING * MIB,
+        hidden: false,
         left: 1800 * MIB,
         warnings: 0,
         relief: false,
@@ -635,4 +637,34 @@ fn the_switch_is_a_number_of_mib_or_off() {
     for bad in ["2047", "3978", "on", "3072,128", "-1"] {
         assert!(parse(Some(bad)).is_err_and(|why| why.contains(bad)), "{bad}");
     }
+}
+
+/// iOS takes 1.3 GB for its own model for half a minute, warns in the middle of it, and the phone has room for it
+/// (`BAREMETAL_WIRED_ROOM_MB`: the wired memory reads as the ceiling, `hidden`). The budget goes neither up nor down in
+/// that time, and grows on ten seconds after it. Without the switch it is cut back, and a raise waits for 70 s.
+#[test]
+fn memory_that_is_not_ours_neither_raises_nor_lowers_the_budget() {
+    let after = |hidden: bool| {
+        let mut growth = Growth::new(3072 * MIB);
+        (growth.wish, growth.start) = (2560 * MIB, 2048 * MIB);
+        let mut look = calm();
+        (look.budget, look.used, look.refused) = (2560 * MIB, 2300 * MIB, false);
+        assert_eq!(go(&mut growth, &mut look.clone(), 60, 2500, ByHand::Nothing), []);
+        growth.wish = 2560 * MIB;
+        (look.frame, look.draws) = (look.frame + 1000, look.draws + 1000 * 2500);
+        // `go` fills the budget: the looks of the jump are made one by one.
+        (look.hidden, look.wired) = (hidden, if hidden { CEILING } else { 7713 } * MIB);
+        for at in 0..15 {
+            look.warnings = u64::from(at >= 7);
+            (look.frame, look.draws) = (look.frame + 6, look.draws + 6 * 2500);
+            growth.look(&look, ByHand::Nothing);
+            look.budget = growth.wish();
+        }
+        let kept = growth.wish() / MIB;
+        (look.hidden, look.wired) = (false, 5700 * MIB);
+        (look.used, look.refused) = (look.budget, true);
+        (kept, go(&mut growth, &mut look, 100, 2500, ByHand::Nothing)[0].0)
+    };
+    assert_eq!(after(true), (2560, 10));
+    assert_eq!(after(false), (2428, 70), "30 of the last 40 s are past it for ten more seconds");
 }

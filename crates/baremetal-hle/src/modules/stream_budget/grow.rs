@@ -101,9 +101,11 @@ pub(crate) struct Look {
     pub refused: bool,
     /// The pool's size: a budget cannot be larger.
     pub pool: u64,
-    /// The phone's wired memory and its ceiling (0: none).
+    /// The phone's wired memory as it counts and its ceiling (0: none); `hidden`: it is past it, but the phone has
+    /// room and nothing of that counts (`BAREMETAL_WIRED_ROOM_MB`).
     pub wired: u64,
     pub ceiling: u64,
+    pub hidden: bool,
     /// What the app may still take.
     pub left: u64,
     /// The system's memory warnings since the start.
@@ -278,7 +280,7 @@ impl Growth {
             self.over.pop_front();
         }
         let over: Duration = self.over.iter().filter(|o| o.1).map(|o| o.0).sum();
-        if l.warnings != self.warnings {
+        if l.warnings != self.warnings && !l.hidden {
             (self.rest, self.short) = (REST, "the system warned that memory is short");
         } else if over >= LONG {
             (self.rest, self.short) = (REST, "wired memory was past its ceiling for 30 of the last 40 s");
