@@ -17,9 +17,14 @@
 //! **Down again** it comes in two cases, and never under the use and one step of room: at a budget of just its use
 //! the title refuses everything until it has let go of the rest, 70 and 170 seconds in the two cases on record.
 //!
-//! - No frame of a world for [`GONE`]: a load, or the menu. The next world is entered with what the first one was.
-//! - Memory runs short (the system's warning, or the wired memory past its ceiling for [`LONG`]). Nothing is raised
-//!   for [`REST`] then. What the title holds it keeps: only it can let go of that.
+//! - No frame of a world for [`GONE`]: a load, or the menu. The next world is entered with what the first one was. A
+//!   frame that stands counts too while less than half of the budget is in use: with a world it was 68 % or more.
+//! - Memory runs short (the system's warning, or the wired memory past its ceiling for [`LONG`] of the last
+//!   [`WITHIN`]). Nothing is raised for [`REST`] then. What the title holds it keeps: only it can let go of that.
+//!
+//! So what the title has filled stays, whatever the phone's memory does later. For that reason nothing is raised for
+//! [`REST`] after any look past the ceiling, and the most to grow to is to be what the scenes want, not all there is:
+//! 2,560 MiB leaves a step over the 2,430 above.
 //!
 //! The budget is written by `title_values` alone (`hold`), which takes the larger of what is asked for here and of
 //! `tex_budget` there.
@@ -48,10 +53,12 @@ const MARGIN: u64 = 512 * MIB;
 /// What the app must have left. All eight steps together take 240 to 280 MiB of it, and under 600 MiB the memory
 /// relief starts to give things back.
 const LEAST_LEFT: u64 = 1280 * MIB;
-/// The time the wired memory is past its ceiling before that counts as short of memory. The longest on record that
-/// went by itself was 10 s.
+/// The time the wired memory was past its ceiling, of the last [`WITHIN`], that counts as short of memory. The longest
+/// on record that went by itself was 10 s. Not every look has to find it so: one in thirty reads 700 MiB or more under
+/// those around it.
 const LONG: Duration = Duration::from_secs(30);
-/// The time without a raise after memory ran short.
+const WITHIN: Duration = Duration::from_secs(40);
+/// The time without a raise after memory ran short, and after each look that found wired memory past its ceiling.
 const REST: Duration = Duration::from_secs(60);
 /// The most one look counts for: the thread may have waited, or the app slept.
 const LOOK_MOST: Duration = Duration::from_secs(6);
@@ -126,8 +133,10 @@ pub(crate) struct Growth {
     /// The time in the world, and the time since with other frames only.
     world: Duration,
     gone: Duration,
-    /// The time the wired memory has been past its ceiling, and what is left of [`REST`], with its reason.
-    over: Duration,
+    /// The looks that make up [`WITHIN`], and whether each found wired memory past its ceiling.
+    over: VecDeque<(Duration, bool)>,
+    /// What is left of [`REST`] since the last of those that did, and since memory ran short, with its reason.
+    wary: Duration,
     rest: Duration,
     short: &'static str,
     /// The last looks that make up [`PAUSE`]: none from before the last step.
@@ -208,7 +217,12 @@ impl Growth {
         let time = |of: &dyn Fn(&Weighed) -> bool| self.looks.iter().filter(|w| of(w)).map(|w| w.after).sum::<Duration>();
         let (all, against) = (time(&|_| true), time(&|w| w.refused));
         let to = l.budget.saturating_add(STEP).min(self.most).min(l.pool);
-        let ready = refused && self.world >= SETTLED && all >= PAUSE && against * 2 >= all && self.looks.iter().all(|w| w.room);
+        let ready = refused
+            && self.world >= SETTLED
+            && self.wary.is_zero()
+            && all >= PAUSE
+            && against * 2 >= all
+            && self.looks.iter().all(|w| w.room);
         if !ready || to <= l.budget {
             return None;
         }
@@ -233,17 +247,17 @@ impl Growth {
 
     /// Counts the time in the world and out of it: whether this look found new frames of one.
     fn count(&mut self, l: &Look, after: Duration) -> bool {
-        // The draws of a frame that still stands count for it once it is over.
-        if l.frame == self.frame {
-            return false;
-        }
         let frames = l.frame.saturating_sub(self.frame);
         let world = frames > 0 && l.draws.saturating_sub(self.draws) >= frames.saturating_mul(WORLD_DRAWS);
-        (self.frame, self.draws) = (l.frame, l.draws);
+        // The draws of a frame that still stands count for it once it is over.
+        let stands = l.frame == self.frame;
+        if !stands {
+            (self.frame, self.draws) = (l.frame, l.draws);
+        }
         if world {
             self.gone = Duration::ZERO;
             self.world += after;
-        } else {
+        } else if !stands || l.used < l.budget / 2 {
             self.gone += after;
             if self.gone >= GONE {
                 self.world = Duration::ZERO;
@@ -256,11 +270,18 @@ impl Growth {
     fn weigh_memory(&mut self, l: &Look, after: Duration) {
         self.rest = self.rest.saturating_sub(after);
         let past = l.ceiling != 0 && l.wired > l.ceiling;
-        self.over = if past { self.over + after } else { Duration::ZERO };
+        self.wary = if past { REST } else { self.wary.saturating_sub(after) };
+        self.over.push_back((after, past));
+        let mut all: Duration = self.over.iter().map(|o| o.0).sum();
+        while let Some(first) = self.over.front().filter(|o| all - o.0 >= WITHIN) {
+            all -= first.0;
+            self.over.pop_front();
+        }
+        let over: Duration = self.over.iter().filter(|o| o.1).map(|o| o.0).sum();
         if l.warnings != self.warnings {
             (self.rest, self.short) = (REST, "the system warned that memory is short");
-        } else if self.over >= LONG {
-            (self.rest, self.short) = (REST, "wired memory has been past its ceiling for 30 s");
+        } else if over >= LONG {
+            (self.rest, self.short) = (REST, "wired memory was past its ceiling for 30 of the last 40 s");
         }
         self.warnings = l.warnings;
     }

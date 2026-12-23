@@ -66,8 +66,8 @@ struct Replay {
 /// scene wants, as far as the budget goes: the log's use where the log had room, [`SCENE`] where its 2,048 MiB were
 /// full, more than there is where its 3,072 were. For each MiB more or less in use than in the log the phone has 0.6
 /// more or less wired and the app 0.27 less or more left, as measured at the raises of these runs.
-fn replay(rows: &[Row]) -> Replay {
-    let mut growth = Growth::new(3072 * MIB);
+fn replay(rows: &[Row], most: u64) -> Replay {
+    let mut growth = Growth::new(most * MIB);
     let (mut budget, mut warnings) = (2048, 0);
     let mut out = Replay { steps: Vec::new(), looks: Vec::new() };
     for (at, row) in rows.iter().enumerate() {
@@ -107,15 +107,19 @@ fn replay(rows: &[Row]) -> Replay {
     out
 }
 
+/// What to serve in `BAREMETAL_STREAM_GROW`, and what is more than a phone should be asked to hold.
+const SERVED: u64 = 2560;
+const MORE: u64 = 3072;
+
 /// What a budget that grows would have done in the runs of 23 December, in which the live tool raised it (all but
 /// `levers-1`). `cargo test -- --nocapture what_it_would` prints the table.
 #[test]
 fn what_it_would_have_done_in_the_runs_of_the_phone() {
-    println!("| run | looks in the world | refused in the log at 2,048 | first raise | raises | ends at | refused after the first raise, log / here | wired at most, log / here |");
+    println!("| run, at most | looks in the world | refused in the log at 2,048 | first raise | raises | ends at | refused after the first raise, log / here | wired at most, log / here |");
     println!("|---|---|---|---|---|---|---|---|");
-    for name in ["levers-1", "cuts-1", "light-2", "warm-1", "big-1", "levers-5"] {
+    for (name, largest) in ["levers-1", "cuts-1", "light-2", "warm-1", "big-1", "levers-5"].into_iter().flat_map(|n| [(n, SERVED), (n, MORE)]) {
         let rows = rows(name);
-        let run = replay(&rows);
+        let run = replay(&rows, largest);
         let first = (0..rows.len()).find(|&at| world(&rows, at)).expect("a world");
         let raises: Vec<&Step> = run.steps.iter().filter(|s| s.to > s.from).collect();
         let (one, last) = (raises[0], raises[raises.len() - 1]);
@@ -126,7 +130,7 @@ fn what_it_would_have_done_in_the_runs_of_the_phone() {
         let most = |of: &dyn Fn(usize) -> u64| (one.at + 1..rows.len()).map(of).max().unwrap();
         let (wired_log, wired) = (most(&|at| rows[at].wired), most(&|at| run.looks[at].3));
         println!(
-            "| {name} | {} | {} of {} | after {settled} s | {} in {} s | {} MiB | {log} / {here} of {} | {wired_log} / {wired} MiB |",
+            "| {name}, {largest} | {} | {} of {} | after {settled} s | {} in {} s | {} MiB | {log} / {here} of {} | {wired_log} / {wired} MiB |",
             rows.len() - first,
             low.clone().filter(|r| r.refused).count(),
             low.count(),
@@ -145,7 +149,7 @@ fn what_it_would_have_done_in_the_runs_of_the_phone() {
         assert!(row.refused && row.budget - row.used < 128 && row.wired + 512 <= CEILING, "{name}: {row:?}");
         for step in &raises {
             assert_eq!(step.to - step.from, 128, "{name}");
-            assert!(step.to <= 3072 && world(&rows, step.at), "{name}: {step:?}");
+            assert!(step.to <= largest && world(&rows, step.at), "{name}: {step:?}");
             assert!(run.looks[step.at].3 + 512 <= CEILING, "{name}: {step:?}");
         }
         assert!(raises.windows(2).all(|w| w[1].at - w[0].at >= 2), "{name}: ten seconds from one to the next");
@@ -161,7 +165,7 @@ fn what_it_would_have_done_in_the_runs_of_the_phone() {
 #[test]
 fn the_refusals_of_a_scene_end_after_three_raises() {
     let rows = rows("levers-1");
-    let run = replay(&rows);
+    let run = replay(&rows, SERVED);
     let steps: Vec<(u64, u64)> = run.steps.iter().map(|s| (s.from, s.to)).collect();
     assert_eq!(steps, [(2048, 2176), (2176, 2304), (2304, 2432)]);
     let after = &run.looks[run.steps[2].at + 1..];
@@ -169,7 +173,7 @@ fn the_refusals_of_a_scene_end_after_three_raises() {
     assert!(rows[run.steps[2].at + 1..].iter().filter(|r| r.refused).count() > 50);
     let line = &run.steps[0].line;
     for part in [
-        "pool raised from 2048 to 2176 MiB (at most 3072): the title refused its streaming in ",
+        "pool raised from 2048 to 2176 MiB (at most 2560): the title refused its streaming in ",
         " s in the world; wired ",
         " MiB of 7168, ",
         " MiB left for the app",
@@ -185,7 +189,7 @@ fn a_frame_that_stands_and_a_loading_screen_raise_nothing() {
     for (name, refused) in [("levers-3", 50), ("gpumid-1", 3)] {
         let rows = rows(name);
         assert!(rows.iter().filter(|r| r.refused).count() >= refused, "{name}");
-        assert!(replay(&rows).steps.is_empty(), "{name}");
+        assert!(replay(&rows, MORE).steps.is_empty(), "{name}");
     }
 }
 
@@ -214,7 +218,7 @@ fn a_second_load_finds_the_budget_the_first_one_had() {
     for run in ["levers-1", "cuts-1", "light-2", "warm-1", "big-1"] {
         let (rows, left, second) = loaded_twice(run, 30, None);
         assert!(!world(&rows, left) && !world(&rows, second - 1) && world(&rows, second), "{run}");
-        let replay = replay(&rows);
+        let replay = replay(&rows, SERVED);
         let (raised, entered) = (replay.looks[left].0, replay.looks[second].0);
         assert!(raised >= 2176, "{run}: raised to {raised} in the first world");
         assert_eq!(entered, 2048, "{run}: the second world is entered with this");
@@ -442,12 +446,133 @@ fn wired_memory_past_its_ceiling_counts_when_it_stays_there() {
         look.draws += 6 * 2500;
         if let Some(line) = growth.look(&look, ByHand::Nothing) {
             assert!(lowered.is_none(), "once: {line}");
-            assert!(line.contains("to 2228 MiB") && line.contains("wired memory has been past its ceiling"), "{line}");
+            assert!(line.contains("to 2228 MiB") && line.contains("wired memory was past its ceiling for 30 of the last 40 s"), "{line}");
             lowered = Some(at * 2);
             look.budget = growth.wish();
         }
     }
     assert_eq!(lowered, Some(30));
+}
+
+/// A budget of [`SERVED`] that started at 2,048 MiB, and a look at it in the world.
+fn grown(used: u64) -> (Growth, Look) {
+    let mut growth = Growth::new(SERVED * MIB);
+    (growth.wish, growth.start) = (SERVED * MIB, 2048 * MIB);
+    let mut look = calm();
+    (look.budget, look.used, look.refused) = (SERVED * MIB, used * MIB, false);
+    (growth, look)
+}
+
+/// The phone reads low now and then while its memory is past the ceiling for good: that is short of memory all the
+/// same, up to one look in four.
+#[test]
+fn low_looks_in_between_do_not_hide_that_memory_is_short() {
+    for (every, wanted) in [(20, Some(30)), (10, Some(32)), (5, Some(36)), (4, Some(38)), (3, None)] {
+        let (mut growth, mut look) = grown(2100);
+        let mut lowered = None;
+        for n in 1..=150u64 {
+            look.frame += 6;
+            look.draws += 6 * 2500;
+            look.wired = if n % every == 0 { 1700 * MIB } else { 7300 * MIB };
+            if let Some(line) = growth.look(&look, ByHand::Nothing) {
+                assert!(line.contains("to 2228 MiB") && line.contains("for 30 of the last 40 s"), "{line}");
+                lowered.get_or_insert(n * 2);
+            }
+            look.budget = growth.wish();
+        }
+        assert_eq!(lowered, wanted, "one look in {every} is low");
+    }
+}
+
+/// A raise the title has filled cannot be taken back. So one look past the ceiling puts off the next for a minute,
+/// whatever room there is after it.
+#[test]
+fn a_look_past_the_ceiling_puts_off_the_next_raise_for_a_minute() {
+    for (past, first) in [(0, 2), (1, 60)] {
+        let (mut growth, mut look) = (Growth::new(SERVED * MIB), calm());
+        // In the world for long, with a full budget and no refusal in the last look.
+        look.refused = false;
+        assert_eq!(go(&mut growth, &mut look, 60, 2500, ByHand::Nothing), []);
+        look.refused = true;
+        // At the ceiling, or a MiB past it.
+        look.wired = (CEILING + past) * MIB;
+        assert_eq!(go(&mut growth, &mut look, 2, 2500, ByHand::Nothing), []);
+        look.wired = 5700 * MIB;
+        let steps = go(&mut growth, &mut look, 100, 2500, ByHand::Nothing);
+        assert!(steps[0].0 >= first && steps[0].0 <= first + 8, "{past} MiB past it: {steps:?}");
+        assert_eq!(steps[0].1, 2176);
+    }
+}
+
+/// What the title has filled stays, for all that memory runs short: the most to grow to is the only limit.
+#[test]
+fn a_full_pool_never_goes_past_the_most_and_never_comes_down() {
+    let (mut growth, mut look) = grown(2550);
+    (look.wired, look.refused) = (7300 * MIB, true);
+    assert_eq!(go(&mut growth, &mut look, 600, 2500, ByHand::Nothing), []);
+    look.wired = 5700 * MIB;
+    assert_eq!(go(&mut growth, &mut look, 600, 2500, ByHand::Nothing), []);
+    assert_eq!(growth.wish(), SERVED * MIB);
+}
+
+/// A load in which the title's frame stands. The old world is gone once less than half of the budget is in use, and the
+/// next one is entered with the budget the first one was. A frame that stands with its world says nothing.
+#[test]
+fn a_load_whose_frame_stands_gives_the_room_back() {
+    let stands = |used: u64| {
+        let (mut growth, mut look) = grown(2300);
+        assert_eq!(go(&mut growth, &mut look, 60, 2500, ByHand::Nothing), []);
+        look.used = used * MIB;
+        let mut lines = Vec::new();
+        for _ in 0..150 {
+            lines.extend(growth.look(&look, ByHand::Nothing));
+            look.budget = growth.wish().max(growth.start);
+        }
+        (growth, look, lines)
+    };
+    let (mut growth, mut look, lines) = stands(600);
+    assert_eq!((lines.len(), look.budget), (1, 2048 * MIB), "{lines:?}");
+    assert!(lines[0].starts_with("pool back from 2560 to 2048 MiB: no frame of a world for 20 s"), "{lines:?}");
+    // The new world: 45 s before the first raise, as in the first.
+    (look.used, look.refused) = (2047 * MIB, true);
+    let steps = go(&mut growth, &mut look, 60, 2500, ByHand::Nothing);
+    assert_eq!(steps.first(), Some(&(46, 2176)), "{steps:?}");
+    let (growth, _, lines) = stands(1280);
+    assert_eq!((lines.len(), growth.wish()), (0, SERVED * MIB));
+}
+
+/// The budget comes down by a whole step or stays; back to where it started it comes from anywhere.
+#[test]
+fn a_budget_comes_down_by_a_whole_step_or_stays() {
+    let lowered = |budget: u64, used: u64| {
+        let (mut growth, mut look) = grown(used);
+        (growth.wish, look.budget, look.warnings) = (budget * MIB, budget * MIB, 1);
+        growth.look(&look, ByHand::Nothing).map(|_| growth.wish().max(growth.start) / MIB)
+    };
+    assert_eq!(lowered(2560, 2304), Some(2432));
+    assert_eq!(lowered(2560, 2305), None, "127 MiB less");
+    assert_eq!(lowered(2560, 1500), Some(2048));
+    assert_eq!(lowered(2100, 1500), Some(2048));
+}
+
+/// A frame that stands keeps the flag of its refusal. It counts at the looks that find new frames of a world only.
+#[test]
+fn a_refusal_counts_only_with_new_frames() {
+    for (every, raised) in [(1, true), (2, true), (3, false)] {
+        let (mut growth, mut look) = (Growth::new(SERVED * MIB), calm());
+        look.refused = false;
+        assert_eq!(go(&mut growth, &mut look, 60, 2500, ByHand::Nothing), []);
+        look.refused = true;
+        let mut steps = 0;
+        for n in 0..90 {
+            if n % every == 0 {
+                look.frame += 6;
+                look.draws += 6 * 2500;
+            }
+            steps += usize::from(growth.look(&look, ByHand::Nothing).is_some());
+        }
+        assert_eq!(steps > 0, raised, "new frames at one look in {every}");
+    }
 }
 
 /// `tex_budget` in the switch or the file: the larger counts, to any size; `title` and `off` end the growth.

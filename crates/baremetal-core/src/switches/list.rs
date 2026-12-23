@@ -52,7 +52,7 @@ super::switches! {
     STREAM_GIVE_BACK: String = "2 on iOS, else off", Host, Experimental, Value,
         "Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried";
     STREAM_GROW: Int = "off", Host, Experimental, Value,
-        "MiB the streaming budget may grow to in play, by 128 while the title refuses and memory has room; serve 3072";
+        "MiB the streaming budget may grow to in play, by 128 while the title refuses and memory has room; serve 2560";
     STREAM_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     STREAM_RELIEF: String = "off", Host, Experimental, Value,
