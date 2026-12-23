@@ -467,6 +467,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) incoming: super::textures::incoming::Incoming<B::Texture>,
     /// What is heard of writes into title memory (`textures/marks.rs`).
     pub(super) marks: super::textures::marks::Marks,
+    /// `BAREMETAL_TEXTURE_PATIENCE`: what the texture budget waits for (`textures/patience.rs`).
+    pub(super) patience: super::textures::patience::Patience,
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
     /// memory-only textures still shown by descriptor heap entries once idle and retired.
     pub(super) cold_heap_evict: bool,
@@ -502,6 +504,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// cutscene's outfit"; "Interior lighting after the merge", cause 2).
     pub(super) covered_clear: bool,
     pub(super) covered_history: super::textures::CoveredHistory,
+    /// `BAREMETAL_COVERED_KEEP_KIB`: small covered copies that keep their entries
+    /// (`textures/kept.rs`), not in [`Self::covered`].
+    pub(super) kept: super::textures::kept::Kept,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
     /// The title textures of the planes last presented, bottom first ([`Self::present`]).
@@ -676,6 +681,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             shrunk: Default::default(),
             incoming: super::textures::incoming::Incoming::from_env(),
             marks: super::textures::marks::Marks::from_env(),
+            patience: super::textures::patience::Patience::from_env(),
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             shrink_far_over: baremetal_core::switches::TEXTURE_SHRINK_FAR_OVER.var().ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
             gpu_epoch: 0,
@@ -689,6 +695,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             covered_queue: Default::default(),
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
             covered_history: Default::default(),
+            kept: super::textures::kept::Kept::from_env(),
             memory_logged: None,
             presented: Vec::new(),
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),

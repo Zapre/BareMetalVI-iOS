@@ -31,6 +31,7 @@
 
 use super::super::host::DescriptorBackend;
 use super::super::title::Title;
+use super::patience::Wired;
 use super::unmapped_leading_mips;
 use baremetal_backend::resources::PresentBackend;
 use std::rc::Rc;
@@ -99,7 +100,7 @@ pub(super) fn clear_allowed(watched: bool, excess: u64) -> bool {
 
 /// The wired ceiling in bytes (0: none).
 #[cfg(target_vendor = "apple")]
-fn ceiling() -> u64 {
+pub(crate) fn ceiling() -> u64 {
     static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CEILING.get_or_init(|| {
         wired_ceiling(
@@ -110,7 +111,7 @@ fn ceiling() -> u64 {
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn ceiling() -> u64 {
+pub(crate) fn ceiling() -> u64 {
     0
 }
 
@@ -121,28 +122,33 @@ pub(crate) fn wired_past_ceiling() -> bool {
 }
 
 /// Bytes of wired memory past the ceiling, read at most twice a second.
-#[cfg(target_vendor = "apple")]
 fn wired_excess() -> u64 {
+    wired().excess()
+}
+
+/// Wired memory and its ceiling, read at most twice a second.
+#[cfg(target_vendor = "apple")]
+pub(super) fn wired() -> Wired {
     use std::sync::Mutex;
     let ceiling = ceiling();
     if ceiling == 0 {
-        return 0;
+        return Wired::default();
     }
-    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(std::time::Instant, Wired)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, excess)) = *last
+    if let Some((at, wired)) = *last
         && at.elapsed() < std::time::Duration::from_millis(500)
     {
-        return excess;
+        return wired;
     }
-    let excess = baremetal_metal::memory_trace::wired_mib().map_or(0, |mib| (mib << 20).saturating_sub(ceiling));
-    *last = Some((std::time::Instant::now(), excess));
-    excess
+    let wired = Wired { ceiling, now: baremetal_metal::memory_trace::wired_mib().map(|mib| mib << 20) };
+    *last = Some((std::time::Instant::now(), wired));
+    wired
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn wired_excess() -> u64 {
-    0
+pub(super) fn wired() -> Wired {
+    Wired { ceiling: ceiling(), now: None }
 }
 
 /// guess: with `BAREMETAL_TEXTURE_SHRINK_FAR_OVER`, the submissions a shown texture goes unnamed
@@ -160,9 +166,15 @@ pub(super) fn far_over(limit: u64, counted: u64, percent: u64) -> bool {
 }
 
 /// What the budget did with shown textures since the last line: shrunk (count, bytes freed),
-/// made whole again, shrunk to their last levels by the last resort (count, bytes freed), and the
-/// checks made far over the budget (`BAREMETAL_TEXTURE_SHRINK_FAR_OVER`).
-static SHRINK_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// made whole again, shrunk to their last levels by the last resort (count, bytes freed), the
+/// checks made far over the budget (`BAREMETAL_TEXTURE_SHRINK_FAR_OVER`), those the last resort cut
+/// that got back the size they had, and the checks it was due at and waited (`patience.rs`).
+static SHRINK_TRACE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// `copies` that the last resort had cut are on their way back.
+pub(super) fn count_undone(copies: u64) {
+    SHRINK_TRACE[6].fetch_add(copies, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Bytes of copies made or given up since the last count that make the next one due early.
 const RECOUNT_MOVED: u64 = 32 << 20;
@@ -185,22 +197,23 @@ pub(super) fn recount_due(since: u64, moved: u64, every: u64) -> bool {
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// The idle submissions a check asks of a shown texture it shrinks, and whether a check over
     /// the budget is due at this submission: far over it (`shrink_far_over`), [`FAR_IDLE`] and at
-    /// most every [`FAR_RECHECK`] submissions; else `idle` and every `RECHECK`.
+    /// most every [`FAR_RECHECK`] submissions; else `idle` and every `RECHECK`. With
+    /// `BAREMETAL_TEXTURE_PATIENCE=1` as many submissions as took some seconds, if those are more.
     pub(super) fn shrink_pace(&self, idle: u64, limit: u64, counted: u64) -> (u64, bool) {
         let serial = self.budget.serial;
         if !far_over(limit, counted, self.shrink_far_over) {
-            return (idle, serial >= self.budget.next_check);
+            return (self.patience.idle(idle, serial, false), serial >= self.budget.next_check);
         }
         let due = serial + (super::RECHECK - FAR_RECHECK) >= self.budget.next_check;
         if due {
             SHRINK_TRACE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        (idle.min(FAR_IDLE), due)
+        (self.patience.idle(idle.min(FAR_IDLE), serial, true), due)
     }
 
     /// The budget this check keeps to ([`effective_limit`]), for [`Self::budget_counted`].
     pub(super) fn budget_limit(&self) -> u64 {
-        effective_limit(self.budget.limit, self.budget_counted(), wired_excess())
+        effective_limit(self.budget.limit, self.budget_counted(), self.wired().excess())
     }
 
     /// Bytes of the copies the budget is for: those it can give up or shrink.
@@ -229,9 +242,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             .sum();
     }
 
-    /// [`clear_allowed`] now.
+    /// [`clear_allowed`] now, and past a ceiling only as `patience.rs` says.
     pub(super) fn may_clear_entries(&self) -> bool {
-        clear_allowed(ceiling() != 0, wired_excess())
+        let wired = self.wired();
+        if !clear_allowed(wired.ceiling != 0, wired.excess()) {
+            return false;
+        }
+        let acts = wired.ceiling == 0 || self.patience.acts(wired.excess());
+        if !acts {
+            SHRINK_TRACE[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        acts
     }
 
     /// Whether texture `key`, which a heap entry shows, may be made again as its mip tail: filled
@@ -277,7 +298,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Texture `key` made again without its top `levels` levels. The bytes it frees (0: not made).
+    /// Not a kept covered copy: its memory holds another texture's bytes by now (`kept.rs`).
     fn shrink_by(&mut self, key: usize, levels: usize) -> u64 {
+        if self.kept.contains(key) {
+            return 0;
+        }
         if self.fills_first(key) {
             return self.wish_smaller(key, levels);
         }
@@ -339,7 +364,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// No entry is cleared. The bytes freed.
     pub(super) fn shrink_deep_to(&mut self, mut candidates: Vec<(usize, u64, u64)>, want: u64) -> u64 {
         candidates.sort_by_key(|&(key, _, used)| (used, key));
-        let (mut freed, mut copies) = (0, 0);
+        let mut freed = 0;
+        let mut cut = Vec::new();
         for (key, _, _) in candidates {
             if freed >= want {
                 break;
@@ -347,12 +373,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let bytes = self.shrink_deep(key);
             if bytes != 0 {
                 freed += bytes;
-                copies += 1;
+                cut.push(key);
             }
         }
-        if copies == 0 {
+        if cut.is_empty() {
             return 0;
         }
+        let copies = cut.len() as u64;
+        self.note_cuts(cut);
         SHRINK_TRACE[3].fetch_add(copies, std::sync::atomic::Ordering::Relaxed);
         SHRINK_TRACE[4].fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -364,6 +392,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 mib = freed >> 20,
                 short_mib = want.saturating_sub(freed) >> 20,
                 live_mib = self.budget.live >> 20,
+                past_ceiling_mib = self.wired().excess() >> 20,
+                past_ceiling_s = self.patience.past_for().as_secs(),
                 "texture budget: shrinking to mip tails freed too little; made idle textures heap entries show again as their last levels, at most 4 texels a side (BAREMETAL_COLD_HEAP_EVICT): their entries still show them, nothing is cleared"
             );
         }
@@ -380,7 +410,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // A texture waiting for CPU ownership, or for its pages, must not monopolize a slot on
         // every check.
         let keys: Vec<usize> = self.shrunk.iter().copied()
-            .filter(|k| self.textures.get(k).is_none_or(|t| !t.kept_from_memory()))
+            .filter(|&k| self.textures.get(&k).is_none_or(|t| !t.kept_from_memory()) && !self.kept.contains(k))
             .filter(|&k| !self.fills_first(k) || self.may_wish(k))
             .take(RESTORE_PER_CHECK).collect();
         // Restores that count once they are filled (`incoming.rs`).
@@ -419,6 +449,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             shrunk_now = self.shrunk.len(),
             live_mib = self.budget.live >> 20,
             limit_mib = self.budget_limit() >> 20,
+            deep_undone = take(6),
+            deep_now = self.cut_now(),
+            deep_waited = take(7),
             "texture budget: shown textures made again as their mip tails, made whole again, and made again as their last levels by the last resort (deep), in the last ten seconds"
         );
     }

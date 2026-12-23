@@ -34,6 +34,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod grow;
+
 /// The function that sets the budgets, and its first bytes (compared before anything is read or written:
 /// another build of the title is left alone).
 const SETTER: usize = 0x247_9690;
@@ -511,6 +513,40 @@ impl Relief {
     }
 }
 
+/// Whether relief holds the budget up, or lowers it again: growth waits then (`grow`).
+static RELIEVING: AtomicBool = AtomicBool::new(false);
+
+/// The budget that grows by need, if `BAREMETAL_STREAM_GROW` asks for it (`grow`).
+pub(crate) fn growth() -> Option<grow::Growth> {
+    let raw = baremetal_core::switches::STREAM_GROW.var().ok();
+    let most = grow::parse(raw.as_deref()).unwrap_or_else(|why| {
+        tracing::warn!("{why}");
+        None
+    });
+    most.map(grow::Growth::new)
+}
+
+/// What growth goes by at a look, `after` the last one; `None` until the title has its pool and frames.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub(crate) fn seen(after: std::time::Duration) -> Option<grow::Look> {
+    let ([used, budget, _], refused) = figures()?;
+    let (_, pool) = pager_view()??;
+    Some(grow::Look {
+        after,
+        frame: crate::stall::title_frame()?,
+        draws: baremetal_gpu::native::draws_recorded(),
+        used,
+        budget,
+        refused,
+        pool: pool as u64,
+        wired: baremetal_platform::mem::host_memory()?.wired,
+        ceiling: baremetal_gpu::native::wired_ceiling(),
+        left: baremetal_platform::mem::available().map_or(u64::MAX, |bytes| bytes as u64),
+        warnings: crate::relief::warnings(),
+        relief: RELIEVING.load(Ordering::Relaxed),
+    })
+}
+
 fn relief_asked() -> Option<ReliefAsked> {
     let raw = baremetal_core::switches::STREAM_RELIEF.var().ok();
     parse_relief(raw.as_deref()).unwrap_or_else(|why| {
@@ -548,7 +584,9 @@ pub(crate) fn start_relief() {
                 // aligned store, never below the use (`Relief::look`).
                 unsafe { word(base, BUDGET).write_volatile(to) }
             };
-            match relief.look(seen, RELIEF_STEP, asked) {
+            let done = relief.look(seen, RELIEF_STEP, asked);
+            RELIEVING.store(relief.base.is_some(), Ordering::Relaxed);
+            match done {
                 Relieve::Nothing => {}
                 Relieve::Raise { from, to } => {
                     set(to);

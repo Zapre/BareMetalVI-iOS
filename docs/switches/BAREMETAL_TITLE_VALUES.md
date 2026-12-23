@@ -56,7 +56,7 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `traffic`, `parked` | 1 | Factors on driving and on parked cars |
 | `tex_distance` | 1 | Factor on the distance up to which a texture level is wanted |
 | `stream_dist_a`, `stream_dist_b` | 2 | How much farther away than it is an object counts when it is to be loaded: `4` loads less |
-| `tex_budget` | 2147483648 | Bytes of streamed textures and models the title may hold, 1879048192 (1,792 MiB) to 4170186752 (3,977 MiB). Only raises it: `0x90000000` (2,304 MiB) costs up to 256 MiB of memory, and is meant to end the search for room that keeps the streaming thread awake while the budget is full (not proven yet). The title's number here is what [`BAREMETAL_STREAM_BUDGET_MIB`](../switches.md) made of its 3,977 MiB |
+| `tex_budget` | 2147483648 | Bytes of streamed textures and models the title may hold, 1879048192 (1,792 MiB) to 4170186752 (3,977 MiB). Only raises it: `0x90000000` (2,304 MiB) costs up to 256 MiB of memory, and is meant to end the search for room that keeps the streaming thread awake while the budget is full (not proven yet). The title's number here is what [`BAREMETAL_STREAM_BUDGET_MIB`](../switches.md) made of its 3,977 MiB. With [`BAREMETAL_STREAM_GROW`](BAREMETAL_STREAM_GROW.md) the larger of the two counts, and `tex_budget=title` ends the growth |
 | `meters` | 16 | Channels each loudness meter of the sound mixer measures: `0` leaves its filters out. The sound itself does not pass through them; what reads the loudness (the automatic volume) sees the last one |
 | `voices` | 235 | Sounds that are mixed at once |
 | `voice_budget` | 1500 | What they may cost together |
