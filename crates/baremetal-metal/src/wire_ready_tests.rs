@@ -492,18 +492,28 @@ fn everything_the_sets_hold_after_a_pause() {
 
 #[test]
 fn a_heap_no_command_buffer_used_while_others_went_on() {
-    never_left_to_the_driver(|w| {
-        let entry = w.buffer(true, 5);
-        w.name(entry);
-        w.submit(&[]);
-        w.driver_read = 0;
-        for _ in 0..30 {
-            w.wait(100);
-            w.short_of_memory();
-            w.present();
-        }
-        w.submit(&[]);
-    });
+    // Its set wires everything again for the next command buffer, or as it is committed itself: by
+    // the submission, or by one of the title's threads before it.
+    for (new_entry, by_the_title) in [(false, false), (true, false), (true, true)] {
+        never_left_to_the_driver(|w| {
+            let (entry, new) = (w.buffer(true, 5), w.buffer(true, 1));
+            w.name(entry);
+            w.submit(&[]);
+            w.driver_read = 0;
+            for _ in 0..30 {
+                w.wait(100);
+                w.short_of_memory();
+                w.present();
+            }
+            if new_entry {
+                w.name(new);
+            }
+            if by_the_title {
+                w.commit_heap();
+            }
+            w.submit(&[]);
+        });
+    }
 }
 
 /// What was looked at when a submission began is looked at again before its command buffer goes, if
