@@ -38,8 +38,10 @@ const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(any(test, target_vendor = "apple"))]
 mod attachments;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) mod bake;
+#[cfg(all(test, not(target_vendor = "apple")))]
+mod untimed;
 pub(super) mod incoming;
 pub(super) mod marks;
 mod retained;

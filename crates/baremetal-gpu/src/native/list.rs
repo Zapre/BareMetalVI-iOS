@@ -2573,7 +2573,7 @@ pub struct NativeList<B: GraphicsBackend> {
     pub(super) notes: Vec<(usize, String)>,
     /// How many of the commands are value writes.
     pub(super) value_writes: usize,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
 }
@@ -2591,7 +2591,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             cmds: Vec::new(),
             notes: Vec::new(),
             value_writes: 0,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             heap_work: std::cell::Cell::new(None),
             state: State {
                 compute: None,
@@ -2782,11 +2782,11 @@ impl<B: GraphicsBackend> NativeList<B> {
             merged.push(cmd);
         }
         self.cmds = merged;
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         self.heap_work.set(None);
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn has_heap_work(&self) -> bool {
         if let Some(has) = self.heap_work.get() {
             return has;

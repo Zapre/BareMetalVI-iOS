@@ -394,21 +394,21 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
     /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) ensure_memo: HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) ensure_dense: baremetal_core::fast_hash::HashMap<u64, Vec<super::textures::bake::EnsureFastSlot>>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) ensure_slow_scratch: Vec<(usize, [u8; 12])>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) ensure_tex_scratch: Vec<(usize, [u8; 12], usize, Option<(u64, [u32; 14])>)>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) bake_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
@@ -624,21 +624,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: Default::default(),
             barrier_mapped: Default::default(),
             sync_serial: 0,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             ensure_memo: Default::default(),
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             ensure_dense: Default::default(),
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             ensure_slow_scratch: Vec::new(),
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             ensure_tex_scratch: Vec::new(),
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             bake_scan_scratch: None,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             held_scan_scratch: None,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             held_reval_scratch: Default::default(),
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             held_scanned: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
