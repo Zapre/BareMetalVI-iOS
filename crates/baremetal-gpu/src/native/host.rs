@@ -4692,6 +4692,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             _ => {}
         };
+        // Tables repeat the records of shared textures: one ticket names the same resource for as
+        // long as this scan holds the view table, so it is looked up once (as far as this
+        // remembers it). 0 is no ticket.
+        let mut looked_up = [0u64; 512];
         let mut scan = |heap: u64, start: usize, end: usize, readable: bool| {
             if fast_mode_on && readable {
                 for index in start..end {
@@ -4712,6 +4716,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                    let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
+                    let seen = &mut looked_up[(ticket ^ ticket >> 9) as usize % 512];
+                    if ticket != 0 && std::mem::replace(seen, ticket) == ticket {
+                        continue;
+                    }
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     if let Ok(v) = views.get(record) {
                         add_view(v, &mut named);
@@ -7571,14 +7580,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             _ => false,
         };
         let trace = env_set!("BAREMETAL_TRACE_TARGETS");
-        let mut cmds: Vec<&Cmd<B>> = Vec::new();
-        let mut preps = Vec::new();
-        let mut slots: Vec<PrepSlot<B>> = Vec::new();
+        let most = lists.iter().map(|l| l.cmds.len()).sum();
+        let mut cmds: Vec<&Cmd<B>> = Vec::with_capacity(most);
+        let mut preps = Vec::with_capacity(most);
+        let mut slots: Vec<PrepSlot<B>> = Vec::with_capacity(most);
         let mut heap_ranges: Vec<HeapRange> = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
-        let mut cut: Vec<bool> = Vec::new();
-        let mut cmd_barriers = Vec::new();
+        let mut cut: Vec<bool> = Vec::with_capacity(most);
+        let mut cmd_barriers = Vec::with_capacity(most);
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_vendor = "apple")]
@@ -7833,7 +7843,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
-        let mut buffers: Vec<&B::Buffer> = Vec::new();
+        let mut buffers: Vec<&B::Buffer> = Vec::with_capacity(preps.iter().map(|p| p.bufs.len() + 1).sum());
         for p in &preps {
             buffers.extend(p.bufs.iter().map(|b| &**b));
             buffers.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
