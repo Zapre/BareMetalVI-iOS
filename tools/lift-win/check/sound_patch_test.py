@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Self-test of sound_patch.py's check of the hand-over between the two mixing threads, on text written here in the
+lifter's form (no code from a game).
+
+    python tools/lift-win/check/sound_patch_test.py
+
+The ordered text must pass in both forms the units come in, and each planted fault must be found. Exit code 1 if not.
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import sound_patch as S  # noqa: E402
+
+HEAD = '__attribute__((noinline)) void {}(Cpu *c) {{ FUNC_PROLOGUE();'
+SWAP = '{{ u32 *p = (u32*)({}); int ok = __atomic_compare_exchange_n(p, &exp, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }}'
+ADD = '{{ u32 *p = (u32*)({}); u64 a = (u64)__atomic_fetch_add(p, (u32)1, __ATOMIC_SEQ_CST); }}'
+JOB = '(u8*)(r6 + (u64)(s64){}ll)'
+MIX = '{ r4 -= 8; f_6d8da0(c); RELOAD_CALL(); }'
+WORKER = [HEAD.format('f_537f810'), SWAP.format(JOB.format(120)), MIX, f'sst8({JOB.format(124)}, 0x0ull);', ADD.format(JOB.format(128)), 'return;']
+OUTPUT = [HEAD.format('f_43ae230'), 'r0 = (u8)((u64)sld8(H(0x149ae9a04ull)));', 'sst8(H(0x149ae9a04ull), 0x1ull);', ADD.format('H(0x149ae9a08ull)'),
+          SWAP.format('H(0x149ae9a00ull)'), 'r0 = (u32)((u64)sld32(H(0x149ae9a08ull)));', MIX, 'return;']
+OTHER = [HEAD.format('f_1000'), 'return;']
+PLACES = {name: places for _, name, places in S.HANDOVER}
+
+
+def check(lines):
+    """The check on the function `lines` starts with, between two others that have everything."""
+    name = lines[0].split('void ')[1].split('(')[0]
+    return S.handover(name, '\n'.join(OTHER + lines + [HEAD.format('f_2000'), *WORKER[1:], *OUTPUT[1:]]), PLACES[name])
+
+
+def with_line(lines, i, a, b):
+    assert a in lines[i], (lines[i], a)
+    return [*lines[:i], lines[i].replace(a, b), *lines[i + 1:]]
+
+
+def main():
+    good = {'worker': WORKER, 'output': OUTPUT, 'output, forms of tighten.py': [l.replace('sld32(', 'a_ld32(') for l in OUTPUT]}
+    bad = {
+        'worker: end of the job plain': with_line(WORKER, 3, 'sst8', 'p_st8'),
+        'worker: end of the job with no order of its own': with_line(WORKER, 3, 'sst8', 'st8'),
+        'worker: weak exchange': with_line(WORKER, 1, 'SEQ_CST, __ATOMIC_SEQ_CST', 'RELAXED, __ATOMIC_RELAXED'),
+        'worker: weak addition': with_line(WORKER, 4, 'SEQ_CST', 'RELAXED'),
+        'worker: job ended before the mixing': [WORKER[0], WORKER[1], WORKER[3], WORKER[2], *WORKER[4:]],
+        'worker: no mixing': [*WORKER[:2], *WORKER[3:]],
+        'worker: twice': WORKER + WORKER,
+        'output: plain look': with_line(OUTPUT, 1, 'sld8', 'k_ld8'),
+        'output: plain offer': with_line(OUTPUT, 2, 'sst8', 'p_st8'),
+        'output: weak taking back': with_line(OUTPUT, 4, 'SEQ_CST, __ATOMIC_SEQ_CST', 'RELAXED, __ATOMIC_RELAXED'),
+        'output: plain wait': with_line(OUTPUT, 5, 'sld32', 'k_ld32'),
+        'output: other word': with_line(OUTPUT, 5, '0x149ae9a08', '0x149ae9a0c'),
+    }
+    failed = [f'{n}: refused: {check(l)}' for n, l in good.items() if check(l)] + [f'{n}: not found' for n, l in bad.items() if not check(l)]
+    if S.handover('f_537f810', '\n'.join(OTHER), PLACES['f_537f810']) is None:
+        failed.append('function missing: not found')
+    print('\n'.join(failed) or f'{len(good)} ordered texts pass, {len(bad) + 1} faults found')
+    sys.exit(bool(failed))
+
+
+if __name__ == '__main__':
+    main()

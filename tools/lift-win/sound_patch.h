@@ -1,18 +1,34 @@
 /* Cheaper forms for the title's sound mixer. sound_patch.py puts this text behind #include "rt.h" of the lifted units
  * that hold the mixer's inner loops. Numbers are field offsets and guest addresses of the known build.
  *
- * The mixer turns out a block of 256 samples 187.5 times a second whatever the frame rate, and its thread takes half a
- * core for it. Two kinds of change, both without a change in what is computed:
+ * The mixer turns out a block of 256 samples 187.5 times a second whatever the frame rate, and takes about half a core
+ * for it. Two kinds of change, both without a change in what is computed:
  *
  *  1. sf_*: inside the functions the tool lists, the helpers for float arithmetic leave out the test for a NaN result
  *     and the memory accesses are plain. The operations, their order and their rounding stay, so every result that is
  *     a number has the same bits. A result that is no number is still none; only its sign and payload can differ.
- *     These functions work on buffers and states of the mixer's own thread and hold no lock and no flag another thread
- *     waits for. SF_OUT stands in front of every call and return in them: with it, all that the function read and
- *     wrote is done before anything the title's ordered accesses do later.
+ *     These functions hold no lock and no flag another thread waits for. SF_OUT stands in front of every call and
+ *     return in them; what it is needed for is below.
  *  2. SN_*: the smallest and hottest loops written out by hand, operation for operation in the title's order.
  *
- * check/sound_check.py compares both with the unchanged functions. */
+ * check/sound_check.py compares both with the unchanged functions.
+ *
+ * Why plain accesses are allowed: NOT because one thread owns the data. Two threads mix in turn, and the filter
+ * states, reverb lines, meters and bus buffers go from one to the other between blocks. The sound output thread
+ * (f_43ae230) offers a block as a job and then tries to take it back; the audio worker (f_537f810) mixes it if it was
+ * first; the output thread mixes it itself (f_6d8da0, the same code) if it was, or if the job before is still queued.
+ * So a block is mixed by one thread at a time, and what orders the two is outside the changed functions:
+ *   worker to output: the worker ends with a release store (job + 0x7c) and a sequentially consistent addition
+ *     (job + 0x80); the output thread reads the one or the other with an acquire load before it goes on.
+ *   output to worker: the job is published by a release store (0x9ae9a04), a sequentially consistent addition
+ *     (0x9ae9a08) and the title's queue, and the worker takes it by a sequentially consistent exchange (job + 0x78).
+ * All plain accesses of a block lie between the taking and the giving away, so the next thread sees every one.
+ * sound_patch.py stops if these places are not in their ordered forms. The plain forms must not be used in code
+ * that runs outside of a taken block, nor in the hand-over itself.
+ *
+ * SF_OUT (dmb ishld) keeps the loads of a changed function before all later accesses of its thread. It does not order
+ * the plain stores: those come before every later shared store because each of them is a release store or has a
+ * dmb ishst in front, in every lift of this kind. A lift with plain shared stores must not get this patch. */
 #ifndef RT_INL
 #define RT_INL static inline __attribute__((always_inline))
 #endif

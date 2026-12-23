@@ -12,7 +12,9 @@ The units may be the lifter's or tighten.py's. What changes is in sound_patch.h,
 check/sound_check.py.
 
 The tool compares the code of every function it changes with a digest and stops when the image is another version. Each
-anchor must be there exactly once, and with the replacements undone each unit must be its source again.
+anchor must be there exactly once, and with the replacements undone each unit must be its source again. It also stops
+if the places where two threads hand each other the mixer's data are not ordered (HANDOVER; sound_patch.h says why
+that matters). check/sound_patch_test.py tests that part.
 
 Input and output hold code made from the game: outside the repository.
 """
@@ -26,7 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 # Functions that get the plain forms, by unit. All of them read and write blocks of samples, filter states and
-# parameters of the mixer's thread.
+# parameters that belong to the block being mixed, on whichever of two threads mixes it (sound_patch.h).
 FAST = {
     'tu_00213.c': ['4dcd260', '4dcd580', '4dcdff0'],         # voices: delay places, a ring's samples, adding to the buses
     'tu_00219.c': ['4fc7ac0'],                               # voices: resampling
@@ -51,6 +53,22 @@ READ = [(0x4d9f6c0, 0xfe), (0x4dccdd0, 0xf4), (0x4dcd260, 0x2d1), (0x4dcd540, 0x
         (0x5336eb0, 0x150), (0x5337000, 0x17b), (0x5337180, 0xbf9), (0x5594c50, 0xcce), (0x55d6280, 0x1f4), (0x55d6820, 0x23f),
         (0x55d7120, 0x49), (0x55d71c0, 0xbd), (0x55d7930, 0x10b)]
 DIGEST = '2e76eaba84254601163946f1d77949a0500d5e03e5a033a4b9fb81fbae300318'
+# Where a block's data goes from one thread to the other: unit, function, what must be there in this order.
+SEQ = r'__ATOMIC_SEQ_CST\)'
+TAKE = SEQ[:-2] + ', ' + SEQ
+HANDOVER = [
+    ('tu_00229.c', 'f_537f810', [                        # the audio worker
+        ('the taking', r'\(r6 \+ \(u64\)\(s64\)120ll\)\).*__atomic_compare_exchange_n\(p, .*' + TAKE),
+        ('the mixing', r'\bf_6d8da0\(c\)'),
+        ('the end of the job', r'^(?:sst8|a_st8)\(\(u8\*\)\(r6 \+ \(u64\)\(s64\)124ll\), 0x0ull\);'),
+        ('the count', r'\(r6 \+ \(u64\)\(s64\)128ll\)\).*__atomic_fetch_add\(p, .*' + SEQ)]),
+    ('tu_00182.c', 'f_43ae230', [                        # the sound output thread
+        ('the look for an old job', r'\b(?:sld8|a_ld8)\(H\(0x149ae9a04ull\)\)'),
+        ('the offer', r'^(?:sst8|a_st8)\(H\(0x149ae9a04ull\), 0x1ull\);'),
+        ('the count', r'H\(0x149ae9a08ull\).*__atomic_fetch_add\(p, .*' + SEQ),
+        ('the taking back', r'H\(0x149ae9a00ull\).*__atomic_compare_exchange_n\(p, .*' + TAKE),
+        ('the wait for the worker', r'\b(?:sld32|a_ld32)\(H\(0x149ae9a08ull\)\)'),
+        ('the mixing', r'\bf_6d8da0\(c\)')])]
 START = re.compile(r'^__attribute__\(\(noinline\)\) void (f_[0-9a-f]+)\(Cpu \*c\) \{ FUNC_PROLOGUE(?:_Y)?\(\);$')
 MEMORY = re.compile(r'\b(?:sf_|s|[katpy]_|ps_|yt_)?(ldx|ld|st)(8|16|32|64|128)\(')
 FLOAT = re.compile(r'\b(?:sf_)?((?:[hy]_v(?:add|sub|mul)ps|h_v(?:add|sub|mul)ss|[hy]_fma_ps|h_fma_ss|h_vhaddps)\()')
@@ -85,6 +103,22 @@ def undone(line: str):
     """What a line is with every name of an access or a float helper in one form and without our calls."""
     line = line.replace('SF_OUT(); ', '').replace('sn_ring_place(c)', PLACE)
     return FLOAT.sub(r'\1', MEMORY.sub(r'\1\2(', line))
+
+
+def handover(name: str, text: str, places):
+    """What is wrong with the hand-over in function `name` of a unit's text, or None."""
+    lines = text.split('\n')
+    at = [i for i, l in enumerate(lines) if (m := START.match(l)) and m[1] == name]
+    if len(at) != 1:
+        return f'{name} is there {len(at)} times'
+    end = next((i for i in range(at[0] + 1, len(lines)) if START.match(lines[i])), len(lines))
+    i = at[0] + 1
+    for what, form in places:
+        i = next((j for j in range(i, end) if re.search(form, lines[j])), None)
+        if i is None:
+            return f'{name}: {what} is not there in its ordered form, or not in its place'
+        i += 1
+    return None
 
 
 def patch(unit: str, text: str, header: str, only=None):
@@ -146,10 +180,16 @@ def main():
     got = digest(a.exe)
     if got != DIGEST:
         sys.exit(f'{a.exe}: the mixer functions are not the ones these changes were made for (digest {got})')
+    find = lambda unit: next((d / unit for d in reversed(a.units) if (d / unit).exists()), None)
+    for unit, name, places in HANDOVER:
+        src = find(unit)
+        wrong = f'{unit} is in none of the folders' if src is None else handover(name, src.read_text(encoding='utf-8'), places)
+        if wrong:
+            sys.exit(f'the order between the two mixing threads is not certain: {wrong}')
     header = (HERE / 'sound_patch.h').read_text(encoding='utf-8')
     a.out.mkdir(parents=True, exist_ok=True)
     for unit in sorted({**(FAST if a.only != 'own' else {}), **(OWN if a.only != 'fast' else {})}):
-        src = next((d / unit for d in reversed(a.units) if (d / unit).exists()), None)
+        src = find(unit)
         if src is None:
             sys.exit(f'{unit} is in none of the folders')
         new, fast, own = patch(unit, src.read_text(encoding='utf-8'), header, a.only)
