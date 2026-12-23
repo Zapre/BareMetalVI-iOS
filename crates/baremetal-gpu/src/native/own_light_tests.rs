@@ -339,3 +339,16 @@ texture 0 write 0011223344556677 o0",
     assert_eq!(frame().0, [false; 2]);
     assert_eq!(frame(), (vec![true; 2], vec![("own", 0), ("own", 1)]));
 }
+
+/// A target a kernel of ours writes is the GPU's from then on, like one a draw of ours goes into.
+#[test]
+fn a_kernel_that_writes_a_target_counts_as_a_draw_into_it() {
+    let writes = |line: &str| {
+        let text = format!("source s\npass p\nkernel k\nbefore 0011223344556677\n{line}\ntexture 1 write 8899aabbccddeeff r0.0");
+        let plan = Plan::parse(&text).unwrap();
+        writes_targets(&plan, Named::of(plan.find(LIGHT).into_iter()))
+    };
+    assert!(writes("texture 0 write 0011223344556677 o0"));
+    assert!(!writes("texture 0 read 0011223344556677 o0"));
+    assert!(!writes("texture 0 write 0011223344556677 r0.1"));
+}

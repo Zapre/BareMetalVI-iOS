@@ -281,3 +281,13 @@ fn the_example_in_the_repository_is_a_plan() {
         assert!(plan.text.contains(&format!(" {name}(")), "{name}");
     }
 }
+
+/// A plan that fills only the front of a long struct is not refused, and the rest reads as zero.
+#[test]
+fn constants_are_as_long_as_the_function_reads_them() {
+    let words = [1u32, 2, 3];
+    assert_eq!(&*padded(&words, 20).unwrap(), [1, 2, 3, 0, 0]);
+    assert_eq!(&*padded(&words, 4).unwrap(), words, "more than it reads does no harm");
+    assert_eq!(padded(&words, MAX_WORDS * 4).unwrap().len(), MAX_WORDS);
+    assert!(padded(&words, MAX_WORDS * 4 + 1).is_none());
+}

@@ -255,6 +255,8 @@ struct Ready {
     textures: Vec<(usize, RawTexture)>,
     /// Index, texture, and what it held.
     targets: Vec<(usize, RawTexture, Load)>,
+    /// Buffer 0, as long as the function reads it.
+    constants: Vec<u32>,
 }
 
 impl Metal {
@@ -346,10 +348,13 @@ impl Metal {
         if let Some(other) = &expects.other {
             return Err(format!("the function expects {other}"));
         }
+        let mut constants = pass.words.clone();
         for &(index, bytes) in &expects.buffers {
-            let given = if index == 0 { pass.words.len() * 4 } else { usize::MAX };
-            if bytes > given || (index != 0 && !what.buffers.iter().any(|b| b.index == index)) {
-                return Err(format!("the function expects {bytes} bytes in buffer {index}, the plan gives fewer"));
+            if index == 0 {
+                let given = pass.constants(bytes).ok_or_else(|| format!("the function expects {bytes} bytes of constants, more than a plan has"))?;
+                constants = given.into_owned();
+            } else if !what.buffers.iter().any(|b| b.index == index) {
+                return Err(format!("the function expects {bytes} bytes in buffer {index}, the plan has none there"));
             }
         }
         if let (State::Kernel(state, _), Run::Kernel { group, .. }) = (&state, &what.run)
@@ -382,7 +387,7 @@ impl Metal {
             }
             textures.push((index, fitted(&t, e.kind)?));
         }
-        Ok(Ready { state, textures, targets })
+        Ok(Ready { state, textures, targets, constants })
     }
 
     /// Encodes `pass` into `cb` (no encoder open on it), after everything before it and before
@@ -404,7 +409,7 @@ impl Metal {
         let label = NSString::from_str(&format!("own light {}", what.name));
         // The address of a title buffer, as an offset into the pool buffer it lies in.
         let offset = |(buffer, at): &(Rc<Buffer>, *const u8)| (*at as usize).wrapping_sub(buffer.base as usize);
-        let words: &[u32] = &pass.words;
+        let words: &[u32] = &ready.constants;
         match (&ready.state, &what.run) {
             (State::Kernel(state, _), Run::Kernel { group, grid, .. }) => {
                 let grid = match *grid {

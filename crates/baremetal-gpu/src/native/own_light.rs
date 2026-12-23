@@ -379,6 +379,17 @@ pub(super) fn entries(plan: &'static Plan, programs: Named) -> impl Iterator<Ite
     })
 }
 
+/// Whether passes of `plan` write a colour target of `programs`' draws, as a draw or from a kernel: the
+/// title's draws that made the target the GPU's may be left out, so the mark has to.
+#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+fn writes_targets(plan: &Plan, programs: Named) -> bool {
+    let written = |&(p, i): &(usize, usize)| {
+        let input = &plan.passes[p].inputs[i];
+        matches!(input.kind, InputKind::Target | InputKind::Write) && matches!(input.place, Place::Color(_))
+    };
+    programs.iter().any(|at| plan.programs[at].reads.iter().any(written))
+}
+
 /// Whether the switch is on; the first question starts the thread that reads the files, once a
 /// second, so that neither the threads that record nor the one that submits ever does.
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
@@ -461,11 +472,7 @@ mod recording {
                 let targets = l.list.current_targets().clone();
                 l.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, programs, left, run, root, targets, taken: RefCell::default() })));
             }
-            let drawn = |&(p, i): &(usize, usize)| {
-                let input = &plan.passes[p].inputs[i];
-                input.kind == InputKind::Target && matches!(input.place, Place::Color(_))
-            };
-            if run && programs.iter().any(|at| plan.programs[at].reads.iter().any(drawn)) {
+            if run && writes_targets(plan, programs) {
                 glue::mark_targets_drawn(&l.target_keys);
             }
         }

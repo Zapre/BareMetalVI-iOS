@@ -713,6 +713,26 @@ impl<B: GraphicsBackend + ?Sized> OwnPass<B> {
     pub fn what(&self) -> &'static PassPlan {
         &self.plan.passes[self.pass]
     }
+
+    /// The constants for a function that reads `bytes` of them: the plan's, and zeros for the words it
+    /// says nothing about. Its struct is often longer than what the plan fills (an unused row of lamps),
+    /// and Metal wants all of it bound. `None`: more than the file can have.
+    pub fn constants(&self, bytes: usize) -> Option<std::borrow::Cow<'_, [u32]>> {
+        padded(&self.words, bytes)
+    }
+}
+
+fn padded(words: &[u32], bytes: usize) -> Option<std::borrow::Cow<'_, [u32]>> {
+    let need = bytes.div_ceil(4);
+    if need > MAX_WORDS {
+        return None;
+    }
+    if need <= words.len() {
+        return Some(words.into());
+    }
+    let mut all = words.to_vec();
+    all.resize(need, 0);
+    Some(all.into())
 }
 
 /// How far a plan is.
