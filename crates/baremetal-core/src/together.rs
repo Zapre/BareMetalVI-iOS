@@ -259,4 +259,69 @@ mod tests {
         let left = lock(ring.0.get().unwrap()).capacity();
         assert!(left < 256, "a table for {left} values with none in it");
     }
+
+    /// The phone's numbers: the bound, and the new views of a picture that nothing asks for again.
+    const PHONE: usize = 32_768;
+    const NEW: usize = 900;
+
+    /// Pictures that each ask for the same `set` values and for [`NEW`] ones of their own, with
+    /// `quiet` pictures between two of them that ask only for their own: how many of the set are
+    /// made in each picture after the first.
+    fn made_again(most: usize, set: usize, quiet: usize) -> Vec<usize> {
+        let (owner, ring) = (Kept::default(), Kept::default());
+        let mut together = Together::new(most);
+        let mut fresh = 0;
+        let mut ask = |together: &mut Together<usize, ()>, kept: &Kept<usize, ()>, key| {
+            let missed = together.get(kept, &key).is_none();
+            if missed {
+                together.insert(kept, key, ());
+            }
+            usize::from(missed)
+        };
+        let mut made = Vec::new();
+        for _ in 0..6 {
+            made.push((0..set).map(|key| ask(&mut together, &owner, key)).sum());
+            for _ in 0..(1 + quiet) * NEW {
+                fresh += 1;
+                ask(&mut together, &ring, fresh);
+            }
+        }
+        made.remove(0);
+        made
+    }
+
+    /// A bound by the time of the last asking has a cliff: a set that fits with the picture's new
+    /// values costs nothing, one a little larger is made anew in every picture.
+    #[test]
+    fn a_set_a_little_over_the_bound_is_all_made_again_in_every_picture() {
+        assert_eq!(made_again(PHONE, PHONE - NEW, 0), [0; 5]);
+        assert_eq!(made_again(PHONE, PHONE - NEW + 1, 0), [PHONE - NEW + 1; 5]);
+        assert_eq!(made_again(PHONE, 36_227, 0), [36_227; 5], "the most one picture of the phone asked for again");
+        assert_eq!(made_again(2 * PHONE, 36_227, 0), [0; 5]);
+    }
+
+    /// The rings' views, never asked for again, push out what is asked for again after some pictures.
+    #[test]
+    fn a_set_not_asked_for_during_some_pictures_is_made_again() {
+        assert_eq!(made_again(PHONE, 20_000, 13), [0; 5]);
+        assert_eq!(made_again(PHONE, 20_000, 14), [20_000; 5]);
+        assert_eq!(made_again(2 * PHONE, 20_000, 49), [0; 5]);
+        assert_eq!(made_again(2 * PHONE, 20_000, 50), [20_000; 5]);
+    }
+
+    /// What someone else holds too (a heap entry) does not go with its place: the bound says how
+    /// many are kept here, not how many there are, and the same key is then there twice.
+    #[test]
+    fn the_bound_does_not_count_what_others_hold() {
+        let owner = Kept::default();
+        let mut together = Together::new(1_000);
+        let shown: Vec<_> = (0..5_000).map(|key| { let value = Arc::new(key); together.insert(&owner, key, value.clone()); value }).collect();
+        assert_eq!(together.places.len(), 1_000);
+        assert!(together.get(&owner, &0).is_none());
+        let again = Arc::new(0);
+        drop(together.insert(&owner, 0, again.clone()));
+        assert!(!Arc::ptr_eq(&shown[0], &again) && *shown[0] == *again);
+        let seen: Vec<_> = shown.iter().chain([&again]).map(Arc::downgrade).collect();
+        assert_eq!(alive(&seen), 5_001);
+    }
 }
