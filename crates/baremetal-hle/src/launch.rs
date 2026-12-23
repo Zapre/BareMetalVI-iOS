@@ -801,6 +801,9 @@ fn prepare(start: Start) -> Result<Running> {
             baremetal_gpu::native::textures::levels_are_left_out();
         }
     }
+    // The clips that were converted for it are played by the video hardware (`BAREMETAL_FILMS`).
+    #[cfg(target_arch = "aarch64")]
+    crate::modules::films::watch(&image);
     stage("imports bound");
 
     // The manifest names the title and its storage; the console's fixed drives are the package

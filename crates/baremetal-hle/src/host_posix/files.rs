@@ -200,6 +200,8 @@ pub(crate) struct FileObject {
     file: File,
     /// The pack that stands in for the title file, if it has one.
     pack: Option<Arc<Pack>>,
+    /// The archive of the title's that it is, if the film file has clips of it (`BAREMETAL_FILMS`).
+    films: Option<u32>,
     position: Mutex<u64>,
     writable: bool,
     /// Opened for `FILE_APPEND_DATA` without `FILE_WRITE_DATA`: every write goes to the end.
@@ -217,6 +219,32 @@ impl FileObject {
             None => Ok(self.file.metadata()?.len()),
         }
     }
+
+    /// Bytes from `at` on: how many there were.
+    fn read_from(&self, at: u64, out: &mut [u8]) -> Result<usize, Unread> {
+        if let Some(pack) = &self.pack {
+            // The original's bytes come out of the pack; past its end there is nothing, as in a file.
+            return pack.read_file(at, out).map_err(Unread::Refused);
+        }
+        let mut done = 0;
+        while done < out.len() {
+            match self.file.read_at(&mut out[done..], at + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(Unread::Failed(done)),
+            }
+        }
+        Ok(done)
+    }
+}
+
+/// Why a read gives nothing.
+enum Unread {
+    /// The pack has not got the bytes.
+    Refused(crate::modules::gpk::Refused),
+    /// The file cannot be read past these many bytes.
+    Failed(usize),
 }
 
 /// The host's metadata of the open file `handle` (for a packed file, the pack's: its times and
@@ -323,6 +351,12 @@ fn pack_for(path: &Path) -> Option<Result<Arc<Pack>, ()>> {
     }))
 }
 
+/// Which archive with clips in the film file the title file at host path `path` is.
+fn films_of(path: &Path) -> Option<u32> {
+    let films = crate::modules::films::installed()?;
+    films.archive(path.strip_prefix(&pack_roots()?.1).ok()?)
+}
+
 fn file_of(handle: *mut c_void) -> Option<Arc<FileObject>> {
     match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::File(f)) => Some(f.clone()),
@@ -367,6 +401,7 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
         return new_handle(Object::File(Arc::new(FileObject {
             file,
             pack: Some(pack),
+            films: films_of(&path),
             position: Mutex::new(0),
             writable: false,
             append: false,
@@ -409,6 +444,7 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
             new_handle(Object::File(Arc::new(FileObject {
                 file,
                 pack: None,
+                films: if write { None } else { films_of(&path) },
                 position: Mutex::new(0),
                 writable: write,
                 append,
@@ -532,34 +568,31 @@ pub extern "system" fn ReadFile(
     };
     let position = IoPosition::new(&f, overlapped);
     let at = position.offset();
-    let mut done = 0;
-    if let Some(pack) = &f.pack {
-        // The original's bytes come out of the pack; past its end there is nothing, as in a file.
-        match pack.read_file(at, out) {
-            Ok(n) => done = n,
-            Err(refused) => {
-                // The title asks again until it succeeds; offline each answer takes a little longer.
-                // Nothing is held meanwhile, the lock of the file's position included.
-                drop(position);
-                refused.wait();
-                set_error(ERROR_READ_FAULT);
-                return 0;
-            }
+    // Clips the video hardware plays are read from the film file; what lies between them is not.
+    let films = f.films.zip(crate::modules::films::installed());
+    let read_all = match films {
+        Some((archive, films)) => films.read(archive, at, out, |at, out| f.read_from(at, out)),
+        None => f.read_from(at, out),
+    };
+    let done = match read_all {
+        Ok(done) => done,
+        Err(Unread::Refused(refused)) => {
+            // The title asks again until it succeeds; offline each answer takes a little longer.
+            // Nothing is held meanwhile, the lock of the file's position included.
+            drop(position);
+            refused.wait();
+            set_error(ERROR_READ_FAULT);
+            return 0;
         }
-    }
-    while f.pack.is_none() && done < out.len() {
-        match f.file.read_at(&mut out[done..], at + done as u64) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => {
-                #[cfg(target_vendor = "apple")]
-                crate::modules::xmem_physical::report_bytes(buffer as usize, done);
-                set_error(ERROR_ACCESS_DENIED);
-                return 0;
-            }
+        Err(Unread::Failed(done)) => {
+            #[cfg(target_vendor = "apple")]
+            crate::modules::xmem_physical::report_bytes(buffer as usize, done);
+            #[cfg(not(target_vendor = "apple"))]
+            let _ = done;
+            set_error(ERROR_ACCESS_DENIED);
+            return 0;
         }
-    }
+    };
     #[cfg(target_vendor = "apple")]
     crate::modules::xmem_physical::report_bytes(buffer as usize, done);
     if !read.is_null() {

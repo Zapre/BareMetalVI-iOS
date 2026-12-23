@@ -165,6 +165,8 @@ super::switches! {
         "Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded";
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
         "Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files";
+    FILMS: Enum = "off", Hle, Experimental, Value,
+        "Films from <BAREMETAL_GPK_DIR>/films/films.bin by the video hardware: on = only if its pictures are exact; any; off";
     GUESS_DSP: Bool = "off", Hle, Experimental, Set,
         "Values combine (ir,suspend): ir = reverb from the title's IR; suspend = title suspend notice (not DSP); else synthetic";
     HANDLES_RWLOCK: Bool = "on", Hle, KillSwitch, UnlessZero,
