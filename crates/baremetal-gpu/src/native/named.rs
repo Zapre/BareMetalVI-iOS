@@ -1,8 +1,9 @@
 //! The textures a submission's tables name, asked twice: before title textures are brought in step
 //! (those must not be given up meanwhile), and as the work is encoded (which work a texture was last
 //! named by). The title may write records in between with plain stores, so both read them. The
-//! second look goes over the tables of the piece of work that runs and of no other, each entry once,
-//! and asks the view table only for views no look has asked for yet ([`NativeHost::named_by_work`]).
+//! second look goes over the tables of the piece of work that runs and of no other
+//! ([`NativeHost::named_by_work`]). Each look reads an entry once, and asks what a view names only if
+//! no look before it has.
 use super::*;
 use crate::descriptor::View;
 
@@ -39,8 +40,8 @@ impl Marked {
     }
 }
 
-/// The entries of one look, and what the views asked for since the last first look name. A view has a
-/// place by its ticket. One pushed out by another is only asked for again.
+/// The entries of one look, and what the views of the looks so far name. A view has a place by its
+/// ticket. One pushed out by another is only asked for again.
 pub(super) struct Walked {
     heaps: Vec<Marked>,
     /// 0 is no ticket.
@@ -101,11 +102,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// [`Self::resources_named_from_tables`] over resource heaps whose every record can be read in
-    /// place. A first look: it asks for every view.
+    /// place.
     pub(super) fn named_in_place(&self, tables: &[(u64, usize, usize, bool)]) -> CacheSet<usize> {
         let mut walked = self.walked.borrow_mut();
         walked.begin();
-        walked.tickets.fill(0);
         for &(heap, at, end, _) in tables {
             walked.mark(heap, at, end);
         }
@@ -117,7 +117,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What [`Self::resources_named`] gives for `lists`, some of it twice: for the epoch of work that
-    /// runs, right after a first look over the same work.
+    /// runs.
     pub(in crate::native) fn named_by_work<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>> + Clone) -> Vec<usize>
     where
         B: 'a,
@@ -170,13 +170,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
                     let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
                     let place = (ticket ^ ticket >> 12) as usize % TICKETS;
-                    if ticket == 0 || tickets[place] != ticket {
-                        // A ticket goes stale with the resource it names, so what it names stays true.
-                        let views = views.get_or_insert_with(crate::descriptor::view_records);
+                    let known = ticket != 0 && tickets[place] == ticket;
+                    if known && looks[place] == *look {
+                        continue;
+                    }
+                    let views = views.get_or_insert_with(crate::descriptor::view_records);
+                    if !known {
                         let name = views.get(record).ok().and_then(|v| Self::named_by(v, &resources));
                         (tickets[place], names[place]) = (ticket, name.unwrap_or(0));
-                    } else if looks[place] == *look {
-                        continue;
+                    } else if names[place] != 0 && !views.current(record) {
+                        // A ticket goes stale with the resource it names, for good. Until then it names
+                        // no other.
+                        names[place] = 0;
                     }
                     looks[place] = *look;
                     if names[place] != 0 {
