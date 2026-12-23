@@ -7,7 +7,9 @@
 //! | BCPack request | every BCPack record of a `.ttpf` | the original's packed bytes |
 //! | plain read | every byte, in windows that cross every entry border | the original's bytes |
 //!
-//! An answer that is not the original's passes only as a named reduction given with `--allow`. The
+//! An answer that is not the original's passes only as a named reduction given with `--allow`, and only if it is
+//! the very answer the finished pack in `--index` gives (or zeros, where the reduction is to leave data out). A film
+//! that was cut out passes only if the film file given with `--films` holds that clip, whole. The
 //! last line starts with `COMPLETE`, `NOT COMPLETE` or `NOT FINISHED`; there is one line per archive
 //! before it, and `<state>/<archive>.missing.txt` has the exact list. See README.md for the options.
 #![allow(dead_code)]
@@ -25,19 +27,22 @@ use std::time::{Duration, Instant};
 mod modules {
     pub mod gpk;
 }
+mod film_file;
 mod said;
 
 use modules::gpk::{self, Error, Pack};
 
 /// Part of every journal's key: raise it when a check changes.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// Windows of plain reads: not a power of two, and one byte shared with the next, so that every entry
 /// border lies inside a window.
 const WINDOW: u64 = (1 << 20) - 15;
 /// Original bytes per piece of work.
 const GROUP: u64 = 64 << 20;
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
+/// Films that are only in the film file.
+const FILM_FILE: usize = 6;
 /// Numbers in a tally as text.
 const TALLY: usize = 4 + 2 * KINDS;
 /// The reductions a set may be allowed to have.
@@ -59,6 +64,10 @@ const REDUCTIONS: [(&str, &str); KINDS] = [
     (
         "texture-unseen",
         "texture levels the app never shows, answered empty",
+    ),
+    (
+        "film-file",
+        "films cut out: whole only together with the film file, `films.alone` and a decoder that plays them",
     ),
 ];
 
@@ -140,6 +149,8 @@ struct Options {
     /// By archive.
     sound: BTreeMap<String, PathBuf>,
     unseen: Option<PathBuf>,
+    /// The film file that goes with the set.
+    films: Option<PathBuf>,
     only: Vec<String>,
     allow: BTreeSet<String>,
     threads: usize,
@@ -156,6 +167,7 @@ fn options() -> Result<Options, String> {
         state: PathBuf::new(),
         sound: BTreeMap::new(),
         unseen: None,
+        films: None,
         only: vec![],
         allow: BTreeSet::new(),
         threads: 2,
@@ -183,6 +195,7 @@ fn options() -> Result<Options, String> {
                 o.sound.insert(archive.to_owned(), dir.into());
             }
             "--unseen" => o.unseen = Some(value.into()),
+            "--films" => o.films = Some(value.into()),
             "--only" => o.only.push(value),
             "--deflate" => o.deflate = Some(value.into()),
             "--threads" => o.threads = number()?.clamp(1, 64) as usize,
@@ -378,6 +391,10 @@ struct Archive<'a> {
     name: &'a str,
     size: u64,
     pack: Pack<File>,
+    /// The finished pack the reduced data was taken from (the index).
+    source: Pack<File>,
+    /// The clips of this archive in the film file.
+    films: Vec<film_file::Clip>,
     streams: Vec<Stream>,
     /// Borders of the index and of the pack under test: where a failed window is cut.
     borders: Vec<u64>,
@@ -426,6 +443,20 @@ impl Archive<'_> {
         }
     }
 
+    /// A stream that is reduced on purpose, against what it must be: nothing, or what the source pack answers.
+    fn reduced(&self, k: usize, s: &Stream, room: usize, have: &[u8]) -> Verdict {
+        let right = if k == 5 {
+            have.iter().all(|&b| b == 0)
+        } else {
+            matches!(self.source.request_view(s.at, s.packed, room, s.codec == 8), Ok(Some(want)) if want[..] == *have)
+        };
+        if right {
+            Verdict::Reduced(k)
+        } else {
+            Verdict::Missing("reduced-but-not-as-the-source-pack".into())
+        }
+    }
+
     /// One request, as `dstorage.rs` executes it.
     fn request(&self, s: &Stream, packed: &[u8]) -> Verdict {
         let zlib = s.codec == 8;
@@ -462,15 +493,15 @@ impl Archive<'_> {
                         return Verdict::Same;
                     }
                     match row.as_ref().and_then(|e| self.stream_reduction(e)) {
-                        Some(5) => Verdict::Reduced(5),
+                        Some(5) => self.reduced(5, s, room, &have),
                         Some(2) if is_bvh_zeroed(&want, &have) => Verdict::Reduced(2),
-                        Some(k @ (0 | 1)) if have.len() == want.len() => Verdict::Reduced(k),
+                        Some(k @ (0 | 1)) if have.len() == want.len() => self.reduced(k, s, room, &have),
                         _ => Verdict::Missing("differs".into()),
                     }
                 } else {
                     match row.as_ref().and_then(|e| self.stream_reduction(e)) {
-                        Some(5) => Verdict::Reduced(5),
-                        Some(k) if !have.is_empty() && have.len() == room => Verdict::Reduced(k),
+                        Some(5) => self.reduced(5, s, room, &have),
+                        Some(k) if !have.is_empty() && have.len() == room => self.reduced(k, s, room, &have),
                         _ => Verdict::Missing("differs".into()),
                     }
                 }
@@ -494,9 +525,18 @@ impl Archive<'_> {
             Ok(_) if have == want => Verdict::Same,
             Ok(true) => Verdict::Missing("differs".into()),
             Ok(false) => match row {
-                Some(e) if e.codec == gpk::MOVIE => Verdict::Reduced(4),
+                Some(e) if e.codec == gpk::MOVIE && self.clip(at, want.len()).is_some() => {
+                    Verdict::Reduced(FILM_FILE)
+                }
+                Some(e) if e.codec == gpk::MOVIE => self.as_source(4, at, &have),
                 Some(e) if e.codec == gpk::CHUNKED && e.flags & gpk::REPLACED != 0 => {
-                    self.sound(&e, at, &have)
+                    match self.clip(at, want.len()) {
+                        Some(c) if film_file::is_cut(at - c.from, want, &have) => {
+                            Verdict::Reduced(FILM_FILE)
+                        }
+                        Some(_) => Verdict::Missing("a-film-cut-otherwise".into()),
+                        None => self.sound(&e, at, &have),
+                    }
                 }
                 // the reader says itself that these are not the original's: a stream in place of one given up
                 e => match e.as_ref().and_then(|e| self.stream_reduction(e)) {
@@ -514,7 +554,23 @@ impl Archive<'_> {
         }
     }
 
-    /// A replaced sound file: its image, then zeros. With `--sound` the image must be the encoder's file.
+    /// The clip of the film file that all of these bytes belong to.
+    fn clip(&self, at: u64, n: usize) -> Option<&film_file::Clip> {
+        let c = self.films.get(self.films.partition_point(|c| c.to <= at))?;
+        (c.from <= at && at + n as u64 <= c.to).then_some(c)
+    }
+
+    /// Bytes that stand for others, which the source pack has to give too.
+    fn as_source(&self, k: usize, at: u64, have: &[u8]) -> Verdict {
+        let mut want = vec![0; have.len()];
+        if self.source.read_plain(at, &mut want).is_ok() && want == have {
+            Verdict::Reduced(k)
+        } else {
+            Verdict::Missing("replaced-but-not-as-the-source-pack".into())
+        }
+    }
+
+    /// A replaced sound file: its image, then zeros, as the source pack has it. With `--sound` the image must be the encoder's file.
     fn sound(&self, e: &gpk::Entry, at: u64, have: &[u8]) -> Verdict {
         let a = (at - e.orig) as usize;
         let image = match self.sound.as_ref().map(|s| s.get(&e.orig)) {
@@ -526,7 +582,7 @@ impl Archive<'_> {
                 let mut head = [0; 4];
                 let ok = self.pack.read_plain(e.orig, &mut head).is_ok() && &head == b"ADAT";
                 return if ok {
-                    Verdict::Reduced(3)
+                    self.as_source(3, at, have)
                 } else {
                     Verdict::Missing("replaced-and-not-a-sound-file".into())
                 };
@@ -539,7 +595,7 @@ impl Archive<'_> {
                 .enumerate()
                 .all(|(i, &b)| b == image.get(a + i).copied().unwrap_or(0));
         if ok {
-            Verdict::Reduced(3)
+            self.as_source(3, at, have)
         } else {
             Verdict::Missing("not-the-encoded-sound-file".into())
         }
@@ -646,6 +702,7 @@ fn key(o: &Options, archive: &str, pack: &Path, layer: &Path) -> String {
         pack.to_owned(),
     ];
     files.extend(o.unseen.as_ref().map(|d| unseen_list(d, archive)));
+    files.extend(o.films.clone());
     files.extend(
         [".done", ".add", ".more", ".extra"]
             .map(|e| with(if e == ".done" { pack } else { layer }, e)),
@@ -728,7 +785,13 @@ struct Outcome {
     tallies: Tallies,
 }
 
-fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, String> {
+fn check(
+    o: &Options,
+    films: &film_file::Films,
+    name: &str,
+    size: u64,
+    stop: Instant,
+) -> Result<Outcome, String> {
     let none = |why: String| Outcome {
         line: format!("NOT COMPLETE {name}: nothing of it can be read, {size} bytes: {why}"),
         complete: false,
@@ -780,7 +843,8 @@ fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, S
             });
         }
     }
-    drop(index);
+    let films = films.of(name, &mut file)?;
+    borders.extend(films.iter().flat_map(|c| [c.from, c.to]));
     if name.ends_with(".ttpf") {
         streams = records(&mut file, size)?;
     }
@@ -860,6 +924,8 @@ fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, S
         name,
         size,
         pack,
+        source: index,
+        films,
         streams,
         borders,
         groups,
@@ -1053,6 +1119,12 @@ fn all() -> Result<bool, String> {
     std::fs::create_dir_all(&o.state).map_err(|e| e.to_string())?;
     gpk::use_local_overlays_only();
     gpk::set_cache_budget(o.threads.max(2) * (96 << 20));
+    let films = o
+        .films
+        .as_ref()
+        .map_or(Ok(film_file::Films::default()), |p| {
+            film_file::Films::open(p)
+        })?;
     let every = archives(&o.game)?;
     let of = every.len();
     let chosen: Vec<_> = every
@@ -1063,7 +1135,7 @@ fn all() -> Result<bool, String> {
         (0, 0, Tallies::default(), 0, vec![]);
     for (name, size) in &chosen {
         let t = Instant::now();
-        let r = check(&o, name, *size, stop)?;
+        let r = check(&o, &films, name, *size, stop)?;
         println!("{} [{:.0} s]", r.line, t.elapsed().as_secs_f64());
         lines.push(r.line);
         whole += usize::from(r.complete);
@@ -1092,7 +1164,7 @@ fn all() -> Result<bool, String> {
     );
     for (k, r) in REDUCTIONS.iter().enumerate() {
         let n: u64 = sum[..2].iter().map(|t| t.reduced[k]).sum::<u64>()
-            + if k == 3 || k == 4 {
+            + if k == 3 || k == 4 || k == FILM_FILE {
                 sum[2].reduced[k]
             } else {
                 0
@@ -1165,6 +1237,145 @@ mod tests {
         out
     }
 
+    /// [`pack`] with flags for every row.
+    fn flagged(rows: &[(u32, u32, u8, &[u8])], flags: &[u8]) -> Vec<u8> {
+        let mut p = pack(rows);
+        for (i, f) in flags.iter().enumerate() {
+            p[48 + 32 * i + 29] = *f;
+            p[48 + 32 * i + 30] = 20;
+        }
+        p
+    }
+
+    /// `x` as the payload of a CHUNKED row: one stored chunk of up to 1 MiB.
+    fn one_chunk(x: &[u8]) -> Vec<u8> {
+        [&(x.len() as u32).to_le_bytes()[..], x].concat()
+    }
+
+    /// A film file of one clip, `[from, to)` of `a.rpf`: a sound clip and one picture.
+    fn film_file(from: u64, to: u64, first_page: u32) -> Vec<u8> {
+        let (sound, picture) = (*b"sound", *b"picture");
+        let mut table = 4u32.to_le_bytes().to_vec();
+        table.extend([0x81, 0, 0, 0]);
+        table.extend((picture.len() as u32 | 1 << 31).to_le_bytes());
+        table.extend(crc32fast::hash(&picture).to_le_bytes());
+        let mut f = vec![0; 64];
+        f.extend(sound);
+        let table_at = f.len() as u64;
+        f.extend(&table);
+        f.extend(picture);
+        let at = f.len() as u64;
+        let mut index = vec![0; 64 + 128];
+        index[..5].copy_from_slice(b"a.rpf");
+        let mut put = |at: usize, v: &[u8]| index[64 + at..][..v.len()].copy_from_slice(v);
+        put(8, &from.to_le_bytes());
+        put(16, &to.to_le_bytes());
+        put(32, &64u64.to_le_bytes());
+        put(40, &(sound.len() as u32).to_le_bytes());
+        put(44, &crc32fast::hash(&sound).to_le_bytes());
+        put(56, &1u32.to_le_bytes());
+        put(80, &table_at.to_le_bytes());
+        put(96, &(table.len() as u32).to_le_bytes());
+        put(100, &crc32fast::hash(&table).to_le_bytes());
+        put(112, &first_page.to_le_bytes());
+        f.extend(&index);
+        let len = f.len() as u64;
+        f[..8].copy_from_slice(b"BMFILMS1");
+        for (at, v) in [(8, 2u32), (12, 1), (32, crc32fast::hash(&index)), (36, 1)] {
+            f[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (at, v) in [(16, at), (24, index.len() as u64), (40, len)] {
+            f[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        f
+    }
+
+    /// A film that was cut out passes with the film file that holds it, and by no other way; re-encoded sound passes
+    /// only if it is what the source pack has.
+    #[test]
+    fn films_and_sound_are_what_they_must_be() {
+        gpk::use_local_overlays_only();
+        let dir = tempfile::tempdir().expect("folder");
+        let sub = |n: &str| {
+            let d = dir.path().join(n);
+            std::fs::create_dir_all(&d).expect("folder");
+            d
+        };
+        let (game, index, set) = (sub("game"), sub("index"), sub("set"));
+        let film: Vec<u8> = (0..200_000u32).map(|i| (i * 31 >> 3) as u8 | 1).collect();
+        let sound = vec![7u8; 9000];
+        let whole = [&film[..], &sound].concat();
+        std::fs::write(game.join("a.rpf"), &whole).expect("game");
+        let (n, m) = (film.len() as u32, sound.len() as u32);
+        let new_sound = one_chunk(&[&b"ADAT"[..], &[5; 500]].concat());
+        let replaced = gpk::REPLACED;
+        let exact = one_chunk(&film);
+        let rows = [
+            (n, n, gpk::CHUNKED, &exact[..]),
+            (m, 504, gpk::CHUNKED, &new_sound[..]),
+        ];
+        std::fs::write(index.join("a.rpf.gpk"), flagged(&rows, &[0, replaced])).expect("index");
+        let state = std::cell::Cell::new(0);
+        let run = |pack: Vec<u8>, films: Option<Vec<u8>>, allow: &str| {
+            state.set(state.get() + 1);
+            std::fs::write(set.join("a.rpf.gpk"), pack).expect("pack");
+            std::fs::write(set.join("a.rpf.gpk.done"), "{}").expect("marker");
+            let path = dir.path().join("films.bin");
+            let films = films.map(|f| {
+                std::fs::write(&path, f).expect("films");
+                film_file::Films::open(&path)
+            });
+            let o = Options {
+                packs: vec![set.clone()],
+                layers: None,
+                game: game.clone(),
+                index: index.clone(),
+                state: sub(&format!("state{}", state.get())),
+                sound: BTreeMap::new(),
+                unseen: None,
+                films: None,
+                only: vec![],
+                allow: allow.split(',').map(str::to_owned).collect(),
+                threads: 1,
+                seconds: 60,
+                deflate: None,
+            };
+            let films = films.unwrap_or_else(|| Ok(film_file::Films::default()))?;
+            let stop = Instant::now() + Duration::from_secs(60);
+            check(&o, &films, "a.rpf", whole.len() as u64, stop).map(|r| r.complete)
+        };
+        let set_of = |film: &[u8], sound: &[u8]| {
+            let film = one_chunk(film);
+            let rows = [
+                (n, film.len() as u32 - 4, gpk::CHUNKED, &film[..]),
+                (m, sound.len() as u32 - 4, gpk::CHUNKED, sound),
+            ];
+            flagged(&rows, &[replaced | gpk::LOSSY, replaced])
+        };
+        let page = crc32fast::hash(&film[..4096]);
+        let films = || Some(film_file(0, n.into(), page));
+        let cut = || set_of(&film[..64 << 10], &new_sound);
+        let all = "film,sound,film-file";
+        assert_eq!(run(cut(), films(), all), Ok(true));
+        assert_eq!(run(cut(), None, all), Ok(false), "no film file");
+        assert_eq!(run(cut(), films(), "film,sound"), Ok(false), "not allowed");
+        let short = film_file(0, u64::from(n) - 5000, page);
+        assert_eq!(run(cut(), Some(short), all), Ok(false), "another clip");
+        assert!(run(cut(), Some(film_file(0, n.into(), 1)), all).is_err());
+        let mut torn = films().expect("films");
+        torn[64 + 5 + 16 + 2] ^= 1;
+        assert!(run(cut(), Some(torn), all).is_err(), "a damaged picture");
+        let mut other = film[..64 << 10].to_vec();
+        other[5000] ^= 1;
+        assert_eq!(run(set_of(&other, &new_sound), films(), all), Ok(false));
+        let garbage = one_chunk(&[&b"ADAT"[..], &[6; 500]].concat());
+        assert_eq!(
+            run(set_of(&film[..64 << 10], &garbage), films(), all),
+            Ok(false),
+            "sound that nobody encoded"
+        );
+    }
+
     /// An archive of a head, a zlib stream and a tail; the whole pack passes, and one row taken out, one
     /// byte changed or the marker gone is found and named.
     #[test]
@@ -1201,6 +1412,7 @@ mod tests {
             state,
             sound: BTreeMap::new(),
             unseen: None,
+            films: None,
             only: vec![],
             allow: BTreeSet::new(),
             threads: 2,
@@ -1210,6 +1422,7 @@ mod tests {
         let run = |o: &Options| {
             let r = check(
                 o,
+                &film_file::Films::default(),
                 "a.rpf",
                 whole.len() as u64,
                 Instant::now() + Duration::from_secs(60),

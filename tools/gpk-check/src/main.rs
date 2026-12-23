@@ -1,4 +1,4 @@
-//! `gpk_check <pack.gpk> <overlay.gpk.more> <original> [<threads>] < commands`: asks the phone's pack
+//! `gpk_check <pack.gpk> <overlay.gpk.more> <original> [<threads> [<source.gpk>]] < commands`: asks the phone's pack
 //! reader for ranges and compares every answer with the original archive, byte for byte. The reader
 //! runs as it does on an offline phone (`use_local_overlays_only`): `<overlay>.gpk.add`, `.more` and
 //! `.extra` are taken from beside the second path, and no file is written.
@@ -15,6 +15,10 @@
 //! | `given <offset> <length> <decoded>` | the plain read answers, with whatever bytes; and unless `<decoded>` is 0, a zlib request gives that many |
 //! | `whole` | (alone) every row of the pack: rows that keep the original as `span` and `zlib`, the others as `given`; an ABSENT row fails |
 //! | `crc <offset> <length> <crc-32>` | the plain read gives bytes with this CRC-32: for a record that stands in for the original's bytes on purpose |
+//!
+//! With `<source.gpk>`, the finished pack this one was made from, `given` compares what comes: it must be what the
+//! source gives, or nothing but zeros where data was left out on purpose (a texture level that is never shown, the rest
+//! of a film after the original's first 64 KB). Without it any bytes of the right length pass.
 //!
 //! `GPK_CHECK_PART=1` checks a sample (a pack that lacks the rest of its archive) as strictly as a whole pack.
 //!
@@ -155,8 +159,47 @@ fn lacks(pack: &Pack<File>, first: u64, error: &Error) -> bool {
     }
 }
 
+/// Whether the answers for a row that does not hold the original's bytes are the ones they must be.
+fn like_source(
+    pack: &Pack<File>,
+    source: &Pack<File>,
+    file: &mut File,
+    at: u64,
+    have: &[u8],
+    stream: Option<&[u8]>,
+) -> Result<(), String> {
+    let e = pack.entry_at(at).ok_or("no row")?.1;
+    let empty = |b: &[u8]| b.iter().all(|&b| b == 0);
+    let right = match stream {
+        Some(got) if e.codec == gpk::DROPPED && e.dsz < 4096 => empty(got),
+        Some(got) => {
+            let mut want = vec![0; got.len()];
+            matches!(source.zlib_request(at, e.osz, &mut want), Ok(n) if n == got.len()) && want == got
+        }
+        // a film that was cut out, in one or more rows: a head, then nothing
+        None if e.flags & (gpk::LOSSY | gpk::REPLACED) == gpk::LOSSY | gpk::REPLACED => {
+            let head = e.dsz as usize;
+            let want = original(file, at, head)?;
+            have[..head] == want[..] && empty(&have[head..])
+        }
+        None => {
+            let mut want = vec![0; have.len()];
+            source
+                .read_plain(at, &mut want)
+                .map_err(|e| format!("the source pack: {e}"))?;
+            want == have
+        }
+    };
+    if right {
+        Ok(())
+    } else {
+        Err("neither the source pack's bytes nor left out".into())
+    }
+}
+
 fn run(
     pack: &Pack<File>,
+    like: Option<&Pack<File>>,
     file: &mut File,
     command: Command,
     counts: &Counts,
@@ -237,13 +280,19 @@ fn run(
             }
         }
         Command::Given(at, n, room) => {
-            pack.read_plain(at, &mut vec![0; n as usize])
+            let mut have = vec![0; n as usize];
+            pack.read_plain(at, &mut have)
                 .map_err(|e| format!("a plain read: {e}"))?;
+            let mut decoded = vec![0; room as usize];
             if room > 0 {
-                match pack.zlib_request(at, n, &mut vec![0; room as usize]) {
+                match pack.zlib_request(at, n, &mut decoded) {
                     Ok(got) if got == room as usize => {}
                     other => return Err(format!("a zlib request for {room} bytes: {other:?}")),
                 }
+            }
+            if let Some(source) = like {
+                let stream = (room > 0).then_some(&decoded[..]);
+                like_source(pack, source, file, at, &have, stream)?;
             }
             counts.given.fetch_add(1, Relaxed);
             counts.given_bytes.fetch_add(u64::from(n), Relaxed);
@@ -278,6 +327,7 @@ fn check() -> Result<String, String> {
             .ok_or("threads: 1 to 64")?,
         None => 1,
     };
+    let like = args.next();
     let lines = std::io::stdin()
         .lock()
         .lines()
@@ -297,6 +347,17 @@ fn check() -> Result<String, String> {
         ));
     }
     let pack = pack.keep_misses("check", more);
+    let like = match &like {
+        Some(p) => Some(
+            Pack::open(open(p)?)
+                .map_err(|e| format!("{}: {e}", p.display()))?
+                .answer_every_read(),
+        ),
+        None => None,
+    };
+    if like.as_ref().is_some_and(|l| l.original_size() != size) {
+        return Err("the source pack is of another original".into());
+    }
     let commands = if lines.len() == 1 && lines[0].trim() == "whole" {
         everything(&pack, std::env::var_os("GPK_CHECK_PART").is_some())?
     } else {
@@ -319,7 +380,7 @@ fn check() -> Result<String, String> {
                     if k >= commands.len() || failed.lock().unwrap().is_some() {
                         return;
                     }
-                    if let Err(why) = run(&pack, &mut file, commands[k], &counts) {
+                    if let Err(why) = run(&pack, like.as_ref(), &mut file, commands[k], &counts) {
                         failed
                             .lock()
                             .unwrap()
@@ -345,7 +406,12 @@ fn check() -> Result<String, String> {
     ]
     .map(|n| n.load(Relaxed));
     Ok(format!(
-        "ok commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded} crc={other} given={given} given_bytes={given_bytes}",
+        "ok{} commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded} crc={other} given={given} given_bytes={given_bytes}",
+        if like.is_some() {
+            " like-source"
+        } else {
+            ""
+        },
         commands.len()
     ))
 }
