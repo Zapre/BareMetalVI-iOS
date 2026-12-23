@@ -61,10 +61,10 @@ def mask(w):   # what the linker fills in
     if w&0x1f000000==0x11000000 or w&0x3b000000==0x39000000: return w&~0x3ffc00
     return w
 M32=(1<<32)-1
-def target(w,pc):
-    if w&0x7c000000==0x14000000 and not w>>31: d=w&0x3ffffff; return pc+4*(d-(1<<26) if d>>25 else d),bool(True)
-    if w&0xff000010==0x54000000 or w&0x7e000000==0x34000000: d=w>>5&0x7ffff; return pc+4*(d-(1<<19) if d>>18 else d),False
-    if w&0x7e000000==0x36000000: d=w>>5&0x3fff; return pc+4*(d-(1<<14) if d>>13 else d),False
+def target(w,pc):   # where a jump goes: (position, always), counted in instructions like pc
+    if w&0x7c000000==0x14000000 and not w>>31: d=w&0x3ffffff; return pc+(d-(1<<26) if d>>25 else d),True
+    if w&0xff000010==0x54000000 or w&0x7e000000==0x34000000: d=w>>5&0x7ffff; return pc+(d-(1<<19) if d>>18 else d),False
+    if w&0x7e000000==0x36000000: d=w>>5&0x3fff; return pc+(d-(1<<14) if d>>13 else d),False
     if w&0xfffffc1f in(0xd65f0000,0xd61f0000) or w&0xffe0001f==0xd4200000: return None,True
 def base_disc(d):
     if d&1: return 0
