@@ -817,3 +817,97 @@ fn buffers_that_come_and_go_elsewhere_cost_the_question_little() {
     buffers.set(64 * 39_999, Some((0x1000, 64)));
     assert!(!read.still_true(&w.memory, &buffers));
 }
+
+/// Two results differ either because one of the scans is wrong or because the title wrote in between,
+/// and it writes all the while.
+#[test]
+fn verify_blames_a_scan_only_for_what_both_find_in_the_same_bytes() {
+    // What the two scans find, look by look: the submit thread's from the first on.
+    let judged = |ahead: u32, own: &[u32], again: &[Option<u32>]| {
+        let (mut own, mut again) = (own.iter().copied().cycle(), again.iter().copied().cycle());
+        judge(&ahead, own.next().unwrap(), || own.next().unwrap(), || again.next().unwrap())
+    };
+    assert_eq!(judged(5, &[5], &[None]), Verdict::Same);
+    assert_eq!(judged(4, &[5], &[Some(5)]), Verdict::Written);
+    assert_eq!(judged(4, &[5], &[Some(4)]), Verdict::Differs);
+    assert_eq!(judged(4, &[5, 6, 6], &[Some(4)]), Verdict::Differs, "written once meanwhile");
+    assert_eq!(judged(4, &[5], &[Some(9), Some(5)]), Verdict::Written, "written, and written back");
+    assert_eq!(judged(4, &[5, 6], &[Some(4)]), Verdict::Restless, "never the same around the other");
+    assert_eq!(judged(4, &[5], &[None]), Verdict::Restless);
+}
+
+/// `verify` on a title that keeps the rule: nothing an executed list binds is written, but what lies
+/// right behind is, for the next lists, and both scans read that too.
+#[test]
+fn verify_takes_the_titles_next_writes_for_what_they_are() {
+    let w = World::new(0xc0de, false);
+    let page = w.pools[0].base as *mut u32;
+    w.memory.mapped(TITLE + 3 * PAGE, PAGE, &w.pools[0], 0);
+    // SAFETY: the pool's first page.
+    (0..PAGE / 4).for_each(|i| unsafe { page.add(i).write_volatile(0x3f80_0000) });
+    let entry = |at: u64| w.heaps[0].start + at * STEP;
+    // SAFETY: entries of the heap.
+    (0..64).for_each(|at| unsafe { (entry(at) as *mut [u32; 8]).write([0; 8]) });
+    let key = 0x3_2000_0000;
+    descriptor::record(entry(0), View::Shader(key, None));
+    // The shader reads the 256 bytes of constants bound, and a table of 8 entries.
+    let binding = Binding { views: vec![(0, RootView::Cbv)], table_entries: vec![(1, 8)], ..Binding::default() };
+    let lists = [draw(binding, vec![FastRootEntry::View((TITLE + 3 * PAGE) as u64), FastRootEntry::Table(0, 0)], Vec::new())];
+    let work = [Some(w.work(&lists[0]))];
+    let scan = || {
+        let mut memo = Memo::default();
+        (draws(&w.env(), &work, &mut memo, &GO_ON).unwrap(), names(&w.env(), &work, &mut memo, &GO_ON).unwrap())
+    };
+    let judged = |(d, n): (Draws, Names)| {
+        let host = &w.title.host;
+        assert!(d.still_true(&w.memory, &host.copy_buffers()) && n.still_true(&w.memory, &host.copy_buffers()));
+        let found = |(d, n): (Draws, Names)| w.finds(&lists, &[true], Some(&d), Some(n));
+        let (ahead, own) = (found((d, n)), w.own(&lists));
+        let draws = judge(&ahead.0, own.0, || w.own(&lists).0, || Some(found(scan()).0));
+        (draws, judge(&ahead.1, own.1, || w.own(&lists).1, || Some(found(scan()).1)))
+    };
+    assert_eq!(judged(scan()), (Verdict::Same, Verdict::Same));
+    let ahead = scan();
+    // The next list's constants go right behind, and its table.
+    // SAFETY: the pool's first page.
+    unsafe { page.add(64).write_volatile(7) };
+    descriptor::record(entry(8), View::Shader(key + 64, None));
+    assert_eq!(judged(ahead), (Verdict::Written, Verdict::Written));
+    // Also while another thread goes on writing there.
+    let over = AtomicBool::new(false);
+    let mut met = [0u32; 4];
+    std::thread::scope(|s| {
+        let (page, over) = (page as usize, &over);
+        s.spawn(move || {
+            for i in 0.. {
+                if over.load(Ordering::Relaxed) {
+                    return;
+                }
+                // SAFETY: as above.
+                unsafe { (page as *mut u32).add(64 + i % 900).write_volatile(i as u32 % 2000) };
+                (0..i % 7 * 300).for_each(|_| std::hint::spin_loop());
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        while met[1..].iter().sum::<u32>() < 100 && Instant::now() < end {
+            let ahead = scan();
+            (0..1000).for_each(|_| std::hint::spin_loop());
+            met[judged(ahead).0 as usize] += 1;
+        }
+        over.store(true, Ordering::Relaxed);
+    });
+    println!("while the title writes behind the constants: {met:?} (the same, written, restless, wrong)");
+    assert!(met[Verdict::Differs as usize] == 0 && met[1..].iter().sum::<u32>() == 100, "{met:?}");
+    // A scan that goes by other rules is found out: this one is of a list with nothing bound.
+    let none = [Some(w.work(&draw(Binding::default(), Vec::new(), Vec::new())))];
+    let wrong = || {
+        let mut memo = Memo::default();
+        (draws(&w.env(), &none, &mut memo, &GO_ON).unwrap(), names(&w.env(), &none, &mut memo, &GO_ON).unwrap())
+    };
+    let found = |(d, n): (Draws, Names)| w.finds(&lists, &[true], Some(&d), Some(n));
+    let (ahead, own) = (found(wrong()), w.own(&lists));
+    assert_eq!(judge(&ahead.0, own.0, || w.own(&lists).0, || Some(found(wrong()).0)), Verdict::Differs);
+    assert_eq!(judge(&ahead.1, own.1, || w.own(&lists).1, || Some(found(wrong()).1)), Verdict::Differs);
+    descriptor::forget(key);
+    descriptor::forget(key + 64);
+}

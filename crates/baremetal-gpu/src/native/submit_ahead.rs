@@ -31,7 +31,9 @@
 //!
 //! What nothing tells: a store into a constant or a record of a list that is already executed. The
 //! rule above forbids it, and the submit thread's own scan reads those bytes at a time of its own
-//! after the execute, too. `verify` makes both scans and counts the submissions that differ.
+//! after the execute, too. `verify` makes both scans and says which submissions differ. Both read
+//! more than the shaders do (4,096 bytes from each root constant buffer, 16 entries of each table),
+//! and what lies behind the title may write for its next lists: [`judge`] tells that apart.
 
 use super::descriptors::{decode, Decoded, Res};
 use super::host::{named, DescriptorBackend};
@@ -1023,6 +1025,8 @@ impl Ahead {
 pub(super) struct Ready {
     pub(super) draws: Option<Draws>,
     pub(super) names: Option<Names>,
+    /// `verify`: what the scans were made of, to make them again.
+    ahead: Option<Arc<Ahead>>,
 }
 
 /// How far down the line the helper looks. A result made long before its turn is more often refused.
@@ -1065,6 +1069,8 @@ struct Counts {
     submissions: AtomicU64,
     draws: [AtomicU64; 4],
     names: [AtomicU64; 4],
+    /// `verify`: by [`Verdict`], for the draws and for the names.
+    verified: [[AtomicU64; 4]; 2],
 }
 
 /// Places in [`Counts`]: used; not begun; the helper gave up or was late; refused.
@@ -1111,8 +1117,17 @@ impl Line {
         if n == 256 || n.is_multiple_of(4096) {
             let of = |c: &[AtomicU64; 4]| c.each_ref().map(|c| c.load(Ordering::Relaxed));
             tracing::info!(submissions = n, draws = ?of(&self.counts.draws), names = ?of(&self.counts.names), "submissions looked at ahead: used, not begun, given up or late, refused");
+            if mode() == Mode::Verify {
+                let [draws, names] = self.counts.verified.each_ref().map(of);
+                tracing::info!(submissions = n, ?draws, ?names, "BAREMETAL_SUBMIT_AHEAD=verify, by what the scans found: the same, the same once made again (written since), never still enough to tell, something else");
+            }
         }
-        Ready { draws, names }
+        Ready { draws, names, ahead: (mode() == Mode::Verify).then_some(ahead) }
+    }
+
+    /// `verify`: what became of one result, the names' or the draws'. How often that was so far.
+    fn verified(&self, names: bool, verdict: Verdict) -> u64 {
+        self.counts.verified[usize::from(names)][verdict as usize].fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn count<T>(&self, counts: &[AtomicU64; 4], got: Got<T>) -> Option<T> {
@@ -1212,7 +1227,7 @@ pub(super) fn open(env: impl FnOnce() -> Env) {
 
 thread_local! {
     /// The submit thread's, from [`begin`] until the two scans took theirs.
-    static READY: std::cell::RefCell<Ready> = const { std::cell::RefCell::new(Ready { draws: None, names: None }) };
+    static READY: std::cell::RefCell<Ready> = const { std::cell::RefCell::new(Ready { draws: None, names: None, ahead: None }) };
 }
 
 /// The submit thread's turn at a submission.
@@ -1245,12 +1260,64 @@ pub(super) fn take_names<B: PresentBackend + DescriptorBackend>(t: &Title<B>, li
     line()?.checked(true, Some(made), |n| n.covered.len() == lists && n.still_true(&t.host.memory(), &t.host.copy_buffers()))
 }
 
-/// `verify`: the submit thread's own scan found something else than the helper.
-pub(super) fn differs(what: &'static str, own: usize, ahead: usize) {
-    static TOLD: AtomicU64 = AtomicU64::new(0);
-    let n = TOLD.fetch_add(1, Ordering::Relaxed);
-    if n < 16 || n.is_multiple_of(1024) {
-        tracing::warn!(what, own, ahead, times = n + 1, "BAREMETAL_SUBMIT_AHEAD=verify: the scan made ahead differs");
+/// `verify`: the helper's scan of the submission the submit thread is at, made again by this thread now.
+pub(super) fn draws_again() -> Option<Draws> {
+    let ahead = READY.with_borrow(|r| r.ahead.clone())?;
+    draws(&line()?.env, &ahead.lists, &mut Memo::default(), &|| false)
+}
+
+/// [`draws_again`], for the names.
+pub(super) fn names_again() -> Option<Names> {
+    let ahead = READY.with_borrow(|r| r.ahead.clone())?;
+    names(&line()?.env, &ahead.lists, &mut Memo::default(), &|| false)
+}
+
+/// What `verify` makes of a result against the submit thread's own scan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Verdict {
+    Same,
+    /// The same once the helper's scan is made again: something it read was written after its look.
+    /// As a rule that is what the title gives its next lists, behind the constants and tables of this
+    /// one. A title that writes into those of an executed list looks the same from here.
+    Written,
+    /// Something was written in each try, or the helper's scan cannot be made here.
+    Restless,
+    /// The two scans find something else in the same bytes: one of them is wrong.
+    Differs,
+}
+
+/// Compares `ahead` with the submit thread's `own` result. When they differ the helper's scan is made
+/// `again` here, between two of the submit thread's `by_itself`: other threads of the title write all
+/// the while, so only a difference that is there twice, and with the submit thread's result the same
+/// around it, is one of the scans and not of the bytes.
+pub(super) fn judge<T: PartialEq>(ahead: &T, mut own: T, mut by_itself: impl FnMut() -> T, mut again: impl FnMut() -> Option<T>) -> Verdict {
+    if *ahead == own {
+        return Verdict::Same;
+    }
+    let mut before = None;
+    for _ in 0..4 {
+        let Some(made) = again() else { return Verdict::Restless };
+        if made == own {
+            return Verdict::Written;
+        }
+        if before.as_ref() == Some(&made) {
+            return Verdict::Differs;
+        }
+        let next = by_itself();
+        before = (next == own).then_some(made);
+        own = next;
+    }
+    Verdict::Restless
+}
+
+/// `verify`: counts what [`judge`] made of the names or the draws of a submission, `own` and `ahead` of
+/// them found. Only scans that find something else in the same bytes are worth a warning.
+pub(super) fn verified(names: bool, verdict: Verdict, own: usize, ahead: usize) {
+    let Some(line) = line() else { return };
+    let times = line.verified(names, verdict);
+    if verdict == Verdict::Differs && (times <= 16 || times.is_multiple_of(1024)) {
+        let what = if names { "names" } else { "draws" };
+        tracing::warn!(what, own, ahead, times, "BAREMETAL_SUBMIT_AHEAD=verify: the scan made ahead differs");
     }
 }
 
