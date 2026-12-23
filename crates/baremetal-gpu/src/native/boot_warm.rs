@@ -152,9 +152,17 @@ fn line(phase: u8, done: usize, total: usize, refused: usize, elapsed: Duration)
     Some(text)
 }
 
-/// Runs `job` for each of `count` on `workers` threads until `ended` says to stop. Returns how many ran.
+/// What `work` returns, or `None` where it panicked: one shader the translator cannot take must not end the launch
+/// thread, at this start and, as the lists stay, at every later one.
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
-fn run_all(count: usize, workers: usize, ended: impl Fn() -> bool + Sync, job: impl Fn(usize) + Sync) -> usize {
+fn unless_it_panics<T>(work: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok()
+}
+
+/// Runs `job` for each of `count` on `workers` threads until `ended` says to stop, and `panicked` for each it
+/// panicked at. Returns how many ran.
+#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+fn run_all(count: usize, workers: usize, ended: impl Fn() -> bool + Sync, job: impl Fn(usize) + Sync, panicked: impl Fn(usize) + Sync) -> usize {
     let (next, ran) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         for _ in 0..workers.clamp(1, count.max(1)) {
@@ -164,13 +172,21 @@ fn run_all(count: usize, workers: usize, ended: impl Fn() -> bool + Sync, job: i
                     if i >= count {
                         break;
                     }
-                    job(i);
+                    if unless_it_panics(|| job(i)).is_none() {
+                        panicked(i);
+                    }
                     ran.fetch_add(1, Relaxed);
                 }
             });
         }
     });
     ran.into_inner()
+}
+
+/// The short hash a kept container's file is named by.
+#[cfg(target_vendor = "apple")]
+fn named(file: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    file.file_name().unwrap_or_default().to_string_lossy()
 }
 
 /// Links the pairs earlier runs linked, as `baremetal`'s warm-up does on a Mac.
@@ -202,6 +218,11 @@ fn make_links(workers: usize, gate: &Gate) {
         counts[k].fetch_add(1, Relaxed);
         DONE.fetch_add(1, Relaxed);
         baremetal_core::progress::tick();
+    }, |i| {
+        let (mesh, pixel) = &pairs[i];
+        tracing::error!(mesh = %named(mesh), pixel = %pixel.as_deref().map_or_else(|| "none".into(), named), "linking this pair panicked; the title starts without it");
+        counts[2].fetch_add(1, Relaxed);
+        DONE.fetch_add(1, Relaxed);
     });
     let _ = baremetal_platform::mem::heap_relief();
     let [cached, linked, refused, damaged] = counts.map(|c| c.into_inner());
@@ -259,7 +280,10 @@ pub fn before_title() {
         for _ in 0..workers {
             s.spawn(|| {
                 while let Some(file) = files.get(next.fetch_add(1, Relaxed)) {
-                    let k = translate_one(file, &gate, &compute);
+                    let k = unless_it_panics(|| translate_one(file, &gate, &compute)).unwrap_or_else(|| {
+                        tracing::error!(shader = %named(file), "translating this shader panicked; the title starts without it");
+                        2
+                    });
                     counts[k].fetch_add(1, Relaxed);
                     if matches!(k, 2..=4) {
                         REFUSED.fetch_add(1, Relaxed);
@@ -412,12 +436,32 @@ mod tests {
         let one = |i: usize| {
             ran[i].fetch_add(1, Relaxed);
         };
-        assert_eq!(run_all(100, 4, || false, one), 100);
+        let none = |_: usize| panic!("no job panicked");
+        assert_eq!(run_all(100, 4, || false, one, none), 100);
         assert!(ran.iter().all(|n| n.load(Relaxed) == 1));
         let ended = || ran.iter().map(|n| n.load(Relaxed)).sum::<usize>() >= 110;
-        let more = run_all(100, 4, ended, one);
+        let more = run_all(100, 4, ended, one, none);
         assert!((10..=14).contains(&more), "{more}");
-        assert_eq!(run_all(0, 4, || false, one), 0);
+        assert_eq!(run_all(0, 4, || false, one, none), 0);
+    }
+
+    /// A shader that makes the translator panic is told and left out; the others are made and the title starts.
+    #[test]
+    fn a_job_that_panics_does_not_end_the_launch() {
+        let gate = Gate::new(NEED);
+        let (made, bad) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        let job = |i: usize| {
+            let _room = gate.take(NEED, false);
+            assert!(i % 20 != 7, "made up for the test");
+            made.fetch_add(1, Relaxed);
+        };
+        assert_eq!(run_all(40, 4, || false, job, |i| bad.lock().unwrap().push(i)), 40);
+        let mut bad = bad.into_inner().unwrap();
+        bad.sort_unstable();
+        assert_eq!((made.into_inner(), bad), (38, vec![7, 27]));
+        // What it held of the memory is given back.
+        assert_eq!(*gate.used.lock().unwrap(), (0, 0));
+        assert_eq!((unless_it_panics(|| 5), unless_it_panics(|| panic!("made up for the test"))), (Some(5), None));
     }
 
     #[test]

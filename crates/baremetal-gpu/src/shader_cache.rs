@@ -224,20 +224,76 @@ fn boot_lists(parent: &std::path::Path) -> PathBuf {
     place
 }
 
-/// Moves each of [`BOOT_LISTS`] that is in `from` and not in `to`. Returns `to`, or `from` when nothing can be kept
-/// there. What cannot be moved stays, and is noted anew.
+/// Moves what is in `from` of [`BOOT_LISTS`] and not in `to`: an older build may have made some there since the last
+/// move. Returns `to`, or `from` when nothing can be kept there or the list of first binds, which the rest hangs on,
+/// is only there. What else cannot be moved stays, and is noted anew.
 fn move_lists(from: &std::path::Path, to: &std::path::Path) -> PathBuf {
     if let Err(e) = std::fs::create_dir_all(to) {
         tracing::warn!("{}: {e}: the lists of what is prepared before the title stay in {}", to.display(), from.display());
         return from.to_path_buf();
     }
-    for name in BOOT_LISTS {
+    if let Err(e) = join_first_binds(&from.join(FIRST_BINDS_FILE), &to.join(FIRST_BINDS_FILE)) {
+        tracing::warn!("{FIRST_BINDS_FILE} was not moved to {}: {e}: the lists stay in {}", to.display(), from.display());
+        return from.to_path_buf();
+    }
+    for name in &BOOT_LISTS[1..] {
         let (old, new) = (from.join(name), to.join(name));
-        if old.exists() && !new.exists() && let Err(e) = std::fs::rename(&old, &new) {
-            tracing::warn!("{} was not moved to {}: {e}", old.display(), new.display());
+        if !old.exists() {
+            continue;
+        }
+        let moved = if new.exists() { move_missing(&old, &new) } else { std::fs::rename(&old, &new) };
+        if let Err(e) = moved {
+            tracing::warn!("{} was not all moved to {}: {e}", old.display(), new.display());
         }
     }
     to.to_path_buf()
+}
+
+/// The lines of the list of first binds in `file` that name a container; none where there is no file.
+fn first_bind_lines(file: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let named = |l: &&str| l.len() == 16 && l.bytes().all(|b| b.is_ascii_hexdigit());
+    text.lines().map(str::trim).filter(named).map(str::to_owned).collect()
+}
+
+/// Makes the list of first binds `new` hold what `old` holds too, after its own, and removes `old`. An error only
+/// where `new` holds nothing then and `old` does.
+fn join_first_binds(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+    let (more, mut lines) = (first_bind_lines(old), first_bind_lines(new));
+    if more.is_empty() {
+        return Ok(());
+    }
+    if lines.is_empty() {
+        if new.exists() {
+            std::fs::remove_file(new)?;
+        }
+        return std::fs::rename(old, new);
+    }
+    let known: std::collections::HashSet<String> = lines.iter().cloned().collect();
+    lines.extend(more.into_iter().filter(|l| !known.contains(l)));
+    let joined = new.with_extension("joined.tmp");
+    let done = std::fs::write(&joined, lines.join("\n") + "\n").and_then(|()| std::fs::rename(&joined, new)).and_then(|()| std::fs::remove_file(old));
+    if let Err(e) = done {
+        tracing::warn!("{} was not joined to {}: {e}", old.display(), new.display());
+        let _ = std::fs::remove_file(&joined);
+    }
+    Ok(())
+}
+
+/// Moves the files of folder `old` that folder `new` has none of the name of, removes those it has with as many
+/// bytes, and `old` once it is empty.
+fn move_missing(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+    for file in std::fs::read_dir(old)?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
+        let (from, to) = (file.path(), new.join(file.file_name()));
+        match std::fs::metadata(&to) {
+            Err(_) => std::fs::rename(&from, &to)?,
+            Ok(there) if file.metadata().is_ok_and(|m| m.len() == there.len()) => std::fs::remove_file(&from)?,
+            Ok(_) => {}
+        }
+    }
+    // Not empty: what is left differs from what is there.
+    let _ = std::fs::remove_dir(old);
+    Ok(())
 }
 
 /// Where the native host keeps its list of first binds, if the cache is on.
@@ -628,8 +684,8 @@ mod tests {
     use baremetal_shader::emit::{StaticSampler, UserData};
     use baremetal_shader::{HwStage, RootType};
 
-    /// The lists move to where the system does not delete them, and back when the switch says so; none that is there
-    /// already is replaced.
+    /// The lists move to where the system does not delete them, and back when the switch says so. What an older build
+    /// made at the old place since then is joined to them.
     #[test]
     fn the_boot_lists_move_and_come_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -637,21 +693,31 @@ mod tests {
         std::fs::create_dir_all(cache.join("containers")).unwrap();
         std::fs::create_dir_all(cache.join("metal")).unwrap();
         std::fs::write(cache.join("containers/a"), "a").unwrap();
-        std::fs::write(cache.join(FIRST_BINDS_FILE), "old").unwrap();
+        let (one, two, three) = ("00000000000000a1", "00000000000000a2", "00000000000000a3");
+        std::fs::write(cache.join(FIRST_BINDS_FILE), format!("{one}\n{two}\n")).unwrap();
         assert_eq!(move_lists(&cache, &kept), kept);
         assert_eq!(std::fs::read(kept.join("containers/a")).unwrap(), b"a");
         assert!(!cache.join("containers").exists() && cache.join("metal").exists());
-        // A list made at the old place since then does not replace the kept one.
-        std::fs::write(cache.join(FIRST_BINDS_FILE), "new").unwrap();
-        move_lists(&cache, &kept);
-        assert_eq!(std::fs::read(kept.join(FIRST_BINDS_FILE)).unwrap(), b"old");
-        // And back.
-        std::fs::remove_file(cache.join(FIRST_BINDS_FILE)).unwrap();
+        // An older build ran since then: what it made is joined to what is kept, which goes first.
+        std::fs::create_dir_all(cache.join("containers")).unwrap();
+        std::fs::write(cache.join("containers/a"), "b").unwrap();
+        std::fs::write(cache.join("containers/c"), "c").unwrap();
+        std::fs::write(cache.join(FIRST_BINDS_FILE), format!("{three}\n{one}\n")).unwrap();
+        assert_eq!(move_lists(&cache, &kept), kept);
+        assert_eq!(first_bind_lines(&kept.join(FIRST_BINDS_FILE)), [one, two, three]);
+        assert_eq!((std::fs::read(kept.join("containers/a")).unwrap(), std::fs::read(kept.join("containers/c")).unwrap()), (b"a".to_vec(), b"c".to_vec()));
+        assert!(!cache.join("containers").exists() && !cache.join(FIRST_BINDS_FILE).exists(), "nothing is left behind");
+        // And back, over a list that names nothing.
+        std::fs::write(cache.join(FIRST_BINDS_FILE), "\n").unwrap();
         assert_eq!(move_lists(&kept, &cache), cache);
-        assert_eq!(std::fs::read(cache.join(FIRST_BINDS_FILE)).unwrap(), b"old");
+        assert_eq!(first_bind_lines(&cache.join(FIRST_BINDS_FILE)), [one, two, three]);
         assert!(cache.join("containers/a").exists() && !kept.join("containers").exists());
         // No folder can be made there: they stay where they are.
         assert_eq!(move_lists(&cache, &cache.join(FIRST_BINDS_FILE).join("x")), cache);
+        // The list of first binds cannot be moved there: the run goes on with the old folder, and nothing is torn apart.
+        std::fs::create_dir_all(kept.join(FIRST_BINDS_FILE).join("in the way")).unwrap();
+        assert_eq!(move_lists(&cache, &kept), cache);
+        assert!(cache.join("containers/a").exists() && cache.join(FIRST_BINDS_FILE).exists());
     }
 
     /// The PC names a map entry ([`map_entry`]) as the cache names the same entry itself, and the
