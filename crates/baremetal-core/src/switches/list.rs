@@ -31,6 +31,8 @@ super::switches! {
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     MAP_FAST: Bool = "off", Host, Experimental, OnlyOne,
         "1: a page mapped over another costs one kernel call instead of five, and own memory is not asked about";
+    OBJECTS_WAITING: Int = "off", Host, Diagnostic, Value,
+        "Offline: lists objects the title asked for this many seconds ago (20) and has not got, with where their bytes are";
     OFFLINE_OBJECTS: Enum = "on if offline", Host, Experimental, Value,
         "Without a source for missing pack data: objects whose bytes are not here are not loaded; log = only list them; off";
     PIPELINE_WARM: Enum = "off", Host, Experimental, Value,
@@ -68,7 +70,7 @@ super::switches! {
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     THREAD_CLASSES: List = "on on iOS, else off", Host, Experimental, Value,
-        "Thread QoS by role; words: io (no I/O throttle or pack cache), path (first what a frame waits for, 2027-01-06); 0 off";
+        "Thread QoS; words: io (no I/O throttle, pack cache), path (frame's waits first, 2027-01-06), load (reads by need); 0 off";
     THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
         "Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
@@ -81,6 +83,8 @@ super::switches! {
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,
         "Longest step of the title's world in a frame in ms, 67 to 100 (its own is 66.7: slow motion below 15 fps); 0 = its own";
+    WORLD_STEP_WAITS: Int = "0", Host, Experimental, Value,
+        "With more reads waiting than this (100) WORLD_STEP_MS is the title's own, until none has waited for 1 s; 0 off";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 
@@ -113,6 +117,10 @@ super::switches! {
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
+    BOOT_LINKS: Bool = "on", App, KillSwitch, UnlessZero,
+        "Links the shader pairs earlier runs linked before the title starts, for 60 s at most (with PREWARM_FIRST); 0 skips it";
+    BOOT_LISTS: Enum = "documents on iOS", App, Experimental, Value,
+        "Where the lists of what PREWARM_FIRST prepares are kept: Documents, which iOS does not empty; cache: the cache folder";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
     PREWARM_YIELD: Bool = "off", Gpu, Experimental, Number,
@@ -630,6 +638,8 @@ super::switches! {
         "1: writes, mappings and placements the host hears of say which textures are read again, before work names them";
     TEXTURE_PATIENCE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: the budget shrinks shown textures after 5 s unnamed; its last resort waits 15 of 20 s past the ceiling and is undone";
+    TEXTURE_REFUSED_WAIT: Int = "512", Gpu, Experimental, Value,
+        "Submissions a texture that lost pages waits at most between reads that are refused (with TEXTURE_MARKS); 0: none";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_SUBRESOURCE_SYNC: Bool = "off", Gpu, Experimental, OnlyOne,

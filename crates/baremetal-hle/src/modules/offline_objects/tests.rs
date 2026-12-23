@@ -23,6 +23,7 @@ const CUTS: u64 = FREE + 0x9_2000;
 /// The title's methods, by their place in its table.
 const OWN: u64 = FREE + 0xA_0000;
 const OURS: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
+const LOADED: u16 = 5;
 
 struct Title {
     memory: *mut u8,
@@ -512,4 +513,35 @@ fn an_unexpected_read_counts_once_for_each_object() {
     l.expect(&[at(0), at(1)], 1);
     (0..6).for_each(|_| l.read(1, 0, 0x800));
     assert_eq!(l.counts().odd, 1);
+}
+
+/// An object that was asked for and does not come is told once, with where its bytes are, and again when it is there.
+#[test]
+fn an_object_that_does_not_come_is_listed_with_its_place() {
+    use std::time::Duration;
+    let (t, l) = title(true, true);
+    let secs = Duration::from_secs;
+    let kind = |n: u32| unsafe { ((t.entry(n) + 0x16) as *mut u8).write(3) };
+    (0..4).for_each(|n| t.set(n, [LOADED, READY, 4, HELD][n as usize]));
+    (0..4).for_each(kind);
+    let mut waits = Waits::default();
+    let first = l.look(&t, &mut waits, secs(0), secs(20)).unwrap();
+    assert_eq!((first.entries, first.late, first.new.len()), (4, 0, 0));
+    assert_eq!((first.states[3], first.states[4], first.states[5], first.states[6]), (1, 1, 1, 1));
+    // The third comes in time; the second does not.
+    t.set(2, LOADED);
+    let look = l.look(&t, &mut waits, secs(20), secs(20)).unwrap();
+    assert_eq!(look.new, [Late { id: FIRST + SHARDS, kind: 3, state: READY, place: Some((BYTES, 0x500)) }]);
+    assert!(look.came.is_empty());
+    let again = l.look(&t, &mut waits, secs(25), secs(20)).unwrap();
+    assert_eq!((again.late, again.new.len()), (1, 0), "told once");
+    t.set(1, LOADED);
+    let there = l.look(&t, &mut waits, secs(31), secs(20)).unwrap();
+    assert_eq!((there.late, there.came), (0, vec![(FIRST + SHARDS, secs(31))]));
+    // Asked for anew: the wait starts again.
+    t.set(1, READY);
+    assert_eq!(l.look(&t, &mut waits, secs(40), secs(20)).unwrap().late, 0);
+    // Never while the title walks its entries.
+    t.put32(t.base() + MGR + 0x10, 1);
+    assert_eq!(l.look(&t, &mut waits, secs(99), secs(20)), None);
 }
