@@ -37,6 +37,22 @@ pub fn caches() -> Option<PathBuf> {
     container().map(|c| c.join("Library").join("Caches"))
 }
 
+/// The folders Metal leaves a `gpuarchiver-` folder in for every pipeline archive it writes, and never deletes:
+/// `com.apple.gpuarchiver` in the user's cache folder, there under the bundle id if the app has one. In a sandboxed
+/// app (`app_caches` given) it is in the app's own cache folder, without the id: 9,087 files, 2 GB, lay in
+/// `Library/Caches/com.apple.gpuarchiver` of an iPhone (iOS 27.0) while only the folder with the id was cleaned.
+/// Outside a sandbox the folder without the id is not named, since other programs write there too.
+pub fn metal_scratch_dirs(user_cache: Option<PathBuf>, bundle: Option<&str>, app_caches: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for dir in [user_cache.map(|d| bundle.map_or(d.clone(), |id| d.join(id))), app_caches].into_iter().flatten() {
+        let dir = dir.join("com.apple.gpuarchiver");
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 /// The folder the running executable is in. In an iOS app that is the bundle, where the lifted
 /// dylibs are shipped (signed with the app, read-only).
 pub fn executable_dir() -> Option<PathBuf> {
@@ -205,6 +221,20 @@ mod tests {
             std::env::remove_var(OLD);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metals_folders_are_looked_for_with_the_id_and_in_the_apps_own_caches() {
+        let dirs = |user: Option<&str>, id, app: Option<&str>| metal_scratch_dirs(user.map(PathBuf::from), id, app.map(PathBuf::from));
+        let at = |p: &str| PathBuf::from(p).join("com.apple.gpuarchiver");
+        // a Mac: only the program's own folder, never the one all programs without an id share
+        assert_eq!(dirs(Some("/c"), Some("the.app"), None), [at("/c/the.app")]);
+        assert_eq!(dirs(Some("/c"), None, None), [at("/c")]);
+        // an iPhone: Metal leaves the id out, whatever the system's cache folder is there
+        assert_eq!(dirs(Some("/c"), Some("the.app"), Some("/home/Library/Caches")), [at("/c/the.app"), at("/home/Library/Caches")]);
+        assert_eq!(dirs(None, Some("the.app"), Some("/home/Library/Caches")), [at("/home/Library/Caches")]);
+        // the same folder is not cleaned twice
+        assert_eq!(dirs(Some("/home/Library/Caches"), None, Some("/home/Library/Caches")), [at("/home/Library/Caches")]);
     }
 
     #[test]
