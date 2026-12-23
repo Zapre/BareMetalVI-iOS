@@ -225,6 +225,13 @@ pub(super) struct Filled {
     held: usize,
 }
 
+impl Filled {
+    /// Bytes of its levels that were mapped.
+    pub(super) fn held(self) -> usize {
+        self.held
+    }
+}
+
 /// Whether a read that found `now` must not be uploaded into `t`: its picture was filled from more
 /// of its memory, so what is missing was unmapped since, and would come out as zeros.
 pub(super) fn lost<B: ResourceBackend>(t: &Tracked<B>, now: Filled) -> bool {
@@ -409,10 +416,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
-    /// Texture `key` gets its missing levels when their pages are mapped.
+    /// Texture `key` gets its missing levels when their pages are mapped, and at the next sync those
+    /// mapped since its copy was asked for: the round over the trimmed textures that this mapping
+    /// brought went by without it.
     fn trim_if_coarser(&mut self, key: usize) {
-        if self.textures.get(&key).is_some_and(|t| t.dropped > t.info.dropped_levels()) {
-            self.trimmed.insert(key);
+        if self.textures.get(&key).is_some_and(|t| t.dropped > t.info.dropped_levels()) && self.trimmed.insert(key) {
+            self.marks.finer.push(key);
         }
     }
 
@@ -458,14 +467,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// The memory of texture `key` holds other bytes than its copy (`marks.rs`): the copy is made
-    /// again with the levels mapped now, as few of them as the budget left it.
-    pub(super) fn wish_changed(&mut self, key: usize) {
-        let Some(t) = self.textures.get(&key) else { return };
-        let floor = if self.shrunk.contains(&key) { t.dropped } else { t.info.dropped_levels() };
+    /// again with the levels mapped now, as few of them as the budget left it, and no more than it
+    /// has while its finest wait to be named (`tops`). `false` when not even its coarsest levels
+    /// are all there.
+    pub(super) fn wish_changed(&mut self, key: usize) -> bool {
+        let Some(t) = self.textures.get(&key) else { return true };
+        let waits = self.trimmed.contains(&key)
+            && tops::waits(tops::on(), t.last_named_epoch, self.heap_read_lately(key), self.is_named(key));
+        let floor = if waits || self.shrunk.contains(&key) { t.dropped } else { t.info.dropped_levels() };
         let levels = if self.full.contains(&key) { Some(0) } else { finest_mapped(&t.info, &self.host.memory(), floor) };
-        if let Some(levels) = levels {
-            self.wish(key, Why::Changed, levels);
-        }
+        levels.is_some_and(|levels| self.wish(key, Why::Changed, levels))
     }
 
     /// The textures that lack mapped levels a wish was refused for, whose wait has ended.
@@ -478,6 +489,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// [`Title::upgrade_trimmed_textures`] for a filled copy: the finer levels mapped since, once
     /// they are filled.
     pub(super) fn wish_finer(&mut self, key: usize, pools: &PoolTable) {
+        if self.incoming.is_wished(key) {
+            // That one may come to nothing, and the round that brought this one is over then.
+            self.marks.finer.push(key);
+            return;
+        }
         if !self.may_wish(key) {
             return;
         }
@@ -527,6 +543,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.drop_wish(r.key);
                 if found == Found::Blank {
                     self.zeros_found(r.key);
+                } else if self.any_memory(r.key) {
+                    // What there is of it: into the copy it has.
+                    self.read_in_place(r.key);
                 }
                 return None;
             }
@@ -560,6 +579,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.drop_wish(r.key);
             if why == Why::Changed {
                 self.read_in_place(r.key);
+            } else if why != Why::Shrunk {
+                self.ask_later(r.key);
             }
             return None;
         };
@@ -593,6 +614,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             Why::Changed => {
                 self.marks.shown(key, self.sync_serial);
+                if self.marks.take_found(key)
+                    && let Some(t) = self.textures.get_mut(&key)
+                {
+                    // Probed for a while, as after an upload in place: nobody hears of the next.
+                    t.hot_until = self.sync_serial.wrapping_add(u64::from(HOT)).max(1);
+                    self.hot_keys.push(key);
+                }
                 if !self.shrunk.contains(&key) {
                     self.trimmed.remove(&key);
                     self.trim_if_coarser(key);

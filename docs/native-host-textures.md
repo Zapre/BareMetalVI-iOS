@@ -583,6 +583,14 @@ budget shrinks or restores and for one that gets finer levels, and keeps a pictu
 title has unmapped. Use both together, without `BAREMETAL_TEXTURE_WRITE_WATCH` and
 `BAREMETAL_PLACED_AGAIN`.
 
+What keeps that cheap: a small texture no entry shows is read again only when work names it; one of
+more than 64 KiB that changed three times in a row is read again once in 8 submissions; at most 64 MiB
+of new textures are made beside old ones in 32 submissions, more changes go into the old ones. A
+texture whose new contents the scanner found is probed at every submission for a while, as after an
+upload in place. A texture of which only part of the memory is mapped is still brought up to date.
+`FILL_FIRST` without `MARKS` keeps the last picture of a block whose next texture has fewer levels
+mapped, until the rest are: use both.
+
 Still left to the scanner: stores by title code and buffer writes by shaders into a texture that is
 neither small nor placed lately. Entries cleared for a covered copy are not touched by either switch.
 

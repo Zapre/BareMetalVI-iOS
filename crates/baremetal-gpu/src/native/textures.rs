@@ -4087,6 +4087,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let Title {
             host,
             textures,
+            marks,
             barrier_mapped,
             sync_serial,
             hot_keys,
@@ -4125,6 +4126,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let entry = (t.info.memory as usize, t.sync_size(), t.info.render_target(), t.serial);
             if fill_first && r.unreadable && t.last != Some(r.hash) && incoming::lost(t, r.filled) {
                 incoming::keep_picture(t, r.probe);
+                marks.refused(key);
                 read.push((key, entry, r.hash, true, t.info.size));
                 continue;
             }
@@ -4416,6 +4418,7 @@ impl Title<baremetal_metal::metal::Metal> {
         let Title {
             host,
             textures,
+            marks,
             barrier_mapped,
             sync_serial,
             hot_keys,
@@ -4453,6 +4456,7 @@ impl Title<baremetal_metal::metal::Metal> {
             let entry = (t.info.memory as usize, t.sync_size(), t.info.render_target(), t.serial);
             if fill_first && r.unreadable && t.last != Some(r.hash) && incoming::lost(t, r.filled) {
                 incoming::keep_picture(t, r.probe);
+                marks.refused(key);
                 read.push((key, entry, r.hash, true, t.info.size));
                 continue;
             }
