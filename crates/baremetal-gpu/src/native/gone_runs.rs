@@ -213,6 +213,11 @@ impl<Buf> GoneRuns<Buf> {
         }
     }
 
+    /// Whether gone runs' buffers are held for the steps at all.
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
     pub fn is_empty(&self) -> bool {
         self.gone.is_empty() && self.waiting.is_empty() && self.nulled.is_empty()
     }

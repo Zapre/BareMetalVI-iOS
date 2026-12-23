@@ -7,6 +7,8 @@ use baremetal_backend::guest_descriptor::GuestEntry;
 
 #[path = "policy_slot_tests.rs"]
 mod policy_slot_tests;
+#[path = "mirror_keep_tests.rs"]
+mod mirror_keep_tests;
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
@@ -23,7 +25,9 @@ pub(in crate::native) struct Recording {
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
     capture_details: Cell<bool>,
     wraps: RefCell<Vec<(usize, usize)>>,
-    spans: RefCell<Vec<Vec<(usize, usize, usize)>>>,
+    spans: RefCell<Vec<SpanPieces>>,
+    /// Each span's pieces by its address, which no two share and nothing reads.
+    span_pieces: RefCell<std::collections::BTreeMap<usize, SpanPieces>>,
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
     /// all work has finished.
     pub(in crate::native) work: Cell<Option<(u64, u64)>>,
@@ -43,8 +47,8 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) steps: RefCell<Vec<Step>>,
     /// Texels uploaded, by host texture, level and slice.
     pub(in crate::native) texels: RefCell<HashMap<(usize, usize, usize), Vec<u8>>>,
-    /// The buffer (its address) each entry names, by heap and index (`entries_naming`).
-    named: RefCell<HashMap<(usize, usize), usize>>,
+    /// The buffer each entry names, by heap and index (`entries_naming`).
+    named: RefCell<HashMap<(usize, usize), Named>>,
     /// What reached the GPU, in order: submissions with passes, and presents (`take_shown`).
     shown: RefCell<Vec<Shown>>,
     /// A one-texel picture of each texture: the colour its last whole clear gave it.
@@ -109,6 +113,18 @@ pub(in crate::native) struct RecordedBuffer {
     release: Option<Rc<ReleaseToken>>,
     /// What a wrap of title memory shows: its first byte and its length (`buffer_range`).
     wraps: Option<(usize, usize)>,
+    /// Goes with the buffer ([`Named::alive`]).
+    alive: Rc<()>,
+}
+/// The buffer an entry names: its address, what it wraps, and whether it is still there.
+#[derive(Clone, Debug)]
+pub(in crate::native) struct Named {
+    buffer: usize,
+    wraps: Option<(usize, usize)>,
+    alive: std::rc::Weak<()>,
+}
+impl PartialEq for Named {
+    fn eq(&self, other: &Self) -> bool { self.wraps == other.wraps }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::native) enum EntryDetail {
@@ -119,15 +135,26 @@ pub(in crate::native) enum EntryDetail {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(in crate::native) struct RecordedEntry(usize, u32, Option<Rc<EntryDetail>>);
+pub(in crate::native) struct RecordedEntry(usize, u32, Option<Rc<EntryDetail>>, Option<Named>);
 impl PartialEq<(usize, u32)> for RecordedEntry {
     fn eq(&self, other: &(usize, u32)) -> bool { (self.0, self.1) == *other }
 }
 type Heap = RefCell<HashMap<usize, (usize, u32)>>;
+/// Where the spans' buffers are said to be.
+const SPANS_AT: usize = 0x1000_0000_0000;
+/// Offset in the span, pool memory, bytes.
+type SpanPieces = Vec<(usize, usize, usize)>;
 impl Recording {
     /// The texture uploads recorded since the last call.
     pub(in crate::native) fn take_texture_uploads(&self) -> Vec<(usize, usize, usize, bool)> {
         self.uploads.take()
+    }
+    fn name(&self, heap: &Heap, index: usize, named: Option<Named>) {
+        let at = (heap as *const Heap as usize, index);
+        match named {
+            Some(named) => { self.named.borrow_mut().insert(at, named); }
+            None => { self.named.borrow_mut().remove(&at); }
+        }
     }
     fn detail(&self, heap: &Heap, index: usize, detail: EntryDetail) {
         if self.capture_details.get() { self.details.borrow_mut().insert((heap as *const _ as usize, index), detail); }
@@ -175,7 +202,7 @@ impl DescriptorBackend for Recording {
     fn capture_descriptor(&self, heap: &Heap, index: usize) -> Self::Descriptor {
         let (a, b) = heap.borrow()[&index];
         let detail = self.capture_details.get().then(|| Rc::new(self.details.borrow()[&(heap as *const _ as usize, index)]));
-        RecordedEntry(a, b, detail)
+        RecordedEntry(a, b, detail, self.named.borrow().get(&(heap as *const Heap as usize, index)).cloned())
     }
     fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Self::Descriptor) {
         self.writes.set(self.writes.get() + 1);
@@ -183,6 +210,13 @@ impl DescriptorBackend for Recording {
         heap.borrow_mut().insert(index, (entry.0, entry.1));
         self.replace_slot_buf(heap, index, None);
         if let Some(detail) = &entry.2 { self.detail(heap, index, **detail); }
+        self.name(heap, index, entry.3.clone());
+    }
+    fn names_any(&self, entry: &Self::Descriptor, buffers: &[Rc<RecordedBuffer>]) -> bool {
+        entry.3.as_ref().is_some_and(|n| n.alive.strong_count() != 0 && buffers.iter().any(|b| Rc::as_ptr(b) as usize == n.buffer))
+    }
+    fn same_descriptor(&self, a: &Self::Descriptor, b: &Self::Descriptor) -> Option<bool> {
+        (a == b).then_some(true)
     }
 }
 
@@ -206,7 +240,7 @@ impl ComputeBackend for Recording {
     }
     fn wrap_title_memory(&self, p: *mut u8, n: usize) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: None, wraps: Some((p as usize, n)) })
+        Ok(RecordedBuffer { _memory: None, release: None, wraps: Some((p as usize, n)), alive: Rc::default() })
     }
     fn buffer_len(&self, b: &RecordedBuffer) -> u64 {
         b.wraps.map_or(0, |(_, len)| len as u64)
@@ -221,7 +255,7 @@ impl ComputeBackend for Recording {
         released: Arc<AtomicBool>,
     ) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))), wraps: Some((p as usize, n)) })
+        Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))), wraps: Some((p as usize, n)), alive: Rc::default() })
     }
     fn reclaim_completed(&self) {
         self.reclaims.set(self.reclaims.get() + 1);
@@ -231,8 +265,11 @@ impl ComputeBackend for Recording {
         }
     }
     fn wrap_title_span(&self, n: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(RecordedBuffer, *mut u8), String> {
-        self.spans.borrow_mut().push(pieces.iter().map(|&(at, p, len)| (at, p as usize, len)).collect());
-        self.host_buffer(n)
+        let pieces: SpanPieces = pieces.iter().map(|&(at, p, len)| (at, p as usize, len)).collect();
+        self.spans.borrow_mut().push(pieces.clone());
+        let base = SPANS_AT + self.spans.borrow().len() * SPAN_LIMIT;
+        self.span_pieces.borrow_mut().insert(base, pieces);
+        Ok((RecordedBuffer { _memory: None, release: None, wraps: None, alive: Rc::default() }, base as *mut u8))
     }
     fn work_mark(&self) -> Option<u64> {
         self.work.get().map(|(mark, _)| mark)
@@ -249,6 +286,7 @@ impl ComputeBackend for Recording {
                 _memory: Some(memory),
                 release: None,
                 wraps: None,
+                alive: Rc::default(),
             },
             ptr,
         ))
@@ -289,13 +327,13 @@ impl ResourceBackend for Recording {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (p as usize, n));
         self.replace_slot_buf(h, i, b.release.clone());
-        self.named.borrow_mut().insert((h as *const Heap as usize, i), b as *const RecordedBuffer as usize);
+        self.name(h, i, Some(Named { buffer: b as *const RecordedBuffer as usize, wraps: b.wraps, alive: Rc::downgrade(&b.alive) }));
         self.detail(h, i, EntryDetail::Buffer(None));
     }
     fn entries_naming(&self, h: &Heap, buffers: &[Rc<RecordedBuffer>]) -> Vec<usize> {
         let (heap, ids) = (h as *const Heap as usize, buffers.iter().map(|b| Rc::as_ptr(b) as usize).collect::<Vec<_>>());
         let mut found: Vec<usize> =
-            self.named.borrow().iter().filter(|(at, b)| at.0 == heap && ids.contains(b)).map(|(at, _)| at.1).collect();
+            self.named.borrow().iter().filter(|(at, b)| at.0 == heap && ids.contains(&b.buffer)).map(|(at, _)| at.1).collect();
         found.sort_unstable();
         found
     }
@@ -321,19 +359,21 @@ impl ResourceBackend for Recording {
         }
         h.borrow_mut().insert(i, (source, u32::MAX));
         self.replace_slot_buf(h, i, None);
+        self.name(h, i, None);
         self.detail(h, i, EntryDetail::Image(view, lod.to_bits()));
     }
     fn write_sampler(&self, h: &Heap, i: usize, s: &SamplerDesc, bias: f32) {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, u32::MAX - 1));
         self.replace_slot_buf(h, i, None);
+        self.name(h, i, None);
         self.detail(h, i, EntryDetail::Sampler(*s, bias.to_bits()));
     }
     fn clear_entry(&self, h: &Heap, i: usize) {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, 0));
         self.replace_slot_buf(h, i, None);
-        self.named.borrow_mut().remove(&(h as *const Heap as usize, i));
+        self.name(h, i, None);
         self.detail(h, i, EntryDetail::Clear);
     }
     fn flush_gone_heap(&self, h: &Heap) {
@@ -709,7 +749,7 @@ fn dense_table_workloads_benchmark() {
     // What the recording backend's own entry write (a hash map insert) costs in these numbers.
     let mut alone = Vec::new();
     for _ in 0..7 {
-        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None, wraps: None });
+        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None, wraps: None, alive: Rc::default() });
         let now = Instant::now();
         for i in 0..TABLES * 16 {
             backend.write_buffer(black_box(&heap), i, &buffer, (0x3000_0000 + i * 32) as *const u8, 32);
