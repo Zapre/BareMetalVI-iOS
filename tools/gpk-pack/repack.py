@@ -205,7 +205,7 @@ def without_films(o, r, films, f):
 
 def work(job):
     lo, hi = job
-    b, f, asked, plain, never, films = STATE
+    b, f, asked, plain, never, films, own = STATE
     o, group, begun = Out(), [], time.process_time()
     kept = [None, None]
 
@@ -231,7 +231,11 @@ def work(job):
                 if near:
                     without_films(o, r, near, f)
                     continue
-            if codec == DROPPED:
+            if codec == DROPPED and off in own:
+                f.seek(off)
+                o.row(r, 0, o.put(f.read(osz)), osz, RAW)
+                o.st['n own top level'] += 1
+            elif codec == DROPPED:
                 o.row(r, dsz, 0, 0, DROPPED, flags)
             else:
                 s = b.at(int(r['at']), int(r['len'])) if codec != ABSENT else b''
@@ -319,7 +323,8 @@ def start(pack, original, hot, plain, never, films, solid):
     SOLID = solid
     if os.name == 'nt':
         ctypes.windll.kernel32.SetPriorityClass(ctypes.c_void_p(-1), 0x4000)  # below normal
-    STATE = Base(pack), open(original, 'rb'), hot, plain, never, films
+    b = Base(pack)
+    STATE = b, open(original, 'rb'), hot, plain, never, films, beside_plain(b.tex, plain)
 
 
 def offsets(path, name):
@@ -327,6 +332,22 @@ def offsets(path, name):
         return frozenset()
     with open(path, encoding='utf-8') as f:
         return frozenset(int(l.rsplit(' ', 1)[1]) for l in f if l.rsplit(' ', 1)[0] == name)
+
+
+def beside_plain(tex, plain):
+    """Top levels the app would build from a level 1 that is kept as the original has it (`plain`), while the source pack
+    holds that level 1 altered: they would come out unlike the source pack's. There are few: the original's own go in."""
+    found, at = set(), 8
+    for _ in range(struct.unpack_from('<I', tex, 4)[0] if tex and plain else 0):
+        n1, n0 = struct.unpack_from('<2I', tex, at + 32)
+        at += 40 + (16 if n1 == 0 else 0)
+        step = 20 if tex[:4] == b'TEX2' else 12
+        near = any(struct.unpack_from('<Q', tex, at + step * k)[0] in plain for k in range(n1))
+        at += n1 * step
+        if near:
+            found.update(struct.unpack_from('<Q', tex, at + 12 * k)[0] for k in range(n0))
+        at += 12 * n0
+    return frozenset(found)
 
 
 def textures(tex, never, copy):
