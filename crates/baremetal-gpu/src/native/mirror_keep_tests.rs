@@ -45,6 +45,10 @@ struct Setup {
     limit: usize,
     dense: bool,
     disjoint: bool,
+    /// The title's threads edit the pool table while a table is read.
+    race: bool,
+    /// `BAREMETAL_ENTRY_CACHE=1`.
+    entries: bool,
 }
 
 const PHONE: Setup = Setup {
@@ -57,6 +61,8 @@ const PHONE: Setup = Setup {
     limit: 8192,
     dense: true,
     disjoint: false,
+    race: false,
+    entries: false,
 };
 
 struct Side {
@@ -70,7 +76,7 @@ fn side(keep: PrepMode, s: &Setup) -> Side {
     (h.follow_pool_views, h.follow_changed, h.table_ranges) = (true, true, true);
     h.quick_buffer_cleanup = PrepMode::On;
     h.pool_map_signature = PrepMode::On;
-    h.entry_mode.set(EntryMode::Off);
+    h.entry_mode.set(if s.entries { EntryMode::On } else { EntryMode::Off });
     h.buffer_follow = s.follow;
     (h.strict_sampled, h.sampled_replay, h.disjoint_slots) = (s.strict, s.strict, s.disjoint);
     h.mirror_keep = keep;
@@ -674,6 +680,33 @@ impl World {
         }
     }
 
+    /// What the title's threads do to the pool table while a table is read, each at some write of each host's own.
+    fn racing(&mut self) {
+        for _ in 0..1 + self.rng.below(5) {
+            let r = &mut self.rng;
+            let pages = 1 + r.below(6);
+            let at = (AT + r.below(PAGES - pages + 1) * PAGE) as usize;
+            let len = (pages * PAGE) as usize;
+            let pool = self.pools[r.below(self.pools.len() as u64) as usize].clone();
+            let offset = (r.below(POOL_PAGES - pages) * PAGE) as usize;
+            let what = r.below(4);
+            for side in self.sides.iter() {
+                let (memory, pool) = (side.h.memory.clone(), pool.clone());
+                let edit = move || if what == 0 { memory.unmapped(at, len) } else { memory.mapped(at, len, &pool, offset) };
+                let when = side.h.backend.writes.get() + 1 + self.rng.below(60);
+                let mut meanwhile = side.h.backend.meanwhile.borrow_mut();
+                // In the order the title made them, on every host.
+                let when = meanwhile.first().map_or(when, |m| m.0.max(when));
+                meanwhile.insert(0, (when, Box::new(edit)));
+            }
+        }
+    }
+
+    /// The title's threads are through with what [`Self::racing`] began.
+    fn raced(&self) {
+        self.each(|h| while let Some((_, act)) = { let act = h.backend.meanwhile.borrow_mut().pop(); act } { act() });
+    }
+
     /// `bound`: the heaps' slots just read by a table.
     fn check(&self, what: &str, step: usize, bound: &[(usize, std::ops::Range<usize>)]) {
         let first = state(&self.sides[0]);
@@ -813,11 +846,20 @@ impl World {
             let (at, width) = (self.rng.below(self.kinds[n].1 as u64) as usize, 1 + self.rng.below(90) as usize);
             let (sat, typed) = (self.rng.below(40) as usize, self.rng.one_in(2));
             let binding = Binding { table_entries: vec![(0, width), (1, 24)], typed_buffers: typed, ..Binding::default() };
+            let race = self.s.race && self.rng.one_in(3);
+            if race {
+                self.racing();
+            }
             for side in sides.iter() {
                 let heaps = side.heaps.borrow();
                 let roots = [Some(Root::Table(heaps[n].clone(), at)), Some(Root::Table(heaps[2].clone(), sat))];
                 side.h.remirror_tables(&roots, Some(&binding));
                 side.h.materialize_typed_buffers(&roots, Some(&binding), Some(&heaps[n]));
+            }
+            if race {
+                // Which edits a slot was written before is each host's own: the next submission settles it.
+                self.raced();
+                break;
             }
             self.check("table", step, &[(n, at..(at + width).min(self.kinds[n].1)), (2, sat..(sat + 24).min(40))]);
             self.ask(step, true);
@@ -906,6 +948,87 @@ fn a_kept_host_shows_the_same_when_its_cache_is_too_small() {
     assert!(compared.same > 500, "{compared:?}");
 }
 
+#[test]
+fn a_kept_host_settles_as_the_old_one_after_edits_made_while_a_table_is_read() {
+    for (name, seed, modes) in [("control", 0x2545_f491_4f6c_dd1du64, [PrepMode::Off, PrepMode::Off]), ("kept", 0x9216_d5d9_8979_fb1b, [PrepMode::Off, PrepMode::On])] {
+        for n in 0..6u64 {
+            let s = Setup { race: true, seed: seed.wrapping_add(n * 0x1_0000_0000), runs: n % 3 != 2, live: n % 3 == 1, entries: n >= 4, ..PHONE };
+            let mut w = World::new(s, &modes);
+            (0..s.steps).for_each(|step| w.step(step));
+            w.forget();
+            println!("{name} {n}: slots {:?}", w.bound.get());
+        }
+    }
+}
+
+/// An edit of a view's pages between the look at the pool table a table's reading starts with and the view's slot: the
+/// view made again shows the new pages, as with the old rule, and `verify` must not call that a difference.
+#[test]
+fn verify_does_not_blame_the_rule_for_an_edit_made_meanwhile() {
+    let compared = |s: Setup| {
+        let mut w = World::new(s, &[PrepMode::Off, PrepMode::Verify]);
+        (0..s.steps).for_each(|step| w.step(step));
+        w.forget();
+        w.sides[1].h.mirror_compared.get()
+    };
+    for n in 0..4u64 {
+        let c = compared(Setup { race: true, seed: 0xc0ac_29b7_c97c_50dd + (n << 33), live: n % 2 == 1, ..PHONE });
+        println!("{n}: {c:?}");
+        assert!(c.same > 2_000 && c.different == 0, "{c:?}");
+        assert!(c.raced > 0 && c.raced * 100 < c.same, "the test must have such edits, and few: {c:?}");
+    }
+}
+
+/// What single events cost the thread that submits, with as many snapshots as the cache takes.
+#[test]
+fn events_that_end_snapshots_stay_cheap() {
+    const RECORDS: usize = 8000;
+    let base = 0x5b00_0000_0000usize;
+    let side = side(PrepMode::On, &PHONE);
+    let h = &side.h;
+    h.backend.capture_details.set(false);
+    let pool = PoolInfo { id: 1, base: BASE, len: (4096 * PAGE) as usize, memory_entry: None };
+    h.memory.pool_created(&pool);
+    h.memory.mapped(AT as usize, (4096 * PAGE) as usize, &pool, 0);
+    h.register_texture(base, &Rc::new(1));
+    let mut words = vec![0u32; (RECORDS + 1) * 8];
+    for i in 0..RECORDS {
+        let (mut res, mut d) = ([0u32; 14], [0u32; 16]);
+        let at = AT + (i as u64 % 4000) * PAGE + (i as u64 / 4000) * 256;
+        res[0] = 1;
+        (d[0], d[1], d[6], d[10], d[11]) = (28, 1, 64, at as u32, (at >> 32) as u32);
+        crate::descriptor::record(words[i * 8..].as_mut_ptr() as u64, View::Placed(false, res, d));
+    }
+    crate::descriptor::record(words[RECORDS * 8..].as_mut_ptr() as u64, View::Shader(base, Some([28, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+    let start = words.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, RECORDS + 1).unwrap();
+    heap.records.set(Records::Owned);
+    (0..=RECORDS).for_each(|i| assert!(h.mirror(start + 32 * i as u64).unwrap()));
+    assert_eq!(h.mirror_cache.borrow().len(), RECORDS + 1);
+    let least = |n: usize, mut f: Box<dyn FnMut() + '_>| (0..n).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed() }).min().unwrap();
+    // A round of gone runs' buffers no snapshot names (600 to 1,000 on the phone).
+    let gone: Vec<Rc<RecordedBuffer>> = (0..1000).map(|n| Rc::new(h.backend.wrap_title_memory((0x7000_0000 + n * 65536) as *mut u8, 65536).unwrap())).collect();
+    let round = least(5, Box::new(|| h.forget_cached_buffers(&gone)));
+    assert_eq!(h.mirror_cache.borrow().len(), RECORDS + 1);
+    // One texture that changes again and again, its view made again each time.
+    let image = start + 32 * RECORDS as u64;
+    for n in 0..20_000 {
+        h.set_dropped_levels(base, 1 + n % 2, 4);
+        assert!(h.mirror(image).unwrap());
+    }
+    let change = least(5, Box::new(|| {
+        h.set_dropped_levels(base, 1 + h.dropped_count(base) % 2, 4);
+        assert!(h.mirror(image).unwrap());
+    }));
+    println!("1,000 gone buffers against {} snapshots: {round:?}; a change of a texture that changed 20,000 times: {change:?}", h.mirror_cache.borrow().len());
+    crate::descriptor::forget(base);
+    // Times say something of an optimised build only; ten times what this took on a busy PC (0.13 ms and 2.6 us).
+    if !cfg!(debug_assertions) {
+        assert!(round < std::time::Duration::from_micros(1500), "{round:?}");
+        assert!(change < std::time::Duration::from_micros(26), "{change:?}");
+    }
+}
+
 /// More worlds than the build's own tests go through: `BAREMETAL_KEEP_WORLDS=<n>` of them, from `BAREMETAL_KEEP_SEED`.
 #[test]
 #[ignore = "long: many random worlds"]
@@ -925,6 +1048,8 @@ fn a_kept_host_shows_the_same_in_many_worlds() {
             limit: [8192, 8192, 40, 200][(n / 3 % 4) as usize],
             dense: n % 6 != 5,
             disjoint: n % 11 == 10,
+            race: n % 2 == 0,
+            entries: n % 5 == 4,
             ..PHONE
         };
         if control {

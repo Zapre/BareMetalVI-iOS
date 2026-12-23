@@ -794,4 +794,108 @@ mod tests {
         }
         assert_eq!(p.counts.patched, 1);
     }
+
+    /// Two heaps that share the pairs, through random lives of mappings (cut at any 4 KiB, at the ends of 4 MiB and
+    /// 256 MiB portions, past the pool's end), runs and pairs let go late: the patched words are the whole table's, and
+    /// buffers brought up to date block by block from tables of their own hold them too.
+    #[test]
+    fn random_tables_and_their_buffers_are_the_whole_ones() {
+        let (mut patched, mut copied, mut words) = (0, 0u64, 0u64);
+        for seed in 1..=60u64 {
+            let state = std::cell::Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let below = |n: u64| {
+                let mut x = state.get();
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                state.set(x);
+                (x >> 11) % n
+            };
+            let keep = seed % 2 == 0;
+            const FROM: u64 = (4u64 << 28) - 6 * MIB;
+            // A pool that does not end on a title page, and one longer than what is mapped of it.
+            let lens = [24 * MIB + 0x3000, 64 * MIB];
+            let mut maps: Vec<Mapping> = Vec::new();
+            let mut runs: Vec<Vec<(u64, u64)>> = vec![vec![(0, 8 * MIB)], vec![(0, 64 * MIB)]];
+            let (mut whole_pairs, mut patch_pairs) = (Pairs::chunked(64 * MIB), Pairs::chunked(64 * MIB));
+            let mut p = Patcher::default();
+            let mut buffers: Vec<std::collections::VecDeque<(Vec<u32>, Option<Token>)>> = vec![vec![(Vec::new(), None); 3].into(); 2];
+            for step in 0..160u64 {
+                for _ in 0..below(4) {
+                    // The title maps or unmaps `[at, at + len)`, cutting what is there.
+                    let unit = if below(3) == 0 { 0x1000 } else { PAGE };
+                    let at = FROM + below(if below(4) == 0 { 1 << 29 } else { 12 * MIB }) / unit * unit;
+                    let len = (1 + below([4, 40, 400][below(3) as usize])) * unit;
+                    let end = at + len;
+                    let mut next: Vec<Mapping> = Vec::new();
+                    for m in &maps {
+                        if m.at + m.len <= at || m.at >= end {
+                            next.push(*m);
+                            continue;
+                        }
+                        if m.at < at { next.push(Mapping { len: at - m.at, ..*m }); }
+                        if m.at + m.len > end { next.push(Mapping { at: end, len: m.at + m.len - end, offset: m.offset + (end - m.at), ..*m }); }
+                    }
+                    if below(3) != 0 {
+                        let pool = below(2) as usize;
+                        let offset = if below(2) == 0 { (at - FROM) % (16 * MIB) } else { below(lens[pool]) / unit * unit };
+                        next.push(Mapping { at, len, pool, base: 0x7000_0000 + pool * (1 << 30), pool_len: lens[pool], offset });
+                    }
+                    next.sort_unstable_by_key(|m| m.at);
+                    maps = next;
+                }
+                if below(3) == 0 {
+                    // Some pages of a pool's runs go, or get a run of their own.
+                    let pool = below(2) as usize;
+                    let last = lens[pool].div_ceil(PAGE);
+                    let from = below(last);
+                    let n = (1 + below([2, 30, 300][below(3) as usize])).min(last - from);
+                    let (a, z) = (from * PAGE, (from + n) * PAGE);
+                    let mut next: Vec<(u64, u64)> = Vec::new();
+                    for &(s, l) in &runs[pool] {
+                        if s < a { next.push((s, l.min(a - s))); }
+                        if s + l > z { next.push((s.max(z), s + l - s.max(z))); }
+                    }
+                    if below(3) != 0 { next.push((a, z - a)); }
+                    next.sort_unstable();
+                    runs[pool] = next;
+                }
+                let by_page = ByPage::new(runs.iter().enumerate().map(|(pool, r)| (pool, lens[pool], &r[..])));
+                // A gone run's pair waits some builds before it is free, and now and then a live one goes too.
+                let salt = below(1 << 20);
+                let has = |k: &addr::PairKey| {
+                    let h = (k.chunk ^ salt).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60;
+                    let live = Pairs::region(k).is_none_or(|(from, size)| runs[k.pool].iter().any(|&(s, l)| s == from && size == l.min(k.len - from)));
+                    if live { h != 0 || salt % 8 != 0 } else { h < 11 }
+                };
+                whole_pairs.release_where(|k, _, _| has(k));
+                patch_pairs.release_where(|k, _, _| has(k));
+                let shown = Rc::new(maps.clone());
+                for heap in 0..1 + below(2) as usize {
+                    let first = 1000 + 500_000 * heap as u32;
+                    let want = addr::build_regions_skipping(&shown, &mut whole_pairs, first, keep, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
+                    let (got, history) = p.build_tracked(&shown, &by_page, &mut patch_pairs, first, keep, false);
+                    if want[..] != *got {
+                        let at = want.iter().zip(got).position(|(a, b)| a != b);
+                        panic!("seed {seed}, step {step}, heap {heap}: {} words whole, {} patched, first other word {at:?}", want.len(), got.len());
+                    }
+                    assert_eq!(whole_pairs.keys, patch_pairs.keys, "seed {seed}, step {step}: the pairs differ");
+                    // Any of the buffers, of either heap, may be the one that is free.
+                    let from = if below(5) == 0 { 1 - heap } else { heap };
+                    let (mut buffer, token) = buffers[from].pop_front().unwrap();
+                    if buffer.len() < got.len() { buffer.resize(got.len(), 0xdead); }
+                    words += got.len() as u64;
+                    history.ranges(token.as_ref(), got.len(), |r| {
+                        copied += r.len() as u64;
+                        buffer[r.clone()].copy_from_slice(&got[r]);
+                    });
+                    assert!(buffer[..got.len()] == *got, "seed {seed}, step {step}, heap {heap}: a buffer brought up from its own table differs");
+                    buffers[from].push_back((buffer, Some(history.token())));
+                }
+            }
+            patched += p.counts.patched;
+        }
+        println!("{patched} tables patched, {copied} of {words} words copied");
+        assert!(patched > 2_000 && copied < words, "{patched} patched, {copied} of {words} copied");
+    }
 }
