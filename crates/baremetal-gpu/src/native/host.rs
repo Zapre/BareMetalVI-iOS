@@ -7576,7 +7576,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 | Cmd::CopyBufferToTexture { .. }
                 | Cmd::CopyTextureToBuffer { .. },
             ) => true,
-            (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y),
+            (Cmd::Draw { targets: x, pso: p, .. }, Cmd::Draw { targets: y, pso: q, .. }) => {
+                x.same(y) && self.backend.render_pipeline_scratch_depth(p) == self.backend.render_pipeline_scratch_depth(q)
+            }
             _ => false,
         };
         let trace = env_set!("BAREMETAL_TRACE_TARGETS");

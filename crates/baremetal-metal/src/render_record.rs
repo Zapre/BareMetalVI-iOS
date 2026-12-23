@@ -654,6 +654,40 @@ pub fn summarize(file: &[u8], dxil_dir: &Path) -> Summary {
     sum
 }
 
+/// One record of a file as [`list`] tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub key: Hash,
+    /// The stages' DXIL hashes: the vertex program's or the mesh program's, then the pixel's.
+    pub first: Hash,
+    pub pixel: Option<Hash>,
+    pub mesh: bool,
+    pub color: Vec<Format>,
+    pub depth: Option<Format>,
+    pub depth_test: Option<(bool, Compare)>,
+    /// The pixel program exports a depth value (which Metal refuses without a depth target).
+    pub exports_depth: bool,
+}
+
+/// The records of file `file` that read back whole, in order, with where each stands in the file.
+pub fn list(file: &[u8], dxil_dir: &Path) -> Vec<(usize, Listed)> {
+    let read = |(at, (key, desc)): (usize, (Hash, &[u8]))| {
+        let rec = decode(desc, &|h| load(dxil_dir, h))?;
+        let first = rec.mesh.as_ref().map_or(&rec.vs, |m| &m.mesh);
+        Some((at, Listed {
+            key,
+            first: dxil_hash(first),
+            pixel: rec.ps.as_deref().map(dxil_hash),
+            mesh: rec.mesh.is_some(),
+            color: rec.color.clone(),
+            depth: rec.depth,
+            depth_test: rec.depth_test,
+            exports_depth: rec.ps.as_deref().is_some_and(crate::depth_export::exports_depth),
+        }))
+    };
+    records(file).into_iter().enumerate().filter_map(read).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

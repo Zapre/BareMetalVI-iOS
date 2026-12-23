@@ -329,6 +329,8 @@ super::switches! {
         "0 disables colour twins of depth planes for unordered views and later colour reads";
     DRAIN_DEFERRED_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 batches deferred view_records lookups and skips superseded slot mirrors (#1, expires 2026-12-17)";
+    DEPTH_EXPORT_TARGET: Bool = "off", Gpu, Experimental, Number,
+        "1: a pipeline whose pixel program exports depth into no depth target is made, its pass given one never stored";
     DSV_SUBRESOURCES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: draws use base depth and clears reject non-base views (#528, expires 7 days after merge)";
     DUMP_ALL_SHADERS: Bool = "off", Gpu, Diagnostic, Set,

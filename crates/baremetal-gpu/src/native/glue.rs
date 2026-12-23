@@ -4175,7 +4175,14 @@ fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool
     if let Some(g) = graphics.as_mut().filter(|_| rect && one) {
         g.one_rect();
     }
-    (make_host_pipe(t, stages, graphics, rect), console)
+    // What the pipeline was asked for, said once for each refusal by Metal (the refusal itself is
+    // logged by its shaders alone, once a pair).
+    let asked = graphics.as_ref().map(|g| (g.color_formats(), g.depth_format()));
+    let made = make_host_pipe(t, stages, graphics, rect);
+    if matches!(&made, Pipe::Refused(w) if *w == why::CONVERSION) {
+        tracing::warn!(pipeline = key, named = !console, bound = ?targets, ?asked, "a pipeline Metal refused: its targets");
+    }
+    (made, console)
 }
 
 /// The host pipeline of compute pipeline `key` for dispatches of thread counts, made at first

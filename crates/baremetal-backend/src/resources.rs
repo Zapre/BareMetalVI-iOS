@@ -1090,6 +1090,12 @@ pub trait GraphicsBackend: ResourceBackend {
     fn render_pipeline_targetless(&self, _p: &Self::RenderPipeline) -> bool {
         false
     }
+    /// Whether `p` can only be drawn in a pass the backend gives a depth attachment of its own,
+    /// never stored: its pixel shader exports depth and it was made for no depth target. The host
+    /// keeps such draws in passes apart from draws of other pipelines. The default says no.
+    fn render_pipeline_scratch_depth(&self, _p: &Self::RenderPipeline) -> bool {
+        false
+    }
 }
 
 /// Showing a texture of the title in a window, optionally with an overlay.
