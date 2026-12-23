@@ -520,3 +520,48 @@ fn a_reused_block_with_fewer_levels_mapped_shows_the_new_texture() {
         assert_eq!((s.dropped(), s.texel(s.floor() + 1)), (s.floor() + 1, 0x55), "hot: {hot}, heard: {heard}");
     }
 }
+
+/// A picture whose memory the title took a part of away, and which may not lack levels: nothing new can be made of
+/// what is left. Work goes on naming it. The phone read some twenty of these again in every frame (23 December 2026).
+#[test]
+fn a_picture_that_lost_pages_is_not_read_again_for_every_submission() {
+    let mut s = large(true);
+    rest(&mut s);
+    s.t.full.insert(KEY);
+    let coarse = incoming::kept_end(&s.info.layout, s.floor() + 1);
+    s.unmap(coarse, s.info.size);
+    s.memory[..coarse].fill(0x44);
+    note(s.memory.as_ptr() as usize, coarse);
+    let read = DONE[6].load(Relaxed);
+    for _ in 0..200 {
+        submit(&mut s.t, &[KEY]);
+    }
+    let read = DONE[6].load(Relaxed) - read;
+    assert_eq!(s.texel(s.floor()), 0x33, "the picture stays");
+    assert!(read <= 6, "read {read} times in 200 submissions that name it");
+    // Its pages come back with something else in them: shown at once, however long the wait was.
+    s.map(coarse, s.info.size);
+    s.memory.fill(0x55);
+    for _ in 0..3 {
+        submit(&mut s.t, &[KEY]);
+    }
+    assert_eq!(s.texel(s.floor()), 0x55);
+}
+
+/// With the wait off a refused read is tried again whenever the texture is named, as before.
+#[test]
+fn without_the_wait_a_refused_texture_is_read_as_often_as_it_is_named() {
+    let mut s = large(true);
+    s.t.marks.refused_longest = 0;
+    rest(&mut s);
+    s.t.full.insert(KEY);
+    let coarse = incoming::kept_end(&s.info.layout, s.floor() + 1);
+    s.unmap(coarse, s.info.size);
+    s.memory[..coarse].fill(0x44);
+    note(s.memory.as_ptr() as usize, coarse);
+    let read = DONE[6].load(Relaxed);
+    for _ in 0..200 {
+        submit(&mut s.t, &[KEY]);
+    }
+    assert!(DONE[6].load(Relaxed) - read >= 90);
+}
