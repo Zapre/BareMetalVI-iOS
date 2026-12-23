@@ -62,6 +62,7 @@ pub mod smooth;
 #[cfg(any(target_vendor = "apple", test))]
 mod region_walk;
 pub mod pressure;
+pub mod wired_room;
 /// Loading the converter library (Apple hosts and Windows).
 #[cfg(any(target_vendor = "apple", windows))]
 mod dl;

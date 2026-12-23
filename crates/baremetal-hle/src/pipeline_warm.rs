@@ -29,6 +29,8 @@ const WAIT_FOR_MAKER: Duration = Duration::from_secs(600);
 const LEAST_AVAILABLE: u64 = 1 << 30;
 /// ...or when the phone's wired memory is above this (memory warnings came from 7.6 GB).
 const MOST_WIRED: u64 = 9 << 30;
+/// All of it counts there, whatever room the phone has.
+const _: () = assert!(MOST_WIRED >= baremetal_gpu::native::wired_room::BOUND);
 
 /// What the switches ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +62,7 @@ pub(crate) fn memory_short(available: Option<u64>, wired: Option<u64>) -> bool {
 #[cfg(target_vendor = "apple")]
 fn memory_short_now() -> bool {
     use baremetal_platform::mem;
-    memory_short(mem::available().map(|a| a as u64), mem::host_memory().map(|m| m.wired))
+    memory_short(mem::available().map(|a| a as u64), baremetal_gpu::native::wired_room::read().map(|r| r.wired))
 }
 
 #[cfg(not(target_vendor = "apple"))]

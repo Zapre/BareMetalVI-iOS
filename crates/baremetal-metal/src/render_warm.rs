@@ -37,6 +37,8 @@ const MEMO_MOST: usize = 4096;
 const MOST_THREADS: usize = 4;
 /// Wired memory past which no more pipelines are made (the phone's ran at 8.5 GB in the world).
 const WIRED_STOP_MIB: u64 = 8 * 1024 + 512;
+/// All of it counts there, whatever room the phone has.
+const _: () = assert!(WIRED_STOP_MIB << 20 >= crate::wired_room::BOUND);
 
 type Made = (crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>);
 
@@ -218,7 +220,7 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
             why = "memory warning";
             break;
         }
-        if shared.next.load(Relaxed).is_multiple_of(16) && crate::memory_trace::wired_mib().is_some_and(|w| w > WIRED_STOP_MIB) {
+        if shared.next.load(Relaxed).is_multiple_of(16) && crate::wired_room::read().is_some_and(|r| r.wired >> 20 > WIRED_STOP_MIB) {
             why = "wired memory";
             break;
         }

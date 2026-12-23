@@ -52,11 +52,8 @@ pub fn draws_recorded() -> u64 {
     0
 }
 
-/// Bytes of the phone's wired memory past which the texture budget comes down
-/// (`BAREMETAL_TEXTURE_WIRED_CEILING_MB`); 0: no ceiling. The budget of streamed memory stays under it.
-pub fn wired_ceiling() -> u64 {
-    textures::shrink::ceiling()
-}
+/// What the phone's wired memory means for us, for the readers of it in `baremetal_hle`.
+pub use baremetal_metal::wired_room;
 
 #[cfg(target_vendor = "apple")]
 mod ab;

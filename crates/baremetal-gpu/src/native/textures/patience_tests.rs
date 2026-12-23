@@ -118,7 +118,7 @@ fn patient() -> Patience {
 
 /// Wired memory of `bytes` under the phone's ceiling.
 fn wired(bytes: u64) -> Wired {
-    Wired { ceiling: CEILING, now: Some(bytes) }
+    Wired { ceiling: CEILING, now: Some(bytes), hidden: false }
 }
 
 /// Wired memory passes its ceiling in all three runs, and the last resort cut 6,411, 3,199 and 1,502
@@ -195,7 +195,7 @@ fn the_low_looks_of_a_logged_run_decide_nothing() {
     let (mut cut, mut cuts, mut back, mut low, mut last) = (false, Vec::new(), 0, 0, 0);
     while at < 188.0 * EVERY {
         let row = (at / EVERY) as usize;
-        let now = Wired { ceiling, now: Some(u64::from(run.wired[row]) * MIB) };
+        let now = Wired { ceiling, now: Some(u64::from(run.wired[row]) * MIB), hidden: false };
         low += usize::from(now.excess() == 0 && last != row);
         last = row;
         serial += 1;
@@ -743,4 +743,38 @@ fn off_the_budget_acts_as_before() {
     assert_eq!(t.textures[&1].dropped, 6, "one look past the ceiling");
     assert!(t.patience.cut.is_empty() && t.patience.seen.is_empty() && t.patience.past.is_empty());
     assert_eq!((t.patience.idle(128, 500, false), t.cold_idle(128)), (128, 128));
+}
+
+/// iOS takes 1.3 GB for its own model, and the phone has room for it (`BAREMETAL_WIRED_ROOM_MB`): nothing shown is
+/// made smaller, and what was made smaller before does not come back in that time. It does once it is over.
+#[test]
+fn hidden_memory_neither_cuts_nor_brings_back() {
+    let hidden = Wired { ceiling: CEILING, now: Some(CEILING), hidden: true };
+    // A budget with room, wired memory far past the ceiling: the last resort at once, unless it is hidden.
+    for (wired, cut) in [(wired(7713 * MIB), 8), (hidden, 0)] {
+        let (mut t, _memory) = shown(8, 256);
+        t.set_texture_budget(1024 * MIB);
+        t.budget.live += 100 * MIB;
+        t.patience.wired = Some(wired);
+        run(&mut t, 0.0, 60.0, 2.5, |_| false);
+        assert_eq!(t.textures.values().filter(|t| t.dropped != 0).count(), cut, "{wired:?}");
+    }
+    // One texture as its mip tail, one cut to 4 texels, and a budget with room for both.
+    let (mut t, _memory) = shown(2, 512);
+    t.set_texture_budget(1024 * MIB);
+    wire(&mut t, 7202);
+    assert!(t.shrink(1) > 0 && t.shrink(2) > 0 && t.shrink_deep_to(vec![(2, 0, 0)], u64::MAX) > 0);
+    let small = |t: &Title<Recording>| (t.textures[&1].dropped, t.textures[&2].dropped);
+    let was = small(&t);
+    t.patience.wired = Some(hidden);
+    run(&mut t, 0.0, 60.0, 2.5, |_| false);
+    assert_eq!(small(&t), was, "in the jump");
+    // Without anything cut by the last resort, too: then the tails would come first.
+    let cut = std::mem::take(&mut t.patience.cut);
+    run(&mut t, 60.0, 60.0, 2.5, |_| false);
+    assert_eq!(small(&t), was, "in the jump, nothing listed as cut");
+    t.patience.cut = cut;
+    wire(&mut t, 5900);
+    run(&mut t, 120.0, 60.0, 2.5, |_| false);
+    assert_eq!(small(&t), (0, 0), "after it");
 }
