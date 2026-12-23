@@ -49,7 +49,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STREAM_RELIEF` | string | off | value | experimental | &lt;s&gt;[,&lt;MiB&gt;]: a frame standing &lt;s&gt; s refused raises the budget a step of MiB (512) at a time up to the pool; serve 10,512 |
 | `BAREMETAL_STREAM_WAIT_MS` | int | 0 | value | experimental | Longest wait (ms, to 16; try 4) of the title's streaming thread after a pass that could do nothing; needs a new lift |
 | `BAREMETAL_STRIPE_WATCH` | enum | off | value | diagnostic | on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes |
-| `BAREMETAL_SUN_HOLD` | int | off | value | experimental | The title's sun shadow maps are drawn in one of every N frames (2 to 8) while the camera is nearly still; 0 = in each |
+| [`BAREMETAL_SUN_HOLD`](#baremetal_sun_hold) | int | off | value | experimental | The title's sun shadow maps are drawn in one of every N frames (2 to 8) while the camera is nearly still; 0 = in each |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
 | `BAREMETAL_THREAD_CLASSES` | list | on on iOS, else off | value | experimental | Thread QoS by role; words: io (no I/O throttle or pack cache), path (first what a frame waits for, 2027-01-06); 0 off |
 | `BAREMETAL_THREAD_LOAD` | int | 30 on iOS, else off | value | diagnostic | Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too |
@@ -922,6 +922,46 @@ Bits 64 and 128 read the same bytes and the same lanes as the lowering without t
 The world frame is CPU-bound, so a GPU saving does not show in FPS. Compare the median of the frame line's `gpu` field (`BAREMETAL_TRACE_FRAME_TIME=1`) between runs with the switch unset and set, each on its own warm cache. `BAREMETAL_PASS_TIMING=1` shows which passes changed.
 
 The fork line measured 19 to 29 ms less GPU time a frame for bit 64 on its Wine and D3DMetal route. No measurement exists for this host yet. The experiment ends on 2026-12-15 with a bench verdict in #627.
+
+### BAREMETAL_SUN_HOLD
+
+The title's sun shadow maps are drawn in one of every N frames while the camera is nearly still. In the frames
+between, the last map is used with the cascades it was drawn with.
+
+## Default
+
+Off.
+
+## Values
+
+`2` to `8`: N. `1` draws every map and leaves N to be changed while the title runs (its address is in the
+`sun shadows:` start line of the log). Unset, `0` or `off`: nothing of the title is changed.
+
+## When it saves nothing
+
+A map is drawn before its turn when the camera is more than 0.75 m from where the map was drawn for, has turned
+by more than 6 degrees or has zoomed, and it is drawn whole: every cascade that is on. Frames from one map to
+the next, by how far the camera moves in a frame:
+
+| A frame's way | N = 2 | N = 4 | N = 8 |
+| --- | --- | --- | --- |
+| 0 m | 2 | 4 | 8 |
+| 0.1 m | 2 | 4 | 8 |
+| 0.2 m | 2 | 4 | 4 |
+| 0.37 m | 2 | 3 | 3 |
+| 0.7 m | 2 | 2 | 2 |
+| 0.8 m | 1 | 1 | 1 |
+| 2 m | 1 | 1 | 1 |
+
+The title's world moves on by at most 1/15 s in a frame, and by just that when frames take longer, as on the phone.
+So 1.5 m/s is 0.1 m a frame, 6 m/s 0.4 m, 20 km/h 0.37 m, and from about 40 km/h on it is more than 0.75 m. With
+`BAREMETAL_WORLD_STEP_MS=100` that is so from 27 km/h on.
+
+So the hold does not pay for cascades that were off. In the scene that was counted on the phone (23 December 2026,
+build 2141) a map with all four cascades had 1,736 draws and one with only the nearest 280 to 350. All four with
+N = 4 are 434 draws a frame on average while the camera stands or walks (all 1,736 in one frame of four), 868 at
+6 m/s and 1,736 in a car: more than the nearest alone without any hold, in every case. Use it with the cascades
+that are on anyway: then it never draws more than without it.
 
 ### BAREMETAL_TEXBUF_WINDOW
 
