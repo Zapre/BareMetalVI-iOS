@@ -24,6 +24,9 @@ pub(in crate::native) struct Recording {
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
     capture_details: Cell<bool>,
+    /// What the title's threads do as the host writes entries: at that count of [`Self::writes`], earliest last.
+    #[allow(clippy::type_complexity)]
+    meanwhile: RefCell<Vec<(u64, Box<dyn FnOnce()>)>>,
     wraps: RefCell<Vec<(usize, usize)>>,
     spans: RefCell<Vec<SpanPieces>>,
     /// Each span's pieces by its address, which no two share and nothing reads.
@@ -156,6 +159,14 @@ impl Recording {
             None => { self.named.borrow_mut().remove(&at); }
         }
     }
+    /// An entry is written: the title's threads go on.
+    fn wrote(&self) {
+        self.writes.set(self.writes.get() + 1);
+        while self.meanwhile.borrow().last().is_some_and(|m| m.0 <= self.writes.get()) {
+            let (_, act) = self.meanwhile.borrow_mut().pop().unwrap();
+            act();
+        }
+    }
     fn detail(&self, heap: &Heap, index: usize, detail: EntryDetail) {
         if self.capture_details.get() { self.details.borrow_mut().insert((heap as *const _ as usize, index), detail); }
     }
@@ -205,7 +216,7 @@ impl DescriptorBackend for Recording {
         RecordedEntry(a, b, detail, self.named.borrow().get(&(heap as *const Heap as usize, index)).cloned())
     }
     fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Self::Descriptor) {
-        self.writes.set(self.writes.get() + 1);
+        self.wrote();
         self.replays.set(self.replays.get() + 1);
         heap.borrow_mut().insert(index, (entry.0, entry.1));
         self.replace_slot_buf(heap, index, None);
@@ -324,7 +335,7 @@ impl ResourceBackend for Recording {
         h as *const Heap as u64 + i as u64 * 32
     }
     fn write_buffer(&self, h: &Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
-        self.writes.set(self.writes.get() + 1);
+        self.wrote();
         h.borrow_mut().insert(i, (p as usize, n));
         self.replace_slot_buf(h, i, b.release.clone());
         self.name(h, i, Some(Named { buffer: b as *const RecordedBuffer as usize, wraps: b.wraps, alive: Rc::downgrade(&b.alive) }));
@@ -349,7 +360,7 @@ impl ResourceBackend for Recording {
         true
     }
     fn write_texture(&self, h: &Heap, i: usize, t: &usize, lod: f32) {
-        self.writes.set(self.writes.get() + 1);
+        self.wrote();
         let (source, view) = if *t & (1usize << 63) != 0 {
             let (source, view) = self.views.borrow()[(*t & !(1usize << 63)) - 1];
             (source, Some(view))
@@ -363,14 +374,14 @@ impl ResourceBackend for Recording {
         self.detail(h, i, EntryDetail::Image(view, lod.to_bits()));
     }
     fn write_sampler(&self, h: &Heap, i: usize, s: &SamplerDesc, bias: f32) {
-        self.writes.set(self.writes.get() + 1);
+        self.wrote();
         h.borrow_mut().insert(i, (0, u32::MAX - 1));
         self.replace_slot_buf(h, i, None);
         self.name(h, i, None);
         self.detail(h, i, EntryDetail::Sampler(*s, bias.to_bits()));
     }
     fn clear_entry(&self, h: &Heap, i: usize) {
-        self.writes.set(self.writes.get() + 1);
+        self.wrote();
         h.borrow_mut().insert(i, (0, 0));
         self.replace_slot_buf(h, i, None);
         self.name(h, i, None);

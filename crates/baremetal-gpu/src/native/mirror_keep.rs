@@ -164,7 +164,7 @@ impl PageMarks {
 }
 
 /// The records of the snapshots that name a resource, by its key. Links of snapshots that went stay until the index
-/// is made again: a record that is found is looked up in the cache, and asked for its key there.
+/// is made again or the resource changes: a record that is found is looked up in the cache, and asked for its key there.
 #[derive(Default)]
 struct KeyIndex {
     heads: Vec<u32>,
@@ -187,18 +187,26 @@ impl KeyIndex {
         *head = self.links.len() as u32;
     }
 
-    fn records(&self, key: usize) -> impl Iterator<Item = [u8; 12]> + '_ {
-        let mut at = self.heads.get(Self::bucket(key)).copied().unwrap_or(0);
-        std::iter::from_fn(move || {
-            while at != 0 {
-                let (named, record, next) = self.links[at as usize - 1];
-                at = next;
-                if named == key {
-                    return Some(record);
+    /// Calls `each` with every record of `key`, whose links go: a resource that changes again and again does not make
+    /// each change dearer than the last.
+    fn take(&mut self, key: usize, mut each: impl FnMut([u8; 12])) {
+        let bucket = Self::bucket(key);
+        let Some(&head) = self.heads.get(bucket) else { return };
+        // The last link left in the chain, whose next one is `at`.
+        let (mut at, mut before) = (head, 0);
+        while at != 0 {
+            let (named, record, next) = self.links[at as usize - 1];
+            if named == key {
+                match before {
+                    0 => self.heads[bucket] = next,
+                    n => self.links[n as usize - 1].2 = next,
                 }
+                each(record);
+            } else {
+                before = at;
             }
-            None
-        })
+            at = next;
+        }
     }
 
     fn clear(&mut self) {
@@ -260,6 +268,8 @@ pub(super) struct Compared {
     pub same: u64,
     pub other_object: u64,
     pub different: u64,
+    /// They differed, and the title changed meanwhile what they show: no fault of the rule's.
+    pub raced: u64,
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
@@ -278,7 +288,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let slot = self.slot_to_compare(heap, index, record, epoch);
         let result = self.mirror_record_made(heap, index, record, memory, epoch, promote_typed);
-        self.compare_kept(heap, index, slot, matches!(result, Ok(true)));
+        self.compare_kept(heap, index, slot, record, memory, matches!(result, Ok(true)));
         result
     }
 
@@ -550,17 +560,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Resource `key` changed or went: the snapshots that name it go.
     pub(super) fn forget_key_snapshots(&self, key: usize) {
-        let kept = self.mirror_kept.borrow();
+        let mut kept = self.mirror_kept.borrow_mut();
         if kept.keys.links.is_empty() {
             return;
         }
         let mut cache = self.mirror_cache.borrow_mut();
-        for record in kept.keys.records(key) {
+        kept.keys.take(key, |record| {
             if cache.get(&record).is_some_and(|c| c.stamp.resources.is_some_and(|(named, _)| named == key)) {
                 self.note_cache_removal(record, false);
                 cache.remove(&record);
             }
-        }
+        });
     }
 
     /// The title released resource `key`: its snapshots go, and those that may name more than one resource (no key of
@@ -582,11 +592,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
     }
 
-    /// Whether `c` names one of `buffers`, raw or through its typed view.
-    pub(super) fn names_buffer(&self, c: &CachedMirror<B::Descriptor, B::Buffer>, buffers: &[Rc<B::Buffer>]) -> bool {
+    /// Whether `c` names one of `buffers`, raw or through its typed view; `sorted`: their addresses, in order.
+    pub(super) fn names_buffer(&self, c: &CachedMirror<B::Descriptor, B::Buffer>, buffers: &[Rc<B::Buffer>], sorted: &[*const B::Buffer]) -> bool {
         match &c.depends {
             Depends::Record | Depends::Resource => false,
-            Depends::Pool(view) => buffers.iter().any(|b| std::ptr::eq(Rc::as_ptr(b), view.buf.as_ptr())),
+            Depends::Pool(view) => sorted.binary_search(&view.buf.as_ptr()).is_ok(),
             Depends::Table => {
                 self.backend.names_any(&c.entry, buffers)
                     || c.typed.as_ref().is_some_and(|(entry, _)| self.backend.names_any(entry, buffers))
@@ -669,23 +679,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `verify`: what the kept rule would have left in slot `index` or written there, `slot` and the snapshot
     /// `cached_mirror` set aside, against what the mirror `made` of it.
-    fn compare_kept(&self, heap: &NativeHeap<B>, index: usize, slot: Option<(usize, B::Descriptor)>, made: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn compare_kept(&self, heap: &NativeHeap<B>, index: usize, slot: Option<(usize, B::Descriptor)>, record: [u8; 12], memory: u64, made: bool) {
         let snapshot = self.mirror_compare.take();
         if let Some((key, was)) = slot {
             let shown = made && heap.shown(index) == Some(key);
             let now = shown.then(|| self.backend.capture_descriptor(&heap.heap, index));
-            self.count_compared(now.map(|now| self.backend.same_descriptor(&was, &now)), "slot", index);
+            self.count_compared(now.map(|now| self.backend.same_descriptor(&was, &now)), "slot", index, || self.retired_since(record));
         }
         if let Some(was) = snapshot {
             let cache = self.mirror_cache.borrow();
             let now = cache.get(&was.stamp.record).filter(|now| made && was.same_metadata(now));
-            self.count_compared(now.map(|now| self.backend.same_descriptor(&was.entry, &now.entry)), "snapshot", index);
+            // The rule answers for the pool table as it was at `memory`, when the table's reading began. The mirror was
+            // made of the pages as they are now, and the title maps others all the while.
+            let raced = || self.retired_since(record) || matches!(&was.depends, Depends::Pool(view) if self.moved_since(view, memory));
+            self.count_compared(now.map(|now| self.backend.same_descriptor(&was.entry, &now.entry)), "snapshot", index, raced);
         }
     }
 
-    /// `same`: `None` where nothing alike was made, else what the backend says of the two entries.
-    fn count_compared(&self, same: Option<Option<bool>>, what: &'static str, index: usize) {
+    /// Whether the title retired the view `record` names, which was there a moment ago.
+    fn retired_since(&self, record: [u8; 12]) -> bool {
+        crate::descriptor::view_records().get(record).is_err()
+    }
+
+    /// Whether the title's pages under `view` were mapped differently after generation `memory`.
+    fn moved_since(&self, view: &PoolView<B::Buffer>, memory: u64) -> bool {
+        let pages = &mut self.mirror_kept.borrow_mut().pages;
+        pages.reach(&self.memory, self.memory.generation());
+        !pages.unchanged(view.start, view.end, memory)
+    }
+
+    /// `same`: `None` where nothing alike was made, else what the backend says of the two entries. `raced`: whether the
+    /// title changed what they show meanwhile, asked where they differ.
+    fn count_compared(&self, same: Option<Option<bool>>, what: &'static str, index: usize, raced: impl FnOnce() -> bool) {
         let mut compared = self.mirror_compared.get();
+        if !matches!(same, Some(Some(_))) && raced() {
+            compared.raced += 1;
+            self.mirror_compared.set(compared);
+            return;
+        }
         match same {
             Some(Some(true)) => compared.same += 1,
             // The same view of the same allocation through another object of the backend's.
@@ -784,7 +816,12 @@ mod tests {
     #[test]
     fn the_key_index_finds_every_record_of_a_key() {
         let mut index = KeyIndex::default();
-        assert_eq!(index.records(7).count(), 0);
+        let records = |index: &mut KeyIndex, key: usize| {
+            let mut found = Vec::new();
+            index.take(key, |r| found.push(r));
+            found
+        };
+        assert_eq!(records(&mut index, 7).len(), 0);
         let record = |n: usize| {
             let mut r = [0u8; 12];
             r[..8].copy_from_slice(&n.to_le_bytes());
@@ -794,14 +831,21 @@ mod tests {
             index.insert(1 + n % 6000, record(n));
         }
         for key in [1, 17, 5999, 6000] {
-            let mut found: Vec<_> = index.records(key).collect();
+            let mut found = records(&mut index, key);
             found.sort_unstable();
             let mut want: Vec<_> = (0..20_000).filter(|n| 1 + n % 6000 == key).map(record).collect();
             want.sort_unstable();
             assert_eq!(found, want);
+            assert_eq!(records(&mut index, key).len(), 0, "taken once");
         }
-        assert_eq!(index.records(6001).count(), 0);
+        assert_eq!(records(&mut index, 6001).len(), 0);
+        // The others of the same buckets are all there still, and a key may come back.
+        index.insert(17, record(3));
+        assert_eq!(records(&mut index, 17), [record(3)]);
+        let left: usize = (1..=6000).map(|key| records(&mut index, key).len()).sum();
+        assert_eq!(left, 20_000 - 4 * 3 - 2, "all but the first four keys' (4, 4, 3 and 3 records)");
+        index.insert(17, record(4));
         index.clear();
-        assert_eq!(index.records(17).count(), 0);
+        assert_eq!(records(&mut index, 17).len(), 0);
     }
 }

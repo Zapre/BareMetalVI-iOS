@@ -317,10 +317,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Snapshots that name one of `buffers` (gone runs', `gone_runs`) go: replayed, they would
     /// write a buffer the host is letting go back into an entry.
     pub(super) fn forget_cached_buffers(&self, buffers: &[Rc<B::Buffer>]) {
+        // A round asks for up to a thousand buffers, against snapshots kept from many frames.
+        let mut sorted: Vec<*const B::Buffer> = if self.keeps_mirrors() { buffers.iter().map(Rc::as_ptr).collect() } else { Vec::new() };
+        sorted.sort_unstable();
         self.mirror_cache.borrow_mut().retain(|record, c| {
             let names = |e: &B::Descriptor| self.backend.names_any(e, buffers);
             let keep = if self.keeps_mirrors() {
-                !self.names_buffer(c, buffers)
+                !self.names_buffer(c, buffers, &sorted)
             } else {
                 !names(&c.entry) && !c.typed.as_ref().is_some_and(|(e, _)| names(e))
             };
