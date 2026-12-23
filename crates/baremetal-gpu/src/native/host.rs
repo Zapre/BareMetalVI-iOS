@@ -6110,7 +6110,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let in_stream = stream.is_some_and(|s| s.pool == pool.id);
             state.seen.note(address, run, in_stream, frame);
             idle.marked(pool.id, at, run.is_some(), frame);
-            view_holes::page(pool.id, at, run.is_some(), || self.texture_pages.borrow().hidden().has(pool.id, at / super::regions::PAGE));
+            view_holes::page(pool.id, at, run.is_some(), || self.texture_hides(pool.id, at));
             self.texture_pages_in_use(pool.id, at, 1);
             if wrote { idle.wrote(pool.id, at); }
             if let Some(t) = traced.as_mut() {

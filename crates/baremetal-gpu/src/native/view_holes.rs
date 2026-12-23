@@ -90,6 +90,17 @@ pub(super) fn page(pool: usize, at: u64, held: bool, texture: impl FnOnce() -> b
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// Whether byte `at` of pool `pool` has no view because it is counted as a texture's. Never
+    /// with `BAREMETAL_POOL_TEXTURE_PAGES` off: the count is then made for the memory trace only.
+    pub(super) fn texture_hides(&self, pool: usize, at: u64) -> bool {
+        super::super::texture_pages::on()
+            && self
+                .texture_pages
+                .borrow()
+                .hidden()
+                .has(pool, at / super::super::regions::PAGE)
+    }
+
     /// The line, when it is due. Called once a sweep.
     pub(super) fn say_view_holes(&self) {
         if !on() {
@@ -181,6 +192,17 @@ mod tests {
             (2, 1, 1),
             "8 was shown in between, 9 not reached again"
         );
+    }
+
+    /// The memory trace counts textures' pages with the switch off too: they hide nothing then.
+    #[test]
+    fn a_counted_page_is_a_textures_only_with_the_switch() {
+        use crate::native::texture_pages::{TexturePages, on};
+        let h = NativeHost::new(Recording::default());
+        h.set_texture_pages(TexturePages::build([(20, 0, 4 * 65536)]));
+        assert!(h.texture_pages.borrow().hidden().has(20, 2));
+        assert_eq!(h.texture_hides(20, 2 * 65536 + 5), on());
+        assert!(!h.texture_hides(20, 9 * 65536));
     }
 
     /// A view with its first page missing is null and has a hole; one with a later page missing is

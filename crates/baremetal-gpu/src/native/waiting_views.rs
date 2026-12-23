@@ -6,7 +6,7 @@
 //! here by their first page: a change finds them without a walk
 //! (`BAREMETAL_UNMAPPED_VIEWS_ALL=0`: they do not wait).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Bytes of a title page.
 const PAGE: u64 = 1 << 16;
@@ -15,19 +15,28 @@ const MOST: usize = 1 << 18;
 
 #[derive(Default)]
 pub struct WaitingViews {
-    /// `(first page, entry)`. An entry written again since may still be here: mirroring it once
-    /// more changes nothing.
+    /// `(first page, entry)`, one page an entry. An entry written again since as something else may
+    /// still be here: mirroring it once more changes nothing.
     by_page: BTreeSet<(u64, u32)>,
+    /// The page each entry waits for. Without it, entries written again and again over new
+    /// addresses would fill the list with pages nothing waits for any more.
+    page_of: HashMap<u32, u64>,
 }
 
 impl WaitingViews {
     /// Entry `index`, whose view at `addr` shows nothing, waits for the page at `addr`.
     pub(crate) fn wait(&mut self, index: usize, addr: u64) {
         if baremetal_core::switch_on!(baremetal_core::switches::UNMAPPED_VIEWS_ALL)
-            && self.by_page.len() < MOST
             && let Ok(index) = u32::try_from(index)
         {
-            self.by_page.insert((addr / PAGE, index));
+            let page = addr / PAGE;
+            if let Some(old) = self.page_of.remove(&index) {
+                self.by_page.remove(&(old, index));
+            }
+            if self.by_page.len() < MOST {
+                self.by_page.insert((page, index));
+                self.page_of.insert(index, page);
+            }
         }
     }
 
@@ -63,6 +72,7 @@ impl WaitingViews {
         });
         for w in &out {
             self.by_page.remove(w);
+            self.page_of.remove(&w.1);
         }
         out.into_iter().map(|(_, index)| index as usize).collect()
     }
@@ -102,5 +112,23 @@ mod tests {
             [8, 3],
             "the log does not reach back: all that are mapped"
         );
+    }
+
+    /// An entry written again over another null address waits for the new page only, so the list
+    /// holds no more than the heap has entries, however often they are written.
+    #[test]
+    fn an_entry_written_again_waits_for_its_new_page_only() {
+        let mut w = WaitingViews::default();
+        for round in 0..80 {
+            for index in 0..4096 {
+                w.wait(index, (round * 4096 + index as u64) * PAGE);
+            }
+        }
+        assert_eq!((w.by_page.len(), w.page_of.len()), (4096, 4096));
+        // There is room for one more, and only the last addresses wake anything.
+        w.wait(5000, 7 * PAGE);
+        assert_eq!(w.ready(None, |a| a < 79 * 4096 * PAGE), [5000]);
+        assert_eq!(w.ready(None, |_| true).len(), 4096);
+        assert!(w.by_page.is_empty() && w.page_of.is_empty());
     }
 }
