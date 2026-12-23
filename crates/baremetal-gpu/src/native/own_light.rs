@@ -19,7 +19,7 @@
 use std::rc::Rc;
 
 use baremetal_backend::backend::ComputeBackend;
-use baremetal_backend::own_light::{CONTROL, Input, InputKind, Origin, OwnPass, Phase, Place, Plan, Side};
+use baremetal_backend::own_light::{Anchor, CONTROL, Input, InputKind, Origin, OwnPass, Phase, Place, Plan, Side};
 use baremetal_backend::resources::{Format, GraphicsBackend};
 
 use super::host::{DescriptorBackend, NativeHost};
@@ -62,8 +62,8 @@ fn asked(
     Some((at, phase == Phase::Run && plan.programs[at].leaves(target)))
 }
 
-/// A mark that has been read: the frame it was in, and itself.
-type Seen<B> = (u64, Rc<Mark<B>>);
+/// A mark that has been read: the frame it was in, its number among all, and itself.
+type Seen<B> = (u64, u64, Rc<Mark<B>>);
 
 /// What a host keeps between submissions.
 pub(super) struct State<B: GraphicsBackend> {
@@ -73,11 +73,13 @@ pub(super) struct State<B: GraphicsBackend> {
     /// By the plan's programs: how many commands this frame has had, and the last one.
     counts: Vec<u32>,
     seen: Vec<Option<Seen<B>>>,
+    /// Marks read so far.
+    read: u64,
 }
 
 impl<B: GraphicsBackend> Default for State<B> {
     fn default() -> Self {
-        State { frame: 0, plan: None, counts: Vec::new(), seen: Vec::new() }
+        State { frame: 0, plan: None, counts: Vec::new(), seen: Vec::new(), read: 0 }
     }
 }
 
@@ -98,10 +100,10 @@ impl<B: GraphicsBackend> State<B> {
         plan
     }
 
-    /// The last command of `input`'s program, of this frame or the one before.
+    /// The last command of `input`'s programs, of this frame or the one before.
     fn source(&self, plan: &Plan, input: &Input) -> Option<&Mark<B>> {
-        let (frame, mark) = self.seen[plan.find(input.program)?].as_ref()?;
-        (frame + 1 >= self.frame).then_some(&**mark)
+        let seen = input.programs.iter().filter_map(|&id| self.seen[plan.find(id)?].as_ref());
+        seen.filter(|s| s.0 + 1 >= self.frame).max_by_key(|s| s.1).map(|s| &*s.2)
     }
 }
 
@@ -155,12 +157,13 @@ impl<'c, B: DescriptorBackend> Step<'c, B> {
         let plan = state.take(mark.plan);
         let Some(program) = plan.find(id) else { return Vec::new() };
         state.counts[program] += 1;
-        state.seen[program] = Some((state.frame, mark.clone()));
-        let nth = state.counts[program];
+        state.read += 1;
+        state.seen[program] = Some((state.frame, state.read, mark.clone()));
+        let count = |anchor: &Anchor| anchor.programs.iter().filter_map(|&id| plan.find(id)).map(|at| state.counts[at]).sum::<u32>();
         let passes = |side: Side| {
             let named = &plan.programs[program];
             let of = if side == Side::Before { &named.before } else { &named.after };
-            let here = of.iter().copied().filter(|&p| plan.passes[p].anchor.nth == nth);
+            let here = of.iter().copied().filter(|&p| plan.passes[p].anchor.nth == count(&plan.passes[p].anchor));
             here.filter_map(|p| make(host, &state, plan, p, mark.run)).collect::<Vec<_>>()
         };
         let mut now = passes(Side::Before);
@@ -193,6 +196,12 @@ fn make<B: DescriptorBackend>(host: &NativeHost<B>, state: &State<B>, plan: &'st
     }
 }
 
+/// `input`'s programs as the file has them.
+fn names(input: &Input) -> String {
+    let names: Vec<String> = input.programs.iter().map(|id| format!("{id:016x}")).collect();
+    names.join("|")
+}
+
 fn put_together<B: DescriptorBackend>(
     host: &NativeHost<B>,
     state: &State<B>,
@@ -203,10 +212,10 @@ fn put_together<B: DescriptorBackend>(
     let pass = &plan.passes[p];
     let source = |i: usize| {
         let input = &pass.inputs[i];
-        let mark = state.source(plan, input).ok_or_else(|| format!("no command of {:016x} before it", input.program))?;
+        let mark = state.source(plan, input).ok_or_else(|| format!("no command of {} before it", names(input)))?;
         Ok::<_, String>((input, mark))
     };
-    let nothing = |input: &Input, what: &str| format!("{:016x} {:?} is no {what}", input.program, input.place);
+    let nothing = |input: &Input, what: &str| format!("{:?} of {} is no {what}", input.place, names(input));
     let texture = |from: Origin| {
         let Origin::Title(i) = from else { return Ok(None) };
         let (input, mark) = source(i)?;

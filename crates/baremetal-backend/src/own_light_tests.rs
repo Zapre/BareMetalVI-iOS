@@ -40,8 +40,8 @@ fn a_plan_file_says_what_goes_and_what_comes() {
     assert_eq!(plan.source.as_deref(), Some("light.metal"));
     let [shade, put] = &plan.passes[..] else { panic!("two passes") };
     assert_eq!(shade.run, Run::Kernel { name: "shade_main".into(), group: [16, 8, 1], grid: Grid::Written(2) });
-    assert_eq!(shade.anchor, Anchor { program: B, side: Side::Before, nth: 2 });
-    assert_eq!(shade.inputs[0], Input { program: A, place: Place::Table { slot: 3, entry: 12 }, kind: InputKind::Read });
+    assert_eq!(shade.anchor, Anchor { programs: vec![B], side: Side::Before, nth: 2 });
+    assert_eq!(shade.inputs[0], Input { programs: vec![A], place: Place::Table { slot: 3, entry: 12 }, kind: InputKind::Read });
     assert_eq!(shade.inputs[1].place, Place::Depth);
     assert_eq!(shade.textures[2], TextureArg { index: 2, write: true, from: Origin::Image(0) });
     assert_eq!(shade.inputs[shade.buffers[0].input].kind, InputKind::Buffer { offset: 0, bytes: 0 });
@@ -52,7 +52,7 @@ fn a_plan_file_says_what_goes_and_what_comes() {
     assert_eq!(shade.inputs[4].place, Place::Root { slot: 1 });
     assert_eq!(shade.frame_at, Some(24));
     assert_eq!(put.run, Run::Draw { vertex: None, fragment: "put_main".into(), blend: Blend::Add });
-    assert_eq!(put.anchor, Anchor { program: B, side: Side::After, nth: 1 });
+    assert_eq!(put.anchor, Anchor { programs: vec![B], side: Side::After, nth: 1 });
     assert_eq!(put.targets.iter().map(|t| t.load).collect::<Vec<_>>(), [Load::Load, Load::Any]);
 
     assert_eq!(plan.programs.len(), 3);
@@ -66,6 +66,18 @@ fn a_plan_file_says_what_goes_and_what_comes() {
     assert!(!into(Format::Rg11b10Float, [640, 360]) && !into(Format::Rgba8Unorm, [1280, 720]));
     assert!(!b.leaves(|_| None), "no target");
     assert_eq!(plan.find(A ^ 1), None);
+}
+
+#[test]
+fn programs_can_stand_for_one_another() {
+    let text = "source s\npass p\nkernel k\nbefore 8899aabbccddeeff|0011223344556677 3\ntexture 0 write 0011223344556677|8899aabbccddeeff o0";
+    let plan = Plan::parse(text).unwrap();
+    assert_eq!(plan.passes[0].anchor, Anchor { programs: vec![A, B], side: Side::Before, nth: 3 });
+    for id in [A, B] {
+        let program = &plan.programs[plan.find(id).unwrap()];
+        assert_eq!((&program.before[..], &program.reads[..]), (&[0][..], &[(0, 0)][..]));
+    }
+    assert!(Plan::parse(&text.replace('|', "||")).is_err());
 }
 
 #[test]

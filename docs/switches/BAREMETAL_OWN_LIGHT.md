@@ -56,7 +56,7 @@ In a pass:
 | `grid <x> <y> <z>`, `grid written`, `grid written/2` | its threads: a number, or as many as the first texture it writes has texels (without the line), or half of that each way |
 | `draw <fragment>` or `draw <vertex> <fragment>` | one triangle over the whole target. Without a vertex function ours is used, which gives `float4 [[position]]` and `float2 [[user(uv)]]` |
 | `blend none`, `add`, `over`, `multiply` | how a draw goes onto its targets |
-| `before <hash> [<n>]`, `after <hash> [<n>]` | where it runs: at the n-th command of that program in the frame (the first without a number), in the order the queue runs them. The program may be one that is left out |
+| `before <hash> [<n>]`, `after <hash> [<n>]` | where it runs: at the n-th command of that program in the frame (the first without a number), in the order the queue runs them. The program may be one that is left out. `<hash>\|<hash>`: several, counted together |
 | `texture <index> read\|write <what>` | a texture of the function |
 | `target <index> <what> [load\|any\|clear]` | a colour target of a draw; `any`: every pixel is drawn, so nothing is read |
 | `buffer <index> <hash> <place> [<bytes>]` | a title buffer to read, index 1 or more |
@@ -65,7 +65,7 @@ In a pass:
 | `frame <at>` | the number of the frame, an integer |
 
 `<what>` is `image <name>`, or `<hash> <place>`: what the last command of that program had bound there, in this
-frame or the one before. A place is
+frame or the one before. `<hash>|<hash>` takes the last command of any of them (a program that has variants). A place is
 
 - `r<slot>.<entry>`: an entry of the descriptor table at a root slot, both as the title's root signature counts;
 - `r<slot>`: a buffer's address or constants in the root slot itself (for `buffer`, `<bytes>` is then needed);

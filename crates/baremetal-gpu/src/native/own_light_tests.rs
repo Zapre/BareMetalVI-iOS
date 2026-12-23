@@ -260,3 +260,28 @@ fn numbers_change_while_the_pass_runs() {
     let words: Vec<u32> = f.host.backend.own.borrow().iter().map(|o| o.1[0]).collect();
     assert_eq!(words, [1, 1, 1, 2, 2]);
 }
+
+/// Programs that stand for one another are counted together, and the last one's bindings are taken.
+#[test]
+fn whichever_of_several_programs_runs_is_taken() {
+    let mut f = Frame::new(
+        "source s\npass p\nkernel k\nafter 0011223344556677|8899aabbccddeeff 2
+texture 0 write 0011223344556677|8899aabbccddeeff o0",
+    );
+    let targets = [Format::R32Float, Format::R8Unorm].map(target);
+    let mut frame = |order: [u64; 3]| {
+        for (id, lit) in order.into_iter().zip([0, 1, 0]) {
+            f.list.set_render_targets(std::slice::from_ref(&targets[lit]), None);
+            f.dispatch(id);
+        }
+        let passes = f.submit();
+        f.present();
+        passes
+    };
+    frame([LIGHT, LIGHT, OTHER]);
+    let expected = [("compute", 2), ("own", 0), ("compute", 1)];
+    assert_eq!(frame([PUT, LIGHT, PUT]), expected);
+    assert_eq!(frame([LIGHT, PUT, OTHER]), expected);
+    let taken: Vec<_> = f.host.backend.own.borrow().iter().map(|o| o.2[0]).collect();
+    assert_eq!(taken, [Some(Format::R8Unorm); 2]);
+}

@@ -44,10 +44,10 @@ pub enum Place {
     Depth,
 }
 
-/// Something of the title's a pass takes, from the last command of `program` before it.
+/// Something of the title's a pass takes, from the last command before it of any of `programs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Input {
-    pub program: u64,
+    pub programs: Vec<u64>,
     pub place: Place,
     pub kind: InputKind,
 }
@@ -146,10 +146,11 @@ pub enum Side {
     After,
 }
 
-/// Where in the title's frame a pass runs: at the `nth` command (from 1) of `program`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where in the title's frame a pass runs: at the `nth` command (from 1) of `programs`, counted
+/// together.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
-    pub program: u64,
+    pub programs: Vec<u64>,
     pub side: Side,
     pub nth: u32,
 }
@@ -284,6 +285,14 @@ fn hash(word: Option<&str>) -> Result<u64, String> {
     program_id(word).ok_or_else(|| format!("\"{word}\" is no program's hash (16 hexadecimal digits)"))
 }
 
+/// `<hash>`, or several with `|` between them: a program and those that may stand in its place.
+fn hashes(word: Option<&str>) -> Result<Vec<u64>, String> {
+    let mut ids = word.unwrap_or_default().split('|').map(|w| hash(Some(w).filter(|w| !w.is_empty()))).collect::<Result<Vec<_>, _>>()?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// `r<slot>.<entry>`, `r<slot>`, `o<n>` or `depth`, and `+<bytes>` behind it.
 fn place(word: Option<&str>) -> Result<(Place, usize), String> {
     let word = word.ok_or("the place is missing (r<slot>.<entry>, r<slot>, o<n> or depth)")?;
@@ -338,8 +347,8 @@ impl Draft {
         Ok(())
     }
 
-    fn input(&mut self, program: u64, place: Place, kind: InputKind) -> usize {
-        self.inputs.push(Input { program, place, kind });
+    fn input(&mut self, programs: Vec<u64>, place: Place, kind: InputKind) -> usize {
+        self.inputs.push(Input { programs, place, kind });
         self.inputs.len() - 1
     }
 
@@ -351,11 +360,11 @@ impl Draft {
             let at = images.iter().position(|i| i.name == name);
             return at.map(Origin::Image).ok_or_else(|| format!("no image \"{name}\" above this line"));
         }
-        let program = hash(first)?;
+        let programs = hashes(first)?;
         match place(words.next())? {
             (Place::Root { .. }, _) => Err("a root slot itself holds no texture: r<slot>.<entry>".into()),
             (_, 1..) => Err("a texture has no offset".into()),
-            (place, 0) => Ok(Origin::Title(self.input(program, place, kind))),
+            (place, 0) => Ok(Origin::Title(self.input(programs, place, kind))),
         }
     }
 
@@ -418,13 +427,13 @@ impl Draft {
                 if self.anchor.is_some() {
                     return Err("the pass has its place already".into());
                 }
-                let program = hash(words.next())?;
+                let programs = hashes(words.next())?;
                 let nth = match words.next() {
                     Some(n) => n.parse().ok().filter(|&n| n > 0).ok_or("which of its commands is counted from 1")?,
                     None => 1,
                 };
                 let side = if key == "before" { Side::Before } else { Side::After };
-                self.anchor = Some(Anchor { program, side, nth });
+                self.anchor = Some(Anchor { programs, side, nth });
             }
             "texture" => {
                 let index = index(words.next())?;
@@ -463,7 +472,7 @@ impl Draft {
                 if index == 0 || self.buffers.iter().any(|b| b.index == index) {
                     return Err("buffer 0 is the constants', and each other is given once".into());
                 }
-                let program = hash(words.next())?;
+                let programs = hashes(words.next())?;
                 let (place, offset) = place(words.next())?;
                 let bytes = words.next().map(|w| whole(w).ok_or("how many bytes")).transpose()?;
                 let bytes = match place {
@@ -471,7 +480,7 @@ impl Draft {
                     Place::Root { .. } => bytes.filter(|&n| n > 0).ok_or("a root slot's buffer needs its bytes: r<slot> <bytes>")?,
                     _ => return Err("a target is no buffer".into()),
                 };
-                let input = self.input(program, place, InputKind::Buffer { offset, bytes });
+                let input = self.input(programs, place, InputKind::Buffer { offset, bytes });
                 self.buffers.push(BufferArg { index, input });
             }
             "number" | "integer" => {
@@ -497,7 +506,7 @@ impl Draft {
                 let mut n = || words.next().and_then(whole).ok_or("where in the constants, and how many?");
                 let (at, count) = (n()?, n()?);
                 self.room(at, count)?;
-                let program = hash(words.next())?;
+                let programs = hashes(words.next())?;
                 let (place, offset) = place(words.next())?;
                 if matches!(place, Place::Color(_) | Place::Depth) {
                     return Err("a target has no constants".into());
@@ -505,7 +514,7 @@ impl Draft {
                 if offset % 4 != 0 {
                     return Err("words start at a multiple of 4 bytes".into());
                 }
-                self.input(program, place, InputKind::Words { at, count, offset });
+                self.input(programs, place, InputKind::Words { at, count, offset });
             }
             _ => return Err(format!("\"{key}\" is nothing a plan has")),
         }
@@ -652,12 +661,16 @@ impl Plan {
         }
         for (p, pass) in self.passes.iter().enumerate() {
             for (i, input) in pass.inputs.iter().enumerate() {
-                of(&mut programs, input.program).reads.push((p, i));
+                for &id in &input.programs {
+                    of(&mut programs, id).reads.push((p, i));
+                }
             }
-            let at = of(&mut programs, pass.anchor.program);
-            match pass.anchor.side {
-                Side::Before => at.before.push(p),
-                Side::After => at.after.push(p),
+            for &id in &pass.anchor.programs {
+                let at = of(&mut programs, id);
+                match pass.anchor.side {
+                    Side::Before => at.before.push(p),
+                    Side::After => at.after.push(p),
+                }
             }
         }
         self.programs = programs.into_values().collect();
@@ -678,7 +691,7 @@ impl Plan {
     /// Whether the passes take the same things at the same places as `other`'s: what was found for
     /// one then serves the other, which differs in numbers.
     pub fn same_inputs(&self, other: &Plan) -> bool {
-        let shape = |p: &Plan| p.passes.iter().map(|p| (p.anchor, p.inputs.clone())).collect::<Vec<_>>();
+        let shape = |p: &Plan| p.passes.iter().map(|p| (p.anchor.clone(), p.inputs.clone())).collect::<Vec<_>>();
         shape(self) == shape(other)
     }
 }
