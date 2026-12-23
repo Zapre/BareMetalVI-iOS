@@ -31,6 +31,8 @@ pub(in crate::native) struct Recording {
     #[allow(clippy::type_complexity)]
     meanwhile: RefCell<Vec<(u64, Box<dyn FnOnce()>)>>,
     wraps: RefCell<Vec<(usize, usize)>>,
+    /// Where each alias of the title's mapping was said to have its pages in the pools.
+    alias_pages: RefCell<Vec<Vec<(usize, usize)>>>,
     spans: RefCell<Vec<SpanPieces>>,
     /// Each span's pieces by its address, which no two share and nothing reads.
     span_pieces: RefCell<std::collections::BTreeMap<usize, SpanPieces>>,
@@ -287,6 +289,18 @@ impl ComputeBackend for Recording {
     ) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
         Ok(RecordedBuffer { _memory: None, release: Some(Rc::new(ReleaseToken(released))), wraps: Some((p as usize, n)), alive: Rc::default() })
+    }
+    fn wrap_watched(&self, wrap: baremetal_backend::backend::Wrap<'_>, gone: Arc<AtomicBool>) -> Result<(RecordedBuffer, *mut u8), String> {
+        use baremetal_backend::backend::Wrap;
+        gone.store(true, std::sync::atomic::Ordering::Release);
+        match wrap {
+            Wrap::Memory(p, n) => self.wrap_title_memory(p, n).map(|b| (b, p)),
+            Wrap::Span(n, pieces) => self.wrap_title_span(n, pieces),
+            Wrap::Alias(p, n, pages) => {
+                self.alias_pages.borrow_mut().push(pages.to_vec());
+                self.wrap_title_alias(p, n).map(|b| (b, p))
+            }
+        }
     }
     fn reclaim_completed(&self) {
         self.reclaims.set(self.reclaims.get() + 1);
@@ -1776,6 +1790,10 @@ fn copied_wraps_follow_remaps_and_gaps_with_one_comparison_walk() {
     let aliases = h.aliases.borrow();
     let (signature, _, _, new) = &aliases[&(VA as u64, (VA + 2 * PAGE) as u64)];
     assert!(!Rc::ptr_eq(&old, new));
+    // Each wrap knows where its own pages lie in the pool, whatever the title maps there later
+    // (`baremetal_metal::wire_ready` looks at them there).
+    let [first, second] = [2, 3].map(|n| vec![(pool.base, PAGE), (pool.base + n * PAGE, PAGE)]);
+    assert_eq!(*h.backend.alias_pages.borrow(), [first, second]);
     assert!(heap.title_views.borrow().values().all(|v| v.2 == Some(*signature)));
     drop(aliases);
     h.memory.unmapped(VA + PAGE, PAGE);

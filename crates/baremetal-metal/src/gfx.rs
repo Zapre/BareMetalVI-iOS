@@ -1794,7 +1794,7 @@ impl Metal {
             outside: Cell::new((0, 0)),
             step_wait: Cell::new(None),
             published_at: Cell::new(None),
-            used: Cell::new(0),
+            used: crate::wire_ready::heap_made(),
             named_next: Cell::new(0),
             kept: Rc::downgrade(&self.kept_until_done),
         };
@@ -5117,6 +5117,7 @@ impl Metal {
             match op {
                 BlitOp::Copy { src, dst, len } => {
                     crate::value_trace::touches("a copy from a buffer", dst.1 as usize, *len, &format_args!("from {:#x}", src.1 as usize));
+                    [src, dst].map(|b| b.0.named());
                     // SAFETY: both ranges lie inside live buffers (the caller resolved them).
                     unsafe {
                         e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
@@ -5140,6 +5141,7 @@ impl Metal {
                         ));
                     }
                     crate::value_trace::write("encoded for the GPU", crate::metal::since_start(), dst.1 as usize, *len, *value);
+                    dst.0.named();
                     e.fillBuffer_range_value(&dst.0.buf, NSRange::new(o, *len), *value);
                 }
                 BlitOp::CopyTexture {
@@ -5299,6 +5301,7 @@ impl Metal {
                     ) else {
                         continue;
                     };
+                    src.0.named();
                     // SAFETY: buffer bounds, pitches, alignments, and texture region are validated above.
                     unsafe {
                         e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
@@ -5341,6 +5344,7 @@ impl Metal {
                         continue;
                     };
                     crate::value_trace::touches("a copy from a texture", dst.1 as usize, *len, &src.format);
+                    dst.0.named();
                     // SAFETY: buffer bounds, pitches, alignments, and texture region are validated above.
                     unsafe {
                         e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
@@ -5803,6 +5807,7 @@ impl Metal {
         let needed = !(set_on_queue && b.is_resident());
         if needed {
             self.count(|c| c.use_resource += 1);
+            b.named();
         }
         needed
     }

@@ -85,7 +85,9 @@ pub struct RootLayout {
 pub enum Wrap<'a> {
     Memory(*mut u8, usize),
     Span(usize, &'a [(usize, *mut u8, usize)]),
-    Alias(*mut u8, usize),
+    /// With where in their pools its pages are now, `(address, length)`: the title may map others at
+    /// the address later, and the buffer keeps these.
+    Alias(*mut u8, usize, &'a [(usize, usize)]),
 }
 
 /// Stage bit in [`HeapAccess::all_stages`] for compute, vertex, or mesh shaders.
@@ -267,7 +269,7 @@ pub trait ComputeBackend {
         match wrap {
             Wrap::Memory(ptr, len) => self.wrap_title_memory(ptr, len).map(|b| (b, ptr)),
             Wrap::Span(len, pieces) => self.wrap_title_span(len, pieces),
-            Wrap::Alias(ptr, len) => self.wrap_title_alias(ptr, len).map(|b| (b, ptr)),
+            Wrap::Alias(ptr, len, _) => self.wrap_title_alias(ptr, len).map(|b| (b, ptr)),
         }
     }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows

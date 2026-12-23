@@ -561,6 +561,12 @@ impl Buffer {
         self.resident.borrow().is_some()
     }
 
+    /// An encoder is told of this buffer now, so its command buffer has it wired
+    /// (`BAREMETAL_WIRE_READY`).
+    pub(crate) fn named(&self) {
+        crate::wire_ready::named(self.title.as_ref());
+    }
+
     /// The allocation heap entries over this buffer name, raw or through a typed view of it (the
     /// key of a heap's ownership, `gfx::Heap`).
     pub fn allocation(&self) -> usize {
@@ -573,14 +579,16 @@ fn allocation_of(buf: &ProtocolObject<dyn MTLBuffer>) -> usize {
     (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize
 }
 
-/// [`Buffer::title`] of a no-copy buffer over `[at, at + len)`, whose deallocator sets `gone`.
+/// [`Buffer::title`] of a no-copy buffer over `[at, at + len)` (an alias: over the pools' `in_pools`),
+/// whose deallocator sets `gone`.
 fn title_range(
     buf: &ProtocolObject<dyn MTLBuffer>,
     at: *const u8,
     len: usize,
+    in_pools: &[(usize, usize)],
     gone: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Option<std::sync::Arc<crate::wire_ready::Range>> {
-    crate::wire_ready::made(allocation_of(buf), at as usize, len, gone.cloned())
+    crate::wire_ready::made(allocation_of(buf), || crate::wire_ready::places(at as usize, len, in_pools), gone.cloned())
 }
 
 /// `MTLResidencySet` exists (macOS 15 and later).
@@ -1534,7 +1542,7 @@ impl ComputeBackend for Metal {
         .ok_or_else(|| refused_wrap(&self.dev, ptr, len))?;
         let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
-            title: title_range(&buf, ptr, len, None),
+            title: title_range(&buf, ptr, len, &[], None),
             buf,
             base: ptr,
             pool: true,
@@ -1555,9 +1563,13 @@ impl ComputeBackend for Metal {
         use baremetal_backend::backend::Wrap;
         // Wait-free signal only, as for `wrap_title_memory_tracked`: a Metal thread may run it.
         let signal = gone.clone();
+        let mut in_pools: &[(usize, usize)] = &[];
         let (ptr, len, pool, stitched) = match wrap {
             Wrap::Memory(ptr, len) => (ptr, len, true, false),
-            Wrap::Alias(ptr, len) => (ptr, len, false, false),
+            Wrap::Alias(ptr, len, pages) => {
+                in_pools = pages;
+                (ptr, len, false, false)
+            }
             Wrap::Span(len, pieces) => {
                 let (ptr, len) = crate::mem::Stitch::new(len, pieces)?.into_raw();
                 (ptr, len, false, true)
@@ -1596,7 +1608,7 @@ impl ComputeBackend for Metal {
         let compute_pool_range = if pool { self.compute_pool_ranges.track(&buf, ptr, len) } else { None };
         Ok((
             Buffer {
-                title: title_range(&buf, ptr, len, Some(&gone)),
+                title: title_range(&buf, ptr, len, in_pools, Some(&gone)),
                 buf,
                 base: ptr,
                 pool,
@@ -1633,7 +1645,7 @@ impl ComputeBackend for Metal {
         }
         .ok_or_else(|| refused_wrap(&self.dev, ptr, len))?;
         Ok(Buffer {
-            title: title_range(&buf, ptr, len, Some(&released)),
+            title: title_range(&buf, ptr, len, &[], Some(&released)),
             buf,
             base: ptr,
             // Short-lived host buffers stay encoder-named instead of joining the queue pool set,
@@ -1672,7 +1684,7 @@ impl ComputeBackend for Metal {
         };
         Ok((
             Buffer {
-                title: title_range(&buf, ptr, len, None),
+                title: title_range(&buf, ptr, len, &[], None),
                 buf,
                 base: ptr,
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
@@ -1701,7 +1713,7 @@ impl ComputeBackend for Metal {
         }
         .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
         Ok(Buffer {
-            title: title_range(&buf, ptr, len, None),
+            title: title_range(&buf, ptr, len, &[], None),
             buf,
             base: ptr,
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
