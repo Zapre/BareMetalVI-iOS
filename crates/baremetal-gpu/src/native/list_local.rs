@@ -22,6 +22,7 @@ use baremetal_backend::own_light::Plan;
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
 use baremetal_metal::metal::Metal;
 
+use super::own_light::Named;
 use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
