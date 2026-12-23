@@ -262,6 +262,8 @@ mod tests {
             _: &(),
             work: &PassSubmission<'_, Self>,
         ) -> Result<(), SubmitFailure> {
+            let resident = self.resident.borrow();
+            assert!(crate::native::vertex_tests::buffers_named(work.passes).iter().all(|b| resident.contains(b)));
             for pass in work.passes {
                 match pass {
                     Pass::Compute(dispatches) => {
