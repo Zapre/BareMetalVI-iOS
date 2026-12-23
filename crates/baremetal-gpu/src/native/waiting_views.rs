@@ -15,8 +15,7 @@ const MOST: usize = 1 << 18;
 
 #[derive(Default)]
 pub struct WaitingViews {
-    /// `(first page, entry)`, one page an entry. An entry written again since as something else may
-    /// still be here: mirroring it once more changes nothing.
+    /// `(first page, entry)`, one page an entry, until the entry is written again ([`Self::forget`]).
     by_page: BTreeSet<(u64, u32)>,
     /// The page each entry waits for. Without it, entries written again and again over new
     /// addresses would fill the list with pages nothing waits for any more.
@@ -30,14 +29,41 @@ impl WaitingViews {
             && let Ok(index) = u32::try_from(index)
         {
             let page = addr / PAGE;
-            if let Some(old) = self.page_of.remove(&index) {
-                self.by_page.remove(&(old, index));
-            }
+            self.drop_entry(index);
             if self.by_page.len() < MOST {
                 self.by_page.insert((page, index));
                 self.page_of.insert(index, page);
+            } else {
+                static FULL: std::sync::Once = std::sync::Once::new();
+                FULL.call_once(|| {
+                    tracing::warn!(
+                        entries = MOST,
+                        "a heap's list of null views that wait for their page is full: more stay null until every page of theirs is mapped (said once)"
+                    );
+                });
             }
         }
+    }
+
+    /// Entry `index` is written again: what it showed before waits no more.
+    pub(crate) fn forget(&mut self, index: usize) {
+        if !self.page_of.is_empty()
+            && let Ok(index) = u32::try_from(index)
+        {
+            self.drop_entry(index);
+        }
+    }
+
+    fn drop_entry(&mut self, index: u32) {
+        if let Some(old) = self.page_of.remove(&index) {
+            self.by_page.remove(&(old, index));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        assert_eq!(self.by_page.len(), self.page_of.len());
+        self.by_page.len()
     }
 
     /// The entries whose first page is mapped now (`mapped`, of its address), of those whose
@@ -130,5 +156,23 @@ mod tests {
         assert_eq!(w.ready(None, |a| a < 79 * 4096 * PAGE), [5000]);
         assert_eq!(w.ready(None, |_| true).len(), 4096);
         assert!(w.by_page.is_empty() && w.page_of.is_empty());
+    }
+
+    /// A full list takes no more, and has room again for each entry that is written again.
+    #[test]
+    fn a_full_list_has_room_again_once_an_entry_is_forgotten() {
+        let mut w = WaitingViews::default();
+        for index in 0..MOST + 2 {
+            w.wait(index, index as u64 * PAGE);
+        }
+        assert_eq!(w.len(), MOST);
+        w.forget(MOST);
+        w.forget(7);
+        w.forget(7);
+        assert_eq!(w.len(), MOST - 1);
+        w.wait(MOST, 3 * PAGE);
+        assert_eq!(w.len(), MOST);
+        let at = |page: u64| (page * PAGE) as usize;
+        assert_eq!(w.ready(Some(&[(at(3), at(8))]), |_| true), [3, MOST, 4, 5, 6]);
     }
 }

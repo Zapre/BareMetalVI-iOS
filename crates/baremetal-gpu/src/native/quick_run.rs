@@ -162,7 +162,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let planes = u8::from(addresses.is_some()) | (u8::from(strides.is_some()) << 1);
         let (mut typed, mut images) = (heap.typed_pending.borrow_mut(), heap.images.borrow_mut());
         let (mut spanned, mut unmapped) = (heap.spanned.borrow_mut(), heap.unmapped.borrow_mut());
-        let mut own = heap.own_buffers.borrow_mut();
+        let (mut own, mut waiting) = (heap.own_buffers.borrow_mut(), heap.waiting.borrow_mut());
         let (mut uavs, mut srvs, mut depth) = (
             heap.twin_uavs.borrow_mut(),
             heap.twin_srvs.borrow_mut(),
@@ -175,6 +175,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && srvs.is_empty()
             && depth.is_empty());
         let mut forget_views = |index| {
+            waiting.forget(index);
             if has_views {
                 spanned.remove(&index);
                 unmapped.remove(&index);

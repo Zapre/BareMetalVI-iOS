@@ -5499,6 +5499,43 @@ fn a_null_view_past_the_retry_list_shows_the_pages_there_are() {
     std::hint::black_box(records);
 }
 
+/// A view that waits past the 4,096 and is written over by one that shows something waits no more,
+/// on the general path and on the quick one: dead entries would fill the list in a long session.
+#[test]
+fn a_null_view_written_again_waits_no_more() {
+    use crate::descriptor::{View, record};
+    const PAGE: usize = 65536;
+    for quick in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.quick_run = quick_run::Switch::new(mirror_cache::PrepMode::On);
+        let records = vec![0u32; 8 * 4100];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4100).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 1 << 20, memory_entry: None };
+        let va = 0x7100_0000;
+        h.memory.mapped(va, PAGE, &pool, 0);
+        for i in 0..4100u64 {
+            record(start + 32 * i, View::Constant((va + 64 * PAGE) as u64, 512));
+            assert!(h.mirror(start + 32 * i).is_err());
+        }
+        assert_eq!(heap.waiting.borrow().len(), 4);
+        for i in 4096..4099usize {
+            let handle = start + 32 * i as u64;
+            record(handle, View::Constant((va + 256 * (i - 4096)) as u64, 256));
+            if !quick {
+                h.mirror(handle).unwrap();
+            }
+        }
+        if quick {
+            let binding = Binding { table_entries: vec![(0, 3)], ..Binding::default() };
+            h.remirror_tables(&[Some(Root::Table(heap.clone(), 4096))], Some(&binding));
+        }
+        assert_eq!(heap.heap.borrow()[&4098], (pool.base + 512, 256));
+        assert_eq!(heap.waiting.borrow().len(), 1, "quick: {quick}");
+        std::hint::black_box(records);
+    }
+}
+
 #[test]
 fn overlapping_heaps_recover_the_unmapped_slot() {
     use crate::descriptor::{View, record};

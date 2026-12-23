@@ -3922,6 +3922,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut unmapped = heap.unmapped.borrow_mut();
             if !unmapped.is_empty() { unmapped.remove(&index); }
         }
+        heap.waiting.borrow_mut().forget(index);
         heap.shows_own(index, None);
         {
             let mut uavs = heap.twin_uavs.borrow_mut();
