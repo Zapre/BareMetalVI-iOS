@@ -31,6 +31,8 @@ use super::xgameruntime::{
 use super::{storage, xuser};
 use crate::runtime;
 
+pub(crate) mod kept;
+
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
     0xe629,

@@ -41,6 +41,8 @@ super::switches! {
         "Pools: anon; file = temp files, outside the footprint; file:<MiB> large ones; file-below:<MiB> small ones; ,clean";
     QUEUE_YIELD: Bool = "on", Host, KillSwitch, UnlessZero,
         "The title's job queue gives its core away while it waits for another thread's push; 0 = it spins; needs a new lift";
+    SAVES_KEPT: Int = "0", Host, Experimental, Value,
+        "Copies of the game's saves, one per start that finds them changed: so many of the newest stay, and the last day's";
     SOUND_ROUND_MS: Int = "the title's", Host, Experimental, Value,
         "Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
@@ -51,6 +53,8 @@ super::switches! {
         "The title's budget for streamed textures and geometry in MiB, only ever lowered; title = its own (3977 as a Series S)";
     STREAM_GIVE_BACK: String = "2 on iOS, else off", Host, Experimental, Value,
         "Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried";
+    STREAM_GROW: Int = "off", Host, Experimental, Value,
+        "MiB the streaming budget may grow to in play, by 128 while the title refuses and memory has room; serve 3072";
     STREAM_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     STREAM_RELIEF: String = "off", Host, Experimental, Value,
@@ -319,6 +323,8 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    COVERED_KEEP_KIB: Int = "0", Gpu, Experimental, Value,
+        "Covered copies of at most this many KiB keep their heap entries until none shows them (16 to try); 0: none do";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,
@@ -620,6 +626,8 @@ super::switches! {
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_MARKS: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: writes, mappings and placements the host hears of say which textures are read again, before work names them";
+    TEXTURE_PATIENCE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: the budget shrinks shown textures after 5 s unnamed, its last resort after 10 s past the wired ceiling, undone first";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_SUBRESOURCE_SYNC: Bool = "off", Gpu, Experimental, OnlyOne,

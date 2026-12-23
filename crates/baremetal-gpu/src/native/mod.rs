@@ -42,6 +42,22 @@ pub fn kernel_holds_submissions() -> bool {
     false
 }
 
+/// The draws the title has recorded since its start (the frame log's `recorded`); none without Metal.
+/// The budget of streamed memory that grows (`baremetal_hle`'s `stream_budget::grow`) tells a world
+/// from a loading screen by them.
+pub fn draws_recorded() -> u64 {
+    #[cfg(target_vendor = "apple")]
+    return glue::draw_counts().0;
+    #[cfg(not(target_vendor = "apple"))]
+    0
+}
+
+/// Bytes of the phone's wired memory past which the texture budget comes down
+/// (`BAREMETAL_TEXTURE_WIRED_CEILING_MB`); 0: no ceiling. The budget of streamed memory stays under it.
+pub fn wired_ceiling() -> u64 {
+    textures::shrink::ceiling()
+}
+
 #[cfg(target_vendor = "apple")]
 mod ab;
 pub mod addr;

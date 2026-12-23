@@ -841,7 +841,10 @@ fn prepare(start: Start) -> Result<Running> {
         cache = %cfg.cache_dir.display(),
         "boot: title named"
     );
-    crate::runtime::set_title(crate::runtime::Title { storage, ..title });
+    let title = crate::runtime::Title { storage, ..title };
+    // `BAREMETAL_SAVES_KEPT`: a copy of the saves, before the title can touch them.
+    crate::modules::xgamesave::kept::start(&title.saves());
+    crate::runtime::set_title(title);
     if let Some(console) = console {
         crate::console::set(console);
     }
