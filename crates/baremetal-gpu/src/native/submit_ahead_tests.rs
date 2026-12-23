@@ -751,3 +751,28 @@ fn the_helper_takes_what_comes_next_first() {
         until("the next names", || !all[1].names.is_open());
     });
 }
+
+/// Hundreds of buffers may come and go between a scan and its use: the submit thread asks for each
+/// whether the scan went by it, with the title lock held.
+#[test]
+fn buffers_that_come_and_go_elsewhere_cost_the_question_little() {
+    let w = World::new(0xb0f5, false);
+    let buffers = w.title.host.copy_buffers();
+    let mut read = Read::begin(&w.env());
+    // More than one submission of the title's goes by, and no order to find one in.
+    read.asked = (0..40_000).map(|i| i * 7919 % 40_000 * 64).collect();
+    read.seal();
+    for i in 0..1000 {
+        buffers.set(0x9_0000_0000 + i * 64, Some((0x1000, 64)));
+    }
+    let ask = || {
+        let from = Instant::now();
+        assert!(read.still_true(&w.memory, &buffers));
+        from.elapsed()
+    };
+    let best = (0..20).map(|_| ask()).min().unwrap();
+    println!("asked after 1,000 buffers came: {best:?}");
+    assert!(best < Duration::from_millis(1), "{best:?}");
+    buffers.set(64 * 39_999, Some((0x1000, 64)));
+    assert!(!read.still_true(&w.memory, &buffers));
+}

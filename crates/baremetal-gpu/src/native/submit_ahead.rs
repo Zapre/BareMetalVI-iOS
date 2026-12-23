@@ -323,7 +323,8 @@ struct Read {
     /// Records whose views have to be there still: those that show a resource's buffer, and one of
     /// each resource named.
     records: Vec<Record>,
-    /// The resources looked up in [`Buffers`] (some more than once), and its changes before the first look.
+    /// The resources looked up in [`Buffers`], sorted once the scan is done, and its changes before the
+    /// first look.
     asked: Vec<usize>,
     registered: u64,
     /// Some memory read is no pool's.
@@ -359,6 +360,9 @@ impl Read {
     }
 
     fn seal(&mut self) {
+        // The submit thread searches it once for each buffer that came or went since, under the lock.
+        self.asked.sort_unstable();
+        self.asked.dedup();
         self.ranges.sort_unstable();
         self.ranges.dedup_by(|next, last| {
             let joins = next.0 <= last.1;
@@ -387,7 +391,7 @@ impl Read {
             return false;
         }
         drop(views);
-        if !buffers.read().changed_since(self.registered).is_some_and(|mut new| !new.any(|key| self.asked.contains(&key))) {
+        if !buffers.read().changed_since(self.registered).is_some_and(|mut new| !new.any(|key| self.asked.binary_search(&key).is_ok())) {
             return false;
         }
         let live = live();
