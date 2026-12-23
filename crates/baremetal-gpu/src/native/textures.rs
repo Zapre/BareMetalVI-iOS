@@ -4170,6 +4170,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 read.push((key, entry, r.hash, true, t.info.size));
                 continue;
             }
+            marks.not_refused(key);
             t.partial = r.unreadable;
             t.skipped = 0;
             cost.first += u64::from(t.last.is_none());
@@ -4500,6 +4501,7 @@ impl Title<baremetal_metal::metal::Metal> {
                 read.push((key, entry, r.hash, true, t.info.size));
                 continue;
             }
+            marks.not_refused(key);
             let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
                 t.partial = r.unreadable;
                 t.skipped = 0;

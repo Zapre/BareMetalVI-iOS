@@ -565,3 +565,103 @@ fn without_the_wait_a_refused_texture_is_read_as_often_as_it_is_named() {
     }
     assert!(DONE[6].load(Relaxed) - read >= 90);
 }
+
+/// The system refuses memory for the new texture for a while. Once it does not, the new picture shows as soon as
+/// without the wait: nobody says when there is room again. Before, up to 416 submissions later.
+#[test]
+fn a_picture_shows_at_once_when_there_is_room_again() {
+    let late = |wait: u64, refused: usize| {
+        let mut s = large(true);
+        s.t.marks.refused_longest = wait;
+        rest(&mut s);
+        let coarse = incoming::kept_end(&s.info.layout, s.floor() + 1);
+        s.unmap(coarse, s.info.size);
+        s.memory[..coarse].fill(0x44);
+        note(s.memory.as_ptr() as usize, coarse);
+        s.t.host.backend.refuse_textures.set(true);
+        (0..refused).for_each(|_| submit(&mut s.t, &[KEY]));
+        assert_eq!(s.texel(s.dropped()), 0x33, "no room: the picture stays");
+        s.t.host.backend.refuse_textures.set(false);
+        (0..1000).take_while(|_| { submit(&mut s.t, &[KEY]); s.texel(s.dropped()) != 0x44 }).count()
+    };
+    for refused in [2, 20, 60, 200, 600, 2000] {
+        let (before, now) = (late(0, refused), late(REFUSED_LONGEST, refused));
+        assert!(now <= before + 1, "room again after {refused} submissions: {now} submissions late, {before} without the wait");
+    }
+}
+
+/// A texture whose memory went twice, with its new picture shown in between: the second time it starts anew, not with
+/// the wait the first time ended with.
+#[test]
+fn a_read_that_arrives_ends_the_wait_for_good() {
+    let mut s = large(true);
+    rest(&mut s);
+    s.t.full.insert(KEY);
+    let coarse = incoming::kept_end(&s.info.layout, s.floor() + 1);
+    let at = s.memory.as_ptr() as usize;
+    s.unmap(coarse, s.info.size);
+    s.memory[..coarse].fill(0x44);
+    note(at, coarse);
+    (0..200).for_each(|_| submit(&mut s.t, &[KEY]));
+    assert!(s.t.marks.refusals.contains_key(&KEY));
+    // It may lack levels now, and the rest of its memory was written.
+    s.t.full.remove(&KEY);
+    note(at, coarse);
+    (0..3).for_each(|_| submit(&mut s.t, &[KEY]));
+    assert_eq!(s.texel(s.dropped()), 0x44);
+    assert!(s.t.marks.refusals.is_empty(), "the picture arrived");
+}
+
+/// Random lives of a texture whose pages come and go, on a host that now and then has no room: with the wait it shows
+/// what its memory holds no later than without, but for a few submissions.
+#[test]
+fn the_wait_shows_nothing_later_in_random_lives() {
+    // For each step whether the picture is what the mapped memory holds.
+    let life = |seed: u64, wait: u64| -> Vec<bool> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = move |n: u64| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 33) % n
+        };
+        take_notes();
+        let mut s = large(true);
+        s.t.marks.refused_longest = wait;
+        rest(&mut s);
+        let (at, size) = (s.memory.as_ptr() as usize, s.info.size);
+        let coarse = incoming::kept_end(&s.info.layout, s.floor() + 1);
+        let (mut value, mut whole) = (0x33u8, true);
+        let mut right = Vec::new();
+        for _ in 0..400 {
+            match random(24) {
+                0 | 1 => {
+                    value = value.wrapping_mul(5).wrapping_add(0x11).max(1);
+                    let held = if whole { size } else { coarse };
+                    s.memory[..held].fill(value);
+                    note(at, held);
+                }
+                2 if whole => {
+                    s.unmap(coarse, size);
+                    whole = false;
+                }
+                3 if !whole => {
+                    s.map(coarse, size);
+                    s.memory[coarse..size].fill(value);
+                    note(at + coarse, size - coarse);
+                    whole = true;
+                }
+                4 => s.t.host.backend.refuse_textures.set(true),
+                5 | 6 => s.t.host.backend.refuse_textures.set(false),
+                _ => {}
+            }
+            submit(&mut s.t, if random(4) == 0 { &[] } else { &[KEY] });
+            right.push(s.texel(s.dropped()) == value);
+        }
+        right
+    };
+    for seed in 1..=30 {
+        let (before, now) = (life(seed, 0), life(seed, REFUSED_LONGEST));
+        let late: Vec<bool> = before.iter().zip(&now).map(|(b, n)| *b && !*n).collect();
+        let longest = late.split(|l| !l).map(<[bool]>::len).max().unwrap();
+        assert!(longest <= 2, "seed {seed}: {longest} steps later than without the wait");
+    }
+}

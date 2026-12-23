@@ -594,7 +594,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let Ok(tex) = self.host.texture(&desc) else {
             self.drop_wish(r.key);
             if why == Why::Changed {
-                self.read_in_place(r.key);
+                self.no_room(r.key);
             } else if why != Why::Shrunk {
                 self.ask_later(r.key);
             }
@@ -621,6 +621,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.incoming.later.remove(&key);
         let floor = self.textures[&key].info.dropped_levels();
         self.put_in_place(key, tex, dropped, &desc, floor)?;
+        self.marks.not_refused(key);
         match why {
             Why::Shrunk => {}
             // Still smaller on purpose, until it is named, unless that was its whole size.

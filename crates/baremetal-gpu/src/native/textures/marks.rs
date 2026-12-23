@@ -415,6 +415,14 @@ impl Marks {
         }
     }
 
+    /// A read of texture `key` arrived, or was held up by something else than its memory: the next one that is refused
+    /// is the first again, and waits for nothing.
+    pub(super) fn not_refused(&mut self, key: usize) {
+        if !self.refusals.is_empty() {
+            self.refusals.remove(&key);
+        }
+    }
+
     /// The copies whose wait after a refused read has ended by sync `serial` are suspect again.
     fn refusals_due(&mut self, serial: u64) {
         if serial < self.refusal_due {
@@ -545,8 +553,8 @@ struct Left {
 
 /// Since the last line ([`say`]): ranges written and remapped, copies they made suspect, copies
 /// compared with memory and found to differ, copies read again (count, bytes) and of those into a
-/// new host texture, and those the scanner or a probe found first.
-static DONE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// new host texture, those the scanner or a probe found first, and new host textures there was no room for.
+static DONE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 fn done(i: usize, n: usize) {
     if n > 0 {
@@ -554,7 +562,7 @@ fn done(i: usize, n: usize) {
     }
 }
 
-fn say(suspects: usize, kept: &mut kept::Kept) {
+fn say(suspects: usize, refused: usize, kept: &mut kept::Kept) {
     static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.is_some_and(|t| t.elapsed().as_secs() < 10) {
@@ -576,6 +584,8 @@ fn say(suspects: usize, kept: &mut kept::Kept) {
         read_again = n(6),
         read_again_kib = n(7) >> 10,
         found_otherwise = n(8),
+        no_room = n(9),
+        refused,
         suspects,
         covered_kept = kept.len(),
         covered_kept_kib = kept.bytes() >> 10,
@@ -746,7 +756,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 dirty.insert(key);
             }
         }
-        say(self.marks.suspects.len(), &mut self.kept);
+        say(self.marks.suspects.len(), self.marks.refusals.len(), &mut self.kept);
     }
 
     /// Whether texture `key` is to be read again: bytes it is read from were written, or it was
@@ -838,8 +848,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.marks.zeros.remove(&key);
     }
 
-    /// There is no room for a new host texture: the new contents of texture `key` go into the one
-    /// it has, at the next sync.
+    /// The host had no room for the new texture of `key`: the one it has is read into. If that is refused, for want of
+    /// pages, a new one is asked for as soon as it is named, since nobody says when there is room again.
+    pub(super) fn no_room(&mut self, key: usize) {
+        done(9, 1);
+        self.marks.not_refused(key);
+        self.read_in_place(key);
+    }
+
+    /// The new contents of texture `key` go into the host texture it has, at the next sync.
     pub(super) fn read_in_place(&mut self, key: usize) {
         self.marks.plain.insert(key);
         watch(|w| w.dirty.insert(key));
