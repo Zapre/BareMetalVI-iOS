@@ -763,7 +763,7 @@ mod tests {
     /// CPU-only pieces of several pages too, over each other and around the lengths that decide.
     #[test]
     fn reach_masks_match_with_cpu_pieces_of_any_length() {
-        let mut seed = 0x2f6e_2b1u64;
+        let mut seed = 0x02f6_e2b1u64;
         let mut next = |n: u64| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 24) % n
