@@ -5133,11 +5133,6 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// Every resource kept for the submissions being made ([`Title::keep_named`]).
-    pub(super) fn named(&self) -> impl Iterator<Item = usize> + '_ {
-        self.named.keys().copied()
-    }
-
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
         env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
@@ -5423,12 +5418,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     where
         B: 'a,
     {
-        self.names_walked = None;
         if !self.names_wanted() {
             return FastSet::default();
         }
         let named = self.scan_names(lists);
-        self.names_found();
         self.realize_names(&named);
         self.pin_names(&named);
         named
@@ -5449,11 +5442,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         named
-    }
-
-    /// The last walk over tables was of all that is held and of the submission being made.
-    fn names_found(&mut self) {
-        self.names_walked = self.host.last_walk().map(|walk| (walk, self.stats.segments));
     }
 
     fn realize_names(&mut self, named: &FastSet<usize>) {

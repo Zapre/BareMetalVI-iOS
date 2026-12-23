@@ -1450,7 +1450,6 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
             let _t = Timer::new(Metric::SubmitPrepTitle);
             segments(t)
         };
-        t.lend_names();
         match then {
             // Only the submit thread pairs, and it runs the shipped (unlocked) path.
             Some(signal) => t.submit_synced_then_signal(queue as usize, segments, signal),

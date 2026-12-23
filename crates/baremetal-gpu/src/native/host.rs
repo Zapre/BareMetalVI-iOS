@@ -4675,6 +4675,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         B: 'a,
     {
         let mut tables = Vec::with_capacity(1024);
+        Self::each_table(lists, |h, span| tables.push((h.start, span.start, span.end, self.records_readable(h))));
+        self.resources_named_from_tables(tables)
+    }
+
+    /// The tables of `lists`' draws and dispatches in resource heaps: `f` gets the heap and the entries.
+    fn each_table<'a>(lists: impl Iterator<Item = &'a NativeList<B>>, mut f: impl FnMut(&NativeHeap<B>, std::ops::Range<usize>))
+    where
+        B: 'a,
+    {
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -4686,26 +4695,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if h.kind == HeapKind::Resource {
                     let span = Self::table_span(h, slot, *at, binding);
                     if !span.is_empty() {
-                        tables.push((h.start, span.start, span.end, self.records_readable(h)));
+                        f(h, span);
                     }
                 }
             }
         }
-        self.resources_named_from_tables(tables)
+    }
+
+    /// Whether tables are read in place where they can be (`BAREMETAL_BAKE_SCAN_FAST=1`).
+    fn reads_in_place() -> bool {
+        #[cfg(any(test, target_vendor = "apple"))]
+        return super::textures::bake::scan_fast_mode() == super::textures::bake::FastMode::On;
+        #[cfg(not(any(test, target_vendor = "apple")))]
+        false
     }
 
     pub(crate) fn resources_named_from_tables(
         &self,
         mut tables: Vec<(u64, usize, usize, bool)>,
     ) -> CacheSet<usize> {
-        #[cfg(any(test, target_vendor = "apple"))]
-        let in_place = super::textures::bake::scan_fast_mode() == super::textures::bake::FastMode::On;
-        #[cfg(not(any(test, target_vendor = "apple")))]
-        let in_place = false;
-        if in_place && tables.iter().all(|t| t.3) {
+        if Self::reads_in_place() && tables.iter().all(|t| t.3) {
             return self.named_in_place(&tables);
         }
-        self.walked_otherwise();
         tables.sort_unstable();
         tables.dedup();
         let mut named = CacheSet::default();

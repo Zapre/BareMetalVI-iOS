@@ -1,4 +1,5 @@
 use baremetal_core::fast_hash::HashSet;
+#[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,7 +49,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         mode: Mode,
         scan: impl FnOnce(&Self) -> HashSet<usize>,
     ) -> HashSet<usize> {
-        self.names_walked = None;
         let give_ups = self.host.texture_give_ups();
         let budget = &mut self.budget;
         let budget_due = budget.limit > 0
@@ -62,7 +62,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             || budget.trace_due()
         {
             let keys = scan(self);
-            self.names_found();
             self.realize_names(&keys);
             self.pin_names(&keys);
             let cached = &mut self.budget.frame_names;
@@ -132,10 +131,8 @@ impl Title<Metal> {
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
             if mode == Mode::Off {
-                self.names_walked = None;
                 if self.names_wanted() {
                     let keys = super::super::list_local::scan_names_for_lists(self, lists);
-                    self.names_found();
                     self.realize_names(&keys);
                     self.pin_names(&keys);
                     keys

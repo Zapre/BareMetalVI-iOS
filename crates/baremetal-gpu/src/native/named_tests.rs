@@ -90,13 +90,40 @@ fn names(records: &[u32], slots: impl Iterator<Item = usize>) -> BTreeSet<usize>
     out
 }
 
-/// Tables read in place and through the kernel name the same, and a second look finds what was
-/// written since the first.
+/// A list of draws, one for each of `tables`: the heap, the first entry and the length.
+fn draws<'a>(
+    h: &NativeHost<Recording>,
+    tables: impl IntoIterator<Item = (&'a Rc<NativeHeap<Recording>>, usize, usize)>,
+) -> NativeList<Recording> {
+    let mut l = NativeList::default();
+    let mut target = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    target.render_target = true;
+    l.set_render_targets(&[h.texture(&target).unwrap()], None);
+    l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    for (heap, at, len) in tables {
+        l.set_heaps(Some(heap), None);
+        l.set_graphics_binding(Some(Rc::new(Binding { table_entries: vec![(0, len)], ..Binding::default() })));
+        l.set_graphics_root_table(0, heap, at);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+    }
+    l
+}
+
+/// The entries the last look went over, from the start of `heap`.
+fn looked_at(h: &NativeHost<Recording>, heap: u64) -> BTreeSet<usize> {
+    let walked = h.walked.borrow();
+    let entries = |m: &Marked| (0..m.bits.len() * 64).filter(|i| m.bits[i / 64] >> (i % 64) & 1 != 0).collect::<Vec<_>>();
+    walked.heaps.iter().flat_map(|m| entries(m).into_iter().map(|i| ((m.heap - heap) / 32) as usize + i)).collect()
+}
+
+/// Tables read in place and through the kernel name the same. As each piece of work runs, what is
+/// remembered gives what its records name by then: no more, but for textures that are gone, and
+/// no entry of other work is read for it.
 #[test]
-fn a_walk_in_place_names_what_every_record_does() {
+fn a_piece_names_what_its_own_records_name_by_then() {
     const N: usize = 2000;
     let mut r = Random(0x2545_f491_4f6c_dd1d);
-    let views = records_of_views();
+    let mut views = records_of_views();
     let h = NativeHost::new(Recording::default());
     for i in 0..BUFFERS {
         h.register_buffer(buffer(i), 0x9_4000_0000 + i as u64 * 4096, 256);
@@ -105,7 +132,8 @@ fn a_walk_in_place_names_what_every_record_does() {
     let start = records.as_mut_ptr() as u64;
     let heaps = [h.heap(HeapKind::Resource, start, 1400).unwrap(), h.heap(HeapKind::Resource, start + 1400 * 32, 600).unwrap()];
     heaps.iter().for_each(|heap| heap.records.set(Records::Owned));
-    let write = |r: &mut Random, records: &mut [u32], slot: usize| {
+    let write = |r: &mut Random, views: &[[u32; 3]], records: &mut [u32]| {
+        let slot = r.below(N);
         let record = match r.below(8) {
             0 => [0; 3],
             1 => [0x3f80_0000, slot as u32, 9],
@@ -113,121 +141,110 @@ fn a_walk_in_place_names_what_every_record_does() {
         };
         records[slot * 8..][..3].copy_from_slice(&record);
     };
+    let (mut later, mut stale) = (0, 0);
     for _ in 0..300 {
         for _ in 0..300 {
-            let slot = r.below(N);
-            write(&mut r, &mut records, slot);
+            write(&mut r, &views, &mut records);
         }
-        let mut slots = BTreeSet::new();
-        let tables: Vec<_> = (0..r.below(40))
+        let pieces: Vec<_> = (0..1 + r.below(4))
             .map(|_| {
-                let (which, len) = (usize::from(r.one_in(3)), 1 + r.below(150));
-                let at = r.below(heaps[which].count);
-                let end = (at + len).min(heaps[which].count);
-                slots.extend((at..end).map(|i| i + which * 1400));
-                (heaps[which].start, at, end, true)
+                let mut slots = BTreeSet::new();
+                let tables: Vec<_> = (0..r.below(20))
+                    .map(|_| {
+                        let (which, len) = (usize::from(r.one_in(3)), 16 + r.below(150));
+                        let at = r.below(heaps[which].count);
+                        slots.extend((at..(at + len).min(heaps[which].count)).map(|i| i + which * 1400));
+                        (&heaps[which], at, len)
+                    })
+                    .collect();
+                (draws(&h, tables), slots)
             })
             .collect();
+        let all: BTreeSet<usize> = pieces.iter().flat_map(|(_, slots)| slots).copied().collect();
         SCAN_FAST_HERE.set(Some(FastMode::Off));
-        let through_the_kernel: BTreeSet<usize> = h.resources_named_from_tables(tables.clone()).into_iter().collect();
-        assert!(h.last_walk().is_none() && h.named_since().is_none(), "nothing to look at again");
+        let through_the_kernel: BTreeSet<usize> = h.resources_named(pieces.iter().map(|(l, _)| l)).into_iter().collect();
         let _in_place = InPlace::on();
-        let first: BTreeSet<usize> = h.resources_named_from_tables(tables).into_iter().collect();
-        assert_eq!(first, names(&records, slots.iter().copied()));
+        let first: BTreeSet<usize> = h.resources_named(pieces.iter().map(|(l, _)| l)).into_iter().collect();
+        assert_eq!(first, names(&records, all.iter().copied()));
         assert_eq!(first, through_the_kernel);
-        let mut found = first;
-        for _ in 0..3 {
-            for _ in 0..r.below(60) {
-                let slot = r.below(N);
-                write(&mut r, &mut records, slot);
+        assert_eq!(looked_at(&h, start), all);
+        let mut gone = BTreeSet::new();
+        for (list, slots) in pieces.iter().chain(&pieces) {
+            for _ in 0..r.below(200) {
+                write(&mut r, &views, &mut records);
             }
-            let since: BTreeSet<usize> = h.named_since().unwrap().into_iter().collect();
-            let now = names(&records, slots.iter().copied());
-            found.extend(&since);
-            assert!(now.is_subset(&found), "every name was found at one of the looks");
-            assert!(since.is_subset(&now));
+            if r.one_in(4) {
+                let key = texture(r.below(TEXTURES));
+                descriptor::forget(key);
+                gone.insert(key);
+            }
+            let now: BTreeSet<usize> = h.named_by_work([list].into_iter()).into_iter().collect();
+            let want = names(&records, slots.iter().copied());
+            assert!(want.is_subset(&now), "every name is found");
+            assert!(now.iter().all(|k| want.contains(k) || gone.contains(k)), "and no other");
+            assert_eq!(looked_at(&h, start), *slots, "only its own entries are read");
+            later += want.difference(&first).count();
+            stale += now.difference(&want).count();
+        }
+        if !gone.is_empty() {
+            views = records_of_views();
         }
     }
+    assert!(later > 5000 && stale > 100, "{later} {stale}");
 }
 
-/// Every texture that the tables of a piece of work name when it runs gets that piece's epoch,
-/// whatever the title wrote into them, queued or ran since the submission's names were looked for.
-/// What gets one besides was named then.
+/// A heap the title released, or whose records may not be read in place, is not: the names are found
+/// the old way, through the kernel.
 #[test]
-fn a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
+fn a_piece_on_a_heap_that_went_is_not_read_in_place() {
+    let _in_place = InPlace::on();
+    let views = records_of_views();
+    let h = NativeHost::new(Recording::default());
+    let mut records = vec![0u32; 200 * 8];
+    for (slot, view) in records.chunks_exact_mut(8).zip(&views) {
+        slot[..3].copy_from_slice(view);
+    }
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 100).unwrap();
+    heap.records.set(Records::Owned);
+    let other = h.heap(HeapKind::Resource, start + 100 * 32, 100).unwrap();
+    other.records.set(Records::Owned);
+    let list = draws(&h, [(&other, 0, 40), (&heap, 10, 30)]);
+    let named = |slots: std::ops::Range<usize>| names(&records, slots.chain(100..140));
+    let now = || h.named_by_work([&list].into_iter()).into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(now(), named(10..40));
+    assert_eq!(looked_at(&h, start).len(), 70);
+    // Another heap in its place, shorter and with records of its own, is not this list's.
+    h.drop_heap(start);
+    let _again = h.heap(HeapKind::Resource, start, 20).unwrap();
+    assert_eq!(heap.records.get(), Records::Released);
+    assert_eq!(now(), named(10..40));
+    assert!(looked_at(&h, start).iter().all(|slot| *slot >= 100), "no entry of the released heap was read in place");
+}
+
+/// Every texture that the tables of a piece of work name when it runs gets that piece's epoch, and
+/// no other does, whatever the title wrote into them, queued or ran since the submission's names
+/// were looked for. Only the entries of the piece are read for it, however much work is held.
+#[test]
+fn a_piece_gives_its_epoch_to_the_textures_its_tables_name() {
     pieces_give_their_epochs(true, false);
 }
 
-/// `BAREMETAL_NAMES_LEND=0`: a piece's own tables are walked as it runs, and no other texture gets
-/// its epoch.
+/// `BAREMETAL_NAMES_LEND=0`: the same, with nothing remembered.
 #[test]
-fn without_names_lent_a_piece_gives_its_epoch_to_no_other_texture() {
+fn without_names_lent_a_piece_gives_its_epoch_to_the_same_textures() {
     pieces_give_their_epochs(false, false);
 }
 
-/// The phone's way (`BAREMETAL_NAMES_ONCE_A_FRAME=1`): names are looked for once a frame, and only that
-/// submission lends them.
+/// The phone's way (`BAREMETAL_NAMES_ONCE_A_FRAME=1`): names are looked for once a frame.
 #[test]
-fn once_a_frame_a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
+fn once_a_frame_a_piece_gives_its_epoch_to_the_textures_its_tables_name() {
     pieces_give_their_epochs(true, true);
 }
 
-/// The same without lending.
 #[test]
-fn once_a_frame_without_names_lent_no_other_texture_gets_an_epoch() {
+fn once_a_frame_without_names_lent_a_piece_gives_its_epoch_to_the_same_textures() {
     pieces_give_their_epochs(false, true);
-}
-
-/// The heap changes between the two looks: dropped, made again at the same place shorter or longer, or
-/// as another kind. The second look says no, or names what the records show now.
-#[test]
-fn a_second_look_reads_no_heap_that_went_or_got_shorter() {
-    const N: usize = 512;
-    let mut r = Random(0x1234_5678_9abc_def1);
-    let views = records_of_views();
-    let mut records = vec![0u32; N * 8];
-    let start = records.as_mut_ptr() as u64;
-    let _in_place = InPlace::on();
-    let (mut refused, mut looked) = (0, 0);
-    for round in 0..400 {
-        let h = NativeHost::new(Recording::default());
-        for i in 0..BUFFERS {
-            h.register_buffer(buffer(i), 0x9_4000_0000 + i as u64 * 4096, 256);
-        }
-        let count = 64 + r.below(N - 64);
-        let heap = h.heap(HeapKind::Resource, start, count).unwrap();
-        heap.records.set(Records::Owned);
-        for slot in 0..N {
-            records[slot * 8..][..3].copy_from_slice(&views[r.below(views.len())]);
-        }
-        let at = r.below(count);
-        let end = at + 1 + r.below(count - at);
-        let mut found: BTreeSet<usize> = h.resources_named_from_tables(vec![(start, at, end, true)]).into_iter().collect();
-        assert_eq!(found, names(&records, at..end));
-        for slot in 0..N {
-            if r.one_in(4) {
-                records[slot * 8..][..3].copy_from_slice(&views[r.below(views.len())]);
-            }
-        }
-        let now = match round % 4 {
-            0 => { drop(heap); h.drop_heap(start); None }
-            1 => { drop(heap); h.drop_heap(start); let again = 1 + r.below(N); let n = h.heap(HeapKind::Resource, start, again).unwrap(); n.records.set(Records::Owned); Some(again) }
-            2 => { drop(heap); h.drop_heap(start); let n = h.heap(HeapKind::Sampler, start, count); drop(n); None }
-            _ => Some(count),
-        };
-        match (h.named_since(), now) {
-            (None, Some(n)) => { assert!(n < end, "refused a heap that still holds every entry"); refused += 1; }
-            (None, None) => refused += 1,
-            (Some(_), None) => panic!("looked into a heap that is gone"),
-            (Some(since), Some(n)) => {
-                assert!(end <= n, "read past the end of the new heap");
-                found.extend(since);
-                assert!(names(&records, at..end).is_subset(&found));
-                looked += 1;
-            }
-        }
-    }
-    assert!(refused > 150 && looked > 120, "{refused} {looked}");
 }
 
 fn pieces_give_their_epochs(lend: bool, frames: bool) {
@@ -305,7 +322,7 @@ fn pieces_give_their_epochs(lend: bool, frames: bool) {
         (l, Vec::from_iter(wait))
     };
     let mut queued = Queued::default();
-    let (mut lent, mut alone, mut late) = (0, 0, 0);
+    let (mut pumps, mut late, mut beside, mut alone) = (0, 0, 0, 0);
     for step in 0..600 {
         for _ in 0..200 {
             let slot = r.below(N);
@@ -321,15 +338,13 @@ fn pieces_give_their_epochs(lend: bool, frames: bool) {
         } else {
             t.keep_named(lists.iter().map(|(l, _)| l))
         };
-        let mut known: BTreeSet<usize> = named.iter().copied().collect();
-        let walk = t.host.last_walk();
         // The title's lock is let go here, and other threads take it.
         match r.below(6) {
             0 => {
                 open(true);
                 let before = t.gpu_epoch;
                 t.pump();
-                queued.ran(&t, held, &records, before, None);
+                queued.ran(&t, held, &records, start, before);
             }
             1 => {
                 let other = list(&mut r, &mut queued, 3, true);
@@ -344,27 +359,20 @@ fn pieces_give_their_epochs(lend: bool, frames: bool) {
             write(&mut r, &mut records, slot, step);
         }
         open(r.one_in(2));
-        known.extend(names(&records, read.iter().copied()));
         let before = t.gpu_epoch;
-        t.lend_names();
         t.submit_synced(queue, lists);
         let all = queued.next;
-        let ran = queued.ran(&t, all, &records, before, Some(&known));
-        if !lend {
-            let mut stamped = t.textures.iter().filter(|(_, x)| x.last_named_epoch > before);
-            assert!(stamped.all(|(k, _)| ran.contains(k)), "only what the work that ran names is stamped");
-        }
-        let new = ran.into_iter().filter(|k| !named.contains(k)).count();
-        if frames { t.finish_submission_names(named); } else { t.let_named_go(named); }
+        let ran = queued.ran(&t, all, &records, start, before);
         if t.gpu_epoch != before {
-            let same = walk.is_some() && t.host.last_walk() == walk;
-            lent += usize::from(same);
-            alone += usize::from(!same);
-            late += if same { new } else { 0 };
+            pumps += 1;
+            alone += usize::from(t.gpu_epoch == before + 1);
+            late += ran.iter().filter(|k| !named.contains(k)).count();
+            let held = names(&records, queued.lists.values().flat_map(|(_, slots)| slots).copied());
+            beside += held.difference(&ran).count();
         }
+        if frames { t.finish_submission_names(named); } else { t.let_named_go(named); }
     }
-    let as_meant = if frames { if lend { lent > 30 && alone > 200 && late > 20 } else { lent == 0 && alone > 250 } } else if lend { lent > 200 && alone > 50 && late > 200 } else { lent == 0 && alone > 250 };
-    assert!(as_meant, "{lent} {alone} {late}");
+    assert!(pumps > 300 && alone > 200 && late > 1000 && beside > 1000, "{pumps} {alone} {late} {beside}");
 }
 
 /// Lists made and not run yet, by number (the first vertex of their draws): the queue of each, and
@@ -378,7 +386,7 @@ struct Queued {
 impl Queued {
     /// Checks the work that ran since epoch `before` (none from number `made` on was submitted yet),
     /// takes it out, and gives what it named.
-    fn ran(&mut self, t: &Title<Recording>, made: u32, records: &[u32], before: u64, known: Option<&BTreeSet<usize>>) -> BTreeSet<usize> {
+    fn ran(&mut self, t: &Title<Recording>, made: u32, records: &[u32], heap: u64, before: u64) -> BTreeSet<usize> {
         let held: BTreeSet<u32> = (t.held.segments().flat_map(|l| &l.cmds))
             .filter_map(|c| match c {
                 crate::native::list::Cmd::Draw { call: DrawCall::Arrays { first_vertex, .. }, .. } => Some(*first_vertex),
@@ -387,8 +395,10 @@ impl Queued {
             .collect();
         // One piece of each queue whose work ran, in an order not known here.
         let mut pieces = BTreeMap::<usize, BTreeSet<usize>>::new();
+        let mut entries = BTreeSet::new();
         for n in (0..made).filter(|n| !held.contains(n)) {
             if let Some((queue, slots)) = self.lists.remove(&n) {
+                entries.extend(slots.iter().copied());
                 pieces.entry(queue).or_default().extend(names(records, slots.into_iter()));
             }
         }
@@ -405,10 +415,12 @@ impl Queued {
                 })
         }
         assert!(in_some_order(&pieces.iter().collect::<Vec<_>>(), before + 1, &at_least), "each piece gave its epoch to all it named");
-        if let Some(known) = known {
-            let stamped = t.textures.iter().filter(|(_, x)| x.last_named_epoch > before);
-            assert!(stamped.map(|(k, _)| k).all(|k| known.contains(k)), "only what was named is stamped");
+        if pieces.len() == 1 {
+            assert_eq!(looked_at(&t.host, heap), entries, "only the entries of the piece are read for it");
         }
-        pieces.into_iter().flatten().collect()
+        let ran: BTreeSet<usize> = pieces.into_iter().flatten().collect();
+        let mut stamped = t.textures.iter().filter(|(_, x)| x.last_named_epoch > before);
+        assert!(stamped.all(|(k, _)| ran.contains(k)), "only what the work that ran names is stamped");
+        ran
     }
 }

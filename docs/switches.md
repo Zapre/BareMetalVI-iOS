@@ -248,7 +248,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DISJOINT_SLOTS` | bool | off | only 1 | experimental | 1 keeps eligible plain buffer and trimmed texture slots when mapping changes miss their pages with REMIRROR=ranges |
 | `BAREMETAL_MIRROR_CACHE_LIMIT` | int | 8192 | value | experimental | Entries in the descriptor-content cache; unset, 0 or not a number gives 8192 |
 | `BAREMETAL_MIRROR_DEFER` | bool | on | unless 0 | kill switch | 0 takes the title lock at each device descriptor creation and copy instead of deferring it |
-| `BAREMETAL_NAMES_LEND` | bool | on | unless 0 | kill switch | 0 walks a piece's tables again for texture names, not only what changed since the walk before (expires 2027-01-06) |
+| `BAREMETAL_NAMES_LEND` | bool | on | unless 0 | kill switch | 0 asks for every texture a piece of work names again as it runs, without what is remembered (expires 2027-01-06) |
 | `BAREMETAL_NAMES_ONCE_A_FRAME` | enum | 1 | value | experimental | 1: scan texture names once a frame, reuse them after; verify: also full scan (#912, expires 2026-12-17) |
 | `BAREMETAL_NAMES_SKIP_PROTECTED` | bool | on | unless 0 | kill switch | 0 restores the old names-path test that counts every covered copy, heap-read or not |
 | `BAREMETAL_NARROW_WAVES` | enum | auto | value | deprecated | `0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only) |
