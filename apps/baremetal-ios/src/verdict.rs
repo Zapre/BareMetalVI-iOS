@@ -6,9 +6,11 @@
 //!
 //! 1. the title's own crash: the loader's "unhandled exception" line (a fault in the title's code
 //!    that no handler of its took), which ends the process by `abort`, so `FATAL:` lines follow;
-//! 2. any other fatal signal (`FATAL:` lines alone);
-//! 3. `exit()` or a close iOS announced;
-//! 4. nothing said: the heartbeat's memory figures decide between a kill for memory and a close.
+//! 2. a stop of the title's own: a check in its code failed and it ran into an `int3` it has for
+//!    that. The runtime says so in an `rt_trap:` line and ends the process by `abort` too;
+//! 3. any other fatal signal (`FATAL:` lines alone);
+//! 4. `exit()` or a close iOS announced;
+//! 5. nothing said: the heartbeat's memory figures decide between a kill for memory and a close.
 //!
 //! A GPU the host had stopped (`baremetal_metal::revoked::stopped_line`) is named whatever ended
 //! the run after it: a run that stands after a stop is the stop's aftermath, and whoever closed it,
@@ -20,12 +22,21 @@ const LOW_MB: u64 = 400;
 const RECENT_S: u64 = 20;
 /// A last-words line is cut to this many characters (a fault line carries registers and memory).
 const WORDS: usize = 200;
+/// Where the title's own crash writer falls over (its executable, version 1.0.2.1). It is called when
+/// something went wrong and then reads through null itself, so a line that names this place hides the
+/// one that matters: the fault before it, which the loader lists after it.
+const CRASH_WRITER: &str = "image+0x55e56d0";
 
 /// What the previous run left behind.
 #[derive(Debug, Default)]
 pub struct Previous {
     fatal: Vec<String>,
     unhandled: Option<String>,
+    /// The first fault before the title's crash writer fell over.
+    before_writer: Option<String>,
+    trap: Option<String>,
+    /// The title's functions the thread was in when it stopped.
+    calls: Option<String>,
     exit: Option<String>,
     closed: Option<String>,
     alive: Option<String>,
@@ -72,6 +83,17 @@ fn offline_refused(run: &str) -> u64 {
     errors.max(peak)
 }
 
+/// A trap of the lifted code, as the runtime writes it: what it met, and in which function of which
+/// library. The folder the library lies in says nothing, and is long. Other lines of the runtime
+/// begin with the same word but name no function.
+fn trap(line: &str) -> Option<String> {
+    let words = &line[line.find("rt_trap: ")?..];
+    let (what, place) = words.split_once(" (in ")?;
+    let (function, library) = place.trim_end().strip_suffix(')')?.split_once(", ")?;
+    let library = library.rsplit('/').next().unwrap_or(library);
+    Some(cut(&format!("{what} (in {function}, {library})")))
+}
+
 fn cut(line: &str) -> String {
     let line = line.trim();
     if line.chars().count() <= WORDS {
@@ -95,15 +117,22 @@ impl Previous {
                 .map(str::to_owned)
                 .collect()
         };
+        // Anywhere in a line: other threads' lines run into it. Not this module's own lines,
+        // which quote the words (a run's log begins with the verdict on the run before it).
+        let own = || run.lines().filter(|l| !l.starts_with("LAST RUN"));
+        let from = |l: &str, words: &str| l.find(words).map(|at| cut(&l[at..]));
+        let unhandled = own().filter_map(|l| from(l, "unhandled exception")).last();
+        let in_writer = |l: &str| l.split_whitespace().any(|w| w.trim_start_matches("at=") == CRASH_WRITER);
         Previous {
             offline_refused: offline_refused(run),
             fatal: starting("FATAL:").into_iter().take(8).collect(),
-            // Anywhere in a line: other threads' lines run into it. Not this module's own lines,
-            // which quote the words (a run's log begins with the verdict on the run before it).
-            unhandled: run
-                .lines()
-                .rfind(|l| l.contains("unhandled exception") && !l.starts_with("LAST RUN"))
-                .map(|l| cut(&l[l.find("unhandled exception").unwrap_or(0)..])),
+            before_writer: unhandled
+                .as_deref()
+                .filter(|l| in_writer(l))
+                .and_then(|_| own().filter(|l| !in_writer(l)).find_map(|l| from(l, "earlier fault on "))),
+            unhandled,
+            trap: own().filter_map(trap).last(),
+            calls: own().filter_map(|l| from(l, "guest calls, innermost first: ")).last(),
             exit: starting("EXIT:").pop(),
             closed: starting("CLOSED:").pop(),
             alive: alive.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
@@ -131,11 +160,19 @@ impl Previous {
                 "LAST RUN: the title crashed (unhandled exception) during '{stage}': a fault in the title's own code that nothing handled. Not a memory kill. Its last words:"
             ));
             out.push(format!("LAST RUN:   {unhandled}"));
+            if let Some(before) = &self.before_writer {
+                out.push("LAST RUN:   (that place is the title's own crash writer, which fell over second; what went wrong before it:)".to_owned());
+                out.push(format!("LAST RUN:   {before}"));
+            }
             out.extend(self.fatal.iter().map(|l| format!("LAST RUN:   {}", cut(l))));
-        } else if !self.fatal.is_empty() {
-            out.push(format!(
-                "LAST RUN: CRASHED during '{stage}' (a fatal signal). Its last words:"
-            ));
+        } else if self.trap.is_some() || !self.fatal.is_empty() {
+            out.push(match &self.trap {
+                Some(trap) if trap.contains("int3") => format!(
+                    "LAST RUN: the title crashed (it stopped itself) during '{stage}': a check in its own code failed, over data that is not as it must be. Not a memory kill. Its last words:"
+                ),
+                _ => format!("LAST RUN: CRASHED during '{stage}' (a fatal signal). Its last words:"),
+            });
+            out.extend(self.trap.iter().chain(self.trap.as_ref().and(self.calls.as_ref())).map(|l| format!("LAST RUN:   {l}")));
             out.extend(self.fatal.iter().map(|l| format!("LAST RUN:   {}", cut(l))));
         } else if let Some(exit) = &self.exit {
             if unfinished.is_some() {
@@ -313,6 +350,86 @@ mod tests {
             lines[0].contains("the title crashed (unhandled exception)"),
             "{lines:#?}"
         );
+    }
+
+    /// The title's crash writer falls over after the real fault, and the loader's line names it alone. All
+    /// thirty such ends in the phone's logs had the place that matters in the first earlier fault that is
+    /// not the writer's.
+    #[test]
+    fn a_crash_in_the_titles_crash_writer_names_the_fault_before_it() {
+        let end = |place: &str| {
+            let tail = [
+                START,
+                &format!("baremetal: unhandled exception 0xc0000005 at {place} [0, 0, 0]"),
+                &format!("baremetal: fault on ThreadId(67): code=0xc0000005 at={place} info=[0, 0]"),
+                &format!("baremetal: earlier fault on ThreadId(67): code=0xc0000005 at={place} info=[0, 0]"),
+                "baremetal: earlier fault on ThreadId(68): code=0xc0000005 at=image+0x2345670 info=[0, 58]",
+                "baremetal: earlier fault on ThreadId(69): code=0xc0000005 at=image+0x2345680 info=[0, 58]",
+                "FATAL: SIGABRT (abort: a panic, an assertion, or a deliberate stop), code 0",
+                " ",
+            ]
+            .join("\n");
+            Previous::read(&tail, Some(ALIVE_SPARE.into()), None).lines(Some("boot"))
+        };
+        let lines = end("image+0x55e56d0");
+        assert!(lines[0].contains("the title crashed (unhandled exception)"), "{lines:#?}");
+        assert_eq!(
+            lines[3],
+            "LAST RUN:   earlier fault on ThreadId(68): code=0xc0000005 at=image+0x2345670 info=[0, 58]",
+            "{lines:#?}"
+        );
+        assert!(lines[4].starts_with("LAST RUN:   FATAL:"), "{lines:#?}");
+        // Any other place is the one that matters, whatever came before it.
+        for place in ["image+0x1234560", "image+0x55e56d01"] {
+            let lines = end(place);
+            assert!(!lines.iter().any(|l| l.contains("earlier fault")), "{lines:#?}");
+        }
+    }
+
+    /// The end of a run on the phone (23 Dec, `levers-4`): four pieces of an archive were missing, and the
+    /// title stopped itself over what it made of them.
+    fn stopped_itself() -> String {
+        [
+            START,
+            "ERROR gpk: required range is missing offline archive=levels.rpf offset=16557887504 bytes=25517",
+            " WARN dstorage: request failed: reading the source: gpk: the pack does not hold the data options=0x1",
+            "rt_trap: int3/ud2 (in f_4da62d0, /private/var/containers/Bundle/Application/A0E17E30/BareMetal.app/Frameworks/libgame_scarlett_master.dylib)",
+            "guest stack: SIGABRT on thread 'title-thread', innermost first (guest = a lifted function, by image and rva): 21 frames",
+            "guest stack: #4 guest game_scarlett_master 0x4da62d0 (f_4da62d0+0xe4)",
+            "guest stack: guest calls, innermost first: game_scarlett_master 4da62d0 < 4da62a0 < 4da6330 < 7a940",
+            "FATAL: SIGABRT (abort: a panic, an assertion, or a deliberate stop), code 0, address 0x1",
+            "FATAL: on thread 'title-thread', memory available 2299 MB",
+            " ",
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn a_stop_of_the_titles_own_is_named() {
+        let lines = Previous::read(&stopped_itself(), Some(ALIVE_SPARE.into()), None).lines(Some("boot"));
+        assert!(lines[0].starts_with("LAST RUN: the title crashed (it stopped itself) during 'boot'"), "{lines:#?}");
+        assert_eq!(lines[1], "LAST RUN:   rt_trap: int3/ud2 (in f_4da62d0, libgame_scarlett_master.dylib)");
+        assert_eq!(lines[2], "LAST RUN:   guest calls, innermost first: game_scarlett_master 4da62d0 < 4da62a0 < 4da6330 < 7a940");
+        assert!(lines[3].starts_with("LAST RUN:   FATAL: SIGABRT"), "{lines:#?}");
+        // The run after it, closed by hand, quotes these lines; they are not its own.
+        let next = format!("{}{START}\n{}\n", stopped_itself(), lines.join("\n"));
+        let lines = Previous::read(&next, Some(ALIVE_SPARE.into()), None).lines(Some("boot"));
+        assert!(lines[0].starts_with("LAST RUN: KILLED OR CLOSED WITH MEMORY TO SPARE"), "{lines:#?}");
+    }
+
+    #[test]
+    fn other_traps_and_other_lines_of_the_runtime_are_no_stop_of_the_titles_own() {
+        let fatal = "FATAL: SIGABRT (abort: a panic, an assertion, or a deliberate stop), code 0";
+        // Lifted code that ran off its end is a fault of ours.
+        let off = format!("{START}\nrt_trap: fell off end of function (in fb_12340, libgame.dylib)\n{fatal}\n");
+        let lines = Previous::read(&off, None, None).lines(Some("boot"));
+        assert_eq!(lines[0], "LAST RUN: CRASHED during 'boot' (a fatal signal). Its last words:");
+        assert_eq!(lines[1], "LAST RUN:   rt_trap: fell off end of function (in fb_12340, libgame.dylib)");
+        // Lines without a function name nothing.
+        for line in ["rt_trap: last resume address 0x141234", "rt_trap: int3/ud2", "rt_trap: gs=0x1 tls_array=0x2"] {
+            assert_eq!(trap(line), None, "{line}");
+        }
+        assert_eq!(trap("rt_trap: int3/ud2 (in f_10, ?)").as_deref(), Some("rt_trap: int3/ud2 (in f_10, ?)"));
     }
 
     #[test]
