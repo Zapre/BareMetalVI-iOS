@@ -46,11 +46,7 @@ pub fn unpack(src: &[u8], size: usize, dictionary: Option<&baremetal_zstd::Dicti
 }
 
 fn zstd(src: &[u8], size: usize, dictionary: Option<&baremetal_zstd::Dictionary>) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(size).map_err(|_| Error::Format("no memory for a zstd payload".into()))?;
-    out.resize(size, 0);
-    baremetal_zstd::decode(src, &mut out, dictionary).map_err(|e| Error::Format(e.to_string()))?;
-    Ok(out)
+    baremetal_zstd::decode(src, size, dictionary).map_err(|e| Error::Format(e.to_string()))
 }
 
 /// The title's zlib stream of `data`: libdeflate level 12 behind the zlib head for "best compression".
