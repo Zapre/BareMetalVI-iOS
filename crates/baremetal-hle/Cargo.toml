@@ -13,6 +13,7 @@ baremetal-gpu.workspace = true
 baremetal-loader.workspace = true
 baremetal-pe.workspace = true
 baremetal-formats.workspace = true
+baremetal-zstd.workspace = true
 opus-pure.workspace = true
 miniz_oxide.workspace = true
 bcdec_rs.workspace = true

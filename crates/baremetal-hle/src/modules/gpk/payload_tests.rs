@@ -116,7 +116,7 @@ fn a_damaged_zstd_payload_is_refused() {
         assert!(payload::unpack(payload, size, None).is_err(), "{} bytes for {size}", payload.len());
     }
     assert!(payload::unpack(&with_dict(0, SECOND), n, None).is_err());
-    assert!(payload::unpack(&with_dict(0, SECOND), n, Some(&text()[..CUT])).unwrap() == text()[CUT..]);
+    assert!(payload::unpack(&with_dict(0, SECOND), n, Some(&baremetal_zstd::Dictionary::new(&text()[..CUT]).unwrap())).unwrap() == text()[CUT..]);
     for second in [with_dict(1, SECOND), with_dict(9, SECOND), with_dict(0, &[]), with_dict(0, &SECOND[..9]), payload::WITH_DICT.to_vec()] {
         for codec in [XZ, BLOCK] {
             let p = Pack::open(pack(&second, codec)).unwrap();

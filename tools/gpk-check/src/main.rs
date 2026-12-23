@@ -61,7 +61,7 @@ fn everything(pack: &Pack<File>, part: bool) -> Result<Vec<Command>, String> {
         let (_, e) = pack.entry_at(at).filter(|(_, e)| e.orig == at && e.osz > 0).ok_or_else(|| format!("no row begins at {at}"))?;
         let end = at + u64::from(e.osz);
         let given_up = matches!(e.codec, gpk::DROPPED | gpk::MOVIE) || e.flags & (gpk::LOSSY | gpk::REPLACED) != 0;
-        let stream = matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::DROPPED);
+        let stream = matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::ZSTD | gpk::DROPPED);
         let missing = e.codec == gpk::ABSENT;
         if missing && !part {
             return Err(format!("the pack lacks {} bytes at {at}", e.osz));

@@ -1,29 +1,22 @@
-//! A stored payload's own form, told by its first bytes, and the two C libraries behind it
-//! (`third_party/`, both compiled by `build_c.rs`):
+//! A stored payload's own form, told by its first bytes:
 //!
 //! - **xz** (`FD 37 7A 58 5A 00`): what every pack before 23 December holds; [`super::xz`].
 //! - **zstd** (`28 B5 2F FD`): about a tenth of the work of xz to unpack, about a fifth larger. For what every
 //!   run asks for.
 //! - **zstd with a dictionary** (`GPKD`, the dictionary's row in the block table, then a zstd frame): small streams
 //!   that lie together share one dictionary, so each still unpacks alone. The dictionary is itself a block (xz or
-//!   zstd, never one with a dictionary), kept with the other decoded blocks.
+//!   zstd, never one with a dictionary), kept ready with those of [`super::packed`].
 //!
 //! The same three forms serve wherever a pack holds an xz payload: XZ rows, blocks and half copies. A CHUNKED
 //! entry names its method per chunk, 3 being zstd. So packs of both kinds lie side by side, and one pack may mix them.
 //!
 //! [`deflate`] is the other direction: libdeflate level 12 with a zlib head, which is how the title's archives were
-//! written, so it gives back a stream's original bytes for a plain read of them.
+//! written, so it gives back a stream's original bytes for a plain read of them (`third_party/libdeflate`, compiled by
+//! `build_c.rs`).
 use super::{Error, xz};
 use std::ffi::{c_int, c_void};
 
 unsafe extern "C" {
-    fn ZSTD_createDCtx() -> *mut c_void;
-    fn ZSTD_freeDCtx(context: *mut c_void) -> usize;
-    fn ZSTD_decompress_usingDict(
-        context: *mut c_void, dst: *mut c_void, capacity: usize, src: *const c_void, size: usize,
-        dict: *const c_void, dict_size: usize,
-    ) -> usize;
-    fn ZSTD_isError(code: usize) -> u32;
     fn libdeflate_alloc_compressor(level: c_int) -> *mut c_void;
     fn libdeflate_free_compressor(compressor: *mut c_void);
     fn libdeflate_deflate_compress_bound(compressor: *mut c_void, size: usize) -> usize;
@@ -40,47 +33,23 @@ pub fn dictionary_of(src: &[u8]) -> Option<u32> {
     (head[..4] == WITH_DICT).then(|| u32::from_le_bytes([head[4], head[5], head[6], head[7]]))
 }
 
-/// A payload of exactly `size` decoded bytes. `dict`: what [`dictionary_of`] names.
-pub fn unpack(src: &[u8], size: usize, dict: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+/// A payload of exactly `size` decoded bytes. `dictionary`: what [`dictionary_of`] names.
+pub fn unpack(src: &[u8], size: usize, dictionary: Option<&baremetal_zstd::Dictionary>) -> Result<Vec<u8>, Error> {
     if src.starts_with(&ZSTD) {
-        zstd(src, size, &[])
+        zstd(src, size, None)
     } else if src.starts_with(&WITH_DICT) {
-        let Some(dict) = dict else { return Err(Error::Format("a dictionary may not need another".into())) };
-        zstd(src.get(8..).unwrap_or_default(), size, dict)
+        let Some(d) = dictionary else { return Err(Error::Format("a dictionary may not need another".into())) };
+        zstd(src.get(8..).unwrap_or_default(), size, Some(d))
     } else {
         Ok(xz::decode_bounded(src, size)?)
     }
 }
 
-/// One thread's zstd state (about 160 KB, made at its first zstd payload).
-struct Context(*mut c_void);
-impl Drop for Context {
-    fn drop(&mut self) {
-        // SAFETY: made by ZSTD_createDCtx and freed once.
-        unsafe { ZSTD_freeDCtx(self.0) };
-    }
-}
-
-pub fn zstd(src: &[u8], size: usize, dict: &[u8]) -> Result<Vec<u8>, Error> {
-    // SAFETY: no arguments; null is checked below.
-    thread_local!(static CONTEXT: Context = Context(unsafe { ZSTD_createDCtx() }));
-    let mut out: Vec<u8> = Vec::new();
+fn zstd(src: &[u8], size: usize, dictionary: Option<&baremetal_zstd::Dictionary>) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
     out.try_reserve_exact(size).map_err(|_| Error::Format("no memory for a zstd payload".into()))?;
-    let n = CONTEXT.with(|c| {
-        if c.0.is_null() {
-            return usize::MAX;
-        }
-        // SAFETY: the context is this thread's; `out` has room for `size` bytes, and zstd writes no more than that.
-        unsafe {
-            ZSTD_decompress_usingDict(c.0, out.as_mut_ptr().cast(), size, src.as_ptr().cast(), src.len(), dict.as_ptr().cast(), dict.len())
-        }
-    });
-    // SAFETY: a pure function of its argument.
-    if unsafe { ZSTD_isError(n) } != 0 || n != size {
-        return Err(Error::Format("zstd: damaged payload or another size".into()));
-    }
-    // SAFETY: zstd wrote the first `n == size` bytes.
-    unsafe { out.set_len(n) };
+    out.resize(size, 0);
+    baremetal_zstd::decode(src, &mut out, dictionary).map_err(|e| Error::Format(e.to_string()))?;
     Ok(out)
 }
 

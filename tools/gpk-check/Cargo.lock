@@ -39,6 +39,13 @@ name = "baremetal-formats"
 version = "0.1.0"
 
 [[package]]
+name = "baremetal-zstd"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "bcdec_rs"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -120,6 +127,7 @@ version = "0.1.0"
 dependencies = [
  "baremetal-core",
  "baremetal-formats",
+ "baremetal-zstd",
  "bcdec_rs",
  "cc",
  "crc32fast",
