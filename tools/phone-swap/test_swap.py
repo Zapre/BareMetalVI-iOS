@@ -58,7 +58,7 @@ class World(unittest.TestCase):
     def receipt_true(self):
         r = json.loads(swap.newest(self.store).read_text()); seen = {}
         for p in (self.top / 'Documents/bootpack').rglob('*'):
-            if p.is_file() and '.pending-' not in p.name and p.name != swap.SHUT.rsplit('/', 1)[1]: seen[PREFIX + p.relative_to(self.top / 'Documents/bootpack').as_posix()] = p.stat().st_size
+            if p.is_file() and p.parent.name != 'films' and '.pending-' not in p.name and p.name != swap.SHUT.rsplit('/', 1)[1]: seen[PREFIX + p.relative_to(self.top / 'Documents/bootpack').as_posix()] = p.stat().st_size
         self.assertEqual({**{k: v[0] for k, v in r['active'].items()}, **r['retained']}, seen)
         for k, h in r['digests'].items(): self.assertEqual(sha(self.on(k[len(PREFIX):])), h)
 
@@ -113,7 +113,7 @@ class Needs(World):
         head = '=== baremetal-ios 0.1.0 (7-B-x) started ===\n'; good = 'films: the video hardware plays this clip archive=x'
         for text in ('', good + '\n' + head, good + '\nfilms: this clip stays with the title\'s library: x', good.replace('7', '6')): log.write_text((head if text != good else head.replace('7', '6')) + text); self.run_('films'); self.assertIn('played no clip', self.said[-1])
         log.write_text(head + good); self.run_('films'); self.assertFalse(alone.exists()); env.write_text('BAREMETAL_FILMS=on\nBAREMETAL_FILMS=0\n'); self.fails('BAREMETAL_FILMS=on', 'switch', B); env.write_text('BAREMETAL_FILMS=on'); self.assertEqual(self.in_use(B), 'old')
-        self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); self.assertTrue(alone.exists()); self.run_('back', B); self.assertEqual(self.in_use(B), 'old'); self.assertFalse(alone.exists())
+        self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); self.receipt_true(); self.assertEqual(json.loads(swap.newest(self.store).read_text())['films']['played'], True); self.assertTrue(alone.exists()); self.run_('back', B); self.assertEqual(self.in_use(B), 'old'); self.assertFalse(alone.exists())
         b = bytearray(film.read_bytes()); b[7] ^= 1; bin_.write_bytes(b); self.fails('`films` first', 'switch', B); self.fails('not the one of this plan', 'films')
 
     def test_as_far_as_the_room_goes(self):

@@ -384,10 +384,12 @@ class Swap:
             await self.gate(); await docs.rename(k, FILMS)
         size, when = await docs.meta(FILMS); need(size == f['length'], f'another film file is on the phone: {size:,} bytes, not {f["length"]:,}')
         if not self.film_proven([size, when]): need(await self.check(docs, FILMS, f, 0, size) is None, 'the film file on the phone is not the one of this plan')
+        self.state['films'] = dict(file=[size, when], sha256=f['sha256'], played=False)
         log = await docs.text(LOG); mine = b'=== baremetal-ios' + log.rsplit(b'=== baremetal-ios', 1)[-1]
         if b'(' + self.build.encode() in mine[:200] and PLAYS in mine and b'played all the same' not in mine and b'stays with the title' not in mine:
-            self.journal.add('played', build=self.build, sha256=f['sha256']); self.say('the film file is right, and the last launch played a clip of it')
+            self.journal.add('played', build=self.build, sha256=f['sha256']); self.state['films']['played'] = True; self.say('the film file is right, and the last launch played a clip of it')
         else: self.say('the film file is right. The last launch played no clip of it, or not every one: set BAREMETAL_FILMS=on in baremetal.env, open the game, watch a film, close the game, then `films` again')
+        await self.gate(); self.receipt()
 
     def film_proven(self, meta): return any(r['what'] == 'checked' and r['name'] in (FILMS, self.film_pending()) and r['sha256'] == self.plan['films']['sha256'] and [r['size'], r['time']] == meta for r in self.journal.rows)
 
