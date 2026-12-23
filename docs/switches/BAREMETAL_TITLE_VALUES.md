@@ -34,7 +34,7 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `cascade_dist` | 1 | Factor on how far the cascades reach |
 | `lamp_views` | 16 | Shadow views of lamps in a frame, 1 to 16 |
 | `lamp_distance` | 1 | Factor on how far away a lamp still has shadows |
-| `reflections`, `indirect` | 1 | `0`: the passes of screen space reflections, of indirect light, are left out. |
+| `reflections`, `indirect` | 1 | `0`: the passes of screen space reflections, of indirect light, are left out. Without the first, water shows dark squares and a green glow |
 | `rt_off` | 0 | `1`: no search for what goes into the ray tracing structures |
 | `lighting` | 1 | `0`: the title does no lighting at all: surfaces are black, sky and HUD stay. For measuring, and for a lighting of our own |
 | `sun_maps_off`, `rain_maps_off`, `mirror_off` | 0 | `1`: the sun's shadow maps, the rain maps, the mirror picture are not drawn |
@@ -86,7 +86,10 @@ value back.
 - `reflections` and `indirect` go from 1 to 0 only, once the title has made their targets. When the title
   makes its frame's resources anew (another resolution, back to the menu) it makes these targets only while
   the number is 1. It asks right before whether a reset is wanted, and that question is answered here: both
-  are the title's own again before the answer.
+  are the title's own again before the answer. The water goes on reading the targets of `reflections` when
+  nothing fills them any more: that is what the squares and the glow are, seen on a PC. On an iPhone it saved no
+  time that could be measured (+2.6 ±4.2 ms of the GPU's a frame), so leave it at the title's number;
+  `reflections=title` in the file brings the water back within ten seconds.
 - `tex_budget` only goes up, to the size of the title's pool at the most. When a lower one is asked for, or the
   item goes, it never goes below what is handed out at that moment, and follows that down frame by frame until
   it is where it was asked to be. The raise of `BAREMETAL_STREAM_RELIEF` is left alone. On the way down
