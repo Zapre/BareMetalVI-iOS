@@ -364,3 +364,31 @@ fn an_empty_copy_is_replaced_at_once() {
     assert!(s.t.incoming.wishes.is_empty() && s.t.unloaded.contains(&KEY));
     assert_ne!(s.shown(), first);
 }
+
+impl Title<Recording> {
+    pub(in crate::native) fn mr_fill_first(&mut self) {
+        self.incoming.fill_first = true;
+        self.marks = marks::Marks::new(true);
+    }
+
+    /// 0: a sync; 1: smaller; 2: whole again; 3: a copy names every level.
+    pub(in crate::native) fn mr_do(&mut self, what: usize, key: usize) -> u64 {
+        match what {
+            0 => {
+                self.sync_dirty();
+                0
+            }
+            1 if self.fills_first(key) && !self.full.contains(&key) && self.may_wish(key) => self.wish_smaller(key, 1),
+            2 if self.shrunk.contains(&key) => {
+                self.restore_shrunk(key);
+                1
+            }
+            3 => u64::from(self.full_levels(key)),
+            _ => 0,
+        }
+    }
+
+    pub(in crate::native) fn mr_done() -> [u64; 3] {
+        [0, 2, 3].map(|i| DONE[i].load(Relaxed))
+    }
+}

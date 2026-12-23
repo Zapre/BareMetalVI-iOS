@@ -6055,3 +6055,14 @@ fn carried_title_pages_match_the_ordered_path_through_random_remaps() {
     let hits = hosts.each_ref().map(|h| h.page_hits.get());
     assert!(hits[2] > hits[1] + 2_000, "carried pages served {} views, {} without", hits[2], hits[1]);
 }
+
+impl NativeHost<Recording> {
+    pub(in crate::native) fn mr_set(&mut self, keep: crate::native::command_verify::PrepMode) {
+        (self.mirror_keep, self.strict_sampled, self.sampled_replay) = (keep, true, true);
+    }
+
+    pub(in crate::native) fn mr_different(&self) -> (u64, u64) {
+        let c = self.mirror_compared.get();
+        (c.same, c.different)
+    }
+}
