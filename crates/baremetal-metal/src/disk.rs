@@ -48,6 +48,29 @@ pub fn use_dir(dir: PathBuf) {
     }
 }
 
+/// Runs `clean`, which deletes what earlier runs left, on a thread of its own at low priority, and
+/// does not wait for it. The first start of a build that is the first to look into a folder has
+/// gigabytes in thousands of files to delete there (2 GB in 9,087 on an iPhone), and the first
+/// pipeline waited for all of them.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn beside(name: &str, clean: impl FnOnce() + Send + 'static) {
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        #[cfg(target_vendor = "apple")]
+        baremetal_platform::thread::lower_priority();
+        clean();
+    });
+    if let Err(e) = spawned {
+        eprintln!("metal: nothing earlier runs left is deleted now: no thread for it ({e})");
+    }
+}
+
+/// Deletes those of `folders` that were last changed over `kept` before `now`, and says how many.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn delete_older(folders: &[PathBuf], kept: Duration, now: SystemTime) -> usize {
+    let old = |p: &&PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > kept));
+    folders.iter().filter(old).filter(|p| std::fs::remove_dir_all(p).is_ok()).count()
+}
+
 /// Atomically seeds `<parent>/metal` from the newest non-empty `<16-hex>/metal` build folder when
 /// `<parent>/metal` does not exist yet. Entries are hard-linked (falling back to copy) into a
 /// sibling staging folder and renamed into place so another process sees either all of the seed or
@@ -536,6 +559,36 @@ mod tests {
         assert!(!warm.recheck(|| crashed(b"pipeline b")));
         assert!(crashed(b"pipeline a"));
         assert!(!crashed(b"pipeline b"));
+    }
+
+    /// What earlier runs left is deleted beside the caller, which made the first pipeline wait.
+    #[test]
+    fn old_folders_are_deleted_while_the_caller_goes_on() {
+        use std::sync::mpsc::channel;
+        let d = tempfile::tempdir().unwrap();
+        let folders: Vec<PathBuf> = ["old", "new"].map(|n| d.path().join(n)).into();
+        for f in &folders {
+            std::fs::create_dir(f).unwrap();
+            std::fs::write(f.join("a file"), b"x").unwrap();
+        }
+        let kept = Duration::from_secs(3600);
+        let made = std::fs::metadata(&folders[0]).unwrap().modified().unwrap();
+        // None is over an hour old, and what is gone already is not counted.
+        assert_eq!(delete_older(&folders, kept, made + kept), 0);
+        assert_eq!(delete_older(&[d.path().join("gone")], kept, made + kept * 2), 0);
+
+        let (go, may) = channel::<()>();
+        let (done, ended) = channel();
+        let old = folders[..1].to_vec();
+        beside("test", move || {
+            // As long as the caller takes: it is here only while the caller goes on.
+            let went_on = may.recv_timeout(Duration::from_secs(20)).is_ok();
+            done.send((went_on, delete_older(&old, kept, made + kept * 2))).unwrap();
+        });
+        assert!(folders[0].exists() && ended.try_recv().is_err(), "the caller waited for it");
+        go.send(()).unwrap();
+        assert_eq!(ended.recv_timeout(Duration::from_secs(20)), Ok((true, 1)));
+        assert!(!folders[0].exists() && folders[1].join("a file").exists());
     }
 
     #[test]
