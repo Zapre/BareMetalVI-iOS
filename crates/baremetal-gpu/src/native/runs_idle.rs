@@ -41,7 +41,7 @@
 //! mirrored again (`gone_runs`).
 
 use super::regions::{PAGE, bit};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// A page not shown at the last look ([`Pool::first`]).
 const NEVER: u64 = u64::MAX;
