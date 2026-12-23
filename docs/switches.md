@@ -56,7 +56,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_STRIPE_WATCH` | enum | off | value | diagnostic | on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes |
 | [`BAREMETAL_SUN_HOLD`](#baremetal_sun_hold) | int | off | value | experimental | The title's sun shadow maps are drawn in one of every N frames (2 to 8) while the camera is nearly still; 0 = in each |
 | `BAREMETAL_TEST_TITLES` | list | config, else none | value | stable | Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator) |
-| `BAREMETAL_THREAD_CLASSES` | list | on on iOS, else off | value | experimental | Thread QoS; words: io (no I/O throttle, pack cache), path (frame's waits first, 2027-01-06), load (reads by need); 0 off |
+| `BAREMETAL_THREAD_CLASSES` | list | on on iOS, else off | value | experimental | Thread QoS: io (no I/O throttle, pack cache), path (frame's waits first, 2027-01-06), load (reads by need), streaming; 0 |
 | `BAREMETAL_THREAD_LOAD` | int | 30 on iOS, else off | value | diagnostic | Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too |
 | `BAREMETAL_TITLE_QOS` | enum | off | value | experimental | Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask |
 | [`BAREMETAL_TITLE_VALUES`](#baremetal_title_values) | list | unset | value | experimental | Numbers held in the title's data: names (sun_min=1e9), @&lt;hex offset&gt;:&lt;f32\|i32\|u32\|u64\|u8&gt;=&lt;n&gt;, task:...; off = none |

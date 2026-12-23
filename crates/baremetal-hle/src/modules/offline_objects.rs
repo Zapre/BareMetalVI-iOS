@@ -233,19 +233,24 @@ mod host {
         if now < *next {
             return;
         }
-        let Some(look) = l.look(&Title, waits, now, after) else { return };
+        let Some(look) = l.look(&Title, waits, now, after) else {
+            if let Some(skipped) = waits.silent(now) {
+                tracing::info!(skipped, "objects waiting: no look, the title goes through its entries each time");
+            }
+            return;
+        };
         *next = now + Duration::from_secs(5);
         for o in &look.new {
             let pack = o.place.and_then(|(r, _)| pack(r.file));
-            tracing::warn!(id = format!("{:#x}", o.id), kind = o.kind, state = o.state, archive = pack.as_ref().and_then(|p| p.archive()).unwrap_or("?"),
+            tracing::warn!(id = format!("{:#x}", o.id), kind = o.kind, state = o.state, asked = o.asks, seconds = o.waited.as_secs(), archive = pack.as_ref().and_then(|p| p.archive()).unwrap_or("?"),
                 offset = o.place.map_or(0, |(r, _)| r.offset), bytes = o.place.map_or(0, |(_, n)| n), "objects waiting: asked for and not there");
         }
         for (id, took) in &look.came {
             tracing::info!(id = format!("{id:#x}"), seconds = took.as_secs(), "objects waiting: there now");
         }
-        let s = look.states;
-        tracing::info!(entries = look.entries, late = look.late, counting = s[1], needing = s[2], ready = s[3], reading = s[4], loaded = s[5], held = s[6],
-            "objects waiting");
+        let s = look.by_state();
+        tracing::info!(entries = look.entries, late = look.late, dropped = look.dropped, skipped = look.skipped, asked = s[0], counting = s[1], needing = s[2],
+            ready = s[3], reading = s[4], loaded = s[5], held = s[6], other = s[7], "objects waiting");
     }
 
     /// Once a frame, on the title's main thread.

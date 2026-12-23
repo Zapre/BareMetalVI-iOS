@@ -701,15 +701,15 @@ fn work(scheduler: &'static Scheduler) {
         let job = lanes.start();
         let waiting = lanes.waiting();
         WAITING.store(waiting, Ordering::Relaxed);
-        class.before(waiting);
+        let change = class.before(waiting);
         let Some(job) = job else {
-            lanes = scheduler
-                .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
+            lanes = crate::thread_class::rest(&scheduler.lanes, &scheduler.work, lanes, change, crate::thread_class::apply);
             continue;
         };
         drop(lanes);
+        if let Some(class) = change {
+            crate::thread_class::apply(class);
+        }
         let started = std::time::Instant::now();
         // A panic killed the worker and left its read running for good, so the status entries
         // behind it never completed (#446). The request is plain data, and what a failed one
