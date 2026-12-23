@@ -1,0 +1,35 @@
+# Example of a plan for BAREMETAL_OWN_LIGHT (docs/switches/BAREMETAL_OWN_LIGHT.md). The hashes are made
+# up: put in those of the title's programs. This lights the picture in one kernel, in place of a program
+# that wrote the lit picture, and adds a haze with a draw behind it.
+on 1
+source light.metal
+
+# The title's lighting, and what only it needs.
+leave 1111111111111111 2222222222222222
+# This one goes only where it draws into a half-size float target.
+leave 3333333333333333 into Rgba16Float 640x360
+
+pass sun
+  kernel sun_light
+  group 8 8 1
+  grid written
+  before 1111111111111111                       # in its place: it is left out above
+  texture 0 write 1111111111111111 r2.0         # what it would have written
+  texture 1 read 1111111111111111 r1.0          # colour of the surface
+  texture 2 read 1111111111111111 r1.1          # its normal, 0 to 1
+  texture 3 read 4444444444444444 depth         # the depth target of a draw that stays
+  # The constants, in the order of struct Sun in light.metal.
+  words 0 16 1111111111111111 r1.8+0x40         # clip space to world, from the title's own buffer
+  number 16 0.3 0.8 0.5 0                       # towards the sun
+  number 20 3.0 2.8 2.5 0                       # sunlight
+  number 24 0.30 0.38 0.55 0                    # light from above
+  number 28 0.12 0.11 0.10 0                    # light from below
+
+pass haze
+  draw haze_over
+  after 1111111111111111
+  blend over
+  target 0 5555555555555555 o0
+  texture 0 read 4444444444444444 depth
+  number 0 0.62 0.70 0.80 0.9                   # its colour, and the most it covers
+  number 4 0.002                                # how fast it thickens

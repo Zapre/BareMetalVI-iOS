@@ -442,6 +442,8 @@ super::switches! {
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
+    OWN_LIGHT: String = "off", Gpu, Experimental, Value,
+        "Folder (in Documents on iOS) with plan.txt and Metal source: title passes left out, ours in their place; read in play";
     NOTE_WRITTEN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17)";
     NOTE_WRITTEN_MEMO: Enum = "1", Gpu, Experimental, Value,

@@ -258,3 +258,14 @@ fn files_are_read_when_they_changed_and_stand_still() {
     assert!(Files::new(folder.clone()).look().unwrap().unwrap().is_ok());
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn the_example_in_the_repository_is_a_plan() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/own-light");
+    let plan = Files::new(folder).look().unwrap().unwrap().unwrap();
+    assert_eq!((plan.passes.len(), plan.programs.len()), (2, 5));
+    for pass in &plan.passes {
+        let (Run::Kernel { name, .. } | Run::Draw { fragment: name, .. }) = &pass.run;
+        assert!(plan.text.contains(&format!(" {name}(")), "{name}");
+    }
+}

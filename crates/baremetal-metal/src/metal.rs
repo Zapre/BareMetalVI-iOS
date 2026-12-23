@@ -61,6 +61,8 @@ pub struct Metal {
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<crate::gate_trace::Records>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
+    /// What `BAREMETAL_OWN_LIGHT` has compiled and made.
+    pub(crate) own: std::cell::RefCell<crate::gfx::own_pass::Own>,
     /// `BAREMETAL_UPSCALER=9-check`'s MetalFX candidates (#745).
     pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
@@ -721,6 +723,7 @@ impl Metal {
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             ambient: Default::default(),
+            own: Default::default(),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             pipe_names: Default::default(),
