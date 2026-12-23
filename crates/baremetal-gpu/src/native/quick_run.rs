@@ -437,7 +437,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         let size = u64::from(size);
-        let cached = pool.pages.get(generation, addr, addr.checked_add(size)?)?;
+        let after = addr.checked_add(size)?;
+        if self.carry_pages {
+            pool.pages.carry(generation, addr, after, |since, from, to| self.memory.unchanged_since(since, from, to));
+        }
+        let cached = pool.pages.get(generation, addr, after)?;
+        #[cfg(test)]
+        self.page_hits.set(self.page_hits.get() + 1);
         let m = cached.mapping;
         let sig = if self.follow_pool_views {
             let (base, end) = Self::alias_range(addr, size)?;

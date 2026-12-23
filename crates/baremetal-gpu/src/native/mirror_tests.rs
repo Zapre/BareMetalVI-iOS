@@ -5881,3 +5881,103 @@ fn replays_inside_a_run_match_the_ordered_path_through_random_copies() {
     assert!(inside > 2_000 && inside * 2 > all, "{inside} of {all} replays were made inside a run");
     for key in keys { crate::descriptor::forget(key); }
 }
+
+/// `BAREMETAL_POOL_PAGES_CARRY`: views resolved through the index of title pages while the title
+/// maps, unmaps and releases pages under some of them show what the ordered path shows, and what
+/// the pool table says now.
+#[test]
+fn carried_title_pages_match_the_ordered_path_through_random_remaps() {
+    use mirror_cache::PrepMode;
+    const N: usize = 512;
+    const PAGE: usize = 1 << 16;
+    const PAGES: usize = 96;
+    const VA: usize = 0x7000_0000;
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let pool = |id: usize, base: usize| PoolInfo { id, base, len: 128 * PAGE, memory_entry: None };
+    let hosts = [(PrepMode::Off, false), (PrepMode::On, false), (PrepMode::On, true)].map(|(mode, carry)| {
+        let mut h = NativeHost::new(Recording::default());
+        h.quick_run = quick_run::Switch::new(mode);
+        h.pool_map_signature = PrepMode::On;
+        h.entry_mode.set(EntryMode::Off);
+        h.quick_buffer_cleanup = PrepMode::On;
+        h.window = 4 << 20;
+        h.carry_pages = carry;
+        let mut regions = crate::native::regions::Regions::new(0, RUN_IDLE);
+        for id in [1, 2] { regions.cover(id, (128 * PAGE) as u64, 4 << 20, &|_| true); }
+        h.regions = Some(RefCell::new(regions));
+        h
+    });
+    let mut bases = [0x3000_0000usize, 0x4000_0000];
+    let mut at: [Option<(usize, usize)>; PAGES] = std::array::from_fn(|i| Some((i % 2, i)));
+    for h in &hosts {
+        for (i, m) in at.iter().enumerate() {
+            let (id, page) = m.unwrap();
+            h.memory.mapped(VA + i * PAGE, PAGE, &pool(id + 1, bases[id]), page * PAGE);
+        }
+    }
+    let heaps = hosts.each_ref().map(|h| h.heap(HeapKind::Resource, start, N).unwrap());
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize
+    };
+    let mut views: Vec<Option<(usize, usize)>> = vec![None; N];
+    for step in 0..1500 {
+        match next() % 12 {
+            0 => {
+                let i = next() % PAGES;
+                at[i] = None;
+                for h in &hosts { h.memory.unmapped(VA + i * PAGE, PAGE); }
+            }
+            1 if next().is_multiple_of(8) => {
+                // The pool goes, and one of its number comes back elsewhere.
+                let id = next() % 2;
+                for h in &hosts { h.memory.pool_released(&pool(id + 1, bases[id])); }
+                at.iter_mut().filter(|m| m.is_some_and(|m| m.0 == id)).for_each(|m| *m = None);
+                bases[id] = 0x3000_0000 + 0x100_0000 * (1 + next() % 64);
+            }
+            2..=7 => {
+                let (first, n) = (next() % PAGES, 1 + next() % 4);
+                for i in first..PAGES.min(first + n) {
+                    let (id, page) = (next() % 2, next() % 128);
+                    at[i] = Some((id, page));
+                    for h in &hosts { h.memory.mapped(VA + i * PAGE, PAGE, &pool(id + 1, bases[id]), page * PAGE); }
+                }
+            }
+            _ => {}
+        }
+        let first = 16 * (next() % (N / 16));
+        for slot in first..first + 16 {
+            let (page, off) = (next() % PAGES, 256 * (next() % 255));
+            views[slot] = Some((page, off));
+            crate::descriptor::record(start + (slot * 32) as u64, crate::descriptor::View::Constant((VA + page * PAGE + off) as u64, 64));
+        }
+        for (h, heap) in hosts.iter().zip(&heaps) {
+            h.execute(&(), &[], &[], &[]).unwrap();
+            for table in [first, 16 * (step % (N / 16))] {
+                h.remirror_tables(&[Some(Root::Table(heap.clone(), table))], None);
+            }
+        }
+        let shown = heaps.each_ref().map(|heap| heap.heap.borrow());
+        let title = heaps.each_ref().map(|heap| heap.title_views.borrow());
+        for slot in first..first + 16 {
+            let (page, off) = views[slot].unwrap();
+            if let Some((id, p)) = at[page] {
+                assert_eq!(shown[0].get(&slot), Some(&(bases[id] + p * PAGE + off, 64)), "step {step} slot {slot}");
+            }
+        }
+        for i in 1..hosts.len() {
+            for slot in 0..N {
+                assert_eq!(title[i].get(&slot), title[0].get(&slot), "step {step} slot {slot} host {i}");
+                if views[slot].is_some_and(|(page, _)| at[page].is_some()) {
+                    assert_eq!(shown[i].get(&slot), shown[0].get(&slot), "step {step} slot {slot} host {i}");
+                }
+            }
+        }
+    }
+    let hits = hosts.each_ref().map(|h| h.page_hits.get());
+    assert!(hits[2] > hits[1] + 2_000, "carried pages served {} views, {} without", hits[2], hits[1]);
+}

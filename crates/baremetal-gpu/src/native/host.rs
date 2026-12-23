@@ -343,6 +343,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Buffer views answered from `entry_cache`, and verified answers that differed.
     entry_hits: Cell<u64>,
     entry_missed: Cell<u64>,
+    /// `BAREMETAL_POOL_PAGES_CARRY`: resolved title pages outlive changes to other pages.
+    carry_pages: bool,
+    /// Views `quick_page` found in its index, for tests.
+    #[cfg(test)]
+    page_hits: Cell<u64>,
     /// Snapshots replayed inside a quick run, for tests.
     #[cfg(test)]
     replayed_in_run: Cell<u64>,
@@ -1056,6 +1061,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }),
             entry_hits: Cell::new(0),
             entry_missed: Cell::new(0),
+            carry_pages: baremetal_core::switches::POOL_PAGES_CARRY.on(),
+            #[cfg(test)]
+            page_hits: Cell::new(0),
             #[cfg(test)]
             replayed_in_run: Cell::new(0),
             #[cfg(test)]

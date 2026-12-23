@@ -923,6 +923,11 @@ impl PoolTable {
         self.lock().changes_after(since)
     }
 
+    /// Whether the log says no mapping over `[start, end)` changed after generation `since`.
+    pub(super) fn unchanged_since(&self, since: u64, start: usize, end: usize) -> bool {
+        self.lock().unchanged_since(since, start, end)
+    }
+
     /// Begin tracking at a known boundary. An earlier consumer of this
     /// table may already be watching it, so do not reset an active log.
     pub(super) fn track_idle_edits(&self) {

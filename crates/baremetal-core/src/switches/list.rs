@@ -514,6 +514,8 @@ super::switches! {
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
+    POOL_PAGES_CARRY: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: any change to the pool table empties the index of resolved title pages, not only the pages it changed";
     QUICK_REPLAY: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a kept descriptor snapshot is replayed by the ordered mirror path, not inside the run that reaches it";
     QUICK_NULL_EMPTY: Bool = "on", Gpu, KillSwitch, UnlessZero,
