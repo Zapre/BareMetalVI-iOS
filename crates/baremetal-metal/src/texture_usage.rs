@@ -89,7 +89,6 @@ pub(crate) fn plain_view(from: Format, to: Format) -> bool {
 }
 
 /// Render targets made so far, by what keeps Metal from compressing them, with their texels.
-#[derive(Default)]
 pub(crate) struct Tally {
     made: AtomicU64,
     /// Free, written by shaders, viewed in other formats: count and texels of the top level.
@@ -98,8 +97,7 @@ pub(crate) struct Tally {
 
 impl Tally {
     pub(crate) const fn new() -> Tally {
-        const ZERO: AtomicU64 = AtomicU64::new(0);
-        Tally { made: ZERO, kinds: [[ZERO, ZERO], [ZERO, ZERO], [ZERO, ZERO]] }
+        Tally { made: AtomicU64::new(0), kinds: [const { [const { AtomicU64::new(0) }; 2] }; 3] }
     }
 
     /// Counts one; a line at the 1st, 2nd, 4th, 8th... target.
