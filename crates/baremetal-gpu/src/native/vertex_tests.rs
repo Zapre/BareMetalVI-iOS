@@ -19,7 +19,7 @@ fn a_draw_with_only_vertex_slot_two_submits_its_buffer() {
     };
     host.memory().mapped(0x80000, pool.len, &pool, 0);
     let mut list = NativeList::default();
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
     list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
     list.set_vertex_buffer(2, 0x80100);
     list.draw_instanced(3, 1, 0, 0).unwrap();
@@ -45,7 +45,7 @@ fn a_clear_before_a_draw_into_its_target_goes_into_the_draws_pass() {
     let target = Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4));
     let mut list = NativeList::default();
     list.clear_render_target(&target, [0.25, 0.5, 0.75, 1.0]);
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
     list.set_render_targets(std::slice::from_ref(&target), None);
     list.set_vertex_buffer(2, 0x80100);
     list.draw_instanced(3, 1, 0, 0).unwrap();
@@ -63,6 +63,30 @@ fn a_clear_before_a_draw_into_its_target_goes_into_the_draws_pass() {
     host.backend.fold.set(true);
     *host.backend.refuse.borrow_mut() = Some((true, vec![0]));
     assert!(host.execute(&(), &[&list], &[], &[]).is_err(), "the folded pass refused");
+}
+
+/// Draws of a pipeline that exports depth into no target need a pass of their own, which the
+/// backend gives a depth attachment: their neighbours' pipelines do not fit it. No draw is lost
+/// and the order stays; without such a pipeline the three draws are one pass.
+#[test]
+fn draws_that_export_depth_into_no_target_are_kept_in_a_pass_apart() {
+    let host = NativeHost::new(Capture::default());
+    let pool = PoolInfo { id: 1, base: 0x40000, len: 0x4000, memory_entry: None };
+    host.memory().mapped(0x80000, pool.len, &pool, 0);
+    let mut list = NativeList::default();
+    list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4))], None);
+    list.set_vertex_buffer(2, 0x80100);
+    for pipeline in [1u8, 2, 2, 1] {
+        list.set_graphics_pipeline(&Rc::new(pipeline), Topology::Triangles);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+    }
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(*host.backend.passes.borrow(), [("render", 4)], "one pass, as before");
+
+    host.backend.passes.borrow_mut().clear();
+    host.backend.scratch_depth.set(Some(2));
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+    assert_eq!(*host.backend.passes.borrow(), [("render", 1), ("render", 2), ("render", 1)]);
 }
 
 #[derive(Default)]
@@ -87,6 +111,9 @@ pub(super) struct Capture {
     pub(super) passes: RefCell<Vec<(&'static str, usize)>>,
     /// Each fill given: address, length, byte.
     pub(super) fills: RefCell<Vec<(usize, usize, u8)>>,
+    /// The pipeline whose draws need a pass with a depth attachment of its own, by number
+    /// (`GraphicsBackend::render_pipeline_scratch_depth`).
+    scratch_depth: std::cell::Cell<Option<usize>>,
 }
 
 /// A render pass as `Capture` was given it: its colour targets' clears and its draw count.
@@ -114,7 +141,11 @@ impl super::host::DescriptorBackend for Capture {
 }
 
 impl GraphicsBackend for Capture {
-    type RenderPipeline = ();
+    type RenderPipeline = u8;
+
+    fn render_pipeline_scratch_depth(&self, p: &u8) -> bool {
+        self.scratch_depth.get() == Some(usize::from(*p))
+    }
 
     fn submit_passes(&self, _: &(), work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         if let Some((committed, refused)) = self.refuse.borrow().as_ref() {
@@ -163,7 +194,7 @@ impl GraphicsBackend for Capture {
         Ok(())
     }
 
-    fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
+    fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<u8, String> {
         unreachable!()
     }
 }
@@ -311,7 +342,7 @@ fn a_committed_failure_leaves_the_fills_to_the_backend() {
     let mem = vec![0u8; 0x4000].into_boxed_slice();
     let alias = aliased_pool(&host, &mem);
     let mut list = NativeList::default();
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
     list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
     list.fill(alias + 0x100, 8, 0xAB); // pass 0: refused
     list.set_vertex_buffer(2, alias + 0x300);
@@ -437,7 +468,7 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
         .unwrap();
     // A barrier before a dropped draw (no render target) must carry forward to the kept render pass.
     list.barrier();
-    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
     list.draw_instanced(3, 1, 0, 0).unwrap();
     list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
     list.draw_instanced(3, 1, 0, 0).unwrap();

@@ -253,6 +253,26 @@ pub(crate) fn dxil_hash(dxil: &[u8]) -> Hash {
     *blake3::hash(dxil).as_bytes()
 }
 
+/// Identity of all stages and state owned by an off-thread render compile.
+pub(crate) fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
+    let state = format!(
+        "{} {:?}",
+        d.vs.len(),
+        (d.vs_layout, d.ps_layout, d.attributes, d.streams, d.color, d.depth, d.depth_test, d.cull, d.color_state, d.dual_source, d.stencil, d.raster)
+    );
+    let mut key = blake3::Hasher::new();
+    key.update(d.vs).update(d.ps.unwrap_or_default()).update(state.as_bytes());
+    if let Some(m) = &d.mesh {
+        key.update(b"mesh").update(&m.mesh.len().to_le_bytes()).update(m.mesh);
+        for pass in m.more {
+            key.update(b"pass").update(&pass.len().to_le_bytes()).update(pass);
+        }
+        key.update(m.amplification.unwrap_or_default());
+        key.update(format!("{:?} {:?} {:?}", m.layout, m.amplification.map(<[u8]>::len), m.amplification_layout).as_bytes());
+    }
+    *key.finalize().as_bytes()
+}
+
 /// The description `d` in the record's form; `keep` is given each stage's DXIL and its hash.
 pub(crate) fn encode(d: &RenderPipelineDesc<'_>, keep: &mut dyn FnMut(&Hash, &[u8])) -> Vec<u8> {
     let mut o = Out::default();
@@ -609,6 +629,31 @@ fn write_records(records: &Path, dxil_dir: &Path, rx: std::sync::mpsc::Receiver<
     }
 }
 
+/// The key and the record's description of `d`, for a PC tool that makes a records file; `keep` is
+/// given each stage's DXIL and the name of its file in the store.
+pub fn describe(d: &RenderPipelineDesc<'_>, keep: &mut dyn FnMut(String, &[u8])) -> (Hash, Vec<u8>) {
+    (render_key(d), encode(d, &mut |h, dxil| keep(hex(h), dxil)))
+}
+
+/// A records file of these descriptions.
+pub fn file_of<'a>(records: impl IntoIterator<Item = &'a (Hash, Vec<u8>)>) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    records.into_iter().for_each(|(key, desc)| out.extend(record_bytes(key, desc)));
+    out
+}
+
+/// `file` with only the records whose key `keep` takes, as they are.
+pub fn only(file: &[u8], keep: &dyn Fn(&Hash) -> bool) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    records(file).into_iter().filter(|(key, _)| keep(key)).for_each(|(key, desc)| out.extend(record_bytes(&key, desc)));
+    out
+}
+
+/// The keys of a records file, in order.
+pub fn keys(file: &[u8]) -> Vec<Hash> {
+    records(file).into_iter().map(|r| r.0).collect()
+}
+
 /// What a records file holds (`examples/render_records.rs`, for a phone's file pulled to a PC).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -652,6 +697,40 @@ pub fn summarize(file: &[u8], dxil_dir: &Path) -> Summary {
     sum.stages = seen.len();
     sum.stages_missing = seen.values().filter(|&&there| !there).count();
     sum
+}
+
+/// One record of a file as [`list`] tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub key: Hash,
+    /// The stages' DXIL hashes: the vertex program's or the mesh program's, then the pixel's.
+    pub first: Hash,
+    pub pixel: Option<Hash>,
+    pub mesh: bool,
+    pub color: Vec<Format>,
+    pub depth: Option<Format>,
+    pub depth_test: Option<(bool, Compare)>,
+    /// The pixel program exports a depth value (which Metal refuses without a depth target).
+    pub exports_depth: bool,
+}
+
+/// The records of file `file` that read back whole, in order, with where each stands in the file.
+pub fn list(file: &[u8], dxil_dir: &Path) -> Vec<(usize, Listed)> {
+    let read = |(at, (key, desc)): (usize, (Hash, &[u8]))| {
+        let rec = decode(desc, &|h| load(dxil_dir, h))?;
+        let first = rec.mesh.as_ref().map_or(&rec.vs, |m| &m.mesh);
+        Some((at, Listed {
+            key,
+            first: dxil_hash(first),
+            pixel: rec.ps.as_deref().map(dxil_hash),
+            mesh: rec.mesh.is_some(),
+            color: rec.color.clone(),
+            depth: rec.depth,
+            depth_test: rec.depth_test,
+            exports_depth: rec.ps.as_deref().is_some_and(crate::depth_export::exports_depth),
+        }))
+    };
+    records(file).into_iter().enumerate().filter_map(read).collect()
 }
 
 #[cfg(test)]
@@ -805,6 +884,18 @@ pub(crate) mod tests {
         assert_eq!(parse(&file).0.len(), 2, "a record cut short is not read");
         assert_eq!(parse(&file).1, whole, "and the file is whole up to it");
         assert_eq!(parse(b"nope"), (Vec::new(), 0), "not a record file");
+    }
+
+    /// A file made or thinned out by the PC tool is read as the phone's own.
+    #[test]
+    fn a_file_of_chosen_records_reads_back_as_the_phones_does() {
+        let made = [([1; 32], b"abc".to_vec()), ([2; 32], Vec::new()), ([3; 32], b"d".to_vec())];
+        let file = file_of(&made);
+        assert_eq!(keys(&file), [[1; 32], [2; 32], [3; 32]]);
+        let kept = only(&file, &|key| *key != [2; 32]);
+        assert_eq!(records(&kept), [([1; 32], &b"abc"[..]), ([3; 32], &b"d"[..])]);
+        assert_eq!(parse(&kept).1, kept.len(), "whole, so the recorder appends to it");
+        assert_eq!(only(&file, &|_| true), file);
     }
 
     /// The recorder appends what the file does not hold, after cutting off an unfinished record,

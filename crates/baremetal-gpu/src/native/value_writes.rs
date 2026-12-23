@@ -272,7 +272,7 @@ mod tests {
             let mem = vec![0u8; 0x4000].into_boxed_slice();
             let title = aliased_pool(&host, &mem);
             let mut list = NativeList::default();
-            list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+            list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
             list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
             list.draw_instanced(3, 1, 0, 0).unwrap();
             list.write_value(title + 0x54, 0xd4b0_9cdf, 4);
