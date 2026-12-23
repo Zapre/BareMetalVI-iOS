@@ -6,8 +6,9 @@
 //! loads its own language model when a notification arrives. Up to 2,629 textures were cut for it, for 121 MiB.
 //!
 //! With `BAREMETAL_WIRED_ROOM_MB` what is past the ceiling counts only as far as the phone is short of that room
-//! ([`Reading::available`]), and what is past [`BOUND`] always does. A command buffer the GPU fails for want of memory
-//! is proof: for [`STRICT`] after it all of it counts, as without the switch. The runs behind the numbers:
+//! ([`Reading::available`]), and what is past [`BOUND`] always does. Nobody can tell whose memory it is, only how long
+//! it stays: after [`LET_BE`] all of it counts, as without the switch. So it does for [`STRICT`] after the GPU failed a
+//! command buffer for want of memory, which is taken as a sign of a shortage. The runs behind the numbers:
 //! `docs/switches/BAREMETAL_WIRED_ROOM_MB.md`.
 //!
 //! The system is asked at most twice a second ([`EVERY`]), by whoever comes first.
@@ -21,9 +22,12 @@ use std::time::{Duration, Instant};
 pub const BOUND: u64 = 8192 << 20;
 /// How long everything past the ceiling counts after the GPU failed a command buffer for want of memory.
 const STRICT: Duration = Duration::from_secs(60);
+/// How long wired memory may be past the ceiling, without a break of [`OVER`], before all of it counts: what stays is more
+/// likely ours. The longest rise of 23 December 2026 stood for 25 s in lines 5 s apart, 36 at the most.
+const LET_BE: Duration = Duration::from_secs(60);
 /// What the app is to have left of its own limit when the system warns. Of 2,184 warnings with 1,280 MiB or more
 /// available on the phone 2,128 came with less than 1,500 left: iOS warns an app at four fifths of its limit too.
-const OWN: u64 = 1536 << 20;
+pub const OWN: u64 = 1536 << 20;
 const EVERY: Duration = Duration::from_millis(500);
 
 /// The phone's memory at one reading, in bytes.
@@ -49,7 +53,8 @@ pub struct Wired {
     pub ceiling: u64,
     /// The ceiling at the most, and what counts of the rest. `None`: it could not be read.
     pub now: Option<u64>,
-    /// It is past the ceiling and nothing of that counts, since the phone has room. No time to bring back what was cut.
+    /// It is past the ceiling and nothing of that counts, since the phone has room; or it was less than [`OVER`] ago, and
+    /// one low reading does not end that. No time to bring back what was cut: there is no [`Self::room`] either.
     pub hidden: bool,
 }
 
@@ -76,9 +81,9 @@ fn counted(read: Reading, ceiling: u64, room: u64) -> u64 {
 }
 
 /// The bytes that are short when the system warns: what the phone lacks of `room`, or the app, with `left` bytes of its
-/// own limit, of [`OWN`].
-fn short(read: Reading, room: u64, left: Option<u64>) -> u64 {
-    room.saturating_sub(read.available).max(left.map_or(0, |left| OWN.saturating_sub(left)))
+/// own limit, of [`OWN`]. `None` with wired memory past [`BOUND`]: all that can be given is asked for, as without a room.
+fn short(read: Reading, room: u64, left: Option<u64>) -> Option<u64> {
+    (read.wired <= BOUND).then(|| room.saturating_sub(read.available).max(left.map_or(0, |left| OWN.saturating_sub(left))))
 }
 
 /// What is known from one reading to the next. Times are since the first.
@@ -90,7 +95,13 @@ struct Watch {
     /// The GPU's failures so far, and when the last one was seen.
     failures: u32,
     failed: Option<Duration>,
-    /// Wired memory at the last [`RECENT`] readings that hid nothing, the oldest first.
+    /// Since when wired memory is past the ceiling, and the last reading that found it so.
+    past: Option<(Duration, Duration)>,
+    /// The last reading at which it was, and nothing of that counted.
+    hid: Option<Duration>,
+    /// The readings of the last [`OVER`], the oldest first.
+    lately: VecDeque<(Duration, Reading)>,
+    /// Wired memory at the last [`RECENT`] readings that were not past the ceiling, the oldest first.
     recent: VecDeque<u64>,
     jump: Option<Jump>,
     /// When the log last had a line that begins one.
@@ -124,6 +135,9 @@ impl Watch {
     fn look(&mut self, now: Duration, read: Option<Reading>, failures: u32, limits: (u64, u64), graphics: impl Fn() -> u64) -> Option<String> {
         let (ceiling, room) = limits;
         self.read = read;
+        while self.lately.front().is_some_and(|&(at, _)| now.saturating_sub(at) >= OVER) {
+            self.lately.pop_front();
+        }
         if std::mem::replace(&mut self.failures, failures) != failures {
             self.failed = Some(now);
         }
@@ -131,19 +145,48 @@ impl Watch {
             self.wired = Wired { ceiling, ..Wired::default() };
             return None;
         };
-        let strict = self.failed.is_some_and(|at| now.saturating_sub(at) < STRICT);
+        self.lately.push_back((now, read));
         let past = counted(read, ceiling, 0);
-        let counts = counted(read, ceiling, if strict { 0 } else { room });
-        self.wired = Wired { ceiling, now: Some(read.wired - (past - counts)), hidden: past > 0 && counts == 0 };
-        self.line(now, read, past - counts, limits, graphics)
+        self.past = match self.past {
+            Some((since, _)) if past > 0 => Some((since, now)),
+            None if past > 0 => Some((now, now)),
+            still => still.filter(|&(_, last)| now.saturating_sub(last) < OVER),
+        };
+        let strict = self.failed.is_some_and(|at| now.saturating_sub(at) < STRICT);
+        let stays = self.past.is_some_and(|(since, _)| now.saturating_sub(since) >= LET_BE);
+        let counts = counted(read, ceiling, if strict || stays { 0 } else { room });
+        if past > 0 {
+            self.hid = (counts == 0).then_some(now);
+        }
+        let hidden = !strict && self.hid.is_some_and(|at| now.saturating_sub(at) < OVER);
+        self.wired = Wired { ceiling, now: Some(if hidden { ceiling } else { read.wired - (past - counts) }), hidden };
+        let why = match past {
+            0 => None,
+            _ if strict => Some("the GPU had no memory for a command buffer"),
+            _ if stays => Some("it was past the ceiling for 60 s, longer than another program's was so far"),
+            _ => Some("the phone is short of memory"),
+        };
+        self.line(now, read, past - counts, why, limits, graphics)
     }
 
-    /// The line when some of what is past the ceiling (`spared` bytes) begins not to count, and the one when that is over.
-    /// One that comes too soon after the last pair is told in one line once its time has come.
-    fn line(&mut self, now: Duration, read: Reading, spared: u64, (ceiling, room): (u64, u64), graphics: impl Fn() -> u64) -> Option<String> {
+    /// The worst of the readings of the last [`OVER`] and `read`: at a single low one our own memory is not wired, and
+    /// seems to be available.
+    fn worst(&self, read: Reading) -> Reading {
+        self.lately.iter().fold(read, |worst, (_, read)| Reading {
+            wired: worst.wired.max(read.wired),
+            available: worst.available.min(read.available),
+        })
+    }
+
+    /// The line when some of what is past the ceiling (`spared` bytes) begins not to count, and the one when that is over,
+    /// with `why` if there still is something past it. One that comes too soon after the last pair is told in one line
+    /// once its time has come.
+    fn line(&mut self, now: Duration, read: Reading, spared: u64, why: Option<&str>, (ceiling, room): (u64, u64), graphics: impl Fn() -> u64) -> Option<String> {
         let due = self.said.is_none_or(|at| now.saturating_sub(at) >= APART);
         if spared == 0 {
-            self.recent.push_back(read.wired);
+            if why.is_none() {
+                self.recent.push_back(read.wired);
+            }
             if self.recent.len() > RECENT {
                 self.recent.pop_front();
             }
@@ -152,7 +195,7 @@ impl Watch {
                 self.said = Some(now);
             }
             return Some(format!(
-                "foreign memory: over, {} time(s), {:.0} s in all: the phone's wired memory was {} MiB before, {} at the most and is {}; our own graphics memory was {} MiB and is {}; {} MiB were free or in file pages at the least. Without BAREMETAL_WIRED_ROOM_MB up to {} MiB more would have counted as ours",
+                "foreign memory: over, {} time(s), {:.0} s in all: the phone's wired memory was {} MiB before, {} at the most and is {}; our own graphics memory was {} MiB and is {}; {} MiB were free or in file pages at the least. Without BAREMETAL_WIRED_ROOM_MB up to {} MiB more would have counted as ours{}",
                 jump.times,
                 jump.lasted.as_secs_f64().ceil(),
                 jump.before >> 20,
@@ -162,6 +205,7 @@ impl Watch {
                 graphics() >> 20,
                 jump.least >> 20,
                 jump.spared >> 20,
+                why.map_or(String::new(), |why| format!(". It is still past the ceiling and counts again: {why}")),
             ));
         }
         let recent = &self.recent;
@@ -188,13 +232,14 @@ impl Watch {
         jump.said = true;
         self.said = Some(now);
         Some(format!(
-            "foreign memory: the phone's wired memory went from {} to {} MiB, past the ceiling of {}, with {} MiB still free or in file pages ({} are to stay): {} MiB of it do not count as ours. Our own graphics memory is {} MiB (BAREMETAL_WIRED_ROOM_MB)",
+            "foreign memory: the phone's wired memory went from {} to {} MiB, past the ceiling of {}, with {} MiB still free or in file pages ({} are to stay): {} MiB of it are not counted as ours, for {} s at the most. Whose they are the phone does not say; our own graphics memory is {} MiB (BAREMETAL_WIRED_ROOM_MB)",
             jump.before >> 20,
             read.wired >> 20,
             ceiling >> 20,
             read.available >> 20,
             room >> 20,
             spared >> 20,
+            LET_BE.as_secs(),
             jump.graphics >> 20,
         ))
     }
@@ -269,11 +314,12 @@ pub fn read() -> Option<Reading> {
     watched(|w| w.read)
 }
 
-/// The bytes that are short, read now, for a warning of the system. `None`: no room is asked for, or it cannot be read.
+/// The bytes that are short, read now, for a warning of the system. `None`: all that can be given is asked for, since no
+/// room is set, it cannot be read, or wired memory is past [`BOUND`].
 pub fn missing() -> Option<u64> {
     let (_, room) = limits();
-    let read = if room == 0 { None } else { memory_now() };
-    read.map(|read| short(read, room, left_now()))
+    let read = if room == 0 { None } else { memory_now() }?;
+    short(watched(|w| w.worst(read)), room, left_now())
 }
 
 #[cfg(test)]

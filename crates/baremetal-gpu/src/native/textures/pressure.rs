@@ -9,6 +9,7 @@
 //! With `BAREMETAL_WIRED_ROOM_MB` a warning alone asks shown textures only for what is short
 //! (`baremetal_metal::wired_room::missing`), after what nobody sees: iOS also warns when it wants the
 //! memory for itself, and every shown texture made coarse gave some 140 MiB of the 1.0 to 1.8 GB.
+//! With the phone's wired memory past 8,192 MiB it asks all of them, as without the switch.
 
 use super::super::host::DescriptorBackend;
 use super::super::title::Title;
@@ -16,7 +17,8 @@ use baremetal_backend::resources::PresentBackend;
 use baremetal_metal::pressure::Pressure;
 
 /// The bytes shown textures are to free: all they can when the GPU or the allocator had no memory,
-/// and when nobody says what is short; else what is `missing` past the bytes already `freed`.
+/// and when nobody says what is short; else what is `missing` past the bytes of copies already `freed`.
+/// A wrap of title pages has no memory of its own and frees none.
 fn wanted(pressure: Pressure, missing: Option<u64>, freed: u64) -> u64 {
     match missing {
         Some(missing) if pressure.gpu_failures == 0 && pressure.refused_allocations == 0 => missing.saturating_sub(freed),
@@ -61,7 +63,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             .map(|(&k, t)| (k, t.host_bytes, t.used))
             .collect();
         let before = self.shrunk.len();
-        let shrunk_bytes = self.shrink_to(shown, wanted(pressure, missing, bytes + wrap_bytes));
+        let shrunk_bytes = self.shrink_to(shown, wanted(pressure, missing, bytes));
         let shrunk = self.shrunk.len().saturating_sub(before);
         tracing::warn!(
             "memory pressure ({} warnings from the system, {} command buffers the GPU had no memory for, {} host allocations refused): gave up {copies} texture copies ({} MiB), shrank {shrunk} shown textures to their mip tails ({} MiB) and gave up {wraps} wraps of title pages ({} MiB); {} MiB of copies stay (targets, depth, GPU-written, shown or named){}",

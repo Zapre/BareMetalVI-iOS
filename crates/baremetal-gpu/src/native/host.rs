@@ -2227,7 +2227,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     // shortcut: a range partly unmapped is the null view as a whole (zeros), where a reserved
     // resource reads zeros only at its unmapped tiles (D3D12 tier 2); give such a range a wrap of
     // its own with zero pages in the holes if a title reads a view it maps sparsely.
-    fn title_alias(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, u64)> {
+    pub(super) fn title_alias(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, u64)> {
         const LARGE_BYTES: u64 = 16 << 20;
         static USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (base, end) = Self::alias_range(addr, len)?;

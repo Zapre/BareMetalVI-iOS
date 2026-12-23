@@ -678,3 +678,20 @@ fn memory_that_is_not_ours_neither_raises_nor_lowers_the_budget() {
     assert_eq!(after(true), (2560, 10));
     assert_eq!(after(false), (2428, 70), "30 of the last 40 s are past it for ten more seconds");
 }
+
+/// A warning in such a jump while the app has 1,300 MiB left of its own limit: that is about us, whoever has the rest of
+/// the phone. With 1,536 MiB or more left it is not.
+#[test]
+fn a_warning_about_the_app_itself_counts_in_a_jump_too() {
+    let after = |left: u64| {
+        let (mut growth, mut look) = grown(2300);
+        assert_eq!(go(&mut growth, &mut look.clone(), 60, 2500, ByHand::Nothing), []);
+        growth.wish = SERVED * MIB;
+        (look.frame, look.draws) = (look.frame + 1000, look.draws + 1000 * 2500);
+        (look.hidden, look.wired, look.left, look.warnings) = (true, CEILING * MIB, left * MIB, 1);
+        let line = growth.look(&look, ByHand::Nothing);
+        (growth.wish() / MIB, line.is_some_and(|line| line.contains("the system warned that memory is short")))
+    };
+    assert_eq!(after(1300), (2428, true));
+    assert_eq!(after(1536), (SERVED, false));
+}

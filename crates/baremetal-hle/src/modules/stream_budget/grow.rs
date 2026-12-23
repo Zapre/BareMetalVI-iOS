@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::{MIB, page_up};
+use baremetal_gpu::native::wired_room::OWN;
 
 /// One raise. The title reads 250 to 470 MiB in five seconds at that time, so it is filled within a look or two; and
 /// it adds about 80 MiB to the phone's wired memory (1,024 MiB added 577 and 662).
@@ -101,7 +102,7 @@ pub(crate) struct Look {
     pub refused: bool,
     /// The pool's size: a budget cannot be larger.
     pub pool: u64,
-    /// The phone's wired memory as it counts and its ceiling (0: none); `hidden`: it is past it, but the phone has
+    /// The phone's wired memory as it counts and its ceiling (0: none); `hidden`: it is or just was past it, but the phone has
     /// room and nothing of that counts (`BAREMETAL_WIRED_ROOM_MB`).
     pub wired: u64,
     pub ceiling: u64,
@@ -290,7 +291,9 @@ impl Growth {
             self.over.pop_front();
         }
         let over: Duration = self.over.iter().filter(|o| o.1).map(|o| o.0).sum();
-        if l.warnings != self.warnings && !l.hidden {
+        // While another program's memory is let be the phone has room. The app itself may still be near its own limit.
+        let foreign = l.hidden && l.left >= OWN;
+        if l.warnings != self.warnings && !foreign {
             (self.rest, self.short) = (REST, "the system warned that memory is short");
         } else if over >= LONG {
             (self.rest, self.short) = (REST, "wired memory was past its ceiling for 30 of the last 40 s");

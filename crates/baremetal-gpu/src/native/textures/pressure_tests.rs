@@ -47,3 +47,22 @@ fn what_nobody_sees_is_taken_off_what_is_short() {
     assert!(!t.textures.contains_key(&1) && t.pending.contains_key(&1));
     assert!(t.shrunk.is_empty());
 }
+
+/// A wrap of 512 MiB of title pages nobody shows goes first, and frees nothing: the pages are the title's.
+#[test]
+fn a_wrap_of_title_pages_is_not_taken_off_what_is_short() {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    const HALF: usize = 256 << 20;
+    const VA: usize = 0x23_5100_0000;
+    let (mut t, _memory) = shown(8, 512);
+    let memory = t.host.memory();
+    // Two halves the wrong way round in their pool, so that the range needs a wrap of its own.
+    let pool = PoolInfo { id: 89, base: 0x3100_0000, len: 2 * HALF, memory_entry: None };
+    memory.pool_created(&pool);
+    memory.mapped(VA, HALF, &pool, HALF);
+    memory.mapped(VA + HALF, HALF, &pool, 0);
+    assert!(t.host.title_alias(VA as u64, 2 * HALF as u64).is_some());
+    t.release(WARNING, Some(300 << 20));
+    assert_eq!(t.shrunk.len(), 8);
+    assert_eq!(t.host.trim_under_pressure(), (0, 0), "it went");
+}
