@@ -7058,7 +7058,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier | Cmd::Own(_) => (None, None, None),
+                Cmd::Own(mark) => {
+                    for (t, writes) in mark.taken.borrow().iter() {
+                        if let Some((twin, side)) = self.twin_side(&twins, t) {
+                            need(&twin, side, *writes);
+                        }
+                    }
+                    (None, None, None)
+                }
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -7099,6 +7107,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         pre
+    }
+
+    /// Makes the twin of depth texture `key` as an unordered view of it does, written last.
+    #[cfg(test)]
+    pub(super) fn written_twin_for_test(&self, key: usize, depth: &Rc<B::Texture>) {
+        let view = crate::descriptor::View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        self.twin_plane(key, depth, &view).expect("a plane of the twin");
+        self.twins.borrow()[&key].as_ref().expect("a twin").newer.set(twin::TWIN);
+    }
+
+    /// The twin `t` belongs to, and which side of it `t` is.
+    fn twin_side(&self, twins: &CacheMap<usize, Option<Rc<Twin<B>>>>, t: &Rc<B::Texture>) -> Option<(Rc<Twin<B>>, u8)> {
+        let is = |of: &Rc<B::Texture>| Rc::ptr_eq(of, t) || self.backend.is_texture_view_of(t, of);
+        twins.values().flatten().find_map(|twin| {
+            let side = if is(&twin.depth) { twin::DEPTH } else { twin::TWIN };
+            (side == twin::DEPTH || twin.planes.iter().any(|p| is(&p.texture))).then(|| (twin.clone(), side))
+        })
     }
 
     fn twin_copies_before_fast(&self, cmds: &[&Cmd<B>], cut: &mut [bool], trace: bool) -> Vec<Vec<TwinCopy<B>>> {
@@ -7168,7 +7193,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier | Cmd::Own(_) => (None, None, None),
+                Cmd::Own(mark) => {
+                    for (t, writes) in mark.taken.borrow().iter() {
+                        if let Some((twin, side)) = self.twin_side(&twins, t) {
+                            need(&twin, side, *writes);
+                        }
+                    }
+                    (None, None, None)
+                }
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier => (None, None, None),
             };
             let target = target.and_then(of_tex);
             if let Some(t) = &target {

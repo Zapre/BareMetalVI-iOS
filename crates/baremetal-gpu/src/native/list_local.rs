@@ -1030,6 +1030,7 @@ impl FastCmd {
                 run: *run,
                 root: fast.resolve_roots_span(t, *roots),
                 targets: l.sets.get(t, *targets).cloned().unwrap_or(Targets { color: Vec::new(), depth: None }),
+                taken: Default::default(),
             })),
             FastCmd::Clear { set, to } => return to.cmd(l.sets.get(t, *set)?),
             FastCmd::Late(_) => return None,

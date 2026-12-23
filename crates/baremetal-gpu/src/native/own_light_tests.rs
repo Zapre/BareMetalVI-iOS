@@ -40,7 +40,7 @@ impl Frame {
         let Some((program, left)) = asked(plan, phase, &[id], target) else { return false };
         let root = if compute { self.list.compute_args() } else { self.list.graphics_args().0 }.to_vec();
         let targets = self.list.current_targets().clone();
-        self.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, program, left, run: phase == Phase::Run, root, targets })));
+        self.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, program, left, run: phase == Phase::Run, root, targets, taken: RefCell::default() })));
         self.left += usize::from(left);
         left
     }
@@ -284,4 +284,28 @@ texture 0 write 0011223344556677|8899aabbccddeeff o0",
     assert_eq!(frame([LIGHT, PUT, OTHER]), expected);
     let taken: Vec<_> = f.host.backend.own.borrow().iter().map(|o| o.2[0]).collect();
     assert_eq!(taken, [Some(Format::R8Unorm); 2]);
+}
+
+/// A depth texture whose newer contents are in its writable twin is brought up to date before a pass
+/// of ours reads it, as before a command of the title's.
+#[test]
+fn a_depth_texture_is_brought_in_step_for_a_pass() {
+    let mut f = Frame::new("source s\npass p\nkernel k\nbefore 0011223344556677\ntexture 0 read 0011223344556677 depth
+texture 1 write 0011223344556677 o0");
+    let lit = target(Format::R32Float);
+    let desc = TextureDesc::d2(Format::D32Float, 64, 32);
+    let depth = f.host.texture(&desc).unwrap();
+    f.host.register_texture(0x123400, &depth);
+    f.host.register_depth(0x123400, &depth, &desc);
+    f.host.written_twin_for_test(0x123400, &depth);
+    let mut frame = || {
+        f.list.set_render_targets(std::slice::from_ref(&lit), Some(&depth));
+        f.dispatch(LIGHT);
+        let passes = f.submit();
+        f.present();
+        passes
+    };
+    assert_eq!(frame(), [("compute", 1)], "watching");
+    assert_eq!(frame(), [("blit", 1), ("own", 0), ("compute", 1)]);
+    assert_eq!(frame(), [("own", 0), ("compute", 1)], "both sides are the same now");
 }

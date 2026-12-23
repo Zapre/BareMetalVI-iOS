@@ -2,7 +2,11 @@
 
 A folder with a text file, `plan.txt`, and Metal source beside it: which of the title's draws and dispatches
 are left out, and which passes of ours stand in their place. Both can be changed while the title runs,
-without a new app. An example is in `tools/own-light`.
+without a new app. An example is in `tools/own-light`. To see on a PC whether a folder is read as meant:
+
+```
+cargo run --release -p baremetal-backend --example own_light_check -- <folder>
+```
 
 ## Default
 
@@ -88,6 +92,12 @@ What a function expects and the plan does not give, or gives of another kind, is
 
 ## Limits
 
+- A pass writes colour targets and textures, not a depth or stencil target. If a program that is left out filled
+  one that later draws test against, keep that program.
+- What the title reads later and nobody writes any more keeps the last contents the title gave it, as long as the
+  memory is not used for something else.
+- The view a table entry has is the one ours gets: colours read through an sRGB view are linear, through the
+  title's write view of the same texture they are not.
 - Only what the title binds through a root slot can be taken; a texture a shader picks from the heap itself cannot.
 - A program that another later one needs (its arguments, what the CPU reads back) must not be left out: the
   host does not check that.

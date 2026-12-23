@@ -16,6 +16,7 @@
 //! ordered behind all before it and before all after it, and what it takes is bound to it directly,
 //! which also makes it resident. Marks where nothing runs do not end the pass around them.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use baremetal_backend::backend::ComputeBackend;
@@ -36,6 +37,9 @@ pub struct Mark<B: GraphicsBackend> {
     pub(super) run: bool,
     pub(super) root: Vec<Option<Root<B>>>,
     pub(super) targets: Targets<B>,
+    /// The title textures the passes that run at it take, and whether they write them: set when it
+    /// is read. A depth texture and its writable twin (`super::twin`) are brought in step for them.
+    pub(super) taken: RefCell<Vec<(Rc<B::Texture>, bool)>>,
 }
 
 impl<B: GraphicsBackend> Mark<B> {
@@ -168,6 +172,11 @@ impl<'c, B: DescriptorBackend> Step<'c, B> {
         };
         let mut now = passes(Side::Before);
         let mut after = passes(Side::After);
+        let taken = |pass: &OwnPass<B>| {
+            let read = pass.what().textures.iter().zip(&pass.textures).filter_map(|(arg, t)| Some((t.clone()?, arg.write)));
+            read.chain(pass.targets.iter().flatten().map(|t| (t.clone(), true))).collect::<Vec<_>>()
+        };
+        *mark.taken.borrow_mut() = now.iter().chain(&after).flat_map(taken).collect();
         if mark.left {
             now.append(&mut after);
         } else if !after.is_empty() {
@@ -398,7 +407,7 @@ mod recording {
             } else {
                 let root = if compute { l.list.compute_args() } else { l.list.graphics_args().0 }.to_vec();
                 let targets = l.list.current_targets().clone();
-                l.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, program, left, run, root, targets })));
+                l.list.cmds.push(Cmd::Own(Rc::new(Mark { plan, program, left, run, root, targets, taken: RefCell::default() })));
             }
             let drawn = |&(p, i): &(usize, usize)| {
                 let input = &plan.passes[p].inputs[i];
