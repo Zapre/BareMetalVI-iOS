@@ -713,6 +713,7 @@ impl Metal {
         if dev.respondsToSelector(objc2::sel!(setShouldMaximizeConcurrentCompilation:)) {
             dev.setShouldMaximizeConcurrentCompilation(true);
         }
+        crate::gpu_clock::hold(&dev);
         let gate_stats = baremetal_core::env_on("BAREMETAL_TRACE_GATE")
             .then(|| dev.newBufferWithLength_options(4 * crate::gfx::GATE_STATS_WORDS, MTLResourceOptions::StorageModeShared))
             .flatten()

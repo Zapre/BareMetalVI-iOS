@@ -814,6 +814,8 @@ super::switches! {
         "1 skips proven redundant synthetic barriers. verify counts skips (#681, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_NARROW_BARRIERS: Enum = "off", Metal, Experimental, Value,
         "1 narrows barriers in buffer-only compute passes. verify counts candidates (#681, expires 14 days after merge)";
+    GPU_CLOCK: Enum = "off", Metal, Experimental, Value,
+        "low or mid: asks the driver once for a lower graphics clock; a private call iOS may refuse, off: its own choice";
     LIST_BOUNDARY_FREE: Bool = "off", Metal, Experimental, OnlyOne,
         "1: no implicit full barrier between command lists of one submit; the title's own barriers still order (#681)";
     COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "on", Metal, KillSwitch, UnlessZero,
@@ -875,7 +877,7 @@ super::switches! {
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TEXTURE_COMPRESS: Enum = "off", Metal, Experimental, Value,
-        "1: depth textures drop usages that stop lossless compression; 2: typed colour targets too, other views refused";
+        "1: depth textures drop usages that stop lossless compression; 2: typed colour targets too; 3: also those shaders write";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,

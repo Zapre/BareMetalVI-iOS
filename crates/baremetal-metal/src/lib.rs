@@ -20,6 +20,9 @@ mod residency;
 mod heap_commit;
 #[cfg(any(target_vendor = "apple", test))]
 mod texture_usage;
+/// A lower graphics clock asked of the driver (`BAREMETAL_GPU_CLOCK`).
+#[cfg(any(target_vendor = "apple", test))]
+mod gpu_clock;
 #[cfg(any(target_vendor = "apple", test))]
 mod dense;
 #[cfg(any(target_vendor = "apple", test))]

@@ -22,6 +22,7 @@
 //! Plain data, so a test on any host replays it.
 
 use crate::resources::{Format, TextureDesc};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The usages of a texture besides `ShaderRead`.
@@ -34,11 +35,16 @@ pub(crate) struct Usage {
     pub recast: bool,
 }
 
-/// `BAREMETAL_TEXTURE_COMPRESS`: 0 (also for a value it does not know), 1 or 2.
+/// `BAREMETAL_TEXTURE_COMPRESS`: 0 (also for a value it does not know), 1, 2 or 3.
+///
+/// What the A19's driver compresses (read in its texture code on iOS 27.0.1): shared storage as
+/// well as private, and targets that shaders write too, unless shaders do atomics on them or a
+/// texel takes 128 bits. A declared view in another format rules a texture out.
 pub(crate) fn level(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => 0,
     }
 }
@@ -50,7 +56,8 @@ pub(crate) fn usage(d: &TextureDesc, level: u8) -> Usage {
     let recast = match d.format {
         Format::D16Unorm | Format::D32Float => level == 0,
         _ if depth => true,
-        _ => level < 2 || !d.render_target || write || d.recast,
+        // Nothing to win for one with atomics or 128 bits a texel, so it keeps its views.
+        _ => level < 2 || !d.render_target || d.recast || (write && (level < 3 || !compressed_when_written(d.format))),
     };
     Usage {
         write,
@@ -61,6 +68,56 @@ pub(crate) fn usage(d: &TextureDesc, level: u8) -> Usage {
         atomic: write && d.format == Format::R32Uint,
         target: d.render_target,
         recast,
+    }
+}
+
+/// Whether the driver compresses a texture of `format` that shaders write (see [`level`]).
+fn compressed_when_written(format: Format) -> bool {
+    !matches!(format, Format::R32Uint | Format::Rgba32Uint | Format::Rgba32Sint | Format::Rgba32Float)
+}
+
+/// Format, width and height: what a target made again has in common with the one before it.
+type Class = (Format, usize, usize);
+
+/// Colour targets the title gave a fixed format, and those it showed in another one all the same.
+/// The next target of such a class keeps its format views, so what level 2 or 3 took from the
+/// first one comes back when the title makes its targets again. It learns at every level: a run
+/// with the switch off says which targets it would have harmed.
+pub(crate) struct Shown {
+    /// Per class, whether one was shown in another format.
+    typed: Mutex<Vec<(Class, bool)>>,
+}
+
+impl Shown {
+    pub(crate) const fn new() -> Shown {
+        Shown { typed: Mutex::new(Vec::new()) }
+    }
+
+    /// Notes a target being made, and gives it its format views back if one like it needed them.
+    pub(crate) fn made(&self, d: &TextureDesc, u: Usage) -> Usage {
+        if !d.render_target || d.recast || d.format.is_depth() {
+            return u;
+        }
+        let class = (d.format, d.width, d.height);
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        match typed.iter().find(|(c, _)| *c == class) {
+            Some(&(_, shown)) => Usage { recast: u.recast || shown, ..u },
+            None => {
+                typed.push((class, false));
+                u
+            }
+        }
+    }
+
+    /// Notes a view in `to` of a target of `class`. The classes shown so far, the first time.
+    pub(crate) fn shown(&self, class: Class, to: Format) -> Option<usize> {
+        if plain_view(class.0, to) {
+            return None;
+        }
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = typed.iter_mut().find(|(c, shown)| *c == class && !shown)?;
+        entry.1 = true;
+        Some(typed.iter().filter(|(_, shown)| *shown).count())
     }
 }
 
@@ -86,6 +143,13 @@ pub(crate) fn plain_view(from: Format, to: Format) -> bool {
         f => f,
     };
     linear(from) == linear(to)
+}
+
+/// Whether a copy from a texture of `from` to one of `to` goes by rows through a buffer: where no
+/// view joins the formats (not `direct`), and where one would but the source has no format views
+/// (`views`), so that `2` and `3` lose no copy.
+pub(crate) fn copy_by_rows(direct: bool, from: Format, to: Format, views: impl FnOnce() -> bool) -> bool {
+    !direct || (!plain_view(from, to) && !views())
 }
 
 /// Render targets made so far, by what keeps Metal from compressing them, with their texels.
@@ -135,7 +199,7 @@ mod tests {
     /// atomics for R32_UINT, and views in any format.
     #[test]
     fn off_declares_what_the_title_asked() {
-        assert_eq!([None, Some(""), Some("0"), Some("on"), Some("3")].map(level), [0; 5]);
+        assert_eq!([None, Some(""), Some("0"), Some("on"), Some("4")].map(level), [0; 5]);
         for format in [Format::D16Unorm, Format::D32Float, Format::D32FloatS8, Format::Rgba8Unorm, Format::R32Uint] {
             for write in [false, true] {
                 for recast in [false, true] {
@@ -181,6 +245,73 @@ mod tests {
         assert!(TextureDesc::d2(Format::Rgba8Unorm, 8, 8).recast);
     }
 
+    /// 3: what 2 does, and typed targets shaders write, but for those the driver leaves as they are.
+    #[test]
+    fn written_targets_lose_format_views_at_the_last_level() {
+        assert_eq!(level(Some("3")), 3);
+        let recast = |d: &TextureDesc| usage(d, 3).recast;
+        assert!(!recast(&target(Format::Rgba16Float, false, false)));
+        assert!(!recast(&target(Format::Rgba16Float, true, false)));
+        assert!(usage(&target(Format::Rgba16Float, true, false), 3).write);
+        assert!(recast(&target(Format::Rgba16Float, true, true)), "a typeless one keeps them");
+        for format in [Format::R32Uint, Format::Rgba32Float] {
+            assert!(recast(&target(format, true, false)), "{format:?}");
+            assert!(!recast(&target(format, false, false)), "{format:?}");
+        }
+        assert!(recast(&TextureDesc { recast: false, unordered_access: true, ..TextureDesc::d2(Format::Rgba8Unorm, 8, 8) }));
+        for format in [Format::D16Unorm, Format::D32Float, Format::D32FloatS8] {
+            assert_eq!(usage(&target(format, true, true), 3), usage(&target(format, true, true), 1), "{format:?}");
+        }
+    }
+
+    /// A target shown in another format is made with format views from then on, and only its like.
+    #[test]
+    fn a_target_shown_otherwise_gets_its_views_back_when_made_again() {
+        let shown = Shown::new();
+        let d = target(Format::Rgba8Unorm, true, false);
+        let made = |d: &TextureDesc| shown.made(d, usage(d, 3)).recast;
+        let class = (d.format, d.width, d.height);
+        assert_eq!(shown.shown(class, Format::R32Uint), None, "no such target yet");
+        assert!(!made(&d));
+        assert_eq!(shown.shown(class, Format::Rgba8UnormSrgb), None, "a plain view");
+        assert!(!made(&d));
+        assert_eq!(shown.shown(class, Format::R32Uint), Some(1));
+        assert_eq!(shown.shown(class, Format::R32Uint), None, "said once");
+        assert!(made(&d));
+        assert!(!made(&TextureDesc { width: 128, ..d }));
+        // Typeless ones have their views anyway and are not learned.
+        let typeless = target(Format::R32Float, true, true);
+        assert!(made(&typeless));
+        assert_eq!(shown.shown((Format::R32Float, 64, 32), Format::R32Uint), None);
+    }
+
+    /// A copy into another format of the same size reaches its texture at every level: through a
+    /// view where the source has them, else by rows. Off, every such copy uses a view as before.
+    #[test]
+    fn a_copy_to_another_format_is_not_lost() {
+        let rows = |d: &TextureDesc, to, level| copy_by_rows(true, d.format, to, || usage(d, level).recast);
+        let written = target(Format::R32Float, true, false);
+        assert_eq!([0, 1, 2, 3].map(|l| rows(&written, Format::R32Uint, l)), [false, false, false, true]);
+        let drawn = target(Format::R32Float, false, false);
+        assert_eq!([0, 1, 2, 3].map(|l| rows(&drawn, Format::R32Uint, l)), [false, false, true, true]);
+        // The same bytes, or their sRGB twin, need no such view.
+        let plain = target(Format::Rgba8Unorm, true, false);
+        assert!(!rows(&plain, Format::Rgba8Unorm, 3) && !rows(&plain, Format::Rgba8UnormSrgb, 3));
+        // Formats no view joins went by rows already.
+        assert!(copy_by_rows(false, Format::Bc1, Format::Rgba16Uint, || true));
+    }
+
+    /// With the switch off nothing is declared otherwise, also after a view in another format.
+    #[test]
+    fn learning_changes_nothing_with_the_switch_off() {
+        let shown = Shown::new();
+        let d = target(Format::Rgba8Unorm, false, false);
+        let before = shown.made(&d, usage(&d, 0));
+        assert!(shown.shown((d.format, d.width, d.height), Format::R32Uint).is_some());
+        assert_eq!(shown.made(&d, usage(&d, 0)), before);
+        assert_eq!(before, usage(&d, 0));
+    }
+
     /// What makes 1 safe: at every level a texture has the usage each view of it needs, for every
     /// format a view of a depth texture can ask for, and for all of them on one not taken from.
     #[test]
@@ -190,7 +321,7 @@ mod tests {
             Rgba8Unorm, Rgba16Float, R32Float, D32Float, D32FloatS8, R16Unorm, R32Uint, R8Uint, R16Float, R16Uint,
             D16Unorm, R16Snorm, R16Sint, R32Sint, X32Stencil8,
         ];
-        for level in 0..=2 {
+        for level in 0..=3 {
             for made in [D16Unorm, D32Float, D32FloatS8] {
                 for write in [false, true] {
                     let u = usage(&target(made, write, true), level);
