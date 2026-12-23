@@ -127,6 +127,8 @@ pub(crate) mod later;
 pub mod list;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod list_local;
+#[cfg(target_vendor = "apple")]
+pub(crate) mod live_names;
 #[cfg(any(test, target_vendor = "apple"))]
 pub(crate) mod skips;
 mod value_writes;

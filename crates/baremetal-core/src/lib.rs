@@ -4,6 +4,7 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`pool_runs`]: what becomes of the GPU's views of title pool pages no shader used lately.
+//! * [`live_table`]: names for the numbers a tool attached to the running app reads.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
 //! * [`stripe`]: the GPU side's account of its writes, for the system layer's stripe watch.
@@ -15,6 +16,7 @@ pub mod config;
 pub mod fast_hash;
 pub mod fault_frame;
 pub mod fault_scan;
+pub mod live_table;
 pub mod logging;
 pub mod policy;
 pub mod pool_runs;
