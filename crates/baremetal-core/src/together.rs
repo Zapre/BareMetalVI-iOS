@@ -102,8 +102,9 @@ impl<K: Hash + Eq + Clone, V: Clone> Together<K, V> {
             return (at, None);
         }
         let gone = map.remove(&old.key);
-        // The table of an owner that had many follows what is left of them.
-        if map.capacity() >= 256 && map.len() <= map.capacity() / 8 {
+        // The table of an owner that had many follows what is left of them, and any table goes with
+        // the last value: thousands of owners hold nothing most of the time.
+        if map.is_empty() || map.capacity() >= 256 && map.len() <= map.capacity() / 8 {
             let twice = map.len() * 2;
             map.shrink_to(twice);
         }
@@ -323,5 +324,20 @@ mod tests {
         assert!(!Arc::ptr_eq(&shown[0], &again) && *shown[0] == *again);
         let seen: Vec<_> = shown.iter().chain([&again]).map(Arc::downgrade).collect();
         assert_eq!(alive(&seen), 5_001);
+    }
+
+    /// The phone has some 6,000 to 13,000 buffers over the title's pools, and the views move on
+    /// from one to the next: the table of one whose last view went must go too. Those under 256
+    /// places stayed: 6 KiB for each buffer that had 100 views, whether it has one now or not.
+    #[test]
+    fn an_owner_whose_values_all_went_keeps_no_table() {
+        let owners: Vec<Kept<usize, ()>> = (0..100).map(|_| Kept::default()).collect();
+        let mut together = Together::new(100);
+        for key in 0..100 * 100 {
+            together.insert(&owners[key / 100], key, ());
+        }
+        let places: Vec<usize> = owners.iter().map(|o| lock(o.0.get().unwrap()).capacity()).collect();
+        assert_eq!(places[..99], [0; 99], "places in the tables of owners with no value left");
+        assert!(places[99] >= 100);
     }
 }
