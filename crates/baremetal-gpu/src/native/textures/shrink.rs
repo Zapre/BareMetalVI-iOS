@@ -100,7 +100,7 @@ pub(super) fn clear_allowed(watched: bool, excess: u64) -> bool {
 
 /// The wired ceiling in bytes (0: none).
 #[cfg(target_vendor = "apple")]
-fn ceiling() -> u64 {
+pub(crate) fn ceiling() -> u64 {
     static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CEILING.get_or_init(|| {
         wired_ceiling(
@@ -111,7 +111,7 @@ fn ceiling() -> u64 {
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn ceiling() -> u64 {
+pub(crate) fn ceiling() -> u64 {
     0
 }
 

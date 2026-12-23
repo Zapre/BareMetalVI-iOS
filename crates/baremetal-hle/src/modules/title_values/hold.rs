@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
-use super::table::{Item, Kind, Place, Rule, parse, put};
+use super::table::{Item, Kind, Place, Rule, budget, parse, put};
 use super::turns::Turns;
 use super::{MIXER, PHASES, POOL_SIZE, POOL_USED};
 
@@ -266,6 +266,8 @@ struct Held {
     ours: Option<u64>,
     /// How often the title has put another value in place of ours.
     again: u32,
+    /// For the budget of streamed memory: what it is at the least, whatever the item says ([`Holder::grow`]).
+    least: u64,
 }
 
 impl Held {
@@ -276,6 +278,7 @@ impl Held {
             own: 0,
             ours: None,
             again: 0,
+            least: 0,
         }
     }
 
@@ -291,7 +294,7 @@ impl Held {
             Rule::Lower if kind.number(asked) >= kind.number(own) => own,
             Rule::Targets if own != 1 => own,
             Rule::Mask => own & asked,
-            Rule::Budget => own.max(asked / PAGE * PAGE),
+            Rule::Budget => own.max(asked / PAGE * PAGE).max(self.least / PAGE * PAGE),
             _ => asked,
         }
     }
@@ -546,6 +549,31 @@ impl Holder {
             self.leaving = None;
         }
         Some(now)
+    }
+
+    /// Has the budget of streamed memory at `asked` bytes at the least from now on (0: no longer), beside an item
+    /// that asks for one: the larger counts (`stream_budget::grow`).
+    ///
+    /// This is not only for a frame's end: it goes for any question of the render thread, those of a loading screen
+    /// and one without a renderer included. The title's threads go by the budget at all times, not frame by frame;
+    /// and what is taken back at a load has to be gone before the next world is there.
+    ///
+    /// # Safety
+    /// `base` is the mapped image of the known build, and the title's render thread calls this.
+    pub(super) unsafe fn grow(&mut self, asked: u64) {
+        let named = self.held.iter_mut().find(|h| h.item.rule == Rule::Budget);
+        let held = match named {
+            Some(held) => held,
+            None if asked == 0 && self.leaving.is_none() => return,
+            // No item asks for it: it is held as one whose item has gone, down to what is asked for here.
+            None => self.leaving.get_or_insert_with(|| Held::new(budget())),
+        };
+        held.least = asked;
+        let Place::Image(at) = held.item.place else {
+            return;
+        };
+        // SAFETY: the image's word, which the title's threads read whole.
+        unsafe { held.hold(self.base + at, Pool(self.base)) };
     }
 
     /// The end of a frame: has every value in its place, writing only those that differ. `next` gives the
@@ -1235,6 +1263,72 @@ mod tests {
         assert_eq!(stream.budget(), 2304);
         frame(&mut h, Some(""));
         assert_eq!(stream.budget(), 2048);
+    }
+
+    /// The budget that grows (`stream_budget::grow`) beside one asked for by name, and beside relief's.
+    #[test]
+    fn the_larger_of_the_grown_budget_and_the_one_by_name_counts() {
+        let mut title = Title::new();
+        let stream = Stream::new(&mut title);
+        stream.set(POOL_USED, 2040);
+        let mut h = holder(&mut title);
+        // SAFETY: the mock image, on the only thread.
+        let grow = |h: &mut Holder, mib: u64| unsafe { h.grow(mib * Stream::MIB) };
+        // Nothing asked for: nothing is looked at.
+        grow(&mut h, 0);
+        assert!(h.leaving.is_none() && stream.budget() == 2048);
+        // Alone: at once, and it stays through the frames and through changes of other values.
+        grow(&mut h, 2176);
+        assert_eq!(stream.budget(), 2176);
+        for next in [
+            None,
+            Some("lod0=0.5"),
+            Some("lod0=0.6 lod1=0.5"),
+            None,
+            Some(""),
+        ] {
+            let line = frame(&mut h, next);
+            assert!(!line.is_some_and(|l| l.contains("tex_budget")), "{next:?}");
+            assert_eq!(stream.budget(), 2176, "{next:?}");
+        }
+        // A larger one by name, to any size; a smaller one changes nothing. The title's own is still known.
+        let line = frame(&mut h, Some(&Stream::ask(3500))).unwrap();
+        assert!(
+            line.contains("tex_budget=3670016000 (the title's 2147483648)"),
+            "{line}"
+        );
+        assert_eq!(stream.budget(), 3500);
+        grow(&mut h, 2304);
+        assert_eq!(stream.budget(), 3500);
+        stream.set(POOL_USED, 2100);
+        frame(&mut h, Some(&Stream::ask(1900)));
+        assert_eq!(stream.budget(), 2304);
+        grow(&mut h, 2432);
+        frame(&mut h, None);
+        assert_eq!(stream.budget(), 2432);
+        // The one by name goes, and the grown one is still there.
+        frame(&mut h, Some(""));
+        assert_eq!(stream.budget(), 2432);
+        // Relief raises it for a frame that stands, and lowers it to where it was.
+        for relief in [2944, 2432] {
+            stream.set(Stream::BUDGET, relief);
+            grow(&mut h, 2432);
+            frame(&mut h, None);
+            assert_eq!(stream.budget(), relief);
+        }
+        // Never past the pool.
+        stream.set(POOL_SIZE, 2500);
+        grow(&mut h, 3072);
+        assert_eq!(stream.budget(), 2500);
+        // Taken back: down with the use, and the title's own in the end, with nothing left to look at.
+        stream.set(POOL_USED, 2300);
+        grow(&mut h, 0);
+        assert_eq!(stream.budget(), 2300);
+        stream.set(POOL_USED, 2000);
+        grow(&mut h, 0);
+        assert_eq!(stream.budget(), 2048);
+        frame(&mut h, None);
+        assert!(h.leaving.is_none());
     }
 
     thread_local! {

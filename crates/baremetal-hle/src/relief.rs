@@ -202,6 +202,11 @@ pub(crate) fn start() {
     });
 }
 
+/// The system's memory warnings since the process started.
+pub(crate) fn warnings() -> u64 {
+    WARNINGS.load(Ordering::Relaxed)
+}
+
 /// The system says memory is short (module docs). Callable from any thread, the main one included: returns at once.
 pub fn memory_warning() {
     let n = WARNINGS.fetch_add(1, Ordering::Relaxed) + 1;

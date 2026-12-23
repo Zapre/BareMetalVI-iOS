@@ -6,6 +6,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::modules::stream_budget::grow::ByHand;
+
 /// How a value lies in the title's memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -391,6 +393,28 @@ pub(super) fn put(items: &mut Vec<Item>, item: Item) {
     items.push(item);
 }
 
+/// The budget of streamed memory, with no value asked for.
+pub(super) fn budget() -> Item {
+    let named = NAMED.iter().find(|n| n.rule == Rule::Budget);
+    named.expect("the budget has a name").item()
+}
+
+/// What the switch and the file say about the budget of streamed memory, the file before the switch.
+pub(super) fn budget_by_hand(switch: &Asked, file: Option<&Asked>) -> ByHand {
+    if file.is_some_and(|f| f.off) {
+        return ByHand::Leave;
+    }
+    let mut items = file.iter().flat_map(|f| &f.items).chain(&switch.items);
+    match items
+        .find(|item| item.rule == Rule::Budget)
+        .map(|item| item.bits)
+    {
+        None => ByHand::Nothing,
+        Some(Some(bytes)) => ByHand::AtLeast(bytes),
+        Some(None) => ByHand::Leave,
+    }
+}
+
 /// What is to be held: the switch's items, the file's in place of those for the same place, and nothing
 /// at all while the file says `off`.
 pub(super) fn merged(switch: &Asked, file: Option<&Asked>) -> Vec<Item> {
@@ -772,6 +796,41 @@ mod tests {
         );
         assert_eq!(held(Some("parked=0 off")), Vec::<String>::new());
         assert!(parse("OFF").off && parse("off,lod0=1").off);
+    }
+
+    /// What growth (`stream_budget::grow`) goes by: the file before the switch, and nothing grows beside the word
+    /// `title` or the word `off` in the file.
+    #[test]
+    fn the_budget_asked_for_by_hand_is_the_files_and_then_the_switchs() {
+        let hand = |switch: &str, file: Option<&str>| {
+            budget_by_hand(&parse(switch), file.map(parse).as_ref())
+        };
+        assert_eq!(hand("lod0=0.5", Some("lod1=0.5")), ByHand::Nothing);
+        assert_eq!(
+            hand("tex_budget=0x90000000", None),
+            ByHand::AtLeast(2304 << 20)
+        );
+        assert_eq!(
+            hand("tex_budget=0x90000000", Some("tex_budget=2684354560")),
+            ByHand::AtLeast(2560 << 20)
+        );
+        assert_eq!(
+            hand("tex_budget=0x90000000", Some("lod0=1")),
+            ByHand::AtLeast(2304 << 20)
+        );
+        // Its address with its type is the name.
+        assert_eq!(
+            hand("@9C3E060:u64=0x90000000", None),
+            ByHand::AtLeast(2304 << 20)
+        );
+        for leave in ["tex_budget=title", "lod0=1 off", "@9C3E060:u64=title"] {
+            assert_eq!(
+                hand("tex_budget=0x90000000", Some(leave)),
+                ByHand::Leave,
+                "{leave}"
+            );
+        }
+        assert_eq!(hand("tex_budget=title", None), ByHand::Leave);
     }
 
     #[test]

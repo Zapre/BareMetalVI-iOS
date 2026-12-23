@@ -23,6 +23,10 @@
 //! The question comes here because the first word of the device object (+0x75de450, writable data), which
 //! points at its methods, is made to point at a copy of them with that one replaced. It answers what the
 //! title's does. Nothing of this happens until there is a value to hold.
+//!
+//! The budget of streamed memory that grows by need (`stream_budget::grow`, `BAREMETAL_STREAM_GROW`) is looked at by
+//! the thread that looks at the file, and held here like the others, but at every such question: it is taken back in
+//! a loading screen, where the others rest.
 
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -34,8 +38,9 @@ mod hold;
 mod table;
 mod turns;
 
+use super::stream_budget::grow::ByHand;
 use hold::{Holder, SafeRead};
-use table::{Asked, Item, merged, parse};
+use table::{Asked, Item, budget_by_hand, merged, parse};
 
 /// The build the offsets are of, from its image's headers: when it was linked, and its size in memory.
 const BUILD: (u32, u32) = (0x6AF7_83D4, 0xB06_D000);
@@ -117,10 +122,15 @@ impl Next {
     }
 }
 
+/// The budget of streamed memory does not grow: it is an item like the others.
+const NO_GROWTH: u64 = u64::MAX;
+
 /// What answers the title's question.
 struct Frames {
     base: usize,
     next: Next,
+    /// The bytes the budget of streamed memory has at the least by its growth (0: none now), or [`NO_GROWTH`].
+    grown: AtomicU64,
     /// Only the render thread takes this lock.
     holder: Mutex<Holder>,
     /// The render thread has asked at this frame's end, so the main thread does not wait any more. True as
@@ -134,6 +144,7 @@ impl Frames {
         Frames {
             base,
             next: Next::default(),
+            grown: AtomicU64::new(NO_GROWTH),
             holder: Mutex::new(Holder::new(base, read)),
             asked: AtomicBool::new(true),
         }
@@ -164,6 +175,11 @@ impl Frames {
             _ => false,
         };
         let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        let grown = self.grown.load(Ordering::Relaxed);
+        if grown != NO_GROWTH {
+            // SAFETY: the caller's image, on the render thread.
+            unsafe { holder.grow(grown) };
+        }
         if asked == 0 && !waits {
             // The second question of a frame changes nothing. In a loading screen everything runs in every
             // frame: a load may wait for any of it.
@@ -322,13 +338,14 @@ struct News {
 }
 
 impl Sources {
-    /// The sources the two switches name; `None` when there is nothing to hold and no file to look at, or
-    /// when the switch says `off`.
+    /// The sources the two switches name; `None` when there is nothing to hold, no file to look at and no
+    /// budget that `grows`, or when the switch says `off`.
     fn new(
         values: Option<&str>,
         file: Option<&str>,
         data_root: &Path,
         ios: bool,
+        grows: bool,
     ) -> Option<Sources> {
         let values = values.map_or("", str::trim);
         let switch = parse(if values == "0" { "off" } else { values });
@@ -345,7 +362,12 @@ impl Sources {
             switch,
             file: file.map(Source::new),
         };
-        (sources.switch != Asked::default() || sources.file.is_some()).then_some(sources)
+        (grows || sources.switch != Asked::default() || sources.file.is_some()).then_some(sources)
+    }
+
+    /// What is asked of the budget of streamed memory by name now.
+    fn budget(&self) -> ByHand {
+        budget_by_hand(&self.switch, self.file.as_ref().map(|f| &f.asked))
     }
 
     /// The first look, and after that a look that finds the file changed, give what is to be held now.
@@ -423,23 +445,37 @@ pub(crate) fn start(data_root: &Path) {
     let values = baremetal_core::switches::TITLE_VALUES.var().ok();
     let file = baremetal_core::switches::TITLE_VALUES_FILE.var().ok();
     let ios = cfg!(target_os = "ios");
-    let Some(sources) = Sources::new(values.as_deref(), file.as_deref(), data_root, ios) else {
+    let growth = super::stream_budget::growth();
+    let sources = Sources::new(
+        values.as_deref(),
+        file.as_deref(),
+        data_root,
+        ios,
+        growth.is_some(),
+    );
+    let Some(sources) = sources else {
+        if growth.is_some() {
+            tracing::warn!(
+                "streamed memory: BAREMETAL_STREAM_GROW is not used: BAREMETAL_TITLE_VALUES=off holds nothing"
+            );
+        }
         return;
     };
     let spawned = std::thread::Builder::new()
         .name("title values".into())
         .spawn(move || {
             crate::thread_class::bookkeeping();
-            watch(sources);
+            watch(sources, growth);
         });
     if let Err(e) = spawned {
         tracing::warn!("title values: no thread to hold them: {e}");
     }
 }
 
-/// Looks at the sources for as long as the title runs, and has the title ask us once there is a value to hold.
+/// Looks at the sources, and at whether the budget of streamed memory is to grow, for as long as the title runs, and
+/// has the title ask us once there is a value to hold.
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-fn watch(mut sources: Sources) {
+fn watch(mut sources: Sources, mut growth: Option<super::stream_budget::grow::Growth>) {
     // SAFETY: the main image, mapped with its headers and never unmapped.
     let known = super::stream_budget::image()
         .flatten()
@@ -447,18 +483,33 @@ fn watch(mut sources: Sources) {
     // What the title's method is replaced with, from when there is a value to hold until that is done.
     let mut ours = None;
     let mut tries = 0u32;
+    let mut last = std::time::Instant::now();
     loop {
-        if let Some(News { items, bad }) = sources.look() {
+        let items = sources.look().map(|News { items, bad }| {
             for bad in bad {
                 tracing::warn!("title values: not used: {bad}");
             }
-            if FRAMES.get().is_none() && !items.is_empty() {
-                let Some(base) = known else {
-                    tracing::warn!(
-                        "title values: none are held: the title is not the build whose data is known"
-                    );
-                    return;
-                };
+            items
+        });
+        let mut grown = NO_GROWTH;
+        if let Some(growth) = &mut growth {
+            let after = std::mem::replace(&mut last, std::time::Instant::now()).elapsed();
+            if let Some(line) = super::stream_budget::seen(after)
+                .and_then(|seen| growth.look(&seen, sources.budget()))
+            {
+                tracing::info!("streamed memory: {line} (BAREMETAL_STREAM_GROW)");
+            }
+            grown = growth.wish();
+        }
+        let named = items.as_ref().is_some_and(|items| !items.is_empty());
+        if FRAMES.get().is_none() && (named || !matches!(grown, 0 | NO_GROWTH)) {
+            let Some(base) = known else {
+                tracing::warn!(
+                    "title values: none are held: the title is not the build whose data is known"
+                );
+                return;
+            };
+            if let Some(items) = items.as_ref().filter(|_| named) {
                 let names = items
                     .iter()
                     .map(|i| &*i.name)
@@ -468,19 +519,22 @@ fn watch(mut sources: Sources) {
                     "title values: {} asks for {names}; held once the title draws",
                     sources.places()
                 );
-                FRAMES.get_or_init(|| Frames::new(base, baremetal_loader::native::read_into));
-                let raw = baremetal_rt::Binding::Raw(reset_asked);
-                match baremetal_rt::import_thunk("the title's device +0xa0 (title values)", raw) {
-                    Ok(thunk) => ours = Some(thunk),
-                    Err(e) => {
-                        tracing::warn!(
-                            "title values: none are held: no thunk for the title to call: {e:#}"
-                        );
-                        return;
-                    }
+            }
+            FRAMES.get_or_init(|| Frames::new(base, baremetal_loader::native::read_into));
+            let raw = baremetal_rt::Binding::Raw(reset_asked);
+            match baremetal_rt::import_thunk("the title's device +0xa0 (title values)", raw) {
+                Ok(thunk) => ours = Some(thunk),
+                Err(e) => {
+                    tracing::warn!(
+                        "title values: none are held: no thunk for the title to call: {e:#}"
+                    );
+                    return;
                 }
             }
-            if let Some(frames) = FRAMES.get() {
+        }
+        if let Some(frames) = FRAMES.get() {
+            frames.grown.store(grown, Ordering::Relaxed);
+            if let Some(items) = items {
                 frames.next.put(items);
             }
         }
@@ -501,7 +555,7 @@ fn watch(mut sources: Sources) {
                 }
             }
         }
-        if sources.file.is_none() && ours.is_none() {
+        if sources.file.is_none() && ours.is_none() && growth.is_none() {
             return;
         }
         std::thread::sleep(LOOK);
@@ -756,6 +810,84 @@ mod tests {
         assert!(!left_out());
     }
 
+    /// From the refusals of a scene to the title's budget, and back in the next loading screen: there, where every
+    /// other value rests, and when the title has no renderer.
+    #[test]
+    fn a_budget_grows_in_the_world_and_is_back_before_the_next_one() {
+        use super::super::stream_budget::grow::{ByHand, Growth, Look};
+        const BUDGET: usize = 0x9C3_E060;
+        const MIB: u64 = 1 << 20;
+        let mut image = Image::new();
+        image.world();
+        for (at, mib) in [(BUDGET, 2048), (POOL_SIZE, 3977), (POOL_USED, 2047)] {
+            image.put(at, &(mib * MIB).to_le_bytes());
+        }
+        let base = image.base();
+        let frames = Frames::new(base, unmapped);
+        // SAFETY: the mock image.
+        let ask = |at: usize| unsafe { frames.answer(base + at) };
+        // Without growth the budget is the title's in a loading screen as in the world.
+        ask(FRAME_END);
+        ask(0x23C_F2A0);
+        assert_eq!(image.word(BUDGET), 2048 * MIB);
+        let mut growth = Growth::new(3072 * MIB);
+        let (mut frame, mut draws, mut lines) = (1000, 30_000, Vec::new());
+        // Two seconds: a look, and the render thread's next question from `at`.
+        let mut step = |image: &mut Image, at: usize, a_frame: u64, lines: &mut Vec<String>| {
+            (frame, draws) = (frame + 8, draws + 8 * a_frame);
+            let (used, budget) = (image.word(POOL_USED), image.word(BUDGET));
+            let look = Look {
+                after: Duration::from_secs(2),
+                frame,
+                draws,
+                used,
+                budget,
+                refused: budget - used < MIB,
+                pool: image.word(POOL_SIZE),
+                wired: 5700 * MIB,
+                ceiling: 7168 * MIB,
+                left: 1800 * MIB,
+                warnings: 0,
+                relief: false,
+            };
+            lines.extend(growth.look(&look, ByHand::Nothing));
+            frames.grown.store(growth.wish(), Ordering::Relaxed);
+            // SAFETY: the mock image.
+            let answer = unsafe { frames.answer(base + at) };
+            assert_eq!(answer, (0, None), "a step says nothing here");
+            assert!(image.word(POOL_USED) <= image.word(BUDGET));
+        };
+        // The scene wants 2,230 MiB and takes what there is of it.
+        for _ in 0..60 {
+            step(&mut image, FRAME_END, 2500, &mut lines);
+            let used = image.word(BUDGET).min(2230 * MIB);
+            image.put(POOL_USED, &used.to_le_bytes());
+        }
+        assert_eq!(image.word(BUDGET), 2304 * MIB, "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // The title quits its world. It asks from the loading screen only, and has no renderer for a while.
+        image.put(PHASES, &0u64.to_le_bytes());
+        for left in [
+            2200, 2100, 1800, 1200, 600, 400, 300, 300, 300, 300, 300, 300,
+        ] {
+            image.put(POOL_USED, &(left * MIB).to_le_bytes());
+            step(&mut image, 0x23C_F2A0, 20, &mut lines);
+        }
+        assert_eq!(image.word(BUDGET), 2048 * MIB, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].starts_with("pool back from 2304 to 2048 MiB"),
+            "{lines:?}"
+        );
+        // The next world begins with that.
+        image.world();
+        image.put(POOL_USED, &(2048 * MIB).to_le_bytes());
+        for _ in 0..20 {
+            step(&mut image, FRAME_END, 2500, &mut lines);
+        }
+        assert_eq!((image.word(BUDGET), lines.len()), (2048 * MIB, 3));
+    }
+
     #[test]
     fn values_handed_over_twice_are_the_later_ones() {
         let next = Next::default();
@@ -796,7 +928,7 @@ mod tests {
     #[test]
     fn the_switches_say_where_to_look() {
         let folder = Folder::new("switches");
-        let sources = |values, file, ios| Sources::new(values, file, &folder.0, ios);
+        let sources = |values, file, ios| Sources::new(values, file, &folder.0, ios, false);
         let path = |s: Option<Sources>| s.and_then(|s| s.file).map(|f| f.path);
         // Unset: nothing at all, but on the phone a file in Documents.
         assert!(sources(None, None, false).is_none());
@@ -832,6 +964,11 @@ mod tests {
         );
         assert!(from(None, Some("v.txt")).ends_with("v.txt (looked at every 2 s)"));
         assert!(from(Some("lod0=0.5"), None).starts_with("BAREMETAL_TITLE_VALUES and "));
+        // A budget that grows needs neither values nor a file, and has none while everything is off.
+        let grows = |values, file| Sources::new(values, file, &folder.0, true, true);
+        let alone = grows(None, Some("off")).unwrap();
+        assert!(alone.file.is_none() && alone.budget() == ByHand::Nothing);
+        assert!(grows(Some("off"), None).is_none() && grows(Some("0"), None).is_none());
         // Bad items alone are still said.
         let mut bad = sources(Some("lod9=1"), None, false).unwrap();
         let news = bad.look().unwrap();
@@ -844,7 +981,8 @@ mod tests {
     #[test]
     fn a_file_is_taken_when_it_stands_and_given_up_when_it_goes() {
         let folder = Folder::new("file");
-        let mut sources = Sources::new(Some("lod0=0.5,lod1=0.5"), None, &folder.0, true).unwrap();
+        let mut sources =
+            Sources::new(Some("lod0=0.5,lod1=0.5"), None, &folder.0, true, false).unwrap();
         let names = |news: Option<News>| {
             news.map(|n| {
                 n.items
@@ -906,7 +1044,7 @@ mod tests {
             let mut all = std::fs::OpenOptions::new();
             all.read(true).share_mode(0).open(&path).unwrap()
         };
-        let mut sources = Sources::new(Some("lod1=0.5"), None, &folder.0, true).unwrap();
+        let mut sources = Sources::new(Some("lod1=0.5"), None, &folder.0, true, false).unwrap();
         let lock = locked();
         let names = |news: Option<News>| {
             news.map(|n| {
@@ -941,7 +1079,7 @@ mod tests {
         image.put(LOD0, &1f32.to_le_bytes());
         let base = image.base();
         let frames = Frames::new(base, unmapped);
-        let mut sources = Sources::new(None, None, &folder.0, true).unwrap();
+        let mut sources = Sources::new(None, None, &folder.0, true, false).unwrap();
         let mut step = |lines: &mut Vec<String>| {
             if let Some(news) = sources.look() {
                 frames.next.put(news.items);
