@@ -31,7 +31,9 @@
 //!
 //! What nothing tells: a store into a constant or a record of a list that is already executed. The
 //! rule above forbids it, and the submit thread's own scan reads those bytes at a time of its own
-//! after the execute, too. `verify` makes both scans and counts the submissions that differ.
+//! after the execute, too. `verify` makes both scans and says which submissions differ. Both read
+//! more than the shaders do (4,096 bytes from each root constant buffer, 16 entries of each table),
+//! and what lies behind the title may write for its next lists: [`judge`] tells that apart.
 
 use super::descriptors::{decode, Decoded, Res};
 use super::host::{named, DescriptorBackend};
@@ -323,7 +325,8 @@ struct Read {
     /// Records whose views have to be there still: those that show a resource's buffer, and one of
     /// each resource named.
     records: Vec<Record>,
-    /// The resources looked up in [`Buffers`] (some more than once), and its changes before the first look.
+    /// The resources looked up in [`Buffers`], sorted once the scan is done, and its changes before the
+    /// first look.
     asked: Vec<usize>,
     registered: u64,
     /// Some memory read is no pool's.
@@ -359,6 +362,9 @@ impl Read {
     }
 
     fn seal(&mut self) {
+        // The submit thread searches it once for each buffer that came or went since, under the lock.
+        self.asked.sort_unstable();
+        self.asked.dedup();
         self.ranges.sort_unstable();
         self.ranges.dedup_by(|next, last| {
             let joins = next.0 <= last.1;
@@ -387,7 +393,7 @@ impl Read {
             return false;
         }
         drop(views);
-        if !buffers.read().changed_since(self.registered).is_some_and(|mut new| !new.any(|key| self.asked.contains(&key))) {
+        if !buffers.read().changed_since(self.registered).is_some_and(|mut new| !new.any(|key| self.asked.binary_search(&key).is_ok())) {
             return false;
         }
         let live = live();
@@ -485,6 +491,10 @@ impl Names {
 /// Bytes of a resource heap's entry.
 const STEP: u64 = 32;
 
+/// The most entries gone over before a scan asks again whether to stop. The view table is held for no
+/// more of them either (`BAREMETAL_VIEW_TABLE=lock`).
+const LOOK: usize = 256;
+
 /// The record and the check word of the entry at `handle`.
 ///
 /// # Safety
@@ -500,11 +510,14 @@ fn ticket(record: &Record) -> u64 {
 }
 
 /// The tables bound by draws and dispatches: `(heap's first entry, from, to)`. `None`: one is on a heap that
-/// may not be read here.
-fn tables(env: &Env, live: &Live, lists: &[Option<ListWork>], out: &mut Vec<(u64, usize, usize)>, read: &mut Read) -> Option<()> {
+/// may not be read here, or told to `stop`.
+fn tables(env: &Env, live: &Live, lists: &[Option<ListWork>], out: &mut Vec<(u64, usize, usize)>, read: &mut Read, stop: &dyn Fn() -> bool) -> Option<()> {
     out.clear();
     for list in lists.iter().flatten() {
-        for (piece, _) in &list.pieces {
+        for (n, (piece, _)) in list.pieces.iter().enumerate() {
+            if n % LOOK == 0 && stop() {
+                return None;
+            }
             let binding = list.binding(piece);
             for (slot, root) in list.roots[piece.roots.range()].iter().enumerate() {
                 let &FastRootEntry::Table(heap, at) = root else { continue };
@@ -530,15 +543,17 @@ fn tables(env: &Env, live: &Live, lists: &[Option<ListWork>], out: &mut Vec<(u64
 }
 
 /// The resources the tables bound by `lists`' draws and dispatches name
-/// (`NativeHost::resources_named_from_tables`).
-pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &AtomicBool) -> Option<Names> {
+/// (`NativeHost::resources_named_from_tables`). `None`: told to `stop`, or a heap may not be read.
+pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &dyn Fn() -> bool) -> Option<Names> {
     let mut read = Read::begin(env);
     let live = live();
-    tables(env, &live, lists, &mut memo.tables, &mut read)?;
+    tables(env, &live, lists, &mut memo.tables, &mut read, stop)?;
     let (mut keys, mut objects) = (HashSet::default(), HashMap::<usize, Record>::default());
     let mut tickets: Box<named::Tickets> = Box::new([0; _]);
-    for &(heap, start, end) in &memo.tables {
-        if stop.load(Ordering::Relaxed) {
+    // Tables that touch are one range by now, which may be most of what the title has bound.
+    let parts = |&(heap, start, end): &(u64, usize, usize)| (start..end).step_by(LOOK).map(move |at| (heap, at, end.min(at + LOOK)));
+    for (heap, start, end) in memo.tables.iter().flat_map(parts) {
+        if stop() {
             return None;
         }
         let views = view_records();
@@ -567,6 +582,10 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
         }
     }
     drop(live);
+    // What follows takes about as long as a few hundred entries more.
+    if stop() {
+        return None;
+    }
     read.records.extend(objects.values().copied());
     read.asked.extend(objects.keys().copied());
     let buffers = env.buffers.read();
@@ -619,15 +638,16 @@ struct Scan<'a> {
     read: Read,
     /// By entry address, and whether a constant buffer view will do.
     raw: HashMap<(u64, bool), Option<(u64, u32)>>,
+    stop: &'a dyn Fn() -> bool,
 }
 
 /// The heap entries `lists`' draws and dispatches may take textures from at indices in their
-/// constants (`HeapDrawScan::visit`, the fast scan).
-pub(super) fn draws(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &AtomicBool) -> Option<Draws> {
+/// constants (`HeapDrawScan::visit`, the fast scan). `None` as with [`names`].
+pub(super) fn draws(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &dyn Fn() -> bool) -> Option<Draws> {
     let read = Read::begin(env);
     memo.begin((read.objects, read.registered));
     let live = live();
-    let mut scan = Scan { env, live: &live, memo, read, raw: HashMap::default() };
+    let mut scan = Scan { env, live: &live, memo, read, raw: HashMap::default(), stop };
     let mut parts: Vec<Part> = Vec::new();
     for (i, list) in lists.iter().enumerate() {
         let Some(list) = list else { continue };
@@ -636,7 +656,7 @@ pub(super) fn draws(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
             if piece.heap == NONE {
                 continue;
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop() {
                 return None;
             }
             let heap = list.heaps[piece.heap as usize]?;
@@ -734,8 +754,15 @@ impl Scan<'_> {
             return Some(());
         }
         self.read.heap(self.env, self.live, heap)?;
-        let views = view_records();
+        let mut views = view_records();
         for offset in 0..len {
+            if offset % LOOK == LOOK - 1 {
+                drop(views);
+                if (self.stop)() {
+                    return None;
+                }
+                views = view_records();
+            }
             if offset < 64 && only >> offset & 1 == 0 {
                 continue;
             }
@@ -998,6 +1025,8 @@ impl Ahead {
 pub(super) struct Ready {
     pub(super) draws: Option<Draws>,
     pub(super) names: Option<Names>,
+    /// `verify`: what the scans were made of, to make them again.
+    ahead: Option<Arc<Ahead>>,
 }
 
 /// How far down the line the helper looks. A result made long before its turn is more often refused.
@@ -1040,6 +1069,8 @@ struct Counts {
     submissions: AtomicU64,
     draws: [AtomicU64; 4],
     names: [AtomicU64; 4],
+    /// `verify`: by [`Verdict`], for the draws and for the names.
+    verified: [[AtomicU64; 4]; 2],
 }
 
 /// Places in [`Counts`]: used; not begun; the helper gave up or was late; refused.
@@ -1086,8 +1117,17 @@ impl Line {
         if n == 256 || n.is_multiple_of(4096) {
             let of = |c: &[AtomicU64; 4]| c.each_ref().map(|c| c.load(Ordering::Relaxed));
             tracing::info!(submissions = n, draws = ?of(&self.counts.draws), names = ?of(&self.counts.names), "submissions looked at ahead: used, not begun, given up or late, refused");
+            if mode() == Mode::Verify {
+                let [draws, names] = self.counts.verified.each_ref().map(of);
+                tracing::info!(submissions = n, ?draws, ?names, "BAREMETAL_SUBMIT_AHEAD=verify, by what the scans found: the same, the same once made again (written since), never still enough to tell, something else");
+            }
         }
-        Ready { draws, names }
+        Ready { draws, names, ahead: (mode() == Mode::Verify).then_some(ahead) }
+    }
+
+    /// `verify`: what became of one result, the names' or the draws'. How often that was so far.
+    fn verified(&self, names: bool, verdict: Verdict) -> u64 {
+        self.counts.verified[usize::from(names)][verdict as usize].fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn count<T>(&self, counts: &[AtomicU64; 4], got: Got<T>) -> Option<T> {
@@ -1149,9 +1189,9 @@ impl Line {
             };
             drop(queue);
             if named {
-                ahead.names.run(|stop| names(&self.env, &ahead.lists, &mut memo, stop));
+                ahead.names.run(|stop| names(&self.env, &ahead.lists, &mut memo, &|| stop.load(Ordering::Relaxed)));
             } else {
-                ahead.draws.run(|stop| draws(&self.env, &ahead.lists, &mut memo, stop));
+                ahead.draws.run(|stop| draws(&self.env, &ahead.lists, &mut memo, &|| stop.load(Ordering::Relaxed)));
             }
             drop(ahead);
             queue = self.queue();
@@ -1187,7 +1227,7 @@ pub(super) fn open(env: impl FnOnce() -> Env) {
 
 thread_local! {
     /// The submit thread's, from [`begin`] until the two scans took theirs.
-    static READY: std::cell::RefCell<Ready> = const { std::cell::RefCell::new(Ready { draws: None, names: None }) };
+    static READY: std::cell::RefCell<Ready> = const { std::cell::RefCell::new(Ready { draws: None, names: None, ahead: None }) };
 }
 
 /// The submit thread's turn at a submission.
@@ -1220,12 +1260,64 @@ pub(super) fn take_names<B: PresentBackend + DescriptorBackend>(t: &Title<B>, li
     line()?.checked(true, Some(made), |n| n.covered.len() == lists && n.still_true(&t.host.memory(), &t.host.copy_buffers()))
 }
 
-/// `verify`: the submit thread's own scan found something else than the helper.
-pub(super) fn differs(what: &'static str, own: usize, ahead: usize) {
-    static TOLD: AtomicU64 = AtomicU64::new(0);
-    let n = TOLD.fetch_add(1, Ordering::Relaxed);
-    if n < 16 || n.is_multiple_of(1024) {
-        tracing::warn!(what, own, ahead, times = n + 1, "BAREMETAL_SUBMIT_AHEAD=verify: the scan made ahead differs");
+/// `verify`: the helper's scan of the submission the submit thread is at, made again by this thread now.
+pub(super) fn draws_again() -> Option<Draws> {
+    let ahead = READY.with_borrow(|r| r.ahead.clone())?;
+    draws(&line()?.env, &ahead.lists, &mut Memo::default(), &|| false)
+}
+
+/// [`draws_again`], for the names.
+pub(super) fn names_again() -> Option<Names> {
+    let ahead = READY.with_borrow(|r| r.ahead.clone())?;
+    names(&line()?.env, &ahead.lists, &mut Memo::default(), &|| false)
+}
+
+/// What `verify` makes of a result against the submit thread's own scan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Verdict {
+    Same,
+    /// The same once the helper's scan is made again: something it read was written after its look.
+    /// As a rule that is what the title gives its next lists, behind the constants and tables of this
+    /// one. A title that writes into those of an executed list looks the same from here.
+    Written,
+    /// Something was written in each try, or the helper's scan cannot be made here.
+    Restless,
+    /// The two scans find something else in the same bytes: one of them is wrong.
+    Differs,
+}
+
+/// Compares `ahead` with the submit thread's `own` result. When they differ the helper's scan is made
+/// `again` here, between two of the submit thread's `by_itself`: other threads of the title write all
+/// the while, so only a difference that is there twice, and with the submit thread's result the same
+/// around it, is one of the scans and not of the bytes.
+pub(super) fn judge<T: PartialEq>(ahead: &T, mut own: T, mut by_itself: impl FnMut() -> T, mut again: impl FnMut() -> Option<T>) -> Verdict {
+    if *ahead == own {
+        return Verdict::Same;
+    }
+    let mut before = None;
+    for _ in 0..4 {
+        let Some(made) = again() else { return Verdict::Restless };
+        if made == own {
+            return Verdict::Written;
+        }
+        if before.as_ref() == Some(&made) {
+            return Verdict::Differs;
+        }
+        let next = by_itself();
+        before = (next == own).then_some(made);
+        own = next;
+    }
+    Verdict::Restless
+}
+
+/// `verify`: counts what [`judge`] made of the names or the draws of a submission, `own` and `ahead` of
+/// them found. Only scans that find something else in the same bytes are worth a warning.
+pub(super) fn verified(names: bool, verdict: Verdict, own: usize, ahead: usize) {
+    let Some(line) = line() else { return };
+    let times = line.verified(names, verdict);
+    if verdict == Verdict::Differs && (times <= 16 || times.is_multiple_of(1024)) {
+        let what = if names { "names" } else { "draws" };
+        tracing::warn!(what, own, ahead, times, "BAREMETAL_SUBMIT_AHEAD=verify: the scan made ahead differs");
     }
 }
 

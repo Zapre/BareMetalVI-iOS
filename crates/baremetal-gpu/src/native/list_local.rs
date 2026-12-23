@@ -1203,19 +1203,25 @@ fn absorb_ahead(
 pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
     let ahead = submit_ahead::take_names(t, lists.len());
     let Some(ahead) = ahead else { return scan_names(t, lists, &[]) };
-    let mut named = scan_names(t, lists, &ahead.covered);
-    t.host.walked_ahead(&ahead.tables, &ahead.tickets);
-    if named.is_empty() {
-        named = ahead.keys;
-    } else {
-        named.extend(ahead.keys);
-    }
-    if submit_ahead::mode() == submit_ahead::Mode::Verify {
-        let own = scan_names(t, lists, &[]);
-        if own != named {
-            submit_ahead::differs("names", own.len(), named.len());
+    let with = |ahead: submit_ahead::Names| {
+        let mut named = scan_names(t, lists, &ahead.covered);
+        t.host.walked_ahead(&ahead.tables, &ahead.tickets);
+        if named.is_empty() {
+            named = ahead.keys;
+        } else {
+            named.extend(ahead.keys);
         }
-        return own;
+        named
+    };
+    let named = with(ahead);
+    if submit_ahead::mode() == submit_ahead::Mode::Verify {
+        let by_itself = || scan_names(t, lists, &[]);
+        let own = by_itself();
+        let (n, ahead) = (own.len(), named.len());
+        let verdict = submit_ahead::judge(&named, own, by_itself, || submit_ahead::names_again().map(with));
+        submit_ahead::verified(true, verdict, n, ahead);
+        // The last walk over the tables is the one that is looked at again as the work is encoded.
+        return by_itself();
     }
     named
 }
@@ -1352,31 +1358,35 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
         let _list_scan = baremetal_metal::frame_time::Timer::new(
             baremetal_metal::frame_time::Metric::SyncNamedListScan,
         );
-        let with_ahead = |scan: &mut HeapDrawScan<Metal>| {
-            for (l, &covered) in recordings.iter().zip(&ahead.covered) {
+        let visit = |scan: &mut HeapDrawScan<Metal>, covered: &[bool]| {
+            for (i, l) in recordings.iter().enumerate() {
                 l.done.iter().for_each(|(seg_list, _)| scan.visit_native_list(t, seg_list));
                 scan.visit_native_list(t, &l.list);
-                if !covered {
+                if !covered.get(i).is_some_and(|&c| c) {
                     visit_fast_cmds(t, l, scan);
                 }
             }
-            absorb_ahead(t, recordings, scan, &ahead);
+        };
+        let with = |scan: &mut HeapDrawScan<Metal>, ahead: &submit_ahead::Draws| {
+            visit(scan, &ahead.covered);
+            absorb_ahead(t, recordings, scan, ahead);
         };
         if submit_ahead::mode() == submit_ahead::Mode::Verify {
-            let mut made = HeapDrawScan::new_fast(t.host.memory(), true);
-            with_ahead(&mut made);
-            for l in *recordings {
-                l.done.iter().for_each(|(seg_list, _)| scan.visit_native_list(t, seg_list));
-                scan.visit_native_list(t, &l.list);
-                visit_fast_cmds(t, l, &mut scan);
-            }
+            let found = |with: &dyn Fn(&mut HeapDrawScan<Metal>)| {
+                let mut scan = HeapDrawScan::new_fast_with_maps(t.host.memory(), true, t.host.mapping_list().1);
+                with(&mut scan);
+                scan.found_sorted_by_work()
+            };
+            let made = found(&|scan| with(scan, &ahead));
+            visit(&mut scan, &[]);
+            let own = scan.found_sorted_by_work();
             let sum = |f: &[Vec<(u64, Vec<usize>)>; 2]| f.iter().flatten().map(|(_, v)| v.len()).sum();
-            let (own, made) = (scan.found_sorted_by_work(), made.found_sorted_by_work());
-            if own != made {
-                submit_ahead::differs("draws", sum(&own), sum(&made));
-            }
+            let (n, n_made) = (sum(&own), sum(&made));
+            let again = || submit_ahead::draws_again().map(|ahead| found(&|scan| with(scan, &ahead)));
+            let verdict = submit_ahead::judge(&made, own, || found(&|scan| visit(scan, &[])), again);
+            submit_ahead::verified(false, verdict, n, n_made);
         } else {
-            with_ahead(&mut scan);
+            with(&mut scan, &ahead);
         }
     } else {
         let _list_scan = baremetal_metal::frame_time::Timer::new(
