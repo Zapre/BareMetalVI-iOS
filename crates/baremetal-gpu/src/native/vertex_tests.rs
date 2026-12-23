@@ -87,7 +87,13 @@ pub(super) struct Capture {
     pub(super) passes: RefCell<Vec<(&'static str, usize)>>,
     /// Each fill given: address, length, byte.
     pub(super) fills: RefCell<Vec<(usize, usize, u8)>>,
+    /// Each dispatch and draw given.
+    pub(super) work: RefCell<Vec<Work>>,
 }
+
+/// What a dispatch or draw was given: its arguments, its pixel stage's, the buffers it reaches and
+/// its vertex streams.
+type Work = (Vec<u8>, Option<Vec<u8>>, Vec<usize>, Vec<(usize, usize, usize)>);
 
 /// A render pass as `Capture` was given it: its colour targets' clears and its draw count.
 type RenderSeen = (Vec<Option<[f64; 4]>>, usize);
@@ -139,6 +145,9 @@ impl GraphicsBackend for Capture {
             }
             match pass {
                 Pass::Compute(dispatches) => {
+                    self.work.borrow_mut().extend((dispatches.iter()).map(|d| {
+                        (d.root.0.clone(), None, d.resources.iter().map(|b| **b).collect(), Vec::new())
+                    }));
                     self.compute_barriers
                         .borrow_mut()
                         .push(dispatches.iter().map(|d| d.barrier_before).collect());
@@ -148,6 +157,11 @@ impl GraphicsBackend for Capture {
                     self.render_passes
                         .borrow_mut()
                         .push((render.color.iter().map(|c| c.clear).collect(), render.draws.len()));
+                    self.work.borrow_mut().extend((render.draws.iter()).map(|d| {
+                        let streams = d.vertex_buffers.iter().map(|&(slot, base, at)| (slot, *base, at as usize));
+                        let ps = d.fragment_root.as_ref().map(|a| a.0.clone());
+                        (d.root.0.clone(), ps, d.resources.iter().map(|b| **b).collect(), streams.collect())
+                    }));
                     for draw in &render.draws {
                         self.draws.borrow_mut().push(
                             draw.vertex_buffers
@@ -191,8 +205,8 @@ impl ComputeBackend for Capture {
         self.host_buffers.borrow_mut().push(bytes);
         Ok((ptr as usize, ptr))
     }
-    fn gpu_address(&self, _: &usize, _: *const u8) -> u64 {
-        unreachable!()
+    fn gpu_address(&self, _: &usize, at: *const u8) -> u64 {
+        at as u64
     }
     fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> {
         unreachable!()

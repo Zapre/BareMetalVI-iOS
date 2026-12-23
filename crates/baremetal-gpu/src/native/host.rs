@@ -293,6 +293,8 @@ mod null_textures;
 mod page_chunks;
 #[path = "quick_run.rs"]
 mod quick_run;
+#[path = "room.rs"]
+mod room;
 #[path = "runs_table.rs"]
 mod runs_table;
 #[path = "buffer_epoch.rs"]
@@ -376,6 +378,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     note_written_scratch: RefCell<Vec<usize>>,
     /// What the last walk over tables for names went over ([`Self::resources_named_from_tables`]).
     walked: RefCell<named::Walked>,
+    /// Buffers kept from one submission to the next.
+    room: RefCell<room::Room<B>>,
     memory_table_fast: super::command_verify::PrepMode,
     memory_table_scratch: RefCell<Vec<u32>>,
     #[allow(clippy::type_complexity)]
@@ -1106,6 +1110,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             note_written_epoch: Cell::new(1),
             note_written_scratch: RefCell::default(),
             walked: RefCell::default(),
+            room: RefCell::default(),
             memory_table_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::MEMORY_TABLE_FAST),
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
@@ -4664,7 +4669,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     where
         B: 'a,
     {
-        let mut tables = Vec::new();
+        let mut tables = Vec::with_capacity(1024);
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -7215,10 +7220,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, PrepError> {
         let range_start = ranges.len();
+        let work = matches!(cmd, Cmd::Dispatch { .. } | Cmd::Draw { .. });
+        let mut room = work.then(|| self.room.borrow_mut());
         let mut p = Prep {
-            root: RootArgs::default(),
+            root: room.as_mut().map(|r| r.args()).unwrap_or_default(),
             ps_root: None,
-            bufs: Vec::with_capacity(8),
+            bufs: room.as_mut().map(|r| r.bufs()).unwrap_or_default(),
             vertex: vec![],
             index: None,
             blit: vec![],
@@ -7230,6 +7237,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_ranges: (range_start, range_start),
             heap_ranges_complete: true,
         };
+        drop(room);
         { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
         match cmd {
             Cmd::Dispatch {
@@ -7364,7 +7372,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             self.use_mark_args(&mut p)?;
                         }
                         if let Some(ps) = &b.ps {
-                            let vs_args = std::mem::take(&mut p.root);
+                            let vs_args = std::mem::replace(&mut p.root, self.room.borrow_mut().args());
                             {
                                 #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepTranslated);
                                 self.translated_args(
@@ -7394,6 +7402,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     None => { #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
+                    if !vertex.is_empty() {
+                        p.vertex = self.room.borrow_mut().vertex();
+                    }
                     for &(slot, address, size) in vertex {
                         #[cfg(target_vendor = "apple")] let _t = Timer::new(Metric::PrepResolve);
                         let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
@@ -7555,9 +7566,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let trace = env_set!("BAREMETAL_TRACE_TARGETS");
         let most = lists.iter().map(|l| l.cmds.len()).sum();
         let mut cmds: Vec<&Cmd<B>> = Vec::with_capacity(most);
-        let mut preps = Vec::with_capacity(most);
+        let (mut preps, mut heap_ranges) = {
+            let mut room = self.room.borrow_mut();
+            (std::mem::take(&mut room.preps), std::mem::take(&mut room.heap_ranges))
+        };
+        preps.reserve(most);
         let mut slots: Vec<PrepSlot<B>> = Vec::with_capacity(most);
-        let mut heap_ranges: Vec<HeapRange> = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
         let mut cut: Vec<bool> = Vec::with_capacity(most);
@@ -7860,7 +7874,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let track_hazards = baremetal_metal::gfx::track_compute_hazards();
         #[cfg(not(target_vendor = "apple"))]
         let track_hazards = false;
-        let compute: Vec<Vec<Dispatch<'_, B>>> = groups
+        let mut compute: Vec<Vec<Dispatch<'_, B>>> = groups
             .iter()
             .map(|g| match g {
                 Group::Compute(a, b) => (*a..*b)
@@ -7879,7 +7893,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let (root, _) = take_roots(k);
                         Dispatch {
                             pipeline: &pso.pso,
-                            resources: prep.bufs.iter().map(|b| &**b).collect(),
+                            resources: self.room.borrow_mut().resources(prep),
                             heaps: match &prep.heap {
                                 Some(m) => Heaps {
                                     resource: Some(&m.heap),
@@ -8136,6 +8150,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 let entry = &slots[k];
                                 let prep = &preps[entry.prep];
                                 let (root, fragment_root) = take_roots(k);
+                                let mut room = self.room.borrow_mut();
                                 Draw {
                                     pipeline: &**pso,
                                     topology: *topology,
@@ -8158,12 +8173,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         guest_descriptors: false,
                                         buffer_only: false,
                                     },
-                                    resources: prep.bufs.iter().map(|b| &**b).collect(),
-                                    vertex_buffers: prep
-                                        .vertex
-                                        .iter()
-                                        .map(|(slot, b, p)| (*slot, &**b, *p))
-                                        .collect(),
+                                    resources: room.resources(prep),
+                                    vertex_buffers: room.streams(prep),
                                     index_buffer: prep.index.as_ref().map(|(b, p)| (&**b, *p)),
                                     call: *call,
                                     indirect: entry.indirect(prep.indirect.as_ref()),
@@ -8179,7 +8190,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.passes.set(self.passes.get() + passes.len() as u64);
         // A clear-only render pass goes into the render pass after it where the picture cannot
         // change; refused passes are mapped back to these before `after_submit` reads them.
-        let (passes, folded) = baremetal_backend::clear_fold::fold_clear_passes(passes, |t| self.backend.target_extent(t));
+        let (mut passes, folded) = baremetal_backend::clear_fold::fold_clear_passes(passes, |t| self.backend.target_extent(t));
         #[cfg(target_vendor = "apple")]
         drop(build);
         #[cfg(target_vendor = "apple")]
@@ -8215,6 +8226,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             f
         });
         self.after_submit(after, &submitted);
+        let mut room = self.room.borrow_mut();
+        for pass in &mut passes {
+            if let Pass::Render(pass) = pass {
+                room.keep_draws(&mut pass.draws);
+            }
+        }
+        drop(passes);
+        compute.iter_mut().for_each(|dispatches| room.keep_dispatches(dispatches));
+        drop(compute);
+        room.keep_preps(preps, heap_ranges);
         submitted.map_err(|e| e.to_string())
     }
 
