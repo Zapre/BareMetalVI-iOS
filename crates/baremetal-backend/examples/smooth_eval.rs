@@ -8,7 +8,7 @@
 //! is one such step whatever the rate; a slower title only needs more pictures inside a step.
 
 use baremetal_backend::smooth::view::{Rows, View, carry};
-use baremetal_backend::smooth::warp::{self, Field, Flow, Image, Pair, Planes, Warp, Ways};
+use baremetal_backend::smooth::warp::{self, Field, Flow, Image, Older, Pair, Planes, Warp, Ways};
 use baremetal_backend::smooth::{FOLLOW, judge};
 use std::io::Write;
 
@@ -654,6 +654,11 @@ fn sent(
     let (now, was) = (camera(shot, FRAME), camera(shot, FRAME - 1.0));
     let warp = Warp::new(&now, to, ahead, follow);
     let before = Warp::new(&now, &was, -1.0, follow);
+    let older = Older {
+        before: &before,
+        warp: &Warp::new(&was, to, 1.0 + ahead, follow),
+        flows: older,
+    };
     let field = Field {
         size: PLANES.map(|n| n as i32),
         flows,
@@ -662,11 +667,11 @@ fn sent(
     let mut ways = vec![warp::Way::default(); flows.len()];
     rows(PLANES[1], &mut ways, PLANES[0], |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
-            *out = field.settle(&warp, (&before, older), &marks, [x as i32, y as i32]);
+            *out = field.settle(&warp, &older, &marks, [x as i32, y as i32]);
         }
     });
     let size = field.size;
-    (Ways { size, ways }, field.another_shot())
+    (Ways { size, ways }, field.another_shot(&before))
 }
 
 /// The flows of the last of `frames`, held against its picture and the one before

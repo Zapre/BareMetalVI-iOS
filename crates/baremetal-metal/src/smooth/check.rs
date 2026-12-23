@@ -5,7 +5,7 @@
 
 use super::screen::{Carrier, Of};
 use super::*;
-use baremetal_backend::smooth::warp::{Field, Image, Pair, Planes, Way, Ways, shown};
+use baremetal_backend::smooth::warp::{Field, Image, Older, Pair, Planes, Way, Ways, shown};
 
 const SIZE: [usize; 2] = [96, 54];
 
@@ -64,7 +64,9 @@ fn scene(now: &View, was: &View, t: f32) -> Frame {
         }
         let moves = if wall < floor { 0.1 } else { 0.0 };
         let mut p = now.point(uv, distance);
-        let wave = |v: f32| (127.0 + 90.0 * v.sin()) as u8;
+        // Fainter far away, where a pixel holds more than one wave.
+        let faint = (12.0 / distance).powi(2).min(1.0);
+        let wave = |v: f32| (127.0 + 90.0 * faint * v.sin()) as u8;
         let on = p[0] - moves * t;
         let colour = [
             wave(on * 2.0 + p[1]),
@@ -108,7 +110,9 @@ fn compare(
         Warp::new(&was, &first, -1.0, FOLLOW),
         Warp::new(&now, &was, -1.0, FOLLOW),
     ];
-    let warp = Warp::new(&now, &was.toward(&now, 0.6), -0.4, FOLLOW);
+    let to = was.toward(&now, 0.6);
+    let warp = Warp::new(&now, &to, -0.4, FOLLOW);
+    let older_ways = [before[1], Warp::new(&was, &to, 0.6, FOLLOW)];
     let frames = [scene(&was, &first, 1.0), scene(&now, &was, 2.0)];
     let far = now.inverse_distance(0.0);
     let depth = [far, now.inverse_distance(1.0) - far];
@@ -187,7 +191,7 @@ fn compare(
         scene: &new.1,
         flow: &new_flow,
         warp: &warp,
-        older: Some((&old.1, &old_flow, &before[1])),
+        older: Some((&old.1, &old_flow, &older_ways)),
     };
     let [ways, known] = carrier.encode(dev, &e, &of)?;
     let made = carrier.make(dev, &e, &of)?;
@@ -261,6 +265,11 @@ fn compare(
         flows: &new,
     };
     let marks = field.close_all(&field.land_all(&warp));
+    let older = Older {
+        before: &older_ways[0],
+        warp: &older_ways[1],
+        flows: &old,
+    };
     let got: Vec<Way> = (texels::<8>(&ways).iter().zip(texels::<4>(&known)))
         .map(|(ways, known)| {
             let ([x, y, u, v], [trust, seen]) = (halves(ways), halves(known));
@@ -272,7 +281,7 @@ fn compare(
         })
         .collect();
     let ways_differ = cells().zip(&got).filter(|(cell, got)| {
-        let want = field.settle(&warp, (&before[1], &old), &marks, at(*cell));
+        let want = field.settle(&warp, &older, &marks, at(*cell));
         want.seen != got.seen
             || (0..2).any(|i| off(want.to[i], got.to[i], 0.5))
             || (want.trust - got.trust).abs() > 0.03
@@ -283,7 +292,7 @@ fn compare(
         size: grid,
         ways: got,
     };
-    let cut = field.another_shot();
+    let cut = field.another_shot(&before[1]);
     let made_differ = cells().zip(texels::<4>(&made)).filter(|(cell, got)| {
         let want = shown(&now, Some(&was), &ways, cut, warp.ahead, middle(*cell));
         // Ten bits a part, red lowest.

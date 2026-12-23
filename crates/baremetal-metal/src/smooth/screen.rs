@@ -65,8 +65,9 @@ pub(super) struct Of<'a> {
     pub flow: &'a Held,
     /// What carries it to the moment shown.
     pub warp: &'a Warp,
-    /// The picture before it, its flow, and what carries this one to that one's camera.
-    pub older: Option<(&'a Held, &'a Held, &'a Warp)>,
+    /// The picture before it, its flow, and what carries this one to that one's camera and that
+    /// one to the moment shown.
+    pub older: Option<(&'a Held, &'a Held, &'a [Warp; 2])>,
 }
 
 impl Carrier {
@@ -99,12 +100,18 @@ impl Carrier {
         }
         let grid = self.grid.as_ref().ok_or("no grid")?;
         let words = of.warp.words();
+        // Without an older picture its slot holds this one's flow: none may be empty.
+        let (its, [before, on]) = match of.older {
+            Some((_, its, ways)) => (its, *ways),
+            None => (of.flow, [-1.0, 1.0 + of.warp.ahead].map(Warp::straight)),
+        };
         e.setComputePipelineState(&self.clear);
         set_buffer(e, &grid.marks, 0);
         dispatch(e, [size[0] * size[1] + 1, 1]);
         e.setComputePipelineState(&self.land);
         set_texture(e, of.flow, 0);
         set_bytes(e, &words, 1);
+        set_bytes(e, &before.words(), 2);
         dispatch(e, size);
         e.setComputePipelineState(&self.close);
         set_buffer(e, &grid.closed, 1);
@@ -114,16 +121,11 @@ impl Carrier {
         for (i, ways) in grid.ways.iter().enumerate() {
             set_texture(e, ways, 1 + i);
         }
-        // Without an older picture its slot holds this one's flow: none may be empty.
-        let (its, before) = of
-            .older
-            .map_or((of.flow, Warp::straight(-1.0)), |(_, its, before)| {
-                (its, *before)
-            });
         set_texture(e, its, 3);
         set_buffer(e, &grid.closed, 0);
         set_bytes(e, &words, 1);
         set_bytes(e, &before.words(), 2);
+        set_bytes(e, &on.words(), 3);
         dispatch(e, size);
         Ok(grid.ways.clone())
     }

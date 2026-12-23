@@ -27,8 +27,9 @@ constant int AROUND = 3;
 constant float2 DIFFER = float2(0.05, 0.1);
 constant int ASKED = 16;
 constant float EXPLAINED = 0.34;
-constant float ONE_SHOT = 0.6;
-constant float COMPARED = 0.05;
+constant float ONE_SHOT = 0.82;
+constant float INSIDE = 0.4;
+constant float STRAY = 4.0;
 
 /// `Warp`: its rows, then the fourth column for what goes along with the camera, and how many
 /// frames of the title ahead the moment is.
@@ -292,19 +293,22 @@ kernel void smooth_clear(device uint *marks [[buffer(0)]], uint at [[thread_posi
 }
 
 /// Each texel to the cell where it is at the moment shown; the nearest thing stays. The word after
-/// the grid counts, of the texels asked, those the picture before can show, and in its upper half
-/// those whose movement is explained (`Field::another_shot`).
+/// the grid counts, of the texels asked, those that were not outside before, and in its upper half
+/// those of them whose movement is explained (`Field::another_shot`).
 kernel void smooth_land(texture2d<float, access::read> flow [[texture(0)]],
                         device atomic_uint *marks [[buffer(0)]],
                         constant Carry &c [[buffer(1)]],
+                        constant Carry &before [[buffer(2)]],
                         uint2 cell [[thread_position_in_grid]]) {
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 from = int2(int(cell.x), int(cell.y));
     Flow f = flow_in(flow.read(cell));
-    bool asked = from.x % ASKED == ASKED / 2 && from.y % ASKED == ASKED / 2;
-    if (asked && !f.hidden) {
-        uint count = f.doubt > EXPLAINED ? 1 : 65537;
-        atomic_fetch_add_explicit(&marks[size.x * size.y], count, memory_order_relaxed);
+    if (from.x % ASKED == ASKED / 2 && from.y % ASKED == ASKED / 2) {
+        Landing was = lands_at(before, middle_of(from, size), f);
+        if (was.grown > 0.0 && on_grid(size, cell_at(was.at, size))) {
+            uint count = f.hidden || f.doubt > EXPLAINED ? 1 : 65537;
+            atomic_fetch_add_explicit(&marks[size.x * size.y], count, memory_order_relaxed);
+        }
     }
     Landing l = lands_at(c, middle_of(from, size), f);
     if (!(l.grown > 0.0)) {
@@ -361,6 +365,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                           device const uint *marks [[buffer(0)]],
                           constant Carry &c [[buffer(1)]],
                           constant Carry &before [[buffer(2)]],
+                          constant Carry &its [[buffer(3)]],
                           uint2 cell [[thread_position_in_grid]]) {
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 at = int2(int(cell.x), int(cell.y));
@@ -428,17 +433,21 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
     }
     Landing l = lands_at(before, p, f);
     float2 was = l.at;
+    float trust = trust_in(f.doubt, c.along.w);
     if (mark == EMPTY) {
         int2 there = cell_at(was, size);
         bool shows = l.grown > 0.0 && on_grid(size, there);
         if (shows) {
             Flow g = flow_in(older.read(uint2(uint(there.x), uint(there.y))));
             shows = near_rank(g.near) <= near_rank(f.near / l.grown) + SAME && g.stands == f.stands;
+            float2 comes = lands_at(its, was, g).at;
+            float off = max(abs(comes.x - q.x) * float(size.x), abs(comes.y - q.y) * float(size.y));
+            trust *= 1.0 - clamp(off / STRAY - 1.0, 0.0, 1.0);
         }
         seen = shows ? 2.0 : 0.0;
     }
     ways.write(float4(p.x - q.x, p.y - q.y, was.x - q.x, was.y - q.y), cell);
-    known.write(float4(trust_in(f.doubt, c.along.w), seen, 0.0, 0.0), cell);
+    known.write(float4(trust, seen, 0.0, 0.0), cell);
 }
 
 static float2 way_at(float2 mixed, float2 own, float2 cells) {
@@ -472,8 +481,8 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
     int2 size = int2(int(m.cells.x), int(m.cells.y));
     int asked = ((size.x + ASKED / 2 - 1) / ASKED) * ((size.y + ASKED / 2 - 1) / ASKED);
     uint count = marks[size.x * size.y];
-    float both = float(count & 65535), explained = float(count >> 16);
-    if (explained < ONE_SHOT * both || both < COMPARED * float(asked)) {
+    float inside = float(count & 65535), explained = float(count >> 16);
+    if (explained < ONE_SHOT * inside || inside < INSIDE * float(asked)) {
         float4 one = two && m.part < 0.5 ? colour_at(was, q) : colour_at(now, q);
         shown.write(float4(one.x, one.y, one.z, 1.0), cell);
         return;

@@ -4,7 +4,7 @@
 //! first of `c++`, `clang++` and `g++` that runs; without one the tests say so and pass.
 
 use baremetal_backend::smooth::view::View;
-use baremetal_backend::smooth::warp::{Field, Flow, Image, Pair, Planes, Warp, Ways, shown};
+use baremetal_backend::smooth::warp::{Field, Flow, Image, Older, Pair, Planes, Warp, Ways, shown};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,10 +86,12 @@ struct Layer {
     depth: [f32; 2],
 }
 
-/// The first picture, the older and the newer, and what carries the newer to the moment shown.
+/// The first picture, the older and the newer, and what carries the newer and the older to the
+/// moment shown.
 struct Case {
     layers: [Layer; 3],
     warp: Warp,
+    on: Warp,
 }
 
 fn camera(eye: V3, yaw: f32) -> View {
@@ -165,8 +167,10 @@ fn frame(now: &View, was: &View, t: f32) -> Frame {
             .push((1.0 / distance - far) / (now.inverse_distance(1.0) - far));
     }
     for at in cells(PICTURE) {
-        let paint = hit(now, middle(at, PICTURE), t).map_or([0.4, 0.6, 0.9], |(_, p, which)| {
-            let stripe = |v: f32| 0.5 + 0.5 * (v * 3.0 + which as f32).sin();
+        let paint = hit(now, middle(at, PICTURE), t).map_or([0.4, 0.6, 0.9], |(k, p, which)| {
+            // Fainter far away, where a pixel holds more than one stripe.
+            let faint = (6.0 / k).powi(2).min(1.0);
+            let stripe = |v: f32| 0.5 + 0.5 * faint * (v * 3.0 + which as f32).sin();
             [stripe(p[0]), stripe(p[2] + p[1]), 0.2 * which as f32]
         });
         f.picture.push([paint[0], paint[1], paint[2], 1.0]);
@@ -190,12 +194,15 @@ fn shot(moves: V3, turn: f32, ahead: f32, straight: bool) -> Case {
             depth: [far, now.inverse_distance(1.0) - far],
         }
     });
-    let warp = if straight {
-        Warp::straight(ahead)
-    } else {
-        Warp::new(&view(3.0), &view(3.0 + ahead), ahead, 4.0)
+    let carried = |from: f32, ahead: f32| match straight {
+        true => Warp::straight(ahead),
+        false => Warp::new(&view(from), &view(from + ahead), ahead, 4.0),
     };
-    Case { layers, warp }
+    Case {
+        layers,
+        warp: carried(3.0, ahead),
+        on: carried(2.0, 1.0 + ahead),
+    }
 }
 
 /// What one side made of a case.
@@ -207,8 +214,9 @@ struct Made {
     ways: Vec<[f32; 4]>,
     /// Trust, and which picture shows it.
     known: Vec<[f32; 4]>,
-    /// The picture made, and with the interface over it.
-    pictures: [Vec<[f32; 4]>; 2],
+    /// The picture made, the one made if the two are of one shot whatever the count says, and the
+    /// first with the interface over it.
+    pictures: [Vec<[f32; 4]>; 3],
 }
 
 fn image(l: &Layer) -> Image<'_> {
@@ -253,14 +261,27 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
     };
     let mut marks = field.land_all(&c.warp);
     let closed = field.close_all(&marks);
+    let older = Older {
+        before: &c.layers[2].before,
+        warp: &c.on,
+        flows: &old,
+    };
     let ways: Vec<_> = cells(SIZE)
-        .map(|at| field.settle(&c.warp, (&c.layers[2].before, &old), &closed, at))
+        .map(|at| field.settle(&c.warp, &older, &closed, at))
         .collect();
-    // The word after the grid: of the texels asked, those the older picture can show, and in its
-    // upper half those whose movement is explained.
+    // The word after the grid: of the texels asked, those that were not outside in the older
+    // picture, and in its upper half those of them whose movement is explained.
     let asked = cells(SIZE).filter(|at| at[0] % 16 == 8 && at[1] % 16 == 8);
-    let asked = asked.map(|at| new[(at[1] * SIZE[0] + at[0]) as usize]);
-    let counts = asked.map(|f| u32::from(!f.hidden) + (u32::from(f.explained()) << 16));
+    let counts = asked.map(|at| {
+        let f = new[(at[1] * SIZE[0] + at[0]) as usize];
+        let ([x, y], grown) = older.before.lands(middle(at, SIZE), f);
+        let inside = grown > 0.0 && x >= 0.0 && y >= 0.0 && x < 1.0 && y < 1.0;
+        if inside {
+            1 + (u32::from(f.explained()) << 16)
+        } else {
+            0
+        }
+    });
     marks.push(counts.sum());
     let flat = |w: &baremetal_backend::smooth::warp::Way| {
         let [to, back] = w.to;
@@ -276,7 +297,7 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
         ways.iter().map(known).collect(),
     );
     let ways = Ways { size: SIZE, ways };
-    let cut = field.another_shot();
+    let cut = field.another_shot(older.before);
     println!("  of two shots: {cut}");
     let (over, was) = (
         Image {
@@ -285,10 +306,12 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
         },
         two.then_some(&was),
     );
-    let made: Vec<[f32; 4]> = cells(PICTURE)
-        .map(|at| shown(&now, was, &ways, cut, c.warp.ahead, middle(at, PICTURE)))
-        .map(|[r, g, b]| [r, g, b, 1.0])
-        .collect();
+    let [made, one_shot] = [cut, false].map(|cut| -> Vec<[f32; 4]> {
+        cells(PICTURE)
+            .map(|at| shown(&now, was, &ways, cut, c.warp.ahead, middle(at, PICTURE)))
+            .map(|[r, g, b]| [r, g, b, 1.0])
+            .collect()
+    });
     let covered = cells(PICTURE).zip(&made).map(|(at, c)| {
         let o = over.texels[(at[1] * PICTURE[0] + at[0]) as usize];
         let part = |i: usize| c[i] + (o[i] - c[i]) * o[3];
@@ -300,7 +323,7 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
         closed,
         ways: flat,
         known,
-        pictures: [made.clone(), covered.collect()],
+        pictures: [made.clone(), one_shot, covered.collect()],
     }
 }
 
@@ -347,6 +370,7 @@ fn ran(
         put(l.frame.picture.as_flattened());
     }
     put(&c.warp.words());
+    put(&c.on.words());
     let [part, helps] = if two {
         [1.0 + c.warp.ahead, 1.0]
     } else {
@@ -386,7 +410,7 @@ fn ran(
         closed: whole(&mut words, n),
         ways: floats(&mut words, SIZE),
         known: floats(&mut words, SIZE),
-        pictures: [(); 2].map(|()| floats(&mut words, PICTURE)),
+        pictures: [(); 3].map(|()| floats(&mut words, PICTURE)),
     };
     assert!(words.next().is_none());
     let _ = (std::fs::remove_file(into), std::fs::remove_file(out));
@@ -424,7 +448,11 @@ fn compare(name: &str, case: &Case, depth_format: bool, two: bool) {
         ("ways", apart(&got.ways, &want.ways, 1.0e-4)),
         ("known", apart(&got.known, &want.known, 2.0e-3)),
         ("made", apart(&got.pictures[0], &want.pictures[0], 2.0e-3)),
-        ("shown", apart(&got.pictures[1], &want.pictures[1], 2.0e-3)),
+        (
+            "one shot",
+            apart(&got.pictures[1], &want.pictures[1], 2.0e-3),
+        ),
+        ("shown", apart(&got.pictures[2], &want.pictures[2], 2.0e-3)),
     ];
     println!("{name}: shares that differ: {off:?}");
     assert!(off.iter().all(|o| o.1 <= 1.0e-3), "{name}: {off:?}");
@@ -443,8 +471,8 @@ fn the_shader_does_what_the_mathematics_says() {
     let (still, walk, slide) = ([0.0; 3], [0.1, 0.4, 0.0], [0.5, 0.0, 0.02]);
     for (name, moves, turn, ahead) in [
         ("still", still, 0.0, -0.5),
-        ("turn_on", still, 0.09, 0.5),
-        ("turn_back", still, 0.09, -0.5),
+        ("turn_on", still, 0.05, 0.5),
+        ("turn_back", still, 0.05, -0.5),
         ("walk_on", walk, 0.02, 0.5),
         ("walk_back", walk, 0.02, -0.25),
         ("slide_far", slide, -0.05, 1.0),

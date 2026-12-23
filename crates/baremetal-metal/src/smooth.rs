@@ -19,7 +19,7 @@ use crate::metal::{Metal, Queue};
 use baremetal_backend::smooth::board::{Board, FlowOf, Kept, Shot};
 use baremetal_backend::smooth::judge::{Fit, ROWS, fit, half, row};
 use baremetal_backend::smooth::view::View;
-use baremetal_backend::smooth::warp::{Flow, Warp};
+use baremetal_backend::smooth::warp::{Flow, ONE_SHOT, Warp};
 use baremetal_backend::smooth::{FOLLOW, Settings};
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -124,8 +124,11 @@ struct Tally {
     draw: Spread,
     wait: Spread,
     fit: Option<Fit>,
-    /// The share of the texels looked at whose movement does not explain the title's two pictures.
+    /// The share of the texels looked at whose movement does not explain the title's two pictures,
+    /// of those that were not outside before, and for how many pictures it was so great that the
+    /// presenter takes the two for two shots.
     unexplained: f32,
+    shots: u32,
 }
 
 /// Where the title's threads leave their pictures.
@@ -348,7 +351,7 @@ impl Sample {
     }
 
     /// Once the GPU has written them: what they say of the camera, and the share of them whose
-    /// movement does not explain the pictures.
+    /// movement does not explain the pictures, of those that were not outside before.
     fn fit(&self) -> (Option<Fit>, f32) {
         let [width, height] = self.size;
         let rows = self.rows.0.contents().cast::<[u16; 4]>();
@@ -363,10 +366,19 @@ impl Sample {
             ];
             (p, Flow::of(t.map(half)))
         });
-        let not = flows.clone().filter(|f| !f.1.explained()).count();
+        // As `Field::another_shot` counts them.
+        let inside = flows.clone().filter(|(p, flow)| {
+            let (was, grown) = self.used.lands(*p, *flow);
+            grown > 0.0 && was.iter().all(|v| (0.0..1.0).contains(v))
+        });
+        let (mut all, mut not) = (0, 0);
+        for (_, flow) in inside {
+            all += 1;
+            not += i32::from(!flow.explained());
+        }
         let size = self.size.map(|n| n as i32);
         let fit = fit(flows, size, &self.used, &self.judged);
-        (fit, not as f32 / texels.len().max(1) as f32)
+        (fit, not as f32 / all.max(1) as f32)
     }
 }
 
@@ -537,6 +549,7 @@ impl Hub {
                 tally.take.note(to - from);
                 tally.fit = fit.or(tally.fit);
                 tally.unexplained = told.map_or(tally.unexplained, |t| t.1);
+                tally.shots += u32::from(told.is_some_and(|t| t.1 > 1.0 - ONE_SHOT));
             });
             // SAFETY: Metal keeps the block until it has run.
             unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
@@ -566,7 +579,7 @@ impl Hub {
             left_out = t.left_out, failed = t.failed, flat = state.flat,
             interval_ms = interval, lead_ms = lead,
             camera = state.believed, moved_px = fit[0], unexplained_px = fit[1], follow_m = state.follow,
-            unlike_percent = (t.unexplained * 100.0).round(),
+            unlike_percent = (t.unexplained * 100.0).round(), two_shots = t.shots,
             draw_ms = ?t.draw.ms(), wait_ms = ?t.wait.ms(), take_ms = ?t.take.ms(),
             "smooth: shown"
         );

@@ -58,12 +58,17 @@ const AROUND: i32 = 3;
 /// not at all.
 const DIFFER: [f32; 2] = [0.05, 0.1];
 /// One texel in so many, each way, is asked whether its movement is explained. The two pictures are
-/// taken for two shots if fewer than `ONE_SHOT` of those that both can show are (their doubt is
-/// `EXPLAINED` or less), or if both can show fewer than `COMPARED` of all.
+/// taken for two shots if fewer than `ONE_SHOT` of those are that were not outside before (the
+/// picture before shows them, and their doubt is `EXPLAINED` or less), or if fewer than `INSIDE` of
+/// all were not outside. Of 212 pictures the 10 between two shots had 0.15 and less, films so fast
+/// that people came out double or in pieces 0.42 to 0.80, the others 0.84 and more.
 const ASKED: i32 = 16;
 const EXPLAINED: f32 = 0.34;
-const ONE_SHOT: f32 = 0.6;
-const COMPARED: f32 = 0.05;
+pub const ONE_SHOT: f32 = 0.82;
+const INSIDE: f32 = 0.4;
+/// What only the picture before shows is taken from there if its own movement leads here too: by
+/// more than this many texels beside, it is trusted less, by twice as many not at all.
+const STRAY: f32 = 4.0;
 
 /// What a texel of the title's planes does, as the flow texture holds it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -408,6 +413,16 @@ pub fn source(mark: u32, cell: [i32; 2]) -> [i32; 2] {
     ]
 }
 
+/// The picture before the title's, as [`Field::settle`] takes it.
+#[derive(Clone, Copy)]
+pub struct Older<'a> {
+    /// What carries the title's picture to the camera of this one, as for [`flow`].
+    pub before: &'a Warp,
+    /// What carries this one to the moment shown.
+    pub warp: &'a Warp,
+    pub flows: &'a [Flow],
+}
+
 /// The flow texture and the landing grid, both `size` texels.
 pub struct Field<'a> {
     pub size: [i32; 2],
@@ -516,20 +531,13 @@ impl Field<'_> {
             .collect()
     }
 
-    /// The ways from the middle of `cell` to what is shown there. `before` carries the title's
-    /// picture to the camera of the one before it, as for [`flow`], and `older` are the flows of
-    /// that one; `marks`: the grid, its cracks closed.
-    pub fn settle(
-        &self,
-        warp: &Warp,
-        (before, older): (&Warp, &[Flow]),
-        marks: &[u32],
-        cell: [i32; 2],
-    ) -> Way {
+    /// The ways from the middle of `cell` to what is shown there. `marks`: the grid, its cracks
+    /// closed.
+    pub fn settle(&self, warp: &Warp, older: &Older, marks: &[u32], cell: [i32; 2]) -> Way {
         let q = centre(self.size, cell);
         // A thing at `p` in the title's picture, and where the one before had it.
         let way = |p: [f32; 2], flow: Flow, seen: [bool; 2]| {
-            let (was, _) = before.lands(p, flow);
+            let (was, _) = older.before.lands(p, flow);
             Way {
                 to: [p, was].map(|p| [p[0] - q[0], p[1] - q[1]]),
                 seen,
@@ -576,30 +584,39 @@ impl Field<'_> {
         // something nearer is there, or something that stands while this moves (a film's bars).
         let flow = self.flow_at(from);
         let p = back(warp, q, flow, q);
-        let (was, grown) = before.lands(p, flow);
+        let (was, grown) = older.before.lands(p, flow);
+        let mut way = way(p, flow, [false, false]);
         let there = self.cell(was);
-        let shown = grown > 0.0 && self.holds(there) && {
-            let there = older[self.index(there)];
-            rank(there.near) <= rank(flow.near / grown) + SAME && there.stands == flow.stands
-        };
-        way(p, flow, [false, shown])
+        if grown > 0.0 && self.holds(there) {
+            let there = older.flows[self.index(there)];
+            way.seen[1] =
+                rank(there.near) <= rank(flow.near / grown) + SAME && there.stands == flow.stands;
+            // Leaves beside here that move each in its way would tear what is there into stripes.
+            let (at, _) = older.warp.lands(was, there);
+            let off = |i: usize| ((at[i] - q[i]) * self.size[i] as f32).abs();
+            way.trust *= 1.0 - (off(0).max(off(1)) / STRAY - 1.0).clamp(0.0, 1.0);
+        }
+        way
     }
 
-    /// Whether the title's two pictures are of two shots, whatever the camera says: most of what
-    /// both could show is explained by no movement. What a fast turn brings in from outside says
-    /// nothing.
-    pub fn another_shot(&self) -> bool {
-        let (mut asked, mut both, mut explained) = (0, 0, 0);
+    /// Whether the title's two pictures are of two shots, whatever the camera says, or as good as
+    /// that: too much of what was not outside before is explained by no movement. What a turn
+    /// brings in says nothing. `before`: as for [`flow`].
+    pub fn another_shot(&self, before: &Warp) -> bool {
+        let (mut asked, mut inside, mut explained) = (0, 0, 0);
         for y in (ASKED / 2..self.size[1]).step_by(ASKED as usize) {
             for x in (ASKED / 2..self.size[0]).step_by(ASKED as usize) {
                 let flow = self.flow_at([x, y]);
+                let (was, grown) = before.lands(centre(self.size, [x, y]), flow);
                 asked += 1;
-                both += i32::from(!flow.hidden);
-                explained += i32::from(flow.explained());
+                if grown > 0.0 && self.holds(self.cell(was)) {
+                    inside += 1;
+                    explained += i32::from(flow.explained());
+                }
             }
         }
-        let [asked, both, explained] = [asked, both, explained].map(|n| n as f32);
-        explained < ONE_SHOT * both || both < COMPARED * asked
+        let [asked, inside, explained] = [asked, inside, explained].map(|n| n as f32);
+        explained < ONE_SHOT * inside || inside < INSIDE * asked
     }
 }
 
@@ -726,9 +743,13 @@ mod tests {
         let field = Field { size: SIZE, flows };
         let marks = field.close_all(&field.land_all(warp));
         let cells = 0..SIZE[0] * SIZE[1];
-        let before = Warp::straight(-1.0);
+        let older = Older {
+            before: &Warp::straight(-1.0),
+            warp: &Warp::straight(1.0 + warp.ahead),
+            flows: older,
+        };
         let ways = cells
-            .map(|i| field.settle(warp, (&before, older), &marks, [i % SIZE[0], i / SIZE[0]]))
+            .map(|i| field.settle(warp, &older, &marks, [i % SIZE[0], i / SIZE[0]]))
             .collect();
         Ways { size: SIZE, ways }
     }
@@ -1048,14 +1069,20 @@ mod tests {
             [flows, held]
         }
 
-        /// The picture `ahead` of the second: each of its points and its colour there.
-        fn shown(&self, ahead: f32) -> Vec<([f32; 2], [f32; 3])> {
-            let [older, flows] = self.flows();
-            let cut = Field {
+        /// Whether they are taken for two shots.
+        fn cut(&self) -> bool {
+            let [_, flows] = self.flows();
+            let field = Field {
                 size: SIZE,
                 flows: &flows,
-            }
-            .another_shot();
+            };
+            field.another_shot(&Warp::straight(-1.0))
+        }
+
+        /// The picture `ahead` of the second, as of two shots if `cut`: each of its points and its
+        /// colour there.
+        fn shown(&self, ahead: f32, cut: bool) -> Vec<([f32; 2], [f32; 3])> {
+            let [older, flows] = self.flows();
             let ways = settled([&older, &flows], &Warp::straight(ahead));
             let [was, now] = self.images();
             let was = (ahead < 0.0).then_some(&was);
@@ -1099,7 +1126,7 @@ mod tests {
         }
         // So half way between the two, and half a step on, the wake is where it is and whole.
         for ahead in [-0.5, 0.5] {
-            for (q, got) in two.shown(ahead) {
+            for (q, got) in two.shown(ahead, false) {
                 let away = (q[0] - 0.5).abs() < 0.12 || q[0] > 0.85;
                 let want = paint(q, 1.0 + ahead);
                 assert!(
@@ -1124,17 +1151,11 @@ mod tests {
             "{doubted} of {}",
             flows.len()
         );
-        assert!(
-            Field {
-                size: SIZE,
-                flows: &flows
-            }
-            .another_shot()
-        );
+        assert!(two.cut());
         let [was, now] = two.images();
         // As two shots: each picture for its half of the time.
         for (ahead, of) in [(-0.8, was), (-0.3, now), (0.4, now)] {
-            assert!(two.shown(ahead).iter().all(|&(q, c)| c == of.at(q)));
+            assert!(two.shown(ahead, true).iter().all(|&(q, c)| c == of.at(q)));
         }
         // Taken for one shot all the same: the mix, but for the few that agree by chance.
         let ways = settled([&older, &flows], &Warp::straight(-0.25));
@@ -1163,7 +1184,7 @@ mod tests {
             let paint = |p: [f32; 2], t: f32| paint(p, t * way);
             let two = Two::new(paint, |_, _| (0.05, Some([0.0, by * way])));
             for ahead in [-0.75, -0.5, -0.25] {
-                for (q, c) in two.shown(ahead) {
+                for (q, c) in two.shown(ahead, false) {
                     // But for the pixels the edge is in.
                     if [0.125, 0.875].iter().all(|e| (q[1] - e).abs() > 0.02) {
                         let bright = c[0].max(c[1]).max(c[2]);
@@ -1183,18 +1204,44 @@ mod tests {
         let [_, flows] = two.flows();
         let hidden = flows.iter().filter(|f| f.hidden).count();
         assert!(hidden * 20 > flows.len() * 9, "{hidden} of {}", flows.len());
-        let field = Field {
-            size: SIZE,
-            flows: &flows,
-        };
-        assert!(!field.another_shot());
+        assert!(!two.cut());
         // Where both show it, it is where it is.
-        let half = two.shown(-0.5);
+        let half = two.shown(-0.5, false);
         let off = (half.iter())
             .filter(|(q, _)| q[0] > 0.3 && q[0] < 0.7)
             .map(|&(q, c)| apart(c, paint(q, 0.5)))
             .fold(0.0, f32::max);
         assert!(off < 0.12, "{off}");
+    }
+
+    /// The camera pans, and what left the newer picture stands beside leaves of which every other
+    /// band moves as the wind has it. The older picture is not torn into bands there: it is shown
+    /// where its own movement says it is, or the two are mixed.
+    #[test]
+    fn what_left_the_picture_is_not_torn_by_the_leaves_beside_it() {
+        let by = 0.25;
+        // Leaves of one green, and left of them a wall that only the older picture shows.
+        let paint = |p: [f32; 2], t: f32| match p[0] + by * t < 0.2 {
+            true => [0.9, 0.2, 0.9],
+            false => [0.4, 0.6, 0.3],
+        };
+        let windy = |p: [f32; 2]| (p[1] * 6.0) as i32 % 2 == 1;
+        let says = |p: [f32; 2], t: f32| {
+            let wind = if t > 0.5 && windy(p) { 0.3 } else { 0.0 };
+            (0.1, Some([by + wind, 0.0]))
+        };
+        let two = Two::new(paint, says);
+        // How green it is there: the wall 0.2, the leaves 0.6, both mixed 0.4.
+        let (mut whole, mut mixed) = (0, 0);
+        for (q, [_, green, _]) in two.shown(-0.5, false) {
+            if (0.015..0.06).contains(&q[0]) {
+                // The trust of the band beside may add a quarter of the way to the leaves.
+                assert!(green < 0.46, "leaves at {q:?}: {green}");
+                whole += i32::from(green < 0.3);
+                mixed += i32::from(green > 0.38);
+            }
+        }
+        assert!(whole > 100 && mixed > 100, "{whole} {mixed}");
     }
 
     /// A near thing passes before a far one: at every moment between the two pictures both are
@@ -1233,13 +1280,13 @@ mod tests {
                     edges[0] || edges[1] || [0.25, 0.8].iter().any(|e| (q[1] - e).abs() < 0.05);
                 !edges && apart(got, paint(q, t)) > 0.12
             };
-            let all = two.shown(ahead);
+            let all = two.shown(ahead, false);
             let wrong = all.iter().filter(wrong).count();
             assert!(wrong * 200 < all.len(), "{ahead}: {wrong} of {}", all.len());
         }
         let [was, now] = two.images();
         for (ahead, of) in [(-1.0, was), (-1.0e-6, now)] {
-            for (q, got) in two.shown(ahead) {
+            for (q, got) in two.shown(ahead, false) {
                 assert!(apart(got, of.at(q)) < 0.03, "{ahead} {q:?}");
             }
         }

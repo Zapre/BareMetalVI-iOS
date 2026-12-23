@@ -69,9 +69,10 @@ pub struct Shown {
     pub ahead: f32,
     /// What carries the picture there; `None`: it is shown as it is.
     pub warp: Option<Warp>,
-    /// On the way to the picture, what carries it to the camera of the one before (`ahead` -1):
-    /// there that one shows the same, and what the picture itself does not.
-    pub before: Option<Warp>,
+    /// On the way to the picture, what carries it to the camera of the one before (`ahead` -1), and
+    /// what carries that one to this moment: there it shows the same, and what the picture itself
+    /// does not.
+    pub before: Option<[Warp; 2]>,
 }
 
 /// Counts since [`Timeline::take_counts`], for the log.
@@ -312,7 +313,7 @@ impl Timeline {
             _ => Warp::straight(ahead),
         };
         let before = last.filter(|f| since < 0.0 && f.carried);
-        let before = before.map(|_| self.before(number));
+        let before = before.map(|f| [self.before(number), warp(f, 1.0 + ahead)]);
         Some(Shown {
             number,
             ahead,
@@ -560,15 +561,17 @@ mod tests {
         for (got, want) in warp.rows.iter().flatten().zip(want.rows.iter().flatten()) {
             assert!((got - want).abs() < 1e-3, "{got}, not {want}");
         }
-        // On the way to the picture, the one before is found by the way its motion vectors go: one
-        // step back.
+        // On the way to the picture, the one before is found by the way its motion vectors go, one
+        // step back, and goes on from there itself.
         let (at, k) = (2.2 + 1.0 / 30.0, 11);
         line.handed_over(at, Some(turning(12.0 * STEP[1])), true);
         line.arrived(at, k);
         let shown = line.show(at + 0.001).expect("a picture");
         assert!(shown.number == k && shown.ahead < 0.0, "{shown:?}");
         let (before, depth) = line.flow_of(k).expect("carried");
-        assert_eq!(shown.before, Some(before));
+        let [back, on] = shown.before.expect("the one before helps");
+        assert_eq!(back, before);
+        assert!((on.ahead - 1.0 - shown.ahead).abs() < 1e-6, "{on:?}");
         assert_eq!(before.ahead, -1.0);
         assert!(
             (depth[0] - 1.0 / 5000.0).abs() < 1e-6 && (depth[0] + depth[1] - 10.0).abs() < 1e-4

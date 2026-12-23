@@ -4,11 +4,11 @@
 //        format, whether the older picture helps (uint), then for the first, the older and the newer
 //        picture:
 //        Before (20 floats), motion and depth (4 floats a texel), the picture (4 floats a texel);
-//        then Carry (16 floats) and Moment (4 floats) of the picture made, and the interface plane
-//        (4 floats a texel)
+//        then Carry (16 floats) of the newer and of the older and Moment (4 floats) of the picture
+//        made, and the interface plane (4 floats a texel)
 //   out: the flow of each of the three (4 floats a texel), marks and the count after them
 //        (uint), closed marks (uint), ways and what is known of them (4 floats a texel each), the
-//        picture made and the one shown (4 floats a texel each)
+//        picture made, the one made if they are of one shot, and the one shown (4 floats a texel each)
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,35 +63,44 @@ int main(int count, char **args) {
     take(in, size, sizeof(size));
     Layer first = layer(in, size, nullptr), was = layer(in, size, &first), now = layer(in, size, &was);
     size_t n = size_t(size[0]) * size[1], pixels = size_t(size[2]) * size[3];
-    Carry carry;
+    Carry carry, on;
     Moment moment;
     float4 *over = room<float4>(pixels);
     take(in, &carry, sizeof(carry));
+    take(in, &on, sizeof(on));
     take(in, &moment, sizeof(moment));
     take(in, over, pixels * sizeof(float4));
 
     int w = int(size[0]), h = int(size[1]), pw = int(size[2]), ph = int(size[3]);
     uint *marks = room<uint>(n + 1), *closed = room<uint>(n);
     float4 *way = room<float4>(n), *known = room<float4>(n);
-    float4 *made = room<float4>(pixels), *shown = room<float4>(pixels);
+    float4 *made = room<float4>(pixels), *one_shot = room<float4>(pixels), *shown = room<float4>(pixels);
     texture2d<float, access::read> flow{now.flows, w, h}, older_flow{was.flows, w, h};
-    texture2d<float, access::write> ways_to{way, w, h}, known_to{known, w, h}, made_to{made, pw, ph};
+    texture2d<float, access::write> ways_to{way, w, h}, known_to{known, w, h};
+    texture2d<float, access::write> made_to{made, pw, ph}, one_shot_to{one_shot, pw, ph};
     uint2 grid(size[0], size[1]);
     for (size_t i = 0; i <= n; i++) marks[i] = 12345;
     for (uint i = 0; i <= uint(n); i++) smooth_clear(marks, i);
     for (uint y = 0; y < size[1]; y++)
-        for (uint x = 0; x < size[0]; x++) smooth_land(flow, marks, carry, uint2(x, y));
+        for (uint x = 0; x < size[0]; x++) smooth_land(flow, marks, carry, now.before.carry, uint2(x, y));
     for (uint y = 0; y < size[1]; y++)
         for (uint x = 0; x < size[0]; x++) smooth_close(marks, closed, grid, uint2(x, y));
     for (uint y = 0; y < size[1]; y++)
         for (uint x = 0; x < size[0]; x++)
-            smooth_settle(flow, ways_to, known_to, older_flow, closed, carry, now.before.carry, uint2(x, y));
+            smooth_settle(flow, ways_to, known_to, older_flow, closed, carry, now.before.carry, on, uint2(x, y));
     // Without the older picture nothing of it may be read either.
     texture2d<float> newer{now.picture, pw, ph}, older{size[5] ? was.picture : nullptr, pw, ph};
     texture2d<float> ways{way, w, h}, seen{known, w, h}, picture{made, pw, ph}, overlay{over, pw, ph};
     for (uint y = 0; y < size[3]; y++)
         for (uint x = 0; x < size[2]; x++)
             smooth_between(newer, older, ways, seen, made_to, marks, moment, uint2(x, y));
+    // Once more as if every movement were explained: never of two shots.
+    uint counted = marks[n];
+    marks[n] = 0xffffffffu;
+    for (uint y = 0; y < size[3]; y++)
+        for (uint x = 0; x < size[2]; x++)
+            smooth_between(newer, older, ways, seen, one_shot_to, marks, moment, uint2(x, y));
+    marks[n] = counted;
     float4 planes(1.0f, 0.0f, 0.0f, 0.0f);
     for (uint y = 0; y < size[3]; y++) {
         for (uint x = 0; x < size[2]; x++) {
@@ -108,6 +117,7 @@ int main(int count, char **args) {
     fwrite(way, sizeof(float4), n, out);
     fwrite(known, sizeof(float4), n, out);
     fwrite(made, sizeof(float4), pixels, out);
+    fwrite(one_shot, sizeof(float4), pixels, out);
     fwrite(shown, sizeof(float4), pixels, out);
     fclose(in);
     return fclose(out) == 0 ? 0 : 2;
