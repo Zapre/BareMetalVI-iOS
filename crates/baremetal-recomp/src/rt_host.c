@@ -274,20 +274,21 @@ u64 rt_unresolved_caller(void) {
   return 0;
 }
 
-/* A target that is no function of a lifted image: an import, or the fallback. Apart from rt_dispatch, because an import
- * call needs a frame that saves every register, and compiled into it every call through a pointer paid for that frame. */
-static __attribute__((noinline)) void dispatch_other(Cpu *c, u64 target, u64 from) {
-  for (unsigned i = 0, n = images_n(); i < n; i++) if (target - (u64)images[i].base < images[i].size) goto unresolved;
-  if (target - (u64)imp_area < sizeof imp_area) {
-    unsigned i = (unsigned)((target - (u64)imp_area) / 16);
-    if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
-  }
-unresolved:
+/* An import. Apart from rt_dispatch, because it needs a frame that saves every register: compiled into it, every call
+ * through a pointer paid for that frame. The area holds nothing but bound imports; the rest goes to the fallback. */
+static __attribute__((noinline)) void dispatch_import(Cpu *c, u64 target, u64 from) {
+  unsigned i = (unsigned)((target - (u64)imp_area) / 16);
+  if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
+  rt_from = from;
+  rt_unresolved(c, target);
+}
+static __attribute__((noinline)) void dispatch_unresolved(Cpu *c, u64 target, u64 from) {
   rt_from = from;
   rt_unresolved(c, target);
 }
 
-/* Every call and jump through a pointer in lifted code. Kept without a frame: the function is entered by a jump. */
+/* Every call and jump through a pointer in lifted code. Kept without a frame: the function is entered by a jump. Imports
+ * are asked for behind the first image, the title: most of the calls that are not its own are theirs. */
 void rt_dispatch(Cpu *c, u64 target) {
   for (unsigned i = 0, n = images_n(); i < n; i++) {
     const RtImg *m = &images[i];
@@ -303,8 +304,10 @@ void rt_dispatch(Cpu *c, u64 target) {
       }
       break;
     }
+    if (target - (u64)imp_area < sizeof imp_area) break;
   }
-  dispatch_other(c, target, (u64)__builtin_return_address(0));
+  if (target - (u64)imp_area < sizeof imp_area) dispatch_import(c, target, (u64)__builtin_return_address(0));
+  else dispatch_unresolved(c, target, (u64)__builtin_return_address(0));
 }
 
 /* ---- guest threads and callbacks ---- */
