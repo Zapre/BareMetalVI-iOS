@@ -109,11 +109,13 @@ fn take(image: &baremetal_loader::native::NativeImage, any: bool) -> Result<(), 
         crate::modules::xmem_physical::report_bytes(at, len)
     });
     films.any_samples = any;
+    films.alone = path.with_extension("alone").exists();
+    let alone = films.alone;
     install(films);
     for (slot, _, thunk) in slots {
         // Lifted code reads the slot whole, and the title has not started.
         slot.store(thunk, Ordering::Release);
     }
-    tracing::info!(clips, file = %path.display(), "films: the video hardware is to play the clips in the film file");
+    tracing::info!(clips, alone, file = %path.display(), "films: the video hardware is to play the clips in the film file");
     Ok(())
 }

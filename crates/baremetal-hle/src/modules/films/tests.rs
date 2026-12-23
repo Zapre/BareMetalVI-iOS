@@ -242,6 +242,22 @@ fn films_are_off_unless_asked_for() {
     assert_eq!([Some("1"), Some(" on"), Some("any")].map(asked), [Some(false), Some(false), Some(true)]);
 }
 
+#[test]
+fn a_clip_that_is_nowhere_else_is_dark_rather_than_missing() {
+    let plan = Arc::<Plan>::default();
+    plan.none.store(true, Ordering::Relaxed);
+    let mut films = films(&plan);
+    films.alone = true;
+    // the library reads a clip that is whole, though there is no decoder: it plays, and nobody asks the archive
+    assert_eq!(read(&films, CLIP, 80), [0xa0; 80]);
+    // SAFETY: the made-up library's calls.
+    unsafe {
+        let h = films.open(&[0x40]);
+        assert!(films.plays(h as usize));
+        films.close(&[h]);
+    }
+}
+
 /// `BINKFRAMEBUFFERS` with three buffers of 32 by 16.
 #[repr(C, align(16))]
 struct Buffers([u32; 72], [[[u8; 512]; 4]; 3]);

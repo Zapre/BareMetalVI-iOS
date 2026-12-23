@@ -135,6 +135,9 @@ pub struct Films {
     pub patience: player::Patience,
     /// Clips whose samples are not the exact ones are played all the same (`BAREMETAL_FILMS=any`, to look at them).
     pub any_samples: bool,
+    /// The title's own form of these clips is not on the device any more: one that does not play stays dark, with its
+    /// sound, because the library could not read it either.
+    pub alone: bool,
     /// Tells the graphics side of bytes that were written.
     wrote: fn(usize, usize),
     choice: Vec<AtomicU8>,
@@ -193,6 +196,7 @@ impl Films {
             make,
             patience: player::Patience::default(),
             any_samples: false,
+            alone: false,
             wrote,
             choice: pack.clips.iter().map(|_| AtomicU8::new(OPEN)).collect(),
             choosing: Mutex::new(()),
@@ -247,6 +251,11 @@ impl Films {
             Ok(player) => {
                 tracing::info!(%archive, at, size, frames = clip.frames, ms, "films: the video hardware plays this clip");
                 *lock(&self.spare) = Some((i, player, Instant::now()));
+                self.choice[i].store(OURS, Ordering::Release);
+                true
+            }
+            Err(why) if self.alone => {
+                tracing::error!(%archive, at, size, ms, "films: this clip has no pictures, and its own form is not here: {why}");
                 self.choice[i].store(OURS, Ordering::Release);
                 true
             }

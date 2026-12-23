@@ -17,6 +17,9 @@ everything but the pictures.
 4. `BinkDoFrame` and `BinkDoFrameAsyncMulti` are followed by a copy of that frame's picture into the buffers the title
    registered: full range BT.601 as the library writes it, at the clip's own size, the matte included.
 
+A file `films.alone` beside the film file says that the title's own form of its clips is not on the device any more. Then
+a clip that does not play here is dark, with its sound, instead of a read that fails.
+
 If a decoder fails later it is made anew at the key frame before; until it is back the last picture stays up. The
 title waits 250 ms for a picture that is late, 1.2 s after a jump, and 20 ms for each one after that.
 
