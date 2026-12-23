@@ -14,6 +14,8 @@
 //! | `span <from> <to>` | the same as `plain`, in windows that cross every record boundary |
 //! | `crc <offset> <length> <crc-32>` | the plain read gives bytes with this CRC-32: for a record that stands in for the original's bytes on purpose |
 //!
+//! `GPK_CHECK_PART=1` checks a sample (a pack that lacks the rest of its archive) as strictly as a whole pack.
+//!
 //! The last line of the output starts with `ok` or `FAILED`; lines before it repeat what the reader
 //! itself logged. Exit status 1 on the first command that does not hold.
 #![allow(dead_code)]
@@ -233,7 +235,9 @@ fn check() -> Result<String, String> {
         .collect::<Result<Vec<_>, _>>()?;
     gpk::use_local_overlays_only();
     let open = |p: &PathBuf| File::open(p).map_err(|e| format!("{}: {e}", p.display()));
-    let pack = Pack::open(open(&base)?).map_err(|e| e.to_string())?;
+    // (as the app opens it; `GPK_CHECK_PART=1`: plain reads of what a sample holds are answered too)
+    let pack = Pack::open(open(&base)?).map_err(|e| e.to_string())?.answer_every_read();
+    let pack = if std::env::var_os("GPK_CHECK_PART").is_some() { pack.answer_what_it_holds() } else { pack };
     let size = open(&source)?.metadata().map_err(|e| e.to_string())?.len();
     if pack.original_size() != size {
         return Err(format!(

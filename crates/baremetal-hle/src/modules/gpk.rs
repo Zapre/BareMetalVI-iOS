@@ -28,7 +28,10 @@
 //!
 //! Plain reads of XZ/BLOCK entries need the original zlib bytes, which are libdeflate level 12 of the decoded
 //! bytes: [`Pack::set_deflater`] takes the compressor; without one such a read is [`Error::NeedsDeflater`].
-//! Boot packs store what the recorded run read plain as RAW/CHUNKED, so they do not need it.
+//! Boot packs store what the recorded run read plain as RAW/CHUNKED, so they do not need it. A pack that holds the
+//! whole archive gets one when it is opened by path ([`Pack::answer_every_read`]).
+//!
+//! A payload called xz here may also be zstd, with or without a dictionary: its first bytes say ([`packed`]).
 //!
 //! No OS APIs beyond positioned file reads; the xz decoder is this module's own ([`xz`]). The same source is
 //! unit-tested on a PC against expectations made with Python's liblzma/zlib from the original files
@@ -79,6 +82,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod clips;
 #[path = "gpk/gaps.rs"]
 pub(crate) mod gaps;
+#[path = "gpk/packed.rs"]
+pub mod packed;
 #[path = "gpk/textures.rs"]
 mod textures;
 #[path = "gpk/shared.rs"]
@@ -1243,6 +1248,8 @@ pub struct Pack<S: Source> {
     /// Dropped streams by original offset: the texture, and the stream's first 4 KB page inside the texture's run
     /// (`u32::MAX`: the table puts it before the run).
     dropped: Vec<(u64, u32, u32)>,
+    /// No row is ABSENT: the pack answers for every byte of the original file.
+    whole: bool,
     deflater: Option<Deflater>,
     /// Where ranges this (sparse) pack does not hold come from and are kept ([`Pack::keep_misses`]).
     more: Option<More>,
@@ -1458,7 +1465,7 @@ impl<S: Source> Pack<S> {
         // PAGE_ROWS-th row's offset is noted. The table itself is not kept (module docs).
         let mut firsts = Vec::with_capacity(n.div_ceil(PAGE_ROWS));
         let mut walk = Walk { src: &src, at: et, end: size, buf: Vec::new(), from: 0 };
-        let mut pos = 0;
+        let (mut pos, mut whole) = (0, true);
         for i in 0..n {
             let e = walk.take(32)?;
             let orig = u64_at(e, 0);
@@ -1468,6 +1475,7 @@ impl<S: Source> Pack<S> {
             if i % PAGE_ROWS == 0 {
                 firsts.push(orig);
             }
+            whole &= e[28] != ABSENT;
             pos += u32_at(e, 8) as u64;
         }
         let mut walk = Walk { src: &src, at: bt, end: size, buf: Vec::new(), from: 0 };
@@ -1514,7 +1522,7 @@ impl<S: Source> Pack<S> {
             });
             dropped.shrink_to_fit();
         }
-        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None, clips: clips::Clips::default() })
+        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, whole, deflater: None, more: None, clips: clips::Clips::default() })
     }
 
     /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
@@ -1612,6 +1620,21 @@ impl<S: Source> Pack<S> {
         self.deflater = Some(Box::new(f));
     }
 
+    /// For a pack of a whole archive (no ABSENT row): plain reads of its packed streams are answered by packing them
+    /// again as the title's builder did ([`packed::deflate`]), so nothing the title can read is refused. A pack
+    /// that holds a part of its archive is left as it was.
+    pub fn answer_every_read(mut self) -> Self {
+        if self.whole { self.answer_what_it_holds() } else { self }
+    }
+
+    /// The same for a pack that holds a part (to check one on a PC): the ranges it lacks stay refused.
+    pub fn answer_what_it_holds(mut self) -> Self {
+        if self.deflater.is_none() {
+            self.set_deflater(packed::deflate);
+        }
+        self
+    }
+
     pub fn original_size(&self) -> u64 {
         self.original_size
     }
@@ -1652,17 +1675,39 @@ impl<S: Source> Pack<S> {
             if let Some(hit) = kept().items.get(&key).map(|(_, v)| v.clone()) {
                 return Ok(hit);
             }
-            let d = xz::decode_bounded(&self.read(at, len as usize)?, dsz as usize)?;
-            let d = Arc::new(d);
+            // (a dictionary is a block too, one that needs none itself: this goes one step deep)
+            let d = Arc::new(self.unpack(at, len, dsz)?);
             keep(key, &d);
             Ok(d)
         })
     }
 
+    /// Block `i`, which other payloads name as their dictionary; it may not name one itself.
+    fn dictionary(&self, i: u32) -> Result<Arc<Vec<u8>>, Error> {
+        let key = Key { pack: self.id, kind: Kind::Block, a: i as u64, b: 0 };
+        if let Some(b) = cached(key) {
+            return Ok(b);
+        }
+        let Some(&(at, len, dsz)) = self.blocks.get(i as usize) else { return bad("no such dictionary") };
+        if len == 0 {
+            return Err(Error::Absent { offset: at });
+        }
+        let d = Arc::new(packed::unpack(&self.read(at, len as usize)?, dsz as usize, None)?);
+        keep(key, &d);
+        Ok(d)
+    }
+
+    /// A payload of `size` decoded bytes in any of its forms ([`packed`]).
+    fn unpack(&self, at: u64, len: u32, size: u32) -> Result<Vec<u8>, Error> {
+        let raw = self.read(at, len as usize)?;
+        let dict = packed::dictionary_of(&raw).map(|d| self.dictionary(d)).transpose()?;
+        packed::unpack(&raw, size as usize, dict.as_ref().map(|d| d.as_slice()))
+    }
+
     /// An XZ/BLOCK entry's bytes as stored (PRDX not undone).
     fn stored(&self, e: Entry) -> Result<Vec<u8>, Error> {
         match e.codec {
-            XZ => Ok(xz::decode_bounded(&self.read(e.at, e.len as usize)?, e.dsz as usize)?),
+            XZ => self.unpack(e.at, e.len, e.dsz),
             BLOCK => {
                 let b = self.block(e.at as u32)?;
                 b.get(e.len as usize..e.len as usize + e.dsz as usize).map(<[u8]>::to_vec).ok_or_else(|| Error::Format("stream outside its block".into()))
@@ -1806,7 +1851,7 @@ impl<S: Source> Pack<S> {
             if len == 0 {
                 return Err(Error::Absent { offset: at });
             }
-            let half = xz::decode(&self.read(at, len as usize)?, dlen as usize)?;
+            let half = self.unpack(at, len, dlen)?;
             textures::expand_half(&tex, &half, &mut run).map_err(Error::Format)?;
         } else {
             for &(off, page, dsize, codec) in &t.level1 {
@@ -1822,6 +1867,8 @@ impl<S: Source> Pack<S> {
                 } else {
                     match e.codec {
                         XZ | BLOCK => self.stored(e)?,
+                        // (a stream kept as the title's file has it)
+                        RAW => inflate(true, &self.read(e.at, e.len as usize)?, dsize as usize)?,
                         ABSENT => return Err(Error::Absent { offset: off }),
                         _ => return bad("level 1 stream not stored decoded"),
                     }
@@ -1846,7 +1893,9 @@ impl<S: Source> Pack<S> {
             return Err(Error::NoOriginal { offset: e.orig });
         }
         let Some(deflate) = &self.deflater else { return Err(Error::NeedsDeflater { offset: e.orig }) };
+        let started = std::time::Instant::now();
         let z = deflate(&self.exact(e)?).ok_or_else(|| Error::Format("the compressor failed".into()))?;
+        say_rebuilt(z.len(), started.elapsed());
         if z.len() != e.osz as usize {
             return bad(format!("re-deflating the stream at {:#x} gives {} bytes, not {}", e.orig, z.len(), e.osz));
         }
@@ -1883,6 +1932,7 @@ impl<S: Source> Pack<S> {
             0 if !joined => raw,
             1 => inflate(false, &raw[start..start + stored], want)?,
             2 => xz::decode(&raw[start..start + stored], want)?,
+            3 => packed::zstd(&raw[start..start + stored], want, &[])?,
             _ => return bad("chunk method or length"),
         };
         if d.len() != want {
@@ -1929,6 +1979,9 @@ impl<S: Source> Pack<S> {
                         other => other,
                     })?;
                 }
+                // The stream's original bytes beside the pack cost one read; rebuilding them is a compression.
+                XZ | BLOCK if self.deflater.is_some() && self.beside(pos, pos + n as u64)
+                    && self.more.as_ref().is_some_and(|m| m.read(self.original_size, e.orig, e_end, pos, dst).is_ok()) => {}
                 XZ | BLOCK => match (self.original_zlib(i, e), &self.more) {
                     (Ok(z), _) => dst.copy_from_slice(&z[a..a + n]),
                     // No compressor to rebuild the stream with: its original bytes are looked for where a range
@@ -2112,7 +2165,7 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
                 let mut more = pack.clone();
                 more.push(".more");
                 set_default_miss_list(dir.join("gpk-misses.txt"));
-                p.keep_misses(archive, more.into())
+                p.answer_every_read().keep_misses(archive, more.into())
             })
             .map(|p| {
                 let p = Arc::new(p);
@@ -2120,6 +2173,21 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
                 p
             }),
     )
+}
+
+/// Counts the streams packed again for plain reads, and says so at the 1st, 2nd, 4th, ...: each costs a level 12
+/// compression, so an archive that shows up here often should keep those streams as they were (RAW).
+fn say_rebuilt(bytes: usize, took: std::time::Duration) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static STREAMS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static MICROS: AtomicU64 = AtomicU64::new(0);
+    let streams = STREAMS.fetch_add(1, Relaxed) + 1;
+    let bytes = BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+    let micros = MICROS.fetch_add(took.as_micros() as u64, Relaxed) + took.as_micros() as u64;
+    if streams.is_power_of_two() {
+        tracing::info!(streams, bytes, ms = micros / 1000, "gpk: packed streams rebuilt for plain reads");
+    }
 }
 
 /// Says, once per pack, that a pack is there without its marker and is therefore not used. The marker
@@ -2172,6 +2240,9 @@ mod tests {
     }
     mod clip_edge_tests {
         include!("gpk/clip_edge_tests.rs");
+    }
+    mod packed_tests {
+        include!("gpk/packed_tests.rs");
     }
 
     #[test]

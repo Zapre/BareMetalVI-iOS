@@ -29,6 +29,10 @@ libc = "0.2"
 baremetal-rt.workspace = true
 anyhow.workspace = true
 
+# zstd's decoder and libdeflate's compressor (third_party), for the pack reader.
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 tempfile.workspace = true
 

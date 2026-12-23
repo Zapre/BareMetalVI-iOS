@@ -175,6 +175,7 @@ dependencies = [
  "baremetal-platform",
  "baremetal-rt",
  "bcdec_rs",
+ "cc",
  "crc32fast",
  "libc",
  "miniz_oxide",
