@@ -101,9 +101,7 @@ fn undo(number: u8, src: &[u8], out: &mut [u8]) -> Result<(), Error> {
 
 /// A frame on its own that gives `size` bytes: a dictionary as it is stored.
 pub(super) fn frame(stored: &[u8], size: usize) -> Result<Vec<u8>, Error> {
-    let mut out = vec![0; size];
-    baremetal_zstd::decode(stored, &mut out, Option::None).map_err(|e| Error::Format(e.to_string()))?;
-    Ok(out)
+    baremetal_zstd::decode(stored, size, Option::None).map_err(|e| Error::Format(e.to_string()))
 }
 
 /// The decoded bytes of a row: `stored` as it is in the pack, `size` what it decodes to; `dictionary` gives the
@@ -126,10 +124,7 @@ pub(super) fn decode(
     if head & FILTERED != 0 {
         (filters, rest) = rest.split_at_checked(size.div_ceil(SEGMENT)).ok_or_else(short)?;
     }
-    let mut out = Vec::new();
-    out.try_reserve_exact(size).map_err(|_| Error::Format("no memory for a packed stream".into()))?;
-    out.resize(size, 0);
-    baremetal_zstd::decode(rest, &mut out, with.as_deref()).map_err(|e| Error::Format(e.to_string()))?;
+    let mut out = baremetal_zstd::decode(rest, size, with.as_deref()).map_err(|e| Error::Format(e.to_string()))?;
     // In place, a segment at a time: no second buffer of the stream's size.
     let mut copy = Vec::new();
     for (segment, &number) in out.chunks_mut(SEGMENT).zip(filters) {

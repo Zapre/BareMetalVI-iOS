@@ -97,14 +97,19 @@ thread_local! {
     static CONTEXT: Option<Context> = NonNull::new(unsafe { ZSTD_createDCtx() }).map(Context);
 }
 
-/// Decodes the frame `source` into `out`, which it must fill exactly. A frame's own checksum, if it has one, is
-/// checked. After an error `out` holds anything.
-pub fn decode(source: &[u8], out: &mut [u8], dictionary: Option<&Dictionary>) -> Result<(), Error> {
+/// What the frame `source` decodes to, which must be `room` bytes. A frame's own checksum, if it has one, is checked.
+pub fn decode(
+    source: &[u8],
+    room: usize,
+    dictionary: Option<&Dictionary>,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(room).map_err(|_| Error::Memory)?;
     CONTEXT.with(|context| {
         let context = context.as_ref().ok_or(Error::Memory)?.0.as_ptr();
-        let (room, size) = (out.len(), source.len());
-        // SAFETY: both ranges are live slices of the lengths given; the context is this thread's own, and the
-        // dictionary outlives the call.
+        let size = source.len();
+        // SAFETY: `source` is a live slice and `out` has room for `room` bytes, which zstd only writes; the context
+        // is this thread's own, and the dictionary outlives the call.
         let done = unsafe {
             match dictionary {
                 None => ZSTD_decompressDCtx(context, out.as_mut_ptr(), room, source.as_ptr(), size),
@@ -124,7 +129,9 @@ pub fn decode(source: &[u8], out: &mut [u8], dictionary: Option<&Dictionary>) ->
         } else if done != room {
             Err(Error::Size(done))
         } else {
-            Ok(())
+            // SAFETY: zstd wrote the first `done` == `room` bytes.
+            unsafe { out.set_len(room) };
+            Ok(out)
         }
     })
 }
