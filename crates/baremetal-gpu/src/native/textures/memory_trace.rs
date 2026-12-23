@@ -250,11 +250,12 @@ fn blank<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
 /// for the run) how many distinct addresses and descriptions without the address they hold, and
 /// per word of the resource and view descriptions how many distinct values (what makes them
 /// distinct).
-fn census(list: &[(View, u32)], free: usize) -> String {
+fn census(list: &mut dyn ExactSizeIterator<Item = &View>, free: usize) -> String {
+    let entries = list.len();
     let mut kinds = [0usize; 6];
     let (mut addresses, mut shapes) = (HashSet::new(), HashSet::new());
     let mut words: Vec<HashSet<u32>> = vec![HashSet::new(); 30];
-    for (view, _) in list {
+    for view in list {
         let k = match view {
             View::Constant(..) => 0,
             View::Shader(..) => 1,
@@ -289,7 +290,7 @@ fn census(list: &[(View, u32)], free: usize) -> String {
         .collect();
     format!(
         "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}; placed: {} addresses, {} without the address; distinct values per word: {}",
-        list.len(),
+        entries,
         kinds[0],
         kinds[1],
         kinds[2],
