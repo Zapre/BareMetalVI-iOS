@@ -786,6 +786,30 @@ fn for_each_page(start: usize, len: usize, mut each: impl FnMut(usize, u8)) -> b
     true
 }
 
+/// [`page_states`]: the page is in physical memory.
+pub const PAGE_IN_MEMORY: u8 = MINCORE_INCORE;
+/// [`page_states`]: the page was used, through this mapping or another, since the system last
+/// looked for pages to take (`MINCORE_REFERENCED`, `MINCORE_REFERENCED_OTHER`).
+pub const PAGE_USED: u8 = 0x2 | 0x8;
+
+/// `mincore`'s byte for each page from the one at `start` (page aligned) on: [`PAGE_IN_MEMORY`],
+/// [`PAGE_USED`]. Nothing is brought in. `false` if the system refused.
+pub fn page_states(start: usize, out: &mut [u8]) -> bool {
+    // SAFETY: `out` has a byte for each page asked about; the kernel checks the range.
+    unsafe { mincore(start as *const _, out.len() * page_size(), out.as_mut_ptr()) == 0 }
+}
+
+/// Reads the byte at `at` as the kernel does for a system call: the page comes into memory (from
+/// its file, if that holds it), and an address nothing is mapped at gives `false`, not a fault.
+pub fn read_in(at: usize) -> bool {
+    unsafe extern "C" {
+        fn mach_vm_read_overwrite(task: MachPort, address: u64, size: u64, data: u64, got: *mut u64) -> KernReturn;
+    }
+    let (mut byte, mut got) = (0u8, 0u64);
+    // SAFETY: one byte is written to a local; the kernel checks the source.
+    unsafe { mach_vm_read_overwrite(task(), at as u64, 1, &raw mut byte as u64, &mut got) == KERN_SUCCESS && got == 1 }
+}
+
 /// Calls `each(start, len)` for every run of pages of `[addr, addr + len)` that are in physical memory
 /// now, in address order: what a diagnostic can read without bringing anything in from a file or the
 /// compressor. `false` if the system refused part of the range (nothing is mapped there).
