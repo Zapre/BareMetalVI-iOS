@@ -1140,6 +1140,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             back,
             textures,
             copies_of,
+            shrunk,
             budget,
             cold_heap_evict,
             gpu_epoch,
@@ -1261,6 +1262,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 t.used = serial;
                                 *named_firsts += u64::from(t.last_named_epoch == 0);
                                 t.last_named_epoch = epoch;
+                                budget.note_shrunk(shrunk, owner);
                             }
                         }
                         if !queue_fences.is_empty() {

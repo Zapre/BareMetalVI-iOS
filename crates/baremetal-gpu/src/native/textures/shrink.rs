@@ -194,7 +194,27 @@ pub(super) fn recount_due(since: u64, moved: u64, every: u64) -> bool {
     since >= super::RECHECK && (since >= every || moved >= RECOUNT_MOVED)
 }
 
+impl super::Budget {
+    /// Work that names texture `owner` went to its queue: one of the `shrunk` is made whole again at
+    /// the next sync ([`Title::restore_named_shrunk`]).
+    pub(in crate::native) fn note_shrunk(&mut self, shrunk: &super::FastSet<usize>, owner: usize) {
+        if !shrunk.is_empty() && shrunk.contains(&owner) {
+            self.named_shrunk.insert(owner);
+        }
+    }
+}
+
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// Makes the shrunk textures whole again that work named since the last sync. Over the budget the
+    /// submissions of a picture go by the names of its first one (`names.rs`), so without this one
+    /// that only a later submission reads through a table stayed coarse until a check happened to
+    /// fall on that submission. Its use is fresh: the budget does not shrink it again for it.
+    pub(super) fn restore_named_shrunk(&mut self) {
+        for key in std::mem::take(&mut self.budget.named_shrunk) {
+            self.restore_shrunk(key);
+        }
+    }
+
     /// The idle submissions a check asks of a shown texture it shrinks, and whether a check over
     /// the budget is due at this submission: far over it (`shrink_far_over`), [`FAR_IDLE`] and at
     /// most every [`FAR_RECHECK`] submissions; else `idle` and every `RECHECK`. With

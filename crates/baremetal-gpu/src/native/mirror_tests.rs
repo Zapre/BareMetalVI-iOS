@@ -2410,7 +2410,7 @@ impl CoveredCopies {
         heap
     }
 
-    fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {
+    pub(in crate::native) fn list(heap: &Rc<NativeHeap<Recording>>) -> NativeList<Recording> {
         let mut list = NativeList::default();
         let pso = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None });
         list.set_compute_pipeline(&pso);

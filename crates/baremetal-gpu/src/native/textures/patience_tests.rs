@@ -3,10 +3,11 @@
 
 use super::super::incoming::tests::{KEY, Scene};
 use super::*;
-use crate::native::host::mirror_tests::Recording;
+use crate::native::host::mirror_tests::{CoveredCopies, Recording};
 use crate::native::textures::{TextureInfo, marks};
 use baremetal_backend::resources::HeapKind;
 use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+use std::rc::Rc;
 
 const MIB: u64 = 1 << 20;
 /// `BAREMETAL_TEXTURE_WIRED_CEILING_MB` of the phone.
@@ -711,4 +712,77 @@ fn off_the_budget_acts_as_before() {
     assert_eq!(t.textures[&1].dropped, 6, "one look past the ceiling");
     assert!(t.patience.cut.is_empty() && t.patience.seen.is_empty() && t.patience.past.is_empty());
     assert_eq!((t.patience.idle(128, 500, false), t.cold_idle(128)), (128, 128));
+}
+
+/// A heap of its own for texture `key` with one entry that shows it, and the memory of that entry.
+fn table_of(t: &mut Title<Recording>, key: usize) -> (Rc<crate::native::list::NativeHeap<Recording>>, Box<[u32; 8]>) {
+    let records = Box::new([0u32; 8]);
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+    assert!(t.host.mirror(start).unwrap());
+    (heap, records)
+}
+
+/// Over the budget the submissions of a picture go by the names of its first one, and what the budget
+/// cut came back only when a check fell on the submission that names it: with 8 submissions a picture
+/// (they share a factor with the 64 between two checks) never, though every picture reads the texture
+/// through a table. Now it is whole at the next submission, and stays so while it is read.
+#[test]
+fn a_cut_texture_only_a_later_submission_names_is_whole_again_over_the_budget() {
+    use crate::native::textures::names::Mode;
+    const LATER: usize = 3;
+    for fill_first in [false, true] {
+        let (mut t, _memory) = shown(LATER, 1024);
+        t.incoming.fill_first = fill_first;
+        assert!(t.ensure_queue(0x100).is_ok());
+        wire(&mut t, 6000);
+        // The work of the pictures comes after what `shown` says of the work before.
+        t.gpu_epoch = t.retired_epoch;
+        let whole = t.textures[&LATER].dropped;
+        let tables: Vec<_> = (1..=LATER).map(|key| table_of(&mut t, key)).collect();
+        // Everything is in use and all of it together is over the budget, with the later one cut or not.
+        t.set_texture_budget(t.textures[&1].host_bytes);
+        let mut submission = 0u64;
+        let mut picture = |t: &mut Title<Recording>, number: u64, reads: bool| {
+            for i in 0..8 {
+                t.patience.clock = Some(secs(submission as f64 / 20.0));
+                submission += 1;
+                let named: &[usize] = if i == 0 { &[1, 2] } else if i == 5 && reads { &[LATER] } else { &[] };
+                let lists: Vec<_> = named.iter().map(|&key| CoveredCopies::list(&tables[key - 1].0)).collect();
+                let names = t.names_for_frame(number, Mode::On, |t| t.host.resources_named(lists.iter()));
+                t.sync_dirty();
+                t.submit_synced(0x100, lists.into_iter().map(|l| (l, Vec::new())).collect());
+                t.finish_submission_names(names);
+                t.retired_epoch = t.gpu_epoch;
+            }
+        };
+        for number in 1..=20 {
+            picture(&mut t, number, true);
+        }
+        assert_eq!(t.textures[&LATER].dropped, whole, "read in every picture: never cut");
+        assert!(t.shrink(LATER) > 0);
+        t.sync_dirty();
+        assert!(t.shrunk.contains(&LATER) && t.textures[&LATER].dropped > whole);
+        let mut back = None;
+        for number in 21..=60 {
+            picture(&mut t, number, true);
+            assert!(t.budget_counted() > t.budget.limit, "over the budget all the time");
+            let is_whole = !t.shrunk.contains(&LATER) && t.textures[&LATER].dropped == whole;
+            assert!(back.is_none() || is_whole, "cut again while it is read");
+            back = back.or(is_whole.then_some(number - 20));
+        }
+        assert!(back.is_some_and(|pictures| pictures <= 2), "fill first {fill_first}: whole after {back:?} pictures");
+        // No work reads it any more: the budget may cut it as before.
+        for number in 61..=90 {
+            picture(&mut t, number, false);
+        }
+        assert!(t.shrunk.contains(&LATER), "fill first {fill_first}: idle for twelve seconds");
+        assert!(!t.shrunk.contains(&1) && !t.shrunk.contains(&2), "those in use stay whole");
+        for key in 1..=LATER {
+            crate::descriptor::forget(key);
+        }
+    }
 }

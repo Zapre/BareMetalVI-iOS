@@ -3873,6 +3873,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for key in self.host.take_wanted() {
             self.realize(key);
         }
+        self.restore_named_shrunk();
         let timed = lock_traced();
         let t = std::time::Instant::now();
         #[cfg(target_vendor = "apple")]
@@ -5141,6 +5142,8 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: FastMap<usize, u32>,
+    /// Shrunk textures that work handed to its queue named ([`Budget::note_shrunk`]).
+    named_shrunk: FastSet<usize>,
     #[cfg(any(test, target_vendor = "apple"))]
     pub(super) frame_names: names::FrameNames,
 }
