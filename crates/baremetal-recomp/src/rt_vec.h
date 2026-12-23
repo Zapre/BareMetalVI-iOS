@@ -813,7 +813,7 @@ RT_NHI X128 h_vcvtps2ph(X128 a, int imm) {
 
 /* ---- late-check float fast paths: -DRT_NEON_HELPERS with clang, on every target (option A of the DSP study) ----
  * The operation runs on the vector (or float) registers; only when a result lane is NaN does the scalar helper
- * (<name>_scalar) compute the whole result again, with the x86 NaN rule. A result with no NaN lane came from
+ * (<name>_scalar), or for the packed forms its rule on whole vectors, give the result again with the x86 NaN rule. A result with no NaN lane came from
  * inputs with no NaN lane (each of these operations gives NaN for a NaN input), and then the scalar helper gives
  * the same bits: the same IEEE operation, under the same rounding and flush modes. So the result is the scalar
  * helper's, bit for bit, and the check is one compare and a predicted branch off the dependency chain. */
@@ -824,9 +824,50 @@ RT_NLI rt_v4f nl_x2f(X128 x) { rt_v4f v; memcpy(&v, &x, 16); return v; }
 RT_NLI rt_v2d nl_x2d(X128 x) { rt_v2d v; memcpy(&v, &x, 16); return v; }
 RT_NLI X128 nl_f2x(rt_v4f v) { X128 r; memcpy(&r, &v, 16); return r; }
 RT_NLI X128 nl_d2x(rt_v2d v) { X128 r; memcpy(&r, &v, 16); return r; }
+/* The x86 NaN rule on whole vectors, for the cold paths. The title's vectors often carry a NaN in a lane it does not
+ * use (0xffffffff in w), so these run every frame. The result's NaN lanes are, in this order: the first operand that is
+ * a NaN (quieted; a fused multiply-add takes it as it is, as fma1f), or the default NaN with the sign set. */
+#ifndef RT_FPCR_AH
+typedef u32 nl_u __attribute__((vector_size(16)));
+typedef u64 nl_q __attribute__((vector_size(16)));
+#define NL_SEL(m, x, y) (((m) & (x)) | (~(m) & (y)))
+RT_NLI X128 nl_fix2f(rt_v4f r, X128 a, X128 b) {
+  rt_v4f va = nl_x2f(a), vb = nl_x2f(b);
+  nl_u ma = (nl_u)(va != va), mb = (nl_u)(vb != vb), mr = (nl_u)(r != r), q = (nl_u){0x400000u, 0x400000u, 0x400000u, 0x400000u};
+  nl_u u = NL_SEL(mr, ((nl_u){0xFFC00000u, 0xFFC00000u, 0xFFC00000u, 0xFFC00000u}), (nl_u)r);
+  u = NL_SEL(mb, (nl_u)vb | q, u); u = NL_SEL(ma, (nl_u)va | q, u);
+  return nl_f2x((rt_v4f)u);
+}
+RT_NLI X128 nl_fix2d(rt_v2d r, X128 a, X128 b) {
+  rt_v2d va = nl_x2d(a), vb = nl_x2d(b);
+  nl_q ma = (nl_q)(va != va), mb = (nl_q)(vb != vb), mr = (nl_q)(r != r), q = (nl_q){0x8000000000000ull, 0x8000000000000ull};
+  nl_q u = NL_SEL(mr, ((nl_q){0xFFF8000000000000ull, 0xFFF8000000000000ull}), (nl_q)r);
+  u = NL_SEL(mb, (nl_q)vb | q, u); u = NL_SEL(ma, (nl_q)va | q, u);
+  return nl_d2x((rt_v2d)u);
+}
+RT_NLI X128 nl_fix3f(rt_v4f r, X128 a, X128 b, X128 c) {
+  rt_v4f va = nl_x2f(a), vb = nl_x2f(b), vc = nl_x2f(c);
+  nl_u ma = (nl_u)(va != va), mb = (nl_u)(vb != vb), mc = (nl_u)(vc != vc), mr = (nl_u)(r != r);
+  nl_u u = NL_SEL(mr, ((nl_u){0xFFC00000u, 0xFFC00000u, 0xFFC00000u, 0xFFC00000u}), (nl_u)r);
+  u = NL_SEL(mc, (nl_u)vc, u); u = NL_SEL(mb, (nl_u)vb, u); u = NL_SEL(ma, (nl_u)va, u);
+  return nl_f2x((rt_v4f)u);
+}
+RT_NLI X128 nl_fix3d(rt_v2d r, X128 a, X128 b, X128 c) {
+  rt_v2d va = nl_x2d(a), vb = nl_x2d(b), vc = nl_x2d(c);
+  nl_q ma = (nl_q)(va != va), mb = (nl_q)(vb != vb), mc = (nl_q)(vc != vc), mr = (nl_q)(r != r);
+  nl_q u = NL_SEL(mr, ((nl_q){0xFFF8000000000000ull, 0xFFF8000000000000ull}), (nl_q)r);
+  u = NL_SEL(mc, (nl_q)vc, u); u = NL_SEL(mb, (nl_q)vb, u); u = NL_SEL(ma, (nl_q)va, u);
+  return nl_d2x((rt_v2d)u);
+}
+#define NL_FIX2(ty, nm, r, a, b) nl_fix2##ty(r, a, b)
+#define NL_FIX3(ty, nm, r, a, b, c, ng, sc) nl_fix3##ty(r, a, b, c)
+#else
+#define NL_FIX2(ty, nm, r, a, b) h_##nm##_scalar(a, b)
+#define NL_FIX3(ty, nm, r, a, b, c, ng, sc) h_##nm##_scalar(a, b, c, ng, sc)
+#endif
 #define NL_FB(nm, op) \
-  RT_NLS X128 nl_v##nm##ps_slow(X128 a, X128 b) { return h_v##nm##ps_scalar(a, b); } \
-  RT_NLS X128 nl_v##nm##pd_slow(X128 a, X128 b) { return h_v##nm##pd_scalar(a, b); } \
+  RT_NLS X128 nl_v##nm##ps_slow(X128 a, X128 b) { return NL_FIX2(f, v##nm##ps, nl_x2f(a) op nl_x2f(b), a, b); } \
+  RT_NLS X128 nl_v##nm##pd_slow(X128 a, X128 b) { return NL_FIX2(d, v##nm##pd, nl_x2d(a) op nl_x2d(b), a, b); } \
   RT_NLI X128 h_v##nm##ps(X128 a, X128 b) { \
     rt_v4f r = nl_x2f(a) op nl_x2f(b); \
     if (__builtin_expect(nl_nanf(r), 0)) return nl_v##nm##ps_slow(a, b); \
@@ -857,8 +898,12 @@ RT_NLI X128 h_vhaddps(X128 a, X128 b) {
   return nl_f2x(r);
 }
 /* FMA: fma(ng ? -a : a, b, sc ? -c : c) with one rounding, as fmaf/fma in the scalar helper. */
-RT_NLS X128 nl_fma_ps_slow(X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_ps_scalar(a, b, c, ng, sc); }
-RT_NLS X128 nl_fma_pd_slow(X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_pd_scalar(a, b, c, ng, sc); }
+RT_NLS X128 nl_fma_ps_slow(X128 a, X128 b, X128 c, int ng, int sc) {
+  return NL_FIX3(f, fma_ps, __builtin_elementwise_fma(ng ? -nl_x2f(a) : nl_x2f(a), nl_x2f(b), sc ? -nl_x2f(c) : nl_x2f(c)), a, b, c, ng, sc);
+}
+RT_NLS X128 nl_fma_pd_slow(X128 a, X128 b, X128 c, int ng, int sc) {
+  return NL_FIX3(d, fma_pd, __builtin_elementwise_fma(ng ? -nl_x2d(a) : nl_x2d(a), nl_x2d(b), sc ? -nl_x2d(c) : nl_x2d(c)), a, b, c, ng, sc);
+}
 RT_NLS X128 nl_fma_ss_slow(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_ss_scalar(d, a, b, c, ng, sc); }
 RT_NLS X128 nl_fma_sd_slow(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { return h_fma_sd_scalar(d, a, b, c, ng, sc); }
 RT_NLI X128 h_fma_ps(X128 a, X128 b, X128 c, int ng, int sc) {

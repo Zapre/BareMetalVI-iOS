@@ -73,13 +73,17 @@ void rt_trap(const char *why) {
  * compiled in beside the runtime is registered by rt_init(img, size). */
 typedef struct {
   u8 *base; u64 size;
+  /* What rt_dispatch reads: one word a function, its rva in the low half and its host address less `fns` in the high
+   * half, so that a call costs one access to a big table and not one to the hash and one to `tab`. */
+  u64 *hash;
+  u8 *fns;
+  u32 shift, mask;
   const RtEntry *tab; unsigned n;
-  u32 *hash;    /* index + 1 into tab, 0 = empty */
-  u32 shift;
   const void *dylib; /* base of the dylib holding the lifted code, to tell a fault in it from one in the host */
 } RtImg;
 #define MAX_IMAGES 32
-static RtImg images[MAX_IMAGES];
+#define NO_FN (~0ull) /* an empty word: no image has an rva of 0xffffffff */
+static _Alignas(128) RtImg images[MAX_IMAGES];
 /* Registration (images, imports) can come from several threads at once (a DLL loaded or a COM object made on a title
  * thread): writers take this lock, fill the entry, then publish the count with a release store. Readers load the count
  * with acquire and never take the lock, so dispatch stays lock-free. */
@@ -96,12 +100,18 @@ static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8
   u32 bits = 4;
   while ((1u << bits) < n * 2u) bits++;
   m.shift = 32 - bits;
-  m.hash = calloc((size_t)1 << bits, sizeof(u32));
+  m.mask = (1u << bits) - 1;
+  m.hash = malloc(sizeof(u64) << bits);
   if (!m.hash) rt_trap("out of memory building the dispatch hash");
+  memset(m.hash, 0xff, sizeof(u64) << bits);
+  m.fns = n ? (u8 *)tab[0].fn : 0;
   for (unsigned i = 0; i < n; i++) {
+    s64 off = (s64)((u64)tab[i].fn - (u64)m.fns);
+    if (off != (s32)off) rt_trap("a lifted image's functions are more than 2 GB apart");
+    if (i && tab[i].rva < tab[i - 1].rva) rt_trap("a lifted image's table is not in address order");
     u32 h = hash_of(&m, tab[i].rva);
-    while (m.hash[h]) h = (h + 1) & ((1u << bits) - 1);
-    m.hash[h] = i + 1;
+    while (m.hash[h] != NO_FN) h = (h + 1) & m.mask;
+    m.hash[h] = (u64)(u32)off << 32 | tab[i].rva;
   }
   Dl_info di;
   m.dylib = dladdr(tab, &di) ? di.dli_fbase : 0;
@@ -126,11 +136,14 @@ void rt_init(u8 *img, u64 size) {
 }
 #endif
 
-static inline const RtEntry *lookup(const RtImg *m, u32 rva) {
-  u32 mask = (1u << (32 - m->shift)) - 1;
-  for (u32 h = hash_of(m, rva); m->hash[h]; h = (h + 1) & mask)
-    if (m->tab[m->hash[h] - 1].rva == rva) return &m->tab[m->hash[h] - 1];
-  return 0;
+/* The table's first entry for an rva (a table may hold one twice; dispatch takes the first too). Not for dispatch, which needs only what the hash holds. */
+static const RtEntry *lookup(const RtImg *m, u32 rva) {
+  unsigned lo = 0, hi = m->n;
+  while (lo < hi) {
+    unsigned mid = lo + (hi - lo) / 2;
+    if (m->tab[mid].rva < rva) lo = mid + 1; else hi = mid;
+  }
+  return lo < m->n && m->tab[lo].rva == rva ? &m->tab[lo] : 0;
 }
 
 /* The image holding the host instruction `pc`, by the dylib it is in: its base address, or 0. */
@@ -261,24 +274,37 @@ u64 rt_unresolved_caller(void) {
   return 0;
 }
 
+/* A target that is no function of a lifted image: an import, or the fallback. Apart from rt_dispatch, because an import
+ * call needs a frame that saves every register, and compiled into it every call through a pointer paid for that frame. */
+static __attribute__((noinline)) void dispatch_other(Cpu *c, u64 target, u64 from) {
+  for (unsigned i = 0, n = images_n(); i < n; i++) if (target - (u64)images[i].base < images[i].size) goto unresolved;
+  if (target - (u64)imp_area < sizeof imp_area) {
+    unsigned i = (unsigned)((target - (u64)imp_area) / 16);
+    if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
+  }
+unresolved:
+  rt_from = from;
+  rt_unresolved(c, target);
+}
+
+/* Every call and jump through a pointer in lifted code. Kept without a frame: the function is entered by a jump. */
 void rt_dispatch(Cpu *c, u64 target) {
   for (unsigned i = 0, n = images_n(); i < n; i++) {
     const RtImg *m = &images[i];
     u64 rva = target - (u64)m->base;
     if (__builtin_expect(rva < m->size, 1)) {
-      const RtEntry *e = lookup(m, (u32)rva);
-      if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
-      rt_from = (u64)__builtin_return_address(0);
-      rt_unresolved(c, target);
-      return;
+      for (u32 h = hash_of(m, (u32)rva);; h = (h + 1) & m->mask) {
+        u64 e = m->hash[h];
+        if (__builtin_expect((u32)e == (u32)rva, 1)) {
+          ((RtFn)(m->fns + ((s64)e >> 32)))(c);
+          return;
+        }
+        if (e == NO_FN) break;
+      }
+      break;
     }
   }
-  if (target - (u64)imp_area < sizeof imp_area) {
-    unsigned i = (unsigned)((target - (u64)imp_area) / 16);
-    if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
-  }
-  rt_from = (u64)__builtin_return_address(0);
-  rt_unresolved(c, target);
+  dispatch_other(c, target, (u64)__builtin_return_address(0));
 }
 
 /* ---- guest threads and callbacks ---- */
