@@ -2152,6 +2152,11 @@ fn uncached_asked() -> bool {
 /// A large read loses nothing: it is one I/O of its size either way. What is lost is the read-ahead and the
 /// cache's copy, so reading the same bytes again goes to the flash. A pack keeps its last table pages parsed
 /// ([`PAGES_KEPT`]) and decoded data in its own store, so those are the ones read again least.
+///
+/// A plain entry is read straight into the title's memory. If its place in the pack and its target were both
+/// 4 KiB aligned, the kernel would hold the target's pages while it reads missing ones in, as the graphics driver
+/// did in the freeze of 23 December 2026 (`baremetal_metal::wire_ready`). Of the 12,818 plain entries in three
+/// of that day's packs one lies so: whoever aligns them has to read one byte of each target page first.
 fn uncache(file: &std::fs::File) -> bool {
     if !uncached_asked() {
         return false;

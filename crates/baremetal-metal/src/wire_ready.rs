@@ -18,7 +18,9 @@
 //! buffer wires nothing), and what asks here first:
 //! - the queues' set takes a buffer a submission names: [`submission`];
 //! - an encoder names one itself (spans, aliases, whatever the queues' set does not hold):
-//!   [`submission`] too, whose list has every buffer the passes name;
+//!   [`submission`] too, whose list has every buffer the passes name. It also has those of draws the
+//!   encoding leaves out, so only [`named`], where the encoder is told, counts one as wired; it
+//!   looks at one that was not on the list, too, and counts it apart;
 //! - a heap's set takes what the heap's entries name: [`heap_commit`];
 //! - a pass names entries its heap's set does not hold: [`entries`], [`some_entries`];
 //! - encoding stood for long after that (a pipeline to compile, say): [`commit`];
@@ -76,8 +78,9 @@ pub trait Pages {
 
 /// A buffer over title memory: what the driver wires, and what is known of its pages.
 pub struct Range {
-    at: usize,
-    len: usize,
+    /// Where its pages are looked at, `(address, length)`: the buffer's own addresses, or the pools'
+    /// for an alias of the title's mapping ([`places`]).
+    places: Box<[(usize, usize)]>,
     /// Metal let go of the buffer (its deallocator ran); heaps may hold it longer than the host.
     gone: Arc<AtomicBool>,
     /// Nobody watches the deallocator: `gone` is the host letting go of the buffer.
@@ -94,12 +97,12 @@ impl Range {
         until <= self.good_until.load(Acquire)
     }
 
-    /// Whether its pages stay while a command buffer that names it is encoded. That one then has
-    /// them wired, so they stay for longer.
-    fn good_to_name(&self, now: u64) -> bool {
+    /// An encoder names it, for a submission begun at `now`: whether its pages stay while that is
+    /// encoded. Its command buffer then has them wired, so they stay for longer.
+    fn good_as_named(&self, now: u64) -> bool {
         let good_until = self.good_until.load(Acquire);
         let good = now + ENCODES <= good_until;
-        // A submission names the same buffer for many draws: said again only when it says more.
+        // Many draws name the same buffer: said again only when it says more.
         if good && good_until + LOOKED_GOOD <= now + STAYS {
             self.good_until.fetch_max(now + STAYS, AcqRel);
         }
@@ -132,15 +135,17 @@ enum Path {
     Entry,
     Late,
     Pause,
+    Unlisted,
 }
 
-const PATHS: [(Path, &str); 6] = [
+const PATHS: [(Path, &str); 7] = [
     (Path::QueueSet, "joined the queues' set"),
     (Path::HeapSet, "joined a heap's set"),
     (Path::Named, "named by encoders"),
     (Path::Entry, "heap entries passes name"),
     (Path::Late, "again after long encoding"),
     (Path::Pause, "sets after a pause"),
+    (Path::Unlisted, "NOT ON THE SUBMISSION'S LIST"),
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -232,6 +237,9 @@ pub struct Ready<P> {
     /// When a buffer last left the queues' set.
     left_at: AtomicU64,
     encoding: Mutex<Encoding>,
+    /// When the submission being encoded named its buffers (0: none is), for [`Self::named`], which
+    /// every draw asks. What was good then is good at the end too: [`Self::commit`] sees to it.
+    since: AtomicU64,
 }
 
 /// The submission being encoded (there is one at a time).
@@ -259,15 +267,15 @@ impl<P: Pages> Ready<P> {
             whole_look: AtomicU64::new(0),
             left_at: AtomicU64::new(0),
             encoding: Mutex::default(),
+            since: AtomicU64::new(0),
         }
     }
 
-    /// Metal made a no-copy buffer (`key`: its allocation) over `[at, at + len)` of title memory.
-    /// `gone` is what its deallocator sets; without one the owner says so ([`Range::dropped`]).
-    pub fn made(&self, key: usize, at: usize, len: usize, gone: Option<Arc<AtomicBool>>) -> Arc<Range> {
+    /// Metal made a no-copy buffer (`key`: its allocation) over title memory at `places`. `gone` is
+    /// what its deallocator sets; without one the owner says so ([`Range::dropped`]).
+    pub fn made(&self, key: usize, places: Box<[(usize, usize)]>, gone: Option<Arc<AtomicBool>>) -> Arc<Range> {
         let range = Arc::new(Range {
-            at,
-            len,
+            places,
             unwatched: gone.is_none(),
             gone: gone.unwrap_or_default(),
             good_until: AtomicU64::new(0),
@@ -288,9 +296,11 @@ impl<P: Pages> Ready<P> {
     pub fn submission<'a>(&self, buffers: impl Iterator<Item = (bool, &'a Arc<Range>)>) {
         let now = self.after_pause(self.pages.now());
         *lock(&self.encoding) = Encoding { since: now, heaps_used: now, ..Default::default() };
+        self.since.store(now, Release);
         let mut old: [Vec<Arc<Range>>; 2] = Default::default();
         for (joins, r) in buffers {
-            if !r.in_queue_set.load(Acquire) && !r.good_to_name(now) {
+            // Not `good_as_named`: a draw that is left out names it here as well.
+            if !r.in_queue_set.load(Acquire) && !r.good(now + ENCODES) {
                 old[usize::from(joins)].push(r.clone());
             }
         }
@@ -305,6 +315,21 @@ impl<P: Pages> Ready<P> {
         self.look_at(Path::QueueSet, &joining);
     }
 
+    /// An encoder of the submission names a buffer now. The submission's list had it, so there is
+    /// nothing to ask the system; if it had not, its pages are looked at here.
+    pub fn named(&self, r: &Arc<Range>) {
+        if r.in_queue_set.load(Acquire) {
+            return;
+        }
+        let since = match self.since.load(Acquire) {
+            0 => self.pages.now(),
+            since => since,
+        };
+        if !r.good_as_named(since) {
+            self.look_to_name(Path::Unlisted, self.pages.now(), vec![r.clone()]);
+        }
+    }
+
     fn look_to_name(&self, path: Path, now: u64, ranges: Vec<Arc<Range>>) {
         if ranges.is_empty() {
             return;
@@ -315,6 +340,12 @@ impl<P: Pages> Ready<P> {
             e.looked_at = now;
         }
         e.looked.extend(ranges);
+    }
+
+    /// The clock of a heap just made ([`Self::heap_used`]): the driver has wired nothing for it, so
+    /// its first commit is not one after a pause.
+    pub fn heap_made(&self) -> Cell<u64> {
+        Cell::new(self.pages.now())
     }
 
     /// A heap's set is about to be committed with allocations `added` and `removed`; a submission
@@ -357,7 +388,7 @@ impl<P: Pages> Ready<P> {
         let old: Vec<Arc<Range>> = {
             let all = lock(&self.ranges);
             keys.filter_map(|k| all.get(k))
-                .filter(|r| !r.in_queue_set.load(Acquire) && !r.good_to_name(now))
+                .filter(|r| !r.in_queue_set.load(Acquire) && !r.good_as_named(now))
                 .cloned()
                 .collect()
         };
@@ -419,6 +450,7 @@ impl<P: Pages> Ready<P> {
             }
             if !more {
                 *e = Encoding::default();
+                self.since.store(0, Release);
             }
         }
         drop(e);
@@ -487,9 +519,15 @@ impl<P: Pages> Ready<P> {
     }
 
     fn look(&self, r: &Range, count: &mut Count) {
+        for &(at, len) in &r.places {
+            self.look_over(at, len, count);
+        }
+    }
+
+    fn look_over(&self, at: usize, len: usize, count: &mut Count) {
         let page = self.pages.page_size();
-        let end = r.at + r.len;
-        let mut at = r.at / page * page;
+        let end = at + len;
+        let mut at = at / page * page;
         let mut states = [0u8; AT_ONCE];
         while at < end {
             let n = (end - at).div_ceil(page).min(AT_ONCE);
@@ -527,6 +565,14 @@ impl<P: Pages> Ready<P> {
             tracing::info!("{line}");
         }
     }
+}
+
+/// Where the pages of a buffer over `[at, at + len)` are looked at. For an alias of the title's own
+/// mapping `in_pools` says where its pages lie in the pools: the title may map others at `at` while a
+/// heap entry still holds the buffer, which keeps the ones it was made over. Not all of them known:
+/// at `at`, as every other buffer.
+pub fn places(at: usize, len: usize, in_pools: &[(usize, usize)]) -> Box<[(usize, usize)]> {
+    if len != 0 && in_pools.iter().map(|p| p.1).sum::<usize>() >= len { in_pools.into() } else { Box::new([(at, len)]) }
 }
 
 /// `BAREMETAL_WIRE_READY`: on on a phone, off elsewhere (a Mac's `sync()` was never seen to stand).
@@ -605,8 +651,8 @@ impl Pages for Process {
 static READY: LazyLock<Ready<Process>> = LazyLock::new(|| Ready::new(Process));
 
 /// [`Ready::made`]; `None` with the switch off, and then nothing below does anything.
-pub fn made(key: usize, at: usize, len: usize, gone: Option<Arc<AtomicBool>>) -> Option<Arc<Range>> {
-    on().then(|| READY.made(key, at, len, gone))
+pub fn made(key: usize, places: impl FnOnce() -> Box<[(usize, usize)]>, gone: Option<Arc<AtomicBool>>) -> Option<Arc<Range>> {
+    on().then(|| READY.made(key, places(), gone))
 }
 
 /// [`Ready::submission`].
@@ -614,6 +660,18 @@ pub fn submission<'a>(buffers: impl Iterator<Item = (bool, &'a Arc<Range>)>) {
     if on() {
         READY.submission(buffers);
     }
+}
+
+/// [`Ready::named`].
+pub fn named(range: Option<&Arc<Range>>) {
+    if let Some(r) = range {
+        READY.named(r);
+    }
+}
+
+/// [`Ready::heap_made`].
+pub fn heap_made() -> Cell<u64> {
+    if on() { READY.heap_made() } else { Cell::new(0) }
 }
 
 /// [`Ready::heap_commit`].

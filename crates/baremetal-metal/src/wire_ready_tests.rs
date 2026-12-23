@@ -102,6 +102,9 @@ struct Buffer {
     /// Joins the queues' set; else encoders name it.
     pool: bool,
     title: Arc<Range>,
+    /// Its draws are left out by the encoding (an empty scissor, both faces culled): the host lists
+    /// it, and no encoder names it.
+    left_out: bool,
     gone: Arc<AtomicBool>,
 }
 
@@ -137,6 +140,7 @@ impl World {
         let ready = Ready::new(Phone::new());
         // No line, which starts the counts again: the scripts read them at their end.
         ready.line_due.store(u64::MAX, Relaxed);
+        let used = ready.heap_made();
         World {
             ready,
             rule,
@@ -147,7 +151,7 @@ impl World {
             heap_set: BTreeSet::new(),
             shed: BTreeSet::new(),
             changed: false,
-            used: Cell::new(0),
+            used,
             named_next: Cell::new(0),
             driver_read: 0,
             wired: [false; 2],
@@ -174,8 +178,8 @@ impl World {
             self.phone().pages.borrow_mut().insert(at / PAGE + i, page);
         }
         let gone = Arc::new(AtomicBool::new(false));
-        let title = self.ready.made(key, at, len, Some(gone.clone()));
-        self.buffers.insert(key, Buffer { at, len, pool, title, gone });
+        let title = self.ready.made(key, places(at, len, &[]), Some(gone.clone()));
+        self.buffers.insert(key, Buffer { at, len, pool, title, left_out: false, gone });
         key
     }
 
@@ -313,7 +317,12 @@ impl World {
         }
         for (piece, &ms) in stops.iter().enumerate() {
             let outside: Vec<usize> = self.entries.difference(&self.heap_set).copied().collect();
+            let named: Vec<usize> = named.iter().copied().filter(|k| !self.buffers[k].left_out).collect();
             if self.rule {
+                // `Metal::names`, for two draws.
+                for key in named.iter().chain(&named) {
+                    self.ready.named(&self.buffers[key].title);
+                }
                 // `Heap::with_slices` for one pass, `emit_scoped_ranges` for another.
                 let changed = std::mem::take(&mut self.changed);
                 self.ready.entries(&self.named_next, changed, || outside.iter().copied());
@@ -376,6 +385,7 @@ fn never_left_to_the_driver(script: impl Fn(&mut World)) -> World {
     let mut with = World::new(true);
     script(&mut with);
     assert_eq!(with.driver_read, 0, "the driver read pages in itself");
+    assert_eq!(with.count(Path::Unlisted), NO_LINE, "an encoder named what the submission did not list");
     with
 }
 
@@ -451,6 +461,98 @@ fn a_span_or_an_alias_its_encoders_name() {
         }
     });
     assert_eq!((w.count(Path::Named).buffers, w.count(Path::Named).missing), (5, 20));
+}
+
+/// The host lists the buffers of draws the encoding leaves out, too. No command buffer wires those,
+/// so to be listed again and again does not keep their pages in memory.
+#[test]
+fn a_buffer_only_draws_left_out_name_is_not_taken_for_wired() {
+    never_left_to_the_driver(|w| {
+        let (span, other) = (w.buffer(false, 4), w.buffer(true, 1));
+        w.buffers.get_mut(&span).unwrap().left_out = true;
+        for _ in 0..10 {
+            w.submit(&[span, other]);
+            w.wait(300);
+            w.short_of_memory();
+        }
+        // The draw is on screen again.
+        w.buffers.get_mut(&span).unwrap().left_out = false;
+        w.submit(&[span, other]);
+    });
+}
+
+/// The net under it all: a buffer an encoder names without the submission having listed it is looked
+/// at there and then, and counted apart, where nothing should ever be counted.
+#[test]
+fn a_buffer_not_on_the_submissions_list() {
+    let mut w = World::new(true);
+    let (span, listed) = (w.buffer(false, 4), w.buffer(false, 2));
+    w.submit(&[listed]);
+    for (looks, missing, then) in [(1, 4, 300), (1, 4, 1500), (2, 8, 20)] {
+        w.make_resident(&[listed], false);
+        w.short_of_memory();
+        for key in [listed, span, span] {
+            w.ready.named(&w.buffers[&key].title);
+        }
+        w.wire(span);
+        w.in_flight.push(span);
+        w.ready.commit(false);
+        let c = w.count(Path::Unlisted);
+        assert_eq!((c.buffers, c.missing, w.driver_read), (looks, missing, 0));
+        w.wait(then);
+    }
+    // One its encoding stood long over is still looked at again before the command buffer goes.
+    let late = w.buffer(false, 3);
+    w.make_resident(&[], false);
+    w.ready.named(&w.buffers[&late].title);
+    w.wait(1200);
+    w.short_of_memory();
+    w.ready.commit(false);
+    w.wire(late);
+    assert_eq!(w.driver_read, 0);
+    // The queues' set holds it: nothing to look at.
+    let run = w.buffer(true, 3);
+    w.submit(&[run]);
+    let before = w.count(Path::Unlisted);
+    w.wait(900);
+    w.ready.named(&w.buffers[&run].title);
+    assert_eq!(w.count(Path::Unlisted), before);
+}
+
+/// An alias of the title's mapping keeps the pages it was made over when the title maps others at
+/// its address, and a heap entry may still name it then: its pages are looked at in the pools.
+#[test]
+fn an_alias_is_looked_at_where_its_pages_are() {
+    let mut w = World::new(true);
+    let (pool, title) = (w.buffer(true, 8), w.buffer(true, 4));
+    let (pool, title) = (w.buffers[&pool].at, w.buffers[&title].at);
+    let pieces = [(pool + 5 * PAGE, 3 * PAGE), (pool, PAGE)];
+    let alias = w.ready.made(900, places(title, 4 * PAGE, &pieces), None);
+    w.short_of_memory();
+    w.ready.submission([(false, &alias)].into_iter());
+    let read: u64 = pieces.iter().map(|&(at, len)| w.phone().wire(at, len)).sum();
+    assert_eq!((read, w.count(Path::Named).missing), (0, 4));
+    assert_eq!(w.phone().wire(title, 4 * PAGE), 4, "the title's address is another's by now");
+    // Not all of it known: at its own address.
+    assert_eq!(*places(title, 4 * PAGE, &pieces[..1]), [(title, 4 * PAGE)]);
+    assert_eq!(*places(title, 4 * PAGE, &[]), [(title, 4 * PAGE)]);
+}
+
+/// The first commit of a new heap's set is not one after a pause: what the other heaps hold is left
+/// alone.
+#[test]
+fn a_new_heap_has_nothing_looked_at() {
+    let mut w = World::new(true);
+    for _ in 0..50 {
+        let run = w.buffer(true, 10);
+        w.name(run);
+    }
+    w.submit(&[]);
+    w.wait(900);
+    w.present();
+    let asked = w.phone().asked.get();
+    w.ready.heap_commit(&w.ready.heap_made(), &[], &[]);
+    assert_eq!(w.phone().asked.get(), asked);
 }
 
 #[test]
@@ -600,7 +702,7 @@ fn any_order_of_it_all() {
         for _ in 0..1500 {
             let keys: Vec<usize> = w.buffers.keys().copied().collect();
             let some = |n: usize| keys.iter().copied().filter(|k| k % (n + 2) == 0).take(8).collect::<Vec<_>>();
-            match next(16) {
+            match next(17) {
                 0 | 1 if keys.len() < 60 => {
                     let (pool, pages) = (next(3) != 0, 1 + next(20));
                     w.buffer(pool, pages);
@@ -619,6 +721,10 @@ fn any_order_of_it_all() {
                 10 => w.present(),
                 11 => w.commit_heap(),
                 12 if !keys.is_empty() && next(3) == 0 => w.drop_buffer(keys[next(keys.len())]),
+                16 if !keys.is_empty() => {
+                    let b = w.buffers.get_mut(&keys[next(keys.len())]).unwrap();
+                    b.left_out = !b.left_out;
+                }
                 _ => {
                     let named = some(next(5));
                     let (gap, relief) = (next(2) == 0, next(10) == 0);
@@ -664,19 +770,23 @@ fn steady_play_asks_the_system_nothing() {
 }
 
 /// The rule's own work for a picture in steady play, with the phone's counts of 23 December: 18
-/// submissions, 42 command buffers, 200 passes over the heap, 1,100 buffers named and, at worst,
+/// submissions, 42 command buffers, 200 passes over the heap, 1,100 buffers named 10 times each and, at worst,
 /// none of them in the queues' set, 170 entries its set leaves to the passes, 7,000 runs.
 #[test]
 #[ignore = "a measurement: run it alone with --release --nocapture"]
 fn what_a_picture_costs() {
     let ready = Ready::new(Process);
-    let all: Vec<Arc<Range>> = (0..7000).map(|key| ready.made(key, key * 64 * PAGE, 10 * PAGE, None)).collect();
+    let all: Vec<Arc<Range>> = (0..7000).map(|key| ready.made(key, places(key * 64 * PAGE, 10 * PAGE, &[]), None)).collect();
     let (used, next) = (Cell::new(ready.pages.now()), Cell::new(0));
     ready.heap_commit(&used, &(0..5000).collect::<Vec<_>>(), &[]);
     let picture = || {
         for s in 0..18 {
             ready.submission(all[s * 61..(s + 1) * 61].iter().map(|r| (false, r)));
             ready.heap_used(&used);
+            // Each by 10 draws.
+            for r in (0..10).flat_map(|_| &all[s * 61..(s + 1) * 61]) {
+                ready.named(r);
+            }
             for pass in 0..11 {
                 ready.entries(&next, false, || 5000..5170);
                 ready.some_entries(5000 + pass * 10..5010 + pass * 10);
@@ -750,7 +860,7 @@ fn a_range_is_good_only_once_its_pages_are_there() {
         }
     }
     let ready = Ready::new(Slow(Mutex::new(None), AtomicU64::new(5000 * MS)));
-    let range = ready.made(1, 0, 20 * PAGE, None);
+    let range = ready.made(1, places(0, 20 * PAGE, &[]), None);
     *lock(&ready.pages.0) = Some(range.clone());
     ready.submission([(true, &range)].into_iter());
     assert!(range.good(ready.pages.now()));
@@ -777,7 +887,7 @@ fn a_look_that_takes_long_is_repeated_but_not_for_ever() {
         }
     }
     let ready = Ready::new(Losing(AtomicU64::new(5000 * MS), AtomicU64::new(0)));
-    let (long, short) = (ready.made(1, 0, 5 * PAGE, None), ready.made(2, 0, PAGE, None));
+    let (long, short) = (ready.made(1, places(0, 5 * PAGE, &[]), None), ready.made(2, places(0, PAGE, &[]), None));
     ready.submission([(true, &long)].into_iter());
     assert_eq!(ready.pages.1.load(Acquire), PASSES as u64);
     ready.submission([(true, &short)].into_iter());
@@ -804,7 +914,7 @@ fn a_buffer_metal_let_go_of_is_forgotten() {
 fn a_buffer_nobody_watches_is_gone_with_its_owner() {
     let ready = Ready::new(Phone::new());
     let watched = Arc::new(AtomicBool::new(false));
-    let (a, b) = (ready.made(1, 0, PAGE, None), ready.made(2, 0, PAGE, Some(watched)));
+    let (a, b) = (ready.made(1, places(0, PAGE, &[]), None), ready.made(2, places(0, PAGE, &[]), Some(watched)));
     a.dropped();
     b.dropped();
     assert!(a.gone() && !b.gone());
@@ -855,36 +965,65 @@ fn text_of<'a>(source: &'a str, function: &str) -> &'a str {
     &source[start..start + len]
 }
 
+/// `source` without any white space, so that a check of it does not depend on the line breaks.
+fn packed(source: &str) -> String {
+    source.split_whitespace().collect()
+}
+
 /// The places where the driver may wire title memory (measured, see the module's text), and the
-/// call that comes first in each. A new such place belongs in this list.
+/// call that comes first in each. A new such place belongs in this list. The calls stand here whole:
+/// a wrong argument (`b.is_resident()` for `!b.is_resident()`) takes the rule away as well as no call.
 #[test]
 fn the_metal_code_asks_before_it_wires() {
     let metal = include_str!("metal.rs");
     let gfx = include_str!("gfx.rs");
+    let own = include_str!("gfx/own_pass.rs");
+    let make_resident = "fn make_resident(&self, queue: &Queue";
+    let submission = "let unwired = buffers.iter().filter(|b| !b.is_resident());
+        crate::wire_ready::submission(unwired.filter_map(|b| Some((b.pool && self.pool_sets, b.title.as_ref()?))));";
     let places = [
-        (metal, "fn make_resident(&self, queue: &Queue", "wire_ready::submission(", "if !self.pool_sets"),
-        (metal, "fn make_resident(&self, queue: &Queue", "wire_ready::submission(", "set.commit();"),
-        (metal, "fn make_resident(&self, queue: &Queue", "wire_ready::left(", "m.gone(key);"),
-        (metal, "fn make_resident(&self, queue: &Queue", "title.joined();", "if joined {"),
-        (metal, "impl Drop for Buffer", "wire_ready::left(", "set.commit()"),
-        (metal, "impl Drop for Buffer", "wire_ready::set_commit();", "set.commit()"),
-        (gfx, "fn commit_membership(", "wire_ready::heap_commit(", "self.publish_set("),
-        (gfx, "fn with_slices<", "self.ready_to_name(", "return f(&slices.0, &slices.1);"),
-        (gfx, "fn ready_to_name(", "wire_ready::entries(", "|| ro.iter()"),
-        (gfx, "fn emit_scoped_ranges(", "wire_ready::some_entries(", "use_batch(&batch"),
-        (gfx, "fn commit_piece(", "wire_ready::commit(true);", "cb.commit()"),
-        (gfx, "fn submit_passes(&self, queue: &Queue", "wire_ready::commit(false);", "cb.commit()"),
-        (include_str!("gfx/prepare.rs"), "fn prepare_submission(", "wire_ready::heap_used(", "self.commit_heap(h);"),
-        (include_str!("present.rs"), "fn try_present(", "wire_ready::present();", "cb.commit();"),
-        (include_str!("smooth.rs"), "fn take(\n", "wire_ready::present();", "cb.commit();"),
+        (metal, make_resident, submission, "if !self.pool_sets"),
+        (metal, make_resident, submission, "set.commit();"),
+        (metal, make_resident, "b.resident.borrow_mut().take(); crate::wire_ready::left(b.title.as_ref());", "m.gone(key);"),
+        (metal, make_resident, "if let Some(title) = &b.title { title.joined(); }", "if joined {"),
+        (metal, "impl Drop for Buffer", "crate::wire_ready::left(self.title.as_ref());", "set.commit()"),
+        (metal, "impl Drop for Buffer", "crate::wire_ready::set_commit();", "set.commit()"),
+        (gfx, "fn commit_membership(", "added.borrow_mut().push(key(allocation));", "set.addAllocation(ProtocolObject::from_ref(&**allocation))"),
+        (gfx, "fn commit_membership(", "removed.borrow_mut().push(key(allocation));", "set.removeAllocation("),
+        (gfx, "fn commit_membership(", "crate::wire_ready::heap_commit(&self.used, &added.borrow(), &removed.borrow());", "self.publish_set("),
+        (gfx, "fn with_slices<", "self.ready_to_name(changed, &slices);", "return f(&slices.0, &slices.1);"),
+        (gfx, "fn ready_to_name(", "crate::wire_ready::entries(&self.named_next, changed,", "|| ro.iter().chain(rw).map(key)"),
+        (gfx, "fn emit_scoped_ranges(", "crate::wire_ready::some_entries(items.iter().map(|x| x.0));", "use_batch(&batch"),
+        (gfx, "fn names(&self, b: &Buffer", "if needed {", "b.named();"),
+        (gfx, "fn encode_blit(", "[src, dst].iter().for_each(|b| b.0.named());", "e.copyFromBuffer_sourceOffset_toBuffer_"),
+        (gfx, "fn encode_blit(", "dst.0.named();", "e.fillBuffer_range_value("),
+        (gfx, "fn encode_blit(", "src.0.named();", "&src.0.buf, src_off,"),
+        (gfx, "fn encode_blit(", "&src.format); dst.0.named();", "&dst.0.buf, dst_off,"),
+        (own, "fn try_encode_own(", "pass.buffers.iter().for_each(|b| b.0.named());", "e.setBuffer_offset_atIndex("),
+        (gfx, "fn commit_piece(", "crate::wire_ready::commit(true);", "cb.commit()"),
+        (gfx, "fn submit_passes(&self, queue: &Queue", "crate::wire_ready::commit(false);", "cb.commit()"),
+        (include_str!("gfx/prepare.rs"), "fn prepare_submission(", "crate::wire_ready::heap_used(&h.used);", "self.commit_heap(h);"),
+        (include_str!("present.rs"), "fn try_present(", "crate::wire_ready::present();", "cb.commit();"),
+        (include_str!("smooth.rs"), "fn take(\n", "crate::wire_ready::present();", "cb.commit();"),
     ];
     for (source, function, asks, wires) in places {
         let source = source.replace("\r\n", "\n");
-        let text = text_of(&source, function);
-        let wires = text.find(wires).unwrap_or_else(|| panic!("`{function}` has no `{wires}` any more"));
-        assert!(text.find(asks).is_some_and(|at| at < wires), "`{function}`: `{asks}` does not come first");
+        let text = packed(text_of(&source, function));
+        let wires = text.find(&packed(wires)).unwrap_or_else(|| panic!("`{function}` has no `{wires}` any more"));
+        assert!(text.find(&packed(asks)).is_some_and(|at| at < wires), "`{function}`: `{asks}` does not come first");
     }
-    // Every no-copy buffer over title memory is known to the rule.
+    // The kernel's and the draw's buffers of a pass of our own.
+    assert_eq!(own.matches("pass.buffers.iter().for_each(|b| b.0.named());").count(), own.matches("zip(&pass.buffers)").count());
+    assert!(gfx.contains("used: crate::wire_ready::heap_made(),"));
+    // Every no-copy buffer over title memory is known to the rule, with its whole length.
     let made = metal.matches("newBufferWithBytesNoCopy_length_options_deallocator(").count();
-    assert_eq!(metal.matches("title: title_range(&buf, ").count(), made);
+    assert_eq!(metal.matches("title: title_range(&buf, ptr, len, ").count(), made);
+    let metal = packed(metal);
+    for whole in [
+        "crate::wire_ready::made(allocation_of(buf), || crate::wire_ready::places(at as usize, len, in_pools), gone.cloned())",
+        "in_pools = pages;",
+        "title: title_range(&buf, ptr, len, in_pools, Some(&gone)),",
+    ] {
+        assert!(metal.contains(&packed(whole)), "`{whole}`");
+    }
 }

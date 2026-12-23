@@ -2270,12 +2270,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Watched ([`Self::wrap_pool`]): where in their pools the title's pages are now.
         let ranges = self.memory.pool_ranges(base, end - base);
         let (_, maps) = self.mapping_list();
-        let in_pools = ranges
+        let in_pools: Vec<(usize, usize)> = ranges
             .iter()
             .filter_map(|&(pool, offset, n)| maps.iter().find(|m| m.pool == pool).map(|m| (m.base + offset as usize, n as usize)))
             .collect();
-        let wrap = baremetal_backend::backend::Wrap::Alias(base as *mut u8, (end - base) as usize);
-        let buf = Rc::new(self.backend.wrap_watched(wrap, super::give_back::watch(in_pools)).ok()?.0);
+        let wrap = baremetal_backend::backend::Wrap::Alias(base as *mut u8, (end - base) as usize, &in_pools);
+        let buf = Rc::new(self.backend.wrap_watched(wrap, super::give_back::watch(in_pools.clone())).ok()?.0);
         self.mark_title_live(base, end - base);
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

@@ -427,6 +427,7 @@ impl Metal {
                     order.wait_compute(&e);
                 }
                 e.setComputePipelineState(state);
+                pass.buffers.iter().for_each(|b| b.0.named());
                 // SAFETY: Metal copies the constants. What the function reads at each index was compared
                 // with what is bound there; the buffers and textures outlive the encoding, and the
                 // command buffer keeps them from then on.
@@ -468,6 +469,7 @@ impl Metal {
                     order.wait_render(&e);
                 }
                 e.setRenderPipelineState(state);
+                pass.buffers.iter().for_each(|b| b.0.named());
                 // SAFETY: as above.
                 unsafe {
                     if !words.is_empty() {
