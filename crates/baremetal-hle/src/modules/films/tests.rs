@@ -41,7 +41,10 @@ fn file() -> Vec<u8> {
         r.extend([80, crc32fast::hash(&sound), W, H, FRAMES, 30, 1, W, H, second].map(u).concat());
         r.extend([l(places[0].0), l(places[1].0)].concat());
         r.extend([places[0].1, places[0].2, places[1].1, places[1].2, 0, 1].map(u).concat());
-        assert_eq!(r.len(), 120);
+        let mut crc = 0;
+        Flat(3).look(&mut |raw| crc = raw.crc()).unwrap();
+        r.extend([crc, crc * i].map(u).concat());
+        assert_eq!(r.len(), 128);
         records.extend(r);
     }
     let mut index = vec![0; 64];
@@ -50,7 +53,7 @@ fn file() -> Vec<u8> {
     let at = f.len() as u64;
     f.extend(&index);
     let len = f.len() as u64;
-    let head = [b"BMFILMS1".to_vec(), u(1).to_vec(), u(2).to_vec(), l(at).to_vec(), l(index.len() as u64).to_vec(), u(crc32fast::hash(&index)).to_vec(), u(1).to_vec(), l(len).to_vec()].concat();
+    let head = [b"BMFILMS1".to_vec(), u(2).to_vec(), u(2).to_vec(), l(at).to_vec(), l(index.len() as u64).to_vec(), u(crc32fast::hash(&index)).to_vec(), u(1).to_vec(), l(len).to_vec()].concat();
     f[..head.len()].copy_from_slice(&head);
     f
 }
@@ -215,6 +218,20 @@ fn a_clip_without_a_first_picture_stays_the_librarys() {
     }
 }
 
+#[test]
+fn a_decoder_that_changes_the_samples_is_not_used() {
+    let mut bytes = file();
+    // the checksum of the first clip's third picture, and the index's own
+    let at = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    bytes[at + 64 + 120] ^= 1;
+    let crc = crc32fast::hash(&bytes[at..]);
+    bytes[32..36].copy_from_slice(&crc.to_le_bytes());
+    let mut films = films(&Arc::default());
+    films.pack = Arc::new(pack(&bytes).unwrap());
+    assert_eq!(read(&films, CLIP, 200), plain(CLIP, 200));
+    assert_eq!(read(&films, CLIP + 0x5000, 80), [0xa1; 80]);
+}
+
 /// `BINKFRAMEBUFFERS` with three buffers of 32 by 16.
 #[repr(C, align(16))]
 struct Buffers([u32; 72], [[[u8; 512]; 4]; 3]);
@@ -336,7 +353,7 @@ fn a_file_that_is_damaged_is_refused() {
         pack(&bytes).err().is_some_and(|e| !e.is_empty())
     };
     assert!(refused(&|b| b[0] = 0));
-    assert!(refused(&|b| b[8] = 2));
+    assert!(refused(&|b| b[8] = 1));
     assert!(refused(&|b| b.truncate(good.len() - 1)));
     assert!(refused(&|b| b.truncate(20)));
     assert!(refused(&|b| *b.last_mut().unwrap() ^= 1));

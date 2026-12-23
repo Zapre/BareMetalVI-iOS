@@ -1,0 +1,51 @@
+# Films from the phone's video hardware
+
+`BAREMETAL_FILMS` (off by default) plays the title's films from converted files with the system's AV1 decoder. The
+title's own film library (`Bink2Scarlett.dll`) decodes pictures in lifted code on the processor; with this it does
+everything but the pictures.
+
+## How a clip is played
+
+1. The title opens a clip of an archive. The library reads it through the title's functions, which end in `ReadFile`
+   (`host_posix/files.rs`). The first read of a clip that is in the film file decides who plays it: three pictures are
+   decoded, and the samples of the third must be exactly those FFmpeg gave on the PC. If they are, the clip is ours
+   until the app ends, if not the library's.
+2. Reads of a clip that is ours are answered with its *sound clip*: the clip's own header, tracks, key frame marks and
+   sound packets, and 8 bytes in place of each picture. Bytes between clips come from the archive or its pack.
+3. After `BinkOpenWithOptions` the library's video is switched off (`HBINK+0x44`, what `BinkSetVideoOnOff` writes).
+   Clock, sound, skipping, jumps, loops, volume and all numbers the title reads are the library's own work.
+4. `BinkDoFrame` and `BinkDoFrameAsyncMulti` are followed by a copy of that frame's picture into the buffers the title
+   registered: full range BT.601 as the library writes it, at the clip's own size, the matte included.
+
+If a decoder fails later it is made anew at the key frame before; until it is back the last picture stays up. The
+title waits 250 ms for a picture that is late, 1.2 s after a jump, and 20 ms for each one after that.
+
+The code is in `crates/baremetal-hle/src/modules/films`: `mod.rs` (the library's calls), `pack.rs` (the film file),
+`player.rs` (the thread that decodes ahead), `picture.rs` (range, matrix, size), `video_toolbox.rs` (the decoder; the
+system's libraries are opened by name, the app is not linked with them), `host.rs` (the title's imports).
+
+## The film file
+
+`<BAREMETAL_GPK_DIR>/films/films.bin`, made by `tools/films/pack_films.py`, checked by `tools/films/check_pack.py`.
+Little-endian.
+
+| Part | |
+|---|---|
+| Header, 64 bytes | `BMFILMS1`, version (2), clips, place and length of the index, its CRC-32, archives, length of the file |
+| For each clip | the sound clip; the table and units of its pictures; the same for its matte |
+| Index | 64 bytes for each archive's name below the game's folder, 128 bytes for each clip, by archive and place |
+
+A clip's record: archive, bit 0 of the flags (it has a matte), the bytes `[from, to)` of the archive it stands for, its
+size, the sound clip's place, length and CRC-32, width, height, frames, rate and its divisor, the size of the coded
+pictures, where the sound clip's second frame starts, the places of the two tables, their lengths and CRC-32s, the
+CRC-32 of the clip's first page, its tracks, and the CRC-32s of the third picture's samples and matte. A table is the
+length and bytes of the decoder's configuration (`av1C`), then for each frame the unit's length (highest bit: a key
+frame) and CRC-32.
+
+The library's handle does not say which clip it is of. The place of the second frame does: the packer makes it
+different for any two clips of the same size and length.
+
+## Checks
+
+`tools/film-check` runs this code on Windows with the title's own library and FFmpeg in place of the hardware. See the
+head of its `src/main.rs`. Film files and everything else made from the game stay outside the repository.

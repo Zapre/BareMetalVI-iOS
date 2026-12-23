@@ -5,10 +5,12 @@ use std::io;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"BMFILMS1";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 64;
 const NAME: usize = 64;
-const RECORD: usize = 120;
+const RECORD: usize = 128;
+/// The picture whose samples are known (the last one of a shorter film).
+const CHECKED: u32 = 2;
 /// Sizes past these are nonsense, not films.
 const MOST_CLIPS: u32 = 1 << 16;
 const MOST_FRAMES: u32 = 1 << 20;
@@ -42,6 +44,8 @@ pub struct Clip {
     pub div: u32,
     /// The size of the pictures in the file: this or smaller.
     pub coded: (u32, u32),
+    /// How many times its colours were changed from BT.601 to BT.709.
+    pub matrices: u32,
     /// Sound tracks.
     pub tracks: u32,
     /// Where the sound clip's second frame starts: with size and length this is no other clip's.
@@ -52,6 +56,8 @@ pub struct Clip {
     sound_crc: u32,
     /// CRC-32 of the first page of the clip in the archive.
     pub first_page: u32,
+    /// CRC-32 of the samples of picture [`Clip::checked`], and of its matte.
+    pub samples: [u32; 2],
     colour: Place,
     matte: Option<Place>,
 }
@@ -59,6 +65,11 @@ pub struct Clip {
 impl Clip {
     pub fn has_matte(&self) -> bool {
         self.matte.is_some()
+    }
+
+    /// The frame whose samples are known: a decoder that is any good gives exactly these.
+    pub fn checked(&self) -> u32 {
+        CHECKED.min(self.frames - 1)
     }
 }
 
@@ -253,12 +264,14 @@ fn clip(b: &[u8]) -> Clip {
         rate: w(60),
         div: w(64),
         coded: (w(68), w(72)),
+        matrices: w(4) >> 1 & 3,
         tracks: w(116),
         second: w(76),
         sound_at: u64_at(b, 32),
         sound: w(40),
         sound_crc: w(44),
         first_page: w(112),
+        samples: [w(120), w(124)],
         colour: Place { at: u64_at(b, 80), table: w(96), crc: w(100) },
         matte: (w(4) & 1 != 0).then_some(matte),
     }

@@ -10,6 +10,7 @@ Reads only. The last line is `ok` or `FAILED`.
 """
 import argparse
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -57,19 +58,20 @@ def main():
     f.seek(index_at)
     index = f.read(index_len)
     bad = []
-    if magic != b"BMFILMS1" or version != 1 or zlib.crc32(index) != crc or f.seek(0, 2) != length:
+    if magic != b"BMFILMS1" or version != 2 or zlib.crc32(index) != crc or f.seek(0, 2) != length:
         bad.append("the header or the index")
     names = [index[64 * i:64 * i + 64].rstrip(b"\0").decode() for i in range(archives)]
     files = [open(f"{a.game}/{n}", "rb") for n in names]
-    short = ["story000" if n.startswith("pack/") else "movies" for n in names]
+    short = [n.split("/")[-1].removesuffix(".rpf") for n in names]
     seen = 0
 
     def one(i):
-        r = struct.unpack_from("<II4Q10I2Q6I", index, 64 * archives + 120 * i)
+        r = struct.unpack_from("<II4Q10I2Q8I", index, 64 * archives + 128 * i)
         archive, matte, start, end, size, sound_at, sound_len, sound_crc = r[:8]
         shape, coded, second, places = r[8:13], r[13:15], r[15], r[16:18]
         c = clips[short[archive], start]
-        converted = f"{a.converted}/{c['name']}.mkv"
+        converted = next(p for d in a.converted.split(";") for p in [f"{d}/{c['name']}.mkv"] if os.path.exists(p))
+        matte &= 1
         with open(a.films, "rb") as g, open(f"{a.game}/{names[archive]}", "rb") as o:
             o.seek(start)
             d = o.read(end - start)

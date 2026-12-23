@@ -127,20 +127,27 @@ impl Player {
         Ok(Player { shared, frames, fresh: true, late: false })
     }
 
-    /// Waits for the first picture: whether this film plays at all.
-    pub fn works(&self, longest: Duration) -> Result<(), String> {
+    /// Waits for the first few pictures: whether this film plays at all. `good` is asked about the samples of one of
+    /// them.
+    pub fn works(
+        &self,
+        longest: Duration,
+        checked: u32,
+        good: impl FnOnce(&Shown) -> Result<(), String>,
+    ) -> Result<(), String> {
         let until = Instant::now() + longest;
         let mut state = self.shared.state();
         loop {
-            if !state.ready.is_empty() {
-                return Ok(());
+            if state.ready.len() >= AHEAD {
+                let shown = state.ready.iter().find(|r| r.0 == checked);
+                return good(&shown.ok_or("the pictures are out of order")?.1);
             }
             if let Some(e) = &state.failed {
                 return Err(e.clone());
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("no picture came in time".into());
+                return Err(format!("{} pictures came in time", state.ready.len()));
             }
             state = self.shared.news.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
         }

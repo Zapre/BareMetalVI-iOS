@@ -43,10 +43,24 @@ fn psnr(a: (&[u8], usize, usize), b: (&[u8], usize, usize), seen: (usize, usize)
     10.0 * (255.0 * 255.0 * (seen.0 * seen.1) as f64 / sum as f64).log10()
 }
 
+/// The same of the means of squares of 16 by 16 samples: what is left if the coding's own noise is not counted. As the
+/// root of the mean square, in steps of 8 bits.
+fn drift(a: (&[u8], usize, usize), b: (&[u8], usize, usize), seen: (usize, usize)) -> f64 {
+    let (across, down) = (seen.0 / 16, seen.1 / 16);
+    let mean = |p: &(&[u8], usize, usize), x: usize, y: usize| {
+        (0..16).map(|r| p.0[(16 * y + r) * p.1 + 16 * x..][..16].iter().map(|&v| f64::from(v)).sum::<f64>()).sum::<f64>() / 256.0
+    };
+    let sum: f64 = (0..across * down).map(|i| (mean(&a, i % across, i / across) - mean(&b, i % across, i / across)).powi(2)).sum();
+    (sum / (across * down) as f64).sqrt()
+}
+
 struct Check<'a> {
     bink: &'a Bink,
     films: &'static Films,
 }
+
+/// The largest [`drift`] that passes for coding.
+const MOST_DRIFT: f64 = 3.0;
 
 /// The planes of the buffer that is shown.
 type Shown = [Vec<u8>; 4];
@@ -57,7 +71,7 @@ fn shown(f: &bink::Film<'_>) -> Shown {
 
 impl Check<'_> {
     /// Plays a clip by both ways; what differs, and the pictures' qualities (frame, planes).
-    fn clip(&self, i: usize, thorough: bool) -> (Vec<String>, Vec<(u32, [f64; 4])>) {
+    fn clip(&self, i: usize, thorough: bool) -> (Vec<String>, Vec<(u32, [f64; 4])>, [f64; 4]) {
         let c: Clip = self.films.pack.clips[i].clone();
         let mut bad = Vec::new();
         let mut quality = Vec::new();
@@ -84,6 +98,7 @@ impl Check<'_> {
         let half = (c.width.div_ceil(2) as usize, c.height.div_ceil(2) as usize);
         let whole = (c.width as usize, c.height as usize);
         let mut before: Option<Shown> = None;
+        let mut drifts = [0.0f64; 4];
         let mut compare = |ours: &bink::Film<'_>, theirs: &bink::Film<'_>, place: &str, near: bool| {
             let (a, b) = (ours.state(), theirs.state());
             if a != b {
@@ -105,7 +120,13 @@ impl Check<'_> {
                     bad.push(format!("{place}: plane {p}"));
                 }
                 if !y.0.is_empty() && !x.0.is_empty() {
-                    q[p] = psnr(x, y, if p == 1 || p == 2 { half } else { whole });
+                    let seen = if p == 1 || p == 2 { half } else { whole };
+                    q[p] = psnr(x, y, seen);
+                    let d = drift(x, y, seen);
+                    drifts[p] = drifts[p].max(d);
+                    if d > MOST_DRIFT {
+                        bad.push(format!("{place}: plane {p} is off by {d:.2} on average"));
+                    }
                 }
             }
             // the picture is this frame's and not the one's before: it is nearer to it wherever the two differ by
@@ -163,7 +184,7 @@ impl Check<'_> {
         }
         drop(theirs);
         drop(ours);
-        (bad, quality)
+        (bad, quality, drifts)
     }
 
     /// One clip in real time by the title's own loop (its per-frame routine and its pauses).
@@ -231,15 +252,16 @@ fn main() {
             let (n, of): (usize, usize) = (n.parse().unwrap(), of.parse().unwrap());
             for i in (n..films.pack.clips.len()).step_by(of) {
                 let started = Instant::now();
-                let (bad, quality) = check.clip(i, more.len() > 1);
+                let (bad, quality, drifts) = check.clip(i, more.len() > 1);
                 let c = &films.pack.clips[i];
                 let least = |p: usize| quality.iter().map(|q| q.1[p]).fold(f64::MAX, f64::min);
                 let mean = |p: usize| quality.iter().map(|q| q.1[p]).sum::<f64>() / quality.len() as f64;
                 println!(
-                    "{} {}:{:#x} {}x{} from {}x{} frames {} tracks {} least {:.1} {:.1} {:.1} {:.1} mean {:.1} {:.1} {:.1} {:.1} in {:.1} s {}",
+                    "{} {}:{:#x} {}x{} from {}x{} frames {} tracks {} least {:.1} {:.1} {:.1} {:.1} mean {:.1} {:.1} {:.1} {:.1} drift {:.2} {:.2} {:.2} {:.2} matrices {} in {:.1} s {}",
                     if bad.is_empty() { "ok" } else { "BAD" },
                     c.archive, c.from, c.width, c.height, c.coded.0, c.coded.1, c.frames, c.tracks,
                     least(0), least(1), least(2), least(3), mean(0), mean(1), mean(2), mean(3),
+                    drifts[0], drifts[1], drifts[2], drifts[3], c.matrices,
                     started.elapsed().as_secs_f64(),
                     bad.join("; ")
                 );
@@ -350,7 +372,7 @@ fn speed() {
         };
         let room = (to.0.next_multiple_of(32) as usize, to.1.next_multiple_of(16) as usize);
         let half = (room.0 / 2, room.1 / 2);
-        let mut c = Converter::new(from, to, room, half);
+        let mut c = Converter::new(from, to, room, half, 1);
         let mut planes = [vec![0u8; room.0 * room.1], vec![0; half.0 * half.1], vec![0; half.0 * half.1]];
         let started = Instant::now();
         for _ in 0..100 {

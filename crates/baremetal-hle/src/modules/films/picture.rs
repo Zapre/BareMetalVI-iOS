@@ -1,10 +1,13 @@
 //! From a decoded picture to the planes the title registered.
 //!
-//! The converted films hold 10 bits a sample in the BT.709 matrix and the limited range, at most 720 lines or
+//! The converted films hold 10 bits a sample in the limited range (a matte: in the full one), at most 720 lines or
 //! columns on the short side. The title's shader wants what its own film library gives: 8 bits, the full range, the
 //! matrix of BT.601 (the numbers the library itself names in its handle: 1.402, -0.7141, -0.3441, 1.772), at the
-//! clip's own size, chroma halved both ways and centred, and the red difference in front of the blue one. A change of
-//! matrix takes a little chroma into the luma.
+//! clip's own size, chroma halved both ways and centred, and the red difference in front of the blue one.
+//!
+//! Films made by `tools/films/convert.py` have the library's matrix. Older ones went to that of BT.709 once, or by
+//! mistake twice; the film file says how often, and that is undone here. A change of matrix takes a little chroma into
+//! the luma.
 //!
 //! Everything is done in one go from the decoder's memory into the title's, in whole numbers: first the matrix, at
 //! the size of the decoded picture, then the size, across and down with four source samples each way (Catmull-Rom).
@@ -30,6 +33,27 @@ impl Raw<'_> {
         let (cw, ch) = (self.width.div_ceil(2), self.height.div_ceil(2));
         rows(self.luma.len(), self.luma_stride, self.width, self.height)
             && rows(self.chroma.len(), self.chroma_stride, 2 * cw, ch)
+    }
+
+    /// CRC-32 of the samples, row by row, luma first.
+    pub fn crc(&self) -> u32 {
+        let mut sum = crc32fast::Hasher::new();
+        if !self.whole() {
+            return 0;
+        }
+        let mut line = Vec::new();
+        let (cw, ch) = (self.width.div_ceil(2), self.height.div_ceil(2));
+        for (from, stride, w, h) in [
+            (self.luma, self.luma_stride, self.width, self.height),
+            (self.chroma, self.chroma_stride, 2 * cw, ch),
+        ] {
+            for y in 0..h {
+                line.clear();
+                line.extend(from[y * stride..][..w].iter().flat_map(|s| (s & 0xffc0).to_le_bytes()));
+                sum.update(&line);
+            }
+        }
+        sum.finalize()
     }
 }
 
@@ -277,8 +301,19 @@ impl Scale {
     }
 }
 
-/// The matrix from BT.709 differences to BT.601 ones: (luma's share, blue, red), each of (blue, red).
-fn matrix() -> [[f64; 2]; 3] {
+/// The matrix from BT.709 differences to BT.601 ones, as often as `times` says: (luma's share, blue, red), each of
+/// (blue, red).
+fn matrix(times: u32) -> [[f64; 2]; 3] {
+    let m = once();
+    (0..times).fold([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], |n, _| {
+        // luma's own share stays one: what it gets from the differences adds up
+        let row = |r: [f64; 2]| [0, 1].map(|c| r[0] * n[1][c] + r[1] * n[2][c]);
+        let y = row(m[0]);
+        [[n[0][0] + y[0], n[0][1] + y[1]], row(m[1]), row(m[2])]
+    })
+}
+
+fn once() -> [[f64; 2]; 3] {
     // R = Y + a Cr, G = Y - b Cb - c Cr, B = Y + d Cb (BT.709)
     let (kr, kb) = (0.2126, 0.0722);
     let kg = 1.0 - kr - kb;
@@ -306,8 +341,10 @@ fn fixed(v: f64, bits: u32) -> i32 {
 pub struct Converter {
     from: (usize, usize),
     luma: Scale,
-    /// What luma gets from chroma, at the size of the source's luma.
-    mix: Scale,
+    /// What luma gets from chroma, at the size of the source's luma; `None` if nothing.
+    mix: Option<Scale>,
+    /// The shares of blue and red in luma, blue and red.
+    share: [[i32; 2]; 3],
     chroma: Scale,
     rows: [Vec<i16>; 2],
     /// The three pictures made of the source's chroma, and its luma or matte.
@@ -316,15 +353,22 @@ pub struct Converter {
 
 impl Converter {
     /// `from`: the size of the decoded pictures. `to`: the clip's. `room`, `half`: the title's planes, which are a
-    /// little larger.
-    pub fn new(from: (u32, u32), to: (u32, u32), room: (usize, usize), half: (usize, usize)) -> Converter {
+    /// little larger. `matrices`: how many times the colours were changed from BT.601 to BT.709.
+    pub fn new(
+        from: (u32, u32),
+        to: (u32, u32),
+        room: (usize, usize),
+        half: (usize, usize),
+        matrices: u32,
+    ) -> Converter {
         let size = |s: (u32, u32)| (s.0 as usize, s.1 as usize);
         let up = |s: (usize, usize)| (s.0.div_ceil(2), s.1.div_ceil(2));
         let (from, to) = (size(from), size(to));
         Converter {
             from,
             luma: Scale::new(from, to, room),
-            mix: Scale::new(up(from), from, from),
+            mix: (matrices != 0).then(|| Scale::new(up(from), from, from)),
+            share: matrix(matrices).map(|m| m.map(|v| fixed(v * ONE / CHROMA, SHARE))),
             chroma: Scale::new(up(from), up(to), half),
             rows: [vec![0; room.0.max(half.0).max(from.0)], vec![0; from.0]],
             parts: Default::default(),
@@ -359,11 +403,12 @@ impl Converter {
             return false;
         }
         self.luma.start();
-        self.mix.start();
+        if let Some(mix) = &mut self.mix {
+            mix.start();
+        }
         self.take_luma(raw);
         let (cw, ch) = (self.from.0.div_ceil(2), self.from.1.div_ceil(2));
-        let share = matrix().map(|m| m.map(|v| fixed(v * ONE / CHROMA, SHARE)));
-        for (part, share) in self.parts.iter_mut().zip(share) {
+        for (part, share) in self.parts.iter_mut().zip(self.share) {
             part.resize(cw * ch, 0);
             for (y, row) in part.chunks_exact_mut(cw).enumerate() {
                 let from = &raw.chroma[y * raw.chroma_stride..][..2 * cw];
@@ -380,7 +425,9 @@ impl Converter {
         let start = (1 << (LAST - 1)) - (64 << (SAMPLE - 10)) * gain;
         let w = self.from.0;
         for (row, line) in luma.chunks_exact_mut(w).enumerate() {
-            self.mix.row(row, &|y| &mix[y * cw..][..cw], &mut second[..w]);
+            if let Some(scale) = &mut self.mix {
+                scale.row(row, &|y| &mix[y * cw..][..cw], &mut second[..w]);
+            }
             for (l, &m) in line.iter_mut().zip(second.iter()) {
                 *l = (((i32::from(*l) * gain + start) >> LAST) + i32::from(m)) as i16;
             }
@@ -472,7 +519,7 @@ mod tests {
             let mut out = [vec![7u8; 70 * 32], vec![7; 40 * 16], vec![7; 40 * 16]];
             let [a, b, c] = &mut out;
             let plane = |bytes, width, height, stride| Plane { bytes, width, height, stride };
-            let mut to = Converter::new((36, 20), (54, 30), (64, 32), (32, 16));
+            let mut to = Converter::new((36, 20), (54, 30), (64, 32), (32, 16), 1);
             assert!(to.colour(
                 &raw,
                 &mut plane(a, 64, 32, 70),
@@ -492,10 +539,22 @@ mod tests {
     }
 
     #[test]
+    fn the_matrix_can_be_none_or_come_twice() {
+        assert_eq!(matrix(0), [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        // as measured on films that went through it twice: least squares of the library's planes over theirs
+        let measured = [[0.1862, 0.3769], [0.997, -0.2249], [-0.1514, 0.9808]];
+        for (row, want) in matrix(2).into_iter().zip(measured) {
+            for (v, want) in row.into_iter().zip(want) {
+                assert!((v - want).abs() < 0.011, "{v} for {want}");
+            }
+        }
+    }
+
+    #[test]
     fn a_picture_of_another_size_is_refused() {
         let luma = [0; 64];
         let raw = Raw { width: 8, height: 8, luma: &luma, luma_stride: 8, chroma: &luma, chroma_stride: 8 };
-        let mut to = Converter::new((8, 6), (8, 6), (32, 16), (16, 8));
+        let mut to = Converter::new((8, 6), (8, 6), (32, 16), (16, 8), 0);
         let mut bytes = vec![3; 32 * 16];
         assert!(!to.matte(&raw, &mut Plane { bytes: &mut bytes, width: 32, height: 16, stride: 32 }));
         let raw = Raw { height: 6, ..raw };

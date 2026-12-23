@@ -12,8 +12,8 @@
 //!   ([`Films::do_frame`]), in the form the library would have written ([`picture`]). It comes from a decoder that is
 //!   a few pictures ahead on a thread of its own ([`player`], [`video_toolbox`]).
 //!
-//! A clip is played this way only if its first picture has been decoded before the library reads the first byte of
-//! it. Every other clip is the library's as before, and what is decided for a clip holds until the app ends. A
+//! A clip is played this way only if its first pictures have been decoded before the library reads the first byte of
+//! it, and the samples of one of them are exactly those the PC got. Every other clip is the library's as before, and what is decided for a clip holds until the app ends. A
 //! picture that fails later leaves the last one up while sound and time go on; the title never waits longer than
 //! [`player::Patience`] says.
 //!
@@ -30,7 +30,7 @@ mod host;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub(crate) use host::watch;
 
-use pack::FilmPack;
+use pack::{Clip, FilmPack};
 use picture::{Converter, Plane};
 use player::{Make, Player, Shown};
 use std::collections::HashMap;
@@ -135,6 +135,21 @@ pub struct Films {
     any: AtomicBool,
 }
 
+/// Whether a picture's samples are what every decoder must make of the clip: then nothing between the film file and
+/// here has gone wrong, a change of range or format by the system included.
+fn exact(clip: &Clip, shown: &Shown) -> Result<(), String> {
+    let pictures = [Some(&shown.colour), shown.matte.as_ref()];
+    for ((picture, want), name) in pictures.into_iter().zip(clip.samples).zip(["picture", "matte"]) {
+        let Some(picture) = picture else { continue };
+        let mut got = 0;
+        picture.look(&mut |raw| got = raw.crc())?;
+        if got != want {
+            return Err(format!("the decoder's {name} is not the one it must be ({got:08x} for {want:08x})"));
+        }
+    }
+    Ok(())
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -204,13 +219,16 @@ impl Films {
             .read_sound(clip, 0, &mut sound)
             .map_err(|e| e.to_string())
             .and_then(|()| Player::start(self.pack.clone(), clip.clone(), self.make.clone(), true))
-            .and_then(|p| p.works(self.patience.first).map(|()| p));
+            .and_then(|p| {
+                p.works(self.patience.first, clip.checked(), |shown| exact(clip, shown))?;
+                Ok(p)
+            });
         let ms = started.elapsed().as_millis() as u64;
         let (at, size) = (clip.from, format!("{}x{}", clip.width, clip.height));
         let archive = &self.pack.archives[clip.archive as usize];
         match player {
             Ok(player) => {
-                tracing::info!(%archive, at, size, frames = clip.frames, ms, "films: the video hardware plays this clip");
+                tracing::info!(%archive, at, size, frames = clip.frames, ms, "films: the video hardware plays this clip, its pictures are exact");
                 *lock(&self.spare) = Some((i, player, Instant::now()));
                 self.choice[i].store(OURS, Ordering::Release);
                 true
@@ -507,7 +525,7 @@ impl Films {
         if let Some((_, shown)) = &film.last {
             if film.converter.as_ref().is_none_or(|c| c.0 != room) {
                 let to = (clip.width, clip.height);
-                film.converter = Some((room, Converter::new(clip.coded, to, room, half)));
+                film.converter = Some((room, Converter::new(clip.coded, to, room, half, clip.matrices)));
             }
             let (_, converter) = film.converter.as_mut().expect("just made");
             let mut good = true;

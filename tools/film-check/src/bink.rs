@@ -171,8 +171,8 @@ impl Bink {
     pub fn open(&self, archive: u32, from: u64, size: u64, ours: bool) -> Film<'_> {
         NEXT.set((archive, from, size, ours));
         let options = [0u64; 16];
-        // (the title's flags are 0x4448 or, for a clip with a matte, 0x8204440 and the like)
-        let args = [c"film".as_ptr() as u64, options.as_ptr() as u64, 0x4448];
+        // (0x100000: with the matte, if the clip has one)
+        let args = [c"film".as_ptr() as u64, options.as_ptr() as u64, 0x10_4448];
         // SAFETY: as the title calls it.
         let at = unsafe {
             match films::installed() {
