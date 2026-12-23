@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use baremetal_backend::resources::{HeapKind};
+use baremetal_core::autorelease::drained;
 use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::metal::Metal;
 
@@ -731,7 +732,12 @@ fn start_timer() {
         });
 }
 
+/// In an autorelease pool of its own: neither the timer thread nor a title thread has one.
 fn refresh(t: &mut MetalTitle) {
+    drained(|| refresh_now(t));
+}
+
+fn refresh_now(t: &mut MetalTitle) {
     // The 8 ms completion fallback is already slower than the periodic timer.
     // Keep its retry cadence even when a submit has announced a handoff.
     if !super::timer_wake::coalesce_pump()
@@ -1172,7 +1178,8 @@ fn enqueue(w: &Fifo<Queued<Job>>, job: Job) {
 fn send(job: Job) {
     match submit_worker() {
         Some(w) => enqueue(w, job),
-        None => run_job(job),
+        // On a title thread, which has no autorelease pool.
+        None => drained(|| run_job(job)),
     }
 }
 
