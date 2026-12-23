@@ -848,6 +848,8 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    TEXBUF_KEPT: Int = "32768", Metal, Experimental, Value,
+        "Textures of typed buffer views kept over all buffers; past it one goes for each made, the longest unasked first";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TEXTURE_COMPRESS: Enum = "off", Metal, Experimental, Value,

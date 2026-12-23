@@ -15,8 +15,8 @@ A typed buffer view needs a `MTLTextureTypeTextureBuffer` of its own start and w
 (`Metal::write_typed_buffer`). The title allocates most of its typed views from a ring (in the
 70 % save's street, 78 % of them in one 194 MB buffer, 77 % `R32Float`, median 80 bytes), so they
 start somewhere new every frame and the host made about 2,300 texture objects a frame, about
-2 µs each under Rosetta (the host removed in #196), on the submission thread under the host lock. The cache bound (8,192 a
-buffer) is not the cause: an unbounded cache keyed the same way still makes about 2,100 a frame.
+2 µs each under Rosetta (the host removed in #196), on the submission thread under the host lock. The cache bound (then 8,192 a
+buffer, now `BAREMETAL_TEXBUF_KEPT` over all buffers) is not the cause: an unbounded cache keyed the same way still makes about 2,100 a frame.
 
 With the switch, a read-only view's texture starts at its window of 256 elements (a multiple of
 the texture-buffer alignment) and is a power of two of elements wide, at least a window, and at
