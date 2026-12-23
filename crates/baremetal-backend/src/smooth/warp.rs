@@ -582,7 +582,15 @@ impl Field<'_> {
         }
         // It goes on here as beside here, and the picture before has it where that says, unless
         // something nearer is there, or something that stands while this moves (a film's bars).
-        let flow = self.flow_at(from);
+        // The doubt about one side is about all that are as far off: the next cell may take another
+        // side, and lines would be drawn between them.
+        let mut flow = self.flow_at(from);
+        let as_far = rank(flow.near) + SAME;
+        for &(rank, source, k) in &beside {
+            if k > 0 && rank <= as_far {
+                flow.doubt = flow.doubt.max(self.flow_at(source).doubt);
+            }
+        }
         let p = back(warp, q, flow, q);
         let (was, grown) = older.before.lands(p, flow);
         let mut way = way(p, flow, [false, false]);
@@ -1242,6 +1250,48 @@ mod tests {
             }
         }
         assert!(whole > 100 && mixed > 100, "{whole} {mixed}");
+    }
+
+    /// Each cell of what the title's picture hides takes the nearest side for what goes on there:
+    /// a doubt about one side is about the whole gap, unless a nearer thing is there.
+    #[test]
+    fn a_gap_is_trusted_as_a_whole() {
+        let (before, warp) = (Warp::straight(-1.0), Warp::straight(-0.5));
+        for (near, trust) in [(0.1, 0.0), (0.5, 1.0)] {
+            // All stands, and from the middle on nothing is sure.
+            let says = |i: i32| {
+                let p = centre(SIZE, [i % SIZE[0], i / SIZE[0]]);
+                let sure = flow(&before, p, Some([0.0; 2]), 0.1);
+                match i % SIZE[0] < 32 {
+                    true => sure,
+                    false => Flow {
+                        doubt: 1.0,
+                        near,
+                        ..sure
+                    },
+                }
+            };
+            let flows: Vec<Flow> = (0..SIZE[0] * SIZE[1]).map(says).collect();
+            let field = Field {
+                size: SIZE,
+                flows: &flows,
+            };
+            let mut marks = field.land_all(&warp);
+            for (i, m) in marks.iter_mut().enumerate() {
+                if (30..34).contains(&(i as i32 % SIZE[0])) {
+                    *m = EMPTY;
+                }
+            }
+            let older = Older {
+                before: &before,
+                warp: &Warp::straight(0.5),
+                flows: &flows,
+            };
+            for x in 30..34 {
+                let way = field.settle(&warp, &older, &marks, [x, 18]);
+                assert_eq!(way.trust, trust, "{near} {x}");
+            }
+        }
     }
 
     /// A near thing passes before a far one: at every moment between the two pictures both are

@@ -372,6 +372,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
     float2 q = middle_of(at, size);
     uint mark = mark_at(marks, size, at);
     int2 from = at;
+    float doubt = 0.0;
     if (mark != EMPTY) {
         from = texel_in(mark, at);
     } else {
@@ -379,6 +380,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         uint ranks[4] = {0, 0, 0, 0};
         int2 sources[4] = {at, at, at, at};
         int cells[4] = {0, 0, 0, 0};
+        float doubts[4] = {0.0, 0.0, 0.0, 0.0};
         uint front = 0;
         for (int i = 0; i < 4; i++) {
             for (int k = 1; k <= SEARCH; k++) {
@@ -389,7 +391,9 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                 uint m = marks[beside.y * size.x + beside.x];
                 if (m != EMPTY) {
                     int2 there = texel_in(m, beside);
-                    ranks[i] = near_rank(flow.read(uint2(uint(there.x), uint(there.y))).z);
+                    Flow side = flow_in(flow.read(uint2(uint(there.x), uint(there.y))));
+                    ranks[i] = near_rank(side.near);
+                    doubts[i] = side.doubt;
                     sources[i] = there;
                     cells[i] = k;
                     front = max(front, ranks[i]);
@@ -412,6 +416,11 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
             return;
         }
         from = sources[best];
+        for (int i = 0; i < 4; i++) {
+            if (cells[i] > 0 && ranks[i] <= ranks[best] + SAME) {
+                doubt = max(doubt, doubts[i]);
+            }
+        }
     }
     Flow f = flow_in(flow.read(uint2(uint(from.x), uint(from.y))));
     float2 p = q;
@@ -430,6 +439,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         seen = f.hidden ? 1.0 : 3.0;
     } else {
         p = point_behind(c, q, f, q);
+        f.doubt = max(f.doubt, doubt);
     }
     Landing l = lands_at(before, p, f);
     float2 was = l.at;
