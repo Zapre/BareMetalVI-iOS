@@ -25,7 +25,7 @@ and a queue whose waiting threads give their core away.
           487 cases of the script interpreter f_3de2550): the distance from the lowest case goes through a small table to a
           dense number, and the switch over that is one jump.
   wait    a compare-exchange loop that waits for one fixed value (f_2425d0: a producer waits until the producers before it
-          have published) gives the core away after 64 tries. BAREMETAL_QUEUE_YIELD=0 gives the title's own loop.
+          have published) gives the core away after 64 tries (hp_wait). BAREMETAL_QUEUE_YIELD=0 gives the title's own loop.
 
 A unit is written only if undoing the replacements gives the input back byte for byte.
 """
@@ -72,7 +72,8 @@ RT_INL void hp_sst128(u8 *p, X128 v) { p_st128(p, v); }
 '''
 WAIT = r'''extern char *getenv(const char *);
 extern int sched_yield(void);
-/* One more try of a loop that waits for another thread's store: 64 quick ones, then the core goes to who is ready. */
+/* One more try of a loop that waits for another thread's store: 64 quick ones, then the core goes to who is ready. Not a
+ * sleep: the threads publish in order, and with sleeps each waits for the one before it to wake (check/queue_check.py). */
 static __attribute__((noinline)) void hp_wait(u32 n) {
   static int on = -1;
   int k = __atomic_load_n(&on, __ATOMIC_RELAXED);
@@ -157,13 +158,16 @@ def stack(body, n):
 
 SWITCH = re.compile(r'switch \((\w+ - \(u64\)IMG \+ IMAGE_BASE)\) \{ ((?:case 0x[0-9a-f]+ull: goto L_[0-9a-f]+; )+)default: ')
 CASE = re.compile(r'case (0x[0-9a-f]+)ull: goto (L_[0-9a-f]+);')
-JUMP = re.compile(r'static const u(?:8|16) (hp_t[0-9a-f]+)\[\d+\] = \{ [^}]*\}; u64 hp_o = \((\w+ - \(u64\)IMG \+ IMAGE_BASE)\) - (0x[0-9a-f]+)ull; '
-                  r'switch \(hp_o < \d+ull \? \1\[hp_o\] : 0\) \{ ((?:case \d+: goto L_[0-9a-f]+; )+)default: ')
+JUMP = re.compile(r'static const u(?:8|16) (hp_t\w+)\[\d+\] = \{ [^}]*\}; u64 hp_o\w* = \((\w+ - \(u64\)IMG \+ IMAGE_BASE)\) - (0x[0-9a-f]+)ull; '
+                  r'switch \(hp_o\w* < \d+ull \? \1\[hp_o\w*\] : 0\) \{ ((?:case \d+: goto L_[0-9a-f]+; )+)default: ')
 LEAST = 16               # below that the tree of compares is as short as a table and a jump
 
 
 def jumps(body, n):
+    made = 0
+
     def one(m):
+        nonlocal made
         cases = [(int(a, 16), l) for a, l in CASE.findall(m[2])]
         va = [a for a, _ in cases]
         lo, span = min(va), max(va) - min(va) + 1
@@ -172,10 +176,12 @@ def jumps(body, n):
         n['jump: switches'] += 1
         n['jump: cases'] += len(cases)
         t = ', '.join(f'[{a - lo}] = {k + 1}' for k, a in enumerate(va))
-        name = f'hp_t{lo:x}'
+        o = f'hp_o_{made}' if made else 'hp_o'                      # a function may have several
+        name = f'hp_t{lo:x}' + (f'_{made}' if made else '')
+        made += 1
         kind = 'u8' if len(cases) < 256 else 'u16'
-        return (f'static const {kind} {name}[{span}] = {{ {t} }}; u64 hp_o = ({m[1]}) - {lo:#x}ull; '
-                f'switch (hp_o < {span}ull ? {name}[hp_o] : 0) {{ ' + ''.join(f'case {k + 1}: goto {l}; ' for k, (_, l) in enumerate(cases)) + 'default: ')
+        return (f'static const {kind} {name}[{span}] = {{ {t} }}; u64 {o} = ({m[1]}) - {lo:#x}ull; '
+                f'switch ({o} < {span}ull ? {name}[{o}] : 0) {{ ' + ''.join(f'case {k + 1}: goto {l}; ' for k, (_, l) in enumerate(cases)) + 'default: ')
     return SWITCH.sub(one, body)
 
 
@@ -247,8 +253,49 @@ def work(job):
     return src.name, n, new is not None
 
 
+def walks(programs=4000, each=12):
+    """Random functions, walked at random: no whole-number load, call, locked instruction or return with a plain 128-bit load
+    behind it that has no barrier since, and no plain 128-bit store without one since the last other store or call."""
+    import random
+    rnd, bad = random.Random(5), 0
+    at = '(u8*)(r8 + (u64)(s64)0ll)'
+    line = {'vl': f'x1 = sld128({at}); xh1 = xz();', 'vs': f'sst128({at}, x1);', 'il': f'r1 = sld64({at});', 'is': f'sst64({at}, r1);',
+            'fl': f'x2 = sldx32({at}); xh2 = xz();', 'fs': f'sst32({at}, x1.d[0]);', 'op': 'r1 = r2;', 'call': 'f_20(c); RELOAD_CALL();',
+            'lock': '{ u32 old = __atomic_fetch_add(p, 1, __ATOMIC_SEQ_CST); }', 'both': f'sst128({at}, h_vaddps(x1, sld128({at})));',
+            'ret': 'do { c->r[0]=r0; } while (0); return;'}
+    for _ in range(programs):
+        n = rnd.randrange(3, 14)
+        kind = [rnd.choice(('vl', 'vl', 'vs', 'vs', 'il', 'is', 'fl', 'fs', 'op', 'call', 'lock', 'both', 'ret')) for _ in range(n)] + ['ret']
+        jump = {i: rnd.randrange(n) for i in range(n) if rnd.random() < 0.3}
+        text = '\n'.join(f'L_{i:x}:; ' + (f'if (fl_zf(&F)) goto L_{jump[i]:x}; ' if i in jump else '') + '\n' + line[k] for i, k in enumerate(kind))
+        out = vectors(text, Counter()).split('\n')
+        for _ in range(each):
+            i, owed, served = 0, False, False
+            for _ in range(60):
+                k, l = kind[i], out[2 * i + 1]
+                owed, served = owed and OWE not in out[2 * i], served
+                if i in jump and rnd.random() < 0.5:
+                    i = jump[i]
+                    continue
+                if OWE in l:
+                    owed = False
+                if PUT in l:
+                    served = True
+                if (k in ('il', 'call', 'lock', 'ret') and owed) or (k in ('vs', 'both') and not served) or 'sld128' in l.replace('hp_sld128', ''):
+                    bad += 1
+                    break
+                owed = k in ('vl', 'both') or (owed and k not in ('call', 'lock'))
+                served = served and k not in ('is', 'call', 'lock')
+                if k == 'ret':
+                    break
+                i += 1
+    return bad
+
+
 def self_test():
-    bad = 0
+    bad = walks()
+    if bad:
+        print(f'{bad} random walks without a barrier they need')
     ret = 'r4 += 8; do { c->r[0]=r0; } while (0); return;'
 
     def at(k, b='r8'):
@@ -295,6 +342,10 @@ def self_test():
     if undo(new) != sw or n['jump: cases'] != 17 or '[768] = 17' not in new or 'case 17: goto L_140001300;' not in new:
         bad += 1
         print('jump', new)
+    two = jumps(sw + sw, Counter())
+    if undo(two) != sw + sw or 'u64 hp_o_1 = ' not in two or 'hp_t140001000_1[hp_o_1]' not in two:
+        bad += 1
+        print('two jumps', two)
     print('self-test:', 'ok' if not bad else f'{bad} failures')
     return bad
 
