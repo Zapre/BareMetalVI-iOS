@@ -16,23 +16,26 @@ Everything that touches the phone needs C:/port/pmd3/venv/Scripts/python.exe; `-
 
 Two sides of every archive, `old` and `new`, each a set of files `<archive>.gpk<suffix>` with an exact copy on this PC.
 A side is written as `<archive>.gpk.pending-<id><suffix>` and set aside as `<archive>.gpk<suffix>.prior-<id>`; the ids
-come from the plan, so a later run knows its own files without any note. The reader opens exact names only, and an
-archive without its marker (`.done`) is refused by the app before the game starts: the marker goes first and comes last,
-so a switch that was cut off can never be played half old and half new.
+come from the plan, so a later run knows its own files without any note. The reader opens exact names only.
+While anything is half done a file `archives-are-being-replaced.gpk.done` lies in the folder. In offline mode the app
+does not start the game when it finds a marker without its pack, and names it; so nothing half old and half new, and no
+set with an archive missing, can be played. The archive's own marker also goes first and comes last.
 After a break run the same command again. Nothing outside the archive folder is ever written.
 """
 import argparse, asyncio, hashlib, json, os, re, shutil, sys, time, traceback
 from contextlib import aclosing
 from pathlib import Path
 
-PREFIX = '/Documents/bootpack/'; DATA = '/Documents/baremetal/data'
+PREFIX = '/Documents/bootpack/'; DATA = '/Documents/baremetal/data'; LOG = '/Documents/logs/baremetal.log'
 STORE = Path('D:/port/ios/transfer/phone-files')            # the receipts all phone tools start from
 LIVE = Path('D:/port/ios/tools-phone')                      # the proven USB connection
 FORMAT, PART = 'gpk-swap-plan-v1', 1 << 30                  # a file is compared in parts, so that a wrong byte costs one part
 STEP, READ, PATIENCE = 1 << 20, 4 << 20, 60                 # bytes per write and per read, seconds for one of them
+SHUT, OFFLINE = PREFIX + 'archives-are-being-replaced.gpk.done', '/Documents/offline'      # see above; the second: the app's marker for offline mode, not needed by a build made for it
 SUFFIXES = ('', '.add', '.more', '.extra', '.done')         # the marker last
 ASIDE = re.compile(r'\.prior-[0-9a-f]{32}$')
 GAME = 'baremetal'
+SPEED = 34e6                                                # bytes a second, both ways: the average of the pushes of 23 Dec
 
 
 class Stop(Exception): pass
@@ -117,11 +120,12 @@ def make(a, say):
         rows[x] = dict(new=new, old=old, versions=[dict(name=v, length=n, copy=copy(v, n)) for v, n in sorted(versions.get(x, ()))])
     if skipped: say(f'{len(skipped)} archives have no new form and stay as they are: {", ".join(skipped[:5])}')
     size = lambda side: sum(f['length'] for f in side); free = a.free or state.get('free'); need(free, 'the receipt names no free space: give --free')
-    steps = order({x: (size(r['old']), size(r['new'])) for x, r in rows.items()}, free, a.floor * 1e9)
-    plan = dict(format=FORMAT, name=a.plan.name, made=time.strftime('%Y-%m-%d %H:%M:%S'), state=str(origin), builds=a.build or [state['build']], floor=int(a.floor * 1e9), part=a.part, free=free, archives={s[0]: rows[s[0]] for s in steps})
+    steps = order({x: (size(r['old']), size(r['new'])) for x, r in rows.items()}, free + (sum(state['retained'].values()) if a.versions_go else 0), a.floor * 1e9); unfit = [s[0] for s in steps if s[1] == 'does not fit']
+    plan = dict(format=FORMAT, name=a.plan.name, made=time.strftime('%Y-%m-%d %H:%M:%S'), state=str(origin), builds=a.build or [state['build']], floor=int(a.floor * 1e9), part=a.part, free=free, unfit=unfit, archives={s[0]: rows[s[0]] for s in steps})
     (a.plan / 'plan.json').write_text(json.dumps(plan, indent=1)); table(steps, say); none = [f'{x}.gpk{f["suffix"]}' for x, r in rows.items() for f in r['old'] if not f['copy']]
     say(f'{len(rows)} archives, {gb(sum(size(r["old"]) for r in rows.values()))} now, {gb(sum(size(r["new"]) for r in rows.values()))} new; {len(none)} old files without a copy on this PC' + (': ' + ', '.join(none[:8]) if none else ''))
-    if bad := [s[0] for s in steps if s[1] == 'does not fit']: say(f'NOT ENOUGH ROOM for {len(bad)} archives: {", ".join(bad[:8])}')
+    total = sum(size(r['new']) for r in rows.values()); say(f'writing and reading back: about {2 * total / SPEED / 60:.0f} minutes; reading the old files for `keep`: about {sum(size(r["old"]) for r in rows.values()) / SPEED / 60:.0f}')
+    if unfit: say(f'NOT ENOUGH ROOM for {len(unfit)} archives: {", ".join(unfit[:8])}: `next` will not begin' + ('' if a.versions_go else '; look at it with --versions-go too'))
 
 
 def table(steps, say):
@@ -175,6 +179,14 @@ class Docs:
         need(leaf.casefold() not in {n.casefold() for n in await now(self.raw.listdir(folder))}, f'{b} exists already'); await now(self.raw.rename(a, b))
 
     async def remove(self, k): self.inside(k); need(k in self.may_delete, f'refused: nobody allowed to delete {k}'); await now(self.raw.rm_single(k))
+    async def shut(self):
+        fd = await now(self.raw.fopen(SHUT, 'w'))
+        try: await now(self.raw.fwrite(fd, b'{"why": "swap.py is replacing archives; it removes this file when every archive is whole"}'))
+        finally: await now(self.raw.fclose(fd))
+
+    async def reopen(self):
+        if SHUT.rsplit('/', 1)[1] in await now(self.raw.listdir(PREFIX.rstrip('/'))): await now(self.raw.rm_single(SHUT))
+
     async def cut(self, k, size): self.inside(k); need('.pending-' in k, f'refused: {k} is not an unfinished file of ours'); await now(self.raw.truncate(k, size))
 
     async def append(self, k, path, start, end, count):
@@ -268,13 +280,36 @@ class Swap:
         need(not locked, 'the phone is locked: unlock it, then the same command again'); need(not running, 'the game is open on the phone: close it, then the same command again')
         need(build in self.plan['builds'], f'the app is build {build}, this plan is for {self.plan["builds"]}: its pack reader may be another'); self.build, self.free = build, free; return free
 
-    async def begin(self, docs):
+    async def begin(self, docs, look=False):
         """Finishes what was cut off, then compares every archive file with the last receipt."""
-        await self.gate(); seen = await docs.walk(PREFIX.rstrip('/'), {}); t = self.journal.last('begin'); e = self.journal.last('end')
+        await self.gate(); need(await self.offline(docs), f'build {self.build} has not said in its log that it is an offline build, and {OFFLINE} is not there: it might fetch archives by itself and start a half finished set. If it was never opened since it was installed: open it once, close it, try again'); seen = await docs.walk(PREFIX.rstrip('/'), {}); t = self.journal.last('begin'); e = self.journal.last('end')
         open_ = t if t and (not e or e['n'] != t['n']) else None; touched = {n for m in open_['moves'] for n in m[:2]} | set(open_.get('gone', ())) if open_ else set()
         self.compare(seen, touched)
+        if look:
+            if open_: self.say(f'{open_["archive"]}: a {open_["kind"]} was cut off; the next command that is not `look` finishes it')
+            if SHUT in seen: self.say('the game is shut on the phone until every archive is whole')
+            return seen
         if open_: await self.finish(docs, open_, seen); seen = await docs.walk(PREFIX.rstrip('/'), {}); self.compare(seen)
+        if SHUT in seen: await self.open_again(docs)
         return seen
+
+    async def offline(self, docs):
+        """Does the app look for markers without a pack before it starts the game? Only offline mode does. The log of its last launch says so."""
+        if OFFLINE.rsplit('/', 1)[1] in await now(docs.raw.listdir('/Documents')): return True
+        if 'logs' not in await now(docs.raw.listdir('/Documents')) or LOG.rsplit('/', 1)[1] not in await now(docs.raw.listdir('/Documents/logs')): return False
+        size = (await docs.meta(LOG))[0]; head = b''.join([b async for b in docs.read(LOG, 0, min(size, 65536), Count(lambda *_: 0, '', size))])
+        return any(b'(' + self.build.encode() in part[:200] and b'OFFLINE BUILD' in part for part in head.split(b'=== baremetal-ios')[1:])
+
+    async def open_again(self, docs):
+        """Lets the game start again, if every archive of the plan has one whole side in use."""
+        if lost := [x for x in self.plan['archives'] if not self.now(x)]: return self.say(f'the game stays shut: {", ".join(lost[:4])} is not whole')
+        await docs.reopen()
+
+    async def close_game(self, docs):
+        """From here on the app does not start the game; whoever started it just before is seen by the second look."""
+        await self.gate(); await docs.shut()
+        try: await self.gate()
+        except Stop: await self.open_again(docs); raise
 
     def compare(self, seen, touched=()):
         act, ret = self.state['active'], self.state['retained']
@@ -344,20 +379,17 @@ class Swap:
         for s in sorted(go, key=lambda s: s != '.done'): k = self.name(x, s); moves.append([k, self.aside(x, other, s), *seen[k]])       # the old marker first
         for s in sorted(come, key=lambda s: s == '.done'): k = source(x, side, s); moves.append([k, self.name(x, s), *seen[k]])        # the new marker last
         names = {n.casefold() for n in seen}; left = {m[0].casefold() for m in moves}; need(not [m for m in moves if m[1].casefold() in names - left], f'{x}: a target name is taken')
-        free = await self.gate(); t = self.journal.add('begin', n=len(self.journal.rows), kind='switch', archive=x, side=side, moves=moves, digests={self.name(x, s): f['sha256'] for s, f in come.items()}); self.say(f'{x}: {len(moves)} renames, {gb(free)} free')
-        await self.finish(docs, t, seen, guard=bool(there))
+        await self.close_game(docs); free = self.free; t = self.journal.add('begin', n=len(self.journal.rows), kind='switch', archive=x, side=side, moves=moves, digests={self.name(x, s): f['sha256'] for s, f in come.items()}); self.say(f'{x}: {len(moves)} renames, {gb(free)} free')
+        await self.finish(docs, t, seen)
 
-    async def finish(self, docs, t, seen, guard=False):
+    async def finish(self, docs, t, seen):
         """Does what is left of a transaction, whoever began it, and writes the receipt."""
         x = t['archive']
         if t['kind'] == 'switch':
             is_ = lambda k, m: seen.get(k) == m[2:4]
-            for i, m in enumerate(t['moves']):
+            for m in t['moves']:
                 a, b = is_(m[0], m), is_(m[1], m); need(a != b, f'{x}: {m[0]} and {m[1]}: cannot tell what happened: look by hand')
                 if a: await docs.rename(m[0], m[1]); seen[m[1]] = seen.pop(m[0])
-                if guard and i == 0:                        # the archive cannot be opened any more: did somebody start the game just before?
-                    try: await self.gate()
-                    except Stop: await docs.rename(m[1], m[0]); self.journal.add('end', n=t['n'], undone=True); raise
             for m in t['moves']: got = await docs.meta(m[1]); need(got == m[2:4], f'{m[1]}: {got} instead of {m[2:4]}')
             act, ret, dig = self.state['active'], self.state['retained'], self.state.setdefault('digests', {})
             for m in t['moves']:
@@ -370,7 +402,7 @@ class Swap:
             act, ret, dig = self.state['active'], self.state['retained'], self.state.setdefault('digests', {})
             for k in t['gone']:
                 if k not in seen: act.pop(k, None); ret.pop(k, None); dig.pop(k, None)
-        await self.gate(); out = self.receipt(); self.journal.add('end', n=t['n'], receipt=str(out)); self.say(f'{x}: {t["kind"]} done; free {gb(self.free)}; receipt {out.name}')
+        await self.gate(); out = self.receipt(); await self.open_again(docs); self.journal.add('end', n=t['n'], receipt=str(out)); self.say(f'{x}: {t["kind"]} done; free {gb(self.free)}; receipt {out.name}')
 
     # -- the copies on this PC, and the only deletion
     def group(self, x, what):
@@ -425,7 +457,7 @@ class Swap:
             need(not there or self.free - left < self.plan['floor'], f'not needed: the {gb(left)} to come fit beside the files in use'); need(self.free + gain - left >= self.plan['floor'], f'{gb(left)} would not fit even then: nothing deleted')
             await self.check_pending(docs, x, side, seen); self.say(f'{x}: the game cannot be started from now on until {gb(left)} more are written and switched in')
         elif what == 'aside': need(self.now(x), f'{x}: no side is in use: switch first')
-        await self.gate(); docs.may_delete = {f[0] for f in files}; t = self.journal.add('begin', n=len(self.journal.rows), kind='delete', archive=x, moves=[], gone=[f[0] for f in files])
+        await (self.close_game(docs) if what == 'active' else self.gate()); docs.may_delete = {f[0] for f in files}; t = self.journal.add('begin', n=len(self.journal.rows), kind='delete', archive=x, moves=[], gone=[f[0] for f in files])
         for k in sorted(docs.may_delete, key=lambda k: '.gpk.done' not in k): await docs.remove(k); seen.pop(k); self.say(f'    deleted {k[len(PREFIX):]}')
         docs.may_delete = set(); await self.finish(docs, t, seen)
 
@@ -457,6 +489,7 @@ class Swap:
             self.say(f'  {x:<62} in use: {self.now(x) or "NONE":<5} old {gb(size("old")):>9} new {gb(size("new")):>9}' + (f'; set aside: {", ".join(beside)}' if beside else ''))
 
     async def next(self, docs):
+        need(not self.plan.get('unfit'), f'the whole set does not fit ({", ".join(self.plan.get("unfit", [])[:4])}): nothing is begun; single archives can still be done with `put` and `switch`')
         for x in self.plan['archives']:
             if self.now(x) == 'new': continue
             try: await self.put(docs, x, 'new')
@@ -469,7 +502,7 @@ class Swap:
     async def do(self, a):
         need(a.command in ('next', 'look', 'saves') or a.archive, 'name one archive')
         async with self.phone.documents() as raw:
-            docs = Docs(raw); seen = await self.begin(docs); x = a.archive; self.say(f'the phone holds what {self.origin.name} says; build {self.build}; {gb(self.free)} free')
+            docs = Docs(raw); seen = await self.begin(docs, a.command == 'look'); x = a.archive; self.say(f'the phone holds what {self.origin.name} says; build {self.build}; {gb(self.free)} free')
             if x: self.row(x)
             if a.command == 'look': return
             if a.command == 'saves': return await self.saves(docs)
@@ -510,6 +543,7 @@ def options(argv=None):
     p.add_argument('--what', choices=('old', 'aside', 'versions', 'active')); p.add_argument('--side', choices=('new', 'old'), default='new'); p.add_argument('--yes-delete', metavar='ARCHIVE')
     p.add_argument('--store', type=Path, default=STORE); p.add_argument('--stand-in', type=Path, help='a folder that plays the phone')
     p.add_argument('--new', type=Path, action='append', default=[]); p.add_argument('--copies', type=Path); p.add_argument('--build', action='append'); p.add_argument('--state', type=Path); p.add_argument('--archives', nargs='*')
+    p.add_argument('--versions-go', action='store_true', help='make: reckon with the room of the older versions (they still go only by `delete`)')
     p.add_argument('--floor', type=float, default=4, help='GB that always stay free (4)'); p.add_argument('--free', type=int, help='bytes free, if not the receipt\'s'); p.add_argument('--part', type=int, default=PART)
     return p.parse_args(argv)
 

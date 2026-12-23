@@ -29,7 +29,7 @@ class World(unittest.TestCase):
             if copy: q = self.pc / name; q.parent.mkdir(parents=True, exist_ok=True); q.write_bytes(data); copies[name] = dict(path=str(q), sha=sha(data))
         for x, files in self.old.items():
             for s, data in files.items(): lay(f'{x}.gpk{s}', data, copy=(x, s) != (A, '.add')); active[f'{PREFIX}{x}.gpk{s}'] = [len(data), folder_phone.datetime.datetime.fromtimestamp(t).isoformat()]
-        self.ver = f'{A}.gpk.prior-{"ab" * 16}'; lay(self.ver, self.version); p = self.top / SAVE; p.parent.mkdir(parents=True); p.write_bytes(b'the save'); os.utime(p, (t, t))
+        self.ver = f'{A}.gpk.prior-{"ab" * 16}'; lay(self.ver, self.version); p = self.top / SAVE; p.parent.mkdir(parents=True); p.write_bytes(b'the save'); os.utime(p, (t, t)); (self.top / 'Documents/offline').write_bytes(b'')
         for x, data in self.fresh.items(): p = d / 'new' / (x + '.gpk'); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(data); Path(str(p) + '.done').write_text('{"made": "here"}')
         self.store = d / 'store'; self.store.mkdir(); self.capacity = 19 * MB; (self.top / 'phone.json').write_text(json.dumps(dict(capacity=self.capacity, build='7')))
         (self.store / 'published-1.json').write_text(json.dumps(dict(active=active, retained={PREFIX + self.ver: MB}, digests={}, build='7', free=self.phone().free()))); (d / 'copies.json').write_text(json.dumps(copies))
@@ -49,16 +49,16 @@ class World(unittest.TestCase):
     # -- what must always hold
     def on(self, name): p = self.top / 'Documents/bootpack' / name; return p.read_bytes() if p.is_file() else None
     def in_use(self, x):
-        """'old', 'new', 'shut' (no marker: the app does not start) or a failure: never a mixture that could be played."""
-        if self.on(x + '.gpk.done') is None: return 'shut'
+        """'old', 'new', 'shut' (the app does not start the game) or a failure: never a mixture that could be played."""
+        if self.on(swap.SHUT[len(PREFIX):]) is not None: return 'shut'
         have = {s: b for s in swap.SUFFIXES if (b := self.on(f'{x}.gpk{s}')) is not None}
         if have == self.old[x]: return 'old'
-        self.assertEqual({s: b for s, b in have.items() if s != '.done'}, {'': self.fresh[x]}, f'{x}: a mixture with a marker'); self.assertEqual(json.loads(have['.done'])['pack'], len(self.fresh[x])); return 'new'
+        self.assertTrue({s: b for s, b in have.items() if s != '.done'} == {'': self.fresh[x]}, f'{x}: a mixture that could be played'); self.assertEqual(json.loads(have['.done'])['pack'], len(self.fresh[x])); return 'new'
 
     def receipt_true(self):
         r = json.loads(swap.newest(self.store).read_text()); seen = {}
         for p in (self.top / 'Documents/bootpack').rglob('*'):
-            if p.is_file() and '.pending-' not in p.name: seen[PREFIX + p.relative_to(self.top / 'Documents/bootpack').as_posix()] = p.stat().st_size
+            if p.is_file() and '.pending-' not in p.name and p.name != swap.SHUT.rsplit('/', 1)[1]: seen[PREFIX + p.relative_to(self.top / 'Documents/bootpack').as_posix()] = p.stat().st_size
         self.assertEqual({**{k: v[0] for k, v in r['active'].items()}, **r['retained']}, seen)
         for k, h in r['digests'].items(): self.assertEqual(sha(self.on(k[len(PREFIX):])), h)
 
@@ -73,6 +73,8 @@ class World(unittest.TestCase):
 class Plan(World):
     def test_plan(self):
         p = json.loads((self.plan / 'plan.json').read_text()); self.assertEqual(list(p['archives']), [B, A]); text = ' '.join(self.said); self.assertIn('old first', text); self.assertIn('1 old files without a copy', text); self.assertIn('1 archives have no new form', text)
+    def test_a_set_that_does_not_fit_is_not_begun(self):
+        shutil.rmtree(self.plan); self.run_('make', '--new', str(self.dir / 'new'), '--floor', str(4 * MB / 1e9), '--part', str(PART), '--free', str(4 * MB)); self.assertIn('NOT ENOUGH ROOM', self.said[-1]); ph = self.phone(); self.fails('nothing is begun', 'next', phone=ph); self.assertFalse([x for x in ph.log if x[0] in ('fopen w', 'rename')])
     def test_order(self):
         o = swap.order({'big': (18, 54), 'small': (5, 1), 'grows': (3, 14), 'film': (4, 9)}, 17, 4); self.assertEqual([x[:2] for x in o], [('small', 'beside'), ('big', 'does not fit'), ('film', 'beside'), ('grows', 'old first')])
         o = swap.order({'big': (18, 54), 'small': (5, 1)}, 40, 4); self.assertEqual(o[1], ('big', 'old first', 44, 4, 8, 14))
@@ -90,7 +92,7 @@ class Way(World):
         e = self.fails('older versions', 'next', kind=Room); self.run_('keep', A, '--what', 'versions'); self.run_('delete', A, '--what', 'versions', '--yes-delete', A); self.receipt_true()
         e = self.fails('cannot be started', 'next', kind=Room); self.fails('`keep` first', 'delete', A, '--what', 'active', '--yes-delete', A); self.assertEqual(self.in_use(A), 'old')
         self.run_('keep', A); self.assertTrue(list((self.plan / 'kept').rglob('a.rpf.gpk.add')))            # (the file that had no copy here)
-        self.run_('delete', A, '--what', 'active', '--yes-delete', A); self.assertEqual(self.in_use(A), 'shut'); self.receipt_true(); ph = self.run_('next')
+        self.run_('delete', A, '--what', 'active', '--yes-delete', A); self.assertEqual(self.in_use(A), 'shut'); self.run_('look'); self.assertEqual(self.in_use(A), 'shut'); self.receipt_true(); ph = self.run_('next')
         self.assertEqual((self.in_use(B), self.in_use(A)), ('new', 'new')); self.receipt_true(); self.safe(); self.assertGreaterEqual(min(ph.kept_free), 4 * MB); self.assertIn('every archive of the plan', self.said[-1])
         self.run_('back', B); self.assertEqual(self.in_use(B), 'old'); self.receipt_true()                                 # from this PC's copy
         self.fails('no room', 'back', A, kind=Room); self.run_('delete', B, '--what', 'aside', '--yes-delete', B); self.fails('no room', 'back', A, kind=Room)
@@ -98,7 +100,7 @@ class Way(World):
 
     def test_back_by_renaming(self):
         self.run_('put', B); self.assertEqual(self.in_use(B), 'old'); self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); ph = self.run_('back', B); self.assertEqual(self.in_use(B), 'old'); self.receipt_true()
-        self.assertFalse([x for x in ph.log if x[0] == 'fwrite']); self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); self.receipt_true()
+        self.assertFalse([x for x in ph.log if x[0] == 'fwrite' and x[1] != swap.SHUT]); self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); self.receipt_true()
 
 
 class Refused(World):
@@ -106,6 +108,10 @@ class Refused(World):
         ph = self.phone(); self.fails(text, *args, phone=ph); self.assertFalse([x for x in ph.log if x[0] in ('fopen w', 'fopen a', 'fwrite', 'rename', 'rm', 'truncate')]); self.receipt_true() if text != 'does not hold' else None
     def test_open(self): self.setting(running=True); self.quiet('the game is open', 'put', B)
     def test_locked(self): self.setting(locked=True); self.quiet('locked', 'put', B)
+    def test_not_offline(self):
+        (self.top / 'Documents/offline').unlink(); self.quiet('not said in its log', 'put', B); log = self.top / 'Documents/logs/baremetal.log'; log.parent.mkdir()
+        for text in ('=== baremetal-ios 0.1.0 (7-B-x) started ===\nsync', '=== baremetal-ios 0.1.0 (6-B-x) started ===\nOFFLINE BUILD.'): log.write_text(text); self.quiet('not said in its log', 'put', B)
+        log.write_text('=== baremetal-ios 0.1.0 (7-B-x) started ===\nOFFLINE BUILD.'); self.run_('put', B)
     def test_build(self): self.setting(build='8'); self.quiet('build 8', 'put', B)
     def test_other_size(self): p = self.top / 'Documents/bootpack' / (C + '.gpk'); s = p.stat(); p.write_bytes(b'x'); os.utime(p, (s.st_mtime,) * 2); self.quiet('does not hold', 'put', B)
     def test_other_time(self): os.utime(self.top / 'Documents/bootpack' / (C + '.gpk'), (1.8e9, 1.8e9)); self.quiet('does not hold', 'put', B)
@@ -172,8 +178,8 @@ class Broken(World):
     def flip(self, ph, word): ph.set[word] = True
 
     def test_started_just_before_the_switch(self):
-        """The game is opened between the last look and the first rename: the marker is put back."""
-        self.run_('put', B); f = self.at('rename', B, 1, lambda: self.flip(ph, 'running')); ph = self.phone(f); self.fails('the game is open', 'switch', B, phone=ph); self.assertEqual(self.in_use(B), 'old'); self.receipt_true(); self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); self.receipt_true()
+        """The game is opened between the last look and the file that shuts it: nothing is renamed, the file goes again."""
+        self.run_('put', B); f = self.at('fopen w', 'being-replaced', 1, lambda: self.flip(ph, 'running')); ph = self.phone(f); self.fails('the game is open', 'switch', B, phone=ph); self.assertFalse([x for x in ph.log if x[0] == 'rename']); self.assertEqual(self.in_use(B), 'old'); self.receipt_true(); self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); self.receipt_true()
 
     def test_disk_full(self):
         """Something else fills the phone while a part is under way."""
