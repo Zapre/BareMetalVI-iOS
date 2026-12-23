@@ -72,9 +72,9 @@ fn conclude(table: &Table, found: Result<String, String>) {
             table.lock_every_use(false);
             tracing::info!("view table: no fault found on this device, used without a lock from now on ({did})");
         }
-        Err(fault) => {
+        Err(why) => {
             table.lock_every_use(true);
-            tracing::error!("view table: FAULT on this device, every use keeps its lock: {fault}");
+            tracing::error!("view table: not passed on this device, every use keeps its lock: {why}");
         }
     }
 }
@@ -236,9 +236,10 @@ pub(super) fn stress(table: &'static Table, run: Duration) -> Result<String, Str
     let [made, decoded, stale, sweeps, freed, released] = done();
     let did = format!("made {made}, decoded {decoded}, stale {stale}, freed by {sweeps} sweeps {freed}, released {released}, entries {}", table.len());
     match fault.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        Some(fault) => Err(format!("{fault} ({did})")),
+        Some(fault) => Err(format!("FAULT: {fault} ({did})")),
+        // Not a fault: the device was busy with other things.
         None if !enough() => Err(format!("too little was done to say something ({did})")),
-        None if table.len() >= 1 << 17 => Err(format!("entries are not used again ({did})")),
+        None if table.len() >= 1 << 17 => Err(format!("FAULT: entries are not used again ({did})")),
         None => Ok(did),
     }
 }
@@ -269,7 +270,7 @@ mod tests {
         faulty.lock_every_use(false);
         faulty.forgetful.store(true, Relaxed);
         let found = stress(faulty, Duration::from_secs(20));
-        assert!(found.as_ref().is_err_and(|fault| fault.contains("which the heap names")), "{found:?}");
+        assert!(found.as_ref().is_err_and(|why| why.starts_with("FAULT: a sweep freed entry")), "{found:?}");
         let titles = Table::new();
         for (found, locked) in [(found, true), (Ok("enough".into()), false), (Err("another".into()), true)] {
             conclude(&titles, found);

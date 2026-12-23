@@ -15,8 +15,10 @@ wrong texture or a crash stays with it, it does not come from threads meeting in
 quarter of a second at most and then goes on without the lock; the first time is logged.
 
 `check`: the lock at first. When the title makes its first descriptor, this device runs the table's stress test
-on a table of its own for two seconds, on eight threads. If it finds no fault the lock comes off, else it stays.
-The log has one line for either, `view table: no fault found on this device` or `view table: FAULT on this device`.
+on a table of its own for two seconds, on eight threads (longer, 40 seconds at most, while too little was done to
+say something). If it finds no fault the lock comes off, else it stays. The log has one line for either:
+`view table: no fault found on this device`, or `view table: not passed on this device` with the reason, which
+begins with `FAULT` if there was one.
 
 Another value counts as `lock`, with a warning.
 
