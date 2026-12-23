@@ -19,6 +19,7 @@ const HEAD_BITS: u64 = FREE + 0x8_0000;
 const DEVICE_AT: u64 = FREE + 0x9_0000;
 const FILE_AT: u64 = FREE + 0x9_1000;
 const FILE: u64 = 0x7777;
+const CUTS: u64 = FREE + 0x9_2000;
 /// The title's methods, by their place in its table.
 const OWN: u64 = FREE + 0xA_0000;
 const OURS: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
@@ -31,6 +32,9 @@ struct Title {
     parent: Cell<u32>,
     wanted: Cell<bool>,
     absent: Cell<bool>,
+    /// The object is cut into four streams; the title reads it as it is stored.
+    cut: Cell<bool>,
+    raw: Cell<bool>,
     calls: RefCell<Vec<(u64, u64)>>,
     told: RefCell<Vec<Missing>>,
     locked: Cell<bool>,
@@ -59,7 +63,9 @@ impl Host for Title {
             }
             IN_FILE => return args[1] + 0x10_0000,
             STORED => return 0x500,
-            HAS_RECORD => return 0,
+            HAS_RECORD => return 0xFF00 | u64::from(self.cut.get()),
+            RECORD => return self.base() + CUTS,
+            READ_RAW => return 0xFF00 | u64::from(self.raw.get()),
             COUNTED => {
                 // (the entries of what it needs)
                 let needs = self.needs.borrow();
@@ -75,7 +81,7 @@ impl Host for Title {
         0
     }
     fn held(&self, range: Range) -> Option<bool> {
-        assert_eq!(range, BYTES);
+        assert!(range == BYTES || self.cut.get() && !self.raw.get(), "{range:?}");
         Some(!self.absent.get())
     }
     fn missing(&self, what: &Missing) {
@@ -172,6 +178,8 @@ fn title(hold: bool, proven: bool) -> (Title, Loader) {
         parent: Cell::new(ID),
         wanted: Cell::new(true),
         absent: Cell::new(false),
+        cut: Cell::new(false),
+        raw: Cell::new(false),
         calls: RefCell::default(),
         told: RefCell::default(),
         locked: Cell::new(false),
@@ -185,6 +193,10 @@ fn title(hold: bool, proven: bool) -> (Title, Loader) {
     t.put32(at(KIND) + 0xC, 3);
     t.put32(at(OWN_SIZE_KIND), 0x33);
     t.put64(at(FILE_AT), FILE);
+    t.put64(at(ARCHIVE_DEVICE + STORED_SLOT), at(STORED));
+    // Four streams of 0x13b bytes in 0x140, in the first form.
+    t.put64(at(CUTS), 8 | 4 << 32 | 2 << 56);
+    (1..5).for_each(|i| t.put64(at(CUTS + 8 * i), 5 << 0x3A | 0x14 << 0x20));
     for i in 0..0x40 {
         t.put64(at(TABLE + 8 * i), at(OWN + 8 * i));
     }
@@ -417,4 +429,87 @@ fn a_stream_is_as_long_as_its_descriptor_says() {
     assert_eq!(stream((0x1_0000 - 0x123) << 16, 3), Some((0x123, 0x130)));
     assert_eq!(stream(5 << 0x34 | 0x12 << 0x1C, 4), Some((0x120 - 5, 0x120)));
     assert_eq!(stream(0, 5), None);
+}
+
+/// The title asks for the stored size of object 0, from `from`.
+fn stored_size(t: &Title, l: &Loader, from: u64) -> u64 {
+    let sp = t.base() + STACK;
+    t.put64(sp, t.base() + from);
+    l.on_size(t, sp, [t.base() + DEVICE_AT, 0x3_0001, 0, 0])
+}
+
+#[test]
+fn raw_bytes_that_did_not_all_arrive_are_not_decoded() {
+    const SLOT: u64 = ARCHIVE_DEVICE + STORED_SLOT;
+    const OUR_SIZE: u64 = 0x99;
+    let (t, l) = title(true, true);
+    t.raw.set(true);
+    t.set(0, 4);
+    // SAFETY: the made-up title has the table.
+    assert!(unsafe { l.guard_decoding(OUR_SIZE) });
+    // Until a read fails the title's calls are its own.
+    assert_eq!(r64(t.base() + SLOT), t.base() + STORED);
+    l.read_failed(FILE, BYTES.offset + 0x500, 0x100); // another's
+    assert_eq!(r64(t.base() + SLOT), OUR_SIZE);
+    assert_eq!((stored_size(&t, &l, DECODE), stored_size(&t, &l, DECODE_HEADED)), (0x500, 0x500));
+    l.read_failed(FILE, BYTES.offset + 0x400, 0x100);
+    // Only the decoder's job is queued with nothing in it (the title takes the header off in one case).
+    assert_eq!((stored_size(&t, &l, DECODE), stored_size(&t, &l, DECODE_HEADED), stored_size(&t, &l, 0x2B_80A6)), (0, 0x10, 0x500));
+    assert_eq!((t.ends(&l, 0), t.state(0), l.counts().late), ((0, 0, 0), HELD, 1));
+    assert_eq!(t.told.borrow()[0].why, Why::Bytes(vec![BYTES]));
+    assert!(lock(&l.state).undecoded.is_empty());
+}
+
+#[test]
+fn what_was_not_decoded_is_not_made_even_if_its_streams_say_nothing() {
+    let (t, l) = title(true, true);
+    t.set(0, 4);
+    // (a kind whose ranges are not worked out)
+    t.put32(t.base() + OWN_SIZE_KIND, 3);
+    l.read_failed(FILE, BYTES.offset, 0x100);
+    assert_eq!(stored_size(&t, &l, DECODE), 0);
+    assert_eq!((t.ends(&l, 0), t.state(0)), ((0, 0, 0), HELD));
+}
+
+#[test]
+fn the_size_is_left_alone_when_only_listing_or_in_another_table() {
+    let (t, l) = title(false, true);
+    // SAFETY: the made-up title has the table.
+    assert!(unsafe { l.guard_decoding(0x99) });
+    l.read_failed(FILE, BYTES.offset, 0x100);
+    assert_eq!(r64(t.base() + ARCHIVE_DEVICE + STORED_SLOT), t.base() + STORED);
+    let (t, l) = title(true, true);
+    t.put64(t.base() + ARCHIVE_DEVICE + STORED_SLOT, 0x1234);
+    // SAFETY: as above.
+    assert!(!unsafe { l.guard_decoding(0x99) });
+    l.read_failed(FILE, BYTES.offset, 0x100);
+    assert_eq!(r64(t.base() + ARCHIVE_DEVICE + STORED_SLOT), 0x1234);
+}
+
+#[test]
+fn a_cut_object_that_is_read_raw_is_expected_as_it_is_stored() {
+    let (t, l) = title(true, false);
+    t.cut.set(true);
+    t.set(0, READY);
+    // Read in streams, it is expected in streams.
+    assert_eq!(t.asks_new(&l, 0), 0);
+    let first = |l: &Loader| lock(&l.expected).first.clone();
+    assert_eq!(first(&l), (0..4).map(|i| (Range { file: FILE, offset: BYTES.offset + 0x140 * i, len: 0x13B }, true, 1)).collect::<Vec<_>>());
+    // Read raw, it is one piece, and its reads prove that and undo nothing.
+    let (t, l) = title(true, false);
+    (t.cut.set(true), t.raw.set(true));
+    t.set(0, READY);
+    assert_eq!(t.asks_new(&l, 0), 0);
+    assert_eq!(first(&l), [(BYTES, false, 0)]);
+    (0..5).for_each(|i| l.read(FILE, BYTES.offset + 0x100 * i, 0x100));
+    assert_eq!((l.proof[0].load(Ordering::Relaxed), l.counts().odd), (1, 0));
+}
+
+#[test]
+fn an_unexpected_read_counts_once_for_each_object() {
+    let l = Loader::new(0, true);
+    let at = |i: u64| Range { file: 1, offset: i << 20, len: 0x1000 };
+    l.expect(&[at(0), at(1)], 1);
+    (0..6).for_each(|_| l.read(1, 0, 0x800));
+    assert_eq!(l.counts().odd, 1);
 }

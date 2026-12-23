@@ -37,6 +37,13 @@ const READ_POINTER: u64 = 0x259_3EAA;
 const READ_REMADE: u64 = 0x259_4162;
 const REMOVE_DROP: u64 = 0xE_9907;
 
+/// Where an archive device's method for the stored size of an object ([`STORED`], +0x2e0 of its table) returns to
+/// when the size is the one an item's decoding is queued with; the first takes the header off it.
+const STORED_SLOT: u64 = 0x2E0;
+const DECODE_HEADED: u64 = 0x2A8_CBBE;
+const DECODE: u64 = 0x2A8_CBD2;
+const HEADER: u64 = 0x10;
+
 /// The walk's step of one entry is called from two places; its frame is this far below its return address.
 const STEP_FRAME: u64 = 0xB18;
 const STEP_OLD: u64 = 0x258_B22C;
@@ -55,6 +62,8 @@ const EXTENT: u64 = 0x4F6_0A40;
 const HAS_RECORD: u64 = 0x28C_E0A0;
 const RECORD: u64 = 0x28C_E0B0;
 const IN_FILE: u64 = 0x55B_2780;
+/// Whether an object is read as it is stored, in pieces, and decoded by the title's own worker afterwards.
+const READ_RAW: u64 = 0x2A8_A870;
 
 /// The title's words.
 const MANAGER: u64 = 0x764_B240;
@@ -74,7 +83,7 @@ const STREAMS: u64 = 0xE0C1_2D7A_5D48_84C5;
 pub const IMAGE_LEAST: usize = KINDS as usize + 8;
 
 /// Code that must be there: another build of the title is left alone.
-const CODE: [(u64, &[u8]); 24] = [
+const CODE: [(u64, &[u8]); 28] = [
     (WALK_LOADED - 3, &[0xff, 0x50, 0x68, 0x48, 0x85, 0xc0]),
     (WALK_FINISH - 3, &[0xff, 0x50, 0x28, 0x84, 0xc0]),
     (READ_DEPENDS - 6, &[0xff, 0x90, 0xa0, 0, 0, 0]),
@@ -97,6 +106,11 @@ const CODE: [(u64, &[u8]); 24] = [
     (HAS_RECORD, &[0x48, 0x83, 0xc1, 0x28]),
     (RECORD, &[0x48, 0x83, 0xc1, 0x28]),
     (IN_FILE, &[0x48, 0x8b, 0x49, 0x08]),
+    (READ_RAW, &[0x41, 0x56, 0x56, 0x57]),
+    (DECODE_HEADED - 6, &[0xff, 0x90, 0xe0, 0x02, 0, 0, 0x48, 0x83, 0xc0, 0xf0]),
+    (DECODE - 6, &[0xff, 0x90, 0xe0, 0x02, 0, 0, 0x48, 0x8b, 0x4c, 0x24, 0x20, 0x48, 0x89, 0x41, 0x28]),
+    // The worker takes its next job when there is nothing (left) to decode, and stops when the decoder fails.
+    (0x19B_4FD1, &[0x48, 0x85, 0xc0, 0x74, 0x59]),
     (0x4EF_C8E0, &[0x81, 0xe1, 0xff, 0xff]),
     (0x258_BE00, &[0x41, 0x57, 0x41, 0x56]),
 ];
@@ -183,6 +197,8 @@ struct State {
     noted: BTreeSet<u32>,
     /// Sources of reads that failed.
     failed: Vec<Range>,
+    /// Objects whose raw bytes did not all arrive and were not decoded, by their handle.
+    undecoded: BTreeMap<u32, Range>,
     /// The next id a sweep looks at.
     next: u32,
 }
@@ -219,6 +235,8 @@ pub struct Loader {
     hold: bool,
     kinds: Box<[Kind]>,
     watched: AtomicU32,
+    /// The host's function in the place of the archive device's for a stored size, or 0.
+    size: AtomicU64,
     /// Objects whose bytes were found here: the id and the handle, by the id's low bits.
     here: Box<[AtomicU64]>,
     state: Mutex<State>,
@@ -291,6 +309,7 @@ impl Loader {
             hold,
             kinds: (0..KIND_SLOTS).map(|_| Kind::default()).collect(),
             watched: AtomicU32::new(0),
+            size: AtomicU64::new(0),
             here: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
             state: Mutex::default(),
             any: AtomicBool::new(false),
@@ -344,6 +363,20 @@ impl Loader {
             self.watched.fetch_add(1, Ordering::Relaxed);
         }
         Some(self.watched.load(Ordering::Relaxed))
+    }
+
+    /// Has `ours` asked for the stored size of objects from the first failed read on: only then can there be raw
+    /// bytes that must not be decoded, and until then the title's calls stay its own. False if the table of the
+    /// archive's device is not as expected.
+    ///
+    /// # Safety
+    /// As for [`Loader::watch`]; `ours` answers with [`Loader::on_size`].
+    pub unsafe fn guard_decoding(&self, ours: u64) -> bool {
+        let known = r64(self.base + ARCHIVE_DEVICE + STORED_SLOT) == self.base + STORED;
+        if known && self.hold {
+            self.size.store(ours, Ordering::Release);
+        }
+        known
     }
 
     fn slots(&self, table: u64) -> impl Iterator<Item = &Kind> {
@@ -403,6 +436,26 @@ impl Loader {
             }
             _ => h.call(own, &a),
         }
+    }
+
+    /// The title asks the archive's device `a[0]` for the stored size of the object with handle `a[1]`.
+    ///
+    /// An object that is read raw is decoded by a worker (+0x19b4ec0) before the title asks what it needs, and the
+    /// worker stops the title when the decoder fails. The size its job is queued with (+0x2a8ca50) is asked for once
+    /// the reads are over: if one failed, it is nothing. The worker has a way for that: it decodes nothing and
+    /// finishes the job as any other, and the object is not made ([`Loader::spoiled`]).
+    pub fn on_size<H: Host>(&self, h: &H, sp: u64, a: [u64; 4]) -> u64 {
+        let size = h.call(self.base + STORED, &a);
+        let nothing = match r64(sp).wrapping_sub(self.base) {
+            DECODE_HEADED => HEADER,
+            DECODE => 0,
+            _ => return size,
+        };
+        let handle = a[1] as u32;
+        let Some((file, offset, _)) = self.stored(h, a[0], handle, 0) else { return size };
+        let Some(whole) = u32::try_from(size).ok().map(|len| Range { file, offset, len }).filter(|&r| self.has_failed(r)) else { return size };
+        lock(&self.state).undecoded.insert(handle, whole);
+        nothing
     }
 
     fn is(&self, id: u32, stay: Stay) -> bool {
@@ -543,21 +596,12 @@ impl Loader {
             return None;
         }
         let headed = r32(r64(at(HEADED)) + u64::from(id >> 5) * 4) >> (id & 31) & 1 != 0;
-        let skip = if headed { 0x10 } else { 0 };
-        let mut within = 0u64;
-        let file = h.call(at(EXTENT), &[device, u64::from(handle), &raw mut within as u64]);
-        // A file object of the title's storage layer: the host's file, its size, and a table when it is itself
-        // packed in blocks (then offsets in it are not the file's).
-        if file == 0 || file == u64::MAX || r64(file + 0x20) != 0 {
-            return None;
-        }
-        // SAFETY: `within` was written by the title's function through its address.
-        let within = unsafe { (&raw const within).read_volatile() };
-        let start = h.call(at(IN_FILE), &[device, skip]).wrapping_add(within);
-        let size = h.call(at(STORED), &[device, u64::from(handle)]).checked_sub(skip).filter(|&n| n != 0)?;
-        let file = r64(file);
+        let skip = if headed { HEADER } else { 0 };
+        let (file, start, size) = self.stored(h, device, handle, skip)?;
         let args = [device, STREAMS, u64::from(handle)];
-        if h.call(at(HAS_RECORD), &args) & 0xFF == 0 {
+        // An object the title decodes itself is read as it is stored, also if it is cut. (The title does not ask
+        // this for archives and the kind with sizes of its own, which are left out above.)
+        if h.call(at(HAS_RECORD), &args) & 0xFF == 0 || h.call(at(READ_RAW), &[u64::from(handle)]) & 0xFF != 0 {
             return Some((vec![Range { file, offset: start, len: u32::try_from(size).ok()? }], 0));
         }
         let record = h.call(at(RECORD), &args);
@@ -575,6 +619,23 @@ impl Loader {
         }
         // Streams that do not fill the object are not understood.
         (!out.is_empty() && offset <= start + size.next_multiple_of(16)).then(|| (out, usize::from(form) - 1))
+    }
+
+    /// Where an object is stored, without the first `skip` bytes: the host's file, the offset and the size.
+    fn stored<H: Host>(&self, h: &H, device: u64, handle: u32, skip: u64) -> Option<(u64, u64, u64)> {
+        let at = |f: u64| self.base + f;
+        let mut within = 0u64;
+        let file = h.call(at(EXTENT), &[device, u64::from(handle), &raw mut within as u64]);
+        // A file object of the title's storage layer: the host's file, its size, and a table when it is itself
+        // packed in blocks (then offsets in it are not the file's).
+        if file == 0 || file == u64::MAX || r64(file + 0x20) != 0 {
+            return None;
+        }
+        // SAFETY: `within` was written by the title's function through its address.
+        let within = unsafe { (&raw const within).read_volatile() };
+        let start = h.call(at(IN_FILE), &[device, skip]).wrapping_add(within);
+        let size = h.call(at(STORED), &[device, u64::from(handle)]).checked_sub(skip).filter(|&n| n != 0)?;
+        Some((r64(file), start, size))
     }
 
     /// Whether reads have been where they were worked out to be often enough. (Others read parts of the same
@@ -612,9 +673,13 @@ impl Loader {
         let Some(i) = e.first.iter().position(|(r, ..)| r.file == file && r.offset <= offset && offset < r.offset + u64::from(r.len)) else { return };
         let (r, whole, layout) = e.first[i];
         // A stream is read whole; an object that is not cut is read from its start, in the parts it is made of.
-        if r.offset == offset && if whole { r.len == len } else { len <= r.len.next_multiple_of(16) } {
+        let as_expected = r.offset == offset && if whole { r.len == len } else { len <= r.len.next_multiple_of(16) };
+        if as_expected || whole {
+            // (either way it is answered: one object counts once, however often it is read)
             e.first.swap_remove(i);
             self.waiting.store(!e.first.is_empty(), Ordering::Release);
+        }
+        if as_expected {
             self.proof[layout].fetch_add(1, Ordering::Relaxed);
         } else if whole {
             self.wrong[layout].fetch_add(1, Ordering::Relaxed);
@@ -627,6 +692,12 @@ impl Loader {
         let mut s = lock(&self.state);
         if !s.failed.contains(&r) {
             s.failed.push(r);
+        }
+        let size = self.size.load(Ordering::Acquire);
+        if size != 0 {
+            // SAFETY: a slot of a method table of the title, aligned, in the image that `guard_decoding` was told
+            // is writable. The title sees that this read is over only after it.
+            unsafe { AtomicU64::from_ptr((self.base + ARCHIVE_DEVICE + STORED_SLOT) as *mut u64) }.store(size, Ordering::Release);
         }
         self.failed.store(true, Ordering::Release);
     }
@@ -646,6 +717,8 @@ impl Loader {
         if self.is(id, Stay::Late) {
             return true;
         }
+        let handle = self.handle(id);
+        let undecoded = handle.and_then(|n| lock(&self.state).undecoded.remove(&n));
         let count = r32(needs + 4).min(0x80);
         // (The title's first step passes once its parent has been made, or was given up at the same place.)
         let parent = self.parent(h, id);
@@ -654,11 +727,11 @@ impl Loader {
             (0..u64::from(count)).map(|i| r32(needs + 8 + 4 * i) & ID).chain([parent]).find(|n| s.objects.contains_key(n))
         };
         let number = number(kind);
-        let why = need.map(Why::Needs).or_else(|| {
+        let why = need.map(Why::Needs).or_else(|| undecoded.map(|r| Why::Bytes(vec![r]))).or_else(|| {
             if !self.failed.load(Ordering::Acquire) {
                 return None;
             }
-            let (ranges, _) = self.ranges(h, id, kind, number, self.handle(id)?)?;
+            let (ranges, _) = self.ranges(h, id, kind, number, handle?)?;
             let failed: Vec<Range> = ranges.into_iter().filter(|&r| self.has_failed(r)).collect();
             (!failed.is_empty()).then_some(Why::Bytes(failed))
         });
