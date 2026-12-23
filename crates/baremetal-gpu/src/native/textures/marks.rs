@@ -149,6 +149,8 @@ struct Index {
     /// (start, key) and size, by the bits a size needs: a texture of class `n` that reaches into a
     /// range starts less than `1 << n` before it.
     classes: Vec<BTreeMap<(usize, usize), usize>>,
+    /// How many there are.
+    len: usize,
     /// Removed since [`TEXTURED`] was last made from what is here.
     gone: usize,
 }
@@ -166,7 +168,7 @@ impl Index {
         if self.classes.len() <= class {
             self.classes.resize_with(class + 1, BTreeMap::new);
         }
-        self.classes[class].insert((at, key), size);
+        self.len += usize::from(self.classes[class].insert((at, key), size).is_none());
         for b in blocks(at, size) {
             TEXTURED[b % BLOCKS / 64].fetch_or(1 << (b % 64), Relaxed);
         }
@@ -176,6 +178,7 @@ impl Index {
         if self.classes.get_mut(Self::class(size)).and_then(|c| c.remove(&(at, key))).is_none() {
             return;
         }
+        self.len -= 1;
         self.gone += 1;
         if self.gone >= 4096 {
             self.gone = 0;
@@ -202,6 +205,28 @@ impl Index {
         for (bits, class) in self.classes.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
             let from = lo.saturating_sub(1usize.checked_shl(bits as u32).unwrap_or(usize::MAX));
             found.extend(class.range((from, 0)..(hi, 0)).filter(|&(&(at, _), &size)| at + size > lo).map(|(&(_, key), _)| key));
+        }
+    }
+
+    /// The textures with a byte in one of `ranges` (sorted and apart), each with the span from the
+    /// start of the first of these to the end of the last. A look at every range, or at every
+    /// texture where there are more ranges than that is worth.
+    fn over_all(&self, ranges: &[(usize, usize)], found: &mut Vec<(usize, usize, usize)>) {
+        let classes = self.classes.iter().filter(|c| !c.is_empty()).count();
+        if ranges.len() >= 64 && ranges.len() * classes >= self.len {
+            for (&(at, key), &size) in self.classes.iter().flatten() {
+                let first = ranges.partition_point(|r| r.1 <= at);
+                let after = first + ranges[first..].partition_point(|r| r.0 < at + size);
+                if first < after {
+                    found.push((key, ranges[first].0, ranges[after - 1].1));
+                }
+            }
+            return;
+        }
+        let mut keys = Vec::new();
+        for &(lo, hi) in ranges {
+            self.over(lo, hi, &mut keys);
+            found.extend(keys.drain(..).map(|key| (key, lo, hi)));
         }
     }
 
@@ -243,6 +268,14 @@ pub(super) const PAUSE: u64 = 2 * STAMPED_WITHIN;
 /// last, is written in place.
 const OFTEN: u8 = 3;
 const OFTEN_WITHIN: u64 = 256;
+/// Such a texture of more than [`SMALL`] bytes is read again once in this many syncs: one that is
+/// read in by many storage reads was read whole after each of them.
+const LARGE_EVERY: u64 = 8;
+/// Host bytes of new textures of more than [`SMALL`] made in so many syncs. The old ones they take
+/// the place of live on until the GPU is done with them, and the budget does not count those: past
+/// this the new contents go into the old ones, as without the switch.
+const BESIDE_MOST: usize = 64 << 20;
+const BESIDE_WITHIN: u64 = 32;
 /// Memory that turned all zeros under a picture is believed after this many syncs.
 const ZEROS_HOLD: u64 = 24;
 
@@ -262,8 +295,16 @@ pub(in crate::native) struct Marks {
     windows: FastMap<usize, bool>,
     /// The last sync a texture changed at, and how often in a row it did.
     changed: FastMap<usize, (u64, u8)>,
+    /// The last sync a texture of more than [`SMALL`] bytes was read again at.
+    read: FastMap<usize, u64>,
+    /// The span of [`BESIDE_WITHIN`] syncs new large textures were last made in, and their bytes.
+    beside: (u64, usize),
+    pub(super) beside_most: usize,
     /// Since when a texture's memory is all zeros while its copy is not.
     zeros: FastMap<usize, u64>,
+    /// Getting new contents that the scanner or a probe found: the title writes them with its own
+    /// stores, and may go on.
+    found: FastSet<usize>,
     /// To be read into the copy they have.
     plain: FastSet<usize>,
     /// Trimmed textures whose finer levels were written or mapped since the last sync.
@@ -290,7 +331,11 @@ impl Marks {
             later: Default::default(),
             windows: FastMap::default(),
             changed: FastMap::default(),
+            read: FastMap::default(),
+            beside: (0, 0),
+            beside_most: BESIDE_MOST,
             zeros: FastMap::default(),
+            found: FastSet::default(),
             plain: FastSet::default(),
             finer: Vec::new(),
             scratch: Vec::new(),
@@ -313,8 +358,15 @@ impl Marks {
         self.suspects.remove(&key);
         self.windows.remove(&key);
         self.changed.remove(&key);
+        self.read.remove(&key);
         self.zeros.remove(&key);
         self.plain.remove(&key);
+        self.found.remove(&key);
+    }
+
+    /// Whether the change texture `key` was made again for was found by the scanner or a probe.
+    pub(super) fn take_found(&mut self, key: usize) -> bool {
+        self.found.remove(&key)
     }
 
     fn suspect(&mut self, key: usize, why: Suspect) {
@@ -324,6 +376,14 @@ impl Marks {
             why
         });
         *known = why.max(*known);
+    }
+
+    /// A read into the copy of texture `key` was refused, for want of levels it has: when it is
+    /// named, the levels that are there may make a new one.
+    pub(super) fn refused(&mut self, key: usize) {
+        if self.on {
+            self.suspect(key, Suspect::Written);
+        }
     }
 
     /// The next few suspects of the round, the newest first; the next round begins with all there
@@ -377,6 +437,28 @@ impl Marks {
     /// Whether texture `key` changes all the time, as of sync `serial`.
     fn often(&self, key: usize, serial: u64) -> bool {
         self.changed.get(&key).is_some_and(|c| c.1 >= OFTEN && serial.saturating_sub(c.0) <= OFTEN_WITHIN)
+    }
+
+    /// Whether a new texture of `bytes` may be made beside the old one at sync `serial`; counted if
+    /// so.
+    fn beside(&mut self, bytes: usize, serial: u64) -> bool {
+        if bytes <= SMALL {
+            return true;
+        }
+        let span = serial / BESIDE_WITHIN;
+        if self.beside.0 != span {
+            self.beside = (span, 0);
+        }
+        let fits = self.beside.1 == 0 || self.beside.1 + bytes <= self.beside_most;
+        if fits {
+            self.beside.1 += bytes;
+        }
+        fits
+    }
+
+    /// Whether texture `key`, more than [`SMALL`] bytes, was read again too lately to be now.
+    fn hold(&self, key: usize, serial: u64) -> bool {
+        self.often(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + LARGE_EVERY)
     }
 
     /// The new contents of texture `key` are shown, at sync `serial`.
@@ -436,12 +518,15 @@ fn follows<B: ResourceBackend>(t: &Tracked<B>) -> bool {
     t.last.is_some() && !t.kept_from_memory() && !t.info.render_target()
 }
 
-/// Whether the bytes `t` is read from are those it was read from; `None` when some of them are not
-/// mapped.
+/// Whether the bytes `t` is read from are those it was read from; `None` when some are not mapped
+/// that were then.
 fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<bool> {
     let (at, size) = (t.info.memory as usize, t.sync_size());
-    if pools.any_mapped(at as u64, t.info.size as u64) && pools.mapped_len(at, size) < size {
-        return None;
+    if pools.any_mapped(at as u64, t.info.size as u64) {
+        let mapped = pools.mapped_len(at, size);
+        if mapped < size && !(t.partial && mapped >= t.filled.held()) {
+            return None;
+        }
     }
     let whole = size <= LOOK_WHOLE;
     let now: Hash = probe_hash(Some(pools), at, size, Some(&t.info.layout), whole, t.partial, scratch);
@@ -504,19 +589,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.marks.suspect(key, Suspect::Mapped);
             }
         }
-        for (lo, hi) in written {
-            self.touched(lo, hi, Suspect::Written);
-        }
-        for (lo, hi) in remapped.unwrap_or_default() {
-            self.touched(lo, hi, Suspect::Mapped);
-        }
+        self.touched(&written, Suspect::Written);
+        self.touched(&remapped.unwrap_or_default(), Suspect::Mapped);
     }
 
-    /// Something happened to title bytes `[lo, hi)`.
-    fn touched(&mut self, lo: usize, hi: usize, why: Suspect) {
+    /// Whether a heap entry shows the copy of texture `key`, under its own key or another.
+    fn copy_shown(&self, key: usize) -> bool {
+        let host = &self.host;
+        host.texture_in_use(key)
+            || self.shared.get(&key).is_some_and(|views| views.iter().any(|v| host.texture_in_use(v.1)))
+            || self.copies_of.iter().any(|(&k, (owner, _))| *owner == key && host.texture_in_use(k))
+    }
+
+    /// Something happened to these title bytes (sorted, apart).
+    fn touched(&mut self, ranges: &[(usize, usize)], why: Suspect) {
         let mut over = Vec::new();
-        self.marks.index.over(lo, hi, &mut over);
-        for key in over {
+        self.marks.index.over_all(ranges, &mut over);
+        for (key, lo, hi) in over {
             let Some(t) = self.textures.get(&key).filter(|t| follows(t)) else { continue };
             let (at, kept, floor) = (t.info.memory as usize, t.sync_size(), t.info.dropped_levels());
             // The finer levels a copy lacks lie past those it keeps: they may be there now.
@@ -529,7 +618,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             done(3, usize::from(!self.marks.suspects.contains_key(&key)));
             self.marks.suspect(key, why);
-            if self.named_now(key) || why == Suspect::Written && kept <= SMALL {
+            // One nobody shows waits until it is named: its block may be anything by now, such as
+            // a buffer the title writes for every submission.
+            if self.named_now(key) || why == Suspect::Written && kept <= SMALL && self.copy_shown(key) {
                 self.marks.looks.push(key);
             }
         }
@@ -545,15 +636,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         done(8, dirty.len());
         let found: Vec<usize> = dirty.drain().collect();
         for key in found {
+            // Read now, whatever the marks say.
+            self.marks.suspects.remove(&key);
             if !self.read_anew(key) {
                 dirty.insert(key);
+            } else if self.incoming.is_wished(key) {
+                self.marks.found.insert(key);
             }
         }
         let mut left = Left { looks: LOOKS, bytes: READ_AGAIN };
         let mut looks = self.marks.due(self.sync_serial);
         if looks.len() > LOOKS {
             // What the submission reads does not wait behind views nobody uses yet.
-            looks.sort_by_key(|&key| !self.named_now(key));
+            looks.sort_by_cached_key(|&key| !self.named_now(key));
         }
         for key in looks {
             match self.differs(key, &mut left) {
@@ -565,7 +660,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut left = Left { looks: SPARE_LOOKS, bytes: SPARE_READ };
         for key in self.marks.next_waiting() {
             if !self.covered.contains_key(&key)
-                && self.host.texture_in_use(key)
+                && self.copy_shown(key)
                 && self.differs(key, &mut left) == Some(true)
                 && !self.read_anew(key)
             {
@@ -582,6 +677,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.marks.suspects.remove(&key);
             return Some(false);
         };
+        let bytes = t.sync_size();
+        if bytes > SMALL && self.marks.hold(key, self.sync_serial) {
+            return None;
+        }
         left.looks = left.looks.checked_sub(1)?;
         if self.marks.suspects.get(&key) != Some(&Suspect::Written) {
             done(4, 1);
@@ -595,7 +694,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             done(5, 1);
             self.marks.suspect(key, Suspect::Written);
         }
-        let bytes = t.sync_size();
         // Work may read a small one this once: it never waits for the large ones.
         if left.bytes == 0 && bytes > SMALL {
             return None;
@@ -604,6 +702,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         done(6, 1);
         done(7, bytes);
         self.marks.suspects.remove(&key);
+        if bytes > SMALL {
+            if self.marks.read.len() > 4096 {
+                let serial = self.sync_serial;
+                self.marks.read.retain(|_, at| serial < *at + LARGE_EVERY);
+            }
+            self.marks.read.insert(key, self.sync_serial);
+        }
         Some(true)
     }
 
@@ -618,18 +723,33 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.marks.suspect(key, Suspect::Written);
             return true;
         }
-        if plain || t.blank || t.hot_until != 0 || t.info.written_kind() || t.is_glyph_cache() || subresource::on() {
+        // One that waits for its first write or was written in place already goes on so.
+        let hot = t.hot_until == u64::MAX || t.hot_until != 0 && t.uploads > 1;
+        // Not one whose finest levels are gone: what is there now does not fill the copy it has,
+        // which would keep the last picture ([`incoming::lost`]).
+        let size = t.sync_size();
+        let pools = self.host.memory();
+        let short = pools.any_mapped(t.info.memory as u64, t.info.size as u64)
+            && pools.mapped_len(t.info.memory as usize, size) < t.filled.held().min(size);
+        if plain || t.blank || hot && !short || t.info.written_kind() || t.is_glyph_cache() || subresource::on() {
             return false;
         }
         if self.incoming.is_wished(key) {
             // Its memory is read for that already.
             return true;
         }
-        if self.marks.often(key, self.sync_serial) {
+        let bytes = t.host_bytes as usize;
+        if !short && (self.marks.often(key, self.sync_serial) || !self.marks.beside(bytes, self.sync_serial)) {
             return false;
         }
-        self.wish_changed(key);
-        true
+        // With part of its memory missing it is read into the copy it has, as far as it goes; a
+        // copy filled from more than that is left alone, as [`incoming::lost`] would.
+        self.wish_changed(key) || short || !self.any_memory(key)
+    }
+
+    /// Whether some of the bytes texture `key` is read from are mapped.
+    pub(super) fn any_memory(&self, key: usize) -> bool {
+        self.textures.get(&key).is_some_and(|t| self.host.memory().any_mapped(t.info.memory as u64, t.sync_size() as u64))
     }
 
     /// The memory of texture `key` holds what its copy was read from after all.
@@ -662,3 +782,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 #[cfg(test)]
 #[path = "marks_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "review_tests.rs"]
+mod review_tests;

@@ -3963,6 +3963,8 @@ fn raw_buffer_mirrors_reuse_unique_stamps_without_retaining_cache_snapshots() {
 fn a_description_placed_again_over_other_bytes_is_read_again_at_once() {
     let mut f = CoveredCopies::new();
     (f.title.covered_clear, f.title.reread_placed) = (false, true);
+    // `BAREMETAL_TEXTURE_MARKS` would give it a new host texture instead of a second upload.
+    f.title.marks.on = false;
     let key = f.place(0, 32);
     let _heap = f.show(key);
     f.title.sync_dirty();

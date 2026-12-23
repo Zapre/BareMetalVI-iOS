@@ -11,60 +11,87 @@ use baremetal_backend::resources::HeapKind;
 use baremetal_formats::texture::{Desc, Swizzle};
 
 /// Colour tables in title memory, seen through placed views that the entries of a heap show.
-struct Tables {
-    t: Title<Recording>,
+pub(super) struct Tables {
+    pub(super) t: Title<Recording>,
+    pools: Arc<PoolTable>,
     pool: PoolInfo,
-    memory: Vec<u8>,
+    pub(super) memory: Vec<u8>,
     heap: Rc<NativeHeap<Recording>>,
     records: Box<[[u32; 8]; ENTRIES]>,
-    keys: Vec<usize>,
+    pub(super) keys: Vec<usize>,
 }
 
-const ENTRIES: usize = 4;
+pub(super) const ENTRIES: usize = 4;
 const WIDTH: u32 = 13;
 
 impl Tables {
-    fn new(on: bool) -> Self {
+    pub(super) fn new(on: bool) -> Self {
         take_notes();
         let memory = vec![0x11u8; 1 << 20];
         let pool = PoolInfo { id: 1, base: memory.as_ptr() as usize, len: memory.len(), memory_entry: None };
         let pools = Arc::new(PoolTable::default());
         pools.pool_created(&pool);
         pools.mapped(pool.base, pool.len, &pool, 0);
-        let mut t = Title::new(Recording::default(), pools);
+        let mut t = Title::new(Recording::default(), pools.clone());
         t.marks = Marks::new(on);
+        t.incoming.fill_first = false;
         t.host.backend.keep_steps.set(true);
         let records = Box::new([[0u32; 8]; ENTRIES]);
         let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, ENTRIES).unwrap();
-        Self { t, pool, memory, heap, records, keys: Vec::new() }
+        Self { t, pools, pool, memory, heap, records, keys: Vec::new() }
     }
 
-    fn address(&self, at: usize) -> usize {
+    pub(super) fn address(&self, at: usize) -> usize {
         self.memory.as_ptr() as usize + at
     }
 
     /// The title makes a view of a table at `at` and writes its record into entry `entry`.
-    fn place(&mut self, entry: usize, at: usize) -> usize {
-        let address = self.address(at) as u64;
-        let key = placed_key(address, &[WIDTH; 14]);
-        let layout = Layout::new(&Desc {
+    pub(super) fn place(&mut self, entry: usize, at: usize) -> usize {
+        self.place_slices(entry, at, 1, Self::layout(1)).0
+    }
+
+    /// The same for an array of `slices` tables. Its key and the bytes of a slice.
+    pub(super) fn place_array(&mut self, entry: usize, at: usize, slices: u32) -> (usize, usize) {
+        self.place_slices(entry, at, slices, Self::layout(slices))
+    }
+
+    pub(super) fn unmap(&self, at: usize, len: usize) {
+        self.pools.unmapped(self.address(at), len);
+    }
+
+    pub(super) fn map(&self, at: usize, len: usize) {
+        self.pools.mapped(self.address(at), len, &self.pool, at);
+    }
+
+    fn layout(slices: u32) -> Layout {
+        Layout::new(&Desc {
             dimension: Dimension::Tex2d,
-            width: WIDTH,
-            height: 1,
-            depth: 1,
+            width: if slices > 1 { 128 } else { WIDTH },
+            height: if slices > 1 { 128 } else { 1 },
+            depth: slices,
             mips: 1,
             element_bytes: 4,
             block: 1,
             samples: 1,
-            swizzle: Swizzle::LINEAR,
+            swizzle: if slices > 1 { Swizzle::SW_64KB_S } else { Swizzle::LINEAR },
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    pub(super) fn array_slice(&self) -> usize {
+        Self::layout(2).slice_size as usize
+    }
+
+    fn place_slices(&mut self, entry: usize, at: usize, slices: u32, layout: Layout) -> (usize, usize) {
+        let address = self.address(at) as u64;
+        let key = placed_key(address, &[if slices > 1 { slices } else { WIDTH }; 14]);
+        let slice = layout.slice_size as usize;
         let info = TextureInfo {
             dimension: Dimension::Tex2d,
             format: 28,
-            width: WIDTH,
-            height: 1,
-            depth_or_layers: 1,
+            width: layout.desc.width,
+            height: layout.desc.height,
+            depth_or_layers: slices as _,
             flags: 0,
             size: layout.size as usize,
             layout,
@@ -72,27 +99,28 @@ impl Tables {
         };
         self.t.placed_view(address, key, self.pool.id, info, true);
         let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        (srv[0], srv[1], srv[5]) = (28, if slices > 1 { 5 } else { 4 }, 1);
+        srv[7] = if slices > 1 { slices } else { 0 };
         let record = self.records[entry].as_ptr() as u64;
         crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, record);
         assert!(self.t.host.mirror(record).unwrap());
         self.keys.push(key);
-        key
+        (key, slice)
     }
 
     /// The title's own stores: nobody hears of them.
-    fn fill(&mut self, at: usize, value: u8) {
+    pub(super) fn fill(&mut self, at: usize, value: u8) {
         self.memory[at..at + 256].fill(value);
     }
 
     /// A submission whose work names `named`: its scans run, its textures are synced, and what the
     /// entries show then is what its work reads.
-    fn submit(&mut self, named: &[usize]) {
+    pub(super) fn submit(&mut self, named: &[usize]) {
         submit(&mut self.t, named);
     }
 
     /// Nothing was named, placed or written for a long time, and the scanner is far behind.
-    fn rest(&mut self) {
+    pub(super) fn rest(&mut self) {
         for &key in &self.keys {
             watch(|w| w.released(key));
         }
@@ -101,15 +129,15 @@ impl Tables {
         }
     }
 
-    fn shown(&self, entry: usize) -> usize {
+    pub(super) fn shown(&self, entry: usize) -> usize {
         self.heap.heap.borrow()[&entry].0
     }
 
-    fn texel_of(&self, texture: usize) -> u8 {
+    pub(super) fn texel_of(&self, texture: usize) -> u8 {
         self.t.host.backend.texels.borrow().get(&(texture, 0, 0)).map_or(0, |t| t[0])
     }
 
-    fn texel(&self, entry: usize) -> u8 {
+    pub(super) fn texel(&self, entry: usize) -> u8 {
         self.texel_of(self.shown(entry))
     }
 }
@@ -124,7 +152,7 @@ impl Drop for Tables {
     }
 }
 
-fn submit(t: &mut Title<Recording>, named: &[usize]) {
+pub(super) fn submit(t: &mut Title<Recording>, named: &[usize]) {
     let stamp = t.sync_serial + 1;
     for &key in named {
         let last = t.heap_read.insert(key, stamp);
@@ -241,13 +269,13 @@ fn writes_away_from_every_texture_are_not_kept() {
     assert_eq!(take_notes(), (vec![(base + 256, base + 384)], false));
 }
 
-fn large(on: bool) -> Scene {
+pub(super) fn large(on: bool) -> Scene {
     take_notes();
     Scene::with(None, |t| t.marks = Marks::new(on))
 }
 
 /// The scanner has not come round, and nothing names the texture for a while.
-fn rest(s: &mut Scene) {
+pub(super) fn rest(s: &mut Scene) {
     watch(|w| w.released(KEY));
     for _ in 0..HEAP_READ_KEEP + 8 {
         submit(&mut s.t, &[]);
@@ -608,6 +636,13 @@ fn the_index_finds_every_texture_a_range_touches() {
         let mut touched: Vec<usize> = all.iter().filter(|t| t.1 < hi && t.1 + t.2 > lo).map(|t| t.0).collect();
         touched.sort_unstable();
         assert_eq!(found, touched);
+        // The same by a look at every texture, with other ranges far away.
+        let mut ranges = vec![(lo, hi)];
+        ranges.extend((0..600).map(|i| ((2 << 40) + 16 * i, (2 << 40) + 16 * i + 1)));
+        let mut all_found = Vec::new();
+        index.over_all(&ranges, &mut all_found);
+        all_found.sort_unstable();
+        assert_eq!(all_found, touched.iter().map(|&k| (k, lo, hi)).collect::<Vec<_>>());
         assert!(touched.is_empty() || textured(lo, hi - lo));
     }
     // Blocks of textures that went are cleared, those of the rest are not.
