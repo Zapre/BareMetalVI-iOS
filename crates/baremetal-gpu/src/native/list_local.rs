@@ -1205,7 +1205,6 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
     let Some(ahead) = ahead else { return scan_names(t, lists, &[]) };
     let with = |ahead: submit_ahead::Names| {
         let mut named = scan_names(t, lists, &ahead.covered);
-        t.host.walked_ahead(&ahead.tables, &ahead.tickets);
         if named.is_empty() {
             named = ahead.keys;
         } else {
@@ -1220,7 +1219,6 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
         let (n, ahead) = (own.len(), named.len());
         let verdict = submit_ahead::judge(&named, own, by_itself, || submit_ahead::names_again().map(with));
         submit_ahead::verified(true, verdict, n, ahead);
-        // The last walk over the tables is the one that is looked at again as the work is encoded.
         return by_itself();
     }
     named

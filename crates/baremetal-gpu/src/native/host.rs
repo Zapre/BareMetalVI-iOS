@@ -284,7 +284,7 @@ mod mirror_cache;
 #[path = "mirror_keep.rs"]
 mod mirror_keep;
 #[path = "named.rs"]
-pub(super) mod named;
+mod named;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "null_textures.rs"]
@@ -563,7 +563,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     gpu_written: RefCell<CacheSet<usize>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
     evicted: RefCell<CacheSet<usize>>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     texture_give_ups: std::cell::Cell<u64>,
     /// Covered placed copies stay null until the title places them again. Unlike budget
     /// evictions, merely reading or copying an old descriptor cannot revive them.
@@ -1214,7 +1214,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             written: Default::default(),
             gpu_written: Default::default(),
             evicted: Default::default(),
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(test, target_vendor = "apple"))]
             texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
@@ -3448,7 +3448,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn evict_texture(&self, key: usize) {
         self.release_resource_inner(key, true);
         self.evicted.borrow_mut().insert(key);
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
     }
 
@@ -3457,11 +3457,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn cover_texture(&self, key: usize) {
         self.release_resource_inner(key, true);
         self.covered.borrow_mut().insert(key);
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn texture_give_ups(&self) -> u64 {
         self.texture_give_ups.get()
     }
@@ -4736,13 +4736,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         B: 'a,
     {
         let mut tables = Vec::with_capacity(1024);
+        Self::each_table(lists, |h, span| tables.push((h.start, span.start, span.end, self.records_readable(h))));
+        self.resources_named_from_tables(tables)
+    }
+
+    /// The tables of `lists`' draws and dispatches in resource heaps: `f` gets the heap and the entries.
+    fn each_table<'a>(lists: impl Iterator<Item = &'a NativeList<B>>, mut f: impl FnMut(&NativeHeap<B>, std::ops::Range<usize>))
+    where
+        B: 'a,
+    {
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
                 Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
                 Cmd::Own(mark) => {
                     let shown = mark.tables().filter(|(h, at)| h.kind == HeapKind::Resource && *at < h.count);
-                    tables.extend(shown.map(|(h, at)| (h.start, at, at + 1, self.records_readable(h))));
+                    shown.for_each(|(h, at)| f(h, at..at + 1));
                     continue;
                 }
                 _ => continue,
@@ -4752,26 +4761,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if h.kind == HeapKind::Resource {
                     let span = Self::table_span(h, slot, *at, binding);
                     if !span.is_empty() {
-                        tables.push((h.start, span.start, span.end, self.records_readable(h)));
+                        f(h, span);
                     }
                 }
             }
         }
-        self.resources_named_from_tables(tables)
+    }
+
+    /// Whether tables are read in place where they can be (`BAREMETAL_BAKE_SCAN_FAST=1`).
+    fn reads_in_place() -> bool {
+        #[cfg(any(test, target_vendor = "apple"))]
+        return super::textures::bake::scan_fast_mode() == super::textures::bake::FastMode::On;
+        #[cfg(not(any(test, target_vendor = "apple")))]
+        false
     }
 
     pub(crate) fn resources_named_from_tables(
         &self,
         mut tables: Vec<(u64, usize, usize, bool)>,
     ) -> CacheSet<usize> {
-        #[cfg(any(test, target_vendor = "apple"))]
-        let in_place = super::textures::bake::scan_fast_mode() == super::textures::bake::FastMode::On;
-        #[cfg(not(any(test, target_vendor = "apple")))]
-        let in_place = false;
-        if in_place && tables.iter().all(|t| t.3) {
+        if Self::reads_in_place() && tables.iter().all(|t| t.3) {
             return self.named_in_place(&tables);
         }
-        self.walked_otherwise();
         tables.sort_unstable();
         tables.dedup();
         let mut named = CacheSet::default();

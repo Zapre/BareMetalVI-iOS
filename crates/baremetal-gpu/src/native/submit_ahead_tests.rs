@@ -425,7 +425,7 @@ static GO_ON: fn() -> bool = || false;
 #[test]
 fn what_is_found_ahead_is_found_later_or_refused() {
     let mut would_have_missed = HashMap::<(bool, usize), u32>::default();
-    let (mut kept, mut refused, mut found, mut named, mut only_there) = (0, 0, 0, 0, 0);
+    let (mut kept, mut refused, mut found, mut named) = (0, 0, 0, 0);
     for guest in [false, true] {
         let mut w = World::new(0x51a1_7e57 + u64::from(guest), guest);
         let env = w.env();
@@ -460,7 +460,6 @@ fn what_is_found_ahead_is_found_later_or_refused() {
                 let l = &lists[f.list as usize];
                 assert!(l.commands.iter().any(|c| (c.dispatch, c.pipe, c.heap) == (f.dispatch, f.pipe, f.heap)));
             }
-            let walked = (names.tables.clone(), names.tickets.clone());
             let ahead = of(&w, &covered, Some(&draws), Some(names));
             for (part, still) in [(0, still[0]), (1, still[1])] {
                 let same = if part == 0 { ahead.0 == own.0 } else { ahead.1 == own.1 };
@@ -472,25 +471,10 @@ fn what_is_found_ahead_is_found_later_or_refused() {
             }
             found += own.0.iter().flatten().map(|(_, ix)| ix.len()).sum::<usize>();
             named += own.1.len();
-            // The look at the same entries as the work is encoded finds what was written since.
-            if still[1] {
-                for _ in 0..w.r.below(20) {
-                    let (heap, at) = (w.r.below(3), round % REGIONS * REGION + w.r.below(REGION));
-                    w.describe(heap, at);
-                }
-                let left = w.title.host.named_since().expect("read in place");
-                w.title.host.walked_ahead(&walked.0, &walked.1);
-                let since = w.title.host.named_since().expect("read in place");
-                let now = w.own(&lists).1;
-                assert!(since.is_subset(&now), "round {round}");
-                assert!(now.iter().all(|k| ahead.1.contains(k) || since.contains(k)), "round {round}");
-                only_there += usize::from(!now.iter().all(|k| ahead.1.contains(k) || left.contains(k)));
-            }
         }
     }
     assert!(found > 50_000 && named > 20_000, "{found} entries, {named} names");
     assert!(kept > refused && refused > 500, "{kept} kept, {refused} refused");
-    assert!(only_there > 500, "{only_there} looks needed the entries gone over ahead");
     // The question is what keeps them right: without it all of these are wrong.
     let missed = |names: bool, change: Change| {
         let kind = CHANGES.iter().position(|&c| c == change).unwrap();

@@ -1,6 +1,6 @@
 //! Random submissions with the buffers of those before, and with none.
 use super::*;
-use crate::native::list::{Binding, ComputePso, NativeList, View};
+use crate::native::list::{Binding, ComputePso, NativeList, StageHeapAccess, StageHeapElem, View};
 use crate::native::vertex_tests::{Capture, aliased_pool};
 use baremetal_backend::resources::Topology;
 use baremetal_shader::RootType;
@@ -18,7 +18,8 @@ impl Random {
 }
 
 /// A stage that reads `dwords` constants of root parameter 0 and the first `views` of root views 1
-/// to 3, and title memory if asked.
+/// to 3, and title memory if asked. With 4, 12 or 20 constants it reads two entries of the resource
+/// heap, else maybe all.
 fn stage(dwords: usize, views: u8, memory: bool, ps: Option<Rc<Binding>>) -> Rc<Binding> {
     Rc::new(Binding {
         dwords,
@@ -26,6 +27,12 @@ fn stage(dwords: usize, views: u8, memory: bool, ps: Option<Rc<Binding>>) -> Rc<
         views: (0..views).map(|v| (1 + v, View::Cbv)).collect(),
         memory,
         ps,
+        heap_access: if dwords % 8 == 4 {
+            let bounded = [1, 5].map(|index| StageHeapElem::Fixed { index, writes: false }).to_vec();
+            StageHeapAccess { unbounded: false, unbounded_writes: false, bounded }
+        } else {
+            StageHeapAccess::default()
+        },
         ..Binding::default()
     })
 }
@@ -99,6 +106,8 @@ fn a_submission_takes_the_buffers_of_the_one_before_and_nothing_of_what_they_hel
         h.execute(&(), &[&l], &[], &[]).unwrap();
         let with = h.backend.work.take();
         let before = kept(&h.room.borrow());
+        let nothing_left = |room: &Room<Capture>| room.preps.is_empty() && room.heap_ranges.is_empty();
+        assert!(nothing_left(&h.room.borrow()), "step {step}: the next submission starts with none of these");
         h.execute(&(), &[&l], &[], &[]).unwrap();
         assert_eq!(h.backend.work.take(), with, "step {step}, again");
         assert_eq!(kept(&h.room.borrow()), before, "step {step}: every allocation came from the one before");
@@ -108,5 +117,6 @@ fn a_submission_takes_the_buffers_of_the_one_before_and_nothing_of_what_they_hel
         h.room.replace(room);
     }
     assert!(kept(&h.room.borrow()).iter().all(|k| k.len() > 10), "something is kept of each kind");
+    assert!(h.room.borrow().heap_ranges.capacity() > 10, "stages with heap ranges ran");
     assert!(h.unmapped() == 0 && draws > 3000 && dispatches > 1500 && refused > 20, "{} {draws} {dispatches} {refused}", h.unmapped());
 }

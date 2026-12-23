@@ -36,7 +36,7 @@
 //! and what lies behind the title may write for its next lists: [`judge`] tells that apart.
 
 use super::descriptors::{decode, Decoded, Res};
-use super::host::{named, DescriptorBackend};
+use super::host::DescriptorBackend;
 use super::list::{Binding, StageHeapElem, StageTextureIndex, View as RootView, TEXTURE_INDEX_SLOTS};
 use super::memory::PoolTable;
 use super::submit_queue::Stamp;
@@ -470,9 +470,6 @@ pub(super) struct Names {
     pub(super) covered: Vec<bool>,
     /// Placed textures, and the resource objects that are not registered as buffers.
     pub(super) keys: HashSet<usize>,
-    /// What was gone over, for the look at it as the work is encoded (`NativeHost::walked_ahead`).
-    pub(super) tables: Vec<(u64, usize, usize)>,
-    pub(super) tickets: Box<named::Tickets>,
     read: Read,
 }
 
@@ -549,7 +546,7 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
     let live = live();
     tables(env, &live, lists, &mut memo.tables, &mut read, stop)?;
     let (mut keys, mut objects) = (HashSet::default(), HashMap::<usize, Record>::default());
-    let mut tickets: Box<named::Tickets> = Box::new([0; _]);
+    let mut looked_up = [0u64; 512];
     // Tables that touch are one range by now, which may be most of what the title has bound.
     let parts = |&(heap, start, end): &(u64, usize, usize)| (start..end).step_by(LOOK).map(move |at| (heap, at, end.min(at + LOOK)));
     for (heap, start, end) in memo.tables.iter().flat_map(parts) {
@@ -566,7 +563,7 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
                 continue;
             }
             let ticket = ticket(&record);
-            let seen = &mut tickets[named::place(ticket)];
+            let seen = &mut looked_up[(ticket ^ ticket >> 9) as usize % 512];
             if ticket != 0 && std::mem::replace(seen, ticket) == ticket {
                 continue;
             }
@@ -593,7 +590,7 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
     drop(buffers);
     read.seal();
     let covered = lists.iter().map(Option::is_some).collect();
-    Some(Names { covered, keys, tables: memo.tables.clone(), tickets, read })
+    Some(Names { covered, keys, read })
 }
 
 /// Whether the entry at `handle` holds a buffer descriptor of the title's own form.
