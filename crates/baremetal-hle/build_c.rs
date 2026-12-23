@@ -1,4 +1,4 @@
-/// The two C libraries the pack reader calls (`src/modules/gpk/packed.rs`): zstd's decoder and libdeflate's
+/// The two C libraries the pack reader calls (`src/modules/gpk/payload.rs`): zstd's decoder and libdeflate's
 /// compressor. `root`: this crate's folder. Also included by tools/gpk-check's build script.
 fn build_c(root: &std::path::Path) {
     let root = root.join("third_party");

@@ -31,7 +31,7 @@
 //! Boot packs store what the recorded run read plain as RAW/CHUNKED, so they do not need it. A pack that holds the
 //! whole archive gets one when it is opened by path ([`Pack::answer_every_read`]).
 //!
-//! A payload called xz here may also be zstd, with or without a dictionary: its first bytes say ([`packed`]).
+//! A payload called xz here may also be zstd, with or without a dictionary: its first bytes say ([`payload`]).
 //!
 //! No OS APIs beyond positioned file reads; the xz decoder is this module's own ([`xz`]). The same source is
 //! unit-tested on a PC against expectations made with Python's liblzma/zlib from the original files
@@ -82,8 +82,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod clips;
 #[path = "gpk/gaps.rs"]
 pub(crate) mod gaps;
-#[path = "gpk/packed.rs"]
-pub mod packed;
+#[path = "gpk/payload.rs"]
+pub mod payload;
 #[path = "gpk/textures.rs"]
 mod textures;
 #[path = "gpk/shared.rs"]
@@ -1621,7 +1621,7 @@ impl<S: Source> Pack<S> {
     }
 
     /// For a pack of a whole archive (no ABSENT row): plain reads of its packed streams are answered by packing them
-    /// again as the title's builder did ([`packed::deflate`]), and those of a stream whose bytes were given up by a
+    /// again as the title's builder did ([`payload::deflate`]), and those of a stream whose bytes were given up by a
     /// stand-in ([`Pack::stand_in`]), so nothing the title can read is refused. A pack
     /// that holds a part of its archive is left as it was.
     pub fn answer_every_read(self) -> Self {
@@ -1631,7 +1631,7 @@ impl<S: Source> Pack<S> {
     /// The same for a pack that holds a part (to check one on a PC): the ranges it lacks stay refused.
     pub fn answer_what_it_holds(mut self) -> Self {
         if self.deflater.is_none() {
-            self.set_deflater(packed::deflate);
+            self.set_deflater(payload::deflate);
         }
         self
     }
@@ -1693,16 +1693,16 @@ impl<S: Source> Pack<S> {
         if len == 0 {
             return Err(Error::Absent { offset: at });
         }
-        let d = Arc::new(packed::unpack(&self.read(at, len as usize)?, dsz as usize, None)?);
+        let d = Arc::new(payload::unpack(&self.read(at, len as usize)?, dsz as usize, None)?);
         keep(key, &d);
         Ok(d)
     }
 
-    /// A payload of `size` decoded bytes in any of its forms ([`packed`]).
+    /// A payload of `size` decoded bytes in any of its forms ([`payload`]).
     fn unpack(&self, at: u64, len: u32, size: u32) -> Result<Vec<u8>, Error> {
         let raw = self.read(at, len as usize)?;
-        let dict = packed::dictionary_of(&raw).map(|d| self.dictionary(d)).transpose()?;
-        packed::unpack(&raw, size as usize, dict.as_ref().map(|d| d.as_slice()))
+        let dict = payload::dictionary_of(&raw).map(|d| self.dictionary(d)).transpose()?;
+        payload::unpack(&raw, size as usize, dict.as_ref().map(|d| d.as_slice()))
     }
 
     /// An XZ/BLOCK entry's bytes as stored (PRDX not undone).
@@ -1962,7 +1962,7 @@ impl<S: Source> Pack<S> {
             0 if !joined => raw,
             1 => inflate(false, &raw[start..start + stored], want)?,
             2 => xz::decode(&raw[start..start + stored], want)?,
-            3 => packed::zstd(&raw[start..start + stored], want, &[])?,
+            3 => payload::zstd(&raw[start..start + stored], want, &[])?,
             _ => return bad("chunk method or length"),
         };
         if d.len() != want {
@@ -2281,8 +2281,8 @@ mod tests {
     mod clip_edge_tests {
         include!("gpk/clip_edge_tests.rs");
     }
-    mod packed_tests {
-        include!("gpk/packed_tests.rs");
+    mod payload_tests {
+        include!("gpk/payload_tests.rs");
     }
 
     #[test]

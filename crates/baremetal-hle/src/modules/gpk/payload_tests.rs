@@ -58,7 +58,7 @@ fn text() -> Vec<u8> {
 }
 
 fn with_dict(block: u32, frame: &[u8]) -> Vec<u8> {
-    [&packed::WITH_DICT[..], &block.to_le_bytes(), frame].concat()
+    [&payload::WITH_DICT[..], &block.to_le_bytes(), frame].concat()
 }
 
 /// A pack of two streams (the second one's payload names block 0), and CHUNKED and RAW rows of the same text.
@@ -111,13 +111,13 @@ fn zstd_payloads_read_as_xz_ones_do() {
 #[test]
 fn a_damaged_zstd_payload_is_refused() {
     let n = text().len() - CUT;
-    assert!(packed::unpack(FIRST, CUT, None).is_ok());
+    assert!(payload::unpack(FIRST, CUT, None).is_ok());
     for (payload, size) in [(FIRST, CUT - 1), (FIRST, CUT + 1), (&FIRST[..FIRST.len() - 1], CUT), (&FIRST[..4], CUT), (&FIRST[..3], CUT), (&[], 0)] {
-        assert!(packed::unpack(payload, size, None).is_err(), "{} bytes for {size}", payload.len());
+        assert!(payload::unpack(payload, size, None).is_err(), "{} bytes for {size}", payload.len());
     }
-    assert!(packed::unpack(&with_dict(0, SECOND), n, None).is_err());
-    assert!(packed::unpack(&with_dict(0, SECOND), n, Some(&text()[..CUT])).unwrap() == text()[CUT..]);
-    for second in [with_dict(1, SECOND), with_dict(9, SECOND), with_dict(0, &[]), with_dict(0, &SECOND[..9]), packed::WITH_DICT.to_vec()] {
+    assert!(payload::unpack(&with_dict(0, SECOND), n, None).is_err());
+    assert!(payload::unpack(&with_dict(0, SECOND), n, Some(&text()[..CUT])).unwrap() == text()[CUT..]);
+    for second in [with_dict(1, SECOND), with_dict(9, SECOND), with_dict(0, &[]), with_dict(0, &SECOND[..9]), payload::WITH_DICT.to_vec()] {
         for codec in [XZ, BLOCK] {
             let p = Pack::open(pack(&second, codec)).unwrap();
             let z = ZLIB.len() as u32;
@@ -153,10 +153,10 @@ fn a_whole_pack_answers_plain_reads_of_its_streams() {
 
 #[test]
 fn deflate_gives_the_title_builders_bytes() {
-    assert_eq!(packed::deflate(&text()).unwrap(), ZLIB);
+    assert_eq!(payload::deflate(&text()).unwrap(), ZLIB);
     for n in [0usize, 1, 63, 70_000] {
         let data: Vec<u8> = (0..n as u64).map(byte_at).collect();
-        let z = packed::deflate(&data).unwrap();
+        let z = payload::deflate(&data).unwrap();
         assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&z).unwrap(), data, "{n} bytes");
     }
 }
