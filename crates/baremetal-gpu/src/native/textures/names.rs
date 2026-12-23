@@ -3,11 +3,15 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use baremetal_backend::resources::PresentBackend;
+#[cfg(target_vendor = "apple")]
 use baremetal_metal::metal::Metal;
 
 use super::super::host::DescriptorBackend;
+#[cfg(target_vendor = "apple")]
 use super::super::title::Wait;
-use super::{NativeList, Title};
+#[cfg(target_vendor = "apple")]
+use super::NativeList;
+use super::Title;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::native) enum Mode {
@@ -16,6 +20,7 @@ pub(in crate::native) enum Mode {
     Verify,
 }
 
+#[cfg(target_vendor = "apple")]
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -114,6 +119,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 }
 
+#[cfg(target_vendor = "apple")]
 impl Title<Metal> {
     pub(in crate::native) fn keep_submission_names(
         &mut self,

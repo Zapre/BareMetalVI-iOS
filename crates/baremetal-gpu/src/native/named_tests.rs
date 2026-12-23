@@ -155,17 +155,82 @@ fn a_walk_in_place_names_what_every_record_does() {
 /// What gets one besides was named then.
 #[test]
 fn a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
-    pieces_give_their_epochs(true);
+    pieces_give_their_epochs(true, false);
 }
 
 /// `BAREMETAL_NAMES_LEND=0`: a piece's own tables are walked as it runs, and no other texture gets
 /// its epoch.
 #[test]
 fn without_names_lent_a_piece_gives_its_epoch_to_no_other_texture() {
-    pieces_give_their_epochs(false);
+    pieces_give_their_epochs(false, false);
 }
 
-fn pieces_give_their_epochs(lend: bool) {
+/// The phone's way (`BAREMETAL_NAMES_ONCE_A_FRAME=1`): names are looked for once a frame, and only that
+/// submission lends them.
+#[test]
+fn once_a_frame_a_piece_gives_its_epoch_to_every_texture_its_tables_name() {
+    pieces_give_their_epochs(true, true);
+}
+
+/// The same without lending.
+#[test]
+fn once_a_frame_without_names_lent_no_other_texture_gets_an_epoch() {
+    pieces_give_their_epochs(false, true);
+}
+
+/// The heap changes between the two looks: dropped, made again at the same place shorter or longer, or
+/// as another kind. The second look says no, or names what the records show now.
+#[test]
+fn a_second_look_reads_no_heap_that_went_or_got_shorter() {
+    const N: usize = 512;
+    let mut r = Random(0x1234_5678_9abc_def1);
+    let views = records_of_views();
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let _in_place = InPlace::on();
+    let (mut refused, mut looked) = (0, 0);
+    for round in 0..400 {
+        let h = NativeHost::new(Recording::default());
+        for i in 0..BUFFERS {
+            h.register_buffer(buffer(i), 0x9_4000_0000 + i as u64 * 4096, 256);
+        }
+        let count = 64 + r.below(N - 64);
+        let heap = h.heap(HeapKind::Resource, start, count).unwrap();
+        heap.records.set(Records::Owned);
+        for slot in 0..N {
+            records[slot * 8..][..3].copy_from_slice(&views[r.below(views.len())]);
+        }
+        let at = r.below(count);
+        let end = at + 1 + r.below(count - at);
+        let mut found: BTreeSet<usize> = h.resources_named_from_tables(vec![(start, at, end, true)]).into_iter().collect();
+        assert_eq!(found, names(&records, at..end));
+        for slot in 0..N {
+            if r.one_in(4) {
+                records[slot * 8..][..3].copy_from_slice(&views[r.below(views.len())]);
+            }
+        }
+        let now = match round % 4 {
+            0 => { drop(heap); h.drop_heap(start); None }
+            1 => { drop(heap); h.drop_heap(start); let again = 1 + r.below(N); let n = h.heap(HeapKind::Resource, start, again).unwrap(); n.records.set(Records::Owned); Some(again) }
+            2 => { drop(heap); h.drop_heap(start); let n = h.heap(HeapKind::Sampler, start, count); drop(n); None }
+            _ => Some(count),
+        };
+        match (h.named_since(), now) {
+            (None, Some(n)) => { assert!(n < end, "refused a heap that still holds every entry"); refused += 1; }
+            (None, None) => refused += 1,
+            (Some(_), None) => panic!("looked into a heap that is gone"),
+            (Some(since), Some(n)) => {
+                assert!(end <= n, "read past the end of the new heap");
+                found.extend(since);
+                assert!(names(&records, at..end).is_subset(&found));
+                looked += 1;
+            }
+        }
+    }
+    assert!(refused > 150 && looked > 120, "{refused} {looked}");
+}
+
+fn pieces_give_their_epochs(lend: bool, frames: bool) {
     const N: usize = 3000;
     const GATE: usize = 0x3_0000_0000;
     let _in_place = InPlace::on();
@@ -181,7 +246,8 @@ fn pieces_give_their_epochs(lend: bool) {
     let mut t = Title::new(Recording::default(), pools);
     t.cold_heap_evict = true;
     t.names_lend = lend;
-    t.set_texture_budget(1);
+    // With room for all, nothing is given up and the names of a frame are looked for once.
+    t.set_texture_budget(if frames { 1 << 40 } else { 1 });
     t.host.backend.complete_on_submit.set(true);
     let layout = Layout::new(&Desc {
         dimension: Dimension::Tex2d, width: 8, height: 8, depth: 1, mips: 1,
@@ -249,7 +315,12 @@ fn pieces_give_their_epochs(lend: bool) {
         let (queue, wait) = (1 + r.below(2), r.one_in(3));
         let held = queued.next;
         let lists: Vec<_> = (0..1 + r.below(2)).map(|_| list(&mut r, &mut queued, queue, wait)).collect();
-        let named = t.keep_named(lists.iter().map(|(l, _)| l));
+        let named = if frames {
+            use crate::native::textures::names::Mode;
+            t.names_for_frame(1 + step as u64 / 6, Mode::On, |t| t.scan_names(lists.iter().map(|(l, _)| l)))
+        } else {
+            t.keep_named(lists.iter().map(|(l, _)| l))
+        };
         let mut known: BTreeSet<usize> = named.iter().copied().collect();
         let walk = t.host.last_walk();
         // The title's lock is let go here, and other threads take it.
@@ -284,7 +355,7 @@ fn pieces_give_their_epochs(lend: bool) {
             assert!(stamped.all(|(k, _)| ran.contains(k)), "only what the work that ran names is stamped");
         }
         let new = ran.into_iter().filter(|k| !named.contains(k)).count();
-        t.let_named_go(named);
+        if frames { t.finish_submission_names(named); } else { t.let_named_go(named); }
         if t.gpu_epoch != before {
             let same = walk.is_some() && t.host.last_walk() == walk;
             lent += usize::from(same);
@@ -292,7 +363,7 @@ fn pieces_give_their_epochs(lend: bool) {
             late += if same { new } else { 0 };
         }
     }
-    let as_meant = if lend { lent > 200 && alone > 50 && late > 200 } else { lent == 0 && alone > 250 };
+    let as_meant = if frames { if lend { lent > 30 && alone > 200 && late > 20 } else { lent == 0 && alone > 250 } } else if lend { lent > 200 && alone > 50 && late > 200 } else { lent == 0 && alone > 250 };
     assert!(as_meant, "{lent} {alone} {late}");
 }
 
