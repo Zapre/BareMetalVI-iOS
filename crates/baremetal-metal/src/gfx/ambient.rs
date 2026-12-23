@@ -173,8 +173,9 @@ fn pass_image(stage: AmbientStage, image: &Texture) -> Result<RawTexture, String
     if format == MTLPixelFormat::R32Uint {
         return Ok(texture.clone());
     }
-    // `BAREMETAL_TEXTURE_COMPRESS=3` may have made it without format views.
-    if !texture.usage().contains(MTLTextureUsage::PixelFormatView) {
+    // `BAREMETAL_TEXTURE_COMPRESS=3` may have made it without format views; asking notes its kind,
+    // so the log names it with the switch off too and the next one like it keeps them.
+    if !super::views_in(texture, image.format, crate::resources::Format::R32Uint) {
         return Err(format!("ambient {}: a {format:?} texture made for its own format", stage.label()));
     }
     texture

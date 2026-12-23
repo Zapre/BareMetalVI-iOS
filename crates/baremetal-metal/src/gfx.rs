@@ -5173,11 +5173,13 @@ impl Metal {
                     dst_slice,
                     dst_origin,
                 } => {
-                    if !direct_copy(src.format, dst.format) {
+                    let views = || views_in(&src.tex, src.format, dst.format);
+                    if crate::texture_usage::copy_by_rows(direct_copy(src.format, dst.format), src.format, dst.format, views) {
                         // Block-compressed against plain texels of the block's size, or a depth
                         // plane against a plain 4-byte format: no view joins them, so rows go
                         // through a buffer of our own (the command buffer keeps it alive). `sz` is
-                        // in source texels.
+                        // in source texels. Also a source `BAREMETAL_TEXTURE_COMPRESS` made without
+                        // format views.
                         let ((sw, sb), (dw, db)) = (src.format.block(), dst.format.block());
                         let bytes = |f: Format, b: usize| if f == Format::D32FloatS8 { 4 } else { b };
                         if bytes(src.format, sb) != bytes(dst.format, db) || !fits_region(&src.tex, *src_mip, *src_slice, *src_origin, *sz) {

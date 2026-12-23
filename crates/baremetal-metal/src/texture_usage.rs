@@ -145,6 +145,13 @@ pub(crate) fn plain_view(from: Format, to: Format) -> bool {
     linear(from) == linear(to)
 }
 
+/// Whether a copy from a texture of `from` to one of `to` goes by rows through a buffer: where no
+/// view joins the formats (not `direct`), and where one would but the source has no format views
+/// (`views`), so that `2` and `3` lose no copy.
+pub(crate) fn copy_by_rows(direct: bool, from: Format, to: Format, views: impl FnOnce() -> bool) -> bool {
+    !direct || (!plain_view(from, to) && !views())
+}
+
 /// Render targets made so far, by what keeps Metal from compressing them, with their texels.
 pub(crate) struct Tally {
     made: AtomicU64,
@@ -276,6 +283,22 @@ mod tests {
         let typeless = target(Format::R32Float, true, true);
         assert!(made(&typeless));
         assert_eq!(shown.shown((Format::R32Float, 64, 32), Format::R32Uint), None);
+    }
+
+    /// A copy into another format of the same size reaches its texture at every level: through a
+    /// view where the source has them, else by rows. Off, every such copy uses a view as before.
+    #[test]
+    fn a_copy_to_another_format_is_not_lost() {
+        let rows = |d: &TextureDesc, to, level| copy_by_rows(true, d.format, to, || usage(d, level).recast);
+        let written = target(Format::R32Float, true, false);
+        assert_eq!([0, 1, 2, 3].map(|l| rows(&written, Format::R32Uint, l)), [false, false, false, true]);
+        let drawn = target(Format::R32Float, false, false);
+        assert_eq!([0, 1, 2, 3].map(|l| rows(&drawn, Format::R32Uint, l)), [false, false, true, true]);
+        // The same bytes, or their sRGB twin, need no such view.
+        let plain = target(Format::Rgba8Unorm, true, false);
+        assert!(!rows(&plain, Format::Rgba8Unorm, 3) && !rows(&plain, Format::Rgba8UnormSrgb, 3));
+        // Formats no view joins went by rows already.
+        assert!(copy_by_rows(false, Format::Bc1, Format::Rgba16Uint, || true));
     }
 
     /// With the switch off nothing is declared otherwise, also after a view in another format.
