@@ -174,7 +174,9 @@ dependencies = [
  "baremetal-pe",
  "baremetal-platform",
  "baremetal-rt",
+ "baremetal-zstd",
  "bcdec_rs",
+ "cc",
  "crc32fast",
  "libc",
  "miniz_oxide",
@@ -300,6 +302,13 @@ dependencies = [
  "thiserror",
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "baremetal-zstd"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
