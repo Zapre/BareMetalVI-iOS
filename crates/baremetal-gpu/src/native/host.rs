@@ -248,6 +248,21 @@ enum Quick {
     Buffer { addr: u64, size: u32, key: Option<usize>, words: quick_run::BufferWords },
 }
 
+impl Quick {
+    /// A buffer view that a program may open as a typed buffer.
+    #[inline]
+    fn may_be_typed(self) -> bool {
+        matches!(self, Self::Buffer { words, .. } if words.may_be_typed())
+    }
+
+    /// As the program at hand takes it: a view it opens as typed gets its texture, and a snapshot
+    /// with it, on the general path.
+    #[inline]
+    fn for_program(self, index: usize, promote: &TypedPromote) -> Self {
+        if self.may_be_typed() && promote.wants(index) { Self::General } else { self }
+    }
+}
+
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nothing {
@@ -3691,7 +3706,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
-                Self::classify(views.get(record), &resources)
+                Self::classify(views.get(record), &resources, self.typed_rule.quick)
             };
             if let Some(done) = self.mirror_quick(heap, index, record, quick, memory, epoch) {
                 return done;
@@ -3844,7 +3859,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         } else {
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
-                            Self::classify(views.get(record), &resources)
+                            Self::classify(views.get(record), &resources, self.typed_rule.quick)
                         }
                     })
                 })
@@ -3950,10 +3965,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// address and stride words the heap's tables take where they follow from those alone
     /// (as [`Self::address_words`] and [`Self::stride_word`] give them). It writes nothing,
     /// takes no lock and reads no title object, so a table's records are classified together
-    /// under one lock of the view table.
+    /// under one lock of the view table. `structured`: a structured view that may be opened as a
+    /// typed buffer is a plain one with a mark.
     fn classify(
         view: Result<&crate::descriptor::View, crate::descriptor::RecordError>,
         resources: &CacheMap<usize, Res<Rc<B::Texture>>>,
+        structured: bool,
     ) -> Quick {
         let view = match view {
             Ok(view) => view,
@@ -3969,7 +3986,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 addr, size, key: None, words,
             };
         }
-        if let Some(buffer) = super::descriptors::plain_buffer(view, resources) {
+        if let Some(buffer) = super::descriptors::plain_buffer(view, resources, structured) {
             use crate::descriptor::View;
             // As `stamp_of`: only a view of a single object follows its version.
             let key = match view {
@@ -3978,7 +3995,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             return Quick::Buffer {
                 addr: buffer.addr, size: buffer.size, key,
-                words: quick_run::BufferWords::plain(buffer.words, buffer.stride),
+                words: quick_run::BufferWords::plain(buffer.words, buffer.stride, buffer.typed),
             };
         }
         if super::descriptors::decodable(view, resources) {
@@ -4065,7 +4082,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     let view = views.get(record);
-                    let kind = Self::classify(view, &resources);
+                    let kind = Self::classify(view, &resources, self.typed_rule.quick);
                     if let Quick::Nothing { zero_words: false, .. } = kind
                         && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
                     {
@@ -4150,7 +4167,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(false))
             }
             Quick::Buffer { addr, size, key, words } => {
-                let constant = words.is_constant();
+                let (constant, marked) = (words.is_constant(), words.may_be_typed());
                 self.forget_released();
                 let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size)?;
                 let skip_cleanup = self.skip_quick_buffer_cleanup(heap, index);
@@ -4173,11 +4190,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
                     None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
                 }
+                if !skip_cleanup || marked {
+                    heap.typed_pending.borrow_mut().set(index, marked, false);
+                }
                 if !skip_cleanup {
-                    heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
                 }
-                heap.mark_mirrored(index, self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size));
+                heap.mark_mirrored(index, self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size, !marked));
                 self.count_quick(record, None, constant);
                 Some(Ok(true))
             }

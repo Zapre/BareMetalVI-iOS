@@ -17,6 +17,11 @@
 //! index is a table's address, or nothing the scan knows ([`in_a_table`]), may it be any entry of a
 //! bound table: then the whole reach is taken as with `program`. So it is when the scan does not
 //! understand the program.
+//!
+//! `entry,quick`: a structured view of 4, 8 or 16 bytes that the program at hand does not open as
+//! typed is written on the quick path of the plain buffer views, with its mark. Before, each took
+//! the general path (a look for its snapshot, a decode, a snapshot made and kept for the texture it
+//! mostly never got): 1,200 to 2,000 a frame on the phone.
 use super::list::{Binding, PendingTyped};
 
 /// The root slots and the entries of each table a set names. A stage that opens a typed buffer past
@@ -63,12 +68,16 @@ impl TypedEntries {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Rule {
     pub entries: bool,
+    /// Structured views that only get a mark take the quick path.
+    pub quick: bool,
 }
 
 impl Rule {
-    /// `entry`; anything else, and nothing: a program's whole tables.
+    /// `entry` or `entry,quick`; anything else, and nothing: a program's whole tables.
     pub(super) fn of(text: Option<&str>) -> Self {
-        Self { entries: text.map(str::trim) == Some("entry") }
+        let text = text.map(str::trim);
+        let quick = text == Some("entry,quick");
+        Self { entries: quick || text == Some("entry"), quick }
     }
 
     pub(super) fn read() -> Self {

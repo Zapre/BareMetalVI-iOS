@@ -250,7 +250,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXTURE_WIRED_CEILING_MB` | int | 8192 on iOS, else unset | value | experimental | MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off |
 | [`BAREMETAL_WIRED_ROOM_MB`](#baremetal_wired_room_mb) | int | unset | value | experimental | Wired memory past its ceiling counts only as far as less than this many MiB are free or in file pages; serve 1280 |
 | `BAREMETAL_TABLE_AHEAD` | string | 0 | value | experimental | Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none |
-| `BAREMETAL_TYPED_VIEWS` | enum | program | value | experimental | entry: a Metal texture only for the table entries a program opens as typed buffers; program: for all its tables reach |
+| `BAREMETAL_TYPED_VIEWS` | enum | program | value | experimental | entry: textures only for table entries a program opens as typed buffers; entry,quick: the others take the quick path |
 | `BAREMETAL_BUDGET_RECOUNT` | int | 256 | value | experimental | Submissions between counts of the copies the budget cannot give up; 64 at once when copies moved 32 MiB; 64: before |
 | `BAREMETAL_TEXTURE_SHRINK_FAR_OVER` | int | unset | value | experimental | % over the texture budget past which shown textures idle 16 submissions shrink at once (expires 14 days after merge) |
 | `BAREMETAL_MIRROR_BATCH` | bool | on | unless 0 | kill switch | 0 mirrors each descriptor of a range one at a time instead of as a batch |

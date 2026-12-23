@@ -423,16 +423,53 @@ fn an_entry_written_twice_since_a_table_shows_its_own_view() {
     assert_eq!(shown(), (pool.base + PAGE as usize, EntryDetail::Buffer(Some((Format::R32Float, false)))));
 }
 
-/// `BAREMETAL_TYPED_VIEWS=entry`: fewer textures, and none that a program opens is missing.
+/// `entry,quick`: a structured view that a program opens as typed keeps a snapshot with its texture,
+/// so each later table that shows it writes that one again. The view beside it gets neither.
+#[test]
+fn a_structured_view_opened_as_typed_keeps_its_texture() {
+    for mode in [PrepMode::On, PrepMode::Off, PrepMode::Verify] {
+        let mut w = World::new(7, &[(mode, 0)], false);
+        let (h, heap) = &mut w.hosts[0];
+        h.typed_rule = Rule::of(Some("entry,quick"));
+        h.replay_in_run = true;
+        let pool = PoolInfo { id: 9, base: BASE + 0x9000_0000, len: 1 << 20, memory_entry: None };
+        h.memory.mapped(AT as usize, pool.len, &pool, 0);
+        let start = w.records.as_mut_ptr() as u64;
+        let slot = |n: usize| start + n as u64 * 32;
+        for n in 0..2u32 {
+            let (mut res, mut d) = ([0u32; 14], [0u32; 16]);
+            let address = AT + u64::from(n) * PAGE;
+            res[0] = 1;
+            (d[1], d[6], d[7], d[10], d[11]) = (1, 16, 4, address as u32, (address >> 32) as u32);
+            crate::descriptor::record(slot(n as usize), View::Placed(false, res, d));
+        }
+        let mut opens = TypedEntries::default();
+        assert!(opens.add(0, 1));
+        let program = Binding { typed_buffers: true, typed_entries: Some(opens), table_entries: vec![(0, 2)], ..Binding::default() };
+        for first in (0..60).step_by(2) {
+            // SAFETY: two records' bytes, copied inside the heap the test holds, as the title copies them.
+            unsafe { std::ptr::copy(slot(0) as *const u8, slot(first) as *mut u8, 64) };
+            let root = [Some(Root::Table(heap.clone(), first))];
+            h.remirror_tables(&root, Some(&program));
+            h.materialize_typed_buffers(&root, Some(&program), Some(heap));
+            let marks = heap.typed_pending.borrow();
+            assert_eq!((marks.contains(first), marks.contains(first + 1)), (true, false), "{mode:?} {first}");
+        }
+        assert_eq!((h.typed_views(), h.backend.replays.get()), (30, 29), "{mode:?}");
+    }
+}
+
+/// `BAREMETAL_TYPED_VIEWS=entry` and `entry,quick`: fewer textures, and none that a program opens is
+/// missing.
 #[test]
 fn a_program_finds_every_entry_it_opens_as_typed_with_its_texture() {
     use PrepMode::{Off, On};
     let worlds = std::env::var("BAREMETAL_TABLE_WORLDS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4);
     for n in 1..=worlds {
         let seed = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        let mut w = World::new(seed, &[(On, 0), (On, 0), (Off, 0)], n % 2 == 0);
+        let mut w = World::new(seed, &[(On, 0), (On, 0), (Off, 0), (On, 0), (Off, 0), (PrepMode::Verify, 0)], n % 2 == 0);
         w.by_entry = true;
-        let rules = [None, Some("entry"), Some("entry")];
+        let rules = [None, Some("entry"), Some("entry"), Some("entry,quick"), Some("entry,quick"), Some("entry,quick")];
         for ((h, _), rule) in w.hosts.iter_mut().zip(rules) {
             h.backend.capture_details.set(true);
             h.replay_in_run = true;
@@ -441,5 +478,9 @@ fn a_program_finds_every_entry_it_opens_as_typed_with_its_texture() {
         w.live(1500).unwrap_or_else(|e| panic!("seed {seed:x}: {e}"));
         let made: Vec<_> = w.hosts.iter().map(|(h, _)| h.typed_views()).collect();
         assert!(made[0] > 5_000 && made[1..].iter().all(|&n| n > 500 && n * 2 < made[0]), "textures of each host: {made:?}");
+        // Structured views that only get a mark take the quick path, which says itself what it does.
+        let quick: Vec<_> = w.hosts.iter().map(|(h, _)| h.quick_mirrored.get()).collect();
+        assert!(quick[3] > quick[1] + 1_000, "views on the quick path of each host: {quick:?}");
+        assert_eq!(w.hosts[5].0.quick_run.differences(), 0);
     }
 }

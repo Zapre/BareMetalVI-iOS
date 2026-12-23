@@ -510,6 +510,7 @@ fn the_rule_asks_for_what_both_stages_open() {
     assert_eq!(both.list(), [(0, 1), (0, 2), (0, 70)]);
     assert_eq!(TypedEntries::join(of(&[1]), None), None);
     let on = Rule::of(Some(" entry "));
+    assert_eq!((on, Rule::of(Some("entry,quick"))), (Rule { entries: true, quick: false }, Rule { entries: true, quick: true }));
     assert_eq!([None, Some(""), Some("program"), Some("1")].map(Rule::of), [Rule::default(); 4]);
     let ps = std::rc::Rc::new(Binding { typed_buffers: true, typed_entries: of(&[2, 70]), ..Binding::default() });
     let draw = Binding { typed_buffers: true, typed_entries: Some(both), ps: Some(ps.clone()), ..Binding::default() };

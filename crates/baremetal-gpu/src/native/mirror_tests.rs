@@ -25,7 +25,7 @@ pub(in crate::native) struct Recording {
     guest_feedback: RefCell<Option<Vec<(u32, GuestSlot)>>>,
     host_buffers: Cell<usize>,
     pub(in crate::native) writes: std::cell::Cell<u64>,
-    replays: std::cell::Cell<u64>,
+    pub(super) replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     pub(super) details: RefCell<HashMap<(usize, usize), EntryDetail>>,
     pub(super) capture_details: Cell<bool>,
@@ -1407,7 +1407,7 @@ fn placed_image_classification_agrees_with_full_decode() {
                         (d[5], d[7]) = (count, count);
                     }
                     let view = View::Placed(writable, res, d);
-                    let quick = NativeHost::<Recording>::classify(Ok(&view), &resources);
+                    let quick = NativeHost::<Recording>::classify(Ok(&view), &resources, false);
                     match decode(&view, &resources) {
                         Some(Decoded::Image { resource, .. }) => {
                             assert_eq!(resource, super::super::textures::placed_key(0x12_3456_0000, &res));
@@ -3133,7 +3133,8 @@ fn compare_replayed_view(h: &mut NativeHost<Recording>, kind: HeapKind, view: cr
         else { expected = Some(result); }
     }
     let raw_buffer = matches!(decode(&view, &h.resources.borrow()), Some(Decoded::Buffer { addr, .. }) if addr != 0)
-        && typed_buffer(&view, &h.resources.borrow()).is_none();
+        // `entry,quick` writes a structured view that may be opened as typed like a raw one.
+        && typed_buffer(&view, &h.resources.borrow()).is_none_or(|(_, _, explicit)| h.typed_rule.quick && !explicit);
     assert!(h.backend.replays.get() > before || (h.fast_buffers && raw_buffer), "third copy must replay: {view:?}");
     h.drop_heap(start);
 }
@@ -3167,7 +3168,12 @@ fn cached_views_match_uncached_buffers_images_samplers_depth_and_spans() {
         View::Unordered(keys[2], 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
         View::Shader(keys[2], Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
         View::Shader(keys[2], Some([40, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
-    ] { compare_replayed_view(&mut h, HeapKind::Resource, view); }
+    ] {
+        for rule in [None, Some("entry,quick")] {
+            h.typed_rule = crate::native::typed_entries::Rule::of(rule);
+            compare_replayed_view(&mut h, HeapKind::Resource, view.clone());
+        }
+    }
     let mut sampler = [0u32; 27];
     sampler[1..4].fill(3); // clamp
     sampler[4] = 1.25f32.to_bits();
@@ -5511,7 +5517,7 @@ fn constant_classification_keeps_null_handling_and_both_tables() {
     for base in [0, 1, 0x0001_0020, 0x1234_5678_9abc, u64::MAX] {
         for len in [0, 1, 15, 16, 17, 255, 256, 257, u32::MAX] {
             let view = crate::descriptor::View::Constant(base, len);
-            let result = NativeHost::<Recording>::classify(Ok(&view), &resources);
+            let result = NativeHost::<Recording>::classify(Ok(&view), &resources, base % 3 == 0);
             if base == 0 {
                 assert!(matches!(result, Quick::General));
                 continue;
@@ -5538,9 +5544,22 @@ fn single_lookup_agrees_with_separate_buffer_decodes() {
     h.register_texture(3, &texture);
     let resources = h.resources.borrow();
     let check = |v: View| {
-        let got = NativeHost::<Recording>::classify(Ok(&v), &resources);
+        // The general path's, unless a structured view may be written on the quick one with a mark.
+        let typed = typed_buffer(&v, &resources);
+        let got = NativeHost::<Recording>::classify(Ok(&v), &resources, false);
+        assert!(!got.may_be_typed());
+        let got = match typed {
+            Some((_, _, explicit)) => {
+                let with_mark = NativeHost::<Recording>::classify(Ok(&v), &resources, true);
+                let null = !matches!(decode(&v, &resources), Some(Decoded::Buffer { addr, .. }) if addr != 0);
+                assert!(matches!(got, Quick::General) || null);
+                assert_eq!(with_mark.may_be_typed(), !explicit && !null, "{v:?}: {with_mark:?}");
+                if explicit || null { got } else { with_mark }
+            }
+            None => got,
+        };
         match decode(&v, &resources) {
-            Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(&v, &resources).is_none() => {
+            Some(Decoded::Buffer { addr, size }) if addr != 0 && typed.is_none_or(|(_, _, explicit)| !explicit) => {
                 let [a, b, c, d] = buffer_words(&v, |r| registered_buffer(&resources, r)).unwrap();
                 let stride = stride_word(&v, &resources);
                 let expected_key = match v {
