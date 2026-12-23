@@ -15,13 +15,14 @@ PACK holds the whole archive (no ABSENT row) and was checked against ORIGINAL; n
   the app plays from another file.
 - Every stream the builder had not checked (flag 4) is: libdeflate 12 must give the original's bytes back, or the
   original's bytes are what is stored.
+- A payload the pack has already is stored once; its rows point at the same bytes.
 - All other payloads are taken over as they are, byte for byte.
 
 A LIST is a text file: `<archive> <offset>` per line, the archive's path in the game folder in lower case.
 Slices go to worker processes; OUT.part and OUT.journal let a stopped run go on where it was. OUT and OUT.done
 (the reader needs it) appear last. Needs numpy, zstandard and a libdeflate DLL (LIBDEFLATE).
 `--from`/`--mb` pack a part of the archive as a sparse pack (the rest ABSENT): for samples."""
-import argparse, bisect, collections, ctypes, json, lzma, multiprocessing as mp, os, struct, sys, time, zlib
+import argparse, bisect, collections, ctypes, hashlib, json, lzma, multiprocessing as mp, os, struct, sys, time, zlib
 import numpy as np
 import zstandard as zs
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -105,6 +106,7 @@ class Out:
 
     def __init__(self):
         self.rows, self.blocks, self.data, self.n, self.named, self.st = [], [], [], 0, [], collections.Counter()
+        self.marks = []
 
     def put(self, b):
         at = self.n
@@ -115,8 +117,11 @@ class Out:
     def row(self, r, dsz, at, ln, codec, flags=0, shift=0):
         self.rows.append((int(r['orig']), int(r['osz']), dsz, at, ln, codec, flags, shift))
 
-    def payload(self, r, x, stored, flags, kind):
-        self.row(r, len(x), self.put(stored), len(stored), XZ, flags)
+    def payload(self, r, size, stored, flags, kind):
+        at = self.put(stored)
+        if len(stored) >= 4096 and stored[:4] != b'GPKD':  # (which names a block by a number that changes)
+            self.marks.append((at, len(stored), hashlib.sha256(stored).hexdigest()))
+        self.row(r, size, at, len(stored), XZ, flags)
         self.st['n ' + kind] += 1
         self.st[kind] += len(stored)
 
@@ -129,7 +134,7 @@ def cold(o, group):
         nonlocal run, n
         if len(run) == 1:
             r, x, flags = run[0]
-            o.payload(r, x, xz(x), flags, 'xz')
+            o.payload(r, len(x), xz(x), flags, 'xz')
         elif run:
             k, at, s = len(o.blocks), 0, xz(b''.join(x for _, x, _ in run))
             o.blocks.append((o.put(s), len(s), n))
@@ -141,7 +146,7 @@ def cold(o, group):
         run, n = [], 0
     for g in group:
         if len(g[1]) > SOLID // 2:
-            o.payload(*g[:2], xz(g[1]), g[2], 'xz')
+            o.payload(g[0], len(g[1]), xz(g[1]), g[2], 'xz')
             continue
         if n + len(g[1]) > SOLID:
             close()
@@ -164,9 +169,9 @@ def hot(o, group):
     for i, (r, x, flags) in enumerate(group):
         if d and len(named[i]) + 8 < len(alone[i]):
             o.named.append(o.n + 4)
-            o.payload(r, x, b'GPKD' + struct.pack('<I', k) + named[i], flags, 'zstd+dict')
+            o.payload(r, len(x), b'GPKD' + struct.pack('<I', k) + named[i], flags, 'zstd+dict')
         else:
-            o.payload(r, x, alone[i], flags, 'zstd')
+            o.payload(r, len(x), alone[i], flags, 'zstd')
 
 
 def chunked(x):
@@ -245,9 +250,7 @@ def work(job):
             continue
         if codec == XZ and off not in asked and not flags & UNVERIFIED and dsz > SMALL:
             s = b.at(int(r['at']), int(r['len']))
-            o.row(r, dsz, o.put(s), len(s), XZ, flags)
-            o.st['n taken over'] += 1
-            o.st['taken over'] += len(s)
+            o.payload(r, dsz, s, flags, 'taken over')
             continue
         if codec == XZ:
             s = b.at(int(r['at']), int(r['len']))
@@ -280,21 +283,38 @@ def work(job):
                 x, flags = prdx.inverse(x), flags & ~PRDX
             z = zstd(x)
             if s is None or len(z) * 0.6 < len(s):
-                o.payload(r, x, z, flags, 'zstd')
+                o.payload(r, dsz, z, flags, 'zstd')
             else:
-                o.payload(r, x, s, int(r['flags']) & ~UNVERIFIED, 'xz')
+                o.payload(r, dsz, s, int(r['flags']) & ~UNVERIFIED, 'xz')
         else:
             s = s or xz(x)
-            o.row(r, dsz, o.put(s), len(s), XZ, flags)
-            o.st['n taken over'] += 1
-            o.st['taken over'] += len(s)
+            o.payload(r, dsz, s, flags, 'taken over')
     flush()
     o.rows.sort()
     o.st['n CPU ms'] = int(1000 * (time.process_time() - begun))
-    return np.array(o.rows, ROWS_IN).tobytes(), o.blocks, b''.join(o.data), o.named, dict(o.st)
+    return np.array(o.rows, ROWS_IN).tobytes(), o.blocks, b''.join(o.data), o.named, dict(o.st), o.marks
 
 
 ROWS_IN = np.dtype([('orig', '<u8'), ('osz', '<u4'), ('dsz', '<u4'), ('at', '<u8'), ('len', '<u4'), ('codec', 'u1'), ('flags', 'u1'), ('shift', 'u1')])
+
+
+def once(data, marks, end, held):
+    """A slice's bytes without the payloads the pack has already (`held`: their digest -> place), the function from a
+    place in the slice to one in the pack, and the new payloads. A shared payload is unpacked by each of its rows."""
+    parts, cuts, at, gone, new = [], [(0, 0)], 0, 0, []
+    twice = {}
+    for lo, n, digest in marks:
+        if digest in held:
+            twice[lo] = held[digest]
+            parts.append(data[at:lo])
+            at, gone = lo + n, gone + n
+            cuts.append((at, gone))
+        else:
+            held[digest] = end + lo - gone
+            new.append((digest, held[digest]))
+    parts.append(data[at:])
+    starts = [c[0] for c in cuts]
+    return b''.join(parts), lambda x: twice[x] if x in twice else end + x - cuts[bisect.bisect_right(starts, x) - 1][1], new, gone
 
 
 def start(pack, original, hot, plain, never, films, solid):
@@ -383,7 +403,7 @@ def main():
     jobs = list(zip(cuts, cuts[1:] + [hi]))
     part, journal = a.out + '.part', a.out + '.journal'
     key = json.dumps([a.pack, os.path.getsize(a.pack), len(jobs), lo, hi, a.solid, len(asked), len(plain), len(never), len(films)])
-    st, blocks, done, end = collections.Counter(), [], 0, 48
+    st, blocks, done, end, held = collections.Counter(), [], 0, 48, {}
     if os.path.exists(journal) and os.path.exists(part) and os.path.exists(a.out + '.rows'):
         lines = open(journal, encoding='utf-8').read().split('\n')
         if lines[0] != key:
@@ -394,6 +414,7 @@ def main():
             for g in good:
                 blocks += [tuple(x) for x in g[3]]
                 st.update(g[4])
+                held.update(g[5])
         else:
             rows_end = 0
         with open(journal, 'r+b') as j:  # (a torn last line goes)
@@ -407,7 +428,7 @@ def main():
     with open(part, 'r+b') as o, open(a.out + '.rows', 'r+b') as rf, open(journal, 'a', encoding='utf-8', newline='\n') as j, \
             mp.Pool(a.jobs, start, (a.pack, a.original, asked, plain, never, films, a.solid << 10)) as pool:
         o.seek(end); o.truncate(); rf.seek(rows_end); rf.truncate()
-        for k, (rows, bl, data, named, s) in enumerate(pool.imap(work, jobs[done:]), done):
+        for k, (rows, bl, data, named, s, marks) in enumerate(pool.imap(work, jobs[done:]), done):
             data = bytearray(data)
             for q in named:
                 struct.pack_into('<I', data, q, struct.unpack_from('<I', data, q)[0] + len(blocks))
@@ -416,12 +437,14 @@ def main():
             for c in ROWS_IN.names:
                 w[c] = r[c]
             stored = np.isin(w['codec'], (RAW, XZ, CHUNKED, MOVIE))
-            w['at'][stored] += end
+            data, place, new, gone = once(data, marks, end, held)
+            s['twice'] = gone
+            w['at'][stored] = [place(int(x)) for x in w['at'][stored]]
             w['at'][w['codec'] == BLOCK] += len(blocks)
-            bl = [(x + end, y, z) for x, y, z in bl]
+            bl = [(place(x), y, z) for x, y, z in bl]
             o.write(data); rf.write(w.tobytes()); o.flush(); rf.flush()
             end += len(data); rows_end += 32 * len(w); blocks += bl; st.update(s)
-            j.write(json.dumps([k + 1, end, rows_end, bl, s]) + '\n'); j.flush()
+            j.write(json.dumps([k + 1, end, rows_end, bl, s, new]) + '\n'); j.flush()
             if k % 16 == 15 or k + 1 == len(jobs):
                 print(f'{k + 1}/{len(jobs)} slices, {end / 1e9:.3f} GB, {time.time() - t0:.0f} s', flush=True)
         rf.seek(0)
