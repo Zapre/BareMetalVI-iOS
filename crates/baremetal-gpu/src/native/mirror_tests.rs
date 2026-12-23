@@ -228,7 +228,7 @@ impl DescriptorBackend for Recording {
 
     fn capture_descriptor(&self, heap: &Heap, index: usize) -> Self::Descriptor {
         if let Some(flat) = &*self.flat.borrow() {
-            return RecordedEntry(flat[index].0[0] as usize, flat[index].0[2] as u32, None);
+            return RecordedEntry(flat[index].0[0] as usize, flat[index].0[2] as u32, None, None);
         }
         let (a, b) = heap.borrow()[&index];
         let detail = self.capture_details.get().then(|| Rc::new(self.details.borrow()[&(heap as *const _ as usize, index)]));
