@@ -814,6 +814,8 @@ super::switches! {
         "1: a command buffer's encoders are chained by fences; 2: across buffers too, and a set's queue waits on no event";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
+    PASS_SPANS: Bool = "off", Metal, Diagnostic, Number,
+        "With BAREMETAL_PASS_TIMING: each pass's start and end on the GPU goes to pass-spans.txt, 128 MiB at most";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,

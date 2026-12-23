@@ -20,6 +20,12 @@
 //! submission split into pieces (`BAREMETAL_PASSES_PER_BUFFER`), one whose sample buffer could not
 //! be made and one the GPU failed are not timed: they are the `not sampled` count.
 //!
+//! `BAREMETAL_PASS_SPANS=1` also writes every timed pass's start and end, by key, to `pass-spans.txt`
+//! (`Documents` in an app, else the temporary folder; [`baremetal_core::spans`] has the format). Its `C`
+//! lines hold the device's CPU and GPU clocks and `mach_absolute_time`, read together, so that the passes
+//! can be laid beside a trace of the system: the power readings say what a pass costs in joules, which its
+//! time does not (passes that mostly wait take next to nothing).
+//!
 //! GPU timestamps are converted to nanoseconds by the device's own correlation of its GPU and CPU
 //! clocks (`sampleTimestamps:gpuTimestamp:`), taken when timing starts and again at each line.
 
@@ -39,6 +45,28 @@ const EVERY: Duration = Duration::from_secs(10);
 const TOP: usize = 12;
 /// How many programs the `by program` line names.
 const TOP_PROGRAMS: usize = 40;
+/// Where `pass-spans.txt` stops growing: about half an hour of a world's passes.
+const SPANS_LIMIT: usize = 128 << 20;
+
+type Spans = Arc<Mutex<baremetal_core::spans::Spans<std::io::BufWriter<std::fs::File>>>>;
+
+/// The file for `BAREMETAL_PASS_SPANS`, begun anew; `None` when the switch is off or it cannot be made.
+fn spans_file() -> Option<Spans> {
+    if !baremetal_core::env_on("BAREMETAL_PASS_SPANS") {
+        return None;
+    }
+    let path = baremetal_core::sandbox::documents().unwrap_or_else(std::env::temp_dir).join("pass-spans.txt");
+    match std::fs::File::create(&path) {
+        Ok(f) => {
+            tracing::info!("pass timing: each pass's start and end goes to {}", path.display());
+            Some(Arc::new(Mutex::new(baremetal_core::spans::Spans::new(std::io::BufWriter::new(f), SPANS_LIMIT))))
+        }
+        Err(e) => {
+            tracing::warn!("pass timing: no {}: {e}", path.display());
+            None
+        }
+    }
+}
 
 /// Whether the switch is on.
 pub(crate) fn asked() -> bool {
@@ -229,6 +257,7 @@ fn unsampled(totals: &Mutex<Totals>) {
 pub(crate) struct PassTiming {
     set: Retained<ProtocolObject<dyn MTLCounterSet>>,
     totals: Arc<Mutex<Totals>>,
+    spans: Option<Spans>,
     /// The device's CPU (ns) and GPU clocks when timing started.
     start: (u64, u64),
 }
@@ -241,6 +270,17 @@ fn clocks(dev: &ProtocolObject<dyn MTLDevice>) -> (u64, u64) {
         dev.sampleTimestamps_gpuTimestamp(std::ptr::NonNull::from(&mut cpu), std::ptr::NonNull::from(&mut gpu))
     };
     (cpu, gpu)
+}
+
+/// The device's clocks and the system's own, for `pass-spans.txt`.
+fn write_clocks(spans: &Spans, dev: &ProtocolObject<dyn MTLDevice>) {
+    unsafe extern "C" {
+        safe fn mach_absolute_time() -> u64;
+    }
+    let ((cpu, gpu), mach) = (clocks(dev), mach_absolute_time());
+    let mut s = spans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    s.clocks(&[cpu, gpu, mach]);
+    s.flush();
 }
 
 impl PassTiming {
@@ -268,7 +308,11 @@ impl PassTiming {
             return None;
         };
         tracing::info!("pass timing: on (BAREMETAL_PASS_TIMING); a line about every {}s", EVERY.as_secs());
-        Some(PassTiming { set, totals: Arc::default(), start: clocks(dev) })
+        let (start, spans) = (clocks(dev), spans_file());
+        if let Some(s) = &spans {
+            write_clocks(s, dev);
+        }
+        Some(PassTiming { set, totals: Arc::default(), spans, start })
     }
 
     /// A sample buffer for a command buffer of `passes` passes.
@@ -307,7 +351,7 @@ impl PassTiming {
 
     /// What to move into a command buffer's completed handler.
     pub(crate) fn sink(&self, dev: &Retained<ProtocolObject<dyn MTLDevice>>) -> Sink {
-        Sink { totals: self.totals.clone(), dev: dev.clone(), start: self.start }
+        Sink { totals: self.totals.clone(), spans: self.spans.clone(), dev: dev.clone(), start: self.start }
     }
 }
 
@@ -377,8 +421,9 @@ impl Samples {
         }
     }
 
-    /// Each sampled pass's key and GPU ticks (a pass whose samples did not resolve is left out).
-    fn resolve(&self) -> Vec<(&Key, u64)> {
+    /// Each sampled pass's key, and its start and end in GPU ticks (a pass whose samples did not resolve is left
+    /// out).
+    fn resolve(&self) -> Vec<(&Key, u64, u64)> {
         let n = self.keys.len();
         if n == 0 {
             return Vec::new();
@@ -395,8 +440,8 @@ impl Samples {
             .filter_map(|(i, k)| {
                 let (a, b) = (at(2 * i)?, at(2 * i + 1)?);
                 // An omitted or failed sample reads 0 or `MTLCounterErrorValue` (all ones).
-                // `checked_sub`: a sample that went backwards is dropped, never subtracted.
-                (a != 0 && b != u64::MAX).then(|| b.checked_sub(a).map(|d| (k, d))).flatten()
+                // A sample that went backwards is dropped, never subtracted.
+                (a != 0 && b != u64::MAX && b >= a).then_some((k, a, b))
             })
             .collect()
     }
@@ -405,6 +450,7 @@ impl Samples {
 /// Adds a completed command buffer's passes to the totals, and logs a line when one is due.
 pub(crate) struct Sink {
     totals: Arc<Mutex<Totals>>,
+    spans: Option<Spans>,
     dev: Retained<ProtocolObject<dyn MTLDevice>>,
     start: (u64, u64),
 }
@@ -412,9 +458,15 @@ pub(crate) struct Sink {
 impl Sink {
     pub(crate) fn add(&self, samples: &Samples, buffer_gpu_seconds: f64) {
         let times = samples.resolve();
+        if let Some(s) = &self.spans {
+            let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (k, a, b) in &times {
+                s.span(*a, *b, &k.text);
+            }
+        }
         let mut t = self.totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (k, ticks) in times {
-            t.add(k, ticks);
+        for (k, a, b) in times {
+            t.add(k, b - a);
         }
         t.buffers.0 += buffer_gpu_seconds;
         t.buffers.1 += 1;
@@ -427,6 +479,9 @@ impl Sink {
         let breakdown = t.breakdown.report(ns_per_tick);
         *t = Totals { since: Some(Instant::now()), ..Totals::default() };
         drop(t);
+        if let Some(s) = &self.spans {
+            write_clocks(s, &self.dev);
+        }
         tracing::info!("pass timing: {line}");
         tracing::info!("pass timing by program: {programs}");
         tracing::info!("pass workload: {breakdown}");
