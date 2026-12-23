@@ -1,7 +1,7 @@
 //! A bounded map that keeps what was asked for of late, and lets the rest go a little at a time.
 //!
 //! Emptying a full cache at once frees every object in it in one go. The phone's submit thread
-//! spent about 30 ms at a stretch in that, twice in seven seconds, over 8,192 texture views of one
+//! spent about 20 ms at a stretch in that, twice in seven seconds, over 8,192 texture views of one
 //! buffer, and made the ones still in use again.
 use crate::fast_hash::HashMap;
 use std::hash::Hash;
