@@ -2314,6 +2314,8 @@ pub enum Cmd<B: GraphicsBackend> {
     /// `number`.
     #[cfg(target_vendor = "apple")]
     Planes { number: u64, root: Vec<Option<Root<B>>> },
+    /// `BAREMETAL_OWN_LIGHT`: a command the plan names stood here, or follows.
+    Own(Rc<super::own_light::Mark<B>>),
 }
 
 impl<B: GraphicsBackend> Cmd<B> {
@@ -2473,6 +2475,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
             },
             #[cfg(target_vendor = "apple")]
             Cmd::Planes { number, root } => Cmd::Planes { number: *number, root: root.clone() },
+            Cmd::Own(mark) => Cmd::Own(mark.clone()),
         }
     }
 }
@@ -2668,7 +2671,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// The graphics root parameters and binding the next draw takes (for traces).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn graphics_args(&self) -> (&[Option<Root<B>>], Option<&Binding>) {
         (&self.state.graphics_root, self.state.graphics_binding.as_deref())
     }
@@ -2681,7 +2684,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// The compute root parameters the next dispatch takes (for traces).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn compute_args(&self) -> &[Option<Root<B>>] {
         &self.state.compute_root
     }

@@ -1009,6 +1009,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
     Planes(&'a PlanesPass<std::rc::Rc<B::Texture>>),
+    Own(&'a crate::own_light::OwnPass<B>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
@@ -1071,6 +1072,11 @@ pub trait GraphicsBackend: ResourceBackend {
         &self,
         desc: &RenderPipelineDesc<'_>,
     ) -> Result<Self::RenderPipeline, String>;
+    /// Whether `pass` could run as it is: its functions compiled, its textures of the right kind.
+    /// `Err` says what is missing, which may only be that something is still being made.
+    fn check_own(&self, _pass: &crate::own_light::OwnPass<Self>) -> Result<(), String> {
+        Ok(())
+    }
     /// As `ComputeBackend::create_compute_pipeline_within`: `None` while the pipeline is still
     /// being made after `wait`. The default makes it at once, however long.
     fn create_render_pipeline_within(

@@ -2666,6 +2666,7 @@ fn present_now(queue: usize, keys: &[usize], frame: Option<u64>) {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
+        super::own_light::presented(t);
         super::smooth::presenting(frame, || t.present(queue, keys), |shown| matches!(shown, Ok(true)))
     });
     let presented = matches!(&shown, Some(Ok(true)));
@@ -4649,7 +4650,7 @@ fn with_compute_dispatch(
             return None;
         }
         let left_out = if how == How::Indirect { Kind::IndirectDispatch } else { Kind::Dispatch };
-        if let Some(why) = super::skips::left_out(l.pipeline, left_out) {
+        if let Some(why) = super::own_light::left_out(l, left_out, false) {
             note_left_out(why);
             if pass_on() {
                 pass_note(t, l, &format!("dispatch {how}"), why, true, 1);
@@ -4904,7 +4905,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         // The skip switches name mesh pipelines too (`graphics_inner` is not this path's): a
         // mesh draw of a listed shader was recorded and ran while the log said the list was in
         // effect.
-        if let Some(why) = super::skips::left_out(l.pipeline, Kind::Draw) {
+        if let Some(why) = super::own_light::left_out(l, Kind::Draw, false) {
             note_left_out(why);
             trace_drop(l);
             return None;
@@ -6465,7 +6466,7 @@ fn cold_work_is_taken_once_and_asks_for_one_more_round() {
 }
 
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, records: u32) -> Option<bool> {
-    if let Some(why) = super::skips::left_out(l.pipeline, Kind::Draw) {
+    if let Some(why) = super::own_light::left_out(l, Kind::Draw, false) {
         note_left_out(why);
         trace_drop(l);
         return None;

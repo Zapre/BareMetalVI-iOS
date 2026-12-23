@@ -144,6 +144,17 @@ const fn ruled(mut named: Named, rule: Rule) -> Named {
     named
 }
 
+/// A switch of the title's drawing phase of this kind.
+const fn phase(name: &'static str, kind: u32, at: usize) -> Named {
+    Named {
+        name,
+        place: Place::Phase { kind, at },
+        kind: U8,
+        rule: Rule::Free,
+        range: (0.0, 1.0),
+    }
+}
+
 /// The names. A live tool of the PC side (`phone_live.py`) uses the same ones.
 pub(super) static NAMED: &[Named] = &[
     // Under this strength of the sun there is no sun shadow at all (+0x146da97).
@@ -193,16 +204,14 @@ pub(super) static NAMED: &[Named] = &[
     at("parked", 0xA4A_7D3C, F32, 0.0, 4.0),
     // The title's own "leave this phase out" byte (+0x51d126e, +0xc63124) of the phase that looks for
     // what goes into the ray tracing structures.
-    Named {
-        name: "rt_off",
-        place: Place::Phase {
-            kind: 0x13,
-            at: 0x751,
-        },
-        kind: U8,
-        rule: Rule::Free,
-        range: (0.0, 1.0),
-    },
+    phase("rt_off", 0x13, 0x751),
+    // The lighting phase's other switch, the one the title clears itself for a frame without a world
+    // (+0x27e5a10). Not +0x751: the title then records a stand-in that reads a null pointer (+0x3261507).
+    phase("lighting", 0x1, 0x753),
+    // The sun's shadow maps; the rain maps; the mirror. Each frame's jobs are not recorded at all.
+    phase("sun_maps_off", 0x16, 0x751),
+    phase("rain_maps_off", 0x28, 0x751),
+    phase("mirror_off", 0x2B, 0x751),
     // Sound: voices mixed at most and what they may cost (+0x4dca10e, +0x4dca142); each sound updated
     // only in its turn (+0x148184d), when its number and the update's agree under a mask (+0x1481867):
     // without the mask that byte does nothing. The title clears the mask in every frame, after the

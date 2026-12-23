@@ -52,6 +52,9 @@ pub(crate) const LISTED: Reasons = 1 << 31;
 /// It shades what rays hit, and no ray can hit: the GPU would read zero groups for its indirect
 /// dispatches. Its others, if there are any, run.
 pub(crate) const NO_HITS: Reasons = 1 << 30;
+/// `BAREMETAL_OWN_LIGHT` is on: its plan is asked for each command (`own_light`, which this module
+/// does not count).
+pub(crate) const OWN: Reasons = 1 << 29;
 /// The most groups there can be.
 const GROUPS: usize = 24;
 
@@ -215,7 +218,8 @@ fn rays_can_hit() -> bool {
 /// The reasons a new pipeline of `shaders` keeps.
 pub(crate) fn of(shaders: &[std::sync::Arc<crate::pipeline::Shader>]) -> Reasons {
     let hits = matches!(shaders, [shader] if shader.hits);
-    rules().of(shaders.iter().map(|s| s.hash.as_str()), hits)
+    let own = if super::own_light::on() { OWN } else { 0 };
+    own | rules().of(shaders.iter().map(|s| s.hash.as_str()), hits)
 }
 
 /// How the names of the title's programs for one material's ray hits start (the material's number
@@ -302,7 +306,9 @@ pub(crate) fn listed() -> u64 {
 /// "dropped work by reason so far" line.
 pub(crate) fn totals() -> Vec<String> {
     let counts = COUNTS.iter().map(|n| n.load(Relaxed)).enumerate();
-    counts.filter(|(_, n)| *n != 0).map(|(at, n)| format!("{n} {}", what(at))).collect()
+    let own = Some(baremetal_backend::own_light::CONTROL.left()).filter(|n| *n != 0);
+    let own = own.map(|n| format!("{n} a command BAREMETAL_OWN_LIGHT leaves out"));
+    counts.filter(|(_, n)| *n != 0).map(|(at, n)| format!("{n} {}", what(at))).chain(own).collect()
 }
 
 #[cfg(test)]

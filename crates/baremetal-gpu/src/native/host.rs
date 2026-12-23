@@ -322,6 +322,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_vendor = "apple")]
     texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
     pub backend: B,
+    /// What the plan of `BAREMETAL_OWN_LIGHT` has seen of the title's frame.
+    pub(super) own_light: RefCell<super::own_light::State<B>>,
     cache_mirrors: bool,
     strict_sampled: bool,
     sampled_replay: bool,
@@ -874,6 +876,8 @@ enum Group {
     Blit(usize, usize),
     Render(usize, usize),
     Clear(usize),
+    /// A pass of ours (`own_light`).
+    Own(usize),
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -1064,6 +1068,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         NativeHost {
             backend,
+            own_light: RefCell::default(),
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             strict_sampled: baremetal_core::switches::STRICT_SAMPLED.on(),
@@ -1338,9 +1343,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Resolves the exact bound image at submission, including trimmed mips and typed views.
     #[cfg(target_vendor = "apple")]
-    fn ambient_image(
+    fn ambient_image(&self, root: &[Option<Root<B>>], at: (usize, usize), write: bool) -> Option<Rc<B::Texture>> {
+        self.bound_image(root, at, write).map(|found| found.0)
+    }
+
+    /// As [`Self::ambient_image`], with the key of the title texture.
+    pub(super) fn bound_image(
         &self, root: &[Option<Root<B>>], (slot, entry): (usize, usize), write: bool,
-    ) -> Option<Rc<B::Texture>> {
+    ) -> Option<(Rc<B::Texture>, usize)> {
         use crate::descriptor::View;
         let Some(Some(Root::Table(heap, start))) = root.get(slot) else { return None };
         let index = start.checked_add(entry)?;
@@ -1360,10 +1370,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
             let desc = twin::plane_view(format, mips, swizzle);
-            return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
+            return self.backend.create_texture_view(&plane, &desc).ok().map(|view| (Rc::new(view), resource));
         }
         let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
-            return Some(texture.clone());
+            return Some((texture.clone(), resource));
         };
         // The resolve can bind the stencil plane of a packed depth-stencil resource.
         // Ambient shading reads the depth plane of that same resource and subresource.
@@ -1380,7 +1390,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             slices: slices.map_or((0, usize::MAX), |(a, b)| (a as usize, b as usize)),
             swizzle,
         };
-        self.backend.create_texture_view(texture, &desc).ok().map(Rc::new)
+        self.backend.create_texture_view(texture, &desc).ok().map(|view| (Rc::new(view), resource))
     }
 
     /// Every twin plane there is: its depth texture's key, the plane's index, its texture, and
@@ -2893,7 +2903,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Title address and byte length of a buffer view in entry `index` of `heap`.
-    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
         let rec = self.entry_record(heap, index);
         if &rec[..4] != b"vVIE" {
@@ -2904,7 +2913,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
     /// view already decoded from the entry's record).
-    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn view_buffer(&self, view: &crate::descriptor::View) -> Option<(u64, u32)> {
         Self::view_buffer_with_resources(view, &self.resources.borrow())
     }
@@ -2914,7 +2922,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resources.borrow()
     }
 
-    #[cfg(any(test, target_vendor = "apple"))]
     pub(in crate::native) fn view_buffer_with_resources(
         view: &crate::descriptor::View,
         resources: &CacheMap<usize, Res<Rc<B::Texture>>>,
@@ -4642,6 +4649,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.gpu_written.borrow_mut().drain().collect()
     }
 
+    /// The texture the title has at `key` now (`own_light`).
+    pub(super) fn own_shown(&self, key: usize) -> Option<Rc<B::Texture>> {
+        match self.resources.borrow().get(&key)? {
+            Res::Texture(texture) => Some(texture.clone()),
+            _ => None,
+        }
+    }
+
+    /// Notes `key` as [`Self::note_written`] does: a pass of ours writes it (`own_light`).
+    pub(super) fn note_own_write(&self, key: usize) {
+        if let Some(back) = self.written.borrow_mut().as_mut() {
+            back.extend([key]);
+        }
+        self.gpu_written.borrow_mut().insert(key);
+    }
+
     /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
     #[cfg(all(test, target_vendor = "apple"))]
     pub(super) fn note_written_key_for_test(&self, key: usize) {
@@ -4717,6 +4740,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
                 Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                Cmd::Own(mark) => {
+                    let shown = mark.tables().filter(|(h, at)| h.kind == HeapKind::Resource && *at < h.count);
+                    tables.extend(shown.map(|(h, at)| (h.start, at, at + 1, self.records_readable(h))));
+                    continue;
+                }
                 _ => continue,
             };
             for (slot, r) in root.iter().enumerate() {
@@ -7060,6 +7088,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => (None, None, None),
+                Cmd::Own(mark) => {
+                    for (t, writes) in mark.taken.borrow().iter() {
+                        if let Some((twin, side)) = self.twin_side(&twins, t) {
+                            need(&twin, side, *writes);
+                        }
+                    }
+                    (None, None, None)
+                }
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
@@ -7101,6 +7137,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         pre
+    }
+
+    /// Makes the twin of depth texture `key` as an unordered view of it does, written last.
+    #[cfg(test)]
+    pub(super) fn written_twin_for_test(&self, key: usize, depth: &Rc<B::Texture>) {
+        let view = crate::descriptor::View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        self.twin_plane(key, depth, &view).expect("a plane of the twin");
+        self.twins.borrow()[&key].as_ref().expect("a twin").newer.set(twin::TWIN);
+    }
+
+    /// The twin `t` belongs to, and which side of it `t` is.
+    fn twin_side(&self, twins: &CacheMap<usize, Option<Rc<Twin<B>>>>, t: &Rc<B::Texture>) -> Option<(Rc<Twin<B>>, u8)> {
+        let is = |of: &Rc<B::Texture>| Rc::ptr_eq(of, t) || self.backend.is_texture_view_of(t, of);
+        twins.values().flatten().find_map(|twin| {
+            let side = if is(&twin.depth) { twin::DEPTH } else { twin::TWIN };
+            (side == twin::DEPTH || twin.planes.iter().any(|p| is(&p.texture))).then(|| (twin.clone(), side))
+        })
     }
 
     fn twin_copies_before_fast(&self, cmds: &[&Cmd<B>], cut: &mut [bool], trace: bool) -> Vec<Vec<TwinCopy<B>>> {
@@ -7170,6 +7223,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => (None, None, None),
+                Cmd::Own(mark) => {
+                    for (t, writes) in mark.taken.borrow().iter() {
+                        if let Some((twin, side)) = self.twin_side(&twins, t) {
+                            need(&twin, side, *writes);
+                        }
+                    }
+                    (None, None, None)
+                }
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Write { .. } | Cmd::Barrier => (None, None, None),
             };
             let target = target.and_then(of_tex);
@@ -7525,7 +7586,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_vendor = "apple")]
             Cmd::Ambient { .. } | Cmd::Upscale { .. } | Cmd::Planes { .. } => {}
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::Own(_) => {}
         }
         Ok(p)
     }
@@ -7644,12 +7705,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        // `BAREMETAL_OWN_LIGHT`: the plan's marks, and the passes of ours that run (each with the
+        // index of the kept command it is).
+        let mut own = super::own_light::Step::default();
+        let mut own_passes: Vec<(usize, baremetal_backend::own_light::OwnPass<B>)> = Vec::new();
+        macro_rules! own_kept {
+            ($at:expr, $ready:expr) => {
+                for pass in $ready {
+                    if let Ok(mut p) = self.prep($at, &mut heap_ranges, &mut batch_check) {
+                        p.bufs.extend(pass.buffers.iter().map(|b| b.0.clone()));
+                        own_passes.push((cmds.len(), pass));
+                        cut.push(false);
+                        cmd_barriers.push(BarrierBefore::None);
+                        cmds.push($at);
+                        slots.push(PrepSlot::base(preps.len()));
+                        preps.push(p);
+                    }
+                }
+            };
+        }
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
                 pending_barrier = BarrierBefore::Required;
             }
             for (ci, c) in l.cmds.iter().enumerate() {
+            if own.busy()
+                && let Some((at, ready)) = own.before(Some(c))
+            {
+                own_kept!(at, ready);
+            }
+            if let Cmd::Own(mark) = c {
+                let ready = own.mark(self, c, mark);
+                own_kept!(c, ready);
+                continue;
+            }
             if c.submit_barrier() {
                 pending_barrier = pending_barrier.max(BarrierBefore::Title);
                 continue;
@@ -7795,6 +7885,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             #[cfg(target_vendor = "apple")]
                             Cmd::Planes { .. } => "planes",
                             Cmd::Barrier => "barrier",
+                            Cmd::Own(_) => "own light",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -7821,6 +7912,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     dropped.push(c);
                 }
             }
+            }
+            if own.busy()
+                && let Some((at, ready)) = own.before(None)
+            {
+                own_kept!(at, ready);
             }
         }
 
@@ -7870,6 +7966,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Upscale { .. } => Group::Upscale(i),
                 #[cfg(target_vendor = "apple")]
                 Cmd::Planes { .. } => Group::Planes(i),
+                Cmd::Own(_) => Group::Own(i),
                 Cmd::Barrier => unreachable!(),
             });
             i = j;
@@ -8005,7 +8102,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let first = match g {
                 #[cfg(target_vendor = "apple")]
                 Group::Ambient(a) | Group::Upscale(a) | Group::Planes(a) => *a,
-                Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
+                Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) | Group::Own(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 copy_passes.push((passes.len(), first));
@@ -8031,6 +8128,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Group::Planes(_) => {
                     let Some(Some(pass)) = planes.get(n) else { continue };
                     Pass::Planes(pass)
+                }
+                Group::Own(k) => {
+                    let Some((_, pass)) = own_passes.iter().find(|p| p.0 == *k) else { continue };
+                    Pass::Own(pass)
                 }
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
@@ -8261,6 +8362,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
+        if !own_passes.is_empty() && submitted.as_ref().map_or_else(|e| e.committed, |()| true) {
+            super::own_light::ran(own_passes.iter().map(|p| &p.1));
+        }
         if let Some(t0) = t0 {
             let total = t0.elapsed();
             let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();

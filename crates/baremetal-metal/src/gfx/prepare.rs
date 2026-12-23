@@ -56,7 +56,7 @@ impl Metal {
             match pass {
                 Pass::Compute(dispatches) => dispatches.iter().for_each(|d| commit(&d.heaps)),
                 Pass::Render(rp) => rp.draws.iter().for_each(|d| commit(&d.heaps)),
-                Pass::Ambient(_) | Pass::Upscale(_) | Pass::Planes(_) | Pass::Blit(_) | Pass::ClearColorRects { .. } => {}
+                Pass::Ambient(_) | Pass::Upscale(_) | Pass::Planes(_) | Pass::Own(_) | Pass::Blit(_) | Pass::ClearColorRects { .. } => {}
             }
         }
         Prepared { guest }

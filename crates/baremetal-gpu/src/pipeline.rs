@@ -733,6 +733,10 @@ struct Pipeline {
     /// Why its commands are left out, if they are.
     #[cfg(any(test, target_vendor = "apple"))]
     skip: crate::native::skips::Reasons,
+    /// Its shaders' hashes as numbers, for `BAREMETAL_OWN_LIGHT`; none without it.
+    #[cfg(any(test, target_vendor = "apple"))]
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    ids: Box<[u64]>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// Its graphics state, for the native host (streams only).
@@ -780,6 +784,12 @@ pub(crate) fn native_stages(
 #[inline]
 pub(crate) fn skip(this: This) -> crate::native::skips::Reasons {
     if this.is_null() { 0 } else { pipeline(this).skip }
+}
+
+/// The hashes of `this`'s shaders as numbers ([`crate::native::own_light`]).
+#[cfg(target_vendor = "apple")]
+pub(crate) fn program_ids<'a>(this: This) -> &'a [u64] {
+    if this.is_null() { &[] } else { &pipeline(this).ids }
 }
 
 /// The owned stages of a described mesh pipeline whose linked result still needs preparation.
@@ -957,6 +967,12 @@ fn hand_out(
         builder_copy: matches!(shaders.as_slice(), [shader] if shader.builder_copy),
         #[cfg(any(test, target_vendor = "apple"))]
         skip: crate::native::skips::of(&shaders),
+        #[cfg(any(test, target_vendor = "apple"))]
+        ids: if crate::native::own_light::on() {
+            shaders.iter().filter_map(|s| baremetal_backend::own_light::program_id(&s.hash)).collect()
+        } else {
+            Box::default()
+        },
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

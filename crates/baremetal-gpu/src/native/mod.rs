@@ -117,6 +117,7 @@ mod present_planes;
 mod metalfx;
 #[cfg(target_vendor = "apple")]
 pub mod smooth;
+pub(crate) mod own_light;
 pub mod prep_error;
 #[cfg(target_vendor = "apple")]
 mod root_words;

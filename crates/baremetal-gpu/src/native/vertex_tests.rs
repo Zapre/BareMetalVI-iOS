@@ -116,11 +116,18 @@ pub(super) struct Capture {
     /// The pipeline whose draws need a pass with a depth attachment of its own, by number
     /// (`GraphicsBackend::render_pipeline_scratch_depth`).
     scratch_depth: std::cell::Cell<Option<usize>>,
+    /// Each pass of `BAREMETAL_OWN_LIGHT` given: its name, constants, and textures' formats.
+    pub(super) own: RefCell<Vec<OwnSeen>>,
+    /// What `check_own` answers, when it is no.
+    pub(super) own_refused: std::cell::Cell<bool>,
+    /// A texture of this format is one the function cannot take.
+    pub(super) own_refused_format: std::cell::Cell<Option<Format>>,
 }
 
 /// What a dispatch or draw was given: its arguments, its pixel stage's, the buffers it reaches and
 /// its vertex streams.
 type Work = (Vec<u8>, Option<Vec<u8>>, Vec<usize>, Vec<(usize, usize, usize)>);
+pub(super) type OwnSeen = (String, Vec<u32>, Vec<Option<Format>>);
 
 /// A render pass as `Capture` was given it: its colour targets' clears and its draw count.
 type RenderSeen = (Vec<Option<[f64; 4]>>, usize);
@@ -165,6 +172,12 @@ impl GraphicsBackend for Capture {
             match pass {
                 Pass::Compute(d) => self.passes.borrow_mut().push(("compute", d.len())),
                 Pass::Render(r) => self.passes.borrow_mut().push(("render", r.draws.len())),
+                Pass::Own(own) => {
+                    let all = own.textures.iter().chain(&own.targets);
+                    let seen = (own.what().name.clone(), own.words.clone(), all.map(|t| t.as_ref().map(|t| t.format)).collect());
+                    self.passes.borrow_mut().push(("own", own.pass));
+                    self.own.borrow_mut().push(seen);
+                }
                 Pass::Blit(ops) => {
                     self.passes.borrow_mut().push(("blit", ops.len()));
                     self.fills.borrow_mut().extend(ops.iter().filter_map(|op| match op {
@@ -210,6 +223,12 @@ impl GraphicsBackend for Capture {
 
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<u8, String> {
         unreachable!()
+    }
+
+    fn check_own(&self, pass: &baremetal_backend::own_light::OwnPass<Self>) -> Result<(), String> {
+        let format = self.own_refused_format.get();
+        let other = format.is_some() && pass.textures.iter().flatten().any(|t| Some(t.format) == format);
+        if self.own_refused.get() || other { Err("refused for the test".into()) } else { Ok(()) }
     }
 }
 
