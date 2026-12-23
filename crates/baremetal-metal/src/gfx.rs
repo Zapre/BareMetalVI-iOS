@@ -9600,7 +9600,7 @@ mod heap_set_tests {
 
     #[test]
     fn overwritten_typed_view_outlives_in_flight_cb_while_pool_stays_in_heap() {
-        use crate::buffer_views::MOST;
+        let most = crate::buffer_views::most();
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         for dense in [true, false] {
             let m = Metal::new().unwrap().with_heap_sets();
@@ -9608,13 +9608,13 @@ mod heap_set_tests {
             if heap.set.is_none() {
                 return;
             }
-            let (buf, ptr) = m.host_buffer((MOST + 2) * 16).unwrap();
+            let (buf, ptr) = m.host_buffer((most + 2) * 16).unwrap();
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
             let view_weak = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
             // Keep the same Buffer alive in slot 1 so overwriting slot 0 does not retire `buf`.
             m.write_buffer(&heap, 1, &buf, ptr, 16);
             // More views than are kept, so slot 0 holds the last ref to `view_weak`.
-            for k in 2..=MOST + 1 {
+            for k in 2..=most + 1 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
             assert!(view_weak.load().is_some(), "dense={dense}: slot 0 owns the view after cache clear");
@@ -9650,12 +9650,12 @@ mod heap_set_tests {
             // Also verify replacing a typed view with another typed view and clearing a typed slot.
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
             let view_a = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
-            for k in 2..=MOST + 1 {
+            for k in 2..=most + 1 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 32, Format::Rgba32Uint, true));
             let view_b = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
-            for k in 3..=MOST + 2 {
+            for k in 3..=most + 2 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
             assert!(view_a.load().is_some() && view_b.load().is_some());

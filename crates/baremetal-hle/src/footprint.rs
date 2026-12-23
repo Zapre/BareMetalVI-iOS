@@ -18,7 +18,7 @@
 //! A second line says where the footprint is, as far as this layer can tell (MiB):
 //!
 //! ```text
-//! footprint: parts internal=1180 compressed=2539 gpu_and_other=1537 graphics=0 heap=410 heap_held=520 pools=31 pool_mib=7686 pool_resident=600 pool_paged=2100 pool_scan_ms=40 dstorage_running=3 dstorage_staged_kib=180 decommit_dropped=900 decommit_untouched=40 decommit_written=0 zeroing=drop
+//! footprint: parts internal=1180 compressed=2539 gpu_and_other=1537 graphics=0 heap=410 heap_held=520 heap_blocks=1204311 pools=31 pool_mib=7686 pool_resident=600 pool_paged=2100 pool_scan_ms=40 dstorage_running=3 dstorage_staged_kib=180 decommit_dropped=900 decommit_untouched=40 decommit_written=0 zeroing=drop
 //! ```
 //!
 //! `internal` is anonymous memory in physical memory, `compressed` what the compressor holds of
@@ -28,6 +28,10 @@
 //! `pool_resident` and `pool_paged` are the title's page pools (`pool_mib` of address space in
 //! `pools` pools) as far as they were written to: pages in memory, and pages the compressor (or
 //! a pool's file) holds. Their sum is what the title has touched and not given back.
+//! `heap_blocks` counts the blocks in use: what a growth of the heap comes to a block says whether
+//! small ones or large ones grew. `buffer_views_kept` of them are textures the title's typed buffer
+//! views are shown through, kept for the next time (at most `BAREMETAL_TEXBUF_KEPT`; two blocks,
+//! some 1.2 KiB each), of `buffer_views_made` since launch.
 //! `rust_large` is the live blocks of 128 KiB and more that Rust code asked for; `xmem_heap` the
 //! title's `XMemAllocDefault` blocks on the host heap, part of it; `apu_heap` the title's audio
 //! heap (its blocks of 1 MiB and more are mappings of their own, outside the host heap);
@@ -41,7 +45,8 @@
 //! `give_back_held` the MiB left alone because a GPU buffer covered them, counted each time they
 //! came due (all -1 while nothing is given back). A line that counted the pools' pages is
 //! preceded by `footprint: pools of 64 MiB and more`: each pool's MiB in memory of its size. Every sixth line is followed by `footprint: heap`
-//! lines: those blocks by size, and the places that hold the most (`heap_watch`).
+//! lines: those blocks by size, and the places that hold the most (`heap_watch`). With minutes in
+//! `BAREMETAL_HEAP_OWNERS_KIB` all blocks are counted by kind now and then (`heap_kinds`).
 //! `decommit_*` is what became of pool pages the title decommitted (`zeroing`: how they are
 //! zeroed, `BAREMETAL_DECOMMIT_ZERO`). Counting the pools' pages costs a lookup per page
 //! (`pool_scan_ms`); when that passes 200 ms it is done on every fourth line or rarer
@@ -181,10 +186,11 @@ static STREAM_ANON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 #[cfg(target_vendor = "apple")]
 fn log_parts(footprint: u64, compressed: u64, scan: bool) {
     use crate::modules::{dstorage, xmem_physical};
+    use baremetal_core::trace_counters::{BUFFER_VIEWS_KEPT, BUFFER_VIEWS_MADE};
     let mb = |bytes: usize| (bytes >> 20) as u64;
     let counts = mem::vm_counts();
     let internal = mb(counts.internal);
-    let (heap, heap_held) = mem::heap().map_or((0, 0), |(used, held)| (mb(used), mb(held)));
+    let (heap_blocks, heap, heap_held) = mem::heap().map_or((0, 0, 0), |(blocks, used, held)| (blocks, mb(used), mb(held)));
     let pools = xmem_physical::pools();
     let pool_mib: u64 = pools.iter().map(|p| mb(p.len)).sum();
     // -1: not counted on this line.
@@ -264,6 +270,9 @@ fn log_parts(footprint: u64, compressed: u64, scan: bool) {
         graphics = mb(counts.graphics),
         heap,
         heap_held,
+        heap_blocks,
+        buffer_views_kept = BUFFER_VIEWS_KEPT.load(Ordering::Relaxed),
+        buffer_views_made = BUFFER_VIEWS_MADE.load(Ordering::Relaxed),
         rust_large = rust_large >> 20,
         alloc_refused = crate::heap_watch::refused().0,
         alloc_retried = crate::heap_watch::refused().1,
@@ -333,6 +342,32 @@ fn log_phone() {
     *before = Some(now);
 }
 
+/// How many places that hold large blocks are named at most, and from how many bytes of them on. A run
+/// that follows blocks under 1 MiB (`BAREMETAL_HEAP_OWNERS_KIB`) looks for owners of little each.
+#[cfg(any(target_vendor = "apple", test))]
+fn named_owners(followed_from: usize) -> (usize, u64) {
+    if followed_from < 1 << 20 { (40, 1 << 20) } else { (12, 8 << 20) }
+}
+
+/// `BAREMETAL_HEAP_OWNERS_KIB`: the size from which heap blocks are followed (KiB), and after a comma the
+/// minutes between two counts of all blocks by kind (`heap_kinds`; none without).
+#[cfg(any(target_vendor = "apple", test))]
+fn heap_owners(raw: &str) -> (Option<usize>, Option<u64>) {
+    let (kib, minutes) = raw.split_once(',').unwrap_or((raw, ""));
+    (kib.trim().parse().ok(), minutes.trim().parse().ok().filter(|&m| m != 0))
+}
+
+/// Follows heap blocks from the size [`heap_owners`] gives; returns its minutes.
+#[cfg(target_vendor = "apple")]
+fn follow_heap_owners() -> Option<u64> {
+    let (kib, minutes) = heap_owners(&baremetal_core::switches::HEAP_OWNERS_KIB.var().ok()?);
+    if let Some(kib) = kib {
+        let from = crate::heap_watch::follow_from(kib.saturating_mul(1024));
+        tracing::info!(from_kib = from >> 10, "footprint: heap blocks are followed by the place that asked for them from this size");
+    }
+    minutes
+}
+
 /// Every sixth line: the host heap's large blocks by size, and the places that hold the most.
 #[cfg(target_vendor = "apple")]
 fn log_heap() {
@@ -347,8 +382,9 @@ fn log_heap() {
         );
     }
     tracing::info!("footprint: heap large blocks made by Rust code, live, by size:{classes}");
-    let (places, unplaced) = crate::heap_watch::places(12);
-    for place in places.iter().filter(|p| p.live_bytes >= 8 << 20) {
+    let (most, from_bytes) = named_owners(crate::heap_watch::followed_from());
+    let (places, unplaced) = crate::heap_watch::places(most);
+    for place in places.iter().filter(|p| p.live_bytes >= from_bytes) {
         let mut at = String::new();
         #[cfg(target_arch = "aarch64")]
         for (i, &frame) in place
@@ -407,20 +443,23 @@ pub fn start() {
         let Some(seconds) = period() else {
             return;
         };
-        // `BAREMETAL_HEAP_OWNERS_KIB`: 1 MiB unless set; a lower size names more owners and walks more stacks.
+        // 1 MiB unless set; a lower size names more owners and walks more stacks.
         #[cfg(target_vendor = "apple")]
-        if let Some(kib) = baremetal_core::switches::HEAP_OWNERS_KIB.var().ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-            let from = crate::heap_watch::follow_from(kib.saturating_mul(1024));
-            tracing::info!(from_kib = from >> 10, "footprint: heap blocks are followed by the place that asked for them from this size");
-        }
+        let minutes = follow_heap_owners();
         let spawned = std::thread::Builder::new()
             .name("footprint".into())
             .spawn(move || {
                 // Below the title's threads: a count of the pools' pages can take most of a second.
                 #[cfg(target_vendor = "apple")]
                 crate::thread_class::bookkeeping();
+                #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+                let mut kinds = minutes.map(crate::heap_kinds::Counts::every);
                 loop {
                     log(None);
+                    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+                    if let Some(kinds) = &mut kinds {
+                        kinds.if_due();
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(seconds));
                 }
             });
@@ -463,6 +502,18 @@ mod tests {
         assert!(scan_now(300, 3));
         assert!(!scan_now(900, 7));
         assert!(scan_now(900, 8));
+    }
+
+    #[test]
+    fn a_run_that_follows_small_owners_names_them_and_counts_all_blocks_when_told_to() {
+        assert_eq!(heap_owners("128"), (Some(128), None));
+        assert_eq!(heap_owners(" 128 , 5 "), (Some(128), Some(5)));
+        assert_eq!(heap_owners(",5"), (None, Some(5)));
+        assert_eq!(heap_owners("128,0"), (Some(128), None));
+        assert_eq!(heap_owners("on"), (None, None));
+        // 26 MiB of one run came in blocks of some hundred KiB that no line named.
+        assert_eq!(named_owners(1 << 20), (12, 8 << 20));
+        assert_eq!(named_owners(128 << 10), (40, 1 << 20));
     }
 
     #[test]

@@ -24,6 +24,9 @@ mod title_profile;
 /// The system's allocator with large blocks counted by size and by where they were asked for.
 #[cfg(target_vendor = "apple")]
 pub mod heap_watch;
+/// Every block of the host heap counted by size and by class, now and then (`BAREMETAL_HEAP_OWNERS_KIB`).
+#[cfg(any(all(target_vendor = "apple", target_arch = "aarch64"), test))]
+mod heap_kinds;
 /// On the phone, Rust code allocates through [`heap_watch`] (the system's allocator, counting). An application
 /// that sets a global allocator of its own cannot be linked with this crate for iOS.
 #[cfg(target_os = "ios")]

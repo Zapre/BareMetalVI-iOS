@@ -11,6 +11,13 @@ pub static TITLE_CRT_HEAP: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
 /// Calls to unimplemented imports that returned 0 (`--unimplemented zero`, `baremetal-hle`'s
 /// unserved-import thunk), for `baremetal-gpu`'s "dropped or zeroed work so far" line (#17).
 pub static UNIMPLEMENTED_ZEROS: AtomicU64 = AtomicU64::new(0);
+
+/// Texture views of buffers that `baremetal-metal` keeps now for the next time, and made since
+/// launch (its `buffer_views`), for `baremetal-hle`'s footprint line: two blocks of the process
+/// heap each, which the GPU's driver asks for.
+pub static BUFFER_VIEWS_KEPT: AtomicU64 = AtomicU64::new(0);
+pub static BUFFER_VIEWS_MADE: AtomicU64 = AtomicU64::new(0);
+
 /// Whether totals are kept: `BAREMETAL_TRACE_FRAME_TIME` is on (read once).
 pub fn totals_on() -> bool {
     crate::switch_on!(crate::switches::TRACE_FRAME_TIME)
