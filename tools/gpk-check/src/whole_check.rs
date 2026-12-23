@@ -498,7 +498,11 @@ impl Archive<'_> {
                 Some(e) if e.codec == gpk::CHUNKED && e.flags & gpk::REPLACED != 0 => {
                     self.sound(&e, at, &have)
                 }
-                _ => Verdict::Missing("differs".into()),
+                // the reader says itself that these are not the original's: a stream in place of one given up
+                e => match e.as_ref().and_then(|e| self.stream_reduction(e)) {
+                    Some(k) => Verdict::Reduced(k),
+                    None => Verdict::Missing("differs".into()),
+                },
             },
             Err(e @ Error::NoOriginal { .. }) => {
                 match row.as_ref().and_then(|e| self.stream_reduction(e)) {
