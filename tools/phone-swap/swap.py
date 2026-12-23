@@ -1,15 +1,19 @@
 """Replaces archives in the phone's offline folder by complete ones, over USB, with the game closed, and can go back.
 
-  python -B swap.py make <plan folder> --new <folder> [--new <folder over it>] --copies copies.json --build <n> [--build <n>]
+  python -B swap.py make <plan folder> --new <folder> [--new <folder over it>] --copies copies.json --app <the installed .ipa>
+                                                              [--films films.bin]    (--build <n> for packs of the old form)
   python -B swap.py status <plan folder>                      this PC only: where every archive stands, what comes next
   python -B swap.py look   <plan folder>                      phone, reads only: is it what the last receipt says?
   python -B swap.py saves  <plan folder>                      a copy of the game's saves on this PC
   python -B swap.py keep   <plan folder> <archive> [--what old|versions]    reads the phone's files whole: equal to the
                                                               copy on this PC? One that has no copy here gets one
+  python -B swap.py films  <plan folder>                      the film file: sends it, reads it back, and notes whether the
+                                                              game's log says that the phone plays a clip of it
   python -B swap.py put    <plan folder> <archive> [--side old]    writes under names of its own and reads back; no more
   python -B swap.py switch <plan folder> <archive>            renames: the new files in, the old ones set aside
   python -B swap.py back   <plan folder> <archive>            the old files again: by renaming, or from this PC's copy
   python -B swap.py next   <plan folder>                      put + switch in the order of the plan, until room runs out
+                                                              (--as-room-comes: begin though the whole set does not fit)
   python -B swap.py delete <plan folder> <archive> --what aside|versions|active --yes-delete <archive>
                                                               the only command that deletes, one archive at a time
 Everything that touches the phone needs C:/port/pmd3/venv/Scripts/python.exe; `--stand-in <folder>` plays the phone.
@@ -17,12 +21,15 @@ Everything that touches the phone needs C:/port/pmd3/venv/Scripts/python.exe; `-
 Two sides of every archive, `old` and `new`, each a set of files `<archive>.gpk<suffix>` with an exact copy on this PC.
 A side is written as `<archive>.gpk.pending-<id><suffix>` and set aside as `<archive>.gpk<suffix>.prior-<id>`; the ids
 come from the plan, so a later run knows its own files without any note. The reader opens exact names only.
+Packs that `repack.py` made need an app that reads them: `make` looks into the .ipa for it. Packs with the films cut out
+(`"n film"` in their marker) are whole only together with the film file: none of them is switched in before that file was
+read back, `baremetal.env` has BAREMETAL_FILMS=on, and the log of this build says that the phone played a clip of it.
 While anything is half done a file `archives-are-being-replaced.gpk.done` lies in the folder. In offline mode the app
 does not start the game when it finds a marker without its pack, and names it; so nothing half old and half new, and no
 set with an archive missing, can be played. The archive's own marker also goes first and comes last.
 After a break run the same command again. Nothing outside the archive folder is ever written.
 """
-import argparse, asyncio, hashlib, json, os, re, shutil, sys, time, traceback
+import argparse, asyncio, hashlib, json, os, plistlib, re, shutil, sys, time, traceback, zipfile
 from contextlib import aclosing
 from pathlib import Path
 
@@ -32,6 +39,10 @@ LIVE = Path('D:/port/ios/tools-phone')                      # the proven USB con
 FORMAT, PART = 'gpk-swap-plan-v1', 1 << 30                  # a file is compared in parts, so that a wrong byte costs one part
 STEP, READ, PATIENCE = 1 << 20, 4 << 20, 60                 # bytes per write and per read, seconds for one of them
 SHUT, OFFLINE = PREFIX + 'archives-are-being-replaced.gpk.done', '/Documents/offline'      # see above; the second: the app's marker for offline mode, not needed by a build made for it
+FILMS, ALONE, ENV = PREFIX + 'films/films.bin', PREFIX + 'films/films.alone', '/Documents/baremetal.env'   # the film file; the app's marker that the packs hold no other form of these films; the settings
+READS = b'packed streams rebuilt for plain reads'           # texts of the app that only a build with the code has: the reader of repack.py's packs,
+PLAYS = b'the video hardware plays this clip'               # the film player (and what it logs when it plays a clip),
+LEVELS = b'the packs leave out the texture levels'          # and the guard that no setting asks for texture levels the packs lack
 SUFFIXES = ('', '.add', '.more', '.extra', '.done')         # the marker last
 ASIDE = re.compile(r'\.prior-[0-9a-f]{32}$')
 GAME = 'baremetal'
@@ -86,6 +97,28 @@ def order(rows, free, floor):
     return out
 
 
+def lacking(rows, free, floor):
+    """How many bytes more must be free before every archive fits (to a tenth of a GB; 0: they do)."""
+    fits = lambda more: all(s[1] != 'does not fit' for s in order(rows, free + more, floor)); lo, hi = 0, 1 << 40
+    if fits(0): return 0
+    while hi - lo > 1e8: mid = (lo + hi) // 2; lo, hi = (lo, mid) if fits(mid) else (mid, hi)
+    return hi
+
+
+def inside_app(path):
+    """(build number, the program's bytes) of an .ipa."""
+    with zipfile.ZipFile(path) as z:
+        info = [n for n in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', n)]; need(len(info) == 1, f'{path}: no app in it')
+        about = plistlib.loads(z.read(info[0])); return str(about['CFBundleVersion']), z.read(info[0].rsplit('/', 1)[0] + '/' + about['CFBundleExecutable'])
+
+
+def wants(marker, pack):
+    """What the app must have for this pack: {'reader', 'films', 'levels'}, from the marker repack.py wrote and the pack's own version."""
+    with open(pack, 'rb') as f: head = f.read(8)
+    out = {'reader'} if 'n CPU ms' in marker or head[:4] == b'GPK2' and head[4:8] != b'\2\0\0\0' else set()
+    return out | ({'films'} if marker.get('n film') else set()) | ({'levels'} if marker.get('n never shown') else set())
+
+
 def newest(store):
     got = [*store.glob('published-*.json'), *store.glob('undone-*.json')]; need(got, f'no receipt in {store}')
     return max(got, key=lambda p: (p.stat().st_mtime_ns, p.name))
@@ -95,6 +128,7 @@ def make(a, say):
     """The plan: this PC only. Reads every new file whole."""
     origin = a.state or newest(a.store); state = json.loads(origin.read_text()); need(not (a.plan / 'plan.json').exists(), f'{a.plan} holds a plan already')
     copies = json.loads(a.copies.read_text()) if a.copies else {}; a.plan.mkdir(parents=True, exist_ok=True); rows = {}
+    build, program = inside_app(a.app) if a.app else (None, b''); need(not a.app or not a.build or a.build == [build], f'{a.app} is build {build}, not {a.build}')
     families = {}
     for k, v in state['active'].items(): x, s = split(k[len(PREFIX):]); families.setdefault(x, {})[s] = v
     versions = {}
@@ -111,21 +145,28 @@ def make(a, say):
         need('.done' in found, f'{found[""]}: no marker beside it'); new = []
         for s in SUFFIXES[:-1]:
             if s in found: n, h, parts = digest(found[s], a.part); new.append(dict(suffix=s, file=str(found[s]), length=n, sha256=h, parts=parts)); say(f'{x}.gpk{s}: {n:,} bytes')
-        marker = json.loads(found['.done'].read_text() or '{}'); need(marker.get('pack') in (None, new[0]['length']), f'{x}: the marker names another length')
+        marker = json.loads(found['.done'].read_text() or '{}'); need(marker.get('pack') in (None, new[0]['length']), f'{x}: the marker names another length'); must = wants(marker, found[''])
+        need('reader' not in must or READS in program, f'{x}: a pack of the new form, and ' + (f'the app {a.app} cannot read it' if a.app else 'nothing shows that the installed app can read it: give its .ipa with --app'))
+        need('films' not in must or PLAYS in program, f'{x}: its films are cut out, and the app has no film player: give the .ipa of one that has, or a pack with its films')
+        need('films' not in must or a.films, f'{x}: its films are cut out: give the film file with --films')
+        if 'levels' in must and LEVELS not in program: say(f'{x}: WITHOUT the texture levels the phone does not show, and this app shows them if a setting asks: BAREMETAL_TEXTURE_DROP_TOP_MIP=2,retained must stay in baremetal.env')
         p = a.plan / 'markers' / (x + '.gpk.done'); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(json.dumps({**marker, 'pack': new[0]['length'], 'sha256': new[0]['sha256']}).encode())
         n, h, parts = digest(p, a.part); new.append(dict(suffix='.done', file=str(p), length=n, sha256=h, parts=parts))
         old = [dict(suffix=s, length=v[0], time=v[1], copy=copy(x + '.gpk' + s, v[0])) for s, v in sorted(families[x].items(), key=lambda q: SUFFIXES.index(q[0]))]
         same = lambda side, key: {f['suffix']: key(f) for f in side if f['suffix'] != '.done'}
         if same(new, lambda f: f['sha256']) == same(old, lambda f: (f['copy'] or {}).get('sha256')): say(f'{x}: the phone has this very file'); continue
-        rows[x] = dict(new=new, old=old, versions=[dict(name=v, length=n, copy=copy(v, n)) for v, n in sorted(versions.get(x, ()))])
+        rows[x] = dict(new=new, old=old, films='films' in must, versions=[dict(name=v, length=n, copy=copy(v, n)) for v, n in sorted(versions.get(x, ()))])
     if skipped: say(f'{len(skipped)} archives have no new form and stay as they are: {", ".join(skipped[:5])}')
     size = lambda side: sum(f['length'] for f in side); free = a.free or state.get('free'); need(free, 'the receipt names no free space: give --free')
-    steps = order({x: (size(r['old']), size(r['new'])) for x, r in rows.items()}, free + (sum(state['retained'].values()) if a.versions_go else 0), a.floor * 1e9); unfit = [s[0] for s in steps if s[1] == 'does not fit']
-    plan = dict(format=FORMAT, name=a.plan.name, made=time.strftime('%Y-%m-%d %H:%M:%S'), state=str(origin), builds=a.build or [state['build']], floor=int(a.floor * 1e9), part=a.part, free=free, unfit=unfit, archives={s[0]: rows[s[0]] for s in steps})
+    films = None
+    if a.films and any(r['films'] for r in rows.values()): n, h, parts = digest(a.films, a.part); films = dict(file=str(a.films), length=n, sha256=h, parts=parts); say(f'the film file: {n:,} bytes' + (', on the phone already' if a.films_there else ', goes first'))
+    sizes = {x: (size(r['old']), size(r['new'])) for x, r in rows.items()}; room = free + (sum(state['retained'].values()) if a.versions_go else 0) - (films['length'] if films and not a.films_there else 0)
+    steps = order(sizes, room, a.floor * 1e9); unfit = [s[0] for s in steps if s[1] == 'does not fit']
+    plan = dict(format=FORMAT, name=a.plan.name, made=time.strftime('%Y-%m-%d %H:%M:%S'), state=str(origin), builds=[build] if a.app else a.build or [state['build']], films=films, floor=int(a.floor * 1e9), part=a.part, free=free, unfit=unfit, archives={s[0]: rows[s[0]] for s in steps})
     (a.plan / 'plan.json').write_text(json.dumps(plan, indent=1)); table(steps, say); none = [f'{x}.gpk{f["suffix"]}' for x, r in rows.items() for f in r['old'] if not f['copy']]
     say(f'{len(rows)} archives, {gb(sum(size(r["old"]) for r in rows.values()))} now, {gb(sum(size(r["new"]) for r in rows.values()))} new; {len(none)} old files without a copy on this PC' + (': ' + ', '.join(none[:8]) if none else ''))
     total = sum(size(r['new']) for r in rows.values()); say(f'writing and reading back: about {2 * total / SPEED / 60:.0f} minutes; reading the old files for `keep`: about {sum(size(r["old"]) for r in rows.values()) / SPEED / 60:.0f}')
-    if unfit: say(f'NOT ENOUGH ROOM for {len(unfit)} archives: {", ".join(unfit[:8])}: `next` will not begin' + ('' if a.versions_go else '; look at it with --versions-go too'))
+    if unfit: say(f'NOT ENOUGH ROOM for {len(unfit)} archives: {", ".join(unfit[:8])}: {gb(lacking(sizes, room, a.floor * 1e9))} more must become free; `next` will not begin' + ('' if a.versions_go else '; look at it with --versions-go too'))
 
 
 def table(steps, say):
@@ -148,6 +189,7 @@ def usb():
                 locked = bool(await ld.get_value(key='PasswordProtected'))
                 async with InstallationProxyService(ld) as inst: build = (await inst.get_apps(bundle_identifiers=[BUNDLE]))[BUNDLE]['CFBundleVersion']
                 free = int(await ld.get_value(domain='com.apple.disk_usage', key='AmountDataAvailable'))
+                self.offered = await ld.get_value(domain='com.apple.disk_usage', key='TotalDataAvailable')     # (only shown: what iOS says beside the really free bytes; nothing is decided by it)
                 async with OsTraceService(ld) as trace: names = [str(p.get('ProcessName') or '') for p in (await asyncio.wait_for(trace.get_pid_list(), 15))['Payload'].values()]
             need(any(names), 'the phone named no process at all')
             return free, build, locked, any(GAME in n.lower() for n in names)
@@ -161,7 +203,7 @@ class Docs:
     """The phone's files, with the rule that nothing outside the archive folder can be changed and no name is ever
     written over; `may_delete` holds the only paths that can be removed."""
     def __init__(self, raw): self.raw, self.may_delete = raw, set()
-    def inside(self, k): need(k.startswith(PREFIX) and '..' not in k.split('/') and '.gpk' in k, f'refused: {k} is not an archive file')
+    def inside(self, k): need(k == FILMS or k.startswith(PREFIX) and '..' not in k.split('/') and '.gpk' in k, f'refused: {k} is not an archive file')
 
     async def meta(self, k):
         m = await now(self.raw.stat(k)); need(m['st_ifmt'] == 'S_IFREG', f'{k} is not a file'); return [int(m['st_size']), m['st_mtime'].isoformat()]
@@ -183,6 +225,25 @@ class Docs:
         fd = await now(self.raw.fopen(SHUT, 'w'))
         try: await now(self.raw.fwrite(fd, b'{"why": "swap.py is replacing archives; it removes this file when every archive is whole"}'))
         finally: await now(self.raw.fclose(fd))
+
+    async def text(self, k, most=64 << 20):
+        """A small file outside the archive folder, for reading; b'' if there is none. Of a longer one the end."""
+        d, leaf = k.rsplit('/', 1)
+        for part in range(2, d.count('/') + 1):
+            up = '/'.join(d.split('/')[:part])
+            if d.split('/')[part] not in await now(self.raw.listdir(up)): return b''
+        if leaf not in await now(self.raw.listdir(d)): return b''
+        size = (await self.meta(k))[0]; return b''.join([b async for b in self.read(k, max(0, size - most), size, Count(lambda *_: 0, '', size))])
+
+    async def film_folder(self):
+        if 'films' not in await now(self.raw.listdir(PREFIX.rstrip('/'))): await now(self.raw.makedirs(FILMS.rsplit('/', 1)[0]))
+        return set(await now(self.raw.listdir(FILMS.rsplit('/', 1)[0])))
+
+    async def alone(self, there):
+        """The app's marker that the packs hold these films in no other form: made and taken away here only."""
+        have = ALONE.rsplit('/', 1)[1] in await self.film_folder()
+        if there and not have: await now(self.raw.fclose(await now(self.raw.fopen(ALONE, 'w'))))
+        if have and not there: await now(self.raw.rm_single(ALONE))
 
     async def reopen(self):
         if SHUT.rsplit('/', 1)[1] in await now(self.raw.listdir(PREFIX.rstrip('/'))): await now(self.raw.rm_single(SHUT))
@@ -303,7 +364,38 @@ class Swap:
     async def open_again(self, docs):
         """Lets the game start again, if every archive of the plan has one whole side in use."""
         if lost := [x for x in self.plan['archives'] if not self.now(x)]: return self.say(f'the game stays shut: {", ".join(lost[:4])} is not whole')
+        if self.plan.get('films') and self.journal.last('alone') and not any(r.get('films') and self.now(x) == 'new' for x, r in self.plan['archives'].items()): await docs.alone(False)
         await docs.reopen()
+
+    # -- the film file
+    def film_row(self): return dict(self.plan['films'], suffix='')
+    def film_pending(self): return f'{PREFIX}films/films.gpk.pending-{self.id("films", "new")}'
+
+    async def films(self, docs):
+        """Sends the film file, reads it back, brings it in; then notes whether this build has played a clip of it."""
+        need(self.plan.get('films'), 'no pack of this plan needs a film file'); f = self.film_row(); names = await docs.film_folder(); k = self.film_pending(); leaf = FILMS.rsplit('/', 1)[1]
+        if leaf not in names:
+            have = (await docs.meta(k))[0] if k.rsplit('/', 1)[1] in names else 0; need(have <= f['length'], f'{k}: longer than its original'); good = self.journal.last('checked', name=k, sha256=f['sha256']); done = good['size'] if good and good['size'] <= have else 0
+            for turn in range(3):
+                have = await self.write(docs, k, f, have); bad = await self.check(docs, k, f, done, have) if have > done else None
+                if bad is None: break
+                done = have = bad[1]; await docs.cut(k, have)
+            else: raise Stop(f'{k}: read back differs three times')
+            await self.gate(); await docs.rename(k, FILMS)
+        size, when = await docs.meta(FILMS); need(size == f['length'], f'another film file is on the phone: {size:,} bytes, not {f["length"]:,}')
+        if not self.film_proven([size, when]): need(await self.check(docs, FILMS, f, 0, size) is None, 'the film file on the phone is not the one of this plan')
+        log = await docs.text(LOG); mine = b'=== baremetal-ios' + log.rsplit(b'=== baremetal-ios', 1)[-1]
+        if b'(' + self.build.encode() in mine[:200] and PLAYS in mine and b'played all the same' not in mine and b'stays with the title' not in mine:
+            self.journal.add('played', build=self.build, sha256=f['sha256']); self.say('the film file is right, and the last launch played a clip of it')
+        else: self.say('the film file is right. The last launch played no clip of it, or not every one: set BAREMETAL_FILMS=on in baremetal.env, open the game, watch a film, close the game, then `films` again')
+
+    def film_proven(self, meta): return any(r['what'] == 'checked' and r['name'] in (FILMS, self.film_pending()) and r['sha256'] == self.plan['films']['sha256'] and [r['size'], r['time']] == meta for r in self.journal.rows)
+
+    async def films_ready(self, docs):
+        """Without the film file, the switch and a phone that plays it, the title would read zeros where its films were."""
+        need(FILMS.rsplit('/', 1)[1] in await docs.film_folder() and self.film_proven(await docs.meta(FILMS)), 'the films are cut out of this pack and the film file is not on the phone, or not read back: `films` first')
+        on = [l.split(b'=', 1)[1].strip().strip(b'"\'').lower() for l in (await docs.text(ENV)).splitlines() if l.strip().startswith(b'BAREMETAL_FILMS=')]; need(on and on[-1] in (b'on', b'1'), 'the films are cut out of this pack, and baremetal.env does not say BAREMETAL_FILMS=on')
+        need(self.journal.last('played', build=self.build, sha256=self.plan['films']['sha256']), f'nobody has seen build {self.build} play the film file: `films` says what to do')
 
     async def close_game(self, docs):
         """From here on the app does not start the game; whoever started it just before is seen by the second look."""
@@ -379,6 +471,7 @@ class Swap:
         for s in sorted(go, key=lambda s: s != '.done'): k = self.name(x, s); moves.append([k, self.aside(x, other, s), *seen[k]])       # the old marker first
         for s in sorted(come, key=lambda s: s == '.done'): k = source(x, side, s); moves.append([k, self.name(x, s), *seen[k]])        # the new marker last
         names = {n.casefold() for n in seen}; left = {m[0].casefold() for m in moves}; need(not [m for m in moves if m[1].casefold() in names - left], f'{x}: a target name is taken')
+        if side == 'new' and self.row(x).get('films'): await self.films_ready(docs); self.journal.add('alone'); await docs.alone(True)
         await self.close_game(docs); free = self.free; t = self.journal.add('begin', n=len(self.journal.rows), kind='switch', archive=x, side=side, moves=moves, digests={self.name(x, s): f['sha256'] for s, f in come.items()}); self.say(f'{x}: {len(moves)} renames, {gb(free)} free')
         await self.finish(docs, t, seen)
 
@@ -488,8 +581,9 @@ class Swap:
             size = lambda side: sum(f['length'] for f in r[side]); beside = [s for s in ('old', 'new') if self.set_aside(x, s)]
             self.say(f'  {x:<62} in use: {self.now(x) or "NONE":<5} old {gb(size("old")):>9} new {gb(size("new")):>9}' + (f'; set aside: {", ".join(beside)}' if beside else ''))
 
-    async def next(self, docs):
-        need(not self.plan.get('unfit'), f'the whole set does not fit ({", ".join(self.plan.get("unfit", [])[:4])}): nothing is begun; single archives can still be done with `put` and `switch`')
+    async def next(self, docs, anyway=False):
+        if self.plan.get('films') and any(r.get('films') and self.now(x) != 'new' for x, r in self.plan['archives'].items()): await self.films_ready(docs)      # (before the first archive, not at the eighteenth)
+        need(anyway or not self.plan.get('unfit'), f'the whole set does not fit ({", ".join(self.plan.get("unfit", [])[:4])}): nothing is begun; single archives can still be done with `put` and `switch`, or all that find room with --as-room-comes')
         for x in self.plan['archives']:
             if self.now(x) == 'new': continue
             try: await self.put(docs, x, 'new')
@@ -500,16 +594,17 @@ class Swap:
         self.say('every archive of the plan is in its new form')
 
     async def do(self, a):
-        need(a.command in ('next', 'look', 'saves') or a.archive, 'name one archive')
+        need(a.command in ('next', 'look', 'saves', 'films') or a.archive, 'name one archive')
         async with self.phone.documents() as raw:
-            docs = Docs(raw); seen = await self.begin(docs, a.command == 'look'); x = a.archive; self.say(f'the phone holds what {self.origin.name} says; build {self.build}; {gb(self.free)} free')
+            docs = Docs(raw); seen = await self.begin(docs, a.command == 'look'); x = a.archive; self.say(f'the phone holds what {self.origin.name} says; build {self.build}; {gb(self.free)} free' + (f' (iOS also names {gb(int(offered))}; nothing here counts on that)' if (offered := getattr(self.phone, 'offered', None)) else ''))
             if x: self.row(x)
             if a.command == 'look': return
             if a.command == 'saves': return await self.saves(docs)
             if a.command == 'keep': return await self.keep(docs, x, a.what or 'old', seen)
             if a.command == 'put': return await self.put(docs, x, a.side)
             if a.command == 'switch': return await self.switch(docs, x, 'new')
-            if a.command == 'next': return await self.next(docs)
+            if a.command == 'next': return await self.next(docs, a.as_room_comes)
+            if a.command == 'films': return await self.films(docs)
             if a.command == 'delete': need(a.what in ('aside', 'versions', 'active'), 'say --what'); return await self.delete(docs, x, a.what, a.yes_delete, seen)
             if a.command == 'back':
                 if not self.set_aside(x, 'old'): await self.put(docs, x, 'old')
@@ -539,10 +634,12 @@ class Alone:
 
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('command', choices='make status look saves keep put switch back next delete'.split()); p.add_argument('plan', type=Path); p.add_argument('archive', nargs='?')
+    p.add_argument('command', choices='make status look saves films keep put switch back next delete'.split()); p.add_argument('plan', type=Path); p.add_argument('archive', nargs='?')
     p.add_argument('--what', choices=('old', 'aside', 'versions', 'active')); p.add_argument('--side', choices=('new', 'old'), default='new'); p.add_argument('--yes-delete', metavar='ARCHIVE')
     p.add_argument('--store', type=Path, default=STORE); p.add_argument('--stand-in', type=Path, help='a folder that plays the phone')
     p.add_argument('--new', type=Path, action='append', default=[]); p.add_argument('--copies', type=Path); p.add_argument('--build', action='append'); p.add_argument('--state', type=Path); p.add_argument('--archives', nargs='*')
+    p.add_argument('--app', type=Path, help='make: the .ipa that is installed; its build number and what it can read are taken from it'); p.add_argument('--films', type=Path, help='make: the film file that goes with packs whose films are cut out'); p.add_argument('--films-there', action='store_true', help='make: the film file is on the phone already, its room is used')
+    p.add_argument('--as-room-comes', action='store_true', help='next: begin although the whole set does not fit now; it stops at the floor, with every archive whole')
     p.add_argument('--versions-go', action='store_true', help='make: reckon with the room of the older versions (they still go only by `delete`)')
     p.add_argument('--floor', type=float, default=4, help='GB that always stay free (4)'); p.add_argument('--free', type=int, help='bytes free, if not the receipt\'s'); p.add_argument('--part', type=int, default=PART)
     return p.parse_args(argv)

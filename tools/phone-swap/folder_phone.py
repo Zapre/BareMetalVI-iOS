@@ -46,6 +46,7 @@ class Afc:
         if not p.is_dir(): raise FileNotFoundError(d)
         return ['.', '..'] + sorted(os.listdir(p))
 
+    async def makedirs(self, d): self.phone.step('makedirs', d); self.at(d).mkdir(parents=True, exist_ok=True); self.phone.step('makedirs', d, True)
     async def stat(self, k):
         self.phone.step('stat', k); p = self.at(k); s = p.stat()        # (raises when it is not there)
         return {'st_ifmt': 'S_IFDIR' if p.is_dir() else 'S_IFREG', 'st_size': s.st_size, 'st_mtime': datetime.datetime.fromtimestamp(round(s.st_mtime))}

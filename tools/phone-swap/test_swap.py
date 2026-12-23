@@ -2,7 +2,7 @@
 
   python -B -m unittest test_swap      (from this folder; about a minute)
 """
-import asyncio, hashlib, json, os, random, shutil, sys, tempfile, unittest
+import asyncio, hashlib, json, os, plistlib, random, shutil, sys, tempfile, unittest, zipfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import folder_phone, swap
@@ -81,6 +81,45 @@ class Plan(World):
     def test_status(self): self.run_('status'); self.assertIn('in use: old', ' '.join(self.said))
     def test_look_changes_nothing(self):
         ph = self.run_('look'); self.assertFalse([x for x in ph.log if x[0] in ('fopen w', 'fopen a', 'fwrite', 'rename', 'rm', 'truncate')]); self.receipt_true()
+
+
+class Needs(World):
+    """Packs of the new form: an app that reads them; films that were cut out: the film file, and a phone that plays it."""
+    def app(self, *texts, build='7'):
+        p = self.dir / 'app.ipa'
+        with zipfile.ZipFile(p, 'w') as z: z.writestr('Payload/X.app/Info.plist', plistlib.dumps(dict(CFBundleVersion=build, CFBundleExecutable='X'))); z.writestr('Payload/X.app/X', b'..'.join((b'code', *texts, b'more')))
+        return str(p)
+    def new(self, *more, **marker):
+        shutil.rmtree(self.plan, ignore_errors=True); (self.dir / 'new' / (B + '.gpk.done')).write_text(json.dumps(marker)); self.run_('make', '--new', str(self.dir / 'new'), '--copies', str(self.dir / 'copies.json'), '--floor', str(4 * MB / 1e9), '--part', str(PART), '--archives', B, *more)
+    def refused(self, text, *more, **marker):
+        with self.assertRaises(Stop) as e: self.new(*more, **marker)
+        self.assertIn(text, str(e.exception))
+
+    def test_an_app_that_cannot_read_the_packs(self):
+        new = {'n CPU ms': 5}; self.refused('nothing shows', **new); self.refused('nothing shows', '--build', '7', **new); self.refused('cannot read it', '--app', self.app(), **new); self.refused('not [', '--app', self.app(swap.READS), '--build', '8', **new)
+        self.new('--app', self.app(swap.READS, build='9'), **new); self.assertEqual(json.loads((self.plan / 'plan.json').read_text())['builds'], ['9']); self.fails('the app is build 7', 'put', B)
+        self.new('--app', self.app(swap.READS), **new); self.run_('put', B); self.new(**{'made': 1})
+        self.said.clear(); self.new('--app', self.app(swap.READS), **new, **{'n never shown': 3}); self.assertIn('DROP_TOP_MIP', ' '.join(self.said)); self.said.clear(); self.new('--app', self.app(swap.READS, swap.LEVELS), **new, **{'n never shown': 3}); self.assertNotIn('DROP_TOP_MIP', ' '.join(self.said))
+        p = self.dir / 'new' / (B + '.gpk'); p.write_bytes(b'GPK2\3\0\0\0' + p.read_bytes()[8:]); self.refused('nothing shows', made=1)
+
+    def test_films_that_were_cut_out(self):
+        cut = {'n CPU ms': 5, 'n film': 2}; film = self.dir / 'films.bin'; film.write_bytes(rnd(2 * MB + 9, 'films')); reader = self.app(swap.READS)
+        self.refused('no film player', '--app', reader, **cut); both = self.app(swap.READS, swap.PLAYS); self.refused('--films', '--app', both, **cut); self.new('--app', both, '--films', str(film), **cut)
+        bin_, alone, env, log = (self.top / 'Documents' / x for x in ('bootpack/films/films.bin', 'bootpack/films/films.alone', 'baremetal.env', 'logs/baremetal.log')); log.parent.mkdir()
+        ph = self.phone(); self.fails('`films` first', 'next', phone=ph); self.assertFalse([x for x in ph.log if x[0] == 'fwrite']); self.run_('put', B); self.fails('`films` first', 'switch', B); self.assertEqual(self.in_use(B), 'old')
+        with self.assertRaises(Gone): self.run_('films', phone=self.phone(Broken.at(self, 'fwrite', 'films.gpk', 2, after=True)))
+        self.run_('films'); self.assertEqual(bin_.read_bytes(), film.read_bytes()); self.assertIn('played no clip', self.said[-1]); self.fails('BAREMETAL_FILMS=on', 'switch', B)
+        env.write_text('X=1\nBAREMETAL_FILMS=on\n'); self.fails('nobody has seen', 'switch', B)
+        head = '=== baremetal-ios 0.1.0 (7-B-x) started ===\n'; good = 'films: the video hardware plays this clip archive=x'
+        for text in ('', good + '\n' + head, good + '\nfilms: this clip stays with the title\'s library: x', good.replace('7', '6')): log.write_text((head if text != good else head.replace('7', '6')) + text); self.run_('films'); self.assertIn('played no clip', self.said[-1])
+        log.write_text(head + good); self.run_('films'); self.assertFalse(alone.exists()); env.write_text('BAREMETAL_FILMS=on\nBAREMETAL_FILMS=0\n'); self.fails('BAREMETAL_FILMS=on', 'switch', B); env.write_text('BAREMETAL_FILMS=on'); self.assertEqual(self.in_use(B), 'old')
+        self.run_('switch', B); self.assertEqual(self.in_use(B), 'new'); self.assertTrue(alone.exists()); self.run_('back', B); self.assertEqual(self.in_use(B), 'old'); self.assertFalse(alone.exists())
+        b = bytearray(film.read_bytes()); b[7] ^= 1; bin_.write_bytes(b); self.fails('`films` first', 'switch', B); self.fails('not the one of this plan', 'films')
+
+    def test_as_far_as_the_room_goes(self):
+        self.assertEqual(swap.lacking({'a': (0, 10 << 30)}, 20 << 30, 4 << 30), 0); self.assertAlmostEqual(swap.lacking({'a': (0, 10 << 30)}, 8 << 30, 4 << 30), 6 << 30, delta=2e8)
+        shutil.rmtree(self.plan); self.run_('make', '--new', str(self.dir / 'new'), '--copies', str(self.dir / 'copies.json'), '--floor', str(4 * MB / 1e9), '--part', str(PART), '--free', str(4 * MB)); self.assertIn('more must become free', self.said[-1])
+        self.fails('nothing is begun', 'next'); self.fails('needs the owner', 'next', '--as-room-comes', kind=Room); self.assertEqual((self.in_use(B), self.in_use(A)), ('new', 'old')); self.receipt_true()
 
 
 class Way(World):
