@@ -36,7 +36,6 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / 'tools' / 'ios'
 import link_stubs  # noqa: E402
 import recompile as R  # noqa: E402  its tools, link flags and symbol helpers
 
-STEM = 'game_scarlett_master'
 # The shipping lift's flags (docs/recompiler.md, "Memory ordering"), and two for this header. Without vector-combine a
 # scalar float compare stays an fcmp and a branch; with it clang moves the test into a vector and back (7 to 9
 # instructions instead of 4, and one more each time the result is used).
@@ -54,6 +53,7 @@ def main():
     ap.add_argument('--drop', action='append', default=[])
     ap.add_argument('--librt', type=lambda p: Path(p).resolve())
     ap.add_argument('--order', type=lambda p: Path(p).resolve())
+    ap.add_argument('--stem', default='game_scarlett_master', help='the library to build, lib<stem>.dylib')
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--compile-only', action='store_true')
     a = ap.parse_args()
@@ -128,7 +128,7 @@ def main():
     tbds = link_stubs.write_tbds(link / 'stubs', link_stubs.classify(system))
     lst = link / 'objects.txt'
     lst.write_text('\n'.join(str(o) for o in objects) + '\n')
-    lib = link / f'lib{STEM}.dylib'
+    lib = link / f'lib{a.stem}.dylib'
     order = ['-order_file', a.order] if a.order else []
     t = time.monotonic()
     out = R.must([R.LLD] + R.LINK + ['-install_name', f'@rpath/{lib.name}', '-o', lib, '-filelist', lst] + order + [rt] + tbds)

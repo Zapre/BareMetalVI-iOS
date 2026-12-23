@@ -628,12 +628,13 @@ GVI X128 h_vpmulhrsw(X128 x, X128 y) {
   gv_s32x8 p = __builtin_convertvector(gv_in_s16(x), gv_s32x8) * __builtin_convertvector(gv_in_s16(y), gv_s32x8);
   return gv_out_u16(__builtin_convertvector((gv_u32x8)(((p >> 14) + 1) >> 1), gv_u16));
 }
-/* Unsigned bytes times signed bytes: each product fits 16 bits, so the pair sum saturates as the scalar's. */
+/* Unsigned bytes times signed bytes: each product fits 16 bits, so the pair sum saturates as the scalar's. The even and
+ * the odd bytes are taken inside each word, so nothing has to be sorted afterwards, and what is done to `y` alone (a
+ * table of filter taps as a rule) leaves a loop it does not change in. */
 GVI X128 h_vpmaddubsw(X128 x, X128 y) {
-  gv_s16x16 p = __builtin_convertvector(__builtin_convertvector(gv_in_u8(x), gv_u16x16), gv_s16x16) *
-                __builtin_convertvector(gv_in_s8(y), gv_s16x16);
-  gv_s16 ev = __builtin_shufflevector(p, p, 0, 2, 4, 6, 8, 10, 12, 14);
-  gv_s16 od = __builtin_shufflevector(p, p, 1, 3, 5, 7, 9, 11, 13, 15);
+  gv_u16 a = gv_in_u16(x), b = gv_in_u16(y);
+  gv_s16 ev = (gv_s16)(a & (gv_u16)(0xff)) * ((gv_s16)(b << (gv_u16)(8)) >> (gv_s16)(8));
+  gv_s16 od = (gv_s16)(a >> (gv_u16)(8)) * ((gv_s16)b >> (gv_s16)(8));
   return gv_out_s16(__builtin_elementwise_add_sat(ev, od));
 }
 GVI X128 h_vpavgb(X128 x, X128 y) {
@@ -645,6 +646,15 @@ GVI X128 h_vpavgw(X128 x, X128 y) {
   return gv_out_u16(__builtin_convertvector((s + 1) >> 1, gv_u16));
 }
 /* Packs: clamp to the narrow type's range, then narrow; a's half first. */
+#if defined(__aarch64__)
+/* The saturating narrows are these two instructions each; from the clamp clang makes five. */
+GVI X128 h_vpacksswb(X128 x, X128 y) {
+  return gv_out_s8((gv_s8)vqmovn_high_s16(vqmovn_s16((int16x8_t)gv_in_s16(x)), (int16x8_t)gv_in_s16(y)));
+}
+GVI X128 h_vpackuswb(X128 x, X128 y) {
+  return gv_out_u8((gv_u8)vqmovun_high_s16(vqmovun_s16((int16x8_t)gv_in_s16(x)), (int16x8_t)gv_in_s16(y)));
+}
+#else
 GVI X128 h_vpacksswb(X128 x, X128 y) {
   gv_s16 lo = (gv_s16)(-128), hi = (gv_s16)(127);
   gv_s8x8 a = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(gv_in_s16(x), lo), hi), gv_s8x8);
@@ -657,6 +667,7 @@ GVI X128 h_vpackuswb(X128 x, X128 y) {
   gv_u8x8 b = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(gv_in_s16(y), lo), hi), gv_u8x8);
   return gv_out_u8(__builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
 }
+#endif
 /* Interleaves of the low or high halves. */
 GV2(vpunpcklbw, u8, __builtin_shufflevector(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23))
 GV2(vpunpckhbw, u8, __builtin_shufflevector(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31))

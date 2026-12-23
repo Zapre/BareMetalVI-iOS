@@ -29,6 +29,13 @@ why x86's order still holds). No instruction is lifted again and nothing else in
 
 Each replacement can be undone from the new text alone. The tool undoes them all in memory and compares with the input
 byte for byte before it writes a unit, so a unit it writes differs from its source only by the replacements above.
+
+Two more need a list of functions, because the text of a unit does not show what they rely on (docs/recompiler.md, "Lists
+of functions whose accesses need no order"):
+
+  --private  accesses at rsp: plain, also under -DRT_TSO_ALL. For functions whose stack no other thread reads or writes
+  --data     every access: plain. For functions that only compute on data (pictures, tables), and neither read nor write a
+             word by which threads tell each other something; the ordered instruction that does stands in their callers
 """
 
 import argparse
@@ -40,7 +47,6 @@ from multiprocessing import Pool
 from pathlib import Path
 
 RULES = ('saved', 'rodata', 'image', 'stack', 'push', 'pair', 'run', 'fp', 'bt', 'xh')
-IMAGE_BASE = 0x140000000
 
 SP = r'\(u8\*\)r4|\(u8\*\)\(r4 \+ \(u64\)\(s64\)-?\d+ll\)'
 GS = r'\(u8\*\)\(c->gs_base \+ \(u64\)\(s64\)-?\d+ll\)'
@@ -342,11 +348,12 @@ def runs(lines):
 
 
 class Unit:
-    def __init__(self, rodata, full, rules):
+    def __init__(self, rodata, full, rules, private=(), data=()):
         self.rodata, self.full, self.rules, self.n = rodata, full, set(rules), Counter()
+        self.private, self.data = set(private) | set(data), set(data)
 
     def in_rodata(self, va, size):
-        return any(lo <= va - IMAGE_BASE and va - IMAGE_BASE + size <= hi for lo, hi in self.rodata)
+        return any(lo <= va and va + size <= hi for lo, hi in self.rodata)
 
     def access(self, m, known):
         shared, kind, bits, at = m[1], m[2], int(m[3]), m[4]
@@ -460,6 +467,14 @@ class Unit:
                 self.n['xh'] += k
                 return m[1] + s + m[3]
             body = RET.sub(ret, body)
+        if name in self.private:                        # last: the rules above look for the lifter's own names
+            body, a = re.subn(r'\bt_(ldx?|st)(\d+)\(', r'nt_\1\2(', body)
+            body, b = re.subn(r'\b(ldx?|st)(\d+)\(', r'n_\1\2(', body)
+            self.n['private: accesses of the stack'] += a + b
+        if name in self.data:
+            body, a = re.subn(r'\bs(ldx?|st)(\d+)\(', r'ns_\1\2(', body)
+            body, b = re.subn(r'\ba_(ldx?|st)(\d+)\(', r'na_\1\2(', body)
+            self.n['data: other accesses'] += a + b
         return body
 
     def text(self, src):
@@ -481,6 +496,8 @@ def undo_fp(m):
 
 def undo(s):
     """The text the replacements were made in."""
+    s = re.sub(r'\bn([ta])_(ldx?|st)(\d+)\(', r'\1_\2\3(', s)
+    s = re.sub(r'\bn(s?)_(ldx?|st)(\d+)\(', r'\1\2\3(', s)
     s = re.sub(r'\{ Y vy_ = y_(\w+)\((.*)\); x(\d+) = vy_\.l; xh\3 = vy_\.h; \}', undo_fp, s)
     s = re.sub(r'\bRT_XHR\((\d+)\);', r'c->xh[\1]=xh\1;', s)
     s = re.sub(r'\bRT_KEPT\((r|x), (\d+)\);', r'c->\1[\2]=\1\2;', s)
@@ -494,19 +511,18 @@ def undo(s):
 
 
 def rodata_ranges(exe):
-    """[start, end) rvas of the sections that are data, readable, and neither writable nor code: `.rdata`."""
+    """[start, end) addresses, as the lifted C names them (the image's preferred base), of the sections that are data,
+    readable, and neither writable nor code: `.rdata`."""
     d = exe.read_bytes()[:0x1000]
     pe = struct.unpack_from('<I', d, 0x3c)[0]
     n, opt = struct.unpack_from('<H', d, pe + 6)[0], struct.unpack_from('<H', d, pe + 20)[0]
     base = struct.unpack_from('<Q', d, pe + 24 + 24)[0]
-    if base != IMAGE_BASE:
-        raise SystemExit(f'{exe}: image base {base:#x}, expected {IMAGE_BASE:#x}')
     out = []
     for i in range(n):
         o = pe + 24 + opt + 40 * i
         size, rva, _, _, _, _, _, _, flags = struct.unpack_from('<IIIIIIHHI', d, o + 8)
         if d[o:o + 8].rstrip(b'\0') == b'.rdata' and flags & 0x40000000 and not flags & 0xA0000000:
-            out.append((rva, rva + size))
+            out.append((base + rva, base + rva + size))
     return out
 
 
@@ -518,10 +534,10 @@ def scan(path):
 
 
 def one(job):
-    src, dst, rodata, full, rules = job
+    src, dst, rodata, full, rules, private, data = job
     with open(src, encoding='latin1', newline='') as f:
         old = f.read()
-    u = Unit(rodata, full, rules)
+    u = Unit(rodata, full, rules, private, data)
     new = u.text(old)
     if undo(new) != old:
         raise SystemExit(f'{src.name}: undoing the replacements does not give the input back; nothing written')
@@ -576,7 +592,7 @@ def self_test():
         if got != want:
             bad += 1
             print(f'{what}\n  got  {got}\n  want {want}')
-    ranges = [(0x2000, 0x3000)]
+    ranges = [(0x140002000, 0x140003000)]
     for old, new in lines.items():
         src = head + sub + old + '\n' + ret
         out = Unit(ranges, set(), RULES).text(src)
@@ -633,6 +649,12 @@ def self_test():
         out = Unit(ranges, set(), ('saved',)).text(src)
         expect('saved', out, head + want if want else src)
         expect('undo', undo(out), src)
+    src = head + sub + 'r0 = ld64((u8*)(r4 + (u64)(s64)40ll));\nst8((u8*)(r4 + (u64)(s64)4ll), r1);\nx0 = sldx32((u8*)(r1 + (u64)(s64)4ll)); xh0 = xz();\n' + ret
+    mine = src.replace(' ld64', ' nt_ld64').replace('st8(', 'n_st8(').replace(ret, ret_new)
+    for lists, want in ((({'f_10'}, ()), mine), (((), {'f_10'}), mine.replace('sldx32', 'ns_ldx32')), (({'f_1'}, {'f_100'}), mine.replace('nt_', 't_').replace('n_st8', 'st8'))):
+        out = Unit(ranges, set(), RULES, *lists).text(src)
+        expect('lists', out, want)
+        expect('undo', undo(out), src)
     for step, known in (
             ('r4 = (u64)((u8*)(r5 + (u64)(s64)56ll));\n', False),
             ('r5 = (u64)((u8*)(r4 + (u64)(s64)-56ll));\nr4 = (u64)((u8*)(r5 + (u64)(s64)56ll));\n{ u64 v = ld64((u8*)r4); r4 += 8; r5 = v; }\n', True),
@@ -656,6 +678,8 @@ def main():
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--only', default=','.join(RULES))
     ap.add_argument('--skip', default='')
+    ap.add_argument('--private', type=Path, help='a file of function names (f_<rva>): their stack accesses are plain')
+    ap.add_argument('--data', type=Path, help='the same for functions that only work on data: all their accesses are plain')
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
     if a.self_test:
@@ -674,6 +698,7 @@ def main():
             ap.error(f'{a.replace}: no units, or some the lift does not have')
         units = [other.get(u.name, u) for u in units]
         print('from', a.replace, ':', ', '.join(sorted(other)))
+    private, data = (frozenset(p.read_text().split()) if p else frozenset() for p in (a.private, a.data))
     a.out.mkdir(parents=True, exist_ok=True)
     if any(a.out.glob('tu_*.c')):
         ap.error(f'{a.out} already holds units')
@@ -683,7 +708,7 @@ def main():
     with Pool(a.jobs) as pool:
         full = set().union(*pool.imap_unordered(scan, units))
         print(len(units), 'units;', len(full), 'functions some call site reads every register back from')
-        for _, n in pool.imap_unordered(one, [(u, a.out / u.name, rodata, full, rules) for u in units]):
+        for _, n in pool.imap_unordered(one, [(u, a.out / u.name, rodata, full, rules, private, data) for u in units]):
             total += n
     for k, v in sorted(total.items()):
         print(f'{v:10} {k}')
