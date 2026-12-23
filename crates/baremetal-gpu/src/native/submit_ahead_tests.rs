@@ -417,7 +417,7 @@ impl World {
     }
 }
 
-static GO_ON: AtomicBool = AtomicBool::new(false);
+static GO_ON: fn() -> bool = || false;
 
 /// What is found ahead is what the submit thread finds when it gets there, or it is refused: whatever
 /// is mapped, unmapped, released, made and moved in between. Without the question whether it still
@@ -619,8 +619,8 @@ fn a_heap_released_is_left_alone() {
     for (i, readable) in [(0, true), (1, false)] {
         assert_eq!(draws(&closed, &work[i], &mut memo, &GO_ON).is_some(), readable);
         assert_eq!(names(&closed, &work[i], &mut memo, &GO_ON).is_some(), readable);
-        assert!(draws(&env, &work[i], &mut memo, &AtomicBool::new(true)).is_none(), "told to stop");
-        assert!(names(&env, &work[i], &mut memo, &AtomicBool::new(true)).is_none(), "told to stop");
+        assert!(draws(&env, &work[i], &mut memo, &|| true).is_none(), "told to stop");
+        assert!(names(&env, &work[i], &mut memo, &|| true).is_none(), "told to stop");
     }
     let d = draws(&env, &work[0], &mut memo, &GO_ON).unwrap();
     let n = names(&env, &work[0], &mut memo, &GO_ON).unwrap();
@@ -750,6 +750,47 @@ fn the_helper_takes_what_comes_next_first() {
         line.synced(0, false);
         until("the next names", || !all[1].names.is_open());
     });
+}
+
+/// A scan told to stop gives up within 256 entries and at the next command, also in a table longer than
+/// that and in many small ones that touch. What it finds in those is what the submit thread finds.
+#[test]
+fn a_scan_told_to_stop_gives_up_soon() {
+    let mut w = World::new(0x5709, false);
+    (0..REGIONS).for_each(|region| drop(w.submission(region)));
+    let env = w.env();
+    let mut memo = Memo::default();
+    let long = Binding { table_entries: vec![(0, 1900)], ..Binding::default() };
+    let small = Binding { table_entries: vec![(0, 24)], ..Binding::default() };
+    let mut many = draw(small, (0..79).map(|i| FastRootEntry::Table(0, i * 24)).collect(), Vec::new());
+    many.commands = (0..79).map(|start| Piece { dispatch: false, pipe: 0, heap: 0, roots: Span { start, len: 1 } }).collect();
+    for (list, commands) in [(draw(long, vec![FastRootEntry::Table(0, 7)], Vec::new()), 1), (many, 79)] {
+        let (work, lists) = ([Some(w.work(&list))], [list]);
+        let asked = std::cell::Cell::new(0);
+        let at = |last: usize| {
+            asked.set(0);
+            move |asked: &std::cell::Cell<usize>| {
+                asked.set(asked.get() + 1);
+                asked.get() == last
+            }
+        };
+        let never = at(0);
+        let d = draws(&env, &work, &mut memo, &|| never(&asked)).unwrap();
+        let looks_draws = asked.get();
+        let never = at(0);
+        let n = names(&env, &work, &mut memo, &|| never(&asked)).unwrap();
+        let looks_names = asked.get();
+        assert!(looks_draws >= commands.max(1900 / LOOK) && looks_names >= 1900 / LOOK, "{looks_draws}, {looks_names}");
+        for last in 1..=looks_draws {
+            let stop = at(last);
+            assert!(draws(&env, &work, &mut memo, &|| stop(&asked)).is_none() && asked.get() == last, "draws, look {last}");
+        }
+        for last in 1..=looks_names {
+            let stop = at(last);
+            assert!(names(&env, &work, &mut memo, &|| stop(&asked)).is_none() && asked.get() == last, "names, look {last}");
+        }
+        assert_eq!(w.finds(&lists, &[true], Some(&d), Some(n)), w.own(&lists));
+    }
 }
 
 /// Hundreds of buffers may come and go between a scan and its use: the submit thread asks for each

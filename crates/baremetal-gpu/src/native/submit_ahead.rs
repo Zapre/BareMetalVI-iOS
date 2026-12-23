@@ -489,6 +489,10 @@ impl Names {
 /// Bytes of a resource heap's entry.
 const STEP: u64 = 32;
 
+/// The most entries gone over before a scan asks again whether to stop. The view table is held for no
+/// more of them either (`BAREMETAL_VIEW_TABLE=lock`).
+const LOOK: usize = 256;
+
 /// The record and the check word of the entry at `handle`.
 ///
 /// # Safety
@@ -504,11 +508,14 @@ fn ticket(record: &Record) -> u64 {
 }
 
 /// The tables bound by draws and dispatches: `(heap's first entry, from, to)`. `None`: one is on a heap that
-/// may not be read here.
-fn tables(env: &Env, live: &Live, lists: &[Option<ListWork>], out: &mut Vec<(u64, usize, usize)>, read: &mut Read) -> Option<()> {
+/// may not be read here, or told to `stop`.
+fn tables(env: &Env, live: &Live, lists: &[Option<ListWork>], out: &mut Vec<(u64, usize, usize)>, read: &mut Read, stop: &dyn Fn() -> bool) -> Option<()> {
     out.clear();
     for list in lists.iter().flatten() {
-        for (piece, _) in &list.pieces {
+        for (n, (piece, _)) in list.pieces.iter().enumerate() {
+            if n % LOOK == 0 && stop() {
+                return None;
+            }
             let binding = list.binding(piece);
             for (slot, root) in list.roots[piece.roots.range()].iter().enumerate() {
                 let &FastRootEntry::Table(heap, at) = root else { continue };
@@ -534,15 +541,17 @@ fn tables(env: &Env, live: &Live, lists: &[Option<ListWork>], out: &mut Vec<(u64
 }
 
 /// The resources the tables bound by `lists`' draws and dispatches name
-/// (`NativeHost::resources_named_from_tables`).
-pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &AtomicBool) -> Option<Names> {
+/// (`NativeHost::resources_named_from_tables`). `None`: told to `stop`, or a heap may not be read.
+pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &dyn Fn() -> bool) -> Option<Names> {
     let mut read = Read::begin(env);
     let live = live();
-    tables(env, &live, lists, &mut memo.tables, &mut read)?;
+    tables(env, &live, lists, &mut memo.tables, &mut read, stop)?;
     let (mut keys, mut objects) = (HashSet::default(), HashMap::<usize, Record>::default());
     let mut tickets: Box<named::Tickets> = Box::new([0; _]);
-    for &(heap, start, end) in &memo.tables {
-        if stop.load(Ordering::Relaxed) {
+    // Tables that touch are one range by now, which may be most of what the title has bound.
+    let parts = |&(heap, start, end): &(u64, usize, usize)| (start..end).step_by(LOOK).map(move |at| (heap, at, end.min(at + LOOK)));
+    for (heap, start, end) in memo.tables.iter().flat_map(parts) {
+        if stop() {
             return None;
         }
         let views = view_records();
@@ -571,6 +580,10 @@ pub(super) fn names(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
         }
     }
     drop(live);
+    // What follows takes about as long as a few hundred entries more.
+    if stop() {
+        return None;
+    }
     read.records.extend(objects.values().copied());
     read.asked.extend(objects.keys().copied());
     let buffers = env.buffers.read();
@@ -623,15 +636,16 @@ struct Scan<'a> {
     read: Read,
     /// By entry address, and whether a constant buffer view will do.
     raw: HashMap<(u64, bool), Option<(u64, u32)>>,
+    stop: &'a dyn Fn() -> bool,
 }
 
 /// The heap entries `lists`' draws and dispatches may take textures from at indices in their
-/// constants (`HeapDrawScan::visit`, the fast scan).
-pub(super) fn draws(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &AtomicBool) -> Option<Draws> {
+/// constants (`HeapDrawScan::visit`, the fast scan). `None` as with [`names`].
+pub(super) fn draws(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop: &dyn Fn() -> bool) -> Option<Draws> {
     let read = Read::begin(env);
     memo.begin((read.objects, read.registered));
     let live = live();
-    let mut scan = Scan { env, live: &live, memo, read, raw: HashMap::default() };
+    let mut scan = Scan { env, live: &live, memo, read, raw: HashMap::default(), stop };
     let mut parts: Vec<Part> = Vec::new();
     for (i, list) in lists.iter().enumerate() {
         let Some(list) = list else { continue };
@@ -640,7 +654,7 @@ pub(super) fn draws(env: &Env, lists: &[Option<ListWork>], memo: &mut Memo, stop
             if piece.heap == NONE {
                 continue;
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop() {
                 return None;
             }
             let heap = list.heaps[piece.heap as usize]?;
@@ -738,8 +752,15 @@ impl Scan<'_> {
             return Some(());
         }
         self.read.heap(self.env, self.live, heap)?;
-        let views = view_records();
+        let mut views = view_records();
         for offset in 0..len {
+            if offset % LOOK == LOOK - 1 {
+                drop(views);
+                if (self.stop)() {
+                    return None;
+                }
+                views = view_records();
+            }
             if offset < 64 && only >> offset & 1 == 0 {
                 continue;
             }
@@ -1153,9 +1174,9 @@ impl Line {
             };
             drop(queue);
             if named {
-                ahead.names.run(|stop| names(&self.env, &ahead.lists, &mut memo, stop));
+                ahead.names.run(|stop| names(&self.env, &ahead.lists, &mut memo, &|| stop.load(Ordering::Relaxed)));
             } else {
-                ahead.draws.run(|stop| draws(&self.env, &ahead.lists, &mut memo, stop));
+                ahead.draws.run(|stop| draws(&self.env, &ahead.lists, &mut memo, &|| stop.load(Ordering::Relaxed)));
             }
             drop(ahead);
             queue = self.queue();
