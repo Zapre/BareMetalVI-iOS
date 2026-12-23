@@ -113,24 +113,26 @@ impl Title {
     fn turns(&self) -> (Vec<usize>, Vec<usize>) {
         let people = 0..self.get::<u16>(self.base + LISTED) as usize;
         let sliced = |&i: &usize| self.get::<u32>(self.at(i, FORCED)) & SLICED != 0;
-        let always = |&i: &usize| self.get::<u8>(self.at(i, UPDATES)) & ALWAYS != 0;
+        let asked = |&i: &usize| self.get::<u8>(self.at(i, UPDATES)) & ONCE != 0;
         (
             people.clone().filter(sliced).collect(),
-            people.filter(always).collect(),
+            people.filter(asked).collect(),
         )
     }
 
     /// The title's next frame, in which everyone is drawn: whose pose was worked out. Those in turns get one
-    /// with the "always" bit only, as if the title's own few went to others.
+    /// with the bit that asks for one only, as if the title's own few went to others.
     fn next_frame(&mut self) -> Vec<usize> {
         self.frame += 1;
         self.put(self.base + FRAME, self.frame);
         let mut done = Vec::new();
-        let (sliced, always) = self.turns();
+        let (sliced, asked) = self.turns();
         for i in 0..self.get::<u16>(self.base + LISTED) as usize {
-            if !sliced.contains(&i) || always.contains(&i) {
+            if !sliced.contains(&i) || asked.contains(&i) {
                 done.push(i);
                 self.put(self.at(i, WAITS_SINCE), 0u32);
+                let bits: u8 = self.get(self.at(i, UPDATES));
+                self.put(self.at(i, UPDATES), bits & !ONCE);
             } else if self.get::<u32>(self.at(i, WAITS_SINCE)) == 0 {
                 self.put(self.at(i, WAITS_SINCE), self.frame);
             }
@@ -224,7 +226,7 @@ fn who_comes_near_or_is_blocked_is_the_titles_again() {
     title.put(title.at(6, FLAGS), LOWEST);
     title.put(list, 0u64);
     for i in 4..8 {
-        title.put(title.at(i, UPDATES), 0xFEu8 | ALWAYS);
+        title.put(title.at(i, UPDATES), 0xFEu8 | ONCE);
     }
     frame(&mut h, None);
     assert_eq!(title.turns(), (vec![], vec![]));
@@ -238,7 +240,7 @@ fn who_comes_near_or_is_blocked_is_the_titles_again() {
 #[test]
 fn a_bit_the_title_set_itself_and_a_free_place_are_left_alone() {
     let title = Title::new(8);
-    title.put(title.at(7, UPDATES), ALWAYS);
+    title.put(title.at(7, UPDATES), ONCE);
     let mut h = title.holder();
     frame(&mut h, Some("people_every=4 people_from=40"));
     assert_eq!(title.turns(), (vec![4, 5, 6], vec![7]));

@@ -8,7 +8,7 @@
 //! (+0x14ee080). It only takes people who were not drawn for this, unless the flag is among the component's
 //! forced ones (+0x132ce30, +0x39af8c0), which its maker sets to 0 (+0xb27030) and nothing else writes. So
 //! here the flag is forced for everyone beyond a distance, and whoever was drawn and has waited too long
-//! gets the "always" bit (+0x4f15239), which nothing in the title sets either, for one frame.
+//! gets the bit that asks for one update (+0x4f15239 takes it away again), which nothing in the title sets either.
 //!
 //! Tasks. A frame of the title is made of graphs of tasks. It leaves a task out, and goes on with those that
 //! come after it, when a value in the task's node differs from the graph's under a mask (+0x63dd1,
@@ -47,10 +47,10 @@ const FORCED: usize = 0x20;
 const WAITS_SINCE: usize = 0x58;
 const UPDATES: usize = 0x63;
 /// The flag for an animation in slices, the one for the lowest detail (which has its own turns), and the bit
-/// that asks for an update in every frame.
+/// that asks for an update in the next frame.
 const SLICED: u32 = 0x40;
 const LOWEST: u32 = 8;
-const ALWAYS: u8 = 1;
+const ONCE: u8 = 1;
 /// The people with their distance from the camera, squared, in metres: where the list lies, how many are in
 /// it, and the size of an entry. The title makes it anew at the start of a frame (+0x54d3fb0).
 const LIST: usize = 0x7C3_2900;
@@ -111,9 +111,9 @@ fn turn(component: &[u8], distance: Option<f32>, frame: u32, from: f32, every: u
     let taken = word(FORCED) & SLICED != 0;
     let blocked = BLOCKED.iter().any(|&at| word(at) & SLICED != 0);
     // A bit that is there already is not ours, though nothing in the title was found that sets it.
-    let always = component.get(UPDATES).is_none_or(|b| b & ALWAYS != 0) && !taken;
+    let asked = component.get(UPDATES).is_none_or(|b| b & ONCE != 0) && !taken;
     let far = distance.is_some_and(|d| d >= from * from);
-    if !far || blocked || always || word(FLAGS) & LOWEST != 0 {
+    if !far || blocked || asked || word(FLAGS) & LOWEST != 0 {
         return if taken { Turn::End } else { Turn::Leave };
     }
     // It is drawn and begins to wait in the frame after an update: the one after `every - 1` more is its turn.
@@ -280,7 +280,7 @@ unsafe fn put(at: usize, now: &[u8], on: bool, update: bool) {
     // SAFETY: two words of the caller's component.
     unsafe {
         set32(at + FORCED, dword(now, FORCED), SLICED, on);
-        set8(at + UPDATES, number::<1>(now, UPDATES)[0], ALWAYS, update);
+        set8(at + UPDATES, number::<1>(now, UPDATES)[0], ONCE, update);
     }
 }
 
