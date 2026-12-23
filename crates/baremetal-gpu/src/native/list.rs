@@ -260,7 +260,8 @@ impl TitleViews {
     const SMALL: u64 = 1 << 20;
     /// So many distinct large ranges are kept apart: a look passes over each that no change meets
     /// without a look at the slots that show it (some 35,000 in a world frame).
-    const RANGES: usize = 512;
+    /// Fewer in the tests, which go past it.
+    const RANGES: usize = if cfg!(test) { 512 } else { 4096 };
     /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
     pub(super) const PAGE: u64 = 1 << 14;
     /// Slack over the entry count before `moved` or `held` count as too long.
