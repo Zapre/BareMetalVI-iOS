@@ -1,5 +1,6 @@
 //! Shared plumbing for every baremetal crate and tool.
 //!
+//! * [`autorelease`]: autorelease pools for the threads that have none.
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
@@ -12,6 +13,7 @@
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 //! * [`warm`]: pipeline descriptions kept across runs and made again early.
 
+pub mod autorelease;
 pub mod config;
 pub mod fast_hash;
 pub mod fault_frame;
@@ -21,7 +23,6 @@ pub mod logging;
 pub mod policy;
 pub mod pool_runs;
 pub mod progress;
-pub mod recent;
 pub mod sandbox;
 pub mod spans;
 pub mod stripe;
@@ -29,6 +30,7 @@ pub mod switch;
 pub mod switches;
 pub mod title_memory;
 pub mod title_pages;
+pub mod together;
 pub mod trace_counters;
 pub mod warm;
 

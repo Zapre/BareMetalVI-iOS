@@ -11,6 +11,7 @@
 
 use super::pack::{Clip, FilmPack, Stream};
 use super::picture::Raw;
+use baremetal_core::autorelease::drained;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -315,7 +316,8 @@ impl Work {
                     anew |= lanes.is_empty() || at > frame || at < Self::key(&lanes, frame);
                 }
             }
-            match self.step(&mut lanes, &mut anew, &mut at, useful) {
+            // One picture, a decoder made for it and what the system's decoder leaves behind.
+            match drained(|| self.step(&mut lanes, &mut anew, &mut at, useful)) {
                 Ok(None) => {}
                 Ok(Some((frame, shown))) => {
                     at = (frame + 1) % self.clip.frames;

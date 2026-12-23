@@ -42,7 +42,6 @@ pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 type HeapRef = (Res, Option<TextureObject>);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
-pub(crate) const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 64;
 const RETIRED_OBJECTS: usize = 512;
 /// The retired objects past which a bind commits a heap's set itself (`crate::dense::on_retired`):
@@ -1730,6 +1729,7 @@ impl Metal {
 
     /// A descriptor heap whose entry ownership is dense arrays (`dense`) or the reference maps.
     fn create_heap_as(&self, kind: HeapKind, count: usize, dense: bool) -> Result<Heap, String> {
+        let _pool = SubmitPool::push();
         self.let_go_of_done();
         let buf = self
             .dev
@@ -2075,6 +2075,7 @@ impl Metal {
         let Some(l) = layout.filter(|l| !l.static_samplers.is_empty()) else {
             return Ok(None);
         };
+        let _pool = SubmitPool::push();
         // The converter's layout names the table as a table resource with no register.
         // With no table in the layout there is nothing to fill: the pipeline is still made.
         let Some(offset) = self
@@ -2486,8 +2487,8 @@ impl ResourceBackend for Metal {
         };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
         let key = (start, width, pf.0, writable);
-        let mut views = buffer.views.borrow_mut();
-        let tex = if let Some(tex) = views.get(&key) {
+        let mut views = self.buffer_views.borrow_mut();
+        let tex = if let Some(tex) = views.get(&buffer.views, &key) {
             frame_time::count(Metric::TexbufCached, 1);
             tex
         } else {
@@ -2513,7 +2514,7 @@ impl ResourceBackend for Metal {
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
-            views.insert(key, tex.clone());
+            views.insert(&buffer.views, key, tex.clone());
             tex
         };
         drop(views);
@@ -2623,6 +2624,7 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
+        let _pool = SubmitPool::push();
         let td = MTLTextureDescriptor::new();
         td.setTextureType(tex_type(d.dim));
         td.setPixelFormat(pixel_format(d.format));
@@ -2937,6 +2939,7 @@ impl ResourceBackend for Metal {
         if let Some((_, s)) = self.samplers.borrow().iter().find(|(k, _)| k == d) {
             return Ok(Sampler(s.clone()));
         }
+        let _pool = SubmitPool::push();
         let sd = dynamic_sampler_descriptor(d);
         if baremetal_core::switch_on!(baremetal_core::switches::SAMPLER_REDUCTION)
             && d.reduction != SamplerReduction::WeightedAverage
@@ -2979,6 +2982,7 @@ impl GraphicsBackend for Metal {
     type RenderPipeline = RenderPipeline;
 
     fn create_render_pipeline(&self, d: &RenderPipelineDesc<'_>) -> Result<RenderPipeline, String> {
+        let _pool = SubmitPool::push();
         let (pso, mesh) = self.compiler()?.render(d)?;
         self.finish_render(d, pso, mesh)
     }
@@ -3670,16 +3674,17 @@ impl Metal {
 }
 
 /// An autorelease pool for one [`GraphicsBackend::submit_passes`], drained when dropped. The
-/// title's threads submit and have no pool of their own (only the pipeline-compile threads and the
-/// window loop do), so the command buffers and encoders Metal hands back autoreleased stayed alive
-/// until the thread exited: two objects or more per submission. A guard rather than
-/// `autoreleasepool(|_| ..)` so the body keeps its early returns; nothing autoreleased escapes it
-/// (the body holds what it keeps as `Retained`, and returns only Rust data). Not `Send`: a pool
-/// is popped on the thread that pushed it.
-struct SubmitPool(*mut std::ffi::c_void);
+/// title's threads submit and have no pool of their own (`baremetal_core::autorelease`), so the
+/// command buffers and encoders Metal hands back autoreleased stayed alive until the thread
+/// exited: two objects or more per submission. A guard rather than `autoreleasepool(|_| ..)` so
+/// the body keeps its early returns; nothing autoreleased escapes it (the body holds what it keeps
+/// as `Retained`, and returns only that and Rust data). Not `Send`: a pool is popped on the thread
+/// that pushed it. The calls that make a pipeline, a texture, a sampler or a heap have one too; what
+/// runs per draw or descriptor does not, as a push and a pop cost some tens of nanoseconds.
+pub(crate) struct SubmitPool(*mut std::ffi::c_void);
 
 impl SubmitPool {
-    fn push() -> SubmitPool {
+    pub(crate) fn push() -> SubmitPool {
         // SAFETY: popped once, by `drop`, on this thread (the guard is not `Send`), and pools
         // pushed inside it are popped first (they are scoped the same way).
         SubmitPool(unsafe { objc2::ffi::objc_autoreleasePoolPush() })
@@ -3849,6 +3854,7 @@ impl Metal {
 
     /// The pipeline of a compiled state `pso`: what the passes set beside it.
     fn finish_render(&self, d: &RenderPipelineDesc<'_>, pso: RenderState, mesh: Option<MeshDispatch>) -> Result<RenderPipeline, String> {
+        let _pool = SubmitPool::push();
         let has_stencil = d.depth == Some(Format::D32FloatS8);
         let scratch_depth = scratch_depth(d);
         // Without a depth target the title's depth test passes and writes nothing.
@@ -9594,6 +9600,7 @@ mod heap_set_tests {
 
     #[test]
     fn overwritten_typed_view_outlives_in_flight_cb_while_pool_stays_in_heap() {
+        use crate::buffer_views::MOST;
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         for dense in [true, false] {
             let m = Metal::new().unwrap().with_heap_sets();
@@ -9601,13 +9608,13 @@ mod heap_set_tests {
             if heap.set.is_none() {
                 return;
             }
-            let (buf, ptr) = m.host_buffer((BUFFER_VIEWS + 2) * 16).unwrap();
+            let (buf, ptr) = m.host_buffer((MOST + 2) * 16).unwrap();
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
             let view_weak = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
             // Keep the same Buffer alive in slot 1 so overwriting slot 0 does not retire `buf`.
             m.write_buffer(&heap, 1, &buf, ptr, 16);
-            // Overflow `buffer.views` (`BUFFER_VIEWS = 8192`) so slot 0 holds the last ref to `view_weak`.
-            for k in 2..=BUFFER_VIEWS + 1 {
+            // More views than are kept, so slot 0 holds the last ref to `view_weak`.
+            for k in 2..=MOST + 1 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
             assert!(view_weak.load().is_some(), "dense={dense}: slot 0 owns the view after cache clear");
@@ -9643,12 +9650,12 @@ mod heap_set_tests {
             // Also verify replacing a typed view with another typed view and clearing a typed slot.
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
             let view_a = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
-            for k in 2..=BUFFER_VIEWS + 1 {
+            for k in 2..=MOST + 1 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 32, Format::Rgba32Uint, true));
             let view_b = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
-            for k in 3..=BUFFER_VIEWS + 2 {
+            for k in 3..=MOST + 2 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
             assert!(view_a.load().is_some() && view_b.load().is_some());

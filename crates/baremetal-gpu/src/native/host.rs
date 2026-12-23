@@ -281,6 +281,8 @@ mod descriptor_batch;
 mod gone_runs;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "miss_history.rs"]
+mod miss_history;
 #[path = "mirror_keep.rs"]
 mod mirror_keep;
 #[path = "named.rs"]
@@ -417,7 +419,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     args_memo_on: bool,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
-    mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
+    mirror_misses: RefCell<miss_history::MissHistory>,
     #[cfg(target_vendor = "apple")]
     cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
     mirror_cache: RefCell<CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor, B::Buffer>>>,
@@ -4244,7 +4246,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 match self.mirror_misses.borrow().get(&record) {
                     None | Some(Miss::Cold) => Miss::Uncacheable,
-                    Some(reason) => *reason,
+                    Some(reason) => reason,
                 }
             };
             frame_time::count(reason.metric(), 1);
