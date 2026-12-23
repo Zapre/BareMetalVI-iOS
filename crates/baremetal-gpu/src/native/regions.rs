@@ -80,84 +80,65 @@ pub fn by_mapping(value: Option<&str>, default: bool) -> bool {
 /// (the title maps its streaming pool whole for the GPU, and pages of it again, one by one,
 /// into the address space it made for the CPU).
 pub fn reachable(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
-    // Pieces of one kind and length leave one mask of pages a pool, written a word at a time. A piece
-    // for the GPU counts over CPU-only ones of `pages / SPECIFIC + 1` pages and more: that is its
-    // length here, and all that no CPU-only piece is long enough for have the same.
-    let pages = |p: &Piece| (p.offset + (p.len - 1)) / PAGE - p.offset / PAGE + 1;
-    let longest = pieces.iter().filter(|p| p.cpu_only && p.len != 0).map(pages).max().unwrap_or(0);
-    let mut masks: FxHashMap<usize, Vec<Mask>> = FxHashMap::default();
-    // Adjacent virtual addresses often belong to the same physical pool.
-    // A later group can still OR more pages into that pool in any order.
-    for group in pieces.chunk_by(|a, b| a.pool == b.pool) {
-        let masks = masks.entry(group[0].pool).or_default();
-        for p in group.iter().filter(|p| p.len != 0) {
-            let pages = pages(p);
-            let length = if p.cpu_only { pages } else { (pages / SPECIFIC).min(longest) + 1 };
-            let at = masks.iter().position(|m| m.length == length && m.cpu_only == p.cpu_only);
-            let at = at.unwrap_or_else(|| {
-                masks.push(Mask { length, cpu_only: p.cpu_only, words: Vec::new() });
-                masks.len() - 1
-            });
-            if at >= MOST_MASKS {
-                return reachable_by_length(pieces);
-            }
-            masks[at].fill(p.offset / PAGE, pages);
-        }
+    let mut spans: Vec<Span> = pieces.iter().filter(|p| p.len != 0).map(Span::of).collect();
+    // One wide number, which costs less to compare than a pair.
+    spans.sort_unstable_by_key(|s| (s.pool as u128) << 64 | u128::from(s.order));
+    spans.chunk_by(|a, b| a.pool == b.pool).map(|of| (of[0].pool, shown(of))).collect()
+}
+
+/// The pages of a piece, and its place among those of its pool.
+struct Span {
+    pool: usize,
+    /// The shortest CPU-only piece over a page decides, so they come by length: twice that and one. A
+    /// piece for the GPU counts over CPU-only ones of `pages / SPECIFIC + 1` pages and more, and comes
+    /// right before those.
+    order: u64,
+    first: u64,
+    last: u64,
+}
+
+impl Span {
+    fn of(p: &Piece) -> Self {
+        let (first, last) = (p.offset / PAGE, (p.offset + (p.len - 1)) / PAGE);
+        let pages = last - first + 1;
+        let order = if p.cpu_only { pages * 2 + 1 } else { (pages / SPECIFIC + 1) * 2 };
+        Self { pool: p.pool, order, first, last }
     }
-    masks.into_iter().filter(|(_, masks)| !masks.is_empty()).map(|(pool, masks)| (pool, shown(masks))).collect()
+
+    /// The words of a pool's bits the pages are in, with their bits.
+    fn words(&self) -> impl Iterator<Item = (usize, u64)> {
+        let (lo, hi) = ((self.first / 64) as usize, (self.last / 64) as usize);
+        let (left, right) = (u64::MAX << (self.first % 64), u64::MAX >> (63 - self.last % 64));
+        (lo..hi + 1).map(move |i| {
+            let (from, to) = (if i == lo { left } else { u64::MAX }, if i == hi { right } else { u64::MAX });
+            (i, from & to)
+        })
+    }
 }
 
-/// More kinds and lengths than this in one pool are looked at page by page.
-const MOST_MASKS: usize = 64;
-
-/// The pages of a pool some pieces of one kind and length show, a bit a page.
-struct Mask {
-    length: u64,
-    cpu_only: bool,
-    words: Vec<u64>,
-}
-
-impl Mask {
-    fn fill(&mut self, first: u64, pages: u64) {
-        let last = first + pages - 1;
-        let (lo, hi) = ((first / 64) as usize, (last / 64) as usize);
-        if self.words.len() <= hi {
-            self.words.resize(hi + 1, 0);
-        }
-        let (left, right) = (u64::MAX << (first % 64), u64::MAX >> (63 - last % 64));
-        if lo == hi {
-            self.words[lo] |= left & right;
+/// The pages of one pool the GPU can reach, of its pieces in order.
+fn shown(spans: &[Span]) -> Vec<u64> {
+    let len = spans.iter().map(|s| s.last / 64 + 1).max().unwrap_or(0) as usize;
+    // Of each word of pages: those of a piece for the GPU so far, and those of a CPU-only one.
+    let (mut seen, mut reach) = (vec![[0u64; 2]; len], vec![0u64; len]);
+    for s in spans {
+        if s.order % 2 == 0 {
+            s.words().for_each(|(i, w)| seen[i][0] |= w);
         } else {
-            self.words[lo] |= left;
-            self.words[lo + 1..hi].fill(u64::MAX);
-            self.words[hi] |= right;
-        }
-    }
-}
-
-/// The pages of one pool the GPU can reach. The shortest CPU-only piece over a page decides, so they
-/// come by length, each after the pieces for the GPU that count over it.
-fn shown(mut masks: Vec<Mask>) -> Vec<u64> {
-    masks.sort_unstable_by_key(|m| (m.length, m.cpu_only));
-    let len = masks.iter().map(|m| m.words.len()).max().unwrap_or(0);
-    let (mut gpu, mut cpu, mut reach) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
-    for m in &masks {
-        if m.cpu_only {
-            for (((&w, &gpu), cpu), reach) in m.words.iter().zip(&gpu).zip(&mut cpu).zip(&mut reach) {
-                *reach |= w & !*cpu & gpu;
+            for (i, w) in s.words() {
+                let [gpu, cpu] = &mut seen[i];
+                // The first CPU-only piece over a page: the GPU has it if it counts over this one.
+                reach[i] |= w & !*cpu & *gpu;
                 *cpu |= w;
             }
-        } else {
-            m.words.iter().zip(&mut gpu).for_each(|(&w, gpu)| *gpu |= w);
         }
     }
-    for ((reach, gpu), cpu) in reach.iter_mut().zip(gpu).zip(cpu) {
-        *reach |= gpu & !cpu;
-    }
+    reach.iter_mut().zip(&seen).for_each(|(reach, [gpu, cpu])| *reach |= gpu & !cpu);
     reach
 }
 
-/// [`reachable`] page by page, for any number of lengths.
+/// [`reachable`] by its words, page by page.
+#[cfg(test)]
 fn reachable_by_length(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
     // Per page: the pages of the shortest mapping for the GPU and for the CPU only (0: none).
     let mut least: FxHashMap<usize, Vec<[u32; 2]>> = FxHashMap::default();
@@ -792,6 +773,37 @@ mod tests {
             kinds += usize::from(longest == 90);
         }
         assert!(hidden > 200 && kinds > 50, "{hidden} worlds with hidden pages");
+    }
+
+    /// However many lengths the CPU-only pieces have, the words cost less than the pages one by one.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "says something about the speed of a release build only")]
+    fn reach_costs_less_than_page_by_page_whatever_the_lengths() {
+        let mut seed = 1729u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 24) % n
+        };
+        for lengths in [1u64, 4, 16, 40, 60, 100, 200] {
+            let pools = [63_632u64, 20_432, 8_000, 5_000];
+            let mut maps: Vec<Piece> = pools.iter().enumerate().map(|(i, &n)| piece(i + 1, 0, n * PAGE, false)).collect();
+            for i in 0..7000 {
+                let pool = if next(4) != 0 { 1 } else { 2 };
+                maps.push(piece(pool, next(pools[pool - 1] - 200) * PAGE, (1 + next(lengths)) * PAGE, i < 6726));
+            }
+            assert_eq!(reachable(&maps), reachable_by_length(&maps));
+            let mut rows = [Vec::new(), Vec::new()];
+            for _ in 0..60 {
+                for (row, reach) in rows.iter_mut().zip([reachable, reachable_by_length]) {
+                    let from = std::time::Instant::now();
+                    std::hint::black_box(reach(&maps));
+                    row.push(from.elapsed());
+                }
+            }
+            rows.iter_mut().for_each(|row| row.sort_unstable());
+            println!("{lengths} lengths: {:?} by words, {:?} page by page (best {:?} and {:?})", rows[0][30], rows[1][30], rows[0][0], rows[1][0]);
+            assert!(rows[0][0] < rows[1][0], "{lengths} lengths");
+        }
     }
 
     /// The title maps a pool whole for the GPU and single pages of it again for the CPU: those
