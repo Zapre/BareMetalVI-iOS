@@ -2656,7 +2656,8 @@ mod tests {
         assert_eq!(asked(name).len(), 7);
         // the list: the reads of absent ranges as the title asked them, each once a run per outcome
         flush_miss_list();
-        let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).collect();
+        // The list is the process's: a test running beside this one writes its misses there too.
+        let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).filter(|l: &Vec<String>| l[1].starts_with("pack/fetch/")).collect();
         let short: Vec<String> = lines.iter().map(|l| format!("{} {} {} {} {} {}", l[0], l[1], l[2], l[3], l[5], l[6])).collect();
         assert_eq!(
             short,
