@@ -8987,6 +8987,10 @@ mod tests {
 pub(super) mod mirror_tests;
 
 #[cfg(test)]
+#[path = "table_life_tests.rs"]
+mod table_life_tests;
+
+#[cfg(test)]
 #[path = "table_study.rs"]
 mod table_study;
 
