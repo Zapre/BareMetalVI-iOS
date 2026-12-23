@@ -15,7 +15,12 @@ of `src/main.rs`: a range must be missing at a given first byte, or must equal t
 decoded, or as a span in windows that cross every record boundary. The last line is `ok ...` or `FAILED ...`; the
 lines before it are what the reader logged, so a layer it refuses or a torn tail does not pass unseen.
 
-`cargo test` here also runs the reader's own 43 unit tests, which nothing else can run on Windows.
+`cargo test` here also runs the reader's own unit tests, which nothing else can run on Windows.
+
+`echo whole | gpk_check ...` checks a pack of a whole archive without a list of commands: every byte range and every
+stream the pack keeps must equal the original's, every row it gave up on purpose (LOSSY, DROPPED, REPLACED, MOVIE) must
+answer both kinds of request, and a missing range fails. `tools/gpk-pack/make_set.py` makes a set of packs and
+runs this on each of them.
 
 The program needs your own copy of the game. Packs, layers and command lists are game data: they stay outside the
 repository.

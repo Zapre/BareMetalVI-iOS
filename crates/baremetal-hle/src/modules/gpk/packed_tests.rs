@@ -188,3 +188,37 @@ fn a_level_1_stream_kept_raw_rebuilds_the_top_level() {
     assert!(bytes.iter().any(|&b| b != 0));
     assert!(top(ZLIB, RAW).unwrap() == (n, bytes));
 }
+
+/// Plain reads of a LOSSY and of a DROPPED stream of a whole pack: as long as the original, and it unpacks to what a
+/// zlib request gets; to zeros where that does not fit. Refused, as before, when the pack holds a part.
+#[test]
+fn a_whole_pack_stands_in_for_streams_it_gave_up() {
+    let table = |spare: usize| {
+        let mut f = pack_of(WHOLE, &[((ZLIB.len() + spare) as u32, text().len() as u32, 48, WHOLE.len() as u32, XZ, 0), (9, 0, 48, 9, RAW, 0)], None);
+        let row = u64_at(&f, 24) as usize;
+        f[row + 29] = LOSSY;
+        f
+    };
+    for spare in [0, 1, 4, 5, 6, 23, 5000] {
+        let long = ZLIB.len() + spare;
+        let p = Pack::open(table(spare)).unwrap().answer_every_read();
+        let mut out = vec![9u8; long + 9];
+        assert!(!p.read_plain(0, &mut out).unwrap(), "not the original's");
+        assert_eq!(out[long..], WHOLE[..9], "the row after it");
+        assert_eq!(inflate(true, &out[..long], text().len()).unwrap(), text(), "{spare} to spare");
+        let mut part = vec![0u8; 20];
+        assert!(!p.read_plain(3, &mut part).unwrap());
+        assert_eq!(part, out[3..23]);
+    }
+    // 200 bytes hold zeros, not the text
+    let mut f = table(0);
+    let row = u64_at(&f, 24) as usize;
+    f[row..][8..12].copy_from_slice(&200u32.to_le_bytes());
+    f[row + 32..][..8].copy_from_slice(&200u64.to_le_bytes());
+    f[8..16].copy_from_slice(&209u64.to_le_bytes());
+    let p = Pack::open(f).unwrap().answer_every_read();
+    let mut out = [0u8; 200];
+    assert!(!p.read_plain(0, &mut out).unwrap());
+    assert_eq!(inflate(true, &out, text().len()).unwrap(), vec![0; text().len()]);
+    assert!(matches!(Pack::open(table(0)).unwrap().read_plain(0, &mut out), Err(Error::NoOriginal { .. })));
+}

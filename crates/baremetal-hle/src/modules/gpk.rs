@@ -1621,9 +1621,10 @@ impl<S: Source> Pack<S> {
     }
 
     /// For a pack of a whole archive (no ABSENT row): plain reads of its packed streams are answered by packing them
-    /// again as the title's builder did ([`packed::deflate`]), so nothing the title can read is refused. A pack
+    /// again as the title's builder did ([`packed::deflate`]), and those of a stream whose bytes were given up by a
+    /// stand-in ([`Pack::stand_in`]), so nothing the title can read is refused. A pack
     /// that holds a part of its archive is left as it was.
-    pub fn answer_every_read(mut self) -> Self {
+    pub fn answer_every_read(self) -> Self {
         if self.whole { self.answer_what_it_holds() } else { self }
     }
 
@@ -1904,6 +1905,35 @@ impl<S: Source> Pack<S> {
         Ok(z)
     }
 
+    /// For a plain read of a stream whose original bytes were given up (LOSSY, DROPPED): a zlib stream exactly as long,
+    /// that unpacks to what a zlib request for it gets. If that does not fit in the original's length, it
+    /// unpacks to zeros.
+    fn stand_in(&self, i: usize, e: Entry) -> Result<Arc<Vec<u8>>, Error> {
+        let key = Key { pack: self.id, kind: Kind::Zlib, a: i as u64, b: 0 };
+        if let Some(z) = cached(key) {
+            return Ok(z);
+        }
+        let Some(deflate) = &self.deflater else { return Err(Error::NoOriginal { offset: e.orig }) };
+        let decoded = if e.codec == DROPPED { self.rebuilt(e.orig, e)? } else { self.stored(e)? };
+        let long = e.osz as usize;
+        let z = match deflate(&decoded).filter(|z| z.len() <= long) {
+            Some(z) => z,
+            None => deflate(&vec![0; decoded.len()]).filter(|z| z.len() <= long).ok_or(Error::NoOriginal { offset: e.orig })?,
+        };
+        // empty stored blocks after the two bytes of header; what is left over (at most 4 bytes) follows the stream
+        let spare = long - z.len();
+        let mut all = Vec::with_capacity(long);
+        all.extend_from_slice(&z[..2]);
+        for _ in 0..spare / 5 {
+            all.extend_from_slice(&[0, 0, 0, 0xFF, 0xFF]);
+        }
+        all.extend_from_slice(&z[2..]);
+        all.resize(long, 0);
+        let all = Arc::new(all);
+        keep(key, &all);
+        Ok(all)
+    }
+
     fn chunk(&self, i: usize, e: Entry, k: usize) -> Result<Arc<Vec<u8>>, Error> {
         let key = Key { pack: self.id, kind: Kind::Chunk, a: i as u64, b: k as u64 };
         if let Some(c) = cached(key) {
@@ -1944,7 +1974,8 @@ impl<S: Source> Pack<S> {
     }
 
     /// The original file's bytes `[offset, offset + out.len())`. `Ok(true)`: exactly the original's; `Ok(false)`:
-    /// part of the range is a replacement (a re-encoded file image and zeros; a movie's head, locator and zeros).
+    /// part of the range is a replacement (a re-encoded file image and zeros; a movie's head, locator and zeros;
+    /// a stand-in for a stream whose bytes were given up).
     pub fn read_plain(&self, offset: u64, out: &mut [u8]) -> Result<bool, Error> {
         let Some((mut i, _)) = self.row_before(offset)? else { return Err(Error::OutOfRange { offset }) };
         let (mut pos, end) = (offset, offset + out.len() as u64);
@@ -1974,10 +2005,19 @@ impl<S: Source> Pack<S> {
                 DROPPED | XZ | BLOCK if (e.codec == DROPPED || e.flags & LOSSY != 0)
                     && self.more.as_ref().is_some_and(|m| m.local_only) => {
                     let more = self.more.as_ref().expect("local overlay");
-                    more.read(self.original_size, e.orig, e_end, pos, dst).map_err(|error| match error {
-                        Error::Absent { .. } => Error::NoOriginal { offset: e.orig },
-                        other => other,
-                    })?;
+                    match more.read(self.original_size, e.orig, e_end, pos, dst) {
+                        Ok(()) => {}
+                        Err(Error::Absent { .. }) if self.deflater.is_some() => {
+                            exact = false;
+                            dst.copy_from_slice(&self.stand_in(i, e)?[a..a + n]);
+                        }
+                        Err(Error::Absent { .. }) => return Err(Error::NoOriginal { offset: e.orig }),
+                        Err(other) => return Err(other),
+                    }
+                }
+                DROPPED | XZ | BLOCK if (e.codec == DROPPED || e.flags & LOSSY != 0) && self.deflater.is_some() => {
+                    exact = false;
+                    dst.copy_from_slice(&self.stand_in(i, e)?[a..a + n]);
                 }
                 // The stream's original bytes beside the pack cost one read; rebuilding them is a compression.
                 XZ | BLOCK if self.deflater.is_some() && self.beside(pos, pos + n as u64)

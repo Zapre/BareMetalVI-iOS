@@ -12,6 +12,8 @@
 //! | `plain <offset> <length>` | the plain read gives the original's bytes |
 //! | `zlib <offset> <length> <capacity>` | both decoders give what the original's stream decodes to |
 //! | `span <from> <to>` | the same as `plain`, in windows that cross every record boundary |
+//! | `given <offset> <length> <decoded>` | the plain read answers, with whatever bytes; and unless `<decoded>` is 0, a zlib request gives that many |
+//! | `whole` | (alone) every row of the pack: rows that keep the original as `span` and `zlib`, the others as `given`; an ABSENT row fails |
 //! | `crc <offset> <length> <crc-32>` | the plain read gives bytes with this CRC-32: for a record that stands in for the original's bytes on purpose |
 //!
 //! `GPK_CHECK_PART=1` checks a sample (a pack that lacks the rest of its archive) as strictly as a whole pack.
@@ -37,6 +39,9 @@ use modules::gpk::{self, Error, Pack};
 /// Not a power of two, and larger than any record: windows end inside records, not only between them.
 const WINDOW: u64 = (1 << 20) - 15;
 
+/// The longest stretch one command of `whole` reads.
+const SPAN: u64 = 16 << 20;
+
 #[derive(Clone, Copy, Debug)]
 enum Command {
     Absent(u64, u32, u64),
@@ -45,6 +50,38 @@ enum Command {
     Zlib(u64, u32, u32),
     Span(u64, u64),
     Crc(u64, u32, u32),
+    Given(u64, u32, u32),
+}
+
+/// The commands that ask for everything `pack` stands for. A row that lacks its bytes is an error, or left out if
+/// only `part` of the archive is meant to be there.
+fn everything(pack: &Pack<File>, part: bool) -> Result<Vec<Command>, String> {
+    let (mut all, mut at, mut exact) = (Vec::new(), 0, None);
+    while at < pack.original_size() {
+        let (_, e) = pack.entry_at(at).filter(|(_, e)| e.orig == at && e.osz > 0).ok_or_else(|| format!("no row begins at {at}"))?;
+        let end = at + u64::from(e.osz);
+        let given_up = matches!(e.codec, gpk::DROPPED | gpk::MOVIE) || e.flags & (gpk::LOSSY | gpk::REPLACED) != 0;
+        let stream = matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::DROPPED);
+        let missing = e.codec == gpk::ABSENT;
+        if missing && !part {
+            return Err(format!("the pack lacks {} bytes at {at}", e.osz));
+        }
+        // rows that keep the original's bytes are read together, so that reads cross from one into the next
+        if let Some(from) = exact.take_if(|from| given_up || missing || end - *from > SPAN) {
+            all.push(Command::Span(from, at));
+        }
+        if given_up {
+            all.push(Command::Given(at, e.osz, if stream { e.dsz } else { 0 }));
+        } else if !missing {
+            exact.get_or_insert(at);
+            if stream {
+                all.push(Command::Zlib(at, e.osz, e.dsz));
+            }
+        }
+        at = end;
+    }
+    all.extend(exact.map(|from| Command::Span(from, at)));
+    Ok(all)
 }
 
 #[derive(Default)]
@@ -56,6 +93,8 @@ struct Counts {
     bytes: AtomicU64,
     decoded: AtomicU64,
     other: AtomicU64,
+    given: AtomicU64,
+    given_bytes: AtomicU64,
 }
 
 fn parse(line: &str) -> Result<Command, String> {
@@ -73,6 +112,7 @@ fn parse(line: &str) -> Result<Command, String> {
         ("plain", &[at, n]) => Ok(Command::Plain(at, small(n)?)),
         ("zlib", &[at, n, room]) => Ok(Command::Zlib(at, small(n)?, small(room)?)),
         ("span", &[from, to]) if from < to => Ok(Command::Span(from, to)),
+        ("given", &[at, n, room]) => Ok(Command::Given(at, small(n)?, small(room)?)),
         ("crc", &[at, n, crc]) => Ok(Command::Crc(at, small(n)?, small(crc)?)),
         _ => Err(format!("unknown command `{line}`")),
     }
@@ -196,6 +236,18 @@ fn run(
                 counts.bytes.fetch_add(n as u64, Relaxed);
             }
         }
+        Command::Given(at, n, room) => {
+            pack.read_plain(at, &mut vec![0; n as usize])
+                .map_err(|e| format!("a plain read: {e}"))?;
+            if room > 0 {
+                match pack.zlib_request(at, n, &mut vec![0; room as usize]) {
+                    Ok(got) if got == room as usize => {}
+                    other => return Err(format!("a zlib request for {room} bytes: {other:?}")),
+                }
+            }
+            counts.given.fetch_add(1, Relaxed);
+            counts.given_bytes.fetch_add(u64::from(n), Relaxed);
+        }
         Command::Crc(at, n, want) => {
             let mut have = vec![0; n as usize];
             pack.read_plain(at, &mut have).map_err(|e| e.to_string())?;
@@ -222,17 +274,16 @@ fn check() -> Result<String, String> {
             .to_string_lossy()
             .parse::<usize>()
             .ok()
-            .filter(|n| (1..=16).contains(n))
-            .ok_or("threads: 1 to 16")?,
+            .filter(|n| (1..=64).contains(n))
+            .ok_or("threads: 1 to 64")?,
         None => 1,
     };
-    let commands = std::io::stdin()
+    let lines = std::io::stdin()
         .lock()
         .lines()
-        .map(|l| l.map_err(|e| e.to_string()))
         .filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
-        .map(|l| l.and_then(|l| parse(&l)))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     gpk::use_local_overlays_only();
     let open = |p: &PathBuf| File::open(p).map_err(|e| format!("{}: {e}", p.display()));
     // (as the app opens it; `GPK_CHECK_PART=1`: plain reads of what a sample holds are answered too)
@@ -246,6 +297,11 @@ fn check() -> Result<String, String> {
         ));
     }
     let pack = pack.keep_misses("check", more);
+    let commands = if lines.len() == 1 && lines[0].trim() == "whole" {
+        everything(&pack, std::env::var_os("GPK_CHECK_PART").is_some())?
+    } else {
+        lines.iter().map(|l| parse(l)).collect::<Result<Vec<_>, _>>()?
+    };
     let counts = Counts::default();
     let (turn, failed) = (AtomicUsize::new(0), Mutex::new(None));
     std::thread::scope(|scope| {
@@ -276,7 +332,7 @@ fn check() -> Result<String, String> {
     if let Some(why) = failed.into_inner().unwrap() {
         return Err(why);
     }
-    let [absent, plain, zlib, windows, bytes, decoded, other] = [
+    let [absent, plain, zlib, windows, bytes, decoded, other, given, given_bytes] = [
         &counts.absent,
         &counts.plain,
         &counts.zlib,
@@ -284,10 +340,12 @@ fn check() -> Result<String, String> {
         &counts.bytes,
         &counts.decoded,
         &counts.other,
+        &counts.given,
+        &counts.given_bytes,
     ]
     .map(|n| n.load(Relaxed));
     Ok(format!(
-        "ok commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded} crc={other}",
+        "ok commands={} absent={absent} plain={plain} zlib={zlib} windows={windows} bytes={bytes} decoded={decoded} crc={other} given={given} given_bytes={given_bytes}",
         commands.len()
     ))
 }
@@ -318,6 +376,7 @@ mod check_tests {
             Ok(Command::Absent(10, 20, 15))
         ));
         assert!(matches!(parse("zlib 1 2 3"), Ok(Command::Zlib(1, 2, 3))));
+        assert!(matches!(parse("given 1 2 0"), Ok(Command::Given(1, 2, 0))));
         assert!(matches!(
             parse("crc 1 2 4294967295"),
             Ok(Command::Crc(1, 2, u32::MAX))
@@ -328,6 +387,8 @@ mod check_tests {
             "span 9 9",
             "plain 1 4294967296",
             "crc 1 2",
+            "given 1 2",
+            "whole",
             "other 1 2",
         ] {
             assert!(parse(line).is_err(), "{line}");
