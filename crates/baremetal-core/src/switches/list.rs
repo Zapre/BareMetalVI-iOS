@@ -55,6 +55,8 @@ super::switches! {
         "Longest wait (ms, to 16; try 4) of the title's streaming thread after a pass that could do nothing; needs a new lift";
     STRIPE_WATCH: Enum = "off", Host, Diagnostic, Value,
         "on or 1: reads command pages and job rings for {x,1,1} words every 10 ms; logs the page's history and GPU writes";
+    SUN_HOLD: Int = "off", Host, Experimental, Value,
+        "The title's sun shadow maps are drawn in one of every N frames (2 to 8) while the camera is nearly still; 0 = in each";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     THREAD_CLASSES: List = "on on iOS, else off", Host, Experimental, Value,
