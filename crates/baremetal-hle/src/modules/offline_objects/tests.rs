@@ -23,6 +23,7 @@ const CUTS: u64 = FREE + 0x9_2000;
 /// The title's methods, by their place in its table.
 const OWN: u64 = FREE + 0xA_0000;
 const OURS: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
+const LOADED: u16 = 5;
 
 struct Title {
     memory: *mut u8,
@@ -512,4 +513,85 @@ fn an_unexpected_read_counts_once_for_each_object() {
     l.expect(&[at(0), at(1)], 1);
     (0..6).for_each(|_| l.read(1, 0, 0x800));
     assert_eq!(l.counts().odd, 1);
+}
+
+/// An object that was asked for and does not come is told once, with where its bytes are, and again when it is there.
+#[test]
+fn an_object_that_does_not_come_is_listed_with_its_place() {
+    use std::time::Duration;
+    let (t, l) = title(true, true);
+    let secs = Duration::from_secs;
+    let kind = |n: u32| unsafe { ((t.entry(n) + 0x16) as *mut u8).write(3) };
+    (0..4).for_each(|n| t.set(n, [LOADED, READY, 4, HELD][n as usize]));
+    (0..4).for_each(kind);
+    let mut waits = Waits::default();
+    let first = l.look(&t, &mut waits, secs(0), secs(20)).unwrap();
+    assert_eq!((first.entries, first.late, first.new.len()), (4, 0, 0));
+    assert_eq!((first.states[3], first.states[4], first.states[5], first.states[6]), (1, 1, 1, 1));
+    // The third comes in time; the second does not.
+    t.set(2, LOADED);
+    let look = l.look(&t, &mut waits, secs(20), secs(20)).unwrap();
+    assert_eq!(look.new, [Late { id: FIRST + SHARDS, kind: 3, state: READY, waited: secs(20), asks: 1, place: Some((BYTES, 0x500)) }]);
+    assert!(look.came.is_empty());
+    let again = l.look(&t, &mut waits, secs(25), secs(20)).unwrap();
+    assert_eq!((again.late, again.new.len()), (1, 0), "told once");
+    t.set(1, LOADED);
+    let there = l.look(&t, &mut waits, secs(31), secs(20)).unwrap();
+    assert_eq!((there.late, there.came), (0, vec![(FIRST + SHARDS, secs(31))]));
+    // Asked for anew: the wait starts again.
+    t.set(1, READY);
+    assert_eq!(l.look(&t, &mut waits, secs(40), secs(20)).unwrap().late, 0);
+    // Never while the title walks its entries.
+    t.put32(t.base() + MGR + 0x10, 1);
+    assert_eq!(l.look(&t, &mut waits, secs(99), secs(20)), None);
+}
+
+/// An object the title drops while it waits for it, and asks for again, is waited for from the first time on.
+#[test]
+fn an_object_that_is_dropped_and_asked_for_again_is_listed_too() {
+    use std::time::Duration;
+    let secs = Duration::from_secs;
+    let life = |there: &dyn Fn(u64) -> bool| {
+        let (t, l) = title(true, true);
+        t.set(0, READY);
+        let count = t.base() + MGR + 0x20 + u64::from(FIRST % SHARDS) * 0xA0 + 4;
+        let (mut waits, mut told, mut most) = (Waits::default(), Vec::new(), 0);
+        for look in 0..120 {
+            t.put32(count, u32::from(there(look)));
+            let look = l.look(&t, &mut waits, secs(5 * look), secs(20)).unwrap();
+            most = most.max(look.dropped);
+            told.extend(look.new.iter().map(|o| (o.id, o.waited, o.asks)));
+        }
+        (told, most)
+    };
+    // Its entry is missing at every fourth look: never 20 s in one piece, wanted for ten minutes.
+    assert_eq!(life(&|look| look % 4 != 3), (vec![(FIRST, secs(20), 2)], 1));
+    // Dropped for good, or for longer than it is remembered: not waited for.
+    assert_eq!(life(&|look| look < 3), (vec![], 1));
+    assert_eq!(life(&|look| look % 20 < 3), (vec![], 1));
+}
+
+/// The line's numbers add up to the entries, whatever their states.
+#[test]
+fn the_states_of_a_look_add_up_to_the_entries() {
+    use std::time::Duration;
+    let (t, l) = title(true, true);
+    (0..4).for_each(|n| t.set(n, [0, LOADED, 0, 9][n as usize]));
+    let look = l.look(&t, &mut Waits::default(), Duration::ZERO, Duration::from_secs(20)).unwrap();
+    assert_eq!((look.entries, look.by_state()), (4, [2, 0, 0, 0, 0, 1, 0, 1]));
+}
+
+/// Looks a walk is in the way of are counted, and said when there was none for a while.
+#[test]
+fn looks_that_could_not_be_made_are_said() {
+    use std::time::Duration;
+    let (t, l) = title(true, true);
+    let (secs, mut waits) = (Duration::from_secs, Waits::default());
+    let look = |waits: &mut Waits, at: u64| l.look(&t, waits, secs(at), secs(20)).map(|look| look.skipped);
+    assert_eq!(look(&mut waits, 0), Some(0));
+    t.put32(t.base() + MGR + 0x10, 1);
+    let said: Vec<_> = (1..70).filter_map(|at| { assert_eq!(look(&mut waits, at), None); Some((at, waits.silent(secs(at))?)) }).collect();
+    assert_eq!(said, [(30, 30), (60, 60)]);
+    t.put32(t.base() + MGR + 0x10, 0);
+    assert_eq!((look(&mut waits, 70), look(&mut waits, 75)), (Some(69), Some(0)));
 }

@@ -429,6 +429,15 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
 static IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Reads the title has submitted that no worker has started, as of the last start.
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reads the title has submitted that no worker has started.
+#[cfg_attr(not(all(target_vendor = "apple", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn waiting() -> usize {
+    WAITING.load(Ordering::Relaxed)
+}
+
 /// Requests running on the workers now, and the staging bytes they hold (for the footprint line).
 pub fn in_flight() -> (u64, u64) {
     (IN_FLIGHT.load(Ordering::Relaxed), STAGED.load(Ordering::Relaxed))
@@ -686,16 +695,21 @@ impl Scheduler {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut file_input = baremetal_core::switches::DSTORAGE_REUSE_FILE_INPUT.on().then(Vec::new);
+    let mut class = crate::thread_class::ByNeed::default();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
-            lanes = scheduler
-                .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
+        let job = lanes.start();
+        let waiting = lanes.waiting();
+        WAITING.store(waiting, Ordering::Relaxed);
+        let change = class.before(waiting);
+        let Some(job) = job else {
+            lanes = crate::thread_class::rest(&scheduler.lanes, &scheduler.work, lanes, change, crate::thread_class::apply);
             continue;
         };
         drop(lanes);
+        if let Some(class) = change {
+            crate::thread_class::apply(class);
+        }
         let started = std::time::Instant::now();
         // A panic killed the worker and left its read running for good, so the status entries
         // behind it never completed (#446). The request is plain data, and what a failed one
@@ -727,8 +741,14 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// Reads submitted and not started.
+    fn waiting(&self) -> usize {
+        self.lanes.values().map(|l| l.reads.len()).sum()
+    }
+
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
+        let waiting = self.waiting();
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
@@ -743,7 +763,6 @@ impl Lanes {
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
-            let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::info!(
                 requests = *requests,

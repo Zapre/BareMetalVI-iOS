@@ -64,6 +64,7 @@ pub(crate) mod table_patch;
 pub(crate) mod pool_hit;
 pub(crate) mod gpu_stop;
 pub(crate) mod texture_pages;
+pub(crate) mod waiting_views;
 pub mod give_back;
 pub mod console_state;
 mod command_verify;
@@ -75,6 +76,7 @@ mod gpu_write_span;
 mod held_trace;
 mod stale_views;
 pub(crate) mod table_ahead;
+pub(crate) mod typed_entries;
 pub(crate) mod compute_warm;
 #[cfg(any(test, target_vendor = "apple"))]
 pub mod boot_warm;
@@ -333,6 +335,9 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+#[cfg(test)]
+mod typed_entries_tests;
 
 #[cfg(all(test, target_vendor = "apple"))]
 mod refusal_tests;

@@ -31,6 +31,8 @@ super::switches! {
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     MAP_FAST: Bool = "off", Host, Experimental, OnlyOne,
         "1: a page mapped over another costs one kernel call instead of five, and own memory is not asked about";
+    OBJECTS_WAITING: Int = "off", Host, Diagnostic, Value,
+        "Offline: lists objects the title asked for this many seconds ago (20) and has not got, with where their bytes are";
     OFFLINE_OBJECTS: Enum = "on if offline", Host, Experimental, Value,
         "Without a source for missing pack data: objects whose bytes are not here are not loaded; log = only list them; off";
     PIPELINE_WARM: Enum = "off", Host, Experimental, Value,
@@ -68,7 +70,7 @@ super::switches! {
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     THREAD_CLASSES: List = "on on iOS, else off", Host, Experimental, Value,
-        "Thread QoS by role; words: io (no I/O throttle or pack cache), path (first what a frame waits for, 2027-01-06); 0 off";
+        "Thread QoS: io (no I/O throttle, pack cache), path (frame's waits first, 2027-01-06), load (reads by need), streaming; 0";
     THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
         "Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
@@ -81,6 +83,8 @@ super::switches! {
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,
         "Longest step of the title's world in a frame in ms, 67 to 100 (its own is 66.7: slow motion below 15 fps); 0 = its own";
+    WORLD_STEP_WAITS: Int = "0", Host, Experimental, Value,
+        "With more reads waiting than this (100) WORLD_STEP_MS is the title's own, until none has waited for 1 s; 0 off";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 
@@ -113,6 +117,10 @@ super::switches! {
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
+    BOOT_LINKS: Bool = "on", App, KillSwitch, UnlessZero,
+        "Links the shader pairs earlier runs linked before the title starts, for 60 s at most (with PREWARM_FIRST); 0 skips it";
+    BOOT_LISTS: Enum = "documents on iOS", App, Experimental, Value,
+        "Where the lists of what PREWARM_FIRST prepares are kept: Documents, which iOS does not empty; cache: the cache folder";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
     PREWARM_YIELD: Bool = "off", Gpu, Experimental, Number,
@@ -424,6 +432,8 @@ super::switches! {
         "Wired memory past its ceiling counts only as far as less than this many MiB are free or in file pages; serve 1280";
     TABLE_AHEAD: String = "0", Gpu, Experimental, Value,
         "Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none";
+    TYPED_VIEWS: Enum = "program", Gpu, Experimental, Value,
+        "entry: textures only for table entries a program opens as typed buffers; entry,quick: the others take the quick path";
     BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
         "Submissions between counts of the copies the budget cannot give up; 64 at once when copies moved 32 MiB; 64: before";
     TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,
@@ -496,6 +506,8 @@ super::switches! {
         "With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none";
     POOL_TEXTURE_PAGES: Bool = "off", Gpu, Experimental, Number,
         "With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (it reads host copies)";
+    POOL_TEXTURE_PAGES_OWNED: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "With POOL_TEXTURE_PAGES=1: only textures that still own their memory and pages nothing reads as a buffer; 0: all";
     POOL_TEXTURE_PAGES_RECUT: Bool = "off", Gpu, Experimental, Number,
         "With POOL_TEXTURE_PAGES=1, 1: runs already made are cut again when the title's count changes (kept buffers pile up)";
     POOL_PAGES_KEEP: Bool = "off", Gpu, Experimental, Number,
@@ -630,6 +642,8 @@ super::switches! {
         "1: writes, mappings and placements the host hears of say which textures are read again, before work names them";
     TEXTURE_PATIENCE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: the budget shrinks shown textures after 5 s unnamed; its last resort waits 15 of 20 s past the ceiling and is undone";
+    TEXTURE_REFUSED_WAIT: Int = "512", Gpu, Experimental, Value,
+        "Submissions a texture that lost pages waits at most between reads that are refused (with TEXTURE_MARKS); 0: none";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_SUBRESOURCE_SYNC: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -762,12 +776,16 @@ super::switches! {
         "Logs the name and Metal error of each compute pipeline that fails in the warm-up before the title";
     TRACE_WATCH: Bool = "off", Gpu, Diagnostic, Set,
         "Logs watch-dirty uploads of 853x480 format-26 textures and a periodic upload count summary";
+    TRACE_VIEW_HOLES: Bool = "off", Gpu, Diagnostic, Number,
+        "Every 10 s, one line: views with a hole, pages reached by address without a view, and how many stayed so for 10 s";
     TRACE_WRITES: Bool = "off", Gpu, Diagnostic, Set,
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
     TWIN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 caches depth-twin texture lookups and scans only bound slots; verify compares (#1, expires 2026-12-17)";
+    UNMAPPED_VIEWS_ALL: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "Null buffer views past the 4,096 tried again wait for their first page; 0: null until all pages are mapped";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,

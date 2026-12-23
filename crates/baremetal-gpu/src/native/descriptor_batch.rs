@@ -336,6 +336,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         writes: &mut Vec<BufferEntry<Rc<B::Buffer>>>,
         check: &mut Check,
     ) -> bool {
+        // An entry with a mark may hold a texture by the time its table is used.
+        if kind.may_be_typed() {
+            return false;
+        }
         if self.descriptor_batch == Mode::Check {
             return match kind {
                 Quick::Buffer { addr, size, .. } => {

@@ -60,16 +60,22 @@ fn mode(raw: Option<&str>, offline: bool) -> Result<Mode, String> {
     }
 }
 
+/// `BAREMETAL_OBJECTS_WAITING`: how long an object is waited for before it is listed. Off without a number.
+fn waiting_after(raw: Option<&str>) -> Option<std::time::Duration> {
+    raw?.trim().parse().ok().filter(|&n| n > 0).map(std::time::Duration::from_secs)
+}
+
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 mod host {
-    use super::loader::{Host, Loader, METHODS, Method, Missing, Range, Why, known_code};
-    use super::{Mode, mode};
+    use super::loader::{Host, Loader, METHODS, Method, Missing, Range, Waits, Why, known_code};
+    use super::{Mode, mode, waiting_after};
     use crate::modules::gpk;
     use baremetal_rt::Cpu;
     use baremetal_rt::reg::{R8, R9, RAX, RCX, RDX, RSP};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+    use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak};
+    use std::time::{Duration, Instant};
 
     type Pack = gpk::Pack<std::fs::File>;
 
@@ -216,6 +222,37 @@ mod host {
         }
     }
 
+    /// Every five seconds or so: the objects the title asked for and has not got (`BAREMETAL_OBJECTS_WAITING`).
+    fn waiting(l: &Loader) {
+        static AFTER: LazyLock<Option<Duration>> = LazyLock::new(|| waiting_after(baremetal_core::switches::OBJECTS_WAITING.var().ok().as_deref()));
+        static WAITS: Mutex<Option<(Instant, Duration, Waits)>> = Mutex::new(None);
+        let Some(after) = *AFTER else { return };
+        let mut waits = WAITS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (start, next, waits) = waits.get_or_insert_with(|| (Instant::now(), Duration::ZERO, Waits::default()));
+        let now = start.elapsed();
+        if now < *next {
+            return;
+        }
+        let Some(look) = l.look(&Title, waits, now, after) else {
+            if let Some(skipped) = waits.silent(now) {
+                tracing::info!(skipped, "objects waiting: no look, the title goes through its entries each time");
+            }
+            return;
+        };
+        *next = now + Duration::from_secs(5);
+        for o in &look.new {
+            let pack = o.place.and_then(|(r, _)| pack(r.file));
+            tracing::warn!(id = format!("{:#x}", o.id), kind = o.kind, state = o.state, asked = o.asks, seconds = o.waited.as_secs(), archive = pack.as_ref().and_then(|p| p.archive()).unwrap_or("?"),
+                offset = o.place.map_or(0, |(r, _)| r.offset), bytes = o.place.map_or(0, |(_, n)| n), "objects waiting: asked for and not there");
+        }
+        for (id, took) in &look.came {
+            tracing::info!(id = format!("{id:#x}"), seconds = took.as_secs(), "objects waiting: there now");
+        }
+        let s = look.by_state();
+        tracing::info!(entries = look.entries, late = look.late, dropped = look.dropped, skipped = look.skipped, asked = s[0], counting = s[1], needing = s[2],
+            ready = s[3], reading = s[4], loaded = s[5], held = s[6], other = s[7], "objects waiting");
+    }
+
     /// Once a frame, on the title's main thread.
     pub(crate) fn frame() {
         static FRAMES: AtomicU32 = AtomicU32::new(0);
@@ -226,6 +263,9 @@ mod host {
         }
         if n.is_multiple_of(16) {
             l.frame(&Title);
+        }
+        if n % 16 == 8 {
+            waiting(l);
         }
         if n % 1024 == 1023 {
             static LAST: Mutex<Option<super::loader::Counts>> = Mutex::new(None);
@@ -255,5 +295,11 @@ mod tests {
         assert_eq!(mode(Some(" 0 "), true), Ok(Mode::Off));
         assert_eq!(mode(Some("log"), true), Ok(Mode::Log));
         assert!(mode(Some("maybe"), true).is_err());
+    }
+
+    #[test]
+    fn waiting_objects_are_listed_only_when_asked_for() {
+        assert_eq!([None, Some("0"), Some("off")].map(waiting_after), [None; 3]);
+        assert_eq!(waiting_after(Some(" 20 ")), Some(std::time::Duration::from_secs(20)));
     }
 }

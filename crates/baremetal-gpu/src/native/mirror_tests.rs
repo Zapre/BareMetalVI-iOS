@@ -25,10 +25,10 @@ pub(in crate::native) struct Recording {
     guest_feedback: RefCell<Option<Vec<(u32, GuestSlot)>>>,
     host_buffers: Cell<usize>,
     pub(in crate::native) writes: std::cell::Cell<u64>,
-    replays: std::cell::Cell<u64>,
+    pub(super) replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
-    details: RefCell<HashMap<(usize, usize), EntryDetail>>,
-    capture_details: Cell<bool>,
+    pub(super) details: RefCell<HashMap<(usize, usize), EntryDetail>>,
+    pub(super) capture_details: Cell<bool>,
     /// What the title's threads do as the host writes entries: at that count of [`Self::writes`], earliest last.
     #[allow(clippy::type_complexity)]
     meanwhile: RefCell<Vec<(u64, Box<dyn FnOnce()>)>>,
@@ -1407,7 +1407,7 @@ fn placed_image_classification_agrees_with_full_decode() {
                         (d[5], d[7]) = (count, count);
                     }
                     let view = View::Placed(writable, res, d);
-                    let quick = NativeHost::<Recording>::classify(Ok(&view), &resources);
+                    let quick = NativeHost::<Recording>::classify(Ok(&view), &resources, false);
                     match decode(&view, &resources) {
                         Some(Decoded::Image { resource, .. }) => {
                             assert_eq!(resource, super::super::textures::placed_key(0x12_3456_0000, &res));
@@ -3133,7 +3133,8 @@ fn compare_replayed_view(h: &mut NativeHost<Recording>, kind: HeapKind, view: cr
         else { expected = Some(result); }
     }
     let raw_buffer = matches!(decode(&view, &h.resources.borrow()), Some(Decoded::Buffer { addr, .. }) if addr != 0)
-        && typed_buffer(&view, &h.resources.borrow()).is_none();
+        // `entry,quick` writes a structured view that may be opened as typed like a raw one.
+        && typed_buffer(&view, &h.resources.borrow()).is_none_or(|(_, _, explicit)| h.typed_rule.quick && !explicit);
     assert!(h.backend.replays.get() > before || (h.fast_buffers && raw_buffer), "third copy must replay: {view:?}");
     h.drop_heap(start);
 }
@@ -3167,7 +3168,12 @@ fn cached_views_match_uncached_buffers_images_samplers_depth_and_spans() {
         View::Unordered(keys[2], 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
         View::Shader(keys[2], Some([41, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
         View::Shader(keys[2], Some([40, 4, 0, 0, 0, 1, 0, 0, 0, 0])),
-    ] { compare_replayed_view(&mut h, HeapKind::Resource, view); }
+    ] {
+        for rule in [None, Some("entry,quick")] {
+            h.typed_rule = crate::native::typed_entries::Rule::of(rule);
+            compare_replayed_view(&mut h, HeapKind::Resource, view.clone());
+        }
+    }
     let mut sampler = [0u32; 27];
     sampler[1..4].fill(3); // clamp
     sampler[4] = 1.25f32.to_bits();
@@ -5464,6 +5470,35 @@ fn overlapping_heaps_follow_the_remapped_buffer_slot() {
     std::hint::black_box(records);
 }
 
+/// Views past the 4,096 that are tried again at every change show the pages there are as soon as
+/// their first one is mapped, as the ones before them do, and not only once every page is.
+#[test]
+fn a_null_view_past_the_retry_list_shows_the_pages_there_are() {
+    use crate::descriptor::{View, record};
+    const PAGE: usize = 65536;
+    let h = NativeHost::new(Recording::default());
+    let records = vec![0u32; 8 * 4104];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4104).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 1 << 20, memory_entry: None };
+    let va = 0x7100_0000;
+    for i in 0..4104usize {
+        let handle = start + 32 * i as u64;
+        // All but the last eight over a page that never comes.
+        let at = if i < 4096 { va + 64 * PAGE } else { va + PAGE - 256 + 16 * (i - 4096) };
+        record(handle, View::Constant(at as u64, 512));
+        assert!(h.mirror(handle).is_err());
+    }
+    let shown = || (4096..4104).filter(|i| heap.heap.borrow().get(i).is_some_and(|e| e.1 == 512)).count();
+    h.refresh_spans();
+    assert_eq!(shown(), 0);
+    h.memory.mapped(va, PAGE, &pool, 0);
+    h.refresh_spans();
+    h.follow_title_pages();
+    assert_eq!(shown(), 8, "the first page is there, the second reads as zeros");
+    std::hint::black_box(records);
+}
+
 #[test]
 fn overlapping_heaps_recover_the_unmapped_slot() {
     use crate::descriptor::{View, record};
@@ -5511,7 +5546,7 @@ fn constant_classification_keeps_null_handling_and_both_tables() {
     for base in [0, 1, 0x0001_0020, 0x1234_5678_9abc, u64::MAX] {
         for len in [0, 1, 15, 16, 17, 255, 256, 257, u32::MAX] {
             let view = crate::descriptor::View::Constant(base, len);
-            let result = NativeHost::<Recording>::classify(Ok(&view), &resources);
+            let result = NativeHost::<Recording>::classify(Ok(&view), &resources, base % 3 == 0);
             if base == 0 {
                 assert!(matches!(result, Quick::General));
                 continue;
@@ -5538,9 +5573,22 @@ fn single_lookup_agrees_with_separate_buffer_decodes() {
     h.register_texture(3, &texture);
     let resources = h.resources.borrow();
     let check = |v: View| {
-        let got = NativeHost::<Recording>::classify(Ok(&v), &resources);
+        // The general path's, unless a structured view may be written on the quick one with a mark.
+        let typed = typed_buffer(&v, &resources);
+        let got = NativeHost::<Recording>::classify(Ok(&v), &resources, false);
+        assert!(!got.may_be_typed());
+        let got = match typed {
+            Some((_, _, explicit)) => {
+                let with_mark = NativeHost::<Recording>::classify(Ok(&v), &resources, true);
+                let null = !matches!(decode(&v, &resources), Some(Decoded::Buffer { addr, .. }) if addr != 0);
+                assert!(matches!(got, Quick::General) || null);
+                assert_eq!(with_mark.may_be_typed(), !explicit && !null, "{v:?}: {with_mark:?}");
+                if explicit || null { got } else { with_mark }
+            }
+            None => got,
+        };
         match decode(&v, &resources) {
-            Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(&v, &resources).is_none() => {
+            Some(Decoded::Buffer { addr, size }) if addr != 0 && typed.is_none_or(|(_, _, explicit)| !explicit) => {
                 let [a, b, c, d] = buffer_words(&v, |r| registered_buffer(&resources, r)).unwrap();
                 let stride = stride_word(&v, &resources);
                 let expected_key = match v {

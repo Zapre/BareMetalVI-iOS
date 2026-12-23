@@ -12,16 +12,23 @@ type TableWords = ([u32; 8], u32);
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BufferWords {
     Constant { size: u32 },
-    Plain { records: u32, stride: u32, element: u16, raw: bool },
+    /// `typed`: a program may open the view as a typed buffer, so its entry gets a mark
+    /// (`BAREMETAL_TYPED_VIEWS=entry,quick`).
+    Plain { records: u32, stride: u32, element: u16, raw: bool, typed: bool },
 }
 
 impl BufferWords {
     #[inline]
-    pub(super) fn plain([_, hi, records, kind]: [u32; 4], stride: u32) -> Self {
+    pub(super) fn plain([_, hi, records, kind]: [u32; 4], stride: u32, typed: bool) -> Self {
         use baremetal_backend::guest_descriptor::buffer_dword3;
         let raw = kind == buffer_dword3(true);
         debug_assert!(raw || kind == buffer_dword3(false));
-        Self::Plain { records, stride, element: (hi >> 16) as u16, raw }
+        Self::Plain { records, stride, element: (hi >> 16) as u16, raw, typed }
+    }
+
+    #[inline]
+    pub(super) fn may_be_typed(self) -> bool {
+        matches!(self, Self::Plain { typed: true, .. })
     }
 
     #[inline]
@@ -34,7 +41,7 @@ impl BufferWords {
         use baremetal_backend::guest_descriptor::{buffer_dword3, buffer_words};
         let ([a, b, c, d], stride) = match self {
             Self::Constant { size } => (super::super::descriptors::constant_words(addr, size), 4),
-            Self::Plain { records, stride, element, raw } => {
+            Self::Plain { records, stride, element, raw, .. } => {
                 (buffer_words(addr, element.into(), records, buffer_dword3(raw)), stride)
             }
         };
@@ -110,18 +117,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         deps: (u64, u64),
         mode: PrepMode,
-        promote_typed: bool,
+        promote: &TypedPromote,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
             if mode == PrepMode::On && (self.replay_in_run || !matches!(kind, Quick::General)) {
-                let n = self.quick_run_prefix(heap, entries, views, deps, promote_typed);
+                let n = self.quick_run_prefix(heap, entries, views, deps, promote);
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
                 entries = &entries[n..];
             }
-            let Some(&entry) = entries.first() else { break };
+            let Some(&(index, record, kind)) = entries.first() else { break };
+            let entry = (index, record, kind.for_program(index, promote));
             let expected = (mode == PrepMode::Verify)
                 .then(|| self.predict_quick(heap, entry, views, deps))
                 .flatten();
@@ -145,7 +153,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         entries: &[Classified],
         views: &Views,
         (memory, epoch): (u64, u64),
-        promote_typed: bool,
+        promote: &TypedPromote,
     ) -> usize {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
@@ -194,6 +202,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let traced = crate::native::pool_trace_sink::on();
         let mut processed = 0;
         for &(index, record, kind) in entries {
+            let kind = kind.for_program(index, promote);
             match kind {
                 Quick::Buffer {
                     addr,
@@ -201,7 +210,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     key,
                     words,
                 } => {
-                    let constant = words.is_constant();
+                    let (constant, marked) = (words.is_constant(), words.may_be_typed());
                     let Some(buffer) =
                         self.quick_buffer(record, addr, size, &pool, cache.as_deref())
                             .or_else(|| self.quick_page(addr, size, &mut pool, true))
@@ -252,8 +261,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         images.of.remove(&index);
                     }
+                    if marked {
+                        typed.set(index, true, false);
+                    }
                     pending.remove(&index);
-                    mirrored.insert(index, self.quick_stamp(planes, record, (memory, epoch), key, addr, size));
+                    mirrored.insert(index, self.quick_stamp(planes, record, (memory, epoch), key, addr, size, !marked));
                     self.count_quick(record, None, constant);
                 }
                 Quick::Nothing { kind: reason, .. }
@@ -302,6 +314,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !mirrored.get(&index).is_some_and(|s| s.quick_buffer) {
                         forget_views(index);
                     }
+                    let promote_typed = promote.wants(index);
                     self.replay_in_place(heap, index, kept, promote_typed, (addresses.as_deref(), strides.as_deref()));
                     match kept.title {
                         Some(view) => drop(title.insert(index, view)),
@@ -523,6 +536,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn quick_stamp(
         &self,
         tables: u8,
@@ -531,12 +545,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         key: Option<usize>,
         addr: u64,
         size: u32,
+        plain: bool,
     ) -> MirrorStamp {
         MirrorStamp {
             record,
             memory,
             fixed_null: false,
-            quick_buffer: true,
+            // A slot with a mark has something to clean up.
+            quick_buffer: plain,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
             follows: self.follows_quick(tables, key, addr, u64::from(size), memory),
@@ -563,8 +579,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let generation = self.memory.generation();
         let (backend, stamp) = match kind {
             Quick::Buffer {
-                addr, size, key, ..
+                addr, size, key, words,
             } => {
+                let plain = !words.may_be_typed();
                 let cache =
                     (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
                 let mut pool = self.last_pool.borrow_mut();
@@ -573,7 +590,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let words = b
                     .words
                     .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
-                (words, Some(self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size)))
+                (words, Some(self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size, plain)))
             }
             Quick::Nothing { kind, .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>

@@ -276,6 +276,10 @@ const LARGE_EVERY: u64 = 8;
 /// this the new contents go into the old ones, as without the switch.
 const BESIDE_MOST: usize = 64 << 20;
 const BESIDE_WITHIN: u64 = 32;
+/// Syncs until a copy whose read was refused twice is read again though nothing was heard of its memory, doubled
+/// each time up to `BAREMETAL_TEXTURE_REFUSED_WAIT`.
+const REFUSED_WAIT: u64 = 16;
+const REFUSED_LONGEST: u64 = 512;
 /// Memory that turned all zeros under a picture is believed after this many syncs.
 const ZEROS_HOLD: u64 = 24;
 
@@ -307,6 +311,11 @@ pub(in crate::native) struct Marks {
     found: FastSet<usize>,
     /// To be read into the copy they have.
     plain: FastSet<usize>,
+    /// Copies whose last read was refused ([`Marks::refused`]): the sync the next one is due at (`u64::MAX` once it is
+    /// marked for it) and the wait before it. The first sync one of them is due at, and the longest wait (0: none).
+    refusals: FastMap<usize, (u64, u64)>,
+    refusal_due: u64,
+    pub(super) refused_longest: u64,
     /// Trimmed textures whose finer levels were written or mapped since the last sync.
     pub(super) finer: Vec<usize>,
     scratch: Vec<u8>,
@@ -337,6 +346,9 @@ impl Marks {
             zeros: FastMap::default(),
             found: FastSet::default(),
             plain: FastSet::default(),
+            refusals: FastMap::default(),
+            refusal_due: u64::MAX,
+            refused_longest: refused_longest(baremetal_core::switches::TEXTURE_REFUSED_WAIT.var().ok().as_deref()),
             finer: Vec::new(),
             scratch: Vec::new(),
         }
@@ -362,6 +374,7 @@ impl Marks {
         self.zeros.remove(&key);
         self.plain.remove(&key);
         self.found.remove(&key);
+        self.refusals.remove(&key);
     }
 
     /// Whether the change texture `key` was made again for was found by the scanner or a probe.
@@ -378,10 +391,54 @@ impl Marks {
         *known = why.max(*known);
     }
 
-    /// A read into the copy of texture `key` was refused, for want of levels it has: when it is
-    /// named, the levels that are there may make a new one.
-    pub(super) fn refused(&mut self, key: usize) {
-        if self.on {
+    /// A read into the copy of texture `key` was refused at sync `serial`, for want of levels it has: when it is
+    /// named, the levels that are there may make a new one. Where they do not, the next read is refused as this one
+    /// was until its pages are mapped again, which is heard of ([`Title::touched`]), so it waits, longer each time:
+    /// read again whenever work named them, some twenty such textures took 9 MB of reading in every frame.
+    pub(super) fn refused(&mut self, key: usize, serial: u64) {
+        if !self.on {
+            return;
+        }
+        if self.refused_longest == 0 {
+            return self.suspect(key, Suspect::Written);
+        }
+        match self.refusals.get_mut(&key) {
+            None => {
+                self.refusals.insert(key, (u64::MAX, 0));
+                self.suspect(key, Suspect::Written);
+            }
+            Some((due, wait)) => {
+                *wait = (*wait * 2).max(REFUSED_WAIT).min(self.refused_longest);
+                *due = serial.saturating_add(*wait);
+                self.refusal_due = self.refusal_due.min(*due);
+            }
+        }
+    }
+
+    /// A read of texture `key` arrived, or was held up by something else than its memory: the next one that is refused
+    /// is the first again, and waits for nothing.
+    pub(super) fn not_refused(&mut self, key: usize) {
+        if !self.refusals.is_empty() {
+            self.refusals.remove(&key);
+        }
+    }
+
+    /// The copies whose wait after a refused read has ended by sync `serial` are suspect again.
+    fn refusals_due(&mut self, serial: u64) {
+        if serial < self.refusal_due {
+            return;
+        }
+        self.refusal_due = u64::MAX;
+        let mut over = Vec::new();
+        for (&key, (due, _)) in &mut self.refusals {
+            if serial >= *due {
+                *due = u64::MAX;
+                over.push(key);
+            } else {
+                self.refusal_due = self.refusal_due.min(*due);
+            }
+        }
+        for key in over {
             self.suspect(key, Suspect::Written);
         }
     }
@@ -483,6 +540,11 @@ impl Marks {
     }
 }
 
+/// `BAREMETAL_TEXTURE_REFUSED_WAIT`: the longest wait in syncs after refused reads; 0 is none, as before.
+fn refused_longest(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(REFUSED_LONGEST)
+}
+
 /// What a sync may still do for marks.
 struct Left {
     looks: usize,
@@ -491,8 +553,8 @@ struct Left {
 
 /// Since the last line ([`say`]): ranges written and remapped, copies they made suspect, copies
 /// compared with memory and found to differ, copies read again (count, bytes) and of those into a
-/// new host texture, and those the scanner or a probe found first.
-static DONE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// new host texture, those the scanner or a probe found first, and new host textures there was no room for.
+static DONE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 fn done(i: usize, n: usize) {
     if n > 0 {
@@ -500,7 +562,7 @@ fn done(i: usize, n: usize) {
     }
 }
 
-fn say(suspects: usize, kept: &mut kept::Kept) {
+fn say(suspects: usize, refused: usize, kept: &mut kept::Kept) {
     static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.is_some_and(|t| t.elapsed().as_secs() < 10) {
@@ -522,6 +584,8 @@ fn say(suspects: usize, kept: &mut kept::Kept) {
         read_again = n(6),
         read_again_kib = n(7) >> 10,
         found_otherwise = n(8),
+        no_room = n(9),
+        refused,
         suspects,
         covered_kept = kept.len(),
         covered_kept_kib = kept.bytes() >> 10,
@@ -609,6 +673,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         self.touched(&written, Suspect::Written);
         self.touched(&remapped.unwrap_or_default(), Suspect::Mapped);
+        self.marks.refusals_due(self.sync_serial);
     }
 
     /// Whether a heap entry shows the copy of texture `key`, under its own key or another.
@@ -635,6 +700,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 continue;
             }
             done(3, usize::from(!self.marks.suspects.contains_key(&key)));
+            if why == Suspect::Mapped {
+                // The next read may find what the last one lacked.
+                self.marks.refusals.remove(&key);
+            }
             self.marks.suspect(key, why);
             // One nobody shows waits until it is named: its block may be anything by now, such as
             // a buffer the title writes for every submission. So does a kept covered one.
@@ -687,7 +756,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 dirty.insert(key);
             }
         }
-        say(self.marks.suspects.len(), &mut self.kept);
+        say(self.marks.suspects.len(), self.marks.refusals.len(), &mut self.kept);
     }
 
     /// Whether texture `key` is to be read again: bytes it is read from were written, or it was
@@ -779,8 +848,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.marks.zeros.remove(&key);
     }
 
-    /// There is no room for a new host texture: the new contents of texture `key` go into the one
-    /// it has, at the next sync.
+    /// The host had no room for the new texture of `key`: the one it has is read into. If that is refused, for want of
+    /// pages, a new one is asked for as soon as it is named, since nobody says when there is room again.
+    pub(super) fn no_room(&mut self, key: usize) {
+        done(9, 1);
+        self.marks.not_refused(key);
+        self.read_in_place(key);
+    }
+
+    /// The new contents of texture `key` go into the host texture it has, at the next sync.
     pub(super) fn read_in_place(&mut self, key: usize) {
         self.marks.plain.insert(key);
         watch(|w| w.dirty.insert(key));

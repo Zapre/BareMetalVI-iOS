@@ -817,11 +817,15 @@ pub(super) struct PlainBuffer {
     pub size: u32,
     pub words: [u32; 4],
     pub stride: u32,
+    /// A structured view a program may also open as a typed buffer ([`typed_buffer`]).
+    pub typed: bool,
 }
 
+/// `structured`: also a structured view that may be opened as a typed buffer.
 pub(super) fn plain_buffer<T, S: std::hash::BuildHasher>(
     view: &View,
     resources: &HashMap<usize, Res<T>, S>,
+    structured: bool,
 ) -> Option<PlainBuffer> {
     let registered = |r: &usize| registered_buffer(resources, *r);
     let (base, writable, d) = match view {
@@ -834,7 +838,7 @@ pub(super) fn plain_buffer<T, S: std::hash::BuildHasher>(
             let (addr, size) = registered(r)?;
             let size = size.min(u64::from(u32::MAX)) as u32;
             return (addr != 0).then(|| PlainBuffer {
-                addr, size, words: range_words(addr, size, 0, FLAG_RAW, 0), stride: 4,
+                addr, size, words: range_words(addr, size, 0, FLAG_RAW, 0), stride: 4, typed: false,
             });
         }
         _ => return None,
@@ -842,13 +846,15 @@ pub(super) fn plain_buffer<T, S: std::hash::BuildHasher>(
     let i = if writable { 2 } else { 4 };
     let first = u64::from(d[i]) | u64::from(d[i + 1]) << 32;
     let (count, stride, flags) = (d[i + 2], d[i + 3], d[8]);
-    if typed_buffer_format(d[0], stride, flags, writable).is_some() {
+    let typed = typed_buffer_format(d[0], stride, flags, writable);
+    if typed.is_some_and(|(_, _, explicit)| explicit || !structured) {
         return None;
     }
     let (addr, size) = buffer_view(base, d[0], stride, flags, first, count)?;
     (addr != 0).then(|| PlainBuffer {
         addr, size, words: range_words(addr, size, stride, flags, count),
         stride: buffer_stride(d[0], stride, flags),
+        typed: typed.is_some(),
     })
 }
 

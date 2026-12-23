@@ -259,6 +259,37 @@ mod tests {
         assert_eq!(runs.find(7, 3 * PAGE), None);
     }
 
+    /// A page counted as a texture's has no run; once a lookup reaches it or a command names it, it
+    /// gets one, and keeps it through the next counts.
+    #[test]
+    fn a_texture_page_in_use_as_a_buffer_gets_a_run() {
+        use super::super::texture_pages::{Count, TexturePages};
+        let mut count = Count::default();
+        let all = || TexturePages::build([(7, 0, 8 * PAGE)]);
+        count.set(all());
+        let (mut runs, mut idle) = (Regions::new(0, 600), RunsIdle::new(Some(32)));
+        let mut counted = 1;
+        let mut step = |frame, count: &Count, counted| {
+            let hidden = count.hidden().clone();
+            let inp = FollowInputs {
+                frame, counted, first_bound: 0, generation: 1, chunk: 16 * PAGE,
+                pools: vec![PoolIn { id: 7, base: 0x1000_0000, len: 16 * PAGE, reach: &[0xff], alive: None, paged: false }],
+                texture: &|pool, page| hidden.has(pool, page),
+                changed: &|_| Some(Vec::new()), pool_ranges: &|_, _| Vec::new(), over: &|_, _| Vec::new(), wired_over: false,
+            };
+            follow_pools(&mut idle, &mut runs, &inp, &OPTS);
+            (0..8).filter(|p| runs.find(7, p * PAGE).is_some()).collect::<Vec<_>>()
+        };
+        assert!(step(10, &count, counted).is_empty());
+        for frame in 11..14 {
+            // A sweep finds page 3 marked; the title counts again.
+            counted += u64::from(count.in_use(7, 3 * PAGE + 5, 1));
+            counted += u64::from(count.set(all()));
+            assert_eq!(step(frame, &count, counted), [3]);
+        }
+        assert_eq!(counted, 2, "one change, not one a frame");
+    }
+
     /// A cap on the runs' length makes more, shorter runs over the same pages.
     #[test]
     fn a_cap_makes_shorter_runs() {

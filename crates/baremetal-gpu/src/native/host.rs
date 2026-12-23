@@ -34,6 +34,7 @@ pub enum EntryView {
     Image(usize),
 }
 use super::twin::{self, Twin};
+use super::typed_entries::{self, TypedPromote};
 #[cfg(target_vendor = "apple")]
 use baremetal_metal::frame_time::{self, Metric, Timer};
 
@@ -247,6 +248,21 @@ enum Quick {
     Buffer { addr: u64, size: u32, key: Option<usize>, words: quick_run::BufferWords },
 }
 
+impl Quick {
+    /// A buffer view that a program may open as a typed buffer.
+    #[inline]
+    fn may_be_typed(self) -> bool {
+        matches!(self, Self::Buffer { words, .. } if words.may_be_typed())
+    }
+
+    /// As the program at hand takes it: a view it opens as typed gets its texture, and a snapshot
+    /// with it, on the general path.
+    #[inline]
+    fn for_program(self, index: usize, promote: &TypedPromote) -> Self {
+        if self.may_be_typed() && promote.wants(index) { Self::General } else { self }
+    }
+}
+
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nothing {
@@ -311,6 +327,8 @@ mod submission;
 mod table_clean;
 #[path = "trace_hooks.rs"]
 mod trace_hooks;
+#[path = "view_holes.rs"]
+mod view_holes;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, GuestFeedback, GuestJob};
@@ -348,6 +366,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `BAREMETAL_TABLE_AHEAD`, and how far the last look went: the heap's address and the entry.
     pub(super) table_ahead: super::table_ahead::Ahead,
     pub(super) looked: Cell<(u64, usize)>,
+    /// `BAREMETAL_TYPED_VIEWS`.
+    pub(super) typed_rule: typed_entries::Rule,
     #[cfg(test)]
     pub(super) looked_at: Cell<usize>,
     /// Counts submission preparations: what a title-placed heap's readability is asked once for.
@@ -467,7 +487,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     runs_fresh: Cell<u64>,
     /// Pool pages only sampled textures lie on (`texture_pages`), as the title last counted
     /// them, how many times it did, and the count the runs were last cut by.
-    texture_pages: RefCell<Rc<super::texture_pages::TexturePages>>,
+    texture_pages: RefCell<super::texture_pages::Count>,
     texture_pages_counted: Cell<u64>,
     texture_pages_cut: Cell<u64>,
     /// `BAREMETAL_POOL_RUNS_IDLE`: the marks of the pages shaders reach (`super::use_marks`).
@@ -1092,6 +1112,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
             table_ahead: super::table_ahead::Ahead::read(),
             looked: Cell::new((0, 0)),
+            typed_rule: typed_entries::Rule::read(),
             #[cfg(test)]
             looked_at: Cell::new(0),
             prep_scope: Cell::new(0),
@@ -1804,6 +1825,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Vec::new()
             };
             entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+            entries.extend(heap.waiting.borrow_mut().ready(changed.as_deref(), |at| self.memory.any_mapped(at, 1)));
             #[cfg(test)]
             SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
             entries.sort_unstable();
@@ -2996,6 +3018,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own_buffers: RefCell::new(super::list::OwnShown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             unmapped: Default::default(),
+            waiting: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -3687,7 +3710,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
-                Self::classify(views.get(record), &resources)
+                Self::classify(views.get(record), &resources, self.typed_rule.quick)
             };
             if let Some(done) = self.mirror_quick(heap, index, record, quick, memory, epoch) {
                 return done;
@@ -3840,7 +3863,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         } else {
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
-                            Self::classify(views.get(record), &resources)
+                            Self::classify(views.get(record), &resources, self.typed_rule.quick)
                         }
                     })
                 })
@@ -3946,10 +3969,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// address and stride words the heap's tables take where they follow from those alone
     /// (as [`Self::address_words`] and [`Self::stride_word`] give them). It writes nothing,
     /// takes no lock and reads no title object, so a table's records are classified together
-    /// under one lock of the view table.
+    /// under one lock of the view table. `structured`: a structured view that may be opened as a
+    /// typed buffer is a plain one with a mark.
     fn classify(
         view: Result<&crate::descriptor::View, crate::descriptor::RecordError>,
         resources: &CacheMap<usize, Res<Rc<B::Texture>>>,
+        structured: bool,
     ) -> Quick {
         let view = match view {
             Ok(view) => view,
@@ -3965,7 +3990,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 addr, size, key: None, words,
             };
         }
-        if let Some(buffer) = super::descriptors::plain_buffer(view, resources) {
+        if let Some(buffer) = super::descriptors::plain_buffer(view, resources, structured) {
             use crate::descriptor::View;
             // As `stamp_of`: only a view of a single object follows its version.
             let key = match view {
@@ -3974,7 +3999,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             return Quick::Buffer {
                 addr: buffer.addr, size: buffer.size, key,
-                words: quick_run::BufferWords::plain(buffer.words, buffer.stride),
+                words: quick_run::BufferWords::plain(buffer.words, buffer.stride, buffer.typed),
             };
         }
         if super::descriptors::decodable(view, resources) {
@@ -4061,7 +4086,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     let view = views.get(record);
-                    let kind = Self::classify(view, &resources);
+                    let kind = Self::classify(view, &resources, self.typed_rule.quick);
                     if let Quick::Nothing { zero_words: false, .. } = kind
                         && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
                     {
@@ -4146,7 +4171,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(false))
             }
             Quick::Buffer { addr, size, key, words } => {
-                let constant = words.is_constant();
+                let (constant, marked) = (words.is_constant(), words.may_be_typed());
                 self.forget_released();
                 let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size)?;
                 let skip_cleanup = self.skip_quick_buffer_cleanup(heap, index);
@@ -4169,11 +4194,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
                     None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
                 }
+                if !skip_cleanup || marked {
+                    heap.typed_pending.borrow_mut().set(index, marked, false);
+                }
                 if !skip_cleanup {
-                    heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
                 }
-                heap.mark_mirrored(index, self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size));
+                heap.mark_mirrored(index, self.quick_stamp(Self::image_tables(heap), record, (memory, epoch), key, addr, size, !marked));
                 self.count_quick(record, None, constant);
                 Some(Ok(true))
             }
@@ -4459,8 +4486,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Err(e) => {
                         // Tried again when the title maps memory (a null record is not a view).
                         let mut unmapped = heap.unmapped.borrow_mut();
-                        if addr != 0 && size != 0 && unmapped.len() < UNMAPPED_ENTRIES {
-                            unmapped.insert(index, (addr, u64::from(size)));
+                        if addr != 0 && size != 0 {
+                            if unmapped.len() < UNMAPPED_ENTRIES {
+                                unmapped.insert(index, (addr, u64::from(size)));
+                            } else {
+                                heap.waiting.borrow_mut().wait(index, addr);
+                            }
                         }
                         drop(unmapped);
                         // Tried again once the pages under it change: a gap the title maps
@@ -4854,9 +4885,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let program = binding.map_or("no binding", |b| &*b.name);
         let promote_typed = binding
             .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
+        let opened = self.typed_rule.opened(binding);
         let mut views = quick_run::Views::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
+            let promote = TypedPromote::of(promote_typed, opened, slot, *at);
             let mut checked = 0;
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
@@ -4963,7 +4996,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else if self.cache_mirrors {
                     #[cfg(target_vendor = "apple")]
                     let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
-                    self.mirror_record_typed(h, index, record, pool_gen, res_gen, promote_typed)
+                    self.mirror_record_typed(h, index, record, pool_gen, res_gen, promote.wants(index))
                 } else {
                     self.mirror_bound_index(h, index)
                 };
@@ -5028,7 +5061,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes::<true>(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
+                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, &promote, |(index, record, kind)| {
                     mirror_entry(index, record, true, kind, classified);
                 }).unwrap_or(end);
                 checked += (exact_from - *at) as u64;
@@ -5096,9 +5129,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Promotes unmaterialized buffer entries to `texture_buffer` views lazily when the bound
-    /// shader uses DXIL `TypedBuffer` operations: only the bound `Root::Table` spans, plus
-    /// explicit (`stride == 0`) typed buffer views in `heap` when the shader also indexes
-    /// `ResourceDescriptorHeap` directly.
+    /// shader uses DXIL `TypedBuffer` operations: only the bound `Root::Table` spans (of them, by
+    /// `BAREMETAL_TYPED_VIEWS`, only the entries it opens so), plus explicit (`stride == 0`) typed
+    /// buffer views in `heap` when the shader also indexes `ResourceDescriptorHeap` directly.
     fn materialize_typed_buffers(
         &self,
         root: &[Option<Root<B>>],
@@ -5168,6 +5201,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         };
         let (mut indices, mut decoded) = (Vec::new(), Vec::new());
+        let opened = self.typed_rule.opened(binding);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             if h.kind != HeapKind::Resource {
@@ -5179,7 +5213,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptors::note_typed_use(h.start, *at, end, binding.map_or("?", |b| &b.name));
             }
             indices.clear();
-            h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
+            TypedPromote::of(true, opened, slot, *at).drain((*at, end), &mut h.typed_pending.borrow_mut(), &mut indices);
             decode_typed(h, &indices, &mut decoded);
             for entry in decoded.drain(..) {
                 promote(h, entry);
@@ -5187,13 +5221,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
-        });
+        }) && opened.is_none_or(|o| o.elsewhere);
         if heap_typed
             && let Some(h) = heap
             && h.typed_pending.borrow().has_explicit()
         {
             indices.clear();
             h.typed_pending.borrow_mut().drain_explicit(&mut indices);
+            // Unlike a table's, such an entry may hold another record than when it was mirrored, and
+            // shows that one's view from here on: with its stamp gone the next table mirrors it
+            // again, also if the title has put the first record back by then.
+            for &index in &indices {
+                let record = self.entry_record(h, index);
+                let mut mirrored = h.mirrored.borrow_mut();
+                if mirrored.get(&index).is_some_and(|s| s.record != record) {
+                    mirrored.remove(&index);
+                }
+            }
             decode_typed(h, &indices, &mut decoded);
             for entry in decoded.drain(..) {
                 promote(h, entry);
@@ -5773,7 +5817,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (chunk, frame) = (live.chunk(), crate::frame::current());
         // `BAREMETAL_POOL_TEXTURE_PAGES=1`: pages only sampled textures lie on get no run, and a
         // run that holds one is cut around it once the title's count of them changed.
-        let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().clone());
+        let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().hidden().clone());
         let counted = self.texture_pages_counted.get();
         // Only new runs leave those pages out unless `BAREMETAL_POOL_TEXTURE_PAGES_RECUT=1`: a run
         // cut again goes, but its buffer stays while heap entries, pair descriptors and page tables
@@ -5841,10 +5885,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The title's count of the pool pages only sampled textures lie on (`texture_pages`): with
     /// `BAREMETAL_POOL_TEXTURE_PAGES=1` the runs leave them out from the next page table on.
     pub(crate) fn set_texture_pages(&self, pages: super::texture_pages::TexturePages) {
-        if **self.texture_pages.borrow() == pages {
+        if !self.texture_pages.borrow_mut().set(pages) {
             return;
         }
-        *self.texture_pages.borrow_mut() = Rc::new(pages);
+        self.texture_pages_changed();
+    }
+
+    /// A lookup reached, or a command named, bytes `[at, at + size)` of pool `id`: pages counted as
+    /// a texture's get their view back (`BAREMETAL_POOL_TEXTURE_PAGES_OWNED`).
+    #[inline]
+    pub(crate) fn texture_pages_in_use(&self, id: usize, at: u64, size: u64) {
+        if super::texture_pages::on() && super::texture_pages::owned() && self.texture_pages.borrow_mut().in_use(id, at, size) {
+            self.texture_pages_changed();
+        }
+    }
+
+    fn texture_pages_changed(&self) {
         self.texture_pages_counted.set(self.texture_pages_counted.get() + 1);
         if super::texture_pages::on() {
             self.runs_fresh.set(u64::MAX);
@@ -5854,7 +5910,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Bytes of pool pages only sampled textures lie on, and of the runs' pages now.
     pub(crate) fn texture_pages_bytes(&self) -> (u64, u64) {
         let runs = self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
-        (self.texture_pages.borrow().bytes, runs)
+        (self.texture_pages.borrow().hidden().bytes, runs)
     }
 
     /// The part of a page table's stamp that says which runs of pages there are.
@@ -5886,6 +5942,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_held_run(id, at, size, root);
             return run;
         }
+        self.texture_pages_in_use(id, at, size);
         let frame = crate::frame::current();
         let newly = self.live.as_ref().is_some_and(|live| live.mark(id, base, len, at, size));
         if newly || self.runs_fresh.get() != frame {
@@ -5899,6 +5956,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[inline]
     fn note_held_run(&self, id: usize, at: u64, size: u64, root: bool) {
+        self.texture_pages_in_use(id, at, size);
         self.runs_idle.borrow_mut().asked(id, at, crate::frame::current());
         super::pool_trace_sink::ask(id, at, size, root);
     }
@@ -6052,12 +6110,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let in_stream = stream.is_some_and(|s| s.pool == pool.id);
             state.seen.note(address, run, in_stream, frame);
             idle.marked(pool.id, at, run.is_some(), frame);
+            view_holes::page(pool.id, at, run.is_some(), || self.texture_pages.borrow().hidden().has(pool.id, at / super::regions::PAGE));
+            self.texture_pages_in_use(pool.id, at, 1);
             if wrote { idle.wrote(pool.id, at); }
             if let Some(t) = traced.as_mut() {
                 t.push(super::pool_trace::Mark { pool: pool.id as u64, page: (at / super::regions::PAGE) as u32, held: run.is_some(), wrote });
             }
         }
         idle.swept(frame);
+        self.say_view_holes();
         super::pool_trace_sink::sweep(frame, traced, || {
             (self.backend.allocated_bytes(), self.spans.borrow().keys().map(|&(_, size)| size as u64).sum())
         });
@@ -6389,6 +6450,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             unmapped: Default::default(),
+            waiting: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),

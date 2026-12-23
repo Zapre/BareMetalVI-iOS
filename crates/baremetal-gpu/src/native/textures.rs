@@ -4166,10 +4166,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let entry = (t.info.memory as usize, t.sync_size(), t.info.render_target(), t.serial);
             if fill_first && r.unreadable && t.last != Some(r.hash) && incoming::lost(t, r.filled) {
                 incoming::keep_picture(t, r.probe);
-                marks.refused(key);
+                marks.refused(key, *sync_serial);
                 read.push((key, entry, r.hash, true, t.info.size));
                 continue;
             }
+            marks.not_refused(key);
             t.partial = r.unreadable;
             t.skipped = 0;
             cost.first += u64::from(t.last.is_none());
@@ -4496,10 +4497,11 @@ impl Title<baremetal_metal::metal::Metal> {
             let entry = (t.info.memory as usize, t.sync_size(), t.info.render_target(), t.serial);
             if fill_first && r.unreadable && t.last != Some(r.hash) && incoming::lost(t, r.filled) {
                 incoming::keep_picture(t, r.probe);
-                marks.refused(key);
+                marks.refused(key, *sync_serial);
                 read.push((key, entry, r.hash, true, t.info.size));
                 continue;
             }
+            marks.not_refused(key);
             let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
                 t.partial = r.unreadable;
                 t.skipped = 0;

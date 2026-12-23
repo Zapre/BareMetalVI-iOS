@@ -906,6 +906,11 @@ pub fn stream(d: u64, form: u8) -> Option<(u32, u32)> {
     space.checked_sub(pad).filter(|&n| n != 0).map(|n| (n, space))
 }
 
+#[path = "waiting.rs"]
+mod waiting;
+#[allow(unused_imports, reason = "the check program has no use for them")]
+pub use waiting::{Late, Look, Waits};
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
