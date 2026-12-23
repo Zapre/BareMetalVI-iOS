@@ -18,9 +18,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
+use baremetal_backend::own_light::Plan;
 use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
 use baremetal_metal::metal::Metal;
 
+use super::own_light::Named;
 use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
@@ -106,8 +108,8 @@ const _: () = assert!(glue::FAST_RECORDING_OFF.len() <= 16, "one bit per switch"
 /// Whether a command of `l`'s pipeline is left out ([`super::skips`], which counts it): it is done
 /// then, with nothing recorded and nothing looked up. The locked paths ask the same, for the
 /// traces that take every command there.
-fn left_out(l: &MetalList, kind: super::skips::Kind) -> bool {
-    super::skips::left_out(l.pipeline, kind).is_some()
+fn left_out(l: &mut MetalList, kind: super::skips::Kind) -> bool {
+    super::own_light::left_out(l, kind, true).is_some()
 }
 
 /// The names of the switches in `on` (bits of `glue::FAST_RECORDING_OFF`) if they are not those
@@ -532,6 +534,8 @@ enum FastCmd {
     },
     /// `Cmd::Planes` behind the dispatch recorded just before (`smooth::recorded`).
     Planes { number: u64, roots: Span },
+    /// `Cmd::Own` before the dispatch or draw about to be recorded, or in its place.
+    Own { plan: &'static Plan, programs: Named, left: bool, run: bool, roots: Span, targets: u32 },
     /// A clear of the one attachment of target set `set`.
     Clear { set: u32, to: ClearTo },
     /// The commands of a call the lock's next holder makes.
@@ -1020,6 +1024,15 @@ impl FastCmd {
             FastCmd::Planes { number, roots } => {
                 Cmd::Planes { number: *number, root: fast.resolve_roots_span(t, *roots) }
             }
+            FastCmd::Own { plan, programs, left, run, roots, targets } => Cmd::Own(Rc::new(super::own_light::Mark {
+                plan,
+                programs: *programs,
+                left: *left,
+                run: *run,
+                root: fast.resolve_roots_span(t, *roots),
+                targets: l.sets.get(t, *targets).cloned().unwrap_or(Targets { color: Vec::new(), depth: None }),
+                taken: Default::default(),
+            })),
             FastCmd::Clear { set, to } => return to.cmd(l.sets.get(t, *set)?),
             FastCmd::Late(_) => return None,
         })
@@ -1057,6 +1070,19 @@ fn record_draw_roots_and_vertex(l: &mut MetalList, mesh: bool) -> (Span, Span, O
     let vertex = l.fast.record_vertex(mesh, v_map, v_gen);
     let (index, state) = l.list.draw_state(mesh);
     (roots, vertex, index, state)
+}
+
+/// The mark of `own_light` for the command about to be recorded, or left out.
+pub(super) fn own_mark(l: &mut MetalList, compute: bool, plan: &'static Plan, programs: Named, left: bool, run: bool) {
+    let (seg, pos) = (l.done.len(), l.list.cmds_len());
+    let roots = if compute {
+        record_compute_roots(l)
+    } else {
+        let (scalars, epoch) = l.list.graphics_roots();
+        l.fast.record_roots(false, scalars, epoch)
+    };
+    let targets = l.sets.current();
+    l.fast.cmds.push((seg, pos, FastCmd::Own { plan, programs, left, run, roots, targets }));
 }
 
 /// `smooth::after` for the dispatch recorded just before.
@@ -1135,11 +1161,20 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
             }
         }
     };
+    let push_entry = |tables: &mut Vec<(u64, usize, usize, bool)>, h: &Rc<NativeHeap<Metal>>, at: usize| {
+        if h.kind == baremetal_backend::resources::HeapKind::Resource && at < h.count {
+            tables.push((h.start, at, at + 1, t.host.records_readable_heap(h)));
+        }
+    };
     let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>, list: &super::list::NativeList<Metal>| {
         for cmd in &list.cmds {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
                 Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                Cmd::Own(mark) => {
+                    mark.tables().for_each(|(h, at)| push_entry(tables, h, at));
+                    continue;
+                }
                 _ => continue,
             };
             for (slot, r) in root.iter().enumerate() {
@@ -1161,6 +1196,15 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
                 }
                 FastCmd::Dispatch { pso, roots, .. } => {
                     (*roots, l.fast.compute_pipes[*pso as usize].get(t).binding.as_ref())
+                }
+                FastCmd::Own { plan, programs, roots, .. } => {
+                    let entries = &l.fast.root_entries[roots.range()];
+                    for (slot, entry) in super::own_light::entries(plan, *programs) {
+                        if let Some(&FastRootEntry::Table(heap, at)) = entries.get(slot) {
+                            push_entry(&mut tables, l.fast.heaps[heap as usize].get(t), at + entry);
+                        }
+                    }
+                    continue;
                 }
                 _ => continue,
             };

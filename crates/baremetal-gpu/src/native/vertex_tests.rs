@@ -87,7 +87,13 @@ pub(super) struct Capture {
     pub(super) passes: RefCell<Vec<(&'static str, usize)>>,
     /// Each fill given: address, length, byte.
     pub(super) fills: RefCell<Vec<(usize, usize, u8)>>,
+    /// Each pass of `BAREMETAL_OWN_LIGHT` given: its name, constants, and textures' formats.
+    pub(super) own: RefCell<Vec<OwnSeen>>,
+    /// What `check_own` answers, when it is no.
+    pub(super) own_refused: std::cell::Cell<bool>,
 }
+
+pub(super) type OwnSeen = (String, Vec<u32>, Vec<Option<Format>>);
 
 /// A render pass as `Capture` was given it: its colour targets' clears and its draw count.
 type RenderSeen = (Vec<Option<[f64; 4]>>, usize);
@@ -128,6 +134,12 @@ impl GraphicsBackend for Capture {
             match pass {
                 Pass::Compute(d) => self.passes.borrow_mut().push(("compute", d.len())),
                 Pass::Render(r) => self.passes.borrow_mut().push(("render", r.draws.len())),
+                Pass::Own(own) => {
+                    let all = own.textures.iter().chain(&own.targets);
+                    let seen = (own.what().name.clone(), own.words.clone(), all.map(|t| t.as_ref().map(|t| t.format)).collect());
+                    self.passes.borrow_mut().push(("own", own.pass));
+                    self.own.borrow_mut().push(seen);
+                }
                 Pass::Blit(ops) => {
                     self.passes.borrow_mut().push(("blit", ops.len()));
                     self.fills.borrow_mut().extend(ops.iter().filter_map(|op| match op {
@@ -166,6 +178,10 @@ impl GraphicsBackend for Capture {
     fn create_render_pipeline(&self, _: &RenderPipelineDesc<'_>) -> Result<(), String> {
         unreachable!()
     }
+
+    fn check_own(&self, _: &baremetal_backend::own_light::OwnPass<Self>) -> Result<(), String> {
+        if self.own_refused.get() { Err("refused for the test".into()) } else { Ok(()) }
+    }
 }
 
 impl ComputeBackend for Capture {
@@ -191,8 +207,8 @@ impl ComputeBackend for Capture {
         self.host_buffers.borrow_mut().push(bytes);
         Ok((ptr as usize, ptr))
     }
-    fn gpu_address(&self, _: &usize, _: *const u8) -> u64 {
-        unreachable!()
+    fn gpu_address(&self, _: &usize, at: *const u8) -> u64 {
+        at as u64
     }
     fn create_compute_pipeline(&self, _: &[u8]) -> Result<(), String> {
         unreachable!()

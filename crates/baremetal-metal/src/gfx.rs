@@ -15,6 +15,7 @@ pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod smooth_planes;
+pub(crate) mod own_pass;
 mod alias_ranges;
 mod buffer_batch;
 mod order_chain;
@@ -2974,6 +2975,10 @@ impl GraphicsBackend for Metal {
         self.finish_render(d, pso, mesh)
     }
 
+    fn check_own(&self, pass: &baremetal_backend::own_light::OwnPass<Self>) -> Result<(), String> {
+        self.check_own_pass(pass)
+    }
+
     /// As `create_compute_pipeline_within`: converted and compiled on a `pipeline-compile`
     /// thread, and picked up by the same call later when `wait` was not enough.
     fn create_render_pipeline_within(
@@ -3179,6 +3184,13 @@ impl GraphicsBackend for Metal {
                     self.encode_planes(&cb, pass, order);
                     Ok(())
                 }
+                Pass::Own(pass) => {
+                    self.encode_own(&cb, pass, order);
+                    if let Some(order) = order {
+                        order.barrier();
+                    }
+                    Ok(())
+                }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
@@ -3205,7 +3217,7 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) | Pass::Planes(_)) {
+            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) | Pass::Planes(_) | Pass::Own(_)) {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {
