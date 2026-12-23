@@ -368,6 +368,8 @@ impl TextureInfo {
             mips: self.layout.mips.len().max(1),
             render_target: self.render_target(),
             unordered_access: self.flags & UNORDERED_ACCESS != 0,
+            // An R32_UINT one is also shown as R9G9B9E5 to placed views ([`Self::shows_placed`]).
+            recast: crate::resource::typeless(self.format) || self.format == 42,
         })
     }
 

@@ -19,6 +19,8 @@ mod residency;
 #[cfg(any(target_vendor = "apple", test))]
 mod heap_commit;
 #[cfg(any(target_vendor = "apple", test))]
+mod texture_usage;
+#[cfg(any(target_vendor = "apple", test))]
 mod dense;
 #[cfg(any(target_vendor = "apple", test))]
 mod guest_planes;

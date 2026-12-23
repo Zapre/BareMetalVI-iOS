@@ -1090,6 +1090,26 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
     }
 }
 
+/// `BAREMETAL_TEXTURE_COMPRESS`, read once.
+fn texture_compress() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| crate::texture_usage::level(baremetal_core::switches::TEXTURE_COMPRESS.var().ok().as_deref()))
+}
+
+/// Whether `tex`, made as `from`, was declared for a view in `to`. Every texture is unless
+/// `BAREMETAL_TEXTURE_COMPRESS` took that usage from it; the first refusals are logged.
+fn views_in(tex: &ProtocolObject<dyn MTLTexture>, from: Format, to: Format) -> bool {
+    if crate::texture_usage::plain_view(from, to) || tex.usage().contains(MTLTextureUsage::PixelFormatView) {
+        return true;
+    }
+    static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(?from, ?to, width = tex.width(), height = tex.height(), refused = n, "a target made without format views is asked for in another format");
+    }
+    false
+}
+
 /// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
 /// a block format and its sRGB or signed twin. Never wider than what Metal casts (it asserts on
 /// the rest); a depth view of a colour texture is not one of them.
@@ -2607,19 +2627,21 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
-        if d.unordered_access {
-            usage |= MTLTextureUsage::ShaderWrite;
-            // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
-            // 3D R32_UINT texture took effect at depth slice 0 whatever slice it named, while a
-            // store reached the slice (#54, `heap_tests::a_targetless_draw_ors_into_a_3d_unordered_view`).
-            // R32_UINT is the format the title's 32-bit image atomics use here.
-            if matches!(d.format, Format::R32Uint) {
-                usage |= MTLTextureUsage::ShaderAtomic;
-            }
+        let declared = crate::texture_usage::usage(d, texture_compress());
+        static TARGETS: crate::texture_usage::Tally = crate::texture_usage::Tally::new();
+        if let Some(line) = TARGETS.add(d, declared) {
+            tracing::info!("{line}");
         }
-        if d.render_target {
-            usage |= MTLTextureUsage::RenderTarget;
+        let mut usage = MTLTextureUsage::ShaderRead;
+        for (declared, bit) in [
+            (declared.recast, MTLTextureUsage::PixelFormatView),
+            (declared.write, MTLTextureUsage::ShaderWrite),
+            (declared.atomic, MTLTextureUsage::ShaderAtomic),
+            (declared.target, MTLTextureUsage::RenderTarget),
+        ] {
+            if declared {
+                usage |= bit;
+            }
         }
         td.setUsage(usage);
         td.setStorageMode(MTLStorageMode::Shared);
@@ -2632,26 +2654,21 @@ impl ResourceBackend for Metal {
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
         let src_ty = t.tex.textureType();
-        // A depth texture cannot be viewed as a color format (D3D's R32_FLOAT
-        // over a depth buffer): it keeps its own, and shaders read it as the
-        // float it holds.
         let source = t.tex.pixelFormat();
         // A stencil view (DXGI 22, 47, the console's 120) of a depth-stencil texture reads its
         // stencil plane, which Metal shows through an `X32_Stencil8` view, in red; D3D and the
         // console put the stencil in green, so the view moves it there.
         let stencil = v.format == Format::X32Stencil8 && source == MTLPixelFormat::Depth32Float_Stencil8;
-        let format = if stencil {
-            MTLPixelFormat::X32_Stencil8
-        } else if is_depth(source) {
-            source
-        } else {
-            pixel_format(v.format)
-        };
+        let format = if is_depth(source) { pixel_format(crate::texture_usage::shown(t.format, v.format)) } else { pixel_format(v.format) };
         let title_format = if is_depth(source) && !stencil { t.format } else { v.format };
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
         if format != source && !stencil && !castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
+        }
+        // `BAREMETAL_TEXTURE_COMPRESS=2`: a target declared without format views.
+        if !stencil && !is_depth(source) && !views_in(&t.tex, t.format, v.format) {
+            return Err(format!("a {:?} view of a {:?} target made for its own format", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
         // title view asks for over a texture we made with fewer levels or layers (one
@@ -5129,6 +5146,7 @@ impl Metal {
                     } else if !is_depth(src.tex.pixelFormat())
                         && !is_depth(dst.tex.pixelFormat())
                         && castable(src.format, dst.format)
+                        && views_in(&src.tex, src.format, dst.format)
                         && src.tex.textureType() == dst.tex.textureType()
                     {
                         src.tex.newTextureViewWithPixelFormat(dst.tex.pixelFormat())

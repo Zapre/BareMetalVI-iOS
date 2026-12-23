@@ -96,6 +96,7 @@ impl<B: GraphicsBackend> Twin<B> {
                 // Attachable: an unordered access clear is a render pass's load action.
                 render_target: true,
                 unordered_access: true,
+                recast: true,
             })?;
             planes.push(Plane { texture: Rc::new(texture), bytes });
         }

@@ -806,6 +806,8 @@ super::switches! {
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
+    TEXTURE_COMPRESS: Enum = "off", Metal, Experimental, Value,
+        "1: depth textures drop usages that stop lossless compression; 2: typed colour targets too, other views refused";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
