@@ -54,13 +54,17 @@ struct Slot {
 }
 
 impl World {
-    fn new(seed: u64, hosts: &[(PrepMode, usize)]) -> World {
+    /// `keep`: both switches on that keep a slot whose pages stayed as they were, else as the environment has them.
+    fn new(seed: u64, hosts: &[(PrepMode, usize)], keep: bool) -> World {
         let mut records = vec![0u32; SLOTS * 8];
         let start = records.as_mut_ptr() as u64;
         let hosts = hosts.iter().map(|&(quick, ahead)| {
             let mut h = NativeHost::new(Recording::default());
             (h.dense_entries, h.record_loads, h.fast_buffers, h.cache_mirrors, h.table_clean) = (true, true, true, true, true);
             (h.follow_pool_views, h.follow_changed, h.table_ranges, h.carry_pages) = (true, true, true, true);
+            if keep {
+                (h.mirror_keep, h.disjoint_slots) = (PrepMode::On, true);
+            }
             h.quick_run = quick_run::Switch::new(quick);
             h.quick_buffer_cleanup = PrepMode::On;
             h.pool_map_signature = PrepMode::On;
@@ -229,14 +233,18 @@ impl World {
     }
 
     fn slot(&self, n: usize, i: usize) -> Slot {
-        let heap = &self.hosts[n].1;
+        let (h, heap) = &self.hosts[n];
+        // With both switches that keep a slot whose pages stayed as they were, one host may write it again where
+        // another does not. The mappings can be cut otherwise by then, so the two have other signatures of the
+        // same pages. An older one is safe: where it differs from the present one the slot is written once more.
+        let kept = h.disjoint_slots && h.mirror_keep != PrepMode::Off;
         let words = heap.addresses.borrow();
         let typed = heap.typed_pending.borrow();
         Slot {
             entry: heap.heap.borrow().get(&i).map(|&(at, len)| ((BASE..BASE + 0x1_0000_0000).contains(&at).then_some(at), len)),
             stamp: heap.mirrored.borrow().get(&i).map(|s| (s.record, s.resources, s.epoch.get(), s.quick_buffer)),
             pending: heap.pending_mirror.borrow().get(&i).copied(),
-            title: heap.title_views.borrow().get(&i).copied(),
+            title: heap.title_views.borrow().get(&i).map(|&(at, len, sig)| (at, len, sig.map(|sig| if kept { 0 } else { sig }))),
             typed: (typed.contains(i), typed.is_explicit(i)),
             unmapped: heap.unmapped.borrow().contains_key(&i),
             // SAFETY: the table has eight words a slot of the heap.
@@ -302,10 +310,18 @@ fn looking_ahead_leaves_every_slot_as_it_was() {
     use PrepMode::{Off, On};
     let worlds = std::env::var("BAREMETAL_TABLE_WORLDS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4);
     for seed in (1..=worlds).map(|n| n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1) {
-        let mut w = World::new(seed, &[(On, 0), (On, 16), (On, 17), (Off, 0)]);
+        let mut w = World::new(seed, &[(On, 0), (On, 16), (On, 17), (Off, 0)], false);
         w.live(1500).unwrap_or_else(|e| panic!("seed {seed:x}: {e}"));
         let looked = |n: usize| w.hosts[n].0.looked_at.get();
         assert!(looked(1) > 1_000 && looked(2) > looked(1), "too little was looked at ahead");
         assert_eq!((looked(0), looked(3)), (0, 0), "nothing is looked at with the switch off");
     }
+}
+
+/// `BAREMETAL_MIRROR_KEEP` and `BAREMETAL_DISJOINT_SLOTS` together: in this world a host without the quick run wrote a
+/// slot again that the other kept, and the two differed by the signature alone.
+#[test]
+fn both_ways_to_keep_a_slot_leave_every_slot_as_it_was() {
+    let mut w = World::new(0x3c6e_f372_fe94_f82b, &[(PrepMode::On, 0), (PrepMode::Off, 0)], true);
+    w.live(800).unwrap_or_else(|e| panic!("{e}"));
 }

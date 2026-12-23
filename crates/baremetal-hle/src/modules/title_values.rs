@@ -849,6 +849,7 @@ mod tests {
                 pool: image.word(POOL_SIZE),
                 wired: 5700 * MIB,
                 ceiling: 7168 * MIB,
+                hidden: false,
                 left: 1800 * MIB,
                 warnings: 0,
                 relief: false,

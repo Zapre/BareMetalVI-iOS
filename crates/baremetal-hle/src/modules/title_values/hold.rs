@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
+use super::super::sun_hold::last_map;
 use super::table::{Item, Kind, Place, Rule, budget, parse, put};
 use super::turns::Turns;
 use super::{MIXER, PHASES, POOL_SIZE, POOL_USED};
@@ -36,12 +37,18 @@ const CHANNEL_COUNT: u32 = 16;
 const METERS_AGAIN: u32 = 60;
 /// The title counts the use of its pool of streamed memory in pages of this size.
 const PAGE: u64 = 0x1_0000;
-/// What the sun shadows are off with, and for how many frames, before a cascade is left out: in such a frame
-/// the title clears the whole shadow map (+0xd299f0; it may have two, one for every other frame), and the
-/// part of a cascade that is left out is not cleared any more (+0x111c5b9): its last picture would stay.
+/// What the sun is off with until the title has cleared a shadow map. In such a frame it clears the map whole
+/// (+0xd29a00); in one with a sun the part of a cascade that is left out is not cleared any more (+0x111c5b9).
+/// What is in it would stay, its last picture or what the memory of a new map held, and keep the sun from
+/// everything beyond the cascades that are drawn. The title has two maps and takes one by the scene
+/// (+0x146e490: play has another than most cutscenes), so each is cleared when it is first used.
 const NO_SUN: &str = "sun_min=1e9";
 const NO_SUN_NAME: &str = "sun_min (off to clear the shadow map)";
+/// The most frames that takes. Two are enough: the title's two blocks take turns, and one of them names the map
+/// of the last frame with a sun.
 const CLEAR_FRAMES: u32 = 4;
+/// The title's drawing phase of these maps: its kind and its switch, as `sun_maps_off` has them (`table`).
+const SUN_PHASE: (u32, usize) = (0x16, 0x751);
 
 /// Fills the buffer from an address that may not be mapped: whether it could be read.
 pub(super) type SafeRead = fn(usize, &mut [u8]) -> bool;
@@ -172,8 +179,10 @@ struct Phases {
 struct Sought {
     kind: u32,
     found: Found,
-    /// Frames until the next walk after one that found nothing.
+    /// Frames until the next walk after one that found nothing, if there are as many phases as then: the title
+    /// adds them over many frames of its first load.
     wait: u32,
+    count: [u8; 2],
     /// Why the last walk found nothing: said once for each manager.
     why: Option<(usize, String)>,
 }
@@ -190,6 +199,7 @@ impl Phases {
                 kind,
                 found: Found::default(),
                 wait: 0,
+                count: [0; 2],
                 why: None,
             });
             self.kinds.len() - 1
@@ -200,10 +210,14 @@ impl Phases {
             return Some(one.found.phase);
         }
         one.found = Found::default();
-        if one.wait > 0 && one.why.as_ref().is_some_and(|(at, _)| *at == manager) {
+        let mut count = [0; 2];
+        (self.read)(manager + COUNT, &mut count);
+        let same = one.why.as_ref().is_some_and(|(at, _)| *at == manager) && one.count == count;
+        if one.wait > 0 && same {
             one.wait -= 1;
             return None;
         }
+        one.count = count;
         match walk(self.read, manager, kind, byte) {
             Ok(found) => {
                 one.found = found;
@@ -502,8 +516,11 @@ pub(super) struct Holder {
     held: Vec<Held>,
     /// The same places as the last look left them, without those that wait for their drawing phase.
     left: Vec<Left>,
-    /// The values that come once the title has cleared its shadow map, and the frames until then.
-    later: Option<(u32, Vec<Item>)>,
+    /// The values that come once the title has cleared this shadow map, and the most frames until then.
+    later: Option<(usize, u32, Vec<Item>)>,
+    /// The title's shadow maps, by address, that are empty where the cascades held leave something out. The
+    /// first is 0: there is nothing to clear while the title has none.
+    clear: Vec<usize>,
     /// The budget of streamed memory after its item has gone, until it is down at the title's own.
     leaving: Option<Held>,
     phases: Phases,
@@ -522,6 +539,7 @@ impl Holder {
             held: Vec::new(),
             left: Vec::new(),
             later: None,
+            clear: vec![0],
             leaving: None,
             phases,
             meters: Meters {
@@ -591,11 +609,13 @@ impl Holder {
         // SAFETY: the image's word.
         let manager = unsafe { word(self.base + PHASES) };
         if manager == 0 {
+            self.forget_maps();
             // SAFETY: the caller's promise.
             unsafe { self.turns.rest(self.base) };
             return None;
         }
-        let items = self.due(next());
+        // SAFETY: the caller's promise, with a renderer.
+        let items = unsafe { self.due(next(), manager) };
         // SAFETY: the caller's promise.
         unsafe { self.leave() };
         // SAFETY: the caller's promise, with a renderer.
@@ -648,30 +668,78 @@ impl Holder {
                 .all(|l| unsafe { read(l.kind, l.at) } == l.bits)
     }
 
-    /// The values to change to at this frame's end, if any: `next`, or the ones that waited until now.
-    fn due(&mut self, next: Option<Vec<Item>>) -> Option<Vec<Item>> {
-        let Some(items) = next else {
-            let (frames, items) = self.later.take()?;
-            if frames > 1 {
-                self.later = Some((frames - 1, items));
-                return None;
+    /// The values to change to at this frame's end, if any: `next`, or the ones that waited until now, or what
+    /// is held without a sun for as long as the title's shadow map is not clear.
+    ///
+    /// # Safety
+    /// As [`Holder::frame`], with the manager that is there now.
+    unsafe fn due(&mut self, next: Option<Vec<Item>>, manager: usize) -> Option<Vec<Item>> {
+        let held = cascades(self.held.iter().map(|h| &h.item));
+        let asked = next.as_ref().map_or(0xF, |next| cascades(next.iter()));
+        if held & asked == 0xF && self.later.is_none() {
+            // No cascade is left out, nor was one.
+            return next;
+        }
+        if held & !asked != 0 {
+            // A cascade that was drawn until now is left out: its last picture is in both maps.
+            self.clear.truncate(1);
+        }
+        let takes = self.later.is_some();
+        // SAFETY: the caller's manager.
+        let phase = unsafe { self.phases.phase(manager, SUN_PHASE.0, SUN_PHASE.1) };
+        // SAFETY: the phase just found.
+        let last = phase.map(|phase| unsafe { last_map(self.base, phase, takes) });
+        let (map, cleared) = last.unwrap_or_default();
+        let (wanted, frames, waits) = match self.later.take() {
+            // This frame was drawn: the wait began after one with a sun, and takes every note of one without.
+            // So it is not one of long ago whose map may have been made anew since. What a new phase has there
+            // means nothing, and no map is waited for then.
+            Some((wanted, frames, items)) if cleared && wanted != 0 => {
+                self.clear.push(map);
+                if frames == 1 {
+                    // Another one each time, but never without a sun for longer.
+                    self.clear.push(wanted);
+                }
+                (wanted, frames - 1, Some(items))
             }
-            return Some(items);
+            Some((wanted, frames, items)) => (wanted, frames, Some(items)),
+            // Without a sun there is nothing to wait for.
+            None => (if cleared { 0 } else { map }, CLEAR_FRAMES, None),
         };
-        self.later = None;
-        if cascades(self.held.iter().map(|h| &h.item)) & !cascades(items.iter()) == 0 {
+        let clear = self.clear.contains(&wanted);
+        let begins = next.is_some() || waits.is_none();
+        let items = match next.or(waits) {
+            Some(items) => items,
+            None if clear => return None,
+            None => self.items(),
+        };
+        if clear || cascades(items.iter()) == 0xF {
             return Some(items);
         }
-        // A cascade that was drawn until now is left out: what was held stays for a while, without a sun.
+        self.later = Some((wanted, frames, items));
+        begins.then(|| {
+            let mut first = self.items();
+            for mut sun in parse(NO_SUN).items {
+                sun.name = NO_SUN_NAME.into();
+                put(&mut first, sun);
+            }
+            first
+        })
+    }
+
+    /// Everything that is held now.
+    fn items(&self) -> Vec<Item> {
         let held = self.held.iter().map(|h| &h.item);
         let held = held.chain(&self.meters.asked).chain(self.turns.items());
-        let mut first: Vec<Item> = held.cloned().collect();
-        for mut sun in parse(NO_SUN).items {
-            sun.name = NO_SUN_NAME.into();
-            put(&mut first, sun);
+        held.cloned().collect()
+    }
+
+    /// The title makes its shadow maps anew, maybe where the old ones were, and none is clear.
+    fn forget_maps(&mut self) {
+        self.clear.truncate(1);
+        if let Some((wanted, ..)) = &mut self.later {
+            *wanted = 0;
         }
-        self.later = Some((CLEAR_FRAMES, items));
-        Some(first)
     }
 
     /// Takes `items` in place of what was held. A place that is no longer among them gets the title's own
@@ -762,6 +830,7 @@ impl Holder {
             // SAFETY: a place of the image that was held before.
             unsafe { held.give_back() };
         }
+        self.forget_maps();
         // SAFETY: the caller's promise.
         unsafe { self.rest() };
     }
@@ -851,6 +920,13 @@ mod tests {
     struct Title {
         image: Vec<u64>,
         heap: Vec<Vec<u64>>,
+        /// Its drawing phase of the sun's shadows; 0 without a renderer.
+        sun: usize,
+        /// Which of its two shadow maps the scene takes, and whether it is night.
+        takes: usize,
+        night: bool,
+        /// For each map and each cascade's part of it, whether something is in there.
+        full: [[bool; 4]; 2],
     }
 
     impl Title {
@@ -859,7 +935,73 @@ mod tests {
             Title {
                 image: vec![0; DATA.end / 8 + 1],
                 heap: Vec::new(),
+                sun: 0,
+                takes: 0,
+                night: false,
+                full: [[true; 4]; 2],
             }
+        }
+
+        /// Whether the title's phase of the sun's shadows takes part in its frames.
+        fn takes_part(&mut self, takes_part: bool) {
+            // SAFETY: a phase of the mock heap.
+            unsafe { write(Kind::U8, self.sun + 0x753, takes_part.into()) };
+        }
+
+        /// The title decides whether there is a sun, and its two blocks change places: the block the frame
+        /// is drawn with, and whether there is one. All there is to a frame without a world: a loading screen,
+        /// or a menu over a still picture.
+        fn idle(&mut self) -> (usize, bool) {
+            const NAMED: [usize; 2] = [0x84E_2B78, 0x84E_5ED8];
+            let base = self.base();
+            // SAFETY: places inside the mock image.
+            unsafe {
+                let least = f32::from_bits(read(Kind::U32, base + 0x84D_DBF0) as u32);
+                let sun = !self.night && 100.0 >= least;
+                write(Kind::U8, base + 0x84D_DA00, sun.into());
+                let index = read(Kind::U32, base + 0x852_7A90);
+                write(Kind::U32, base + 0x852_7A90, index ^ 1);
+                (base + NAMED[index as usize], sun)
+            }
+        }
+
+        /// The title draws a frame of its sun shadows, as its code does it (the offsets at [`NO_SUN`]):
+        /// whether there was a sun, and whether something was in a part of the map that no cascade was drawn
+        /// into: beyond those that were, everything is dark then.
+        fn draw(&mut self) -> (bool, bool) {
+            const MAPS: [u64; 2] = [0x9_18F0_E490, 0x9_18F0_E4F0];
+            let (named, sun) = self.idle();
+            let (base, phase) = (self.base(), self.sun);
+            // SAFETY: places inside the mock image and a phase of its heap.
+            unsafe {
+                if sun {
+                    write(Kind::U64, named, MAPS[self.takes]);
+                }
+                // The phase notes it for itself, whether it takes part or not.
+                write(Kind::U8, phase + 0x4A05, sun.into());
+                if read(Kind::U8, phase + 0x753) != 1 || read(Kind::U8, phase + 0x751) != 0 {
+                    return (sun, false);
+                }
+                let named = read(Kind::U64, named);
+                let Some(map) = MAPS.iter().position(|&map| map == named) else {
+                    return (sun, false);
+                };
+                let drawn = read(Kind::U8, base + 0x84D_E7DA);
+                let drawn = [1, 2, 4, 8].map(|bit| sun && drawn & bit != 0);
+                let full = &mut self.full[map];
+                if !sun || drawn == [true; 4] {
+                    *full = [false; 4];
+                }
+                for (full, drawn) in full.iter_mut().zip(drawn) {
+                    *full |= drawn;
+                }
+                (sun, sun && *full != drawn)
+            }
+        }
+
+        /// Its maps are new, where the old ones were, and hold what the memory held.
+        fn new_maps(&mut self) {
+            self.full = [[true; 4]; 2];
         }
 
         fn base(&mut self) -> usize {
@@ -897,13 +1039,19 @@ mod tests {
             unsafe { (at as *mut u64).write(value) };
         }
 
-        /// The title makes `count` phases, the one of kind 0x13 at `index`, and their manager: that phase.
+        /// The title makes `count` phases, the one of kind 0x13 at `index` and that of the sun's shadows, the 34th
+        /// of 45 in the title, and their manager: the first of the two.
         fn world(&mut self, count: usize, index: usize) -> usize {
             let list = self.block(count);
             let mut wanted = 0;
             for i in 0..count {
                 let phase = self.block(0x5000 / 8);
-                let kind = if i == index { 0x13 } else { 0x100 + i as u64 };
+                let mut kind = if i == index { 0x13 } else { 0x100 + i as u64 };
+                if i == count - 12 {
+                    kind = 0x16;
+                    self.sun = phase;
+                    self.takes_part(true);
+                }
                 self.put(phase + KIND, kind);
                 self.put(list + i * 8, phase as u64);
                 if i == index {
@@ -921,6 +1069,7 @@ mod tests {
         fn no_world(&mut self) {
             let at = self.base() + PHASES;
             self.put(at, 0);
+            self.sun = 0;
         }
     }
 
@@ -941,9 +1090,12 @@ mod tests {
     }
 
     /// Frames until the values that wait for a cleared shadow map are held: the line of that change.
-    fn settled(holder: &mut Holder) -> String {
-        (0..CLEAR_FRAMES)
-            .find_map(|_| frame(holder, None))
+    fn settled(title: &mut Title, holder: &mut Holder) -> String {
+        (0..2)
+            .find_map(|_| {
+                title.draw();
+                frame(holder, None)
+            })
             .expect("held once the shadow map is clear")
     }
 
@@ -954,13 +1106,14 @@ mod tests {
             title.set(own);
         }
         title.world(45, 0);
+        title.draw();
         let mut h = holder(&mut title);
         assert_eq!(
             frame(&mut h, Some("sun_min=1e9 lod0=0.5 cascades=0xF1")),
             None
         );
         assert_eq!(
-            settled(&mut h),
+            settled(&mut title, &mut h),
             "3 held: sun_min=1000000000 (the title's 0.0005), lod0=0.5 (the title's 1), \
              cascades=241 (the title's 255)"
         );
@@ -1430,7 +1583,45 @@ mod tests {
         }
         title.world(45, 3);
         let mut h = holder(&mut title);
+        // Frames with nothing new: after a few of them there is a sun again, and nothing stale in its map.
+        let mut calm = 0;
         for step in 0..20_000 {
+            let (sun, stale) = title.draw();
+            let held = title.has("cascades=0xF1") || title.has("cascades=0xF3");
+            let right = sun != title.night && !stale;
+            assert!(calm < 6 || !held || right, "step {step}");
+            calm += 1;
+            if step % 20 >= 12 {
+                // Time to come to rest.
+                frame(&mut h, None);
+                continue;
+            }
+            match random(36) {
+                0..3 => {
+                    title.takes ^= 1;
+                    calm = 0;
+                }
+                3 => {
+                    // Frames without a world, or with a phase at rest.
+                    let rests = random(2) == 0;
+                    title.takes_part(!rests);
+                    for _ in 0..random(8) {
+                        if rests {
+                            title.draw();
+                        } else {
+                            title.idle();
+                        }
+                        frame(&mut h, None);
+                    }
+                    title.takes_part(true);
+                    calm = 0;
+                }
+                4 => {
+                    title.night ^= true;
+                    calm = 0;
+                }
+                _ => {}
+            }
             match random(8) {
                 0 | 1 => {
                     let mut asked = String::from("rt_off=1");
@@ -1446,25 +1637,38 @@ mod tests {
                         };
                     }
                     frame(&mut h, Some(&asked));
+                    calm = 0;
                 }
                 2 => {
                     let which = random(4) as usize;
                     let all = numbers(NAMES[which]);
                     own[which] = all[random(all.len() as u64) as usize];
                     title.set(&format!("{}={}", NAMES[which], own[which]));
+                    if NAMES[which] == "cascades" {
+                        // Those it writes only as it makes its maps (+0x57059e7).
+                        // SAFETY: the mock image.
+                        unsafe { h.before_reset() };
+                        title.new_maps();
+                    }
+                    calm = 0;
                 }
                 3 => {
                     // SAFETY: the mock image.
                     unsafe { h.before_reset() };
                     assert!(title.has("reflections=1"), "step {step}");
+                    title.new_maps();
+                    calm = 0;
                 }
                 4 if random(20) == 0 => {
                     title.no_world();
                     frame(&mut h, Some(""));
                     title.world(30 + random(31) as usize, 5);
+                    title.new_maps();
+                    calm = 0;
                 }
                 5 if random(4) == 0 => {
                     frame(&mut h, Some(""));
+                    calm = 0;
                     for (name, own) in NAMES.iter().zip(own) {
                         assert!(
                             title.has(&format!("{name}={own}")),
@@ -1563,9 +1767,10 @@ mod tests {
         // As the title leaves out a cascade first, the meters stay off.
         frame(&mut h, Some("meters=0"));
         assert_eq!(has(first), off);
+        title.draw();
         frame(&mut h, Some("meters=0 cascades=0xF1"));
         assert_eq!(has(first), off);
-        settled(&mut h);
+        settled(&mut title, &mut h);
         assert_eq!(has(first), off);
     }
 
@@ -1578,17 +1783,16 @@ mod tests {
         title.world(45, 0);
         let mut h = holder(&mut title);
         let mut change = |next: &str, waits: bool, line: &str| {
+            title.draw();
             let mut said = frame(&mut h, Some(next));
             if waits {
                 // What was held stays, and there is no sun, until the map is clear.
-                for _ in 0..CLEAR_FRAMES {
-                    assert_eq!(said, None, "{next}");
-                    assert!(
-                        title.has("sun_min=1e9") && !title.has("cascades=0xF1"),
-                        "{next}"
-                    );
-                    said = frame(&mut h, None);
-                }
+                assert_eq!(said, None, "{next}");
+                assert!(
+                    title.has("sun_min=1e9") && !title.has("cascades=0xF1"),
+                    "{next}"
+                );
+                said = Some(settled(&mut title, &mut h));
             }
             assert_eq!(said.as_deref(), Some(line), "{next}");
             assert!(title.has("sun_min=0.0005"));
@@ -1628,8 +1832,9 @@ mod tests {
         assert!(title.has("sun_min=0.0005") && title.has("cascades=255"));
 
         // A cutscene of the title leaves out some itself: those stay out.
+        title.draw();
         frame(&mut h, Some("cascades=0xF3"));
-        settled(&mut h);
+        settled(&mut title, &mut h);
         title.set("cascades=0xF5");
         frame(&mut h, None);
         assert!(title.has("cascades=0xF1"));
@@ -1638,6 +1843,132 @@ mod tests {
             line.contains("cascades=241, not 243 (the title's 245) [written by the title 1 times"),
             "{line}"
         );
+    }
+
+    /// Measured in the title: after the loading screen, play took its other map, whose far parts still held a
+    /// picture, and boat, crew and sea had no sun until the title cleared that map (23 December 2026).
+    #[test]
+    fn each_shadow_map_is_cleared_when_the_title_takes_it_first() {
+        let mut title = Title::new();
+        for own in ["sun_min=0.0005", "cascades=255"] {
+            title.set(own);
+        }
+        title.world(45, 0);
+        let mut h = holder(&mut title);
+        // Ten frames: how many had no sun, and how many were dark beyond the cascades. The last five are right.
+        let ten = |title: &mut Title, h: &mut Holder, next: Option<&str>| {
+            let mut next = next;
+            let frames: Vec<_> = (0..10)
+                .map(|_| {
+                    let drawn = title.draw();
+                    frame(h, next.take());
+                    drawn
+                })
+                .collect();
+            assert_eq!(frames[5..], [(!title.night, false); 5], "{frames:?}");
+            assert!(title.has("sun_min=0.0005"));
+            let no_sun = frames.iter().filter(|f| !f.0).count();
+            (no_sun, frames.iter().filter(|f| f.1).count())
+        };
+        title.takes = 1;
+        assert_eq!(ten(&mut title, &mut h, None), (0, 0));
+        title.takes = 0;
+        title.draw();
+        let (no_sun, dark) = ten(&mut title, &mut h, Some("cascades=0xF1"));
+        assert!((1..=2).contains(&no_sun) && dark == 0);
+        // Play begins, on the other one; from then on both are clear.
+        title.takes = 1;
+        let (no_sun, dark) = ten(&mut title, &mut h, None);
+        assert!((1..=2).contains(&no_sun) && dark == 1);
+        for takes in [0, 1, 0] {
+            title.takes = takes;
+            assert_eq!(ten(&mut title, &mut h, None), (0, 0));
+        }
+        // A reset makes both anew, a new renderer as well.
+        for reset in [true, false] {
+            if reset {
+                // SAFETY: the mock image.
+                unsafe { h.before_reset() };
+            } else {
+                title.no_world();
+                frame(&mut h, None);
+                title.world(45, 0);
+            }
+            title.new_maps();
+            // One of the title's blocks still names the other map, which is cleared along with the first.
+            for (takes, frames) in [(1, (2, 1)), (0, (0, 0))] {
+                title.takes = takes;
+                assert_eq!(ten(&mut title, &mut h, None), frames);
+            }
+        }
+        // One cascade more, and it goes again: both have its picture.
+        ten(&mut title, &mut h, Some("cascades=0xF3"));
+        for (takes, next) in [(0, Some("cascades=0xF1")), (1, None)] {
+            title.takes = takes;
+            assert_ne!(ten(&mut title, &mut h, next).0, 0);
+        }
+        // At night there is nothing to wait for: the title clears them itself.
+        ten(&mut title, &mut h, Some("cascades=0xF3"));
+        title.night = true;
+        title.draw();
+        assert!(frame(&mut h, Some("cascades=0xF1")).is_some());
+        ten(&mut title, &mut h, None);
+        title.night = false;
+        assert_eq!(ten(&mut title, &mut h, None).1, 0);
+        // Loading screens and still pictures draw nothing: what was before them says nothing of the maps made
+        // since, nor does it help that no sun is decided on meanwhile. The same goes for a phase at rest. The
+        // scene after them takes the same map as the one before, or the other one first.
+        for case in 0..8 {
+            let (night, rests, other) = (case & 1 != 0, case & 2 != 0, case >> 2);
+            let first = title.takes ^ other;
+            title.night = night;
+            ten(&mut title, &mut h, None);
+            // SAFETY: the mock image.
+            unsafe { h.before_reset() };
+            title.new_maps();
+            title.takes_part(!rests);
+            for _ in 0..10 {
+                if rests {
+                    title.draw();
+                } else {
+                    title.idle();
+                }
+                frame(&mut h, None);
+            }
+            title.takes_part(true);
+            title.night = false;
+            for takes in [first, first ^ 1] {
+                title.takes = takes;
+                let (no_sun, dark) = ten(&mut title, &mut h, None);
+                // One more where the wait began before the rest: its first frame still clears the map of then.
+                assert!(no_sun <= 3 && dark <= 1, "{night} {rests} {other}");
+            }
+        }
+        // They may come at any point of a wait: what they leave as it was is not taken for one more clear. Nor is
+        // what a new phase has there before it is first drawn.
+        for case in 0..16 {
+            let (drawn, new, idle) = (case & 3, case & 4 != 0, 1 + (case >> 3));
+            // SAFETY: the mock image.
+            unsafe { h.before_reset() };
+            title.new_maps();
+            title.takes ^= 1;
+            for _ in 0..drawn {
+                title.draw();
+                frame(&mut h, None);
+            }
+            if new {
+                title.no_world();
+                frame(&mut h, None);
+                title.world(45, 0);
+                title.new_maps();
+            }
+            for _ in 0..idle {
+                title.idle();
+                frame(&mut h, None);
+            }
+            let (no_sun, dark) = ten(&mut title, &mut h, None);
+            assert!(no_sun <= 3 && dark <= 1, "{drawn} {new} {idle}");
+        }
     }
 
     #[test]
@@ -1670,7 +2001,8 @@ mod tests {
         // SAFETY: the mock image's manager, its list and a phase in it.
         let other =
             |t: &mut Title, i: usize| unsafe { word(word(word(t.base() + PHASES) + LIST) + i * 8) };
-        let light = other(&mut title, 20);
+        let (light, sun) = (other(&mut title, 20), title.sun);
+        title.put(sun + KIND, 0x100);
         title.put(light + KIND, 0x1);
         title.put(light + 0x750, 0x0100_0000);
         let mut h = holder(&mut title);
@@ -1682,7 +2014,6 @@ mod tests {
         );
         assert_eq!((byte(scan, 0x751), byte(light, 0x753)), (1, 0));
         // The one that was not there comes later; the title sets the lighting's byte itself.
-        let sun = other(&mut title, 30);
         title.put(sun + KIND, 0x16);
         title.put(light + 0x750, 0x0100_0000);
         for _ in 0..=WALK_AGAIN {
@@ -1697,6 +2028,22 @@ mod tests {
         );
         frame(&mut h, Some(""));
         assert_eq!(byte(scan, 0x751), 0);
+    }
+
+    /// The title adds its phases over many frames of its first load (0, 13, 14, 33 and so on were seen).
+    #[test]
+    fn a_phase_is_found_as_soon_as_the_title_has_added_it() {
+        let mut title = Title::new();
+        let phase = title.world(45, 44);
+        // SAFETY: the mock image's word.
+        let manager = unsafe { word(title.base() + PHASES) };
+        let mut h = holder(&mut title);
+        for (count, held) in [(0, 0), (13, 0), (33, 0), (44, 0), (45, 1)] {
+            title.put(manager + COUNT, count);
+            frame(&mut h, (count == 0).then_some("rt_off=1"));
+            // SAFETY: a phase of the mock heap.
+            assert_eq!(unsafe { read(Kind::U8, phase + 0x751) }, held, "{count}");
+        }
     }
 
     #[test]

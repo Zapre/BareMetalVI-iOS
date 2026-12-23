@@ -189,6 +189,13 @@ pub(crate) fn room(available: Option<usize>) -> Room {
     }
 }
 
+/// [`Room`] for a warm-up of `threads` threads, whether it makes every record or only those of the
+/// last runs: 200 to 350 MiB of pipelines nobody had asked for stayed for a whole run while only the
+/// second kind looked. None runs without threads, and none has anything to let go of.
+pub(crate) fn room_for(threads: usize, available: Option<usize>) -> Room {
+    if threads == 0 { Room::Ample } else { room(available) }
+}
+
 /// The file in the library cache.
 fn path() -> Option<std::path::PathBuf> {
     Some(crate::disk::dir()?.join("render-used.bin"))
@@ -387,6 +394,11 @@ mod tests {
         assert_eq!(room(Some(TIGHT - 1)), Room::Tight);
         assert_eq!(room(Some(SHORT)), Room::Tight);
         assert_eq!(room(Some(SHORT - 1)), Room::Short);
+        // A warm-up heeds it without `BAREMETAL_RENDER_WARM_USED` too, as here.
+        for (available, left) in [(TIGHT, Room::Ample), (SHORT, Room::Tight), (SHORT - 1, Room::Short)] {
+            assert_eq!(room_for(2, Some(available)), left);
+            assert_eq!(room_for(0, Some(available)), Room::Ample, "there is no warm-up");
+        }
     }
 
     #[test]

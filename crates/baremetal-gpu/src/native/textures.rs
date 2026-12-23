@@ -60,7 +60,7 @@ pub use marks::texture_marks_on;
 pub(crate) mod helpers;
 #[cfg(target_vendor = "apple")]
 mod memory_trace;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 mod pressure;
 #[cfg(any(test, target_vendor = "apple"))]
 pub(super) mod names;

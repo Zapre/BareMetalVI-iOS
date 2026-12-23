@@ -420,6 +420,8 @@ super::switches! {
         "MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none";
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
+    WIRED_ROOM_MB: Int = "unset", Gpu, Experimental, Value,
+        "Wired memory past its ceiling counts only as far as less than this many MiB are free or in file pages; serve 1280";
     TABLE_AHEAD: String = "0", Gpu, Experimental, Value,
         "Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none";
     BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
@@ -837,7 +839,7 @@ super::switches! {
     RENDER_WARM_ONCE: Bool = "off", Metal, Experimental, Number,
         "1: with RENDER_WARM_USED, recorded pipelines no run asked for are made once, for the archive, and let go of";
     RENDER_WARM_USED: Int = "0", Metal, Experimental, Value,
-        "RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8), and stops when room is short";
+        "RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8)";
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,
         "Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never";
     ORDER_ENCODERS: Bool = "off", Metal, Experimental, Number,
@@ -874,6 +876,8 @@ super::switches! {
         "Times residency-set calls and commits; logs calls over 50 ms and a summary once a second";
     TRACE_VALUE_WRITES: Enum = "unset", Metal, Diagnostic, Value,
         "1: logs value writes into the range the system layer watches, and fence signals paid on the CPU; all: every write";
+    WIRE_READY: Bool = "on on iOS, else off", Metal, Experimental, Value,
+        "0: title pages not in memory are left for the driver to read in as it wires a buffer (a start froze the phone so)";
 
     // Shader
     DEBUG_MISSING: Bool = "off", Shader, Diagnostic, Set,

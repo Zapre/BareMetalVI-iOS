@@ -400,7 +400,7 @@ impl Archive {
             }
         }
         ONCE_LOADED.store(once_files << 48 | once_bytes.min((1 << 48) - 1), Ordering::Relaxed);
-        sweep_scratch(now);
+        crate::disk::beside("old-scratch", move || sweep_scratch(now));
         let adding = empty(dev).ok()?;
         let secs = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         static OPENED: AtomicU32 = AtomicU32::new(0);
@@ -1228,15 +1228,15 @@ impl Drop for Scratch {
 }
 
 /// Deletes write folders over [`SCRATCH_KEPT`] old: left by builds before this one, or by a run
-/// killed while writing.
+/// killed while writing. Without the lock of [`Scratch`]: no write takes that long, so none of them
+/// is a running one's, and none has to wait here.
 fn sweep_scratch(now: SystemTime) {
-    let Some(scratch) = Scratch::lock() else { return };
-    for p in scratch.dirs.iter().flat_map(|(dir, before)| before.iter().map(move |name| dir.join(name))) {
-        if std::fs::metadata(&p).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > SCRATCH_KEPT)) {
-            let _ = std::fs::remove_dir_all(p);
-        }
+    let started = Instant::now();
+    let folders: Vec<_> = Scratch::dirs().iter().flat_map(|dir| Scratch::names(dir).into_iter().map(|name| dir.join(name)).collect::<Vec<_>>()).collect();
+    let deleted = crate::disk::delete_older(&folders, SCRATCH_KEPT, now);
+    if deleted > 0 {
+        eprintln!("metal: deleted {deleted} folders earlier runs' archive writes left, in {} ms", started.elapsed().as_millis());
     }
-    // Nothing was written: `Drop` finds no new folder.
 }
 
 fn url(p: &std::path::Path) -> Retained<NSURL> {

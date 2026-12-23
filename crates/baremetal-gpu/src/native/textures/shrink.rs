@@ -31,7 +31,6 @@
 
 use super::super::host::DescriptorBackend;
 use super::super::title::Title;
-use super::patience::Wired;
 use super::unmapped_leading_mips;
 use baremetal_backend::resources::PresentBackend;
 use std::rc::Rc;
@@ -80,17 +79,6 @@ pub(super) fn effective_limit(limit: u64, live: u64, excess: u64) -> u64 {
     if limit == 0 { wired } else { limit.min(wired) }
 }
 
-/// `BAREMETAL_TEXTURE_WIRED_CEILING_MB`: bytes of wired memory past which the texture budget comes
-/// down (0: off). Unset: 8,192 MiB on a phone (build 2358 ran out at 9,204 MiB wired with 87 MB
-/// free; 2314 ran at 8,615 MiB with 124 MB free), off elsewhere.
-pub(super) fn wired_ceiling(var: Option<&str>, phone: bool) -> u64 {
-    match var.map(str::trim) {
-        Some(v) => v.parse::<u64>().map_or(0, |mb| mb << 20),
-        None if phone => 8192 << 20,
-        None => 0,
-    }
-}
-
 /// Whether the last resort may act (its deep shrinks): where a wired ceiling is set, only while
 /// wired memory is past it (with room, a material made blurry costs more than the memory it
 /// frees); where none is, as the switch says.
@@ -98,57 +86,11 @@ pub(super) fn clear_allowed(watched: bool, excess: u64) -> bool {
     !watched || excess > 0
 }
 
-/// The wired ceiling in bytes (0: none).
-#[cfg(target_vendor = "apple")]
-pub(crate) fn ceiling() -> u64 {
-    static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CEILING.get_or_init(|| {
-        wired_ceiling(
-            baremetal_core::switches::TEXTURE_WIRED_CEILING_MB.var().ok().as_deref(),
-            cfg!(target_os = "ios"),
-        )
-    })
-}
-
-#[cfg(not(target_vendor = "apple"))]
-pub(crate) fn ceiling() -> u64 {
-    0
-}
-
-/// Whether the phone's wired memory is past `BAREMETAL_TEXTURE_WIRED_CEILING_MB` (read at most twice a
-/// second): the pool runs' idle policy gives no grace then (`runs_idle`, `,wired`).
+/// Whether the phone's wired memory is past `BAREMETAL_TEXTURE_WIRED_CEILING_MB` and counts
+/// (`baremetal_metal::wired_room`, read at most twice a second): the pool runs' idle policy gives no grace
+/// then (`runs_idle`, `,wired`).
 pub(crate) fn wired_past_ceiling() -> bool {
-    wired_excess() > 0
-}
-
-/// Bytes of wired memory past the ceiling, read at most twice a second.
-fn wired_excess() -> u64 {
-    wired().excess()
-}
-
-/// Wired memory and its ceiling, read at most twice a second.
-#[cfg(target_vendor = "apple")]
-pub(super) fn wired() -> Wired {
-    use std::sync::Mutex;
-    let ceiling = ceiling();
-    if ceiling == 0 {
-        return Wired::default();
-    }
-    static LAST: Mutex<Option<(std::time::Instant, Wired)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, wired)) = *last
-        && at.elapsed() < std::time::Duration::from_millis(500)
-    {
-        return wired;
-    }
-    let wired = Wired { ceiling, now: baremetal_metal::memory_trace::wired_mib().map(|mib| mib << 20) };
-    *last = Some((std::time::Instant::now(), wired));
-    wired
-}
-
-#[cfg(not(target_vendor = "apple"))]
-pub(super) fn wired() -> Wired {
-    Wired { ceiling: ceiling(), now: None }
+    baremetal_metal::wired_room::wired().excess() > 0
 }
 
 /// guess: with `BAREMETAL_TEXTURE_SHRINK_FAR_OVER`, the submissions a shown texture goes unnamed
@@ -422,8 +364,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// While the budget has room (a quarter of it free after the restore), makes up to
     /// [`RESTORE_PER_CHECK`] shrunk textures whole again. With no budget and no wired excess, all.
+    /// None while wired memory past its ceiling is let be (`Wired::hidden`).
     pub(super) fn restore_with_room(&mut self) {
-        if self.shrunk.is_empty() || !self.budget.serial.is_multiple_of(super::RECHECK) {
+        if self.shrunk.is_empty() || !self.budget.serial.is_multiple_of(super::RECHECK) || self.wired().hidden {
             return;
         }
         let limit = self.budget_limit();
@@ -527,14 +470,5 @@ mod tests {
         assert!(!clear_allowed(true, 0), "a phone with room: never");
         assert!(clear_allowed(true, 300 * MIB), "a phone past its ceiling: the last resort");
         assert!(clear_allowed(false, 0), "no ceiling (a Mac): as the switch says");
-    }
-
-    #[test]
-    fn the_wired_ceiling_is_8_gib_on_a_phone_unless_set() {
-        assert_eq!(wired_ceiling(None, true), 8192 * MIB);
-        assert_eq!(wired_ceiling(None, false), 0, "off elsewhere");
-        assert_eq!(wired_ceiling(Some("7680"), false), 7680 * MIB);
-        assert_eq!(wired_ceiling(Some("0"), true), 0, "0: off");
-        assert_eq!(wired_ceiling(Some("lots"), true), 0, "not a number: off");
     }
 }

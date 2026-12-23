@@ -117,47 +117,11 @@ pub(crate) static MEMBERS: std::sync::LazyLock<std::sync::Mutex<Members>> = std:
 /// Whether relief keeps its members (the switch's value): set once, by `Metal::new`.
 pub(crate) static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `BAREMETAL_TEXTURE_WIRED_CEILING_MB` (the texture budget's own ceiling): bytes of the phone's
-/// wired memory past which relief gives back (0: never). Unset: 8,192 MiB on a phone, off
-/// elsewhere.
-fn wired_ceiling(var: Option<&str>, phone: bool) -> u64 {
-    match var.map(str::trim) {
-        Some(v) => v.parse::<u64>().map_or(0, |mb| mb << 20),
-        None if phone => 8192 << 20,
-        None => 0,
-    }
-}
-
-/// With relief on, the bytes of the phone's wired memory past the ceiling, read at most twice a
-/// second; `None` when it is not past it (or relief is off).
-#[cfg(target_vendor = "apple")]
+/// With relief on, the bytes of the phone's wired memory past the ceiling that count (`wired_room`); `None` when none do
+/// (or relief is off).
 pub(crate) fn wired_excess() -> Option<u64> {
-    if !ON.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let ceiling = *CEILING.get_or_init(|| {
-        wired_ceiling(baremetal_core::switches::TEXTURE_WIRED_CEILING_MB.var().ok().as_deref(), cfg!(target_os = "ios"))
-    });
-    if ceiling == 0 {
-        return None;
-    }
-    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let excess = match *last {
-        Some((at, excess)) if at.elapsed() < std::time::Duration::from_millis(500) => excess,
-        _ => {
-            let excess = crate::memory_trace::wired_mib().map_or(0, |mib| (mib << 20).saturating_sub(ceiling));
-            *last = Some((std::time::Instant::now(), excess));
-            excess
-        }
-    };
-    (excess > 0).then_some(excess)
-}
-
-#[cfg(not(target_vendor = "apple"))]
-pub(crate) fn wired_excess() -> Option<u64> {
-    None
+    let on = ON.load(std::sync::atomic::Ordering::Relaxed);
+    on.then(|| crate::wired_room::wired().excess()).filter(|&excess| excess > 0)
 }
 
 /// A heap set's commit gave `count` members (`bytes`) to the passes for wired memory
@@ -184,10 +148,7 @@ pub(crate) fn note_shed(count: usize, bytes: u64, before: u64) {
         *said = Some(std::time::Instant::now());
     }
     let (members, mib, passes) = (SINCE[0].swap(0, Relaxed), SINCE[1].swap(0, Relaxed) >> 20, SINCE[2].swap(0, Relaxed));
-    #[cfg(target_vendor = "apple")]
-    let wired = crate::memory_trace::wired_mib().map_or(-1, |w| w as i64);
-    #[cfg(not(target_vendor = "apple"))]
-    let wired = -1i64;
+    let wired = crate::wired_room::read().map_or(-1, |r| (r.wired >> 20) as i64);
     tracing::info!(
         members,
         mib,
@@ -281,15 +242,6 @@ mod tests {
         }
         assert_eq!(m.idle(SHORT_IDLE_SUBMISSIONS, |_| true), vec![0xD0]);
         assert!(m.idle(IDLE_SUBMISSIONS, |_| true).is_empty());
-    }
-
-    #[test]
-    fn the_wired_ceiling_is_8_gib_on_a_phone_unless_set() {
-        assert_eq!(wired_ceiling(None, true), 8192 << 20);
-        assert_eq!(wired_ceiling(None, false), 0);
-        assert_eq!(wired_ceiling(Some(" 7168 "), false), 7168 << 20);
-        assert_eq!(wired_ceiling(Some("0"), true), 0);
-        assert_eq!(wired_ceiling(Some("lots"), true), 0);
     }
 
     /// A pressure is acted on once.

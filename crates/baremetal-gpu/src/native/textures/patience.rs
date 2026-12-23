@@ -34,6 +34,7 @@ use super::super::host::DescriptorBackend;
 use super::super::title::Title;
 use super::{FastSet, host_texture_bytes, incoming, shrink};
 use baremetal_backend::resources::PresentBackend;
+use baremetal_metal::wired_room::{self, Wired};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -46,12 +47,15 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// The submissions whose time is kept are at least this far apart.
 const GRAIN: Duration = Duration::from_millis(100);
 
-/// How long wired memory was past its ceiling, of the last [`WITHIN`], before the last resort acts,
-/// and how far past it is when it does so at once. The longest peak in the logs that went by itself
-/// took about 10 s (two values in a row, 5.3 s apart, so between 5 and 16 s).
+/// How long wired memory was past its ceiling, of the last [`WITHIN`], before the last resort acts.
+/// The longest peak in the logs that went by itself took 10 s, 13 at most.
 pub(super) const HOLD: Duration = Duration::from_secs(15);
 const WITHIN: Duration = Duration::from_secs(20);
-pub(super) const FAR_PAST: u64 = 512 << 20;
+/// How far past its ceiling it is when the last resort acts at once. One look is enough for that, so
+/// the peaks must not get there: the highest of some 2,000 looks in 20 runs was 545 MiB past it, and
+/// stood alone between two low ones. A GPU without memory was seen from 760 MiB past it on, and
+/// mostly from 1,800.
+pub(super) const FAR_PAST: u64 = 1 << 30;
 /// Looks further apart than this say nothing of the time between them.
 const APART: Duration = Duration::from_secs(5);
 /// How long after a warning of the system the last resort acts at once and nothing it cut comes
@@ -68,27 +72,6 @@ const STEP_COPIES: usize = 64;
 const STEP_BYTES: u64 = 8 << 20;
 /// Cut textures one step looks at, at most.
 const STEP_LOOKS: usize = 4 * STEP_COPIES;
-
-/// The system's wired memory and the ceiling set for it, in bytes, as last read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::native) struct Wired {
-    /// 0: none is set.
-    pub(super) ceiling: u64,
-    /// `None`: it could not be read.
-    pub(super) now: Option<u64>,
-}
-
-impl Wired {
-    /// Bytes past the ceiling.
-    pub(super) fn excess(self) -> u64 {
-        self.now.filter(|_| self.ceiling != 0).map_or(0, |now| now.saturating_sub(self.ceiling))
-    }
-
-    /// Bytes left below the ceiling.
-    fn room(self) -> u64 {
-        self.now.map_or(0, |now| self.ceiling.saturating_sub(now))
-    }
-}
 
 /// What the budget waits for. Times are since the first submission.
 #[derive(Default)]
@@ -227,13 +210,13 @@ impl Patience {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
-    /// Wired memory against its ceiling, read at most twice a second.
+    /// Wired memory as it counts against its ceiling, read at most twice a second.
     pub(super) fn wired(&self) -> Wired {
         #[cfg(test)]
         if let Some(wired) = self.patience.wired {
             return wired;
         }
-        shrink::wired()
+        wired_room::wired()
     }
 
     /// The time of the submission being made, and its look at wired memory.

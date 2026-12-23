@@ -507,11 +507,40 @@ fn pool_give_back(scratch: &Path) -> Check {
     ))
 }
 
+/// What `BAREMETAL_WIRE_READY` rests on: the system says which pages are in memory and brings none
+/// in, one byte read by the kernel brings a page in, and an address with no access is refused.
+fn page_read_in() -> Check {
+    let page = mem::page_size();
+    let r = reserve(3 * page)?;
+    // SAFETY: the first two pages of the reservation.
+    unsafe { mem::commit(r.0 as *mut u8, 2 * page, Protect::READ_WRITE) }.map_err(io_err("commit"))?;
+    // SAFETY: just committed.
+    unsafe { touch(r.0, page, 1) };
+    let states = || {
+        let mut states = [0u8; 2];
+        if mem::page_states(r.0, &mut states) { Ok(states) } else { Err("mincore refused".to_owned()) }
+    };
+    let there = |state: u8| state & mem::PAGE_IN_MEMORY != 0;
+    let before = states()?;
+    if !there(before[0]) || there(before[1]) {
+        return Err(format!("a written page and one never touched are {before:x?}"));
+    }
+    if !mem::read_in(r.0 + page) || mem::read_in(r.0 + 2 * page) {
+        return Err("a page was not read, or one with no access was".into());
+    }
+    let after = states()?;
+    if !there(after[1]) {
+        return Err(format!("a page read in is {:x}", after[1]));
+    }
+    Ok(format!("pages {before:x?}, then {after:x?}"))
+}
+
 /// Runs every check, cheapest first, and reports a line for each. `scratch` is a writable folder
 /// (a file of 1 GiB with holes is made there and removed). Returns (passed, failed).
 pub fn run(scratch: &Path, report: &mut dyn FnMut(&str)) -> (u32, u32) {
-    let checks: [(&str, &dyn Fn() -> Check); 11] = [
+    let checks: [(&str, &dyn Fn() -> Check); 12] = [
         ("page", &page),
+        ("page_read_in", &page_read_in),
         ("commit_decommit", &commit_decommit),
         ("fixed_address", &fixed_address),
         ("title_range", &title_range),

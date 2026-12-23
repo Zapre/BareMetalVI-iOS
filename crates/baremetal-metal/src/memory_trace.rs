@@ -251,17 +251,22 @@ fn host_pages() -> Option<(libc::mach_port_t, u64)> {
 
 /// The system's wired memory, MiB (`host_statistics64`).
 pub fn wired_mib() -> Option<u64> {
-    vm_pages(|info| u64::from(info.wire_count)).map(|bytes| bytes >> 20)
+    vm_pages(|info| [info.wire_count]).map(|[bytes]| bytes >> 20)
+}
+
+/// Bytes of the system's memory that are wired, free, read ahead and of files, in one reading.
+pub(crate) fn pages() -> Option<[u64; 4]> {
+    vm_pages(|info| [info.wire_count, info.free_count, info.speculative_count, info.external_page_count])
 }
 
 /// The system's free memory, MiB: its free pages (`host_statistics64`), the footprint line's
 /// `phone free`.
 pub fn free_mib() -> Option<u64> {
-    vm_pages(|info| u64::from(info.free_count)).map(|bytes| bytes >> 20)
+    vm_pages(|info| [info.free_count]).map(|[bytes]| bytes >> 20)
 }
 
 /// Bytes of the pages `pages` picks out of the system's VM statistics.
-fn vm_pages(pages: impl FnOnce(&libc::vm_statistics64) -> u64) -> Option<u64> {
+fn vm_pages<const N: usize>(pages: impl FnOnce(&libc::vm_statistics64) -> [u32; N]) -> Option<[u64; N]> {
     let (host, page_bytes) = host_pages()?;
     let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -272,7 +277,7 @@ fn vm_pages(pages: impl FnOnce(&libc::vm_statistics64) -> u64) -> Option<u64> {
     }
     // SAFETY: a successful full-sized read filled the structure.
     let info = unsafe { info.assume_init() };
-    Some(pages(&info) * page_bytes)
+    Some(pages(&info).map(|n| u64::from(n) * page_bytes))
 }
 
 #[test]

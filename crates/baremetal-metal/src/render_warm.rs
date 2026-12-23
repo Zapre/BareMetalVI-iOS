@@ -16,11 +16,11 @@
 //! most [`MEMO_MOST`] pipelines). A description the host asked for before the warm-up reached it
 //! is skipped, and a copy the warm-up made while the host made its own is dropped. The warm-up
 //! stops when wired memory passes [`WIRED_STOP_MIB`], and at a memory warning (or a GPU
-//! out-of-memory failure) it also lets go of every pipeline not asked for yet.
+//! out-of-memory failure) it also lets go of every pipeline not asked for yet. It heeds the app's
+//! own room as well: below 2 GiB nothing more is made, below 1 GiB what waits is let go of.
 //!
 //! `BAREMETAL_RENDER_WARM_USED=<runs>` (0, the default: off) makes only what the last runs asked
-//! for (`render_used`), about a third of the records, the ones most of them used first, and heeds
-//! the app's own room: below 2 GiB nothing more is made, below 1 GiB what waits is let go of.
+//! for (`render_used`), about a third of the records, the ones most of them used first.
 //! `BAREMETAL_RENDER_WARM_ONCE=1` makes the other records too, after those: each in one run only,
 //! for the pipeline archive, and lets go of it at once. The first launch knows nothing and makes
 //! every record; those count as made.
@@ -37,6 +37,8 @@ const MEMO_MOST: usize = 4096;
 const MOST_THREADS: usize = 4;
 /// Wired memory past which no more pipelines are made (the phone's ran at 8.5 GB in the world).
 const WIRED_STOP_MIB: u64 = 8 * 1024 + 512;
+/// All of it counts there, whatever room the phone has.
+const _: () = assert!(WIRED_STOP_MIB << 20 >= crate::wired_room::BOUND);
 
 type Made = (crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>);
 
@@ -72,15 +74,15 @@ fn let_go() -> usize {
     waiting.len()
 }
 
-/// With `BAREMETAL_RENDER_WARM_USED`: stops the warm-up and lets go of what waits once the app has
-/// too little room left. Called with the host's periodic totals, so it holds after the first
-/// wave of draws too, when no new pipeline is asked for.
+/// Stops the warm-up and lets go of what waits once the app has too little room left. Called with
+/// the host's periodic totals, so it holds after the first wave of draws too, when no new pipeline
+/// is asked for.
 pub(crate) fn check_room(available: Option<usize>) {
-    if threads() == 0 || render_used::runs() == 0 || render_used::room(available) != Room::Short || STOPPED.swap(true, Relaxed) {
+    if render_used::room_for(threads(), available) != Room::Short || STOPPED.swap(true, Relaxed) {
         return;
     }
     let dropped = let_go();
-    tracing::info!(dropped, "render warm-up: little room left, pipelines not asked for yet let go of (BAREMETAL_RENDER_WARM_USED)");
+    tracing::info!(dropped, "render warm-up: little room left, pipelines not asked for yet let go of (BAREMETAL_RENDER_WARM)");
 }
 
 /// `BAREMETAL_RENDER_WARM`: warm-up threads, 0 (none) to [`MOST_THREADS`].
@@ -218,11 +220,11 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
             why = "memory warning";
             break;
         }
-        if shared.next.load(Relaxed).is_multiple_of(16) && crate::memory_trace::wired_mib().is_some_and(|w| w > WIRED_STOP_MIB) {
+        if shared.next.load(Relaxed).is_multiple_of(16) && crate::wired_room::read().is_some_and(|r| r.wired >> 20 > WIRED_STOP_MIB) {
             why = "wired memory";
             break;
         }
-        if render_used::runs() != 0 && render_used::room(baremetal_platform::mem::available()) != Room::Ample {
+        if render_used::room_for(threads(), baremetal_platform::mem::available()) != Room::Ample {
             why = "little room left";
             break;
         }
