@@ -19,9 +19,10 @@ Making a new profile, for the build that was on the phone while recording (commi
    --tools <folder with trace_read.py and trace_report.py> --nm <llvm-nm> <recordings>`
 3. `python tools/ios/build_ipa.py ... --host-profile phone.prof`
 
-Names carry crate numbers that depend on the compiler, the target and the cargo profile settings, not on the
-folder or on RUSTFLAGS. A profile fits later commits as long as those stay; functions that changed since lose the
-part that moved. Make a new one after a compiler update, or after large changes to the submit path.
+Names carry crate numbers that depend on the compiler, the target, the cargo profile settings and the crate's
+dependencies (also those further down), not on the folder or on RUSTFLAGS. A profile fits later commits as long as those
+stay; functions that changed since lose the part that moved. Make a new one after a compiler update, after a dependency was
+added or updated, or after large changes to the submit path.
 The profile is not kept in the repository.
 
 ## Counting instead of sampling
@@ -35,7 +36,8 @@ An instrumented build counts every branch, and fits better than samples. It need
    same commit with `--host-profile host.profdata`.
 
 A profile counted on Windows does not fit the iPhone build as it is: crate numbers differ, and so does the shape of
-functions that clean up when a panic passes through them. A record that does not fit is ignored without a message.
+functions that clean up when a panic passes through them. The compiler ignores a record under another name without a message,
+and one of another shape with a warning (`hash mismatch`).
 
 ## Counts made on a PC
 
@@ -64,8 +66,11 @@ Four things the compiler does without a message, found while making this:
 - A loop that seems short gets no vectors. On the phone a loop with vectors did several rounds at once, so the samples
   show too few of them: one filter of the audio decoder lost all of its vector code. Raising the rounds in the counts did
   not bring it back. So a function that calculates with vectors in a build without a profile, and that the tests never
-  ran, gets no record on purpose. It is then built exactly as without a profile. Code inlined into it still brings its own
-  short loops along; a crate that consists mostly of such functions (`opus_pure`) is therefore left out of `host.crates`.
+  ran, gets no record on purpose: it keeps its vectors, at the price of the second point. Code inlined into it still brings
+  its own short loops along; a crate that consists mostly of such functions (`opus_pure`) is therefore left out of
+  `host.crates`. The machine code of a crate that is left out is the same byte for byte as without a profile.
 
 A profile fits the commit it was made for. In a later commit the functions that changed have no record, which costs them
-the rules above; make a new one for a release.
+the rules above; the build goes on. Worse is a new dependency: it gives the crate and all crates that use it new numbers, and
+then none of their functions has a record. On 23 December `baremetal-zstd` did that to `baremetal_hle` and `baremetal_ios`.
+Make a new profile for a release, or at least write the names again with the new numbers.
