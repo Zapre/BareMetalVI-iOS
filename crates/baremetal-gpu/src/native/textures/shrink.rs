@@ -164,6 +164,24 @@ pub(super) fn far_over(limit: u64, counted: u64, percent: u64) -> bool {
 /// checks made far over the budget (`BAREMETAL_TEXTURE_SHRINK_FAR_OVER`).
 static SHRINK_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Bytes of copies made or given up since the last count that make the next one due early.
+const RECOUNT_MOVED: u64 = 32 << 20;
+
+/// `BAREMETAL_BUDGET_RECOUNT`, read once.
+fn recount_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let set = baremetal_core::switches::BUDGET_RECOUNT.var();
+        set.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
+    })
+}
+
+/// Whether the copies that cannot be given up are counted again, `since` submissions after the
+/// last count, with `moved` bytes of copies made or given up in between.
+pub(super) fn recount_due(since: u64, moved: u64, every: u64) -> bool {
+    since >= super::RECHECK && (since >= every || moved >= RECOUNT_MOVED)
+}
+
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// The idle submissions a check asks of a shown texture it shrinks, and whether a check over
     /// the budget is due at this submission: far over it (`shrink_far_over`), [`FAR_IDLE`] and at
@@ -190,14 +208,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.budget.live.saturating_sub(self.budget.fixed)
     }
 
-    /// Counts again, every `RECHECK` submissions, the copies the budget can neither give up nor
-    /// shrink ([`Title::holds_only_memory`] does not hold for them).
+    /// Counts again, every `RECHECK` submissions while copies come and go and every
+    /// `BAREMETAL_BUDGET_RECOUNT` otherwise, the copies the budget can neither give up nor
+    /// shrink ([`Title::holds_only_memory`] does not hold for them). A count visits every
+    /// texture: tens of ms in one submission of a dense scene.
     pub(super) fn count_fixed(&mut self) {
         let serial = self.budget.serial;
-        if self.budget.fixed_at != 0 && serial.saturating_sub(self.budget.fixed_at) < super::RECHECK {
+        let since = serial.saturating_sub(self.budget.fixed_at);
+        let moved = self.budget.live.abs_diff(self.budget.fixed_live);
+        if self.budget.fixed_at != 0 && !recount_due(since, moved, recount_every()) {
             return;
         }
         self.budget.fixed_at = serial.max(1);
+        self.budget.fixed_live = self.budget.live;
         self.budget.fixed = self
             .textures
             .iter()

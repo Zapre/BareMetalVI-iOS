@@ -105,6 +105,9 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// What Metal answered for each pixel format's texture buffer alignment, a constant of the
+    /// device that `write_typed_buffer` needs for every typed view (`texbuf_alignment`).
+    pub(crate) texbuf_alignments: std::cell::RefCell<Vec<(MTLPixelFormat, usize)>>,
     /// Whether the shaders this host runs add a typed view's element offset to their typed
     /// indices ([`Msc::converts_unaligned_typed`]): `write_typed_buffer` gives a view that
     /// starts inside a 16-byte unit a texture from the unit's start only then. Without it the
@@ -741,6 +744,7 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
+            texbuf_alignments: Default::default(),
             unaligned_typed,
         })
     }

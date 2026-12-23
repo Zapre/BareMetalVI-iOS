@@ -405,3 +405,17 @@ fn a_completed_gpu_write_prevents_restoring_a_sampled_copy_from_memory() {
     assert!(Rc::ptr_eq(&before, &t.textures[&1].texture), "discarded a GPU write");
     t.texture_released(1);
 }
+
+/// The count of the copies the budget cannot give up: at every `RECHECK` while copies come and go,
+/// else at `BAREMETAL_BUDGET_RECOUNT`; at its old value (64) as before.
+#[test]
+fn fixed_copies_are_counted_again_early_only_when_copies_moved() {
+    use super::shrink::recount_due;
+    for (since, moved, every, due) in [
+        (RECHECK - 1, u64::MAX, 256, false), (RECHECK, 0, 256, false), (RECHECK, 32 << 20, 256, true),
+        (255, (32 << 20) - 1, 256, false), (256, 0, 256, true), (RECHECK - 1, 0, 64, false), (RECHECK, 0, 64, true),
+        (RECHECK - 1, 0, 0, false), (RECHECK, 0, 0, true),
+    ] {
+        assert_eq!(recount_due(since, moved, every), due, "{since} {moved} {every}");
+    }
+}

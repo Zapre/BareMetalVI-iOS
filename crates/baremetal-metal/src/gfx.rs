@@ -1490,6 +1490,17 @@ fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: 
 }
 
 impl Metal {
+    /// `minimumTextureBufferAlignmentForPixelFormat`, asked once per format.
+    fn texbuf_alignment(&self, format: MTLPixelFormat) -> usize {
+        let mut known = self.texbuf_alignments.borrow_mut();
+        if let Some(&(_, align)) = known.iter().find(|&&(f, _)| f == format) {
+            return align;
+        }
+        let align = self.dev.minimumTextureBufferAlignmentForPixelFormat(format);
+        known.push((format, align));
+        align
+    }
+
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
         self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind, entry.can_write);
     }
@@ -1851,8 +1862,9 @@ impl Metal {
     fn commit_heap(&self, heap: &Heap) {
         let Some(set) = &heap.set else { return };
         let step_due = heap.step_wait.get().is_some_and(|at| at.elapsed() >= STEP_GAP);
-        let waits = crate::dense::commit_may_wait(heap.published_at.get().map(|at| at.elapsed()), COMMIT_GAP);
-        if (heap.dirty.get() || step_due) && !waits {
+        // The clock is read only for a set that changed: this runs for every heap of every pass.
+        let waits = || crate::dense::commit_may_wait(heap.published_at.get().map(|at| at.elapsed()), COMMIT_GAP);
+        if (heap.dirty.get() || step_due) && !waits() {
             let added_before = self.counts.get().set_adds;
             heap.commit_set(self);
             // `pool-relief`: only a commit that added something asks for residency. One that only
@@ -2405,10 +2417,7 @@ impl ResourceBackend for Metal {
         let what = if writable { "a typed buffer view that can be written" } else { "a typed buffer view" };
         crate::value_trace::touches(what, title as usize, size as usize, &format);
         let pf = pixel_format(format);
-        let align = self
-            .dev
-            .minimumTextureBufferAlignmentForPixelFormat(pf)
-            .max(elem_bytes);
+        let align = self.texbuf_alignment(pf).max(elem_bytes);
         let offset = title as usize - buffer.base as usize;
         // A texture buffer must start at a multiple of `align` (16 bytes here). A view that starts
         // inside a 16-byte unit gets one that starts at the multiple below, and the entry's

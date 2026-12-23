@@ -5118,6 +5118,8 @@ pub struct Budget {
     /// the budget is for the rest (`shrink.rs`).
     pub(super) fixed: u64,
     pub(super) fixed_at: u64,
+    /// `live` at that count.
+    pub(super) fixed_live: u64,
     /// Resources the tables of submissions being made (and of their held work) name, with how many
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).

@@ -36,7 +36,8 @@ pub(super) struct Indexed {
 }
 
 impl Index {
-    const SLOTS: usize = 128;
+    /// 7,000 views a frame of the recorded scene found no entry with 128.
+    const SLOTS: usize = 1024;
 
     #[inline]
     fn slot(addr: u64) -> usize {
@@ -54,9 +55,25 @@ impl Index {
 
     #[inline]
     pub(super) fn get(&self, generation: u64, addr: u64, end: u64) -> Option<&Indexed> {
+        self.holding(addr, end).filter(|cached| cached.generation == generation)
+    }
+
+    #[inline]
+    fn holding(&self, addr: u64, end: u64) -> Option<&Indexed> {
         let cached = self.pages.get(Self::slot(addr))?.as_ref()?;
         let m = cached.mapping;
-        (cached.generation == generation && m.at <= addr && addr < end && end <= m.at.saturating_add(m.len)).then_some(cached)
+        (m.at <= addr && addr < end && end <= m.at.saturating_add(m.len)).then_some(cached)
+    }
+
+    /// Makes the entry for `addr` current for `generation` if it is of an earlier one and
+    /// `unchanged(its generation, from, to)` says no mapping over its own changed since: the
+    /// title edits its pool table before most submissions, seldom under these views.
+    #[inline]
+    pub(super) fn carry(&mut self, generation: u64, addr: u64, end: u64, unchanged: impl FnOnce(u64, usize, usize) -> bool) {
+        let Some(&Indexed { generation: from, mapping: m, .. }) = self.holding(addr, end) else { return };
+        if from < generation && unchanged(from, m.at as usize, m.at.saturating_add(m.len) as usize) {
+            self.pages[Self::slot(addr)].as_mut().expect("held above").generation = generation;
+        }
     }
 }
 

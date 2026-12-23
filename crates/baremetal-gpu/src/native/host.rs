@@ -319,6 +319,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     cache_mirrors: bool,
     strict_sampled: bool,
     sampled_replay: bool,
+    /// `BAREMETAL_QUICK_REPLAY`: kept snapshots are replayed inside a quick run.
+    replay_in_run: bool,
     disjoint_slots: bool,
     keep_placed_srv: bool,
     span_prune: bool,
@@ -343,6 +345,14 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Buffer views answered from `entry_cache`, and verified answers that differed.
     entry_hits: Cell<u64>,
     entry_missed: Cell<u64>,
+    /// `BAREMETAL_POOL_PAGES_CARRY`: resolved title pages outlive changes to other pages.
+    carry_pages: bool,
+    /// Views `quick_page` found in its index, for tests.
+    #[cfg(test)]
+    page_hits: Cell<u64>,
+    /// Snapshots replayed inside a quick run, for tests.
+    #[cfg(test)]
+    replayed_in_run: Cell<u64>,
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
@@ -488,7 +498,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
-    spans: RefCell<HashMap<(usize, usize), Span<B>>>,
+    spans: RefCell<CacheMap<(usize, usize), Span<B>>>,
     /// Span buffers whose range the title has mapped differently since, with the submission
     /// count they were replaced at and the backend's work mark then. The heap entries that showed
     /// one are written again at the next submission ([`Self::refresh_spans`]); the buffer is kept
@@ -1038,6 +1048,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             strict_sampled: baremetal_core::switches::STRICT_SAMPLED.on(),
             sampled_replay: baremetal_core::switches::SAMPLED_REPLAY.on(),
+            replay_in_run: baremetal_core::switches::QUICK_REPLAY.on(),
             disjoint_slots: baremetal_core::switches::DISJOINT_SLOTS.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             mirror_cache: RefCell::default(),
@@ -1062,6 +1073,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }),
             entry_hits: Cell::new(0),
             entry_missed: Cell::new(0),
+            carry_pages: baremetal_core::switches::POOL_PAGES_CARRY.on(),
+            #[cfg(test)]
+            page_hits: Cell::new(0),
+            #[cfg(test)]
+            replayed_in_run: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
             quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
@@ -4701,6 +4717,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             _ => {}
         };
+        // Tables repeat the records of shared textures: one ticket names the same resource for as
+        // long as this scan holds the view table, so it is looked up once (as far as this
+        // remembers it). 0 is no ticket.
+        let mut looked_up = [0u64; 512];
         let mut scan = |heap: u64, start: usize, end: usize, readable: bool| {
             if fast_mode_on && readable {
                 for index in start..end {
@@ -4721,6 +4741,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                    let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
+                    let seen = &mut looked_up[(ticket ^ ticket >> 9) as usize % 512];
+                    if ticket != 0 && std::mem::replace(seen, ticket) == ticket {
+                        continue;
+                    }
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     if let Ok(v) = views.get(record) {
                         add_view(v, &mut named);
@@ -4965,7 +4990,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes::<true>(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, |(index, record, kind)| {
+                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
                     mirror_entry(index, record, true, kind, classified);
                 }).unwrap_or(end);
                 checked += (exact_from - *at) as u64;
@@ -7580,14 +7605,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             _ => false,
         };
         let trace = env_set!("BAREMETAL_TRACE_TARGETS");
-        let mut cmds: Vec<&Cmd<B>> = Vec::new();
-        let mut preps = Vec::new();
-        let mut slots: Vec<PrepSlot<B>> = Vec::new();
+        let most = lists.iter().map(|l| l.cmds.len()).sum();
+        let mut cmds: Vec<&Cmd<B>> = Vec::with_capacity(most);
+        let mut preps = Vec::with_capacity(most);
+        let mut slots: Vec<PrepSlot<B>> = Vec::with_capacity(most);
         let mut heap_ranges: Vec<HeapRange> = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
-        let mut cut: Vec<bool> = Vec::new();
-        let mut cmd_barriers = Vec::new();
+        let mut cut: Vec<bool> = Vec::with_capacity(most);
+        let mut cmd_barriers = Vec::with_capacity(most);
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_vendor = "apple")]
@@ -7842,7 +7868,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
-        let mut buffers: Vec<&B::Buffer> = Vec::new();
+        // Each command's arguments go to its draw or dispatch, copied only while a later record of
+        // the same command still needs them (a pair of allocations each command otherwise).
+        let roots: Vec<Cell<(RootArgs, Option<RootArgs>)>> = preps.iter_mut()
+            .map(|p| Cell::new((std::mem::take(&mut p.root), p.ps_root.take())))
+            .collect();
+        let take_roots = |k: usize| {
+            let at = slots[k].prep;
+            let held = roots[at].take();
+            if slots.get(k + 1).is_some_and(|next| next.prep == at) {
+                roots[at].set(held.clone());
+            }
+            held
+        };
+        let mut buffers: Vec<&B::Buffer> = Vec::with_capacity(preps.iter().map(|p| p.bufs.len() + 1).sum());
         for p in &preps {
             buffers.extend(p.bufs.iter().map(|b| &**b));
             buffers.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
@@ -7889,9 +7928,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                         let entry = &slots[k];
                         let prep = &preps[entry.prep];
+                        let (root, _) = take_roots(k);
                         Dispatch {
                             pipeline: &pso.pso,
-                            root: prep.root.clone(),
                             resources: prep.bufs.iter().map(|b| &**b).collect(),
                             heaps: match &prep.heap {
                                 Some(m) => Heaps {
@@ -7909,7 +7948,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
                             },
                             root_heap_views: pso.binding.as_ref().filter(|_| track_hazards)
-                                .and_then(|b| b.heap_access.bound_root_pairs(&prep.root)),
+                                .and_then(|b| b.heap_access.bound_root_pairs(&root)),
+                            root,
                             groups: *groups,
                             threads_per_group: pso.threads,
                             indirect: entry.indirect(prep.indirect.as_ref()),
@@ -8147,12 +8187,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 };
                                 let entry = &slots[k];
                                 let prep = &preps[entry.prep];
+                                let (root, fragment_root) = take_roots(k);
                                 Draw {
                                     pipeline: &**pso,
                                     topology: *topology,
                                     state: *state,
-                                    root: prep.root.clone(),
-                                    fragment_root: prep.ps_root.clone(),
+                                    root,
+                                    fragment_root,
                                     object_root: None,
                                     heaps: match &prep.heap {
                                         Some(m) => Heaps {

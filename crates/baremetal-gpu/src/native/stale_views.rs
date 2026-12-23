@@ -82,16 +82,18 @@ pub(crate) fn declared_entries(binding: &Binding, slot: usize) -> Option<usize> 
 
 /// The entries of a table span to give the null view, for a buffer-only stage: those still pending
 /// that `may` allows (an entry showing no texture whose record is not a view only read).
-pub(crate) fn to_null(
+pub(super) fn to_null<T>(
     buffer_only: bool,
     span: std::ops::Range<usize>,
-    pending: impl Fn(usize) -> bool,
+    pending: &super::entries::Entries<T>,
     may: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
-    if !buffer_only {
-        return Vec::new();
+    let mut nulled = Vec::new();
+    if buffer_only {
+        // By page: every draw asks this of tables that seldom have a pending entry.
+        pending.for_each_in(span, |i, _| if may(i) { nulled.push(i) });
     }
-    span.filter(|&i| pending(i) && may(i)).collect()
+    nulled
 }
 
 /// Whether the title's record at `index` may be replaced by the null buffer view: a view that can
@@ -151,7 +153,7 @@ pub(super) fn after_mirror<B: DescriptorBackend>(host: &NativeHost<B>, root: &[O
             let nulled = {
                 let pending = h.pending_mirror.borrow();
                 let may = |i: usize| h.shown(i).is_none() && storable_or_unknown(h.start, h.kind, i);
-                to_null(true, span.clone(), |i| pending.contains_key(&i), may)
+                to_null(true, span.clone(), &pending, may)
             };
             if watch {
                 for index in nulled {
@@ -523,6 +525,25 @@ mod tests {
 
     /// The span the guard and the trace look at ends at the entries the shaders declare: past
     /// them is the title's other data, not views (run 2136: 39 entries nulled there, none read).
+    fn pending(at: &[usize]) -> super::super::entries::Entries<()> {
+        let mut entries = super::super::entries::Entries::new(600, true);
+        for &i in at { entries.insert(i, ()); }
+        entries
+    }
+
+    /// The walk by page finds what asking for each entry does, over page edges and past the end.
+    #[test]
+    fn the_pending_entries_of_any_span_are_found_in_order() {
+        let at = [0, 3, 255, 256, 257, 300, 511, 512, 599];
+        let entries = pending(&at);
+        for start in [0, 3, 4, 200, 255, 256, 258, 511, 599, 600, 700] {
+            for end in [start, start + 1, start + 64, start + 300, 800] {
+                let each: Vec<usize> = (start..end).filter(|i| entries.contains_key(i)).collect();
+                assert_eq!(to_null(true, start..end, &entries, |_| true), each, "{start}..{end}");
+            }
+        }
+    }
+
     #[test]
     fn only_the_entries_a_shader_declares_are_its_tables() {
         let cs = Binding { table_entries: vec![(1, 5), (0, 2)], ..Binding::default() };
@@ -536,8 +557,7 @@ mod tests {
         };
         assert_eq!(declared_entries(&vs, 2), Some(9));
         // A pending entry past the declared five is not touched.
-        let pending = |i: usize| i == 6 || i == 3;
-        assert_eq!(to_null(true, 0..5, pending, |_| true), [3]);
+        assert_eq!(to_null(true, 0..5, &pending(&[6, 3]), |_| true), [3]);
     }
 
     #[test]
@@ -558,7 +578,7 @@ mod tests {
 
     #[test]
     fn only_a_buffer_only_stage_has_its_pending_store_entries_nulled() {
-        let pending = |i: usize| i == 3 || i == 5 || i == 9;
+        let pending = &pending(&[3, 5, 9]);
         let any = |_: usize| true;
         assert_eq!(to_null(true, 2..8, pending, any), [3, 5]);
         assert!(to_null(false, 2..8, pending, any).is_empty());

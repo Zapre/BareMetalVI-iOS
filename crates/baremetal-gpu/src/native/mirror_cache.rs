@@ -135,10 +135,10 @@ pub(super) struct CachedMirror<E, Buf = ()> {
     pub(super) typed: Option<(E, bool)>,
     pending: (bool, bool),
     pub(super) span: Option<SpanRef>,
-    title: Option<super::super::list::TitleView>,
+    pub(super) title: Option<super::super::list::TitleView>,
     /// The pool trace's buffer for the view (`BAREMETAL_POOL_TRACE`; the descriptor does not say).
     traced_buffer: Option<u64>,
-    image: Option<usize>,
+    pub(super) image: Option<usize>,
     twin_uav: Option<usize>,
     twin_srv: Option<usize>,
     depth_srv: Option<usize>,
@@ -242,6 +242,20 @@ impl<E, Buf> CachedMirror<E, Buf> {
             && title(self.title) == title(now.title)
             && (self.image, self.twin_uav, self.twin_srv, self.depth_srv) == (now.image, now.twin_uav, now.twin_srv, now.depth_srv)
             && (self.stride, self.image_word, self.kind_word, self.address) == (now.stride, now.image_word, now.kind_word, now.address)
+    }
+
+    /// Whether the entry still waits for a typed view after a replay (`TypedPending::set`).
+    pub(super) fn pending_after(&self, promote_typed: bool) -> (bool, bool) {
+        if promote_typed && self.typed.is_some() { (false, false) } else { self.pending }
+    }
+
+    /// The stamp of a slot this snapshot is replayed into, in a heap with the side `tables`.
+    pub(super) fn stamp_for(&self, tables: u8) -> MirrorStamp {
+        let mut stamp = (*self.stamp).clone();
+        if let buffer_epoch::Follows::Sampled { tables: of, .. } = &mut stamp.follows {
+            *of = tables;
+        }
+        stamp
     }
 }
 
@@ -384,6 +398,58 @@ impl<B: DescriptorBackend> NativeHost<B> {
         proven.set(memory);
         stamp.epoch.set(epoch);
         true
+    }
+
+    /// Whether the snapshot is current and its replay touches nothing but the state a quick run
+    /// holds: what [`Self::cached_mirror`] asks, less the spans, depth textures and twins.
+    pub(super) fn replays_in_run(
+        &self,
+        heap: &NativeHeap<B>,
+        cached: &CachedMirror<B::Descriptor, B::Buffer>,
+        memory: u64,
+        epoch: u64,
+    ) -> bool {
+        // `BAREMETAL_MIRROR_KEEP` judges, notes and stamps by its own rule: the ordered path's.
+        !self.keeps_mirrors()
+            && cached.kind == heap.kind
+            && cached.span.is_none()
+            && cached.twin_uav.is_none()
+            && cached.twin_srv.is_none()
+            && cached.depth_srv.is_none()
+            && self.sampled_ticket_live(&cached.stamp)
+            && (self.stamp_current(&cached.stamp, memory, epoch)
+                || self.sampled_replay && self.reusable_sampled_image(heap, cached, memory, epoch))
+    }
+
+    /// The backend entry and the heap's address and stride words of a replayed snapshot.
+    pub(super) fn replay_in_place(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        cached: &CachedMirror<B::Descriptor, B::Buffer>,
+        promote_typed: bool,
+        (addresses, strides): (Option<&Pages<B>>, Option<&Pages<B>>),
+    ) {
+        if promote_typed && let Some((entry, typed)) = &cached.typed {
+            self.backend.write_descriptor(&heap.heap, index, entry);
+            self.typed_views.set(self.typed_views.get() + u64::from(*typed));
+        } else {
+            self.backend.write_descriptor(&heap.heap, index, &cached.entry);
+        }
+        if let Some(pages) = addresses {
+            pages.write_at(8 * index, &cached.address);
+        }
+        if let Some(pages) = strides {
+            Self::write_stride_words(pages, index, cached.stride, cached.image_word, cached.kind_word);
+        }
+    }
+
+    pub(super) fn count_replay(&self, record: [u8; 12]) {
+        #[cfg(test)]
+        self.replayed_in_run.set(self.replayed_in_run.get() + 1);
+        self.observe_cache_record(record);
+        #[cfg(target_vendor = "apple")]
+        if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
     }
 
     pub(super) fn cached_mirror(

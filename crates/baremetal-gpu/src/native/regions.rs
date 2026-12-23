@@ -176,7 +176,7 @@ struct Pool {
     main: Vec<(u64, u64)>,
     /// The runs of `main` made for a range a command named, by where they start: the frame
     /// each was last asked for.
-    named: HashMap<u64, u64>,
+    named: FxHashMap<u64, u64>,
     /// Runs for ranges commands named where runs of `main` were in the way, and the frame each
     /// was last asked for. They lie over runs of `main` and may lie over each other.
     extra: Vec<(u64, u64, u64)>,
@@ -266,7 +266,7 @@ pub struct Regions {
     gap: u64,
     /// Frames a run made for a command's range stays after it was last asked for.
     idle: u64,
-    pools: HashMap<usize, Pool>,
+    pools: FxHashMap<usize, Pool>,
     generation: u64,
     made: u64,
     dropped: u64,
@@ -274,7 +274,7 @@ pub struct Regions {
 
 impl Regions {
     pub fn new(gap_bytes: u64, idle_frames: u64) -> Regions {
-        Regions { gap: gap_bytes / PAGE, idle: idle_frames, pools: HashMap::new(), generation: 0, made: 0, dropped: 0 }
+        Regions { gap: gap_bytes / PAGE, idle: idle_frames, pools: FxHashMap::default(), generation: 0, made: 0, dropped: 0 }
     }
 
     /// Changes when a run is made or dropped: a page table made before names other runs.

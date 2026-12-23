@@ -41,7 +41,7 @@
 //! mirrored again (`gone_runs`).
 
 use super::regions::{PAGE, bit};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// A page not shown at the last look ([`Pool::first`]).
 const NEVER: u64 = u64::MAX;
@@ -242,7 +242,7 @@ pub(crate) struct RunsIdle {
     /// ([`Self::first_binds`]); and the count of pipelines first bound at the last look.
     burst_restore: bool,
     binds: u64,
-    pools: HashMap<usize, Pool>,
+    pools: baremetal_core::fast_hash::FxHashMap<usize, Pool>,
     /// Bumped when the runs are to be followed again ([`Self::stamp`]).
     stamp: u64,
     /// The frame the runs were last followed.
@@ -349,7 +349,7 @@ impl RunsIdle {
             cut: None,
             burst_restore: false,
             binds: 0,
-            pools: HashMap::new(),
+            pools: Default::default(),
             stamp: 0,
             looked: 0,
             counted: 0,

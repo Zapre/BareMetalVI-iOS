@@ -402,6 +402,8 @@ super::switches! {
         "MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none";
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
+    BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
+        "Submissions between counts of the copies the budget cannot give up; 64 at once when copies moved 32 MiB; 64: before";
     TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,
         "% over the texture budget past which shown textures idle 16 submissions shrink at once (expires 14 days after merge)";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -514,6 +516,10 @@ super::switches! {
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,
         "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
+    POOL_PAGES_CARRY: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: any change to the pool table empties the index of resolved title pages, not only the pages it changed";
+    QUICK_REPLAY: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a kept descriptor snapshot is replayed by the ordered mirror path, not inside the run that reaches it";
     QUICK_NULL_EMPTY: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the quick mirror path leaves a slot whose new record is no view showing its earlier buffer view, as before";
     GPU_WRITE_CHECK: Bool = "off", Gpu, Diagnostic, Number,

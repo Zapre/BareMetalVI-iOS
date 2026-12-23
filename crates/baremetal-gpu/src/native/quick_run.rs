@@ -110,11 +110,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         deps: (u64, u64),
         mode: PrepMode,
+        promote_typed: bool,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
-            if mode == PrepMode::On && !matches!(kind, Quick::General) {
-                let n = self.quick_run_prefix(heap, entries, views, deps);
+            if mode == PrepMode::On && (self.replay_in_run || !matches!(kind, Quick::General)) {
+                let n = self.quick_run_prefix(heap, entries, views, deps, promote_typed);
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -144,6 +145,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         entries: &[Classified],
         views: &Views,
         (memory, epoch): (u64, u64),
+        promote_typed: bool,
     ) -> usize {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
@@ -287,6 +289,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     self.count_quick(record, Some(reason), false);
                 }
+                // `BAREMETAL_QUICK_REPLAY`: a view with a kept snapshot ([`Self::cached_mirror`],
+                // step for step). One that is stale, spans mappings, or shows a depth texture or
+                // its twin is the ordered path's, and so is every view while a trace asks.
+                Quick::General if self.replay_in_run && !traced => {
+                    let Some(kept) = snapshots.as_ref().and_then(|c| c.get(&record)) else { break };
+                    if self.keep_placed_srv && images.of.get(&index).is_some()
+                        || !self.replays_in_run(heap, kept, memory, epoch)
+                    {
+                        break;
+                    }
+                    if !mirrored.get(&index).is_some_and(|s| s.quick_buffer) {
+                        forget_views(index);
+                    }
+                    self.replay_in_place(heap, index, kept, promote_typed, (addresses.as_deref(), strides.as_deref()));
+                    match kept.title {
+                        Some(view) => drop(title.insert(index, view)),
+                        None if title.is_empty() => {}
+                        None => drop(title.remove(&index)),
+                    }
+                    images.of.set(index, kept.image);
+                    let (is_typed, explicit) = kept.pending_after(promote_typed);
+                    if is_typed || explicit || typed.has_slot_metadata(index) {
+                        typed.set(index, is_typed, explicit);
+                    }
+                    pending.remove(&index);
+                    mirrored.insert(index, kept.stamp_for(planes));
+                    self.count_replay(record);
+                }
                 _ => break,
             }
             #[cfg(target_vendor = "apple")]
@@ -407,7 +437,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         let size = u64::from(size);
-        let cached = pool.pages.get(generation, addr, addr.checked_add(size)?)?;
+        let after = addr.checked_add(size)?;
+        if self.carry_pages {
+            pool.pages.carry(generation, addr, after, |since, from, to| self.memory.unchanged_since(since, from, to));
+        }
+        let cached = pool.pages.get(generation, addr, after)?;
+        #[cfg(test)]
+        self.page_hits.set(self.page_hits.get() + 1);
         let m = cached.mapping;
         let sig = if self.follow_pool_views {
             let (base, end) = Self::alias_range(addr, size)?;
