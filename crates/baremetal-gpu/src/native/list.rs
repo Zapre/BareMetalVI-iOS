@@ -237,8 +237,9 @@ pub type TitleView = (u64, u64, Option<u64>);
 /// write cost ~35 times a bare [`Entries`] write and made each remirror slower (PR #220).
 pub struct TitleViews {
     entries: Entries<TitleView>,
-    /// Entries that need placing at the next look.
-    moved: Vec<usize>,
+    /// Entries that need placing at the next look, in the order they were written: the index and
+    /// the bucket of the view ([`Self::note`]). One entry can be here several times.
+    moved: Vec<(u32, u32)>,
     /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
     /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
     small: std::collections::BTreeMap<u64, Vec<usize>>,
@@ -257,6 +258,9 @@ pub struct TitleViews {
 
 impl TitleViews {
     const SMALL: u64 = 1 << 20;
+    /// So many distinct large ranges are kept apart: a look passes over each that no change meets
+    /// without a look at the slots that show it (some 35,000 in a world frame).
+    const RANGES: usize = 512;
     /// The host page a view's wrap is rounded out to (`NativeHost::alias_range`).
     pub(super) const PAGE: u64 = 1 << 14;
     /// Slack over the entry count before `moved` or `held` count as too long.
@@ -299,7 +303,7 @@ impl TitleViews {
                     (before, after) => before != after,
                 }
         }) {
-            self.moved.push(index);
+            self.moved.push(Self::note(index, view.0, view.1));
             if self.moved.len() > self.entries.len() + Self::SLACK {
                 self.moved.clear();
                 self.rebuild = true;
@@ -311,6 +315,51 @@ impl TitleViews {
     /// The index keeps the entry until a look finds it stale.
     pub fn remove(&mut self, index: &usize) -> Option<TitleView> { self.entries.remove(index) }
 
+    /// What `moved` keeps of a written view. The bucket goes with the index, so that the next look
+    /// can place a short view without reading its entry again (tens of thousands lie spread over
+    /// the heap's table each frame). [`Self::LOOK`]: the look reads the entry.
+    #[inline]
+    fn note(index: usize, addr: u64, len: u64) -> (u32, u32) {
+        let bucket = Self::bucket(addr, len).and_then(|mib| u32::try_from(mib).ok()).unwrap_or(Self::LOOK);
+        match u32::try_from(index) {
+            Ok(index) if index != Self::LOOK => (index, bucket),
+            _ => (Self::LOOK, Self::LOOK),
+        }
+    }
+
+    /// No MiB of a title address, and no slot of a heap.
+    const LOOK: u32 = u32::MAX;
+
+    /// Places what was written since the last look. A view that moved on, or went, since it was
+    /// noted leaves a stale index in its bucket, as a move after the look would: scans check each
+    /// index against its live entry, and give each found index once.
+    fn place_moved(&mut self) {
+        let moved = std::mem::take(&mut self.moved);
+        let mut rest = moved.iter().peekable();
+        while let Some(&(index, bucket)) = rest.next() {
+            if bucket == Self::LOOK {
+                if index == Self::LOOK {
+                    // A slot too far out to note: the walk below finds it.
+                    self.rebuild = true;
+                    break;
+                }
+                let index = index as usize;
+                if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
+                continue;
+            }
+            // Neighbours in the order of writing mostly share a bucket: it is looked up once.
+            let list = self.small.entry(u64::from(bucket)).or_default();
+            let before = list.len();
+            list.push(index as usize);
+            while let Some(&(index, _)) = rest.next_if(|m| m.1 == bucket) {
+                list.push(index as usize);
+            }
+            self.held += list.len() - before;
+        }
+        self.moved = moved;
+        self.moved.clear();
+    }
+
     /// Indexes `index` under its view's address (`small`) or with the long ones (`large`).
     fn place(&mut self, index: usize, (addr, len, _): TitleView) {
         match Self::bucket(addr, len) {
@@ -318,7 +367,7 @@ impl TitleViews {
             None if self.flat_large => self.large.push(index),
             None => {
                 self.large_ranges.entry((addr, len)).or_default().push(index);
-                if self.large_ranges.len() > 512 {
+                if self.large_ranges.len() > Self::RANGES {
                     // The count of pending memberships is unchanged. The normal
                     // scan below drops stale or newly small members before use.
                     self.flat_large = true;
@@ -338,7 +387,7 @@ impl TitleViews {
         (u128::MAX << (first / Self::PAGE)) & (u128::MAX >> (127 - (last / Self::PAGE).min(127)))
     }
 
-    /// Both pending moves and a search result can name the same descriptor many times.
+    /// A search result can name the same descriptor many times.
     /// Preserve ascending slot order. Bound scratch space by density and by 128 KiB,
     /// even for heaps with a few slots far outside their original extent.
     fn ordered_unique(indices: &mut Vec<usize>) {
@@ -397,7 +446,7 @@ impl TitleViews {
     /// range (rounded out to host pages) intersects a change. The caller checks the large ones.
     #[cfg(test)]
     pub fn near(&mut self, changes: &[(usize, usize)]) -> Vec<usize> {
-        self.near_where(changes, false, |_| true)
+        self.near_where(changes, None::<fn(u64, u64) -> Option<u64>>, |_, _| true)
     }
 
     /// Skip disjoint groups of large views. Check short views with their address and signature in hand.
@@ -413,7 +462,7 @@ impl TitleViews {
         // when the next bucket reuses the same slot. No reuse across looks.
         let mut cache = [(u64::MAX, 0, None); 64];
         let mut misses = 0;
-        self.near_where(changes, true, |(addr, len, was)| {
+        self.near_where(changes, Some(&mut signature), |(addr, len, was), signature| {
             // After a wholesale remap, let the ordered pass do the rest.
             if misses == 64 {
                 return true;
@@ -423,7 +472,7 @@ impl TitleViews {
             let last = (addr + len - 1) / Self::PAGE;
             let entry = &mut cache[(page + 17 * (last - page)) as usize % 64];
             if (entry.0, entry.1) != (page, last) {
-                *entry = (page, last, signature(addr, len));
+                *entry = (page, last, signature.as_mut().and_then(|now| now(addr, len)));
             }
             if entry.2 == was {
                 misses = 0;
@@ -451,18 +500,12 @@ impl TitleViews {
         changes.get(i).is_none_or(|&(a, _)| a as u64 >= hi)
     }
 
-    fn near_where(
-        &mut self, changes: &[(usize, usize)], filter_large: bool, mut keep: impl FnMut(TitleView) -> bool,
+    /// `signature`: a range's signature now, by which the large views are kept or not. None: all.
+    fn near_where<S: FnMut(u64, u64) -> Option<u64>>(
+        &mut self, changes: &[(usize, usize)], mut signature: Option<S>, mut keep: impl FnMut(TitleView, &mut Option<S>) -> bool,
     ) -> Vec<usize> {
-        let mut moved = std::mem::take(&mut self.moved);
-        if !self.rebuild {
-            Self::ordered_unique(&mut moved);
-            for &index in &moved {
-                if let Some(&view) = self.entries.get(&index) { self.place(index, view); }
-            }
-        }
-        moved.clear();
-        self.moved = moved;
+        if !self.rebuild { self.place_moved(); }
+        self.moved.clear();
         if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
             self.small.clear();
             self.large.clear();
@@ -474,17 +517,45 @@ impl TitleViews {
         }
         let entries = &self.entries;
         let before = self.large.len();
-        self.large.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| !Self::is_small(a, l)));
-        let mut found = self.large.clone();
+        let mut found = Vec::new();
+        // A range's signature now, asked once a look; None: no change touches the range.
+        let mut known: baremetal_core::fast_hash::HashMap<(u64, u64), Option<Option<u64>>> = Default::default();
+        let mut last = None;
+        self.large.retain(|&i| match entries.get(&i) {
+            Some(&(a, l, was)) if !Self::is_small(a, l) => {
+                let keep = match signature.as_mut() {
+                    None => true,
+                    Some(signature) => {
+                        let now = match last {
+                            Some((range, now)) if range == (a, l) => now,
+                            _ => *known.entry((a, l)).or_insert_with(|| (!Self::large_disjoint(a, l, changes)).then(|| signature(a, l))),
+                        };
+                        last = Some(((a, l), now));
+                        now.is_some_and(|now| now != was)
+                    }
+                };
+                if keep { found.push(i); }
+                true
+            }
+            _ => false,
+        });
         let mut dropped = before - self.large.len();
         self.large_ranges.retain(|&(addr, len), list| {
-            if filter_large && Self::large_disjoint(addr, len, changes) {
+            if signature.is_some() && Self::large_disjoint(addr, len, changes) {
                 return true;
             }
+            // Asked once for the thousands of slots that can show the range. Those that show it as
+            // it is now are left out here, with their entry in hand, not after a sort of them all.
+            let now = signature.as_mut().map(|now| now(addr, len));
             let count = list.len();
-            list.retain(|i| entries.get(i).is_some_and(|&(a, l, _)| (a, l) == (addr, len)));
+            list.retain(|&i| match entries.get(&i) {
+                Some(&(a, l, was)) if (a, l) == (addr, len) => {
+                    if now != Some(was) { found.push(i); }
+                    true
+                }
+                _ => false,
+            });
             dropped += count - list.len();
-            found.extend_from_slice(list);
             !list.is_empty()
         });
         // Every short view starts in the bucket holding a changed page or the one before.
@@ -514,7 +585,7 @@ impl TitleViews {
                 let before = list.len();
                 if changed as u64 == u64::MAX {
                     // Every starting page is affected, regardless of where the view ends.
-                    Self::scan_bucket(entries, mib, list, &mut found, &mut keep, |_, _| true);
+                    Self::scan_bucket(entries, mib, list, &mut found, &mut |v| keep(v, &mut signature), |_, _| true);
                 } else if changed != 0 {
                     let first = changed.trailing_zeros();
                     let end = 128 - changed.leading_zeros();
@@ -522,11 +593,11 @@ impl TitleViews {
                         // A single run of changed pages only needs two address comparisons.
                         let lo = base + u64::from(first) * Self::PAGE;
                         let hi = base + u64::from(end) * Self::PAGE;
-                        Self::scan_bucket(entries, mib, list, &mut found, &mut keep, |addr, len| {
+                        Self::scan_bucket(entries, mib, list, &mut found, &mut |v| keep(v, &mut signature), |addr, len| {
                             addr < hi && addr + len > lo
                         });
                     } else {
-                        Self::scan_bucket(entries, mib, list, &mut found, &mut keep, |addr, len| {
+                        Self::scan_bucket(entries, mib, list, &mut found, &mut |v| keep(v, &mut signature), |addr, len| {
                             let first = addr - base;
                             Self::page_bits(first, first + len - 1) & changed != 0
                         });
@@ -3587,7 +3658,7 @@ mod title_view_tests {
                 v.insert(i, (mib + 1, mib, Some(i as u64)));
             }
             let all: Vec<_> = (0..4096).collect();
-            let scan = |v: &mut TitleViews, a| v.near_moved(&change(a), |_, _| unreachable!());
+            let scan = |v: &mut TitleViews, a| v.near_moved(&change(a), |_, _| Some(u64::MAX));
             assert!(scan(&mut v, mib - 1).is_empty());
             assert_eq!(scan(&mut v, mib), all);
             assert_eq!(scan(&mut v, 2 * mib + page - 1), all);
@@ -3616,13 +3687,13 @@ mod title_view_tests {
             for i in (0..1024).rev() {
                 v.insert(i, ((i as u64 + 1) * mib, mib, None));
             }
-            let scan = |v: &mut TitleViews| v.near_moved(&[(1, 2)], |_, _| unreachable!());
+            let scan = |v: &mut TitleViews| v.near_moved(&[(1, 4096 * mib as usize)], |_, _| Some(u64::MAX));
             assert_eq!(scan(&mut v), (0..1024).collect::<Vec<_>>());
             assert!(v.flat_large && v.large_ranges.is_empty());
             v.insert(400, (2 * mib, 8, Some(3)));
             v.insert(13, (2000 * mib, mib, None));
             v.remove(&44);
-            assert_eq!(scan(&mut v), (0..1024).filter(|i| *i != 44 && *i != 400).collect::<Vec<_>>());
+            assert_eq!(scan(&mut v), (0..1024).filter(|i| *i != 44).collect::<Vec<_>>());
             for i in 0..1024 {
                 if i != 13 { v.remove(&i); }
             }
@@ -3630,10 +3701,10 @@ mod title_view_tests {
                 v.insert(33, (8 * mib, mib, None));
                 v.remove(&33);
             }
-            assert!(scan(&mut v).is_empty());
+            assert!(v.near_moved(&[(1, 2)], |_, _| Some(u64::MAX)).is_empty());
             assert!(!v.flat_large);
             let at = 2000 * mib as usize;
-            assert_eq!(v.near_moved(&[(at, at + 1)], |_, _| unreachable!()), [13]);
+            assert_eq!(v.near_moved(&[(at, at + 1)], |_, _| Some(u64::MAX)), [13]);
         }
     }
 
@@ -3658,17 +3729,17 @@ mod title_view_tests {
             ].into_iter().enumerate() {
                 views.insert(i, entry);
             }
-            let mut calls = 0;
+            let (mut calls, mut large) = (0, 0);
             let result = views.near_moved(&changes, |addr, len| {
-                calls += 1;
-                assert!(addr != 0 && len < mib);
+                if addr == 0 { return None; }
+                if len < mib { calls += 1 } else { large += 1 }
                 (addr != mib + page).then_some(addr / mib)
             });
-            assert_eq!(calls, 5);
-            assert_eq!(result, [2, 5, 6, 7, 9, 10]);
+            assert_eq!((calls, large), (5, 1));
+            assert_eq!(result, [2, 5, 6, 7]);
             views.remove(&2);
             views.insert(3, (mib + page, 2, None));
-            assert_eq!(views.near_moved(&changes, |_, _| None), [0, 1, 5, 6, 8, 9, 10]);
+            assert_eq!(views.near_moved(&changes, |_, _| None), [0, 1, 5, 6, 8, 9]);
             assert_eq!(views.near(&changes), [0, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
     }
@@ -3703,7 +3774,7 @@ mod title_view_tests {
                 assert_eq!(old, prior);
                 prior = next;
                 assert_eq!(views.get(&1).copied(), next);
-                assert_eq!(views.moved.contains(&1), queued);
+                assert_eq!(views.moved.iter().any(|m| m.0 == 1), queued);
                 for at in (0..3 * mib).step_by(page as usize) {
                     let expected: Vec<_> = views.iter().filter_map(|(i, &(a, n, _))| {
                         (a == 0 || n == 0 || n >= mib || (a < at + page && a + n > at)).then_some(i)
@@ -3880,6 +3951,119 @@ mod title_view_tests {
 mod title_view_cost {
     use super::{Entries, TitleView, TitleViews};
     use std::time::Instant;
+
+    /// A look finds what a walk of every entry finds: each view whose pages meet a change and whose
+    /// signature is not the one it was written with, once, in slot order. Through random writes
+    /// (short and large views, far addresses, invalid ranges, slots written again and again between
+    /// two looks), removes, and more kinds of large view than the index lists apart.
+    #[test]
+    fn a_look_finds_what_a_walk_of_every_view_finds() {
+        const SLOTS: u64 = 1400;
+        let mut seed = 0x51_7cc1_b727_220au64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mib, page) = (TitleViews::SMALL, TitleViews::PAGE);
+        for round in 0..6 {
+            let mut v = TitleViews::new(SLOTS as usize, round % 2 == 0);
+            let many_large = round >= 3;
+            let (mut fallen_back, mut found) = (false, 0);
+            for look in 0..400u64 {
+                // Some looks follow so many writes that the index is made anew.
+                let writes = if look % 97 == 96 { 6000 } else { next() % 90 };
+                for _ in 0..writes {
+                    let slot = (next() % SLOTS) as usize;
+                    let at = 7 * mib + next() % (24 * mib);
+                    let view = match next() % 100 {
+                        0..12 => { v.remove(&slot); continue; }
+                        12..14 => (0, next() % 3, None),
+                        14..16 => (u64::MAX - next() % 5000, 1 + next() % 9000, Some(next() % 3)),
+                        16..18 => ((1 << 53) + at, 64, Some(next() % 3)),
+                        18..80 if many_large => (at, mib + next() % (6 * mib), Some(next() % 3)),
+                        18..40 => (7 * mib + next() % 4 * mib, 8 * mib, Some(next() % 3)),
+                        _ => (at, 1 + next() % (100 << 10), Some(next() % 3)),
+                    };
+                    v.insert(slot, view);
+                }
+                let mut changes: Vec<(usize, usize)> = Vec::new();
+                let mut from = 6 * mib;
+                for _ in 0..next() % 5 {
+                    from += (1 + next() % 300) * page;
+                    let end = from + (1 + next() % 20) * page;
+                    changes.push((from as usize, end as usize));
+                    from = end;
+                }
+                let signature = |addr: u64, len: u64| {
+                    let (lo, hi) = TitleViews::page_range(addr, len)?;
+                    Some((lo / page + hi / page + look) % 3)
+                };
+                let expected: Vec<usize> = v.iter().filter(|&(_, &(a, l, was))| {
+                    let touched = TitleViews::page_range(a, l)
+                        .is_none_or(|(lo, hi)| changes.iter().any(|&(s, e)| (s as u64) < hi && e as u64 > lo));
+                    touched && signature(a, l) != was
+                }).map(|(i, _)| i).collect();
+                let got = v.near_moved(&changes, signature);
+                // The ordered pass of the caller drops what is as it was: after 64 changed views in
+                // a row the look leaves the rest of the short ones to it.
+                let kept: Vec<usize> = got.iter().copied().filter(|i| v.get(i).is_some_and(|&(a, l, was)| signature(a, l) != was)).collect();
+                assert_eq!(kept, expected, "round {round}, look {look}");
+                assert!(got.is_sorted_by(|a, b| a < b));
+                assert!(got.iter().all(|i| v.get(i).is_some_and(|&(a, l, was)| TitleViews::is_small(a, l) || signature(a, l) != was)),
+                    "a large view that is as it was goes to the ordered pass");
+                fallen_back |= v.flat_large;
+                found += got.len();
+            }
+            assert!(found > 1000 && fallen_back == many_large, "round {round}: {found} found, fallen back {fallen_back}");
+        }
+    }
+
+    /// What a look costs as the phone's world frames ask for it: 800,000 short views, 35,000
+    /// that show one of `BENCH_RANGES` large ranges, 12,000 written between two looks in runs of
+    /// neighbours, and a change of a few pages under which no view's mapping changes. Timing only.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn looks_between_a_frames_submissions_timed() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const COUNT: usize = 1 << 20;
+        let mut v = TitleViews::new(COUNT, true);
+        let small = |r: u64| (0x7_0000_0000 + ((r % (12 << 30)) & !255), 256 + (r >> 40) % (64 << 10), Some(1));
+        for i in 0..800_000 { v.insert(i, small(next())); }
+        let ranges = std::env::var("BENCH_RANGES").ok().and_then(|r| r.parse().ok()).unwrap_or(2000);
+        let large: Vec<_> = (0..ranges).map(|_| (0x7_0000_0000 + (next() % (11 << 30) & !0xffff), (1 << 20) + (next() % (15 << 20) & !0xffff), Some(1))).collect();
+        for i in 0..35_000 { v.insert(800_000 + i, large[(next() % ranges) as usize]); }
+        let change = [(0x7_0800_0000usize, 0x7_0800_4000usize), (0x7_4800_0000, 0x7_4808_0000)];
+        v.near_moved(&change, |_, _| Some(1));
+        let mut looks = Vec::new();
+        for _ in 0..200 {
+            let mut written = 0;
+            for _ in 0..600 { v.insert(800_000 + (next() % 35_000) as usize, large[(next() % ranges) as usize]); }
+            while written < 12_000 {
+                let (slot, at) = ((next() % 799_900) as usize, next());
+                for k in 0..1 + next() % 24 {
+                    v.insert(slot + k as usize, small(at + k * 4096));
+                    written += 1;
+                }
+            }
+            let t = Instant::now();
+            // What the host does with what a look gives it.
+            let mut known = baremetal_core::fast_hash::HashMap::<(u64, u64), Option<u64>>::default();
+            let got = v.near_moved(&change, |a, l| *known.entry((a, l)).or_insert(Some(1)));
+            let moved = got.iter().filter(|i| v.get(i).is_some_and(|&(a, l, was)| *known.entry((a, l)).or_insert(Some(1)) != was)).count();
+            looks.push(t.elapsed().as_nanos() as f64 / 1e6);
+            assert_eq!(moved, 0);
+        }
+        looks.sort_by(f64::total_cmp);
+        println!("RESULT a look: median {:.3} ms, best {:.3} ms", looks[100], looks[0]);
+    }
 
     /// What the mirror path pays per `title_views` write (`TitleViews::insert` and `remove`)
     /// against a bare `Entries` (`title_views` before the address index), on a heap of 1 Mi
