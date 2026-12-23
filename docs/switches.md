@@ -1009,6 +1009,8 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `lamp_distance` | 1 | Factor on how far away a lamp still has shadows |
 | `reflections`, `indirect` | 1 | `0`: the passes of screen space reflections, of indirect light, are left out |
 | `rt_off` | 0 | `1`: no search for what goes into the ray tracing structures |
+| `lighting` | 1 | `0`: the title does no lighting at all: surfaces are black, sky and HUD stay. For measuring, and for a lighting of our own |
+| `sun_maps_off`, `rain_maps_off`, `mirror_off` | 0 | `1`: the sun's shadow maps, the rain maps, the mirror picture are not drawn |
 | `lod0` to `lod6` | 1 | Factors on the distances of the seven detail levels |
 | `people_lod`, `vehicle_lod` | 1 | The same for people and vehicles |
 | `lod_scale` | 1 | The settings' factor for all of them; the title takes at least 1 in story scenes |
@@ -1055,7 +1057,7 @@ value back.
   the title is refused every load, as at any full budget: to go lower, a new launch is gentler.
 - `meters` is a word of each loudness meter. They are looked for every 60 frames, as the title makes more of them
   at a load; one that does not look like a meter is not written. The log says how many there were at the change.
-- `rt_off` is a byte in one of the title's drawing phases. The phase is looked for in the title's list (30 to
+- `rt_off`, `lighting` and the `_off` names after it are bytes in the title's drawing phases. Each phase is looked for in the title's list (30 to
   60 phases, each address checked before it is read); a list that looks different gives one warning, and the
   other values are held.
 
