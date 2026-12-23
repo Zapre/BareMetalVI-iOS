@@ -116,9 +116,9 @@ fn looked_at(h: &NativeHost<Recording>, heap: u64) -> BTreeSet<usize> {
     walked.heaps.iter().flat_map(|m| entries(m).into_iter().map(|i| ((m.heap - heap) / 32) as usize + i)).collect()
 }
 
-/// Tables read in place and through the kernel name the same, and as each piece of work runs it names
-/// what its own records name by then, whatever is remembered of textures that went meanwhile. No
-/// entry of other work is read for it.
+/// Tables read in place and through the kernel name the same. As each piece of work runs, what is
+/// remembered gives what its records name by then: no more, but for textures that are gone, and
+/// no entry of other work is read for it.
 #[test]
 fn a_piece_names_what_its_own_records_name_by_then() {
     const N: usize = 2000;
@@ -168,25 +168,25 @@ fn a_piece_names_what_its_own_records_name_by_then() {
         assert_eq!(first, names(&records, all.iter().copied()));
         assert_eq!(first, through_the_kernel);
         assert_eq!(looked_at(&h, start), all);
-        let mut gone = false;
+        let mut gone = BTreeSet::new();
         for (list, slots) in pieces.iter().chain(&pieces) {
             for _ in 0..r.below(200) {
                 write(&mut r, &views, &mut records);
             }
             if r.one_in(4) {
-                let of_piece: Vec<_> = names(&records, slots.iter().copied()).into_iter().filter(|k| *k >> 63 == 0).collect();
-                if !of_piece.is_empty() {
-                    descriptor::forget(of_piece[r.below(of_piece.len())]);
-                    (gone, stale) = (true, stale + 1);
-                }
+                let key = texture(r.below(TEXTURES));
+                descriptor::forget(key);
+                gone.insert(key);
             }
             let now: BTreeSet<usize> = h.named_by_work([list].into_iter()).into_iter().collect();
             let want = names(&records, slots.iter().copied());
-            assert_eq!(now, want);
+            assert!(want.is_subset(&now), "every name is found");
+            assert!(now.iter().all(|k| want.contains(k) || gone.contains(k)), "and no other");
             assert_eq!(looked_at(&h, start), *slots, "only its own entries are read");
             later += want.difference(&first).count();
+            stale += now.difference(&want).count();
         }
-        if gone {
+        if !gone.is_empty() {
             views = records_of_views();
         }
     }

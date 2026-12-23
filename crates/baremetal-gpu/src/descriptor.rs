@@ -483,12 +483,6 @@ impl ViewRecords {
         reclaim::decoded(i, view);
         view.map(|(view, _)| view).ok_or(RecordError::Stale)
     }
-
-    /// Whether `record`, which named a view, still does.
-    pub(crate) fn current(&self, record: [u8; 12]) -> bool {
-        let [i, generation] = [4, 8].map(|at| u32::from_le_bytes(record[at..at + 4].try_into().expect("record word")));
-        self.0.get(i, generation).is_some()
-    }
 }
 
 /// Decode the exact record already read by a native table scan. Re-reading the title's slot
