@@ -72,7 +72,7 @@ const FILE_MOST: u64 = 64 << 10;
 ///
 /// # Safety
 /// `base` is a mapped image with its headers, readable for the size they give.
-unsafe fn known_build(base: usize) -> bool {
+pub(super) unsafe fn known_build(base: usize) -> bool {
     // SAFETY: the headers first; the rest only once they give the known size.
     unsafe {
         let number = |at: usize| ((base + at) as *const u32).read_unaligned();
