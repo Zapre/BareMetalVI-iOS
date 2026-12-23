@@ -234,16 +234,22 @@ def configure_link(env, a):
 
 
 def use_profile(env, profile, work):
-    """Compile the phone's crates with a profile: *.profdata has counts from a --pgo-record build, any other
-    file is a sample profile. Returns the rustc flag, which also makes cargo rebuild for a new profile."""
-    if profile.suffix == ".profdata":
+    """Compile the phone's crates with a profile: *.profdata has counts, any other file is a sample profile. Counts from
+    a --pgo-record build go to every crate; counts made on a PC (a file *.crates beside them names the crates they
+    know) only to those. Returns the rustc flag, which also makes cargo rebuild for a new profile."""
+    crates = profile.with_suffix(".crates")
+    if profile.suffix == ".profdata" and not crates.is_file():
         return f"-Cprofile-use={profile.as_posix()}"
     exe = work / ("with_profile.exe" if sys.platform == "win32" else "with_profile")
     work.mkdir(parents=True, exist_ok=True)
     run(["rustc", "-O", REPO / "tools/ios/host-profile/with_profile.rs", "-o", exe], cwd=REPO)
     env["RUSTC_WRAPPER"] = str(exe.resolve())
     env["HOST_PROFILE"] = profile.as_posix()
-    return "--cfg=host_profile_" + hashlib.sha256(profile.read_bytes()).hexdigest()[:12]
+    stamp = hashlib.sha256(profile.read_bytes())
+    if profile.suffix == ".profdata":
+        env["HOST_PROFILE_CRATES"] = ",".join(crates.read_text(encoding="utf-8").split())
+        stamp.update(env["HOST_PROFILE_CRATES"].encode())
+    return "--cfg=host_profile_" + stamp.hexdigest()[:12]
 
 
 def main():

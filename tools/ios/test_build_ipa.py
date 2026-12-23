@@ -1,4 +1,4 @@
-"""Exercise the IPA builder's link selection without Cargo, a real key or a phone."""
+"""Exercise the IPA builder's link and profile selection without Cargo, a real key or a phone."""
 
 import plistlib
 import tempfile
@@ -52,6 +52,40 @@ class LinkSettings(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "64 hex digits"):
             build_ipa.configure_link(self.env, self.args)
         self.assertEqual(self.env, {"BAREMETAL_IOS_BUILD": "test"})
+
+
+class HostProfile(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def use(self, name):
+        env = {}
+        (self.dir / name).write_bytes(b"counts")
+        with patch.object(build_ipa, "run") as run:
+            flag = build_ipa.use_profile(env, self.dir / name, self.dir / "work")
+        return env, flag, run.call_count
+
+    def test_counts_of_the_phone_go_to_every_crate(self):
+        path = (self.dir / "host.profdata").as_posix()
+        self.assertEqual(self.use("host.profdata"), ({}, f"-Cprofile-use={path}", 0))
+
+    def test_counts_made_on_a_pc_go_to_the_crates_they_know(self):
+        (self.dir / "host.crates").write_text("baremetal_gpu\nzlib_rs\n")
+        env, flag, compiled = self.use("host.profdata")
+        self.assertEqual(env["HOST_PROFILE_CRATES"], "baremetal_gpu,zlib_rs")
+        self.assertEqual(env["HOST_PROFILE"], (self.dir / "host.profdata").as_posix())
+        self.assertIn("RUSTC_WRAPPER", env)
+        self.assertEqual(compiled, 1)
+        self.assertRegex(flag, "^--cfg=host_profile_[0-9a-f]{12}$")
+        (self.dir / "host.crates").write_text("baremetal_gpu\n")
+        self.assertNotEqual(self.use("host.profdata")[1], flag)     # another list has to build again
+
+    def test_a_sample_profile_names_no_crates(self):
+        env, flag, _ = self.use("phone.prof")
+        self.assertNotIn("HOST_PROFILE_CRATES", env)
+        self.assertRegex(flag, "^--cfg=host_profile_[0-9a-f]{12}$")
 
 
 class InfoPlist(unittest.TestCase):

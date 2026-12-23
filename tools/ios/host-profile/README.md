@@ -8,7 +8,7 @@ the app's Rust code by what ran on the phone. The profile comes from recordings 
 |---|---|
 | `phone_profile.py` | recordings + the program they show + its library with line tables -> `phone.prof` |
 | `dwarf4.py` | the part of DWARF 4 this needs (functions, inlined calls, lines) |
-| `with_profile.rs` | rustc wrapper: `-Zprofile-sample-use` for the phone's crates only (the option is unstable, so it sets `RUSTC_BOOTSTRAP` for those runs, not for cargo or build scripts) |
+| `with_profile.rs` | rustc wrapper: `-Zprofile-sample-use` for the phone's crates only (the option is unstable, so it sets `RUSTC_BOOTSTRAP` for those runs, not for cargo or build scripts); `-Cprofile-use` for the crates of `host.crates` |
 
 Making a new profile, for the build that was on the phone while recording (commit C, build number B):
 
@@ -34,5 +34,33 @@ An instrumented build counts every branch, and fits better than samples. It need
 3. `llvm-profdata merge -o host.profdata host.profraw` (from the same Rust toolchain), then build the release from the
    same commit with `--host-profile host.profdata`.
 
-A profile counted on Windows fits the iPhone build only in part: crate numbers differ, and so does the shape of
-functions that clean up when a panic passes through them.
+A profile counted on Windows does not fit the iPhone build as it is: crate numbers differ, and so does the shape of
+functions that clean up when a panic passes through them. A record that does not fit is ignored without a message.
+
+## Counts made on a PC
+
+`--host-profile host.profdata` with a file `host.crates` beside it: counts that were made without a phone. No recording
+build, no extra installation. The scripts are not in the repository, because they need the phone's recordings and the
+folders of the PC they were written on. What they do:
+
+1. Build the unit test programs for Windows with `-Cprofile-generate` and run them, with the frame studies of
+   `mirror_tests.rs`. The counts say which way branches go.
+2. Take the bitcode of every crate as the frontend writes it (`-Cno-prepopulate-passes`), for Windows and for the
+   iPhone, and run LLVM's own pipeline on it up to the counting pass. The result names every function, its shape and
+   its counters exactly as the real build will see them.
+3. Pair the blocks of both shapes (control flow, block names, source lines) and carry the counts over.
+4. Set how often a function runs by the phone's samples (`phone.prof`, above): a test loop is no measure for that.
+   Code that only exists on the phone, such as the Metal encoder, gets its counts from the samples alone.
+5. A function that neither the tests nor the samples show gets a small count: neither hot nor cold.
+
+Three things the compiler does without a message, found while making this:
+
+- With over 12,500 hot counts it takes the program for one with a large working set and builds everything that is only
+  warm for size. The profile has to stay below (`llvm-profdata show --detailed-summary`, the line for 99%).
+- In a crate with a profile, a function without a record loses the rules for calls that look hot or cold. So a profile
+  must name every function of a crate, or the crate must not get it. `host.crates` lists the crates it is meant for;
+  `with_profile.rs` leaves the others alone.
+- A function whose counts are all zero is built as cold: small and slow.
+
+A profile fits the commit it was made for. In a later commit the functions that changed have no record, which costs them
+the rules above; make a new one for a release.
