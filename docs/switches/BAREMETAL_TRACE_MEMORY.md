@@ -26,6 +26,7 @@ On macOS it also writes:
 - `view table`: its entries and free ones, about how many bytes it holds (its list, index and free list), and the sweeps of `BAREMETAL_VIEWS_RECLAIM`: on or off, sweeps run, entries freed, sweeps given up, the last sweep (with its read of the view heaps and its holds of the table), the longest sweep, the longest hold of the table, and memory and constant views written outside every view heap (#53).
 - `texture budget`: the budget (0: none) and the bytes of the texture copies it counts.
 - `dense pages`: the pages (and MiB) the dense descriptor heaps have made.
+- `texture views of buffers`: the textures typed buffer views are shown through that are kept for the next time, over all buffers (`BAREMETAL_TEXBUF_KEPT`), and how many were made since launch. Each is an object of Metal's on the process heap.
 - `residency sets`: the live residency sets (each descriptor heap's and the pool's), the bytes of the largest and of all of them, as Metal counts them at each set's last commit (an allocation in several sets counts in each).
 - `footprint`: the process's footprint again, for its change per minute.
 - `shader activity`: title-shader library loads and compute, vertex render and mesh pipeline states obtained since the previous sample, prewarm included in the first. Archive hits count when they return a state. These are counts of activity, not live objects or bytes. `system_wired_mib` is wired memory across macOS at the sample, or `None` if unavailable.
@@ -33,7 +34,7 @@ On macOS it also writes:
 
 The `view table`, `texture budget`, `dense pages`, `residency sets` and `footprint` lines also give each value's change per minute since the previous sample (`?` on the first). Their growth rates over a long run say which pool to bound (#53).
 
-The `pools`, `blank textures`, `views`, `view table`, `texture budget` and `shader containers held` lines are in `crates/baremetal-gpu/src/native/textures/memory_trace.rs`; `shader activity`, `dense pages`, `residency sets`, `footprint` and `process` in `crates/baremetal-metal/src/memory_trace.rs`.
+The `pools`, `blank textures`, `views`, `view table`, `texture budget` and `shader containers held` lines are in `crates/baremetal-gpu/src/native/textures/memory_trace.rs`; `shader activity`, `dense pages`, `texture views of buffers`, `residency sets`, `footprint` and `process` in `crates/baremetal-metal/src/memory_trace.rs`.
 
 The Metal initialization log gives the residency mode for the run. For a warm comparison use the same save, console profile, cache seed, residency mode and route.
 

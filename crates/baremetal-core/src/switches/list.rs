@@ -41,6 +41,8 @@ super::switches! {
         "Pools: anon; file = temp files, outside the footprint; file:<MiB> large ones; file-below:<MiB> small ones; ,clean";
     QUEUE_YIELD: Bool = "on", Host, KillSwitch, UnlessZero,
         "The title's job queue gives its core away while it waits for another thread's push; 0 = it spins; needs a new lift";
+    SAVES_KEPT: Int = "0", Host, Experimental, Value,
+        "Copies of the game's saves, one per start that finds them changed: so many of the newest stay, and the last day's";
     SOUND_ROUND_MS: Int = "the title's", Host, Experimental, Value,
         "Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
@@ -441,7 +443,7 @@ super::switches! {
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 takes the title lock at each device descriptor creation and copy instead of deferring it";
     NAMES_LEND: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 walks a piece's tables again for texture names, not only what changed since the walk before (expires 2027-01-06)";
+        "0 asks for every texture a piece of work names again as it runs, without what is remembered (expires 2027-01-06)";
     NAMES_ONCE_A_FRAME: Enum = "1", Gpu, Experimental, Value,
         "1: scan texture names once a frame, reuse them after; verify: also full scan (#912, expires 2026-12-17)";
     NAMES_SKIP_PROTECTED: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -848,6 +850,8 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    TEXBUF_KEPT: Int = "32768", Metal, Experimental, Value,
+        "Textures of typed buffer views kept over all buffers; past it one goes for each made, the longest unasked first";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TEXTURE_COMPRESS: Enum = "off", Metal, Experimental, Value,

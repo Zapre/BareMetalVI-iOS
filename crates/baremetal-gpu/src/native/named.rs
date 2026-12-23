@@ -1,20 +1,12 @@
 //! The textures a submission's tables name, asked twice: before title textures are brought in step
 //! (those must not be given up meanwhile), and as the work is encoded (which work a texture was last
 //! named by). The title may write records in between with plain stores, so both read them. The
-//! second look goes over the entries the first one went over, each once, and asks the view table
-//! only for views the first did not ask for ([`NativeHost::named_since`]).
+//! second look goes over the tables of the piece of work that runs and of no other, each entry once,
+//! and asks the view table only for views no look has asked for yet ([`NativeHost::named_by_work`]).
 use super::*;
 use crate::descriptor::View;
 
 const TICKETS: usize = 4096;
-
-/// Views remembered by ticket, each at its [`place`]. One pushed out by another is only asked for
-/// again. 0 is no ticket.
-pub(in crate::native) type Tickets = [u64; TICKETS];
-
-pub(in crate::native) fn place(ticket: u64) -> usize {
-    (ticket ^ ticket >> 12) as usize % TICKETS
-}
 
 /// Entries of the heap at `heap`: a bit each, and the words of `bits` that are not 0.
 #[derive(Default)]
@@ -22,8 +14,6 @@ struct Marked {
     heap: u64,
     bits: Vec<u64>,
     words: Vec<u32>,
-    /// No entry from here on.
-    end: usize,
 }
 
 impl Marked {
@@ -31,7 +21,6 @@ impl Marked {
         if self.bits.len() * 64 < end {
             self.bits.resize(end.div_ceil(64), 0);
         }
-        self.end = self.end.max(end);
         while at < end {
             let n = (64 - at % 64).min(end - at);
             let word = &mut self.bits[at / 64];
@@ -47,27 +36,36 @@ impl Marked {
         for word in self.words.drain(..) {
             self.bits[word as usize] = 0;
         }
-        self.end = 0;
     }
 }
 
-/// The last walk over tables.
+/// The entries of one look, and what the views asked for since the last first look name. A view has a
+/// place by its ticket. One pushed out by another is only asked for again.
 pub(super) struct Walked {
     heaps: Vec<Marked>,
-    tickets: Box<Tickets>,
-    /// Walks so far, and whether the last one is all here (it read every record in place).
-    walks: u64,
-    whole: bool,
+    /// 0 is no ticket.
+    tickets: Box<[u64; TICKETS]>,
+    /// The texture each names, 0 for none.
+    names: Box<[usize; TICKETS]>,
+    /// The look that last came across each.
+    looks: Box<[u32; TICKETS]>,
+    look: u32,
 }
 
 impl Default for Walked {
     fn default() -> Self {
-        Self { heaps: Vec::new(), tickets: Box::new([0; TICKETS]), walks: 0, whole: false }
+        Self {
+            heaps: Vec::new(),
+            tickets: Box::new([0; TICKETS]),
+            names: Box::new([0; TICKETS]),
+            looks: Box::new([0; TICKETS]),
+            look: 0,
+        }
     }
 }
 
 impl Walked {
-    /// Heaps whose bits are kept for the next walk.
+    /// Heaps whose bits are kept for the next look.
     const HEAPS: usize = 8;
 
     fn begin(&mut self) {
@@ -75,8 +73,10 @@ impl Walked {
             self.heaps.clear();
         }
         self.heaps.iter_mut().for_each(Marked::clear);
-        self.tickets.fill(0);
-        self.walks += 1;
+        self.look = self.look.checked_add(1).unwrap_or_else(|| {
+            self.looks.fill(0);
+            1
+        });
     }
 
     fn mark(&mut self, heap: u64, at: usize, end: usize) {
@@ -101,62 +101,52 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// [`Self::resources_named_from_tables`] over resource heaps whose every record can be read in
-    /// place.
+    /// place. A first look: it asks for every view.
     pub(super) fn named_in_place(&self, tables: &[(u64, usize, usize, bool)]) -> CacheSet<usize> {
         let mut walked = self.walked.borrow_mut();
         walked.begin();
-        walked.whole = true;
+        walked.tickets.fill(0);
         for &(heap, at, end, _) in tables {
             walked.mark(heap, at, end);
         }
-        self.look(&mut walked, true)
+        let mut named = CacheSet::default();
+        self.look(&mut walked, |name| {
+            named.insert(name);
+        });
+        named
     }
 
-    /// A walk that read records another way: there is nothing to look at again.
-    pub(super) fn walked_otherwise(&self) {
+    /// What [`Self::resources_named`] gives for `lists`, some of it twice: for the epoch of work that
+    /// runs, right after a first look over the same work.
+    pub(in crate::native) fn named_by_work<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>> + Clone) -> Vec<usize>
+    where
+        B: 'a,
+    {
         let mut walked = self.walked.borrow_mut();
-        walked.walks += 1;
-        walked.whole = false;
+        walked.begin();
+        let mut whole = Self::reads_in_place();
+        Self::each_table(lists.clone(), |heap, span| {
+            whole = whole && self.records_readable(heap);
+            if whole {
+                walked.mark(heap.start, span.start, span.end);
+            }
+        });
+        if !whole {
+            drop(walked);
+            return self.resources_named(lists).into_iter().collect();
+        }
+        let mut named = Vec::with_capacity(1024);
+        self.look(&mut walked, |name| named.push(name));
+        named
     }
 
-    /// The last walk was over what another thread had left of a submission's tables: that one went over
-    /// `tables`, and asked for the views of `tickets`.
-    #[cfg(any(test, target_vendor = "apple"))]
-    pub(in crate::native) fn walked_ahead(&self, tables: &[(u64, usize, usize)], tickets: &Tickets) {
-        let mut walked = self.walked.borrow_mut();
-        tables.iter().for_each(|&(heap, at, end)| walked.mark(heap, at, end));
-        walked.tickets.iter_mut().zip(tickets).filter(|(seen, _)| **seen == 0).for_each(|(seen, &ticket)| *seen = ticket);
-    }
-
-    /// Which walk over tables was the last, if [`Self::named_since`] can look at its entries again.
-    pub(in crate::native) fn last_walk(&self) -> Option<u64> {
-        let walked = self.walked.borrow();
-        walked.whole.then_some(walked.walks)
-    }
-
-    /// What the entries of the last walk name now that it did not find. `None`: not all of them can
-    /// be read in place now.
-    pub(in crate::native) fn named_since(&self) -> Option<CacheSet<usize>> {
-        let mut walked = self.walked.borrow_mut();
-        let heaps = self.heaps.borrow();
-        let readable = |m: &Marked| {
-            let heap = heaps.iter().find(|h| h.start == m.heap && h.kind == HeapKind::Resource);
-            heap.is_some_and(|h| m.end <= h.count && self.records_readable(h))
-        };
-        let whole = walked.whole && walked.heaps.iter().all(|m| m.end == 0 || readable(m));
-        whole.then(|| self.look(&mut walked, false))
-    }
-
-    /// The resources the marked entries name, but for those of views remembered. The `first` look
-    /// remembers them. A later one does not: a pump looks again for each piece of work it runs, and
-    /// each has to give its textures its own epoch.
-    fn look(&self, walked: &mut Walked, first: bool) -> CacheSet<usize> {
+    /// Gives `found` the resource each view of the marked entries names, once a view as a rule.
+    fn look(&self, walked: &mut Walked, mut found: impl FnMut(usize)) {
         let guest_on = self.guest_descriptors_on();
         let step = Self::step(HeapKind::Resource);
         let resources = self.resources.borrow();
         let mut views = None;
-        let mut named = CacheSet::default();
-        let Walked { heaps, tickets, .. } = walked;
+        let Walked { heaps, tickets, names, looks, look } = walked;
         for m in heaps.iter() {
             for &word in &m.words {
                 let mut bits = m.bits[word as usize];
@@ -179,20 +169,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
                     let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
-                    // One ticket names the same resource for as long as it names any.
-                    let seen = &mut tickets[place(ticket)];
-                    if ticket != 0 && *seen == ticket {
+                    let place = (ticket ^ ticket >> 12) as usize % TICKETS;
+                    if ticket == 0 || tickets[place] != ticket {
+                        // A ticket goes stale with the resource it names, so what it names stays true.
+                        let views = views.get_or_insert_with(crate::descriptor::view_records);
+                        let name = views.get(record).ok().and_then(|v| Self::named_by(v, &resources));
+                        (tickets[place], names[place]) = (ticket, name.unwrap_or(0));
+                    } else if looks[place] == *look {
                         continue;
                     }
-                    if first {
-                        *seen = ticket;
+                    looks[place] = *look;
+                    if names[place] != 0 {
+                        found(names[place]);
                     }
-                    let views = views.get_or_insert_with(crate::descriptor::view_records);
-                    named.extend(views.get(record).ok().and_then(|v| Self::named_by(v, &resources)));
                 }
             }
         }
-        named
     }
 }
 

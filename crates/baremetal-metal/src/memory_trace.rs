@@ -45,6 +45,7 @@ pub fn report() {
     let rate = GROWTH.sample(&[dense, largest, sum, footprint]);
     let [dense_rate, largest_rate, sum_rate, footprint_rate] = &rate[..] else { return };
     tracing::info!("memory by kind: dense pages {pages} ({dense} MiB, {dense_rate} MiB/min)");
+    tracing::info!("memory by kind: {}", crate::buffer_views::report());
     let capped = left_to_passes();
     tracing::info!("memory by kind: residency sets: {sets} live, largest {largest} MiB ({largest_rate} MiB/min), all {sum} MiB ({sum_rate} MiB/min; an allocation in several sets counts in each){capped}");
     tracing::info!("memory by kind: footprint {footprint} MiB ({footprint_rate} MiB/min)");

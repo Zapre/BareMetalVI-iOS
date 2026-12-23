@@ -29,7 +29,7 @@
 //! those of a write that fails otherwise (a full disk), or at an exit with no time left to split
 //! it. A file Metal refuses (another GPU or OS) is deleted.
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
@@ -440,7 +440,7 @@ impl Archive {
                 // A round that left pipelines queued goes again at once, nearly (#217).
                 std::thread::sleep(if left > 0 { BACKLOG_PAUSE } else { SAVE_EVERY });
                 let Some(a) = weak.upgrade() else { return };
-                left = a.round(SAVE_EVERY, WRITE_EVERY);
+                left = autoreleasepool(|_| a.round(SAVE_EVERY, WRITE_EVERY));
                 let looked = a.looked_counts();
                 if trace_archive() && looked != logged {
                     eprintln!(
@@ -506,9 +506,10 @@ impl Archive {
     /// Queues the pipeline of `d` for the next write; `add` puts it in the archive.
     fn queue<D: objc2::Message + 'static>(&self, what: &'static str, d: Retained<D>, add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool) {
         let d = Sendable(d);
+        // A round adds many, and a split archive all of its own again: a pool for each.
         let add: Add = Box::new(move |a| {
             let d = &d;
-            add(a, &d.0)
+            autoreleasepool(|_| add(a, &d.0))
         });
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((what, add));
     }

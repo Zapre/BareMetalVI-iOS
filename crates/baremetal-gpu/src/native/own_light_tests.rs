@@ -1,6 +1,7 @@
 use super::*;
-use crate::native::list::{ComputePso, NativeList};
+use crate::native::list::{ComputePso, NativeList, Records};
 use crate::native::memory::{PoolInfo, PoolObserver};
+use crate::native::textures::bake::{FastMode, SCAN_FAST_HERE};
 use crate::native::vertex_tests::Capture;
 use baremetal_backend::resources::{HeapKind, TextureDesc, Topology};
 
@@ -229,6 +230,14 @@ number 0 0.5\nwords 1 2 0011223344556677 r2+4\nwords 3 1 8899aabbccddeeff r4+8\n
         f.dispatch(PUT);
         let named = f.host.resources_named(std::iter::once(&f.list));
         assert!(named.contains(&read.0) && named.contains(&written.0), "made before the submission");
+        for in_place in [false, true] {
+            SCAN_FAST_HERE.set(in_place.then_some(FastMode::On));
+            heap.records.set(if in_place { Records::Owned } else { Records::Title(None) });
+            let ran = f.host.named_by_work(std::iter::once(&f.list));
+            assert!(ran.contains(&read.0) && ran.contains(&written.0), "and given the epoch of the work that ran");
+        }
+        SCAN_FAST_HERE.set(None);
+        heap.records.set(Records::Title(None));
         let passes = f.submit();
         f.present();
         passes

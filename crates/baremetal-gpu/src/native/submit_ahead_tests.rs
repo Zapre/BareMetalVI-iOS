@@ -417,7 +417,7 @@ impl World {
     }
 }
 
-static GO_ON: AtomicBool = AtomicBool::new(false);
+static GO_ON: fn() -> bool = || false;
 
 /// What is found ahead is what the submit thread finds when it gets there, or it is refused: whatever
 /// is mapped, unmapped, released, made and moved in between. Without the question whether it still
@@ -425,7 +425,7 @@ static GO_ON: AtomicBool = AtomicBool::new(false);
 #[test]
 fn what_is_found_ahead_is_found_later_or_refused() {
     let mut would_have_missed = HashMap::<(bool, usize), u32>::default();
-    let (mut kept, mut refused, mut found, mut named, mut only_there) = (0, 0, 0, 0, 0);
+    let (mut kept, mut refused, mut found, mut named) = (0, 0, 0, 0);
     for guest in [false, true] {
         let mut w = World::new(0x51a1_7e57 + u64::from(guest), guest);
         let env = w.env();
@@ -460,7 +460,6 @@ fn what_is_found_ahead_is_found_later_or_refused() {
                 let l = &lists[f.list as usize];
                 assert!(l.commands.iter().any(|c| (c.dispatch, c.pipe, c.heap) == (f.dispatch, f.pipe, f.heap)));
             }
-            let walked = (names.tables.clone(), names.tickets.clone());
             let ahead = of(&w, &covered, Some(&draws), Some(names));
             for (part, still) in [(0, still[0]), (1, still[1])] {
                 let same = if part == 0 { ahead.0 == own.0 } else { ahead.1 == own.1 };
@@ -472,25 +471,10 @@ fn what_is_found_ahead_is_found_later_or_refused() {
             }
             found += own.0.iter().flatten().map(|(_, ix)| ix.len()).sum::<usize>();
             named += own.1.len();
-            // The look at the same entries as the work is encoded finds what was written since.
-            if still[1] {
-                for _ in 0..w.r.below(20) {
-                    let (heap, at) = (w.r.below(3), round % REGIONS * REGION + w.r.below(REGION));
-                    w.describe(heap, at);
-                }
-                let left = w.title.host.named_since().expect("read in place");
-                w.title.host.walked_ahead(&walked.0, &walked.1);
-                let since = w.title.host.named_since().expect("read in place");
-                let now = w.own(&lists).1;
-                assert!(since.is_subset(&now), "round {round}");
-                assert!(now.iter().all(|k| ahead.1.contains(k) || since.contains(k)), "round {round}");
-                only_there += usize::from(!now.iter().all(|k| ahead.1.contains(k) || left.contains(k)));
-            }
         }
     }
     assert!(found > 50_000 && named > 20_000, "{found} entries, {named} names");
     assert!(kept > refused && refused > 500, "{kept} kept, {refused} refused");
-    assert!(only_there > 500, "{only_there} looks needed the entries gone over ahead");
     // The question is what keeps them right: without it all of these are wrong.
     let missed = |names: bool, change: Change| {
         let kind = CHANGES.iter().position(|&c| c == change).unwrap();
@@ -619,8 +603,8 @@ fn a_heap_released_is_left_alone() {
     for (i, readable) in [(0, true), (1, false)] {
         assert_eq!(draws(&closed, &work[i], &mut memo, &GO_ON).is_some(), readable);
         assert_eq!(names(&closed, &work[i], &mut memo, &GO_ON).is_some(), readable);
-        assert!(draws(&env, &work[i], &mut memo, &AtomicBool::new(true)).is_none(), "told to stop");
-        assert!(names(&env, &work[i], &mut memo, &AtomicBool::new(true)).is_none(), "told to stop");
+        assert!(draws(&env, &work[i], &mut memo, &|| true).is_none(), "told to stop");
+        assert!(names(&env, &work[i], &mut memo, &|| true).is_none(), "told to stop");
     }
     let d = draws(&env, &work[0], &mut memo, &GO_ON).unwrap();
     let n = names(&env, &work[0], &mut memo, &GO_ON).unwrap();
@@ -750,4 +734,233 @@ fn the_helper_takes_what_comes_next_first() {
         line.synced(0, false);
         until("the next names", || !all[1].names.is_open());
     });
+}
+
+/// A scan told to stop gives up within 256 entries and at the next command, also in a table longer than
+/// that and in many small ones that touch. What it finds in those is what the submit thread finds.
+#[test]
+fn a_scan_told_to_stop_gives_up_soon() {
+    let mut w = World::new(0x5709, false);
+    (0..REGIONS).for_each(|region| drop(w.submission(region)));
+    let env = w.env();
+    let mut memo = Memo::default();
+    let long = Binding { table_entries: vec![(0, 1900)], ..Binding::default() };
+    let small = Binding { table_entries: vec![(0, 24)], ..Binding::default() };
+    let mut many = draw(small, (0..79).map(|i| FastRootEntry::Table(0, i * 24)).collect(), Vec::new());
+    many.commands = (0..79).map(|start| Piece { dispatch: false, pipe: 0, heap: 0, roots: Span { start, len: 1 } }).collect();
+    for (list, commands) in [(draw(long, vec![FastRootEntry::Table(0, 7)], Vec::new()), 1), (many, 79)] {
+        let (work, lists) = ([Some(w.work(&list))], [list]);
+        let asked = std::cell::Cell::new(0);
+        let at = |last: usize| {
+            asked.set(0);
+            move |asked: &std::cell::Cell<usize>| {
+                asked.set(asked.get() + 1);
+                asked.get() == last
+            }
+        };
+        let never = at(0);
+        let d = draws(&env, &work, &mut memo, &|| never(&asked)).unwrap();
+        let looks_draws = asked.get();
+        let never = at(0);
+        let n = names(&env, &work, &mut memo, &|| never(&asked)).unwrap();
+        let looks_names = asked.get();
+        assert!(looks_draws >= commands.max(1900 / LOOK) && looks_names >= 1900 / LOOK, "{looks_draws}, {looks_names}");
+        for last in 1..=looks_draws {
+            let stop = at(last);
+            assert!(draws(&env, &work, &mut memo, &|| stop(&asked)).is_none() && asked.get() == last, "draws, look {last}");
+        }
+        for last in 1..=looks_names {
+            let stop = at(last);
+            assert!(names(&env, &work, &mut memo, &|| stop(&asked)).is_none() && asked.get() == last, "names, look {last}");
+        }
+        assert_eq!(w.finds(&lists, &[true], Some(&d), Some(n)), w.own(&lists));
+    }
+}
+
+/// Hundreds of buffers may come and go between a scan and its use: the submit thread asks for each
+/// whether the scan went by it, with the title lock held.
+#[test]
+fn buffers_that_come_and_go_elsewhere_cost_the_question_little() {
+    let w = World::new(0xb0f5, false);
+    let buffers = w.title.host.copy_buffers();
+    let mut read = Read::begin(&w.env());
+    // More than one submission of the title's goes by, and no order to find one in.
+    read.asked = (0..40_000).map(|i| i * 7919 % 40_000 * 64).collect();
+    read.seal();
+    for i in 0..1000 {
+        buffers.set(0x9_0000_0000 + i * 64, Some((0x1000, 64)));
+    }
+    let ask = || {
+        let from = Instant::now();
+        assert!(read.still_true(&w.memory, &buffers));
+        from.elapsed()
+    };
+    let best = (0..20).map(|_| ask()).min().unwrap();
+    println!("asked after 1,000 buffers came: {best:?}");
+    assert!(best < Duration::from_millis(1), "{best:?}");
+    buffers.set(64 * 39_999, Some((0x1000, 64)));
+    assert!(!read.still_true(&w.memory, &buffers));
+}
+
+/// Two results differ either because one of the scans is wrong or because the title wrote in between,
+/// and it writes all the while.
+#[test]
+fn verify_blames_a_scan_only_for_what_both_find_in_the_same_bytes() {
+    // What the two scans find, look by look: the submit thread's from the first on.
+    let judged = |ahead: u32, own: &[u32], again: &[Option<u32>]| {
+        let (mut own, mut again) = (own.iter().copied().cycle(), again.iter().copied().cycle());
+        judge(&ahead, own.next().unwrap(), || own.next().unwrap(), || again.next().unwrap())
+    };
+    assert_eq!(judged(5, &[5], &[None]), Verdict::Same);
+    assert_eq!(judged(4, &[5], &[Some(5)]), Verdict::Written);
+    assert_eq!(judged(4, &[5], &[Some(4)]), Verdict::Differs);
+    assert_eq!(judged(4, &[5, 6, 6], &[Some(4)]), Verdict::Differs, "written once meanwhile");
+    assert_eq!(judged(4, &[5], &[Some(9), Some(5)]), Verdict::Written, "written, and written back");
+    assert_eq!(judged(4, &[5, 6], &[Some(4)]), Verdict::Restless, "never the same around the other");
+    assert_eq!(judged(4, &[5], &[None]), Verdict::Restless);
+}
+
+/// `verify` on a title that keeps the rule: nothing an executed list binds is written, but what lies
+/// right behind is, for the next lists, and both scans read that too.
+#[test]
+fn verify_takes_the_titles_next_writes_for_what_they_are() {
+    let w = World::new(0xc0de, false);
+    let page = w.pools[0].base as *mut u32;
+    w.memory.mapped(TITLE + 3 * PAGE, PAGE, &w.pools[0], 0);
+    // SAFETY: the pool's first page.
+    (0..PAGE / 4).for_each(|i| unsafe { page.add(i).write_volatile(0x3f80_0000) });
+    let entry = |at: u64| w.heaps[0].start + at * STEP;
+    // SAFETY: entries of the heap.
+    (0..64).for_each(|at| unsafe { (entry(at) as *mut [u32; 8]).write([0; 8]) });
+    let key = 0x3_2000_0000;
+    descriptor::record(entry(0), View::Shader(key, None));
+    // The shader reads the 256 bytes of constants bound, and a table of 8 entries.
+    let binding = Binding { views: vec![(0, RootView::Cbv)], table_entries: vec![(1, 8)], ..Binding::default() };
+    let lists = [draw(binding, vec![FastRootEntry::View((TITLE + 3 * PAGE) as u64), FastRootEntry::Table(0, 0)], Vec::new())];
+    let work = [Some(w.work(&lists[0]))];
+    let scan = || {
+        let mut memo = Memo::default();
+        (draws(&w.env(), &work, &mut memo, &GO_ON).unwrap(), names(&w.env(), &work, &mut memo, &GO_ON).unwrap())
+    };
+    let judged = |(d, n): (Draws, Names)| {
+        let host = &w.title.host;
+        assert!(d.still_true(&w.memory, &host.copy_buffers()) && n.still_true(&w.memory, &host.copy_buffers()));
+        let found = |(d, n): (Draws, Names)| w.finds(&lists, &[true], Some(&d), Some(n));
+        let (ahead, own) = (found((d, n)), w.own(&lists));
+        let draws = judge(&ahead.0, own.0, || w.own(&lists).0, || Some(found(scan()).0));
+        (draws, judge(&ahead.1, own.1, || w.own(&lists).1, || Some(found(scan()).1)))
+    };
+    assert_eq!(judged(scan()), (Verdict::Same, Verdict::Same));
+    let ahead = scan();
+    // The next list's constants go right behind, and its table.
+    // SAFETY: the pool's first page.
+    unsafe { page.add(64).write_volatile(7) };
+    descriptor::record(entry(8), View::Shader(key + 64, None));
+    assert_eq!(judged(ahead), (Verdict::Written, Verdict::Written));
+    // Also while another thread goes on writing there.
+    let over = AtomicBool::new(false);
+    let mut met = [0u32; 4];
+    std::thread::scope(|s| {
+        let (page, over) = (page as usize, &over);
+        s.spawn(move || {
+            for i in 0.. {
+                if over.load(Ordering::Relaxed) {
+                    return;
+                }
+                // SAFETY: as above.
+                unsafe { (page as *mut u32).add(64 + i % 900).write_volatile(i as u32 % 2000) };
+                (0..i % 7 * 300).for_each(|_| std::hint::spin_loop());
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        while met[1..].iter().sum::<u32>() < 100 && Instant::now() < end {
+            let ahead = scan();
+            (0..1000).for_each(|_| std::hint::spin_loop());
+            met[judged(ahead).0 as usize] += 1;
+        }
+        over.store(true, Ordering::Relaxed);
+    });
+    println!("while the title writes behind the constants: {met:?} (the same, written, restless, wrong)");
+    assert!(met[Verdict::Differs as usize] == 0 && met[1..].iter().sum::<u32>() == 100, "{met:?}");
+    // A scan that goes by other rules is found out: this one is of a list with nothing bound.
+    let none = [Some(w.work(&draw(Binding::default(), Vec::new(), Vec::new())))];
+    let wrong = || {
+        let mut memo = Memo::default();
+        (draws(&w.env(), &none, &mut memo, &GO_ON).unwrap(), names(&w.env(), &none, &mut memo, &GO_ON).unwrap())
+    };
+    let found = |(d, n): (Draws, Names)| w.finds(&lists, &[true], Some(&d), Some(n));
+    let (ahead, own) = (found(wrong()), w.own(&lists));
+    assert_eq!(judge(&ahead.0, own.0, || w.own(&lists).0, || Some(found(wrong()).0)), Verdict::Differs);
+    assert_eq!(judge(&ahead.1, own.1, || w.own(&lists).1, || Some(found(wrong()).1)), Verdict::Differs);
+    descriptor::forget(key);
+    descriptor::forget(key + 64);
+}
+
+/// The title may map other memory where it placed a heap: what was found in it before is refused.
+#[test]
+fn a_placed_heap_mapped_anew_is_read_again() {
+    let mut w = World::new(0x91ac, false);
+    let list = Recorded { heaps: vec![1], ..draw(Binding::default(), vec![FastRootEntry::Table(0, 3)], Vec::new()) };
+    w.submission(0);
+    let (env, work, mut memo) = (w.env(), [Some(w.work(&list))], Memo::default());
+    let d = draws(&env, &work, &mut memo, &GO_ON).unwrap();
+    let n = names(&env, &work, &mut memo, &GO_ON).unwrap();
+    let holds = || (d.still_true(&w.memory, &w.title.host.copy_buffers()), n.still_true(&w.memory, &w.title.host.copy_buffers()));
+    assert_eq!(holds(), (true, true));
+    w.memory.mapped(w.heaps[1].start as usize & !(PAGE - 1), PAGE, &w.pools[1], 0);
+    assert_eq!(holds(), (false, false));
+}
+
+/// As [`memory_of_a_resource_is_not_trusted_after_a_release`], for the single word an index is in: the
+/// buffer around it is too long to be looked through.
+#[test]
+fn a_word_of_a_resource_is_not_trusted_after_a_release() {
+    let w = World::new(0x0b58, false);
+    let own = vec![9u32; 16_384];
+    let (mut res, mut d) = ([0; 14], [0; 16]);
+    res[0] = 1;
+    (d[0], d[1], d[4], d[6], d[8]) = (39, 1, 0, 16_384, 1);
+    let place = own.as_ptr() as u64;
+    (d[10], d[11]) = (place as u32, (place >> 32) as u32);
+    // SAFETY: entries of the heap.
+    (0..64).for_each(|at| unsafe { ((w.heaps[0].start + at * STEP) as *mut [u32; 8]).write([0; 8]) });
+    descriptor::record(w.heaps[0].start, View::Placed(false, res, d));
+    let index = StageTextureIndex { table: 0, entry: 0, constants: 1, dword: 0, mask: !3, byte_offset: 0, base_view: None, stride: 0, wide: false };
+    let binding = Binding { texture_indices: vec![index], ..Binding::default() };
+    let list = draw(binding, vec![FastRootEntry::Table(0, 0), FastRootEntry::Constants(Span { start: 0, len: 1 })], vec![8]);
+    let d = draws(&w.env(), &[Some(w.work(&list))], &mut Memo::default(), &GO_ON).unwrap();
+    assert!(d.found[0].indices.contains(&9), "{:?}", d.found[0].indices);
+    let holds = || d.still_true(&w.memory, &w.title.host.copy_buffers());
+    assert!(holds());
+    crate::resource::object_changed();
+    assert!(!holds());
+}
+
+/// A scan waited for in vain says that the helper has no core: the submit thread waits for no other until
+/// it met none half done in 32 submissions.
+#[test]
+fn after_a_late_scan_none_is_waited_for() {
+    let mut w = World::new(0x1a7e, false);
+    let quickest = (0..5).map(|_| {
+        let line = Line::new(w.env());
+        // No helper: a scan is begun and never done, or not begun.
+        let mut begin = |state: State<Draws>| {
+            let lists = w.submission(0);
+            let a = Ahead::new(Stamp::next(), lists.iter().map(|l| Some(w.work(l))).collect());
+            *a.draws.state() = state;
+            line.push(a.clone());
+            let from = Instant::now();
+            assert!(line.begin(a.stamp).draws.is_none());
+            from.elapsed()
+        };
+        assert!(begin(State::Running) >= PATIENCE);
+        let none = (0..NO_CORE).map(|_| begin(State::Running)).sum::<Duration>();
+        for _ in 0..NO_CORE {
+            begin(State::Open);
+        }
+        assert!(begin(State::Running) >= PATIENCE, "one more try");
+        none
+    });
+    let quickest = quickest.min().unwrap();
+    assert!(quickest < PATIENCE * NO_CORE / 2, "{quickest:?}");
 }

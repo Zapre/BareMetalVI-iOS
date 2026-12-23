@@ -120,6 +120,12 @@ autoreleases in `submit_passes` lived until the thread exited: about 1.8 KB per 
 40,000-submission soak (M1 Max, no game). `SubmitPool` (`gfx.rs`) now drains them on every return;
 the soak stays flat. At most a small part of #8. Test: `a_submission_drains_what_metal_autoreleases`.
 
+The same holds for what else a title thread makes (textures, heaps, samplers, pipelines: `SubmitPool`
+again) and for each job of a thread of our own (`baremetal_core::autorelease::drained`, or
+`objc2::rc::autoreleasepool` in the Metal crate). The list of those threads, with what drains each, is
+in the tests of `crates/baremetal-core/src/autorelease.rs`, and a thread that is not on it fails them.
+A pool goes around a job, a round or a pipeline, never around a draw or a descriptor.
+
 Every encoder `submit_passes` makes is held in an `Encoding` guard (`gfx.rs`), which ends it when
 dropped. Metal aborts the process when it releases an encoder that was never ended. Before the
 guard, a panic while an encoder was open unwound to the pool's drain, and Metal's abort hid the

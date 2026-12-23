@@ -62,7 +62,7 @@ pub(crate) mod helpers;
 mod memory_trace;
 #[cfg(target_vendor = "apple")]
 mod pressure;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
 pub(super) mod names;
 pub(crate) mod shrink;
 mod pool_pages;
@@ -3248,7 +3248,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// lock), so one is given up up to a sweep late (about a second); upgrade to a mark on the
     /// copies whose entries or lists changed if memory is short.
     pub(super) fn give_up_covered(&mut self) {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         if self.budget.frame_names.in_flight {
             return;
         }
@@ -5141,16 +5141,11 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: FastMap<usize, u32>,
-    #[cfg(target_vendor = "apple")]
-    frame_names: names::FrameNames,
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) frame_names: names::FrameNames,
 }
 
 impl Budget {
-    /// Every resource kept for the submissions being made ([`Title::keep_named`]).
-    pub(super) fn named(&self) -> impl Iterator<Item = usize> + '_ {
-        self.named.keys().copied()
-    }
-
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
         env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
@@ -5436,18 +5431,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     where
         B: 'a,
     {
-        self.names_walked = None;
         if !self.names_wanted() {
             return FastSet::default();
         }
         let named = self.scan_names(lists);
-        self.names_found();
         self.realize_names(&named);
         self.pin_names(&named);
         named
     }
 
-    fn scan_names<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>>) -> FastSet<usize>
+    pub(super) fn scan_names<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>>) -> FastSet<usize>
     where
         B: 'a,
     {
@@ -5462,11 +5455,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         named
-    }
-
-    /// The last walk over tables was of all that is held and of the submission being made.
-    fn names_found(&mut self) {
-        self.names_walked = self.host.last_walk().map(|walk| (walk, self.stats.segments));
     }
 
     fn realize_names(&mut self, named: &FastSet<usize>) {
@@ -5497,7 +5485,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// or via the active per-frame cached set while `frame_names.in_flight` is set).
     #[inline]
     pub(super) fn is_named(&self, key: usize) -> bool {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         if self.budget.frame_names.in_flight && self.budget.frame_names.keys.contains(&key) {
             return true;
         }
@@ -5529,7 +5517,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.pending_epochs.is_empty() {
             self.retire_gpu_epochs();
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         if self.budget.frame_names.in_flight {
             return;
         }

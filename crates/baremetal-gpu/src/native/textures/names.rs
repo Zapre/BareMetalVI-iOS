@@ -1,13 +1,18 @@
 use baremetal_core::fast_hash::HashSet;
+#[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use baremetal_backend::resources::PresentBackend;
+#[cfg(target_vendor = "apple")]
 use baremetal_metal::metal::Metal;
 
 use super::super::host::DescriptorBackend;
+#[cfg(target_vendor = "apple")]
 use super::super::title::Wait;
-use super::{NativeList, Title};
+#[cfg(target_vendor = "apple")]
+use super::NativeList;
+use super::Title;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::native) enum Mode {
@@ -16,6 +21,7 @@ pub(in crate::native) enum Mode {
     Verify,
 }
 
+#[cfg(target_vendor = "apple")]
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -43,11 +49,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         mode: Mode,
         scan: impl FnOnce(&Self) -> HashSet<usize>,
     ) -> HashSet<usize> {
-        self.names_walked = None;
         let give_ups = self.host.texture_give_ups();
         if frame == 0 || frame != self.budget.frame_names.frame || self.names_due() {
             let keys = scan(self);
-            self.names_found();
             self.realize_names(&keys);
             self.pin_names(&keys);
             let cached = &mut self.budget.frame_names;
@@ -118,6 +122,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 }
 
+#[cfg(target_vendor = "apple")]
 impl Title<Metal> {
     pub(in crate::native) fn keep_submission_names(
         &mut self,
@@ -130,10 +135,8 @@ impl Title<Metal> {
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
             if mode == Mode::Off {
-                self.names_walked = None;
                 if self.names_wanted() {
                     let keys = super::super::list_local::scan_names_for_lists(self, lists);
-                    self.names_found();
                     self.realize_names(&keys);
                     self.pin_names(&keys);
                     keys

@@ -464,7 +464,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else {
-            return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
+            return Err(self.mirror_misses.borrow().get(&record).unwrap_or(Miss::Cold));
         };
         let current = if self.keeps_mirrors() {
             self.kept_current(heap, c, memory, epoch)
@@ -581,7 +581,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_vendor = "apple")]
             if self.trace_mirrors {
                 frame_time::count(Metric::CacheEvictions, cache.len() as u64);
-                self.mirror_misses.borrow_mut().extend(cache.keys().map(|r| (*r, Miss::Evicted)));
+                let mut misses = self.mirror_misses.borrow_mut();
+                for r in cache.keys() { misses.insert(*r, Miss::Evicted); }
             }
             cache.clear();
         }

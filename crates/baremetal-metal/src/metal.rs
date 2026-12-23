@@ -107,6 +107,8 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// The bound over the textures typed views are shown through ([`Buffer::views`]).
+    pub(crate) buffer_views: std::cell::RefCell<crate::buffer_views::AllViews>,
     /// What Metal answered for each pixel format's texture buffer alignment, a constant of the
     /// device that `write_typed_buffer` needs for every typed view (`texbuf_alignment`).
     pub(crate) texbuf_alignments: std::cell::RefCell<Vec<(MTLPixelFormat, usize)>>,
@@ -517,11 +519,8 @@ pub struct Buffer {
     pub(crate) gpu: std::cell::Cell<u64>,
     /// The residency set it is in (so that dropping it leaves the set).
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
-    /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
-    /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<baremetal_core::recent::Recent<
-        (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>, { crate::gfx::BUFFER_VIEWS },
-    >>,
+    /// The textures its typed views were shown through (`crate::buffer_views`).
+    pub(crate) views: crate::buffer_views::Views,
 }
 
 /// Bytes of the title's pool buffers the host has let go of since launch (each [`Buffer`]'s last
@@ -540,7 +539,7 @@ impl Drop for Buffer {
                 told(std::ptr::from_ref(self) as usize, bytes);
             }
         }
-        self.views.get_mut().clear();
+        self.views.clear();
         if let Some(set) = self.resident.get_mut().take() {
             let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
             set.removeAllocation(ProtocolObject::from_ref(&*self.buf));
@@ -747,6 +746,7 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
+            buffer_views: Default::default(),
             texbuf_alignments: Default::default(),
             unaligned_typed,
         })
@@ -776,7 +776,8 @@ impl Metal {
 
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
-        self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
+        // On whichever thread makes the first pipeline, a title's too: it has no autorelease pool.
+        self.archive.get_or_init(|| objc2::rc::autoreleasepool(|_| crate::archive::Archive::open(&self.dev))).as_ref()
     }
 
     /// Pass timing on, whatever `BAREMETAL_PASS_TIMING` says (`pass_timing.rs`); off if the GPU
@@ -1807,6 +1808,7 @@ impl ComputeBackend for Metal {
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
+        let _pool = crate::gfx::SubmitPool::push();
         let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
         Ok(Pipeline(self.compiler()?.compute(dxil, None, deadline)?, self.static_samplers(None)?, false))
     }
@@ -1816,6 +1818,7 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
+        let _pool = crate::gfx::SubmitPool::push();
         let deadline = crate::archive::compile_deadline(std::time::Duration::ZERO);
         Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout), deadline)?, self.static_samplers(Some(layout))?, layout.bounds_checked))
     }

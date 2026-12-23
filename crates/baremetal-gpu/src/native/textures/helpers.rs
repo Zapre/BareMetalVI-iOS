@@ -13,6 +13,7 @@
 
 #[cfg(target_vendor = "apple")]
 use super::{MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_one};
+use baremetal_core::autorelease::drained;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
@@ -108,7 +109,7 @@ fn help(pool: &'static Pool) {
         let panicked = if let Some(Task(work)) = task {
             // A panic must not end the helper: `run` would wait for it for good.
             // SAFETY: `run` keeps the work alive until `running` reaches 0 below.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)() })).is_err()
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drained(|| unsafe { (*work)() }))).is_err()
         } else {
             false
         };
@@ -247,6 +248,19 @@ mod tests {
                 threads(),
                 "each on its own thread"
             );
+        }
+    }
+
+    /// The helpers live as long as the run and have no autorelease pool but the one of each work.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn what_a_helper_autoreleases_goes_with_the_work() {
+        let object = std::sync::Arc::new(());
+        let work = || baremetal_core::autorelease::autorelease(object.clone());
+        for _ in 0..3 {
+            // The caller's share goes with the caller's pool.
+            drained(|| assert!(run(&work)));
+            assert_eq!(std::sync::Arc::strong_count(&object), 1, "a helper kept what its work left");
         }
     }
 
