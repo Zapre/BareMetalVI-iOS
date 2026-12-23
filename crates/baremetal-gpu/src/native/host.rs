@@ -283,6 +283,8 @@ mod gone_runs;
 mod mirror_cache;
 #[path = "mirror_keep.rs"]
 mod mirror_keep;
+#[path = "named.rs"]
+mod named;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "null_textures.rs"]
@@ -372,6 +374,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     note_written_fast: super::command_verify::PrepMode,
     note_written_epoch: Cell<u64>,
     note_written_scratch: RefCell<Vec<usize>>,
+    /// What the last walk over tables for names went over ([`Self::resources_named_from_tables`]).
+    walked: RefCell<named::Walked>,
     memory_table_fast: super::command_verify::PrepMode,
     memory_table_scratch: RefCell<Vec<u32>>,
     #[allow(clippy::type_complexity)]
@@ -1101,6 +1105,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             note_written_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_FAST),
             note_written_epoch: Cell::new(1),
             note_written_scratch: RefCell::default(),
+            walked: RefCell::default(),
             memory_table_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::MEMORY_TABLE_FAST),
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
@@ -3104,7 +3109,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resources_epoch.get()
     }
 
-    #[cfg(any(test, target_vendor = "apple"))]
     pub(crate) fn guest_descriptors_on(&self) -> bool {
         self.guest_mode != PrepMode::Off
     }
@@ -4684,15 +4688,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         mut tables: Vec<(u64, usize, usize, bool)>,
     ) -> CacheSet<usize> {
-        use crate::descriptor::View;
         #[cfg(any(test, target_vendor = "apple"))]
-        let (fast_mode_on, guest_on) = (
-            super::textures::bake::scan_fast_mode() == super::textures::bake::FastMode::On,
-            self.guest_descriptors_on(),
-        );
+        let in_place = super::textures::bake::scan_fast_mode() == super::textures::bake::FastMode::On;
         #[cfg(not(any(test, target_vendor = "apple")))]
-        let (fast_mode_on, guest_on) = (false, false);
-
+        let in_place = false;
+        if in_place && tables.iter().all(|t| t.3) {
+            return self.named_in_place(&tables);
+        }
+        self.walked_otherwise();
         tables.sort_unstable();
         tables.dedup();
         let mut named = CacheSet::default();
@@ -4700,56 +4703,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut views = None;
         let resources = self.resources.borrow();
         let step = Self::step(HeapKind::Resource) as usize;
-        let add_view = |v: &View, out: &mut CacheSet<usize>| match v {
-            View::Shader(r, _) | View::Unordered(r, ..) => {
-                if !matches!(resources.get(r), Some(Res::Buffer(..))) {
-                    out.insert(*r);
-                }
-            }
-            View::Placed(_, res, d) if res[0] > 1 => {
-                out.insert(super::textures::placed_key(
-                    u64::from(d[10]) | u64::from(d[11]) << 32,
-                    res,
-                ));
-            }
-            _ => {}
-        };
-        // Tables repeat the records of shared textures: one ticket names the same resource for as
-        // long as this scan holds the view table, so it is looked up once (as far as this
-        // remembers it). 0 is no ticket.
-        let mut looked_up = [0u64; 512];
-        let mut scan = |heap: u64, start: usize, end: usize, readable: bool| {
-            if fast_mode_on && readable {
-                for index in start..end {
-                    let handle = heap + (index * step) as u64;
-                    // SAFETY: `readable` came from `records_readable` over the whole heap (32B resource slot).
-                    let head = unsafe { (handle as *const [u8; 16]).read_volatile() };
-                    if &head[..4] != b"vVIE" {
-                        continue;
-                    }
-                    if guest_on {
-                        let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
-                        if check != 0 {
-                            // SAFETY: bytes `16..32` belong to the same 32-byte slot in the resource heap.
-                            let v = unsafe { ((handle + 16) as *const [u8; 16]).read_volatile() };
-                            if check == baremetal_backend::guest_descriptor::check_word(&v) {
-                                continue;
-                            }
-                        }
-                    }
-                    let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
-                    let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
-                    let seen = &mut looked_up[(ticket ^ ticket >> 9) as usize % 512];
-                    if ticket != 0 && std::mem::replace(seen, ticket) == ticket {
-                        continue;
-                    }
-                    let views = views.get_or_insert_with(crate::descriptor::view_records);
-                    if let Ok(v) = views.get(record) {
-                        add_view(v, &mut named);
-                    }
-                }
-                return true;
-            }
+        let mut scan = |heap: u64, start: usize, end: usize| {
             records.resize((end - start) * step, 0);
             if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
                 return false;
@@ -4757,28 +4711,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
                 let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
-                if let Ok(v) = views.get(record) {
-                    add_view(v, &mut named);
-                }
+                named.extend(views.get(record).ok().and_then(|v| Self::named_by(v, &resources)));
             }
             true
         };
         let mut first = 0;
-        while let Some(&(heap, start, mut end, mut readable)) = tables.get(first) {
+        while let Some(&(heap, start, mut end, _)) = tables.get(first) {
             let mut next = first + 1;
             // Overlapping tables across shaders may have different lengths but name the same
             // entries. Read their union once, falling back to each table if a page is unmapped.
-            while let Some(&(next_heap, next_start, next_end, next_readable)) = tables.get(next) {
+            while let Some(&(next_heap, next_start, next_end, _)) = tables.get(next) {
                 if next_heap != heap || next_start > end {
                     break;
                 }
                 end = end.max(next_end);
-                readable &= next_readable;
                 next += 1;
             }
-            if !scan(heap, start, end, readable) && next - first > 1 {
-                for &(heap, start, end, readable) in &tables[first..next] {
-                    scan(heap, start, end, readable);
+            if !scan(heap, start, end) && next - first > 1 {
+                for &(heap, start, end, _) in &tables[first..next] {
+                    scan(heap, start, end);
                 }
             }
             first = next;
@@ -8575,6 +8526,13 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
     let Ok(slot) = u8::try_from(slot) else {
         return count;
     };
+    // The binding keeps the longest range of its first slots, at least 16.
+    if let Some(&n) = binding.and_then(|b| b.bake_meta().table_max_entries.get(usize::from(slot)))
+        && floor >= 16
+        && n < u16::MAX
+    {
+        return count.max(usize::from(n));
+    }
     let mut scan = |b: &Binding| {
         for &(s, n) in &b.table_entries {
             if s == slot {
