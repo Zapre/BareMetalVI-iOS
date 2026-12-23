@@ -46,12 +46,15 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// The submissions whose time is kept are at least this far apart.
 const GRAIN: Duration = Duration::from_millis(100);
 
-/// How long wired memory was past its ceiling, of the last [`WITHIN`], before the last resort acts,
-/// and how far past it is when it does so at once. The longest peak in the logs that went by itself
-/// took about 10 s (two values in a row, 5.3 s apart, so between 5 and 16 s).
+/// How long wired memory was past its ceiling, of the last [`WITHIN`], before the last resort acts.
+/// The longest peak in the logs that went by itself took 10 s, 13 at most.
 pub(super) const HOLD: Duration = Duration::from_secs(15);
 const WITHIN: Duration = Duration::from_secs(20);
-pub(super) const FAR_PAST: u64 = 512 << 20;
+/// How far past its ceiling it is when the last resort acts at once. One look is enough for that, so
+/// the peaks must not get there: the highest of some 2,000 looks in 20 runs was 545 MiB past it, and
+/// stood alone between two low ones. A GPU without memory was seen from 760 MiB past it on, and
+/// mostly from 1,800.
+pub(super) const FAR_PAST: u64 = 1 << 30;
 /// Looks further apart than this say nothing of the time between them.
 const APART: Duration = Duration::from_secs(5);
 /// How long after a warning of the system the last resort acts at once and nothing it cut comes

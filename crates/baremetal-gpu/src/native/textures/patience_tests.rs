@@ -152,6 +152,38 @@ fn the_last_resort_does_not_act_at_the_peaks_of_three_logged_runs() {
     }
 }
 
+/// Around the peak of `ownlight-max`: every reading its log has, with the seconds since the first, not
+/// only the line every five seconds. The highest of all runs stands alone between two low ones.
+const READINGS: [(f64, u16); 19] = [
+    (0.0, 5871), (6.0, 7155), (7.0, 7256), (8.0, 7263), (9.0, 7274), (10.0, 7203), (11.0, 7151), (13.0, 7378), (13.5, 7312), (14.0, 7384),
+    (14.5, 7432), (15.0, 7450), (15.5, 7375), (16.0, 7149), (16.5, 7119), (20.0, 3776), (21.0, 7713), (24.0, 2881), (27.0, 5802),
+];
+
+/// The last resort cut 2,629 textures there. That was nine seconds, and one look far past the ceiling
+/// five seconds later.
+#[test]
+fn a_high_look_by_itself_does_not_set_off_the_last_resort() {
+    for pace in PACES {
+        let (mut p, mut serial, mut at, mut before, mut now, mut highest) = (patient(), 0, 0.0, 0, 0, 0);
+        while at < 30.0 {
+            serial += 1;
+            p.clock = Some(secs(at));
+            p.submission(serial);
+            // Each stands until the next.
+            let read = wired(u64::from(READINGS.iter().rev().find(|r| r.0 <= at).unwrap().1) * MIB);
+            p.look(read);
+            if read.excess() > 0 {
+                highest = highest.max(read.excess());
+                before += usize::from(Patience::default().acts(read.excess()));
+                now += usize::from(p.acts(read.excess()));
+            }
+            at += 1.0 / (pace * PER_PICTURE);
+        }
+        assert!(before > 0 && highest == 545 * MIB, "without the wait it may act");
+        assert_eq!(now, 0, "{pace} pictures a second");
+    }
+}
+
 /// `cuts-1` stays between 5,218 and 5,623 MiB for six minutes, but for six looks of its own between 1,548
 /// and 4,843, each no longer than the five seconds to the next one. Under a ceiling of 5,200 MiB the
 /// last resort acts once, and at none of the six what it cut comes back.
@@ -211,8 +243,8 @@ fn the_last_resort_acts_after_15_of_20_seconds_at_once_far_past_and_after_a_warn
         };
         let near = |at: Option<f64>, want: f64| at.is_some_and(|at| at >= want - 1e-6 && at <= want + 3.0 * step);
         assert!(near(first(&|_| 34 * MIB, None), 15.0), "past it all the time, {pace} pictures a second");
-        assert!(near(first(&|_| 512 * MIB, None), 15.0), "not more than 512 MiB past it");
-        assert!(near(first(&|at| if at < 3.0 { 34 * MIB } else { 513 * MIB }, None), 3.0), "far past it: at once");
+        assert!(near(first(&|_| 1024 * MIB, None), 15.0), "not more than 1,024 MiB past it");
+        assert!(near(first(&|at| if at < 3.0 { 34 * MIB } else { 1025 * MIB }, None), 3.0), "far past it: at once");
         assert!(near(first(&|at| if (9.0..9.5).contains(&at) { 0 } else { 34 * MIB }, None), 15.5), "a low look: half a second more");
         // One look in ten, or five seconds of twenty: about as often as in the worst run, and worse than any.
         let every = first(&|at| if at % 5.0 >= 4.5 { 0 } else { 34 * MIB }, None).unwrap();
@@ -443,7 +475,7 @@ fn the_last_resort_waits_and_what_it_cut_comes_back() {
     }
 }
 
-/// More than 512 MiB past the ceiling, or after a warning of the system, it acts at once, as every
+/// More than 1,024 MiB past the ceiling, or after a warning of the system, it acts at once, as every
 /// time without the switch.
 #[test]
 fn the_last_resort_does_not_wait_far_past_the_ceiling_or_after_a_warning() {
@@ -463,8 +495,8 @@ fn the_last_resort_does_not_wait_far_past_the_ceiling_or_after_a_warning() {
     let check = 64.0 / (2.5 * PER_PICTURE) + 0.1;
     assert!(cut_after(7202, false, false) <= check, "without the switch: at one look");
     assert!(cut_after(7202, false, true) >= 15.0);
-    assert!(cut_after(7168 + 512, false, true) >= 15.0);
-    assert!(cut_after(7168 + 513, false, true) <= check);
+    assert!(cut_after(7168 + 1024, false, true) >= 15.0);
+    assert!(cut_after(7168 + 1025, false, true) <= check);
     assert!(cut_after(7202, true, true) <= check);
 }
 
@@ -473,7 +505,7 @@ fn the_last_resort_does_not_wait_far_past_the_ceiling_or_after_a_warning() {
 #[test]
 fn in_an_emergency_a_second_without_a_name_is_enough() {
     for pace in PACES {
-        for (now, warned, urgent) in [(7168 + 513, false, true), (7202, true, true), (7202, false, false)] {
+        for (now, warned, urgent) in [(7168 + 1025, false, true), (7202, true, true), (7202, false, false)] {
             let (mut t, _memory) = shown(1, 256);
             t.set_texture_budget(1);
             wire(&mut t, 7202);
@@ -521,7 +553,7 @@ fn cut_textures_come_back_first_and_a_few_at_a_time() {
     const N: usize = 150;
     let (mut t, _memory) = shown(N, 64);
     t.set_texture_budget(1);
-    wire(&mut t, 7168 + 600);
+    wire(&mut t, 7168 + 1100);
     let at = run(&mut t, 0.0, 20.0, 2.5, |t| t.shrunk.len() == N);
     assert_eq!((t.shrunk.len(), t.cut_now()), (N, N), "all cut");
     // One the budget had shrunk before that, with room for it now.
@@ -560,7 +592,7 @@ fn cut_textures_come_back_first_and_a_few_at_a_time() {
     let (mut t, _memory) = shown(60, 256);
     let each = t.textures[&1].host_bytes;
     t.set_texture_budget(1);
-    wire(&mut t, 7168 + 600);
+    wire(&mut t, 7168 + 1100);
     let at = run(&mut t, 0.0, 20.0, 2.5, |t| t.shrunk.len() == 60);
     wire(&mut t, 6000);
     run(&mut t, at, 20.0, 2.5, |t| t.shrunk.len() < 60);
