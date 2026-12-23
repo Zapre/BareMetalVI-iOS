@@ -64,7 +64,8 @@ Four things the compiler does without a message, found while making this:
 - A loop that seems short gets no vectors. On the phone a loop with vectors did several rounds at once, so the samples
   show too few of them: one filter of the audio decoder lost all of its vector code. Raising the rounds in the counts did
   not bring it back. So a function that calculates with vectors in a build without a profile, and that the tests never
-  ran, gets no record on purpose. It is then built exactly as without a profile.
+  ran, gets no record on purpose. It is then built exactly as without a profile. Code inlined into it still brings its own
+  short loops along; a crate that consists mostly of such functions (`opus_pure`) is therefore left out of `host.crates`.
 
 A profile fits the commit it was made for. In a later commit the functions that changed have no record, which costs them
 the rules above; make a new one for a release.
