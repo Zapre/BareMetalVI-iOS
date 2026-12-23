@@ -123,7 +123,7 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "native shader cache");
             let _ = NATIVE.set(cache);
-            let _ = FIRST_BINDS.set(parent.join(FIRST_BINDS_FILE));
+            let _ = FIRST_BINDS.set(boot_lists(&parent).join(FIRST_BINDS_FILE));
             let map_root = map_root();
             if let Some(root) = &map_root {
                 let map = root.join(build_folder());
@@ -207,6 +207,38 @@ pub fn map_hits() -> u64 {
 /// folders: it names containers, not translations, so it outlives a changed translator.
 static FIRST_BINDS: OnceLock<PathBuf> = OnceLock::new();
 const FIRST_BINDS_FILE: &str = "first-binds.txt";
+
+/// What the next launch prepares before the title from, beside the list of first binds: the containers it names
+/// (`prewarm::kept_dir`), the pairs that were linked (`prewarm::pairs_dir`) and the links (`linked_cache`).
+const BOOT_LISTS: [&str; 4] = [FIRST_BINDS_FILE, "containers", "linked-pairs", "linked"];
+
+/// The folder of [`BOOT_LISTS`] for the cache folder `parent`: on iOS one in `Documents`, since the system may empty
+/// `Library/Caches` when storage runs low, and the launch after that prepares nothing (`BAREMETAL_BOOT_LISTS`).
+fn boot_lists(parent: &std::path::Path) -> PathBuf {
+    let Some(documents) = baremetal_core::sandbox::documents() else { return parent.to_path_buf() };
+    let kept = documents.join("library-cache").join("boot");
+    let in_cache = baremetal_core::switches::BOOT_LISTS.var().is_ok_and(|v| v.trim() == "cache");
+    let (from, to) = if in_cache { (kept.as_path(), parent) } else { (parent, kept.as_path()) };
+    let place = move_lists(from, to);
+    tracing::info!(dir = %place.display(), "lists of what is prepared before the title (BAREMETAL_BOOT_LISTS)");
+    place
+}
+
+/// Moves each of [`BOOT_LISTS`] that is in `from` and not in `to`. Returns `to`, or `from` when nothing can be kept
+/// there. What cannot be moved stays, and is noted anew.
+fn move_lists(from: &std::path::Path, to: &std::path::Path) -> PathBuf {
+    if let Err(e) = std::fs::create_dir_all(to) {
+        tracing::warn!("{}: {e}: the lists of what is prepared before the title stay in {}", to.display(), from.display());
+        return from.to_path_buf();
+    }
+    for name in BOOT_LISTS {
+        let (old, new) = (from.join(name), to.join(name));
+        if old.exists() && !new.exists() && let Err(e) = std::fs::rename(&old, &new) {
+            tracing::warn!("{} was not moved to {}: {e}", old.display(), new.display());
+        }
+    }
+    to.to_path_buf()
+}
 
 /// Where the native host keeps its list of first binds, if the cache is on.
 pub fn first_binds_file() -> Option<&'static std::path::Path> {
@@ -595,6 +627,32 @@ mod tests {
     use super::*;
     use baremetal_shader::emit::{StaticSampler, UserData};
     use baremetal_shader::{HwStage, RootType};
+
+    /// The lists move to where the system does not delete them, and back when the switch says so; none that is there
+    /// already is replaced.
+    #[test]
+    fn the_boot_lists_move_and_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, kept) = (dir.path().join("cache"), dir.path().join("Documents/library-cache/boot"));
+        std::fs::create_dir_all(cache.join("containers")).unwrap();
+        std::fs::create_dir_all(cache.join("metal")).unwrap();
+        std::fs::write(cache.join("containers/a"), "a").unwrap();
+        std::fs::write(cache.join(FIRST_BINDS_FILE), "old").unwrap();
+        assert_eq!(move_lists(&cache, &kept), kept);
+        assert_eq!(std::fs::read(kept.join("containers/a")).unwrap(), b"a");
+        assert!(!cache.join("containers").exists() && cache.join("metal").exists());
+        // A list made at the old place since then does not replace the kept one.
+        std::fs::write(cache.join(FIRST_BINDS_FILE), "new").unwrap();
+        move_lists(&cache, &kept);
+        assert_eq!(std::fs::read(kept.join(FIRST_BINDS_FILE)).unwrap(), b"old");
+        // And back.
+        std::fs::remove_file(cache.join(FIRST_BINDS_FILE)).unwrap();
+        assert_eq!(move_lists(&kept, &cache), cache);
+        assert_eq!(std::fs::read(cache.join(FIRST_BINDS_FILE)).unwrap(), b"old");
+        assert!(cache.join("containers/a").exists() && !kept.join("containers").exists());
+        // No folder can be made there: they stay where they are.
+        assert_eq!(move_lists(&cache, &cache.join(FIRST_BINDS_FILE).join("x")), cache);
+    }
 
     /// The PC names a map entry ([`map_entry`]) as the cache names the same entry itself, and the
     /// cache takes a sound one from the map as it is; a damaged one is not taken.

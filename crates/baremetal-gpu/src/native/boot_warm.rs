@@ -16,6 +16,9 @@
 //! compute warm-up in the title finds those in the archive). The shaders no earlier run bound are
 //! left to the prewarm pool in the title, as before.
 //!
+//! Last, the mesh and pixel programs earlier runs linked are linked again where the cache has no link
+//! (`BAREMETAL_BOOT_LINKS`, for at most [`LINK_MOST`]): inside the title a draw waits for each.
+//!
 //! Memory: a translation takes up to 128 MiB of heap at its peak ([`NEED`]). Translations run
 //! under a budget of bytes ([`Gate`]) that each takes that much of before it starts, so no more run
 //! at once than the budget holds; the budget is part of what the phone has free when the stage
@@ -36,6 +39,9 @@ use baremetal_shader::{HwStage, emit::HostShader};
 /// The longest the compute pipelines may hold the title back; the rest are made in the title.
 #[cfg(target_vendor = "apple")]
 const COMPUTE_MOST: Duration = Duration::from_secs(120);
+/// The same for the links.
+#[cfg(target_vendor = "apple")]
+const LINK_MOST: Duration = Duration::from_secs(60);
 /// Compute pipelines per round under the title lock.
 #[cfg(target_vendor = "apple")]
 const BATCH: usize = 64;
@@ -50,7 +56,7 @@ const BUDGET_LEAST: u64 = 256 << 20;
 const BUDGET_MOST: u64 = 1536 << 20;
 
 /// What the stage is doing, for [`progress`]: 0 nothing, 1 translating, 2 making compute pipelines,
-/// 3 making the listed pipelines once (`compile_once`).
+/// 3 making the listed pipelines once (`compile_once`), 4 linking.
 static PHASE: AtomicU8 = AtomicU8::new(0);
 pub(super) static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
@@ -124,12 +130,13 @@ pub fn progress() -> Option<String> {
 /// started.
 fn line(phase: u8, done: usize, total: usize, refused: usize, elapsed: Duration) -> Option<String> {
     let what = match phase {
-        1 => "shaders before the title",
-        2 => "compute pipelines before the title",
-        3 => "pipelines made once (compile once)",
+        1 => "shaders",
+        2 => "compute programs",
+        3 => "all programs, once",
+        4 => "linked shaders",
         _ => return None,
     };
-    let mut text = format!("{what}: {done} of {total}");
+    let mut text = format!("Preparing graphics: {what} {done} of {total}");
     if refused > 0 {
         text.push_str(&format!(" ({refused} refused)"));
     }
@@ -143,6 +150,63 @@ fn line(phase: u8, done: usize, total: usize, refused: usize, elapsed: Duration)
         }
     }
     Some(text)
+}
+
+/// Runs `job` for each of `count` on `workers` threads until `ended` says to stop. Returns how many ran.
+#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+fn run_all(count: usize, workers: usize, ended: impl Fn() -> bool + Sync, job: impl Fn(usize) + Sync) -> usize {
+    let (next, ran) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..workers.clamp(1, count.max(1)) {
+            s.spawn(|| {
+                while !ended() {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    job(i);
+                    ran.fetch_add(1, Relaxed);
+                }
+            });
+        }
+    });
+    ran.into_inner()
+}
+
+/// Links the pairs earlier runs linked, as `baremetal`'s warm-up does on a Mac.
+#[cfg(target_vendor = "apple")]
+fn make_links(workers: usize, gate: &Gate) {
+    let pairs = super::shaders::linked_pairs();
+    if pairs.is_empty() || !baremetal_core::switches::BOOT_LINKS.on() {
+        return;
+    }
+    let started = Instant::now();
+    begin(4, pairs.len());
+    // Cached already, linked now, refused, a container gone or damaged.
+    let counts = [const { AtomicUsize::new(0) }; 4];
+    let ran = run_all(pairs.len(), workers, || started.elapsed() >= LINK_MOST, |i| {
+        let (mesh, pixel) = &pairs[i];
+        let read = (super::shaders::read_kept(mesh), pixel.as_deref().map(super::shaders::read_kept));
+        let k = match read {
+            (Some(_), Some(None)) | (None, _) => 3,
+            (Some(mesh), pixel) => {
+                let short = baremetal_platform::mem::available().is_some_and(|b| (b as u64) < SHORT);
+                let _room = gate.take(NEED, short);
+                match super::shaders::link(&mesh, pixel.flatten().as_deref()) {
+                    (true, _) => 0,
+                    (false, true) => 1,
+                    (false, false) => 2,
+                }
+            }
+        };
+        counts[k].fetch_add(1, Relaxed);
+        DONE.fetch_add(1, Relaxed);
+        baremetal_core::progress::tick();
+    });
+    let _ = baremetal_platform::mem::heap_relief();
+    let [cached, linked, refused, damaged] = counts.map(|c| c.into_inner());
+    tracing::info!(pairs = pairs.len(), cached, linked, refused, damaged, left_to_the_title = pairs.len() - ran,
+        ms = started.elapsed().as_millis() as u64, "mesh and pixel programs linked before the title (BAREMETAL_BOOT_LINKS)");
 }
 
 #[cfg(target_vendor = "apple")]
@@ -240,6 +304,7 @@ pub fn before_title() {
     if !compute.is_empty() {
         make_compute(compute);
     }
+    make_links(workers, &gate);
     end();
     tracing::info!(secs = started.elapsed().as_secs(), "shader stage before the title done; starting the title");
 }
@@ -325,18 +390,34 @@ mod tests {
     #[test]
     fn the_progress_line_says_how_far_and_how_long() {
         assert_eq!(line(0, 5, 10, 0, Duration::from_secs(1)), None);
-        assert_eq!(line(1, 0, 1862, 0, Duration::ZERO).as_deref(), Some("shaders before the title: 0 of 1862"));
+        assert_eq!(line(1, 0, 1862, 0, Duration::ZERO).as_deref(), Some("Preparing graphics: shaders 0 of 1862"));
         // Too little done for an estimate.
-        assert_eq!(line(1, 15, 100, 0, Duration::from_secs(15)).as_deref(), Some("shaders before the title: 15 of 100"));
+        assert_eq!(line(1, 15, 100, 0, Duration::from_secs(15)).as_deref(), Some("Preparing graphics: shaders 15 of 100"));
         assert_eq!(
             line(1, 20, 100, 2, Duration::from_secs(10)).as_deref(),
-            Some("shaders before the title: 20 of 100 (2 refused), about 40 s left")
+            Some("Preparing graphics: shaders 20 of 100 (2 refused), about 40 s left")
         );
         assert_eq!(
             line(2, 100, 400, 0, Duration::from_secs(60)).as_deref(),
-            Some("compute pipelines before the title: 100 of 400, about 3 min left")
+            Some("Preparing graphics: compute programs 100 of 400, about 3 min left")
         );
-        assert_eq!(line(1, 100, 100, 0, Duration::from_secs(60)).as_deref(), Some("shaders before the title: 100 of 100"));
+        assert_eq!(line(1, 100, 100, 0, Duration::from_secs(60)).as_deref(), Some("Preparing graphics: shaders 100 of 100"));
+        assert_eq!(line(4, 3, 40, 0, Duration::ZERO).as_deref(), Some("Preparing graphics: linked shaders 3 of 40"));
+    }
+
+    /// Every one once, or as many as the time allows: the title does not wait longer for the rest.
+    #[test]
+    fn the_links_end_when_their_time_is_over() {
+        let ran = [const { AtomicUsize::new(0) }; 100];
+        let one = |i: usize| {
+            ran[i].fetch_add(1, Relaxed);
+        };
+        assert_eq!(run_all(100, 4, || false, one), 100);
+        assert!(ran.iter().all(|n| n.load(Relaxed) == 1));
+        let ended = || ran.iter().map(|n| n.load(Relaxed)).sum::<usize>() >= 110;
+        let more = run_all(100, 4, ended, one);
+        assert!((10..=14).contains(&more), "{more}");
+        assert_eq!(run_all(0, 4, || false, one), 0);
     }
 
     #[test]
