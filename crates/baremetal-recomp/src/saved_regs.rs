@@ -32,7 +32,8 @@ fn saved_bit(r: Register) -> Option<u32> {
         );
         return saved.then(|| full as u32 - Register::RAX as u32);
     }
-    if r.is_xmm() || r.is_ymm() {
+    // A VEX-encoded write of an xmm register clears the rest of it, and the decoder lists it as a write of the zmm.
+    if r.is_vector_register() {
         let n = r.number() as u32;
         return (6..16).contains(&n).then_some(16 + n);
     }
@@ -83,6 +84,12 @@ pub fn reads_saved<'a>(code: &dyn Fn(u64) -> Option<&'a [u8]>, entry: u64) -> bo
         let i = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE).decode();
         if i.is_invalid() {
             return true;
+        }
+        // vzeroupper is listed as reading every xmm register. It keeps their low halves, and the upper halves of ymm6-15
+        // are the callee's to change.
+        if i.mnemonic() == M::Vzeroupper {
+            va = i.next_ip();
+            continue;
         }
         let (save, zero) = (saves(&i, stack), zeroes(&i));
         let used = info.info(&i).used_registers().to_vec();
@@ -148,6 +155,37 @@ mod tests {
             a.xor(ebx, ebx)?;
             a.mov(rdi, rcx)?;
             a.add(rbx, rdi)?;
+            a.ret()
+        }));
+    }
+
+    #[test]
+    fn saved_vector_registers_written_first_are_not_reads() {
+        // The compiler's prologue: xmm6 saved, then written by a VEX instruction and read back.
+        assert!(!scan(|a| {
+            a.sub(rsp, 0x38)?;
+            a.vmovaps(xmmword_ptr(rsp + 0x20), xmm6)?;
+            a.vmovaps(xmm6, xmm1)?;
+            a.vaddps(xmm0, xmm0, xmm6)?;
+            a.vmovaps(xmm6, xmmword_ptr(rsp + 0x20))?;
+            a.add(rsp, 0x38)?;
+            a.ret()
+        }));
+        // A 256-bit leaf function ends with vzeroupper.
+        assert!(!scan(|a| {
+            a.vmovups(ymm0, ymmword_ptr(rcx))?;
+            a.vmovups(ymmword_ptr(rdx), ymm0)?;
+            a.vzeroupper()?;
+            a.ret()
+        }));
+        // Still a read: xmm7 is an argument, before and after a vzeroupper.
+        assert!(scan(|a| {
+            a.vaddps(xmm0, xmm0, xmm7)?;
+            a.ret()
+        }));
+        assert!(scan(|a| {
+            a.vzeroupper()?;
+            a.vaddps(xmm0, xmm0, xmm7)?;
             a.ret()
         }));
     }
