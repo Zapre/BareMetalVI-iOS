@@ -1310,7 +1310,10 @@ impl Metal {
     /// A [`ComputeWarmer`] for this device, its converter and pipeline archive.
     pub fn compute_warmer(&self) -> Result<ComputeWarmer, String> {
         let compiler = self.compiler()?;
-        let ready = self.warm_compute.get_or_init(|| std::sync::Arc::new(WarmStates::new()));
+        let ready = self.warm_compute.get_or_init(|| {
+            let most = baremetal_core::switches::COMPUTE_READY_MOST.var().ok();
+            std::sync::Arc::new(WarmStates::with(crate::ready_compute::Limits::from(most.as_deref())))
+        });
         Ok(ComputeWarmer(compiler, std::sync::Arc::downgrade(ready)))
     }
 
@@ -1319,7 +1322,7 @@ impl Metal {
     pub(crate) fn relieve_warm_compute(&self, wired_over: bool) {
         if let Some(ready) = self.warm_compute.get()
             && !ready.stopped()
-            && (wired_over || crate::pressure::relief_asked_so_far() != 0)
+            && ready.short(wired_over, crate::pressure::relief_asked_so_far() != 0, crate::pressure::raised_so_far() != 0)
         {
             ready.stop();
         }
@@ -1327,6 +1330,7 @@ impl Metal {
 
     /// Called alongside the periodic native draw totals, outside timing loops.
     pub fn report_warm_compute(&self, room: Option<usize>) {
+        crate::render_warm::check_room(room);
         let Some(ready) = self.warm_compute.get() else { return };
         if !ready.stopped() {
             ready.check_room(room);
@@ -1415,7 +1419,8 @@ impl ComputeWarmer {
             if let Some(ready) = self.1.upgrade()
                 && !ready.stopped()
             {
-                if crate::pressure::relief_asked_so_far() != 0 || crate::pool_relief::wired_excess().is_some() {
+                let (asked, warned) = (crate::pressure::relief_asked_so_far() != 0, crate::pressure::raised_so_far() != 0);
+                if ready.short(crate::pool_relief::wired_excess().is_some(), asked, warned) {
                     ready.stop();
                 } else {
                     ready.offer(compile_key(dxil, layout), (crate::archive::Sendable(state), checked), room());

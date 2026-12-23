@@ -82,6 +82,8 @@ pub mod render_record;
 pub mod title_wait;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod depth_export;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod render_used;
 #[cfg(target_vendor = "apple")]
 mod render_warm;
 #[cfg(target_vendor = "apple")]

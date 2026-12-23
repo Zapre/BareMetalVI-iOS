@@ -1,0 +1,266 @@
+//! Which recorded render and mesh pipelines the last runs asked for (`BAREMETAL_RENDER_WARM_USED`).
+//!
+//! The record file (`render_record`) only grows: every description any run ever asked for, in the
+//! order of the first time. A run asks for about a third of them, and what the warm-up
+//! (`render_warm`) makes and nobody asks for holds memory until a memory warning. The runs of one
+//! owner resemble each other: of the shader pairs a run bound, the four runs before it had bound
+//! 96 of 100 or more in most of them. So each run notes the keys it asks for, and the warm-up
+//! makes only those of the last runs, the ones most runs used first.
+//!
+//! Format (`render-used.bin` beside the records): `BMRU` and a version byte, then 32-byte keys
+//! (`render_key`) in the order asked for, each once a run; 32 zero bytes begin a run. Nothing
+//! else is in it, so a file cut short loses one key, and a missing or foreign file means that
+//! nothing is known: the warm-up then makes every record, as without the switch.
+
+use crate::render_record::Hash;
+use std::collections::{HashMap, HashSet};
+
+const MAGIC: &[u8; 5] = b"BMRU\x01";
+const RUN: Hash = [0; 32];
+/// A run that asked for fewer never reached the world: it says nothing about the next one.
+const FULL_RUN: usize = 256;
+/// Runs the file keeps, and the most the switch can ask for.
+pub(crate) const MOST_RUNS: usize = 8;
+
+/// `BAREMETAL_RENDER_WARM_USED`: how many of the last runs count, 0 (off) to [`MOST_RUNS`].
+pub(crate) fn runs_from(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(MOST_RUNS)
+}
+
+/// The runs of a file's bytes that reached the world, oldest first, at most [`MOST_RUNS`].
+pub(crate) fn parse(file: &[u8]) -> Vec<Vec<Hash>> {
+    let Some(body) = file.strip_prefix(MAGIC.as_slice()) else { return Vec::new() };
+    let mut runs: Vec<Vec<Hash>> = Vec::new();
+    for key in body.as_chunks::<32>().0 {
+        if *key == RUN {
+            runs.push(Vec::new());
+        } else if let Some(run) = runs.last_mut() {
+            run.push(*key);
+        }
+    }
+    runs.retain(|run| run.len() >= FULL_RUN);
+    runs.drain(..runs.len().saturating_sub(MOST_RUNS));
+    runs
+}
+
+/// A file of these runs with a new one begun at its end.
+pub(crate) fn file_of(runs: &[Vec<Hash>]) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    for run in runs {
+        out.extend(RUN);
+        run.iter().for_each(|key| out.extend(key));
+    }
+    out.extend(RUN);
+    out
+}
+
+/// The keys the last `last` of `runs` asked for: those more of them asked for first, then in the
+/// order the newest of them did. Empty: nothing known.
+pub(crate) fn wanted(runs: &[Vec<Hash>], last: usize) -> Vec<Hash> {
+    let runs = &runs[runs.len().saturating_sub(last)..];
+    // Key: how many runs asked for it, and its place counted from the newest run's first key.
+    let mut seen: HashMap<Hash, (usize, usize)> = HashMap::new();
+    let mut place = 0;
+    for run in runs.iter().rev() {
+        let mut here = HashSet::new();
+        for key in run {
+            if here.insert(*key) {
+                seen.entry(*key).or_insert((0, place)).0 += 1;
+                place += 1;
+            }
+        }
+    }
+    let mut keys: Vec<_> = seen.into_iter().collect();
+    keys.sort_by_key(|&(_, (runs, place))| (std::cmp::Reverse(runs), place));
+    keys.into_iter().map(|(key, _)| key).collect()
+}
+
+/// The records to make, by their place in the file: those of `wanted`, in its order; every record
+/// in the file's order where nothing is known.
+pub(crate) fn plan(records: &[Hash], wanted: &[Hash]) -> Vec<usize> {
+    if wanted.is_empty() {
+        return (0..records.len()).collect();
+    }
+    let at: HashMap<&Hash, usize> = records.iter().enumerate().map(|(i, key)| (key, i)).collect();
+    wanted.iter().filter_map(|key| at.get(key).copied()).collect()
+}
+
+/// What the app's room (`os_proc_available_memory`) lets the warm-up do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// Make more.
+    Ample,
+    /// Make no more; what waits stays for the first world frame to take.
+    Tight,
+    /// Let go of what waits as well.
+    Short,
+}
+
+/// The compute warm-up's own line (`ready_compute`).
+const TIGHT: usize = 2 << 30;
+const SHORT: usize = 1 << 30;
+
+/// [`Room`] of `available` bytes; a system that gives no number (macOS) has room.
+pub(crate) fn room(available: Option<usize>) -> Room {
+    match available {
+        Some(bytes) if bytes < SHORT => Room::Short,
+        Some(bytes) if bytes < TIGHT => Room::Tight,
+        _ => Room::Ample,
+    }
+}
+
+/// The file in the library cache.
+fn path() -> Option<std::path::PathBuf> {
+    Some(crate::disk::dir()?.join("render-used.bin"))
+}
+
+/// How many of the last runs count this run (`BAREMETAL_RENDER_WARM_USED`).
+pub(crate) fn runs() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| runs_from(baremetal_core::switches::RENDER_WARM_USED.var().ok().as_deref()))
+}
+
+/// What this run noted, and the thread that writes it.
+struct Notes {
+    asked: HashSet<Hash>,
+    tx: std::sync::mpsc::Sender<Hash>,
+    before: Vec<Vec<Hash>>,
+}
+
+fn with_notes<R>(f: impl FnOnce(&mut Notes) -> R) -> Option<R> {
+    static NOTES: std::sync::Mutex<Option<Notes>> = std::sync::Mutex::new(None);
+    if runs() == 0 {
+        return None;
+    }
+    let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if notes.is_none() {
+        let path = path()?;
+        let before = parse(&std::fs::read(&path).unwrap_or_default());
+        let begun = file_of(&before);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("render-used".into()).spawn(move || write(&path, &begun, rx)).ok()?;
+        *notes = Some(Notes { asked: HashSet::new(), tx, before });
+    }
+    notes.as_mut().map(f)
+}
+
+/// Notes that the host asked for the pipeline of `key` (once a run). Nothing without the switch.
+pub(crate) fn note(key: &Hash) {
+    with_notes(|n| {
+        if n.asked.insert(*key) {
+            let _ = n.tx.send(*key);
+        }
+    });
+}
+
+/// The keys the last runs asked for ([`wanted`]); empty without the switch.
+pub(crate) fn from_last_runs() -> Vec<Hash> {
+    with_notes(|n| wanted(&n.before, runs())).unwrap_or_default()
+}
+
+/// The writer thread: the file made anew with the runs it keeps, then each key as it comes. The
+/// app is ended without notice, so nothing waits for an end of the run.
+fn write(path: &std::path::Path, begun: &[u8], rx: std::sync::mpsc::Receiver<Hash>) {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, begun).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+        return;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) else { return };
+    for key in rx {
+        if file.write_all(&key).is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(i: usize) -> Hash {
+        let mut key = [1; 32];
+        key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        key
+    }
+
+    fn run(keys: impl IntoIterator<Item = usize>) -> Vec<Hash> {
+        keys.into_iter().map(key).collect()
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_a_count_of_runs_is_given() {
+        assert_eq!(runs_from(None), 0);
+        assert_eq!(runs_from(Some("")), 0);
+        assert_eq!(runs_from(Some("on")), 0);
+        assert_eq!(runs_from(Some(" 4 ")), 4);
+        assert_eq!(runs_from(Some("99")), MOST_RUNS);
+    }
+
+    #[test]
+    fn a_file_reads_back_and_leaves_out_runs_that_never_reached_the_world() {
+        let (a, b) = (run(0..300), run(100..400));
+        let mut file = file_of(&[a.clone(), run(0..FULL_RUN - 1), b.clone()]);
+        // The run begun at the end has asked for nothing yet.
+        assert_eq!(parse(&file), [a.clone(), b.clone()]);
+        // A key cut short is left out, and so are the runs' ends of a file cut anywhere.
+        file.extend(&key(7)[..9]);
+        assert_eq!(parse(&file), [a, b]);
+    }
+
+    #[test]
+    fn a_missing_or_foreign_file_knows_nothing() {
+        assert!(parse(b"").is_empty());
+        assert!(parse(&[7; 32 * 400]).is_empty());
+        assert!(parse(&[MAGIC.as_slice(), &[7; 32 * 400]].concat()).is_empty(), "keys before any run");
+        assert!(wanted(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn the_file_keeps_a_bounded_number_of_runs() {
+        let runs: Vec<_> = (0..20).map(|i| run(i * 1000..i * 1000 + 300)).collect();
+        let kept = parse(&file_of(&runs));
+        assert_eq!(kept, runs[20 - MOST_RUNS..]);
+    }
+
+    #[test]
+    fn what_more_runs_asked_for_comes_first_then_the_newest_runs_order() {
+        let runs = [run([90, 91, 1]), run([5, 1, 2]), run([3, 2, 1])];
+        assert_eq!(wanted(&runs, 2), run([2, 1, 3, 5]), "the oldest run does not count");
+        assert_eq!(wanted(&runs, 1), run([3, 2, 1]));
+        assert_eq!(wanted(&runs, 8), run([1, 2, 3, 5, 90, 91]));
+        // Asked for twice in one run is once.
+        assert_eq!(wanted(&[run([4, 4, 4]), run([6, 7])], 2), run([6, 7, 4]));
+    }
+
+    #[test]
+    fn only_wanted_records_are_made_and_all_of_them_where_nothing_is_known() {
+        let records = run([10, 11, 12, 13]);
+        assert_eq!(plan(&records, &[]), [0, 1, 2, 3]);
+        // One another build recorded is no record of this file.
+        assert_eq!(plan(&records, &run([13, 99, 10])), [3, 0]);
+    }
+
+    #[test]
+    fn little_room_stops_the_making_and_less_lets_go() {
+        assert_eq!(room(None), Room::Ample);
+        assert_eq!(room(Some(3 << 30)), Room::Ample);
+        assert_eq!(room(Some(TIGHT)), Room::Ample);
+        assert_eq!(room(Some(TIGHT - 1)), Room::Tight);
+        assert_eq!(room(Some(SHORT)), Room::Tight);
+        assert_eq!(room(Some(SHORT - 1)), Room::Short);
+    }
+
+    #[test]
+    fn the_writer_keeps_the_runs_before_and_adds_this_ones_keys() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("render-used.bin");
+        let before = run(0..300);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let now = run(50..350);
+        now.iter().for_each(|k| tx.send(*k).expect("sent"));
+        drop(tx);
+        write(&path, &file_of(std::slice::from_ref(&before)), rx);
+        assert_eq!(parse(&std::fs::read(&path).expect("written")), [before, now]);
+    }
+}

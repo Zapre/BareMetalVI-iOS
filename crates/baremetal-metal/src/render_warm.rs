@@ -17,8 +17,13 @@
 //! is skipped, and a copy the warm-up made while the host made its own is dropped. The warm-up
 //! stops when wired memory passes [`WIRED_STOP_MIB`], and at a memory warning (or a GPU
 //! out-of-memory failure) it also lets go of every pipeline not asked for yet.
+//!
+//! `BAREMETAL_RENDER_WARM_USED=<runs>` (0, the default: off) makes only what the last runs asked
+//! for (`render_used`), about a third of the records, the ones most of them used first, and heeds
+//! the app's own room: below 2 GiB nothing more is made, below 1 GiB what waits is let go of.
 
 use crate::render_record::{self, Hash};
+use crate::render_used::{self, Room};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -53,9 +58,26 @@ fn memory_short() -> bool {
     if PRESSURE_SEEN.swap(now, Relaxed) == now {
         return false;
     }
-    let dropped = std::mem::take(&mut *memo()).len();
+    let dropped = let_go();
     tracing::info!(dropped, "render warm-up: memory warning, pipelines not asked for yet let go of");
     true
+}
+
+/// Drops every pipeline waiting, the lock released first; how many.
+fn let_go() -> usize {
+    let waiting = std::mem::take(&mut *memo());
+    waiting.len()
+}
+
+/// With `BAREMETAL_RENDER_WARM_USED`: stops the warm-up and lets go of what waits once the app has
+/// too little room left. Called with the host's periodic totals, so it holds after the first
+/// wave of draws too, when no new pipeline is asked for.
+pub(crate) fn check_room(available: Option<usize>) {
+    if threads() == 0 || render_used::runs() == 0 || render_used::room(available) != Room::Short || STOPPED.swap(true, Relaxed) {
+        return;
+    }
+    let dropped = let_go();
+    tracing::info!(dropped, "render warm-up: little room left, pipelines not asked for yet let go of (BAREMETAL_RENDER_WARM_USED)");
 }
 
 /// `BAREMETAL_RENDER_WARM`: warm-up threads, 0 (none) to [`MOST_THREADS`].
@@ -73,9 +95,11 @@ fn threads_from(value: Option<&str>) -> usize {
 /// warm-up.
 pub(crate) fn take(metal: &crate::metal::Metal, key: &Hash) -> Option<Made> {
     if threads() == 0 {
+        render_used::note(key);
         return None;
     }
     start(metal);
+    render_used::note(key);
     if memory_short() {
         STOPPED.store(true, Relaxed);
     }
@@ -94,8 +118,6 @@ pub(crate) fn take(metal: &crate::metal::Metal, key: &Hash) -> Option<Made> {
     made
 }
 
-/// Description `d` (`key`) made by the host itself: a warm-up copy made meanwhile is dropped,
-/// and the description recorded for later runs.
 /// Pipelines the warm-up made that wait to be asked for, and those taken so far. Metal gives no
 /// size for a pipeline state, so a capture (`BAREMETAL_POOL_TRACE`) counts them per frame and the
 /// bytes each holds are read off wired memory as the count changes.
@@ -103,6 +125,8 @@ pub fn held() -> (usize, usize) {
     (memo().len(), TAKEN.load(Relaxed))
 }
 
+/// Description `d` (`key`) made by the host itself: a warm-up copy made meanwhile is dropped,
+/// and the description recorded for later runs.
 pub(crate) fn made_here(key: &Hash, d: &baremetal_backend::resources::RenderPipelineDesc<'_>) {
     if threads() > 0 {
         memo().remove(key);
@@ -121,12 +145,16 @@ fn start(metal: &crate::metal::Metal) {
         let n = threads();
         let Some((records, dxil_dir)) = render_record::files() else { return };
         let Ok(bytes) = std::fs::read(&records) else { return };
-        let total = render_record::records(&bytes).len();
-        if total == 0 {
+        let keys: Vec<Hash> = render_record::records(&bytes).iter().map(|r| r.0).collect();
+        let total = keys.len();
+        let order = render_used::plan(&keys, &render_used::from_last_runs());
+        if order.is_empty() {
             return;
         }
+        let planned = order.len();
         let shared = std::sync::Arc::new(Shared {
             bytes,
+            order,
             dxil_dir,
             next: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
@@ -134,7 +162,7 @@ fn start(metal: &crate::metal::Metal) {
             running: AtomicUsize::new(n),
             started: std::time::Instant::now(),
         });
-        tracing::info!(records = total, threads = n, "render and mesh pipelines of earlier runs: warm-up started (BAREMETAL_RENDER_WARM)");
+        tracing::info!(records = total, planned, threads = n, "render and mesh pipelines of earlier runs: warm-up started (BAREMETAL_RENDER_WARM)");
         for i in 0..n {
             let compiler = match metal.compiler() {
                 Ok(c) => c,
@@ -152,6 +180,8 @@ fn start(metal: &crate::metal::Metal) {
 /// What the warm-up threads share: the records file, the next record to make and the counts.
 struct Shared {
     bytes: Vec<u8>,
+    /// The records to make, by their place in the file.
+    order: Vec<usize>,
     dxil_dir: std::path::PathBuf,
     next: AtomicUsize,
     made: AtomicUsize,
@@ -183,9 +213,13 @@ fn run(compiler: &crate::metal::Compiler, shared: &Shared) {
             why = "wired memory";
             break;
         }
+        if render_used::runs() != 0 && render_used::room(baremetal_platform::mem::available()) != Room::Ample {
+            why = "little room left";
+            break;
+        }
         // `BAREMETAL_PREWARM_YIELD`: not while a title thread waits.
         crate::title_wait::give_way();
-        let Some(&(key, desc)) = records.get(shared.next.fetch_add(1, Relaxed)) else { break };
+        let Some(&(key, desc)) = shared.order.get(shared.next.fetch_add(1, Relaxed)).and_then(|&at| records.get(at)) else { break };
         match warm_one(compiler, &shared.dxil_dir, &key, desc) {
             Some(made) if !STOPPED.load(Relaxed) => {
                 memo().insert(key, crate::archive::Sendable(made));
