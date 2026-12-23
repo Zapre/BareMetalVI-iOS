@@ -38,7 +38,7 @@ fn again<A, T>(mut v: Vec<A>) -> Vec<T> {
 
 /// Keeps `v`'s allocation, if it has one and it is not a rare long one. The two limits are far
 /// above what a frame needs.
-fn keep<T>(kept: &mut Vec<Vec<T>>, v: Vec<T>) {
+pub(super) fn keep<T>(kept: &mut Vec<Vec<T>>, v: Vec<T>) {
     if v.capacity() > 0 && v.capacity() * size_of::<T>() <= 1024 && kept.len() < 4096 {
         kept.push(v);
     }

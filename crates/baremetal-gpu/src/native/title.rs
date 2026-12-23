@@ -1293,9 +1293,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                     }
                     #[cfg(target_vendor = "apple")]
-                    if trace_heap {
+                    let lists = if trace_heap {
                         executed.push(lists);
-                    }
+                        Vec::new()
+                    } else {
+                        lists
+                    };
+                    host.keep_commands(lists);
                     let mut actions = actions.borrow_mut();
                     for (n, ..) in &folded {
                         actions.remove(n);

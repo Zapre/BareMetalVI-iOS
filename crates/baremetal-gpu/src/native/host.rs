@@ -295,6 +295,8 @@ mod page_chunks;
 mod quick_run;
 #[path = "room.rs"]
 mod room;
+#[path = "command_room.rs"]
+mod command_room;
 #[path = "runs_table.rs"]
 mod runs_table;
 #[path = "buffer_epoch.rs"]
@@ -380,6 +382,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     walked: RefCell<named::Walked>,
     /// Buffers kept from one submission to the next.
     room: RefCell<room::Room<B>>,
+    /// Lists of commands that ran, for later commands.
+    command_room: RefCell<command_room::CommandRoom<B>>,
     memory_table_fast: super::command_verify::PrepMode,
     memory_table_scratch: RefCell<Vec<u32>>,
     #[allow(clippy::type_complexity)]
@@ -1111,6 +1115,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             note_written_scratch: RefCell::default(),
             walked: RefCell::default(),
             room: RefCell::default(),
+            command_room: RefCell::default(),
             memory_table_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::MEMORY_TABLE_FAST),
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
