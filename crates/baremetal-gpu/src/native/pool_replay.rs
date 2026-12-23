@@ -2188,6 +2188,9 @@ mod tests {
         // publishes the next table. As before, retiring a mapping list is
         // outside the timer for the patch itself.
         let mut prior_inputs = None;
+        // The buffers the tables go to in turn, as the host's retired ones do, each brought up from its own last table.
+        let mut buffers = std::collections::VecDeque::from([(Vec::new(), None), (Vec::new(), None), (Vec::new(), None)]);
+        let (mut words, mut copied, mut whole_copy_ns, mut copy_ns) = (0u64, 0u64, 0u128, 0u128);
         let (mut follows, mut last_frame, mut whole_ns, mut patch_ns) = (0u64, 0u64, 0u128, 0u128);
         for rec in &recs {
             match *rec {
@@ -2229,8 +2232,24 @@ mod tests {
             let want = addr::build_regions_skipping(&maps, &mut whole_pairs, 1000, true, &|pool, at| by_page.find(pool, at), &|pool, at| by_page.next_start(pool, at));
             whole_ns += t.elapsed().as_nanos();
             let t = Instant::now();
-            let got = patcher.build(&maps, &by_page, &mut patch_pairs, 1000, true, false);
+            let (got, history) = patcher.build_tracked(&maps, &by_page, &mut patch_pairs, 1000, true, false);
             patch_ns += t.elapsed().as_nanos();
+            let (mut buffer, token): (Vec<u32>, Option<super::super::table_patch::Token>) = buffers.pop_front().unwrap();
+            buffer.resize(got.len(), 0);
+            let mut whole = vec![1u32; got.len()];
+            let t = Instant::now();
+            whole.copy_from_slice(got);
+            whole_copy_ns += t.elapsed().as_nanos();
+            std::hint::black_box(&whole);
+            let t = Instant::now();
+            history.ranges(token.as_ref(), got.len(), |at| {
+                copied += at.len() as u64;
+                buffer[at.clone()].copy_from_slice(&got[at]);
+            });
+            copy_ns += t.elapsed().as_nanos();
+            words += got.len() as u64;
+            assert!(buffer == *got, "follow {follows} (frame {frame}): a buffer brought up from its own table differs");
+            buffers.push_back((buffer, Some(history.token())));
             if want[..] != *got {
                 let at = want.iter().zip(got.iter()).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
                 panic!("follow {follows} (frame {frame}): the patched table differs at word {at} ({} words whole, {} patched)", want.len(), got.len());
@@ -2251,6 +2270,12 @@ mod tests {
             c.whole,
             whole_ns as f64 / 1e6 / follows.max(1) as f64,
             patch_ns as f64 / 1e6 / follows.max(1) as f64,
+        );
+        println!(
+            "  copied {copied} of {words} words ({:.2}%): {:.3} ms a table, {:.3} ms when whole",
+            100.0 * copied as f64 / words.max(1) as f64,
+            copy_ns as f64 / 1e6 / follows.max(1) as f64,
+            whole_copy_ns as f64 / 1e6 / follows.max(1) as f64,
         );
         for (n, why) in c.why.iter().zip(super::super::table_patch::WHY) {
             println!("  built whole {n}: {why}");
