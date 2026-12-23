@@ -54,10 +54,14 @@ HARD = re.compile(r'\bf\w*_[0-9a-f]+\(c|\brt_\w+\(|\breturn\b|__atomic|\b__asm|\
                   r'RT_(?!KEPT|XHR|MARK)\w*|\bh_mask|\bs[bn]_\w+\(|\bSB_|\bSF_|\bSN_|\bsf_|\blongjmp|setjmp|\byield')
 LABEL = re.compile(r'\b(L_[0-9a-f]+|JT|L\w+):;')
 GOTO = re.compile(r'\bgoto (\w+);')
+LABELS = re.compile(r'(?:\w+:;? ?)*')
+ENDS = re.compile(r'(?:\w+:;? ?)*(?:goto \w+;$|(?!.*\bif \().*\breturn;$)')       # no way on to the next line
 OWE = 'HP_LD(); '
+PAY = ' HP_LD_();'
 PUT = 'HP_ST(); '
 HEAD = r'''/* hot_patch.py: forms of the hot units. HP_LD, HP_ST: the one barrier of a run of plain 128-bit accesses. */
 #define HP_LD() RT_ORD_LD()
+#define HP_LD_() RT_ORD_LD()
 #define HP_ST() RT_ORD_ST()
 RT_INL X128 hp_ld128(const u8 *p) { return k_ld128(p); }
 RT_INL void hp_st128(u8 *p, X128 v) { p_st128(p, v); }
@@ -86,35 +90,59 @@ static __attribute__((noinline)) void hp_wait(u32 n) {
 '''
 
 
+def lead(line, what):
+    """`what` in front of a line's first statement: behind its labels, or a jump to them would pass it by."""
+    m = LABELS.match(line)
+    return line[:m.end()] + what + line[m.end():]
+
+
 def follow(lines):
-    """For each line: is a 128-bit load owed a barrier when it starts, and does the last `dmb ishst` still serve?"""
+    """For each line: is a 128-bit load owed a barrier when it starts, and does the last `dmb ishst` still serve?
+
+    Where ways meet of which only some owe, those from above that do pay before they get there (pay_before: in front of the
+    jump, pay_after: behind the line above): a loop of whole-number loads behind one vector load pays once, not once a round.
+    A way back up does not: a loop of vector loads pays behind the loop. That is about cost only; what must hold is that
+    nothing passes a load that is owed a barrier, whichever way the function goes."""
     n = len(lines)
     at = {m[1]: i for i, l in enumerate(lines) for m in LABEL.finditer(l)}
     into = [[] for _ in range(n)]
-    kinds = []
+    kinds, falls = [], []
     for i, l in enumerate(lines):
         for m in GOTO.finditer(l):
             if m[1] not in at:
                 return None
             into[at[m[1]]].append(i)
-        hard = bool(HARD.search(l))
-        kinds.append((hard, bool(SHARED_LOAD.search(l)), bool(INT_LOAD.search(l)), bool(SHARED_STORE.search(l)),
+        kinds.append((bool(HARD.search(l)), bool(SHARED_LOAD.search(l)), bool(INT_LOAD.search(l)), bool(SHARED_STORE.search(l)),
                       bool(ANY_STORE.search(FLOAT_STORE.sub('', l)))))
-    owed, served = [False] * n, [True] * n              # at the start of a line; grow from the hopeful start to a fixpoint
-    owed_out, served_out = [False] * n, [True] * n
-    again = True
-    while again:
-        again = False
-        for i, (hard, vload, iload, vstore, store) in enumerate(kinds):
-            o = any(owed_out[j] for j in into[i]) or (i > 0 and owed_out[i - 1])
-            s = i > 0 and served_out[i - 1] and all(served_out[j] for j in into[i])
-            owed[i], served[i] = o, s
-            out_o = False if hard else vload or (o and not iload)
-            out_s = False if hard else vstore or (s and not store)
-            if (out_o, out_s) != (owed_out[i], served_out[i]):
-                owed_out[i], served_out[i] = out_o, out_s
-                again = True
-    return kinds, owed, served
+        falls.append(not ENDS.match(l))
+    pay_before, pay_after = set(), set()
+    while True:
+        owed, served = [False] * n, [True] * n          # at the start of a line; grow from the hopeful start to a fixpoint
+        jump_o, fall_o, out_s = [False] * n, [False] * n, [True] * n
+        again = True
+        while again:
+            again = False
+            for i, (hard, vload, iload, vstore, store) in enumerate(kinds):
+                above = i > 0 and falls[i - 1]
+                o = any(jump_o[j] for j in into[i]) or (above and fall_o[i - 1])
+                s = i > 0 and (not above or out_s[i - 1]) and all(out_s[j] for j in into[i])
+                owed[i], served[i] = o, s
+                left = False if hard else vload or (o and not iload and i not in pay_before)
+                new = left, left and i not in pay_after, False if hard else vstore or (s and not store)
+                if new != (jump_o[i], fall_o[i], out_s[i]):
+                    jump_o[i], fall_o[i], out_s[i] = new
+                    again = True
+        before = len(pay_before) + len(pay_after)
+        for i in range(n):
+            ways = [(j, jump_o[j]) for j in into[i]]
+            above = i > 0 and falls[i - 1]
+            if len({w for _, w in ways} | ({fall_o[i - 1]} if above else set())) < 2:
+                continue
+            pay_before |= {j for j, w in ways if w and j < i and not kinds[j][1]}
+            if above and fall_o[i - 1]:
+                pay_after.add(i - 1)
+        if len(pay_before) + len(pay_after) == before:
+            return kinds, owed, served, pay_before, pay_after
 
 
 def vectors(body, n):
@@ -125,7 +153,7 @@ def vectors(body, n):
     if f is None:
         n['vector: function left alone, a jump out of it'] += 1
         return body
-    kinds, owed, served = f
+    kinds, owed, served, pay_before, pay_after = f
     for i, (hard, vload, iload, vstore, store) in enumerate(kinds):
         if hard and (vload or vstore):
             # The line has a helper with accesses of its own: leave its forms and pay what is owed.
@@ -139,10 +167,13 @@ def vectors(body, n):
             l, k = SHARED_STORE.subn('hp_sst128(', l)
             n['vector: stores'] += k
             if not served[i]:
-                l = PUT + l
+                l = lead(l, PUT)
                 n['vector: barriers for stores'] += 1
-        if owed[i] and (hard or iload):
-            l = OWE + l
+        if owed[i] and (hard or iload or i in pay_before):
+            l = lead(l, OWE)
+            n['vector: barriers for loads'] += 1
+        if i in pay_after and not hard and (kinds[i][1] or (owed[i] and not iload and i not in pay_before)):
+            l += PAY
             n['vector: barriers for loads'] += 1
         lines[i] = l
     return '\n'.join(lines)
@@ -199,7 +230,7 @@ def waits(body, n):
 
 
 def undo(s):
-    s = s.replace(OWE, '').replace(PUT, '')
+    s = s.replace(OWE, '').replace(PUT, '').replace(PAY, '')
     s = re.sub(r'\bhp_((?:yt_|t_|s)?(?:ld|st|ldx)(?:32|64|128))\(', r'\1(', s)
     s = re.sub(r'\bif \(!fl_zf\(&F\)\) \{ hp_wait\(hp_n\+\+\); goto (L_[0-9a-f]+); \}', r'if (!fl_zf(&F)) goto \1;', s)
     s = s.replace('u32 hp_n = 0;', '')
@@ -257,7 +288,7 @@ def walks(programs=4000, each=12):
     """Random functions, walked at random: no whole-number load, call, locked instruction or return with a plain 128-bit load
     behind it that has no barrier since, and no plain 128-bit store without one since the last other store or call."""
     import random
-    rnd, bad = random.Random(5), 0
+    rnd, bad, more = random.Random(5), 0, 0
     at = '(u8*)(r8 + (u64)(s64)0ll)'
     line = {'vl': f'x1 = sld128({at}); xh1 = xz();', 'vs': f'sst128({at}, x1);', 'il': f'r1 = sld64({at});', 'is': f'sst64({at}, r1);',
             'fl': f'x2 = sldx32({at}); xh2 = xz();', 'fs': f'sst32({at}, x1.d[0]);', 'op': 'r1 = r2;', 'call': 'f_20(c); RELOAD_CALL();',
@@ -267,16 +298,31 @@ def walks(programs=4000, each=12):
         n = rnd.randrange(3, 14)
         kind = [rnd.choice(('vl', 'vl', 'vs', 'vs', 'il', 'is', 'fl', 'fs', 'op', 'call', 'lock', 'both', 'ret')) for _ in range(n)] + ['ret']
         jump = {i: rnd.randrange(n) for i in range(n) if rnd.random() < 0.3}
-        text = '\n'.join(f'L_{i:x}:; ' + (f'if (fl_zf(&F)) goto L_{jump[i]:x}; ' if i in jump else '') + '\n' + line[k] for i, k in enumerate(kind))
+        own = [rnd.random() < 0.5 for _ in kind]                                 # the label on the operation's line, or above it
+        text = '\n'.join(('' if own[i] else f'L_{i:x}:;') + (f'if (fl_zf(&F)) goto L_{jump[i]:x};' if i in jump and not own[i] else '') + '\n'
+                         + (f'L_{i:x}:; ' if own[i] else '') + line[k] for i, k in enumerate(kind))
+        jump = {i: j for i, j in jump.items() if not own[i]}
         out = vectors(text, Counter()).split('\n')
         for _ in range(each):
-            i, owed, served = 0, False, False
+            i, owed, served, paid, loads, loops, came, jumped = 0, False, False, 0, 0, 0, -1, False
             for _ in range(60):
-                k, l = kind[i], out[2 * i + 1]
-                owed, served = owed and OWE not in out[2 * i], served
+                k, above, l = kind[i], out[2 * i], out[2 * i + 1]
+                if own[i] and jumped:
+                    above = ''                                                 # the label is below that line
+                jumped = False
+                loops += any(i <= j for j in jump if jump[j] == i) and came < i
+                came = i
+                if own[i] and l.startswith((OWE, PUT)):
+                    bad += 1                                                   # in front of the label
+                paid += (OWE in above) + (OWE in l)
+                owed = owed and OWE not in above
                 if i in jump and rnd.random() < 0.5:
-                    i = jump[i]
+                    paid -= OWE in l
+                    i, jumped = jump[i], True
                     continue
+                paid += (PAY in above) + (PAY in l)
+                owed = owed and PAY not in above
+                loads += k in ('vl', 'both')
                 if OWE in l:
                     owed = False
                 if PUT in l:
@@ -284,18 +330,22 @@ def walks(programs=4000, each=12):
                 if (k in ('il', 'call', 'lock', 'ret') and owed) or (k in ('vs', 'both') and not served) or 'sld128' in l.replace('hp_sld128', ''):
                     bad += 1
                     break
-                owed = k in ('vl', 'both') or (owed and k not in ('call', 'lock'))
+                owed = (k in ('vl', 'both') or (owed and k not in ('call', 'lock'))) and PAY not in l
                 served = served and k not in ('is', 'call', 'lock')
                 if k == 'ret':
                     break
                 i += 1
-    return bad
+            more += paid > loads + loops
+    return bad, more
 
 
 def self_test():
-    bad = walks()
+    bad, more = walks()
     if bad:
         print(f'{bad} random walks without a barrier they need')
+    if more > 100:                                                              # of 48,000; a matter of cost, not of order
+        bad += 1
+        print(f'{more} random walks with more barriers than 128-bit loads and loops entered')
     ret = 'r4 += 8; do { c->r[0]=r0; } while (0); return;'
 
     def at(k, b='r8'):
@@ -323,9 +373,11 @@ def self_test():
     case('a run of stores', [st, sf, st, s32, st, st, ret], [PUT + ps, sf, ps, s32, PUT + ps, ps, ret])
     case('stores around a call', [st, call, st, ret], [PUT + ps, call, PUT + ps, ret])
     jz, lab = 'if (fl_zf(&F)) goto L_1400010aa;', 'L_1400010aa:;'
-    case('one way owes', [jz, ld, lab, i32, ret], [jz, pl, lab, OWE + i32, ret])
+    case('one way owes', [jz, ld, lab, i32, ret], [jz, pl + PAY, lab, i32, ret])
     case('one way has no barrier', [st, jz, s32, lab, st, ret], [PUT + ps, jz, s32, lab, PUT + ps, ret])
     case('a loop', [lab, i32, ld, jz, ret], [lab, OWE + i32, pl, jz, OWE + ret])
+    case('a loop of flags behind vector data', [ld, lab, i32, jz, ret], [pl + PAY, lab, i32, jz, ret])
+    case('a label on the line', [ld, 'JT:; ' + call, ret], [pl, 'JT:; ' + OWE + call, ret])
     case('a loop of loads', [lab, ld, jz, ret], [lab, pl, jz, OWE + ret])
     case('a loop of stores', [st, lab, st, jz, ret], [PUT + ps, lab, ps, jz, ret])
     case('a helper with accesses of its own', [f'h_maskst_d({at(0)}, x1, sld128({at(0)}));', ret], [f'h_maskst_d({at(0)}, x1, sld128({at(0)}));', ret])
