@@ -37,6 +37,8 @@ mod split_pool;
 /// The pool set's relief under memory pressure (`BAREMETAL_METAL_RESIDENCY_SETS=pool-relief`).
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod pool_relief;
+/// Pages of title memory brought in before the driver wires them (`BAREMETAL_WIRE_READY`).
+pub mod wire_ready;
 #[cfg(target_vendor = "apple")]
 pub mod frame_time;
 #[cfg(target_vendor = "apple")]

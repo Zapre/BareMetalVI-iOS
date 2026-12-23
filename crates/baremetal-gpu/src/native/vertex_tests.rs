@@ -1,7 +1,7 @@
 //! Capture a native host submission at the backend boundary without a GPU or shader converter.
 
 use super::host::NativeHost;
-use super::list::NativeList;
+use super::list::{ComputePso, NativeList};
 use super::memory::{PoolInfo, PoolObserver};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -89,9 +89,83 @@ fn draws_that_export_depth_into_no_target_are_kept_in_a_pass_apart() {
     assert_eq!(*host.backend.passes.borrow(), [("render", 1), ("render", 2), ("render", 1)]);
 }
 
+/// The driver wires each buffer the passes name for their command buffer, unless a set holds it, and
+/// reads in what is not in memory while it holds the rest: the phone froze in that. What brings the
+/// pages in before (`baremetal_metal::wire_ready`) knows only what `make_resident` was given, so every
+/// buffer of every kind of command must be in that list. [`Capture`] checks it for all its tests.
+#[test]
+fn make_resident_is_given_every_buffer_the_passes_name() {
+    let host = NativeHost::new(Capture::default());
+    // A pool for each thing a command can name.
+    let mut pools = 0..16;
+    let mut at = |host: &NativeHost<Capture>| {
+        let n = pools.next().unwrap();
+        let pool = PoolInfo { id: n + 1, base: 0x100_0000 + n as usize * 0x10_0000, len: 0x4000, memory_entry: None };
+        host.memory().mapped(0x4000_0000 + n * 0x10_0000, pool.len, &pool, 0);
+        0x4000_0000 + n as u64 * 0x10_0000
+    };
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [8, 8, 1], binding: None }));
+    list.set_compute_root_view(0, at(&host));
+    list.dispatch(1, 1, 1).unwrap();
+    let (records, count) = (at(&host), at(&host));
+    list.dispatch_indirect_counted(records, count, 0).unwrap();
+    list.copy_buffer_region(at(&host), at(&host), 0x100);
+    list.fill(at(&host), 0x100, 7);
+    list.set_graphics_pipeline(&Rc::new(0), Topology::Triangles);
+    list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
+    list.set_vertex_buffer(1, at(&host));
+    list.set_index_buffer(at(&host), true);
+    let (records, count) = (at(&host), at(&host));
+    list.draw_indirect_counted(records, true, count, 0).unwrap();
+    host.execute(&(), &[&list], &[], &[]).unwrap();
+
+    assert_eq!(host.unmapped(), 0);
+    let named: std::collections::BTreeSet<usize> = host.backend.named.take().into_iter().collect();
+    let all: Vec<usize> = (0..pools.start as usize).map(|n| 0x100_0000 + n * 0x10_0000).collect();
+    assert_eq!(named.into_iter().collect::<Vec<_>>(), all, "a pool no pass names shows nothing");
+}
+
+/// The buffers `passes` name.
+pub(super) fn buffers_named<'a, B: GraphicsBackend>(passes: &'a [Pass<'a, B>]) -> Vec<&'a B::Buffer> {
+    let mut named = Vec::new();
+    for pass in passes {
+        match pass {
+            Pass::Compute(dispatches) => {
+                for d in *dispatches {
+                    named.extend(d.resources.iter().copied());
+                    named.extend(d.indirect.map(|i| i.0));
+                    named.extend(d.count.map(|c| c.0));
+                }
+            }
+            Pass::Render(pass) => {
+                for d in &pass.draws {
+                    named.extend(d.resources.iter().copied());
+                    named.extend(d.vertex_buffers.iter().map(|v| v.1));
+                    named.extend(d.index_buffer.map(|i| i.0));
+                    named.extend(d.indirect.map(|i| i.0));
+                    named.extend(d.count.map(|c| c.0));
+                }
+            }
+            Pass::Own(own) => named.extend(own.buffers.iter().map(|b| &*b.0)),
+            Pass::Blit(ops) => named.extend(ops.iter().flat_map(|op| match op {
+                BlitOp::Copy { src, dst, .. } => vec![src.0, dst.0],
+                BlitOp::Fill { dst, .. } | BlitOp::CopyTextureToBuffer { dst, .. } => vec![dst.0],
+                BlitOp::CopyBufferToTexture { src, .. } => vec![src.0],
+                BlitOp::CopyTexture { .. } | BlitOp::CopyDepthPlane { .. } => vec![],
+            })),
+            Pass::Ambient(_) | Pass::Upscale(_) | Pass::Planes(_) | Pass::ClearColorRects { .. } => {}
+        }
+    }
+    named
+}
+
 #[derive(Default)]
 pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
+    /// What the last `make_resident` was given, and the buffers the passes since named.
+    resident: RefCell<Vec<usize>>,
+    named: RefCell<Vec<usize>>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
     pub(super) compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
@@ -161,6 +235,12 @@ impl GraphicsBackend for Capture {
     }
 
     fn submit_passes(&self, _: &(), work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        let resident = self.resident.borrow();
+        for &b in buffers_named(work.passes) {
+            assert!(resident.contains(&b), "a pass names pool {b:#x}, which make_resident was not given");
+            self.named.borrow_mut().push(b);
+        }
+        drop(resident);
         if let Some((committed, refused)) = self.refuse.borrow().as_ref() {
             return Err(SubmitFailure {
                 committed: *committed,
@@ -266,6 +346,10 @@ impl ComputeBackend for Capture {
     }
     fn submit(&self, _: &(), _: &Submission<'_, Self>) -> Result<(), String> {
         unreachable!()
+    }
+    fn make_resident(&self, _: &(), buffers: &[&usize]) -> Result<(), String> {
+        self.resident.replace(buffers.iter().map(|b| **b).collect());
+        Ok(())
     }
     fn signal(&self, f: &Self::Fence, v: u64) {
         f.set(v);

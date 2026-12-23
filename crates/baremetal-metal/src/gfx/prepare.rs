@@ -48,6 +48,7 @@ impl Metal {
                 if h.set.is_some() && !seen.contains(&std::ptr::from_ref(h)) {
                     seen.push(h);
                     let _heap_sets = Timer::new(Metric::HeapSets);
+                    crate::wire_ready::heap_used(&h.used);
                     self.commit_heap(h);
                 }
             }
