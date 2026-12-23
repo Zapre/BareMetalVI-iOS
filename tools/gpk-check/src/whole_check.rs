@@ -743,7 +743,8 @@ fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, S
         .map_err(|e| e.to_string())
         .and_then(|f| Pack::open(f).map_err(|e| e.to_string()));
     let mut pack = match opened {
-        Ok(p) => p.keep_misses(name, with(&layer, ".more")),
+        // (as the app opens it)
+        Ok(p) => p.answer_every_read().keep_misses(name, with(&layer, ".more")),
         Err(why) => return Ok(none(why)),
     };
     if pack.original_size() != size {
@@ -766,7 +767,7 @@ fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, S
     let (mut streams, mut borders) = (vec![], vec![]);
     for e in index.entries().iter() {
         borders.push(e.orig);
-        if !name.ends_with(".ttpf") && matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::DROPPED) {
+        if !name.ends_with(".ttpf") && matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::ZSTD | gpk::DROPPED) {
             streams.push(Stream {
                 at: e.orig,
                 packed: e.osz,
@@ -783,7 +784,7 @@ fn check(o: &Options, name: &str, size: u64, stop: Instant) -> Result<Outcome, S
     // what the pack under test answers decoded is asked for too, also where the index knows no stream
     let known = streams.len();
     for e in pack.entries().iter() {
-        if matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::DROPPED)
+        if matches!(e.codec, gpk::XZ | gpk::BLOCK | gpk::ZSTD | gpk::DROPPED)
             && streams[..known]
                 .binary_search_by_key(&e.orig, |s| s.at)
                 .is_err()
