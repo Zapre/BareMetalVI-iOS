@@ -75,9 +75,11 @@ fn main() {
         };
         let (_, title, step) = frames[shown.number as usize];
         let moment = title + f64::from(shown.ahead) * step;
-        if let Some((s, h)) = before.replace((moment, title)) {
+        // Held, it would be the newest there is.
+        let newest = frames[there - 1].1;
+        if let Some((s, h)) = before.replace((moment, newest)) {
             smooth.push(moment - s);
-            held.push(title - h);
+            held.push(newest - h);
         }
         carried.push(f64::from(shown.ahead));
         while reached < there && frames[reached].1 <= moment + 1e-9 {
@@ -118,6 +120,16 @@ fn main() {
         "  change of speed from picture to picture: held {:.2}, smooth {:.2}",
         change(&held),
         change(&smooth)
+    );
+    let jumps = |v: &[f64]| {
+        let times = v.iter().map(|m| m / mean(v)).collect::<Vec<_>>();
+        let many = times.iter().filter(|&&t| t > 3.0).count() as f64 / v.len() as f64 * 100.0;
+        (many, times.into_iter().fold(0.0, f64::max))
+    };
+    let (held, smooth) = (jumps(&held), jumps(&smooth));
+    println!(
+        "  jumps of more than 3 times the mean: held {:.1}%, smooth {:.2}%; the largest: held {:.1}, smooth {:.1} times",
+        held.0, smooth.0, held.1, smooth.1
     );
     let far = mean(&carried.iter().map(|c| c.abs()).collect::<Vec<_>>());
     let carried = sorted(carried);

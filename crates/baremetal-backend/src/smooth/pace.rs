@@ -6,8 +6,8 @@
 //! moments of one step for each picture. A whole step behind they all lie between two pictures of
 //! the title's, which show what is wrong with either ([`super::warp::shown`]); half a step behind
 //! they lie on both sides of the picture, and on average the moment shown is as old as with every
-//! picture held until the next. It never guesses a camera: a moment is shown only between two
-//! cameras the title has given.
+//! picture held until the next. A picture that comes early waits for the moments of the one before
+//! it. It never guesses a camera: a moment is shown only between two cameras the title has given.
 
 use super::view::View;
 use super::warp::Warp;
@@ -23,7 +23,7 @@ const CUT: [f32; 3] = [0.5, 8.0, 1.2];
 const FOLLOW: f64 = 0.25;
 /// Without a frame for this long (seconds) the means start again.
 const PAUSE: f64 = 2.0;
-/// The frames kept: the one before the picture, the picture, and those on their way.
+/// The frames kept: the two before the newest picture, that picture, and those on their way.
 const KEPT: usize = 16;
 /// Frames that come at less than this many times the presenter's interval are shown as they come;
 /// from more than the second on, pictures are shown between them again.
@@ -92,6 +92,8 @@ pub struct Timeline {
     next: u64,
     /// The newest picture there is, and when it came.
     picture: Option<(u64, f64)>,
+    /// The picture that came before it, if it is that of the frame before.
+    older: Option<u64>,
     /// Means: from one picture to the next, and from a frame handed over to its picture.
     interval: Option<f64>,
     lead: Option<f64>,
@@ -119,6 +121,7 @@ impl Timeline {
             frames: VecDeque::new(),
             next: 0,
             picture: None,
+            older: None,
             interval: None,
             lead: None,
             shown: None,
@@ -214,9 +217,10 @@ impl Timeline {
         if let Some(at) = self.frame(number).map(|f| f.at) {
             self.lead = mean(self.lead, now - at);
         }
-        self.picture = Some((number, now));
-        // The frame before the picture is still needed, for the way back to its camera.
-        while self.frames.front().is_some_and(|f| f.number + 1 < number) {
+        let before = self.picture.replace((number, now)).map(|p| p.0);
+        self.older = before.filter(|b| b + 1 == number);
+        // The frame before the older picture is still needed, for the way back to its camera.
+        while self.frames.front().is_some_and(|f| f.number + 2 < number) {
             self.frames.pop_front();
         }
     }
@@ -239,30 +243,34 @@ impl Timeline {
         self.enough || self.frame(number).is_none_or(|f| !f.carried)
     }
 
-    /// What to show at `now`; `None` while there is no picture.
+    /// What to show at `now`; `None` while there is no picture. That is the newest picture, or the
+    /// one before it while the moment shown has not come to its end.
     pub fn show(&mut self, now: f64) -> Option<Shown> {
-        let (number, came) = self.picture?;
-        let flat = Shown {
-            number,
-            ahead: 0.0,
-            warp: None,
-            before: None,
+        let (newest, came) = self.picture?;
+        let flat = |number| {
+            Some(Shown {
+                number,
+                ahead: 0.0,
+                warp: None,
+                before: None,
+            })
         };
-        let Some(&picture) = self.frame(number) else {
-            return Some(flat);
+        let Some(&picture) = self.frame(newest) else {
+            return flat(newest);
         };
         if self.enough || !picture.carried {
             self.shown = Some((now, picture.title));
-            return Some(flat);
+            return flat(newest);
         }
         // The moments the picture can show: to the camera before it, and to the next one if the
-        // title has handed that frame over already.
-        let next = self.frame(number + 1).filter(|f| f.joined).copied();
-        let first = if picture.joined {
-            picture.title - picture.step
-        } else {
-            picture.title
-        };
+        // title has handed that frame over already. The older one shows what lies before them: a
+        // picture that comes early does not make the moment jump to where its own begin.
+        let next = self.frame(newest + 1).filter(|f| f.joined).copied();
+        let older = self.older.filter(|_| picture.joined);
+        let older = older.and_then(|n| self.frame(n)).filter(|f| f.carried);
+        let older = older.copied();
+        let from = |f: &Frame| if f.joined { f.title - f.step } else { f.title };
+        let first = from(older.as_ref().unwrap_or(&picture));
         // Beyond the picture by twice what was asked for while the next one is late, and by no
         // more than a step.
         let beyond = (2.0 - 2.0 * self.behind).min(1.0);
@@ -289,11 +297,16 @@ impl Timeline {
             .max(self.shown.map_or(f64::MIN, |s| s.1))
             .clamp(first, last);
         self.shown = Some((now, to));
+        let (picture, next) = match older.filter(|f| to <= f.title) {
+            Some(older) => (older, Some(picture)),
+            None => (picture, next),
+        };
+        let number = picture.number;
         let since = to - picture.title;
         let ahead = (since / picture.step) as f32;
         // At its own moment the picture is as the title drew it.
         if ahead.abs() < 1.0e-3 {
-            return Some(flat);
+            return flat(number);
         }
         let last = number.checked_sub(1).and_then(|n| self.frame(n));
         let camera = if since < 0.0 {
@@ -594,6 +607,41 @@ mod tests {
             "no jump of a step (0.067)"
         );
         assert!(run.ahead.iter().all(|a| (-1.0..=1.0).contains(a)));
+    }
+
+    /// A picture that comes early: what lies between the two before it is still shown to its end,
+    /// only faster. Shown by the newest alone, the moment would jump to where that begins.
+    #[test]
+    fn an_early_picture_does_not_make_the_moment_jump() {
+        for behind in [1.0, 0.8] {
+            for early in [0.05, 0.1, 0.2] {
+                let mut intervals = vec![0.4; 24];
+                intervals[15] = early;
+                let run = run(&intervals, 0.4, behind);
+                let settled = &run.moved[90..];
+                let most = settled.iter().fold(0.0f64, |most, &m| most.max(m)) / mean(settled);
+                assert!(most < 3.0, "{behind}, {early} s: {most:.1} times the mean");
+            }
+        }
+    }
+
+    /// Pictures that take about as long as a phone does for them, in milliseconds: half a second for
+    /// most, and now and then a second.
+    #[test]
+    fn frames_as_uneven_as_a_phones_are_shown_without_jumps() {
+        let took = [
+            468, 451, 709, 482, 455, 433, 811, 442, 462, 517, 398, 466, 1204, 402, 377, 541, 463,
+            480, 316, 902, 385, 474, 449, 610, 391, 455, 472, 538, 344, 760, 418, 467,
+        ];
+        let intervals: Vec<f64> = (0..5)
+            .flat_map(|_| took)
+            .map(|ms: u32| f64::from(ms) / 1000.0)
+            .collect();
+        let run = run(&intervals, mean(&intervals), 1.0);
+        let settled = &run.moved[60..];
+        let jumps = settled.iter().filter(|&&m| m > 3.0 * mean(settled));
+        let share = jumps.count() as f64 / settled.len() as f64;
+        assert!(share < 0.002, "{:.2} % are jumps", 100.0 * share);
     }
 
     /// A whole step behind, every moment lies between two pictures, though some come late: there
