@@ -185,6 +185,8 @@ super::switches! {
         "Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824)";
     HOST_MEMORY_COPIES: Enum = "auto", Hle, Experimental, Value,
         "memcpy, memmove, memset of the title's own vcruntime140.dll from the host: on, off; auto = on with TEXTURE_WRITE_WATCH";
+    INFLATE_AT_ONCE: Bool = "off", Hle, Experimental, OnlyOne,
+        "zlib streams of the archives by libdeflate, which takes a stream whole; what it refuses goes to the one before";
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
     KEYS: List = "unset", Hle, Stable, Value,
@@ -203,6 +205,10 @@ super::switches! {
         "Offline, at data the packs lack: on = a movie ends or goes dark, other reads wait; length = dark to its end; wait";
     OFFLINE_GAPS_ASKER: Bool = "off", Hle, Experimental, Number,
         "Knows the movie library's reads from others, for clips outside movies.rpf without a first page", requires OFFLINE_GAPS;
+    PACK_PAGES: Int = "8", Hle, Experimental, Value,
+        "4 KB pages of each pack's entry table kept in memory, 8 to 1024. 256: about 8 MB with old packs, 40 MB with new ones";
+    PACK_UNSHOWN: Bool = "off", Hle, Experimental, OnlyOne,
+        "Streams in <pack folder>/gpk-unshown.bin (texture levels never shown) are not read; sets TEXTURE_DROP_TOP_MIP=2,retained";
     READ_CACHE: String = "unset", Hle, Experimental, Value,
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,

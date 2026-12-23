@@ -11,3 +11,4 @@ jmp_buf 192 bytes, pthread_mutex_t 64, struct sigaction 16, siginfo_t 104, the a
 with __sp at 248 and __pc at 256, mcontext with __ss at 16.
 sys/sysctl.h declares sysctlbyname alone: a runtime built with BAREMETAL_LIFT_FPCR_AH asks the system for
 hw.optional.arm.FEAT_AFP.
+TargetConditionals.h says "an iPhone, not a Mac": libdeflate (crates/baremetal-inflate) asks.

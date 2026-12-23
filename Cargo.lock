@@ -170,6 +170,7 @@ dependencies = [
  "baremetal-core",
  "baremetal-formats",
  "baremetal-gpu",
+ "baremetal-inflate",
  "baremetal-loader",
  "baremetal-pe",
  "baremetal-platform",
@@ -183,6 +184,15 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "zlib-rs",
+]
+
+[[package]]
+name = "baremetal-inflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "miniz_oxide",
  "zlib-rs",
 ]
 

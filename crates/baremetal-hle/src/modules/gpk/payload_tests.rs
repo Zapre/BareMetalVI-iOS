@@ -222,3 +222,33 @@ fn a_whole_pack_stands_in_for_streams_it_gave_up() {
     assert_eq!(inflate(true, &out, text().len()).unwrap(), vec![0; text().len()]);
     assert!(matches!(Pack::open(table(0)).unwrap().read_plain(0, &mut out), Err(Error::NoOriginal { .. })));
 }
+
+/// A stream of the list gets the short answer, whatever the request's codec, and nothing is read for it: not even the
+/// entry table. Its neighbour, and a request of another size, are served as ever.
+#[test]
+fn a_stream_that_is_never_shown_is_not_read() {
+    struct Gone(Vec<u8>, std::sync::atomic::AtomicBool);
+    impl Source for Gone {
+        fn size(&self) -> std::io::Result<u64> {
+            self.0.size()
+        }
+        fn read_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
+            assert!(!self.1.load(std::sync::atomic::Ordering::Relaxed), "read");
+            self.0.read_at(at, out)
+        }
+    }
+    let z = ZLIB.len() as u32;
+    let f = pack_of(&[ZLIB, WHOLE].concat(), &[(z, z, 48, z, RAW, 0), (z, text().len() as u32, 48 + u64::from(z), WHOLE.len() as u32, XZ, 0)], None);
+    let mut p = Pack::open(Gone(f, false.into())).unwrap();
+    p.unshown = unshown::tests::streams(2 * u64::from(z), &[(0, z)]);
+    p.src.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    for zlib in [true, false] {
+        assert_eq!(p.request_view(0, z, text().len(), zlib).unwrap().unwrap()[..], [0; 16]);
+    }
+    p.src.1.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(p.request_view(0, z - 1, text().len(), true).unwrap().is_none(), "another size: read plain");
+    assert_eq!(p.request_view(u64::from(z), z, text().len(), true).unwrap().unwrap()[..], text());
+    let mut plain = vec![0; ZLIB.len()];
+    p.read_plain(0, &mut plain).unwrap();
+    assert_eq!(plain, ZLIB, "a plain read still gives the original");
+}

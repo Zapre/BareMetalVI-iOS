@@ -14,6 +14,7 @@ baremetal-loader.workspace = true
 baremetal-pe.workspace = true
 baremetal-formats.workspace = true
 baremetal-zstd.workspace = true
+baremetal-inflate.workspace = true
 opus-pure.workspace = true
 miniz_oxide.workspace = true
 bcdec_rs.workspace = true
