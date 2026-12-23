@@ -14,6 +14,7 @@ use baremetal_backend::guest_descriptor::VIEW_TAG;
 // Also built for tests, which run where `host` cannot.
 pub(crate) mod paged;
 pub(crate) mod reclaim;
+mod table;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -239,7 +240,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -269,23 +270,7 @@ pub(crate) enum View {
 /// views, samplers) are kept for the run. Memory views and constant buffers
 /// at moving addresses grow it without bound (#53); `reclaim` frees them
 /// when no view heap names them, behind `BAREMETAL_VIEWS_RECLAIM`.
-struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
-    /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
-    free: Vec<u32>,
-    reclaim: reclaim::Marks,
-}
-
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    reclaim: reclaim::Marks::new(),
-});
+static VIEWS: table::Table = table::Table::new();
 impl View {
     /// The resource objects the view names.
     fn resources(&self) -> [usize; 2] {
@@ -373,37 +358,27 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
     if swept {
         reclaim::note_handle(handle);
     }
+    let hash = table::hash(&view);
     let mut due = false;
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
+    let mut reading = VIEWS.read();
+    let found = reading.find(hash, &view, swept);
+    let (i, generation) = match found {
+        Some(found) => found,
         None => {
-            let i = match views.free.pop() {
-                Some(i) => {
-                    views.list[i as usize].0 = view.clone();
-                    i
-                }
-                None => {
-                    views.list.push((view.clone(), 1));
-                    views.list.len() as u32 - 1
-                }
-            };
-            for r in view.resources().into_iter().filter(|&r| r != 0) {
-                views.by_resource.entry(r).or_default().push(i);
-            }
-            due = swept && reclaim::made();
-            views.index.insert(view, i);
-            i
+            // Not here yet: the table's lock, not waited for as a reader (the writers wait for those).
+            drop(reading);
+            let mut views = VIEWS.lock();
+            let (i, generation, new) = views.make(hash, &view, swept);
+            due = new && swept && reclaim::made();
+            reading = VIEWS.read();
+            (i, generation)
         }
     };
-    if swept {
-        views.reclaim.touch(i);
-    }
-    let generation = views.list[i as usize].1;
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
-    drop(views);
+    // Until here, so that a sweep that begins after this descriptor was made sees it in its heap.
+    drop(reading);
     #[cfg(target_vendor = "apple")]
     {
         let mut record = [0u8; 12];
@@ -427,31 +402,23 @@ pub(crate) fn span(this: This) -> Option<(u64, bool, usize)> {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    let mut views = VIEWS.lock();
+    for i in views.w.by_resource.remove(&resource).unwrap_or_default() {
+        // Entries freed through a view's other resource may hold another view by now. The view's
+        // other resource (a counter) keeps a stale entry, which `forget` of that resource skips.
+        if views.view(i).resources().contains(&resource) {
+            views.release(i);
         }
-        views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
     }
+    views.settle();
 }
 
-/// `f` over the view table's entries and its count of free ones, under its lock (the memory
-/// trace, `native::textures::memory_trace`).
+/// `f` over the views of the view table's entries, free ones included, and its count of free ones,
+/// under its lock (the memory trace, `native::textures::memory_trace`).
 #[cfg(target_vendor = "apple")]
-pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    f(&views.list, views.free.len())
+pub(crate) fn with_views<R>(f: impl FnOnce(&mut dyn ExactSizeIterator<Item = &View>, usize) -> R) -> R {
+    let views = VIEWS.lock();
+    f(&mut (0..VIEWS.len() as u32).map(|i| views.view(i)), views.unused())
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -464,8 +431,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_record(record)
 }
 
-/// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
-/// it must not record, forget or look up views itself.
+/// [`view`] without a copy of the view: `f` reads it in place.
 #[cfg(target_vendor = "apple")]
 pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R {
     if handle == 0 {
@@ -476,9 +442,10 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
     f(view_records().get(record).ok())
 }
 
-/// The view table, locked: the views of many records (a bound table's) are read in place under
-/// one lock. Held only to decode: dropped before anything that can record or forget a view.
-pub(crate) struct ViewRecords(std::sync::MutexGuard<'static, Views>);
+/// The view table, being read: the views of many records (a bound table's) are read in place, and
+/// none of them is written over until this is dropped. It keeps nobody waiting. Held only to
+/// decode: entries freed meanwhile are not used again before it goes.
+pub(crate) struct ViewRecords(table::Reading);
 
 /// Why a record names no view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,12 +461,12 @@ pub(crate) enum RecordError {
 pub(crate) fn view_records() -> ViewRecords {
     #[cfg(test)]
     VIEW_LOCKS.with(|n| n.set(n.get() + 1));
-    ViewRecords(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    ViewRecords(VIEWS.read())
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Locks of the view table this thread took to decode records ([`view_records`]).
+    /// Times this thread came to the view table to decode records ([`view_records`]).
     pub(crate) static VIEW_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -512,9 +479,9 @@ impl ViewRecords {
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
-        let view = self.0.list.get(i as usize).and_then(|(view, current)| (*current == generation).then_some(view));
-        reclaim::decoded(&self.0.reclaim, i, view);
-        view.ok_or(RecordError::Stale)
+        let view = self.0.get(i, generation);
+        reclaim::decoded(i, view);
+        view.map(|(view, _)| view).ok_or(RecordError::Stale)
     }
 }
 
@@ -1133,4 +1100,75 @@ pub(crate) mod tests {
         let w3d = super::image_words(&res3d, Some(&uav3d), true, 0);
         assert_eq!(((w3d[3] >> 12) & 0xF, (w3d[3] >> 16) & 0xF), (1, 1));
     }
+}
+
+/// Timing only: five threads record views of memory and constants (most made before) while one decodes
+/// tables of 32, as a frame's list recorders and the submitting thread do; the same work each run.
+/// `BAREMETAL_VIEWS_RECLAIM=1 cargo test --release -p baremetal-gpu --lib recording_beside -- --ignored --nocapture`
+#[cfg(test)]
+#[test]
+#[ignore = "timing, run by hand"]
+fn recording_beside_a_submission_timed() {
+    use std::time::{Duration, Instant};
+    const KNOWN: u64 = 200_000;
+    let view = |n: u64| {
+        if n.is_multiple_of(3) {
+            return View::Constant(0x10_0000_0000 + n * 256, 256);
+        }
+        let mut d = [0u32; 16];
+        (d[1], d[6], d[7], d[10], d[11]) = (1, 64, 16, (n * 64) as u32, 0x11);
+        View::Placed(false, [1; 14], d)
+    };
+    let number = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    // Between two views of a thread, and between two tables: what the threads do besides.
+    let (gap, table_gap) = (Duration::from_nanos(number("BENCH_GAP_NS", 2000)), Duration::from_nanos(number("BENCH_TABLE_GAP_NS", 3000)));
+    let busy = |t: Duration| {
+        let s = Instant::now();
+        while s.elapsed() < t {
+            std::hint::spin_loop();
+        }
+    };
+    let slots: Vec<std::sync::atomic::AtomicU64> = (0..4 * KNOWN as usize).map(|_| Default::default()).collect();
+    let at = |n: u64| &slots[4 * n as usize] as *const _ as u64;
+    for n in 0..KNOWN {
+        record(at(n), view(n));
+    }
+    let started = Instant::now();
+    let (recording, decoding) = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..5u64).map(|t| s.spawn(move || {
+            let mut own = [0u64; 4 * 64];
+            let (mut n, mut spent) = (t * 7919 + 1, Duration::ZERO);
+            for k in 0..60_000u64 {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                // One in 200 is new.
+                let v = view(if k % 200 == 0 { KNOWN + t * 1_000_000 + k } else { (n >> 33) % KNOWN });
+                let from = Instant::now();
+                record(&raw mut own[4 * (k as usize % 64)] as u64, v);
+                spent += from.elapsed();
+                busy(gap);
+            }
+            spent
+        })).collect();
+        let submit = s.spawn(|| {
+            let (mut n, mut spent, mut seen) = (1u64, Duration::ZERO, 0usize);
+            for _ in 0..40_000 {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let first = (n >> 33) % (KNOWN - 32);
+                let from = Instant::now();
+                let views = view_records();
+                for i in 0..32 {
+                    // SAFETY: a slot of `slots`.
+                    let r = unsafe { (at(first + i) as *const [u8; 12]).read() };
+                    seen += usize::from(views.get(r).is_ok());
+                }
+                drop(views);
+                spent += from.elapsed();
+                busy(table_gap);
+            }
+            assert_eq!(seen, 40_000 * 32);
+            spent
+        });
+        (threads.into_iter().map(|t| t.join().unwrap()).sum::<Duration>(), submit.join().unwrap())
+    });
+    println!("RESULT record {:.0} ns each, decode a table {:.0} ns, wall {:.1} ms", recording.as_nanos() as f64 / 300_000.0, decoding.as_nanos() as f64 / 40_000.0, started.elapsed().as_secs_f64() * 1e3);
 }
