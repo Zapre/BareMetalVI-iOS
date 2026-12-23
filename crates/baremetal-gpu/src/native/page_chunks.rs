@@ -13,7 +13,7 @@ use super::super::{
     regions::{PAGE, SPECIFIC},
 };
 use super::{Mapping, PageView};
-use baremetal_core::fast_hash::FxHashMap;
+use baremetal_core::fast_hash::{FxHashMap, FxHashSet};
 use std::{ops::Range, rc::Rc};
 
 const GROUP: usize = 1024;
@@ -185,7 +185,7 @@ impl Cache {
         // a high offset otherwise requires a dense prefix in each pool.
         let mut dense = MAX_WORDS;
         let mut combined = FxHashMap::<usize, Vec<[u64; 3]>>::default();
-        let mut paged = std::collections::HashSet::new();
+        let mut paged = FxHashSet::default();
         for group in &groups {
             paged.extend(group.paged.iter().copied());
             for &(pool, word, [short, long, cpu]) in &group.masks {
@@ -246,7 +246,7 @@ mod tests {
     fn check(view: &PageView, maps: &[Mapping], views: &[(u64, u64)], cpu: impl Fn(u64) -> bool) {
         let mut filtered = Vec::new();
         let mut pieces = Vec::new();
-        let mut paged = std::collections::HashSet::new();
+        let mut paged = FxHashSet::default();
         for m in maps {
             if give_back::in_a_view(views, m.at) {
                 paged.insert(m.pool);

@@ -1001,15 +1001,10 @@ pub(crate) struct StaticSamplers {
 }
 
 impl StaticSamplers {
-    /// `root` with the table's address at its offset.
-    fn args<'a>(t: Option<&Self>, root: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-        let Some(t) = t else { return root.into() };
-        let mut v = root.to_vec();
-        if v.len() < t.offset + 8 {
-            v.resize(t.offset + 8, 0);
-        }
-        v[t.offset..t.offset + 8].copy_from_slice(&t.table.gpuAddress().to_le_bytes());
-        v.into()
+    /// `root` with the table's address at its offset, put together in `room`.
+    fn args<'a>(t: Option<&Self>, root: &'a [u8], room: &'a mut Vec<u8>) -> &'a [u8] {
+        let Some(t) = t else { return root };
+        baremetal_backend::backend::with_address(room, root, t.offset, t.table.gpuAddress())
     }
 
     fn table(t: Option<&Self>) -> Option<&ProtocolObject<dyn MTLResource>> {
@@ -2132,8 +2127,9 @@ impl Metal {
         bound_static: &mut Option<usize>,
         held: &mut Held,
     ) {
-        let root = StaticSamplers::args(statics, &root.0);
-        if !root.is_empty() && held.args_changed(0, &root) {
+        let mut rooms = std::mem::take(&mut held.rooms);
+        let root = StaticSamplers::args(statics, &root.0, &mut rooms[0]);
+        if !root.is_empty() && held.args_changed(0, root) {
             // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
             unsafe {
                 e.setBytes_length_atIndex(
@@ -2143,6 +2139,7 @@ impl Metal {
                 )
             };
         }
+        held.rooms = rooms;
         if let Some(t) = StaticSamplers::table(statics) {
             let key = t as *const ProtocolObject<dyn MTLResource> as usize;
             if *bound_static != Some(key) {
@@ -2179,14 +2176,16 @@ impl Metal {
         let fragment = d.fragment_root.as_ref().unwrap_or(root);
         let object = d.object_root.as_ref().unwrap_or(root);
         let (vs, ps, os) = (pipeline.vs_static.as_ref(), pipeline.ps_static.as_ref(), pipeline.object_static.as_ref());
+        let mut rooms = std::mem::take(&mut sent.held.rooms);
+        let [of_root, of_fragment, of_object] = &mut rooms;
         let (root, fragment, object) = (
-            StaticSamplers::args(vs, &root.0),
-            StaticSamplers::args(ps, &fragment.0),
-            StaticSamplers::args(os, &object.0),
+            StaticSamplers::args(vs, &root.0, of_root),
+            StaticSamplers::args(ps, &fragment.0, of_fragment),
+            StaticSamplers::args(os, &object.0, of_object),
         );
         // SAFETY: setBytes copies the bytes before returning.
         unsafe {
-            if !root.is_empty() && sent.held.args_changed(if mesh.is_some() { 1 } else { 0 }, &root) {
+            if !root.is_empty() && sent.held.args_changed(if mesh.is_some() { 1 } else { 0 }, root) {
                 let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
                 if mesh.is_some() {
                     e.setMeshBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
@@ -2194,14 +2193,15 @@ impl Metal {
                     e.setVertexBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
                 }
             }
-            if mesh.is_some_and(|m| m.object) && !object.is_empty() && sent.held.args_changed(2, &object) {
+            if mesh.is_some_and(|m| m.object) && !object.is_empty() && sent.held.args_changed(2, object) {
                 e.setObjectBytes_length_atIndex(NonNull::new(object.as_ptr().cast_mut().cast()).unwrap(), object.len(), ARGUMENT_BUFFER);
             }
-            if !fragment.is_empty() && sent.held.args_changed(3, &fragment) {
+            if !fragment.is_empty() && sent.held.args_changed(3, fragment) {
                 let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
                 e.setFragmentBytes_length_atIndex(p, fragment.len(), ARGUMENT_BUFFER);
             }
         }
+        sent.held.rooms = rooms;
         for (t, stage) in [
             (vs, if mesh.is_some() { MTLRenderStages::Mesh } else { MTLRenderStages::Vertex }),
             (os, MTLRenderStages::Object),
@@ -6860,6 +6860,8 @@ impl SentRender {
 struct Held {
     on: bool,
     args: [Option<Vec<u8>>; 4],
+    /// Where [`StaticSamplers::args`] puts arguments together.
+    rooms: [Vec<u8>; 3],
     used: baremetal_core::fast_hash::HashSet<(usize, usize, usize)>,
 }
 

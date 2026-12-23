@@ -458,6 +458,13 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// last gone through (`textures::tops`).
     pub(super) named_firsts: u64,
     pub(super) trimmed_named: u64,
+    /// The walk that named what every segment held and the submission being made read, with the
+    /// segments queued until then ([`Self::lend_names`]).
+    pub(super) names_walked: Option<(u64, u64)>,
+    /// `BAREMETAL_NAMES_LEND`: [`Self::lend_names`] does.
+    pub(super) names_lend: bool,
+    /// This pump's work was all walked for names, and those are kept (`Budget::named`).
+    names_lent: bool,
     /// Textures heap entries show that the budget made again as their mip tails (`shrink.rs`).
     pub(super) shrunk: HashSet<usize>,
     /// Host textures to be filled before entries show them (`textures/incoming.rs`).
@@ -669,6 +676,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed_pool_gen: 0,
             named_firsts: 0,
             trimmed_named: 0,
+            names_walked: None,
+            names_lend: baremetal_core::switches::NAMES_LEND.on(),
+            names_lent: false,
             shrunk: Default::default(),
             incoming: super::textures::incoming::Incoming::from_env(),
             marks: super::textures::marks::Marks::from_env(),
@@ -880,14 +890,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_vendor = "apple")]
         self.keep_heap_draw_sources(segments.iter().map(|(l, _)| l));
         self.sync_dirty();
+        self.lend_names();
         self.submit_synced(queue, segments);
         self.let_named_go(named);
+    }
+
+    /// The next submission is the one whose names were just looked for and are kept. Its pump takes
+    /// them for what its work names, with what the title wrote into the tables since, unless there
+    /// was another walk meanwhile or something else was queued.
+    pub(super) fn lend_names(&mut self) {
+        let walked = self.names_walked.take();
+        self.names_lent = walked.is_some_and(|(walk, segments)| {
+            self.names_lend && self.host.last_walk() == Some(walk) && self.stats.segments == segments
+        });
     }
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         self.push_segments(queue, segments);
         self.pump();
+        self.names_lent = false;
     }
 
     /// [`Self::submit_synced`] and then [`Self::signal_queue`] on the same queue, pumped once: with
@@ -902,6 +924,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.push_segments(queue, segments);
         self.push_signal(queue, fence, initial, value);
         self.pump();
+        self.names_lent = false;
     }
 
     fn push_segments(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
@@ -1136,6 +1159,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             queue_fences,
             pending_epochs,
             named_firsts,
+            names_lent,
             fold_signals,
             ..
         } = self;
@@ -1200,7 +1224,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
             let track_epochs = super::textures::tops::epochs_tracked(budget.limit, *cold_heap_evict, super::textures::tops::on());
-            let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
+            let executed_named = track_epochs.then(|| {
+                let since = if *names_lent { host.named_since() } else { None };
+                *names_lent = since.is_some();
+                since.unwrap_or_else(|| host.resources_named(refs.iter().copied()))
+            });
             let ours = back.next(host, queue);
             let epoch_sig = if track_epochs {
                 let entry = match queue_fences.entry(queue) {
@@ -1240,14 +1268,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         *gpu_epoch += 1;
                         let epoch = *gpu_epoch;
                         let serial = budget.serial;
-                        for key in named {
+                        let mut stamp = |key: usize| {
                             let owner = copies_of.get(&key).map_or(key, |&(o, _)| o);
                             if let Some(t) = textures.get_mut(&owner) {
                                 t.used = serial;
                                 *named_firsts += u64::from(t.last_named_epoch == 0);
                                 t.last_named_epoch = epoch;
                             }
+                        };
+                        if *names_lent {
+                            budget.named().for_each(&mut stamp);
                         }
+                        named.into_iter().for_each(stamp);
                         if !queue_fences.is_empty() {
                             while let Some((_, fences)) = pending_epochs.front() {
                                 if !fences.iter().all(|(f, v)| host.backend.completed(f) >= *v) {
@@ -1264,9 +1296,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                     }
                     #[cfg(target_vendor = "apple")]
-                    if trace_heap {
+                    let lists = if trace_heap {
                         executed.push(lists);
-                    }
+                        Vec::new()
+                    } else {
+                        lists
+                    };
+                    host.keep_commands(lists);
                     let mut actions = actions.borrow_mut();
                     for (n, ..) in &folded {
                         actions.remove(n);

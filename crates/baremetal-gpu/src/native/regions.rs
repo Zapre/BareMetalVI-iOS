@@ -24,7 +24,6 @@
 //! of its pages is one the GPU can reach.
 
 use baremetal_core::fast_hash::FxHashMap;
-use std::collections::HashMap;
 
 /// A title page: what the page table has an entry for.
 pub const PAGE: u64 = 1 << 16;
@@ -80,7 +79,7 @@ pub fn by_mapping(value: Option<&str>, default: bool) -> bool {
 /// that is not for the CPU only, but for a page a much shorter mapping gives to the CPU alone
 /// (the title maps its streaming pool whole for the GPU, and pages of it again, one by one,
 /// into the address space it made for the CPU).
-pub fn reachable(pieces: &[Piece]) -> HashMap<usize, Vec<u64>> {
+pub fn reachable(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
     // Pieces of one kind and length leave one mask of pages a pool, written a word at a time. A piece
     // for the GPU counts over CPU-only ones of `pages / SPECIFIC + 1` pages and more: that is its
     // length here, and all that no CPU-only piece is long enough for have the same.
@@ -159,7 +158,7 @@ fn shown(mut masks: Vec<Mask>) -> Vec<u64> {
 }
 
 /// [`reachable`] page by page, for any number of lengths.
-fn reachable_by_length(pieces: &[Piece]) -> HashMap<usize, Vec<u64>> {
+fn reachable_by_length(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
     // Per page: the pages of the shortest mapping for the GPU and for the CPU only (0: none).
     let mut least: FxHashMap<usize, Vec<[u32; 2]>> = FxHashMap::default();
     for p in pieces.iter().filter(|p| p.len != 0) {
@@ -788,7 +787,7 @@ mod tests {
             maps.sort_unstable_by_key(|m| m.pool);
             assert_eq!(reachable(&maps), expected, "round {round}");
             maps.retain(|m| !m.cpu_only);
-            let pages = |of: &HashMap<usize, Vec<u64>>| of.values().flatten().map(|w| w.count_ones()).sum::<u32>();
+            let pages = |of: &FxHashMap<usize, Vec<u64>>| of.values().flatten().map(|w| w.count_ones()).sum::<u32>();
             hidden += u32::from(pages(&reachable(&maps)) > pages(&expected));
             kinds += usize::from(longest == 90);
         }

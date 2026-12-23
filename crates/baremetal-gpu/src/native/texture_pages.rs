@@ -15,7 +15,7 @@
 //! a command names, which keeps its own run) reads zeros there and its writes are dropped. Off by
 //! default until a phone run compares (`memory by kind: pool pages under sampled textures`).
 
-use std::collections::HashMap;
+use baremetal_core::fast_hash::FxHashMap;
 
 /// Bytes of a page of the page table ([`super::addr::PAGE`]).
 const PAGE: u64 = super::addr::PAGE;
@@ -29,8 +29,9 @@ pub(crate) fn on() -> bool {
 /// The pool pages that lie wholly inside the title memory of sampled textures.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct TexturePages {
-    /// Per pool, a bit per page.
-    bits: HashMap<usize, Vec<u64>>,
+    /// Per pool, a bit per page. Asked for every page of every pool while the runs follow the
+    /// mappings.
+    bits: FxHashMap<usize, Vec<u64>>,
     /// Bytes of those pages.
     pub bytes: u64,
 }
@@ -39,7 +40,7 @@ impl TexturePages {
     /// From `(pool, offset, length)` ranges of sampled textures' memory: the pages wholly inside
     /// one of them (a page a range only begins or ends in may hold something else too).
     pub(crate) fn build(ranges: impl IntoIterator<Item = (usize, u64, u64)>) -> TexturePages {
-        let mut bits: HashMap<usize, Vec<u64>> = HashMap::new();
+        let mut bits: FxHashMap<usize, Vec<u64>> = FxHashMap::default();
         let mut pages = 0u64;
         for (pool, offset, len) in ranges {
             let (first, end) = (offset.div_ceil(PAGE), offset.saturating_add(len) / PAGE);

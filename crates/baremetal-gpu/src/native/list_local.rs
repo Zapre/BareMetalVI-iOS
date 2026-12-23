@@ -899,26 +899,22 @@ impl FastState<Metal> {
     }
 
     fn resolve_roots_span(&self, t: &MetalTitle, span: Span) -> Vec<Option<Root<Metal>>> {
-        let entries = &self.root_entries[span.range()];
-        let mut out = Vec::with_capacity(entries.len());
-        for &entry in entries {
-            out.push(match entry {
-                FastRootEntry::None => None,
-                FastRootEntry::View(a) => Some(Root::View(a)),
-                FastRootEntry::Table(h_slot, idx) => {
-                    Some(Root::Table(self.heaps[h_slot as usize].get(t).clone(), idx))
-                }
-                FastRootEntry::Constants(w) => Some(Root::Constants(self.root_words[w.range()].to_vec())),
-            });
-        }
-        out
+        use super::textures::bake::RootRef;
+        t.host.command_roots(self.root_entries[span.range()].iter().map(|&entry| {
+            Some(match entry {
+                FastRootEntry::None => return None,
+                FastRootEntry::View(a) => RootRef::View(a),
+                FastRootEntry::Table(h_slot, idx) => RootRef::Table(self.heaps[h_slot as usize].get(t), idx),
+                FastRootEntry::Constants(w) => RootRef::Constants(&self.root_words[w.range()]),
+            })
+        }))
     }
 
-    fn resolve_vertex_span(&self, span: Span) -> Vec<(usize, u64, u32)> {
+    fn resolve_vertex_span(&self, t: &MetalTitle, span: Span) -> Vec<(usize, u64, u32)> {
         if span.len == 0 {
             Vec::new()
         } else {
-            self.vertex_entries[span.range()].to_vec()
+            t.host.command_vertex(&self.vertex_entries[span.range()])
         }
     }
 
@@ -992,10 +988,10 @@ impl FastCmd {
                     root: fast.resolve_roots_span(t, *roots),
                     heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
                     targets: match l.sets.get(t, *targets) {
-                        Some(set) => set.clone(),
+                        Some(set) => t.host.command_targets(set),
                         None => Targets { color: Vec::new(), depth: None },
                     },
-                    vertex: fast.resolve_vertex_span(*vertex),
+                    vertex: fast.resolve_vertex_span(t, *vertex),
                     index: *index,
                     state: *state,
                     call: *call,
@@ -1093,7 +1089,9 @@ pub(super) fn build_segments(
         return vec![(l.list.with_cmds_and_notes(cmds), l.waits_slice().to_vec())];
     }
     let done_len = l.done.len();
-    let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
+    let mut counts = vec![0; done_len + 1];
+    l.fast.cmds.iter().for_each(|(seg, ..)| counts[(*seg).min(done_len)] += 1);
+    let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = counts.into_iter().map(Vec::with_capacity).collect();
     for (seg, pos, fcmd) in &l.fast.cmds {
         fcmd.each_cmd(l, t, |cmd| by_seg[(*seg).min(done_len)].push((*pos, cmd)));
     }

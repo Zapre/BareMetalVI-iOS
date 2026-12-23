@@ -21,7 +21,7 @@ type Heap = (u64, *const ());
 struct Clean {
     dependencies: Option<Dependencies>,
     ranges: BTreeMap<usize, usize>,
-    written: Option<HashMap<(usize, usize), Written>>,
+    written: HashMap<(usize, usize), Written>,
 }
 
 #[derive(Default)]
@@ -38,6 +38,8 @@ pub(super) struct CleanTables {
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
     scratch: RefCell<Vec<(usize, usize)>>,
+    /// Cleared ones, for the next tables.
+    room: RefCell<Vec<Written>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -45,15 +47,43 @@ pub(super) struct Preparation<'a>(&'a CleanTables);
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.0.active.set(false);
-        self.0.entries.borrow_mut().clear();
-        self.0.partial.borrow_mut().clear();
+        self.0.clear();
     }
 }
 
 impl CleanTables {
-    pub fn begin(&self, enabled: bool) -> Preparation<'_> {
-        self.entries.borrow_mut().clear();
+    /// Heaps whose maps are kept from one submission to the next, and written tables.
+    const HEAPS: usize = 16;
+    const ROOM: usize = 1024;
+
+    /// Forgets every table. The memory it was noted in stays for the next submission.
+    fn clear(&self) {
+        let mut entries = self.entries.borrow_mut();
+        for clean in entries.values_mut() {
+            clean.dependencies = None;
+            clean.ranges.clear();
+            self.make_room(clean);
+        }
+        if entries.len() > Self::HEAPS {
+            entries.clear();
+        }
         self.partial.borrow_mut().clear();
+    }
+
+    fn make_room(&self, clean: &mut Clean) {
+        let mut room = self.room.borrow_mut();
+        for (_, mut written) in clean.written.drain() {
+            if room.len() < Self::ROOM {
+                written.records.clear();
+                written.keys.clear();
+                written.written_epoch = 0;
+                room.push(written);
+            }
+        }
+    }
+
+    pub fn begin(&self, enabled: bool) -> Preparation<'_> {
+        self.clear();
         self.active.set(enabled);
         Preparation(self)
     }
@@ -112,7 +142,7 @@ impl CleanTables {
         let clean = entries.entry((addr, id)).or_default();
         if clean.dependencies != Some(dependencies) {
             clean.ranges.clear();
-            clean.written = None;
+            self.make_room(clean);
             clean.dependencies = Some(dependencies);
         }
         // Extend the left neighbour in place. Only absorbed ranges to
@@ -146,7 +176,7 @@ impl CleanTables {
             {
                 return None;
             }
-            Some(clean.written.get_or_insert_with(HashMap::default).entry((first, end)).or_default())
+            Some(clean.written.entry((first, end)).or_insert_with(|| self.room.borrow_mut().pop().unwrap_or_default()))
         }).ok()
     }
 
@@ -182,9 +212,7 @@ impl CleanTables {
     }
 
     fn cut(clean: &mut Clean, first: usize, end: usize) {
-        if let Some(written) = &mut clean.written {
-            written.retain(|&(a, b), _| end <= a || b <= first);
-        }
+        clean.written.retain(|&(a, b), _| end <= a || b <= first);
         let hit: Vec<(usize, usize)> = clean
             .ranges
             .range(..end)
@@ -271,6 +299,48 @@ mod tests {
         assert_eq!(clean.gaps((7, h, 10, 12), other), [(10, 12)]);
         clean.mark((7, h, 10, 12), other);
         assert_eq!(clean.gaps((7, h, 10, 40), deps), [(10, 40)], "marks under other dependencies replace the old");
+    }
+
+    /// What one submission noted is gone in the next, though its memory is used again.
+    #[test]
+    fn a_new_scope_starts_as_one_never_used() {
+        let kept = CleanTables::default();
+        let mut n = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |m: usize| {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            (n >> 11) as usize % m
+        };
+        let mut found = 0;
+        for _ in 0..600 {
+            let fresh = CleanTables::default();
+            let _scopes = (kept.begin(true), fresh.begin(true));
+            for _ in 0..below(80) {
+                let first = below(6) * 8;
+                let table = (1 + below(12) as u64, std::ptr::without_provenance(1 + below(2)), first, first + 1 + below(20));
+                let deps = Dependencies { memory: below(8) as u64 / 7, resources: 1, spans: 1 };
+                match below(6) {
+                    0..3 => [&kept, &fresh].iter().for_each(|t| t.mark(table, deps)),
+                    3 => [&kept, &fresh].iter().for_each(|t| t.invalidate(table.0, table.2, table.3)),
+                    _ => {}
+                }
+                let (a, b) = (kept.written(table, deps), fresh.written(table, deps));
+                assert_eq!(a.is_some(), b.is_some());
+                if let (Some(mut a), Some(mut b)) = (a, b) {
+                    assert_eq!((&a.records, &a.keys, a.written_epoch), (&b.records, &b.keys, b.written_epoch));
+                    let note = below(200);
+                    for w in [&mut *a, &mut *b] {
+                        w.records.push([note as u8; 12]);
+                        w.keys.push(note);
+                        w.written_epoch = note as u64;
+                    }
+                    found += 1;
+                }
+                assert_eq!(kept.gaps(table, deps), fresh.gaps(table, deps));
+            }
+        }
+        assert!(found > 2000, "{found}");
     }
 
     #[test]
