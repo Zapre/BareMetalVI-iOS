@@ -5470,6 +5470,35 @@ fn overlapping_heaps_follow_the_remapped_buffer_slot() {
     std::hint::black_box(records);
 }
 
+/// Views past the 4,096 that are tried again at every change show the pages there are as soon as
+/// their first one is mapped, as the ones before them do, and not only once every page is.
+#[test]
+fn a_null_view_past_the_retry_list_shows_the_pages_there_are() {
+    use crate::descriptor::{View, record};
+    const PAGE: usize = 65536;
+    let h = NativeHost::new(Recording::default());
+    let records = vec![0u32; 8 * 4104];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4104).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 1 << 20, memory_entry: None };
+    let va = 0x7100_0000;
+    for i in 0..4104usize {
+        let handle = start + 32 * i as u64;
+        // All but the last eight over a page that never comes.
+        let at = if i < 4096 { va + 64 * PAGE } else { va + PAGE - 256 + 16 * (i - 4096) };
+        record(handle, View::Constant(at as u64, 512));
+        assert!(h.mirror(handle).is_err());
+    }
+    let shown = || (4096..4104).filter(|i| heap.heap.borrow().get(i).is_some_and(|e| e.1 == 512)).count();
+    h.refresh_spans();
+    assert_eq!(shown(), 0);
+    h.memory.mapped(va, PAGE, &pool, 0);
+    h.refresh_spans();
+    h.follow_title_pages();
+    assert_eq!(shown(), 8, "the first page is there, the second reads as zeros");
+    std::hint::black_box(records);
+}
+
 #[test]
 fn overlapping_heaps_recover_the_unmapped_slot() {
     use crate::descriptor::{View, record};

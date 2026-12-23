@@ -197,6 +197,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// the view's range: tried again when the pool table changes over that range
     /// (`NativeHost::refresh_spans`).
     pub unmapped: std::cell::RefCell<std::collections::BTreeMap<usize, (u64, u64)>>,
+    /// Those `unmapped` had no room for, by the page they wait for.
+    pub waiting: std::cell::RefCell<super::waiting_views::WaitingViews>,
     /// The entries that show a plane of a depth texture's writable twin (an unordered access
     /// view of the depth texture, `NativeHost::twin_plane`), with the depth texture's key.
     pub twin_uavs: std::cell::RefCell<Entries<usize>>,

@@ -380,6 +380,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) published: Option<Arc<super::off_lock::Published<B>>>,
     /// The byte budget of host texture copies ([`Self::keep_to_budget`]).
     pub(super) budget: super::textures::Budget,
+    /// Which textures still own the pages counted as theirs (`BAREMETAL_POOL_TEXTURE_PAGES`).
+    pub(super) texture_owners: super::texture_pages::Owners,
     /// GPU-written textures waiting to be copied back into title memory.
     pub(super) back: super::textures::Back<B>,
     /// Keys of textures realized but not yet uploaded once.
@@ -627,6 +629,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             #[cfg(any(test, target_vendor = "apple"))]
             published: None,
             budget: Default::default(),
+            texture_owners: Default::default(),
             back,
             unloaded: Default::default(),
             barrier_owned: Default::default(),

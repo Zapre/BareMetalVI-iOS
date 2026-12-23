@@ -64,6 +64,7 @@ pub(crate) mod table_patch;
 pub(crate) mod pool_hit;
 pub(crate) mod gpu_stop;
 pub(crate) mod texture_pages;
+pub(crate) mod waiting_views;
 pub mod give_back;
 pub mod console_state;
 mod command_verify;

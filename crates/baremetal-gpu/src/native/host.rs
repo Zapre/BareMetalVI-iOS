@@ -327,6 +327,8 @@ mod submission;
 mod table_clean;
 #[path = "trace_hooks.rs"]
 mod trace_hooks;
+#[path = "view_holes.rs"]
+mod view_holes;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, GuestFeedback, GuestJob};
@@ -485,7 +487,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     runs_fresh: Cell<u64>,
     /// Pool pages only sampled textures lie on (`texture_pages`), as the title last counted
     /// them, how many times it did, and the count the runs were last cut by.
-    texture_pages: RefCell<Rc<super::texture_pages::TexturePages>>,
+    texture_pages: RefCell<super::texture_pages::Count>,
     texture_pages_counted: Cell<u64>,
     texture_pages_cut: Cell<u64>,
     /// `BAREMETAL_POOL_RUNS_IDLE`: the marks of the pages shaders reach (`super::use_marks`).
@@ -1823,6 +1825,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Vec::new()
             };
             entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+            entries.extend(heap.waiting.borrow_mut().ready(changed.as_deref(), |at| self.memory.any_mapped(at, 1)));
             #[cfg(test)]
             SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
             entries.sort_unstable();
@@ -3015,6 +3018,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own_buffers: RefCell::new(super::list::OwnShown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             unmapped: Default::default(),
+            waiting: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -4482,8 +4486,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Err(e) => {
                         // Tried again when the title maps memory (a null record is not a view).
                         let mut unmapped = heap.unmapped.borrow_mut();
-                        if addr != 0 && size != 0 && unmapped.len() < UNMAPPED_ENTRIES {
-                            unmapped.insert(index, (addr, u64::from(size)));
+                        if addr != 0 && size != 0 {
+                            if unmapped.len() < UNMAPPED_ENTRIES {
+                                unmapped.insert(index, (addr, u64::from(size)));
+                            } else {
+                                heap.waiting.borrow_mut().wait(index, addr);
+                            }
                         }
                         drop(unmapped);
                         // Tried again once the pages under it change: a gap the title maps
@@ -5809,7 +5817,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (chunk, frame) = (live.chunk(), crate::frame::current());
         // `BAREMETAL_POOL_TEXTURE_PAGES=1`: pages only sampled textures lie on get no run, and a
         // run that holds one is cut around it once the title's count of them changed.
-        let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().clone());
+        let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().hidden().clone());
         let counted = self.texture_pages_counted.get();
         // Only new runs leave those pages out unless `BAREMETAL_POOL_TEXTURE_PAGES_RECUT=1`: a run
         // cut again goes, but its buffer stays while heap entries, pair descriptors and page tables
@@ -5877,10 +5885,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The title's count of the pool pages only sampled textures lie on (`texture_pages`): with
     /// `BAREMETAL_POOL_TEXTURE_PAGES=1` the runs leave them out from the next page table on.
     pub(crate) fn set_texture_pages(&self, pages: super::texture_pages::TexturePages) {
-        if **self.texture_pages.borrow() == pages {
+        if !self.texture_pages.borrow_mut().set(pages) {
             return;
         }
-        *self.texture_pages.borrow_mut() = Rc::new(pages);
+        self.texture_pages_changed();
+    }
+
+    /// A lookup reached, or a command named, bytes `[at, at + size)` of pool `id`: pages counted as
+    /// a texture's get their view back (`BAREMETAL_POOL_TEXTURE_PAGES_OWNED`).
+    #[inline]
+    pub(crate) fn texture_pages_in_use(&self, id: usize, at: u64, size: u64) {
+        if super::texture_pages::on() && super::texture_pages::owned() && self.texture_pages.borrow_mut().in_use(id, at, size) {
+            self.texture_pages_changed();
+        }
+    }
+
+    fn texture_pages_changed(&self) {
         self.texture_pages_counted.set(self.texture_pages_counted.get() + 1);
         if super::texture_pages::on() {
             self.runs_fresh.set(u64::MAX);
@@ -5890,7 +5910,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Bytes of pool pages only sampled textures lie on, and of the runs' pages now.
     pub(crate) fn texture_pages_bytes(&self) -> (u64, u64) {
         let runs = self.regions.as_ref().map_or(0, |r| r.borrow().census().bytes);
-        (self.texture_pages.borrow().bytes, runs)
+        (self.texture_pages.borrow().hidden().bytes, runs)
     }
 
     /// The part of a page table's stamp that says which runs of pages there are.
@@ -5922,6 +5942,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_held_run(id, at, size, root);
             return run;
         }
+        self.texture_pages_in_use(id, at, size);
         let frame = crate::frame::current();
         let newly = self.live.as_ref().is_some_and(|live| live.mark(id, base, len, at, size));
         if newly || self.runs_fresh.get() != frame {
@@ -5935,6 +5956,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[inline]
     fn note_held_run(&self, id: usize, at: u64, size: u64, root: bool) {
+        self.texture_pages_in_use(id, at, size);
         self.runs_idle.borrow_mut().asked(id, at, crate::frame::current());
         super::pool_trace_sink::ask(id, at, size, root);
     }
@@ -6088,12 +6110,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let in_stream = stream.is_some_and(|s| s.pool == pool.id);
             state.seen.note(address, run, in_stream, frame);
             idle.marked(pool.id, at, run.is_some(), frame);
+            view_holes::page(pool.id, at, run.is_some(), || self.texture_pages.borrow().hidden().has(pool.id, at / super::regions::PAGE));
+            self.texture_pages_in_use(pool.id, at, 1);
             if wrote { idle.wrote(pool.id, at); }
             if let Some(t) = traced.as_mut() {
                 t.push(super::pool_trace::Mark { pool: pool.id as u64, page: (at / super::regions::PAGE) as u32, held: run.is_some(), wrote });
             }
         }
         idle.swept(frame);
+        self.say_view_holes();
         super::pool_trace_sink::sweep(frame, traced, || {
             (self.backend.allocated_bytes(), self.spans.borrow().keys().map(|&(_, size)| size as u64).sum())
         });
@@ -6425,6 +6450,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             unmapped: Default::default(),
+            waiting: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),

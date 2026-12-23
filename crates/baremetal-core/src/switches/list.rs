@@ -506,6 +506,8 @@ super::switches! {
         "With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none";
     POOL_TEXTURE_PAGES: Bool = "off", Gpu, Experimental, Number,
         "With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (it reads host copies)";
+    POOL_TEXTURE_PAGES_OWNED: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "With POOL_TEXTURE_PAGES=1: only textures that still own their memory and pages nothing reads as a buffer; 0: all";
     POOL_TEXTURE_PAGES_RECUT: Bool = "off", Gpu, Experimental, Number,
         "With POOL_TEXTURE_PAGES=1, 1: runs already made are cut again when the title's count changes (kept buffers pile up)";
     POOL_PAGES_KEEP: Bool = "off", Gpu, Experimental, Number,
@@ -774,12 +776,16 @@ super::switches! {
         "Logs the name and Metal error of each compute pipeline that fails in the warm-up before the title";
     TRACE_WATCH: Bool = "off", Gpu, Diagnostic, Set,
         "Logs watch-dirty uploads of 853x480 format-26 textures and a periodic upload count summary";
+    TRACE_VIEW_HOLES: Bool = "off", Gpu, Diagnostic, Number,
+        "Every 10 s, one line: views with a hole, pages reached by address without a view, and how many stayed so for 10 s";
     TRACE_WRITES: Bool = "off", Gpu, Diagnostic, Set,
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
     TWIN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 caches depth-twin texture lookups and scans only bound slots; verify compares (#1, expires 2026-12-17)";
+    UNMAPPED_VIEWS_ALL: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "Null buffer views past the 4,096 tried again wait for their first page; 0: null until all pages are mapped";
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
