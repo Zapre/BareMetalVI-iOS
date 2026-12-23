@@ -16,7 +16,7 @@ mod shader;
 use crate::frame_time;
 use crate::gfx::{Encoding, Texture};
 use crate::metal::{Metal, Queue};
-use baremetal_backend::smooth::board::{Board, FlowOf, Kept, Shot};
+use baremetal_backend::smooth::board::{Board, FlowOf, Kept, PICTURES, Shot};
 use baremetal_backend::smooth::judge::{Fit, ROWS, fit, half, row};
 use baremetal_backend::smooth::view::View;
 use baremetal_backend::smooth::warp::{Flow, ONE_SHOT, Warp};
@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-/// Textures of one kind: the two pictures shown from, one still being drawn from, and two on their
+/// Textures of one kind: those of the pictures kept, one still being drawn from, and two on their
 /// way through the GPU.
-const MOST: usize = 5;
+const MOST: usize = PICTURES + 3;
 /// Every how many frames some rows of the flow texture are read back to judge the camera.
 const JUDGE_EVERY: u32 = 4;
 

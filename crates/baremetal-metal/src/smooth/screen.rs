@@ -340,7 +340,7 @@ pub(super) fn spawn(
     let queue = m.dev.newCommandQueue().ok_or("no command queue")?;
     queue.setLabel(Some(&NSString::from_str("smooth")));
     let mut carrier = Carrier::new(&m.dev, &library)?;
-    check::run(&m.dev, &queue, &hub.flows, &mut carrier);
+    check::run(&m.dev, &queue, &hub.flows, &mut carrier)?;
     let mut screen = Screen {
         hub,
         layer: layer.retain(),

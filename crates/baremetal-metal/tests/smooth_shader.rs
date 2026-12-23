@@ -289,7 +289,7 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
     };
     let one = |yes: bool, of: f32| if yes { of } else { 0.0 };
     let known = |w: &baremetal_backend::smooth::warp::Way| {
-        let seen = one(w.seen[0], 1.0) + one(w.seen[1], 2.0);
+        let seen = one(w.seen[0], 1.0) + one(w.seen[1], 2.0) + one(w.bar, 4.0);
         [w.trust, seen, 0.0, 0.0]
     };
     let (flat, known) = (
@@ -430,11 +430,12 @@ fn differ(a: &[u32], b: &[u32]) -> f64 {
 }
 
 /// Runs both sides on `case` and compares every step. A number at the edge of a cell or of a rank
-/// may fall to either side of it, so a texel in a thousand may differ.
-fn compare(name: &str, case: &Case, depth_format: bool, two: bool) {
+/// may fall to either side of it, so a texel in a thousand may differ. Returns how many cells are in
+/// or beside a film's black bar, if there was something to compare with.
+fn compare(name: &str, case: &Case, depth_format: bool, two: bool) -> Option<usize> {
     let Some(program) = program() else {
         eprintln!("no C++ compiler: the shader was not compared (set CXX)");
-        return;
+        return None;
     };
     let over = overlay();
     let got = ran(program, name, case, &over, depth_format, two);
@@ -459,11 +460,13 @@ fn compare(name: &str, case: &Case, depth_format: bool, two: bool) {
     let count = |of: &dyn Fn(&[f32; 4]) -> bool| want.known.iter().filter(|k| of(k)).count();
     let n = want.known.len();
     let (landed, trusted) = (count(&|k| k[1] % 2.0 == 1.0), count(&|k| k[0] > 0.5));
-    println!("  of {n}: landed {landed}, trusted {trusted}");
+    let bars = count(&|k| k[1] >= 4.0);
+    println!("  of {n}: landed {landed}, trusted {trusted}, in a film's bars {bars}");
     assert!(
         landed * 20 > n,
         "{name}: only {landed} cells show something"
     );
+    Some(bars)
 }
 
 #[test]
@@ -490,21 +493,34 @@ fn the_shader_goes_without_a_camera_from_a_depth_format_and_without_the_older_pi
     compare("alone", &shot(moves, 0.05, -0.5, false), false, false);
 }
 
-/// A film's bars, and a black thing between them.
+/// A film's bars, lying or upright, and a black thing between them; and the same thing alone, before
+/// a sky as black as it is.
 #[test]
 fn the_shader_agrees_on_what_is_black() {
-    for (name, ahead) in [("bars_back", -0.5), ("bars_on", 0.5)] {
+    for (name, ahead, bars) in [
+        ("bars_back", -0.5, Some(1)),
+        ("bars_on", 0.5, Some(1)),
+        ("bars_upright", -0.4, Some(0)),
+        ("black_sky", -0.5, None),
+    ] {
         let mut case = shot([0.5, 0.2, 0.0], 0.05, ahead, false);
         for l in &mut case.layers {
-            for ([x, y], c) in cells(PICTURE).zip(&mut l.frame.picture) {
-                let bar = y < PICTURE[1] / 9 || y >= PICTURE[1] - PICTURE[1] / 9;
-                let thing = (x - PICTURE[0] / 2).abs() < PICTURE[0] / 8;
-                if bar || thing && y < PICTURE[1] / 2 {
+            for (at, c) in cells(PICTURE).zip(&mut l.frame.picture) {
+                let bar = bars.map_or(at[1] < PICTURE[1] / 9, |axis: usize| {
+                    at[axis].min(PICTURE[axis] - 1 - at[axis]) < PICTURE[axis] / 9
+                });
+                let thing = (at[0] - PICTURE[0] / 2).abs() < PICTURE[0] / 8;
+                if bar || thing && at[1] < PICTURE[1] / 2 {
                     *c = [0.01, 0.0, 0.02, 1.0];
                 }
             }
         }
-        compare(name, &case, false, ahead < 0.0);
+        if let Some(found) = compare(name, &case, false, ahead < 0.0) {
+            // Two bars, and the texels beside them.
+            let n = SIZE[0] * SIZE[1];
+            let most = bars.map_or(0..1, |_| n * 2 / 9..n * 3 / 10);
+            assert!(most.contains(&(found as i32)), "{name}: {found} of {n}");
+        }
     }
 }
 

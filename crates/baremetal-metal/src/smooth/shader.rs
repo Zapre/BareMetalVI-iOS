@@ -23,6 +23,8 @@ constant float2 BEYOND = float2(0.12, 0.32);
 constant float UNSEEN = 0.27;
 constant float BETTER = 0.03;
 constant float BLACK = 0.03;
+constant float BAR = 0.16666667;
+constant int ACROSS = 8;
 constant int AROUND = 3;
 constant float2 DIFFER = float2(0.05, 0.1);
 constant int ASKED = 16;
@@ -61,6 +63,7 @@ struct Flow {
     float doubt;
     bool hidden;
     bool stands;
+    bool bar;
 };
 
 struct Landing {
@@ -68,9 +71,9 @@ struct Landing {
     float grown;
 };
 
-/// `Flow::texel` and `Flow::of`: the last number has `along`, `hidden` and `doubt`.
+/// `Flow::texel` and `Flow::of`: the last number has `bar`, `stands`, `along`, `hidden` and `doubt`.
 static float4 texel_of(Flow f) {
-    float flags = (f.stands ? 8.0 : 0.0) + f.along * 4.0 + (f.hidden ? 2.0 : 0.0);
+    float flags = (f.bar ? 16.0 : 0.0) + (f.stands ? 8.0 : 0.0) + f.along * 4.0 + (f.hidden ? 2.0 : 0.0);
     return float4(f.own.x, f.own.y, f.near, flags + f.doubt);
 }
 
@@ -78,8 +81,10 @@ static Flow flow_in(float4 texel) {
     Flow f;
     f.own = float2(texel.x, texel.y);
     f.near = texel.z;
-    f.stands = texel.w >= 8.0;
-    float rest = f.stands ? texel.w - 8.0 : texel.w;
+    f.bar = texel.w >= 16.0;
+    float rest = f.bar ? texel.w - 16.0 : texel.w;
+    f.stands = rest >= 8.0;
+    rest = f.stands ? rest - 8.0 : rest;
     f.along = rest >= 4.0 ? 1.0 : 0.0;
     rest = rest - f.along * 4.0;
     f.hidden = rest >= 2.0;
@@ -177,6 +182,7 @@ static Flow own_flow(constant Carry &c, float2 p, bool told, float2 was, float n
     f.doubt = 0.0;
     f.hidden = false;
     f.stands = false;
+    f.bar = false;
     if (told) {
         float2 still = carried_by(c, p, near, 0.0).at;
         float2 with = carried_by(c, p, near, 1.0).at;
@@ -198,6 +204,30 @@ static bool covered(texture2d<float, access::read> flows, int2 size, float2 p, u
         return true;
     }
     return near_rank(flows.read(uint2(uint(cell.x), uint(cell.y))).z) > rank + SAME;
+}
+
+/// `both_black`.
+static bool both_black(texture2d<float> now, texture2d<float> was, float2 p) {
+    float4 none = float4(0.0, 0.0, 0.0, 0.0);
+    return max(unlike(colour_at(now, p), none), unlike(colour_at(was, p), none)) < BLACK;
+}
+
+/// `Pair::bar`, for bars that lie `across` the picture or stand upright at its sides.
+static bool in_bar(texture2d<float> now, texture2d<float> was, int n, int i, bool across) {
+    int next = clamp(2 * i < n ? i - 1 : i + 1, 0, n - 1);
+    float line = (float(next) + 0.5) / float(n);
+    if (min(line, 1.0f - line) >= BAR) {
+        return false;
+    }
+    for (int k = 0; k < ACROSS; k++) {
+        float part = (float(k) + 0.5) / float(ACROSS);
+        float2 p = across ? float2(part, line) : float2(line, part);
+        float2 opposite = across ? float2(part, 1.0 - line) : float2(1.0 - line, part);
+        if (!both_black(now, was, p) || !both_black(now, was, opposite)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// `Planes::tested`.
@@ -230,7 +260,6 @@ static Flow flow_of(texture2d<float, access::read> motion, Depth depth, texture2
     float2 moves = float2(before.x - p.x, before.y - p.y);
     uint rank = near_rank(near);
     float2 moving = float2(0.0, 0.0), standing = float2(0.0, 0.0);
-    bool black = false;
     const int2 around[5] = {int2(0, 0), int2(AROUND, 0), int2(-AROUND, 0), int2(0, AROUND), int2(0, -AROUND)};
     for (int i = 0; i < 5; i++) {
         int2 beside = int2(clamp(at.x + around[i].x, 0, size.x - 1), clamp(at.y + around[i].y, 0, size.y - 1));
@@ -240,34 +269,26 @@ static Flow flow_of(texture2d<float, access::read> motion, Depth depth, texture2
         }
         float2 q = middle_of(beside, size);
         float2 there = float2(q.x + moves.x, q.y + moves.y);
-        float4 colour = colour_at(now, q), old = colour_at(was, q), none = float4(0.0, 0.0, 0.0, 0.0);
-        black = black || (i == 0 && max(unlike(colour, none), unlike(old, none)) < BLACK);
+        float4 colour = colour_at(now, q), old = colour_at(was, q);
         standing = float2(standing.x + unlike(colour, old), standing.y + 1.0);
         if (!covered(flows, size, there, rank)) {
             moving = float2(moving.x + unlike(colour, colour_at(was, there)), moving.y + 1.0);
         }
     }
-    if (black) {
-        // A film's bars are black from one side to the other; clothes and cars are not.
-        bool across = true, down = true;
-        for (int k = 0; k < 8; k++) {
-            float part = (float(k) + 0.5) / 8.0;
-            float4 none = float4(0.0, 0.0, 0.0, 0.0);
-            across = across && unlike(colour_at(now, float2(part, p.y)), none) < BLACK;
-            down = down && unlike(colour_at(now, float2(p.x, part)), none) < BLACK;
-        }
-        black = across || down;
-    }
+    bool bar = in_bar(now, was, size.x, int(cell.x), false) || in_bar(now, was, size.y, int(cell.y), true);
+    bool black = bar && both_black(now, was, p);
     float stands = standing.x / standing.y;
     float goes = moving.y > 0.0 ? moving.x / moving.y : UNSEEN * UNLIKE;
     if (black || stands + BETTER < goes) {
         told = own_flow(b.carry, p, true, p, near);
         told.doubt = min(stands / UNLIKE, 1.0);
         told.stands = true;
+        told.bar = bar;
         return told;
     }
     told.doubt = min(goes / UNLIKE, 1.0);
     told.hidden = covered(flows, size, before, rank);
+    told.bar = bar;
     return told;
 }
 
@@ -368,7 +389,7 @@ static float2 point_behind(constant Carry &c, float2 p, Flow f, float2 q) {
 
 /// From each cell the way to the title's picture (x, y) and to the one before it (z, w), and what is
 /// known of them: how far they are to be trusted (x), and which of the two pictures shows what is
-/// there (y): 1 the title's, 2 the one before, 3 both.
+/// there (y): 1 the title's, 2 the one before, 3 both, and 4 more in or beside a film's black bar.
 kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                           texture2d<float, access::write> ways [[texture(1)]],
                           texture2d<float, access::write> known [[texture(2)]],
@@ -381,6 +402,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 at = int2(int(cell.x), int(cell.y));
     float2 q = middle_of(at, size);
+    float bar = flow_in(flow.read(cell)).bar ? 4.0 : 0.0;
     uint mark = mark_at(marks, size, at);
     int2 from = at;
     float doubt = 0.0;
@@ -423,7 +445,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         }
         if (best < 0) {
             ways.write(float4(0.0, 0.0, 0.0, 0.0), cell);
-            known.write(float4(0.0, 0.0, 0.0, 0.0), cell);
+            known.write(float4(0.0, bar, 0.0, 0.0), cell);
             return;
         }
         from = sources[best];
@@ -468,7 +490,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         seen = shows ? 2.0 : 0.0;
     }
     ways.write(float4(p.x - q.x, p.y - q.y, was.x - q.x, was.y - q.y), cell);
-    known.write(float4(trust, seen, 0.0, 0.0), cell);
+    known.write(float4(trust, seen + bar, 0.0, 0.0), cell);
 }
 
 static float2 way_at(float2 mixed, float2 own, float2 cells) {
@@ -508,20 +530,23 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
         shown.write(float4(one.x, one.y, one.z, 1.0), cell);
         return;
     }
-    // What is black in both pictures is black between them, whatever lands there: a film's bars.
-    float4 here = colour_at(now, q), there = two ? colour_at(was, q) : here;
-    float4 plain = two ? mix_of(there, here, m.part) : here;
-    float4 none = float4(0.0, 0.0, 0.0, 0.0);
-    if (max(unlike(here, none), unlike(there, none)) < BLACK) {
-        shown.write(float4(plain.x, plain.y, plain.z, 1.0), cell);
-        return;
-    }
     float4 between = ways.sample(mixed, q), own = ways.sample(single, q);
     float2 to = way_at(float2(between.x, between.y), float2(own.x, own.y), m.cells);
     float2 back = way_at(float2(between.z, between.w), float2(own.z, own.w), m.cells);
     float2 from = float2(q.x + to.x, q.y + to.y), before = float2(q.x + back.x, q.y + back.y);
     float trust = known.sample(mixed, q).x;
     int seen = int(floor(known.sample(single, q).y + 0.5));
+    if (seen >= 4) {
+        // In a film's bar what both pictures show black stays so, whatever lands on it.
+        seen = seen - 4;
+        float4 here = colour_at(now, q), there = two ? colour_at(was, q) : here;
+        float4 none = float4(0.0, 0.0, 0.0, 0.0);
+        if (max(unlike(here, none), unlike(there, none)) < BLACK) {
+            here = two ? mix_of(there, here, m.part) : here;
+            shown.write(float4(here.x, here.y, here.z, 1.0), cell);
+            return;
+        }
+    }
     bool has_new = seen % 2 == 1 && within(from);
     bool has_old = two && seen >= 2 && within(before);
     float4 made = float4(0.0, 0.0, 0.0, 0.0);
@@ -536,7 +561,14 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
     } else {
         trust = 0.0;
     }
-    made = mix_of(plain, made, trust);
+    // Where the movement is beyond doubt the pictures are not looked at a second time.
+    if (trust < 1.0) {
+        float4 plain = colour_at(now, q);
+        if (two) {
+            plain = mix_of(colour_at(was, q), plain, m.part);
+        }
+        made = mix_of(plain, made, trust);
+    }
     shown.write(float4(made.x, made.y, made.z, 1.0), cell);
 }
 

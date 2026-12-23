@@ -1,13 +1,16 @@
 //! Two small made-up pictures through the presenter's kernels when it starts, against the mathematics
 //! they repeat (`baremetal_backend::smooth::warp`). `tests/smooth_shader.rs` compares the two where
 //! the shader is compiled as C++; here Metal's compiler and this GPU have their say, in one line of
-//! the log.
+//! the log. A GPU that does something else altogether shows none of its pictures.
 
 use super::screen::{Carrier, Of};
 use super::*;
+use baremetal_backend::smooth::Kernels;
 use baremetal_backend::smooth::warp::{Field, Image, Older, Pair, Planes, Way, Ways, shown};
 
 const SIZE: [usize; 2] = [96, 54];
+/// How high a film's black bars are above and below, in texels.
+const BARS: usize = 4;
 
 /// The camera at `eye`, `yaw` radians round.
 fn camera(eye: [f32; 3], yaw: f32) -> View {
@@ -42,8 +45,9 @@ struct Frame {
     colours: Vec<[u8; 4]>,
 }
 
-/// A floor, two walls standing on it that move, and the sky, seen from `now` and before from `was`.
-/// `t`: how many frames the walls have moved.
+/// A floor, two walls standing on it that move, and the sky, seen from `now` and before from `was`,
+/// between a film's black bars, of which the planes know nothing. `t`: how many frames the walls have
+/// moved.
 fn scene(now: &View, was: &View, t: f32) -> Frame {
     let texel = |at: [usize; 2]| {
         let uv = middle(at);
@@ -79,7 +83,12 @@ fn scene(now: &View, was: &View, t: f32) -> Frame {
         let moved = [there[0] - uv[0], there[1] - uv[1]];
         ((1.0 / distance, Some(moved)), colour)
     };
-    let (texels, colours) = cells().map(texel).unzip();
+    let (texels, mut colours): (_, Vec<_>) = cells().map(texel).unzip();
+    for ([_, y], colour) in cells().zip(&mut colours) {
+        if y.min(SIZE[1] - 1 - y) < BARS {
+            *colour = [0, 0, 0, 255];
+        }
+    }
     Frame { texels, colours }
 }
 
@@ -253,7 +262,7 @@ fn compare(
             let want = planes.tested(&before[which], at(*cell), pair);
             (got.near - want.near).abs() > want.near * 0.002
                 || off(got.own, want.own, 0.05)
-                || (got.hidden, got.stands) != (want.hidden, want.stands)
+                || (got.hidden, got.stands, got.bar) != (want.hidden, want.stands, want.bar)
                 || (got.doubt - want.doubt).abs() > 0.03
         };
         cells().zip(got).filter(differs).count()
@@ -273,16 +282,18 @@ fn compare(
     let got: Vec<Way> = (texels::<8>(&ways).iter().zip(texels::<4>(&known)))
         .map(|(ways, known)| {
             let ([x, y, u, v], [trust, seen]) = (halves(ways), halves(known));
+            let seen = seen as u32;
             Way {
                 to: [[x, y], [u, v]],
-                seen: [seen == 1.0 || seen == 3.0, seen >= 2.0],
+                seen: [seen & 1 != 0, seen & 2 != 0],
                 trust,
+                bar: seen & 4 != 0,
             }
         })
         .collect();
     let ways_differ = cells().zip(&got).filter(|(cell, got)| {
         let want = field.settle(&warp, &older, &marks, at(*cell));
-        want.seen != got.seen
+        (want.seen, want.bar) != (got.seen, got.bar)
             || (0..2).any(|i| off(want.to[i], got.to[i], 0.5))
             || (want.trust - got.trust).abs() > 0.03
     });
@@ -302,24 +313,39 @@ fn compare(
     Ok([flows_differ, ways_differ, share(made_differ.count())])
 }
 
+/// `Err`: the pictures of these kernels are not to be shown.
 pub(super) fn run(
     dev: &ProtocolObject<dyn MTLDevice>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     flows: &[Kernel; 2],
     carrier: &mut Carrier,
-) {
+) -> Result<(), String> {
+    let mut checked = false;
     for format in [MTLPixelFormat::R32Float, MTLPixelFormat::Depth32Float] {
-        match autoreleasepool(|_| compare(dev, queue, flows, carrier, format)) {
-            // A number at the edge of a cell may fall to either side of it: a few in a thousand.
-            Ok([flows, ways, made]) if flows.max(ways).max(made) <= 0.01 => {
+        let [flows, ways, made] =
+            match autoreleasepool(|_| compare(dev, queue, flows, carrier, format)) {
+                Ok(shares) => shares,
+                Err(error) => {
+                    tracing::warn!(depth = ?format, %error, "smooth: the kernels were not checked");
+                    continue;
+                }
+            };
+        checked = true;
+        match Kernels::of(&[flows, ways, made]) {
+            Kernels::Right => {
                 tracing::info!(depth = ?format, flows, ways, made, "smooth: the GPU does what the mathematics says");
             }
-            Ok([flows, ways, made]) => {
+            Kernels::Rough => {
                 tracing::error!(depth = ?format, flows, ways, made, "smooth: the GPU does something else than the mathematics (shares of cells)");
             }
-            Err(error) => {
-                tracing::warn!(depth = ?format, %error, "smooth: the kernels were not checked")
+            Kernels::Wrong => {
+                return Err(format!(
+                    "the GPU does something else than the mathematics, from a depth of {format:?} in \
+                     these shares: flows {flows:.3}, ways {ways:.3}, pictures {made:.3}"
+                ));
             }
         }
     }
+    let why = || "the kernels could not be checked".to_string();
+    checked.then_some(()).ok_or_else(why)
 }

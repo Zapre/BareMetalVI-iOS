@@ -40,9 +40,50 @@ impl Settings {
     }
 }
 
+/// The shares of cells or pixels at which the GPU may differ from [`warp`]: up to the first it does
+/// the same (a number at the edge of a cell falls to either side of it), above the second its
+/// pictures are not to be shown.
+const DIFFERS: [f64; 2] = [0.01, 0.1];
+
+/// What the shaders are worth on this GPU.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kernels {
+    Right,
+    /// Good enough to be looked at by somebody who reads the log.
+    Rough,
+    Wrong,
+}
+
+impl Kernels {
+    /// By the shares that differ, each step of the shaders for itself.
+    pub fn of(shares: &[f64]) -> Kernels {
+        // A share that is no number is within nothing.
+        let within = |limit: f64| shares.iter().all(|s| (0.0..=limit).contains(s));
+        match DIFFERS.map(within) {
+            [true, _] => Kernels::Right,
+            [_, true] => Kernels::Rough,
+            _ => Kernels::Wrong,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{Kernels, Settings};
+
+    /// One step that goes wrong is enough, whichever it is.
+    #[test]
+    fn a_gpu_that_does_something_else_is_found_out() {
+        assert_eq!(Kernels::of(&[0.0, 0.004, 0.01]), Kernels::Right);
+        assert_eq!(Kernels::of(&[0.0, 0.03, 0.0]), Kernels::Rough);
+        for wrong in [0.11, 0.5, 1.0, f64::NAN] {
+            for at in 0..3 {
+                let mut shares = [0.0; 3];
+                shares[at] = wrong;
+                assert_eq!(Kernels::of(&shares), Kernels::Wrong, "{shares:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_switch_names_a_rate_and_how_far_behind() {
