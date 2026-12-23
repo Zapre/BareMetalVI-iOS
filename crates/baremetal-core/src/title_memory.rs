@@ -232,16 +232,22 @@ mod tests {
         assert_eq!(title_protection(B, 0x30000), None);
     }
 
+    /// The line of [`describe`], asked again while another test changes the map: it says nothing at such an instant.
+    fn described(name: &str, at: u64) -> String {
+        let ask = |_| describe(name, at).or_else(|| (std::thread::yield_now(), None).1);
+        (0..1_000_000).find_map(ask).expect("no line")
+    }
+
     #[test]
     fn a_fault_report_line_names_what_the_title_made_the_memory_for() {
         const B: u64 = 0x7710_0000_0000;
         made(B, 0x10000, Said::Protect(0x04 | 0x400 | 0x2000));
         made(B + 0x10000, 0x10000, Said::Protect(0x04));
         made(B + 0x20000, 0x10000, Said::MemType(9));
-        let line = describe("rcx", B + 0x10).unwrap();
+        let line = described("rcx", B + 0x10);
         assert!(line.starts_with("rcx=0x771000000010: made for the GPU, write-combined, protect=0x2404, made at generation "), "{line}");
-        assert!(describe("address", B + 0x10008).unwrap().contains(": made for the CPU only, cached, protect=0x4,"));
-        assert!(describe("r8", B + 0x2fff8).unwrap().contains(": made for the GPU, cached, memtype=9,"));
+        assert!(described("address", B + 0x10008).contains(": made for the CPU only, cached, protect=0x4,"));
+        assert!(described("r8", B + 0x2fff8).contains(": made for the GPU, cached, memtype=9,"));
         assert_eq!(describe("rax", B + 0x30000), None);
         gone(B, 0x30000);
     }
