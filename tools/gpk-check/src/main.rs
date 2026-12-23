@@ -176,18 +176,18 @@ fn like_source(
             let mut want = vec![0; got.len()];
             matches!(source.zlib_request(at, e.osz, &mut want), Ok(n) if n == got.len()) && want == got
         }
-        // a film that was cut out, in one or more rows: a head, then nothing
-        None if e.flags & (gpk::LOSSY | gpk::REPLACED) == gpk::LOSSY | gpk::REPLACED => {
-            let head = e.dsz as usize;
-            let want = original(file, at, head)?;
-            have[..head] == want[..] && empty(&have[head..])
-        }
         None => {
             let mut want = vec![0; have.len()];
             source
                 .read_plain(at, &mut want)
                 .map_err(|e| format!("the source pack: {e}"))?;
+            // or a film that was cut out, in one or more rows: a head, then nothing
+            let cut = gpk::LOSSY | gpk::REPLACED;
+            let head = (e.dsz as usize).min(have.len());
             want == have
+                || e.flags & cut == cut
+                    && have[..head] == original(file, at, head)?[..]
+                    && empty(&have[head..])
         }
     };
     if right {
@@ -459,5 +459,66 @@ mod check_tests {
         ] {
             assert!(parse(line).is_err(), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    /// A pack of CHUNKED rows, each one stored chunk: (original size, flags, stored bytes).
+    fn pack(path: &std::path::Path, rows: &[(u32, u8, &[u8])]) -> Pack<File> {
+        let (mut head, mut body, mut at) = (vec![], Vec::<u8>::new(), 0u64);
+        for &(size, flags, x) in rows {
+            let place = 48 + 32 * rows.len() + body.len();
+            head.extend(at.to_le_bytes());
+            head.extend(size.to_le_bytes());
+            head.extend((x.len() as u32).to_le_bytes());
+            head.extend((place as u64).to_le_bytes());
+            head.extend((x.len() as u32 + 4).to_le_bytes());
+            head.extend([gpk::CHUNKED, flags, 20, 0]);
+            body.extend((x.len() as u32).to_le_bytes());
+            body.extend(x);
+            at += u64::from(size);
+        }
+        let mut f = b"GPK2\x02\0\0\0".to_vec();
+        f.extend(at.to_le_bytes());
+        f.extend((rows.len() as u32).to_le_bytes());
+        f.extend(0u32.to_le_bytes());
+        for v in [48, 48 + head.len() as u64, 0] {
+            f.extend(v.to_le_bytes());
+        }
+        f.extend(head);
+        f.extend(body);
+        std::fs::write(path, f).unwrap();
+        Pack::open(File::open(path).unwrap()).unwrap()
+    }
+
+    /// Sound that was encoded again has to be the source pack's, and what stays of a film the original's.
+    #[test]
+    fn reduced_rows_are_the_source_packs_or_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (film, sound) = ([3u8; 4000], [4u8; 3000]);
+        std::fs::write(dir.path().join("original"), [&film[..], &sound].concat()).unwrap();
+        let both = gpk::LOSSY | gpk::REPLACED;
+        let source = pack(
+            &dir.path().join("source"),
+            &[(4000, 0, &film), (3000, both, &[5; 100])],
+        );
+        let mut n = 0;
+        let mut good = |film: &[u8], sound: &[u8]| {
+            n += 1;
+            let p = pack(
+                &dir.path().join(n.to_string()),
+                &[(4000, both, film), (3000, both, sound)],
+            );
+            let mut file = File::open(dir.path().join("original")).unwrap();
+            [Command::Given(0, 4000, 0), Command::Given(4000, 3000, 0)].map(|c| {
+                assert!(run(&p, None, &mut file, c, &Counts::default()).is_ok());
+                run(&p, Some(&source), &mut file, c, &Counts::default()).is_ok()
+            })
+        };
+        assert_eq!(good(&film[..1000], &[5; 100]), [true, true]);
+        assert_eq!(good(&[9; 1000], &[6; 100]), [false, false]);
     }
 }
