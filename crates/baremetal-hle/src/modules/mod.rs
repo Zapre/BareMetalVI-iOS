@@ -26,6 +26,7 @@ pub mod gameinput;
 pub mod kernel;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod movie_reads;
+pub(crate) mod load_steps;
 pub(crate) mod offline_objects;
 pub mod rpcrt4;
 pub mod speech;
