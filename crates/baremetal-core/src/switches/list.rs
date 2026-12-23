@@ -137,6 +137,8 @@ super::switches! {
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
+    RENDER_SCALE_LOW: Float = "unset", Loader, Experimental, Value,
+        "Render scale 0.2 to 1.0 without another lift, in place of the lift's RENDER_SCALE; the picture gets softer; 0 = off";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs every call of every import bound to a host function, with its DLL and name";
     UPSCALER: Enum = "unset", Loader, Stable, Value,

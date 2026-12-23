@@ -37,6 +37,9 @@ pub mod image_pointers;
 pub mod command_pages;
 #[cfg(any(test, target_vendor = "apple"))]
 pub mod face_turns;
+#[cfg(any(test, target_vendor = "apple"))]
+#[cfg_attr(not(all(target_vendor = "apple", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) mod render_scale;
 pub mod stream_budget;
 #[cfg(target_vendor = "apple")]
 pub mod stream_give_back;
