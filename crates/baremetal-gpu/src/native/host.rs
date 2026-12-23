@@ -22,7 +22,7 @@ use baremetal_backend::backend::{
     BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
-use baremetal_core::fast_hash::{HashMap as CacheMap, HashSet as CacheSet};
+use baremetal_core::fast_hash::{FxHashMap, FxHashSet, HashMap as CacheMap, HashSet as CacheSet};
 
 /// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
 #[derive(Clone, Debug)]
@@ -383,7 +383,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// and the keys that are buffers.
     buffer_follow: buffer_epoch::Mode,
     buffers_epoch: Cell<u64>,
-    buffer_keys: RefCell<std::collections::HashSet<usize>>,
+    buffer_keys: RefCell<FxHashSet<usize>>,
     /// `BAREMETAL_REMIRROR=ranges`: the mappings changed since a generation, kept for the next look (`buffer_epoch`).
     range_log: RefCell<buffer_epoch::RangeLog>,
     /// Ranges of owned sample-only images fully mapped at registration. Remove on version changes.
@@ -690,13 +690,13 @@ struct FollowStamp {
 pub(crate) struct PageView {
     visibility: u64,
     /// The title pages of each pool the GPU can reach ([`super::regions::reachable`]).
-    pub(crate) reach: std::collections::HashMap<usize, Vec<u64>>,
+    pub(crate) reach: FxHashMap<usize, Vec<u64>>,
     /// The mappings a page table is made of: all but those the title made for the CPU only
     /// and a pager's own view of its pool ([`super::give_back::pager_view`]).
     for_gpu: Rc<Vec<Mapping>>,
     /// The pools a pager of the title hands the pages of out and takes them back: a page of
     /// one that only the pager's view shows is free, and its runs are short.
-    paged: std::collections::HashSet<usize>,
+    paged: FxHashSet<usize>,
 }
 
 /// Frames a run made for a command's range stays after the last command that asked for it.
@@ -5685,7 +5685,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             (0, vec![false; maps.len()])
         };
-        let (mut pieces, mut for_gpu, mut paged) = (Vec::with_capacity(maps.len()), Vec::with_capacity(maps.len()), std::collections::HashSet::new());
+        let (mut pieces, mut for_gpu, mut paged) = (Vec::with_capacity(maps.len()), Vec::with_capacity(maps.len()), FxHashSet::default());
         for (m, &cpu_only) in maps.iter().zip(&cpu_only) {
             // A pager's own view shows every page of its pool, handed out or not: it is no
             // one's way to a page, so it makes none reachable and has no page-table pages.

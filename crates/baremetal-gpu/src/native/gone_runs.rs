@@ -259,7 +259,7 @@ impl<Buf> GoneRuns<Buf> {
             return Vec::new();
         }
         let ids: Vec<u64> = self.waiting.iter().map(|w| w.0).collect();
-        let free: std::collections::HashSet<u64> = self
+        let free: baremetal_core::fast_hash::FxHashSet<u64> = self
             .idle
             .step(&ids, frame, mark, done)
             .into_iter()

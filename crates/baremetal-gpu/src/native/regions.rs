@@ -24,7 +24,6 @@
 //! of its pages is one the GPU can reach.
 
 use baremetal_core::fast_hash::FxHashMap;
-use std::collections::HashMap;
 
 /// A title page: what the page table has an entry for.
 pub const PAGE: u64 = 1 << 16;
@@ -80,7 +79,7 @@ pub fn by_mapping(value: Option<&str>, default: bool) -> bool {
 /// that is not for the CPU only, but for a page a much shorter mapping gives to the CPU alone
 /// (the title maps its streaming pool whole for the GPU, and pages of it again, one by one,
 /// into the address space it made for the CPU).
-pub fn reachable(pieces: &[Piece]) -> HashMap<usize, Vec<u64>> {
+pub fn reachable(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
     // When every CPU-only piece touches just one page, the CPU minimum is
     // either one or absent. A short GPU mapping always wins. A longer GPU
     // mapping wins only outside the CPU mask. Count unaligned endpoints too.
@@ -123,7 +122,7 @@ pub fn reachable(pieces: &[Piece]) -> HashMap<usize, Vec<u64>> {
 }
 
 /// Multi-page CPU-only mappings need the actual minimum length at each page.
-fn reachable_by_length(pieces: &[Piece]) -> HashMap<usize, Vec<u64>> {
+fn reachable_by_length(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
     // Per page: the pages of the shortest mapping for the GPU and for the CPU only (0: none).
     let mut least: FxHashMap<usize, Vec<[u32; 2]>> = FxHashMap::default();
     for p in pieces.iter().filter(|p| p.len != 0) {

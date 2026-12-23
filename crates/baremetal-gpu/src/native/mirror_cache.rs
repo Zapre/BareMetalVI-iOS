@@ -585,7 +585,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             cache.clear();
         }
-        self.mirror_misses.borrow_mut().remove(&stamp.record);
+        // Filled only for the trace's counters: nothing to hash the record for otherwise.
+        let mut misses = self.mirror_misses.borrow_mut();
+        if !misses.is_empty() {
+            misses.remove(&stamp.record);
+        }
+        drop(misses);
         if self.keeps_mirrors() {
             self.insert_kept(&mut cache, c);
         } else {
