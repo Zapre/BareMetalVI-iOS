@@ -241,6 +241,26 @@ fn small_steps_add_up_to_a_new_map() {
     assert_eq!(drawn(&did), "D--D--D-");
 }
 
+/// How many frames there are from one map to the next, by how far the camera moves in each: the table of the
+/// switch's note, which is what the hold saves. From 0.75 m a frame on it saves nothing.
+#[test]
+fn a_moving_camera_leaves_less_of_the_hold_and_a_fast_one_none() {
+    let note = include_str!("../../../../../docs/switches/BAREMETAL_SUN_HOLD.md");
+    for (metres, frames) in [(0.0, [2, 4, 8]), (0.1, [2, 4, 8]), (0.2, [2, 4, 4]), (0.37, [2, 3, 3]), (0.7, [2, 2, 2]), (0.8, [1, 1, 1]), (2.0, [1, 1, 1])] {
+        for (every, frames) in [2, 4, 8].into_iter().zip(frames) {
+            let mut title = Title::new();
+            let sun = Sun::new(title.base());
+            let maps = (0..48).filter(|&frame| {
+                title.camera([metres * frame as f32, 0.0, 0.0], 0.0);
+                title.frame(&sun, every).did != Did::Kept
+            });
+            assert_eq!(48 / maps.count(), frames, "{metres} m a frame, one map in {every}");
+        }
+        let line = format!("| {metres} m | {} | {} | {} |", frames[0], frames[1], frames[2]);
+        assert!(note.contains(&line), "not in the note: {line}");
+    }
+}
+
 #[test]
 fn another_light_map_number_of_cascades_or_choice_of_them_has_its_map_at_once() {
     let cases = [

@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 use baremetal_backend::guest_descriptor::VIEW_TAG;
 
 // Also built for tests, which run where `host` cannot.
+mod check;
 pub(crate) mod paged;
 pub(crate) mod reclaim;
 mod table;
@@ -482,6 +483,14 @@ impl ViewRecords {
         let view = self.0.get(i, generation);
         reclaim::decoded(i, view);
         view.map(|(view, _)| view).ok_or(RecordError::Stale)
+    }
+}
+
+/// Asks for the memory [`ViewRecords::get`] of `record` will read, if it is a view's.
+#[inline]
+pub(crate) fn touch_view(record: &[u8; 12]) {
+    if record[..4] == VIEW_TAG.to_le_bytes() {
+        VIEWS.touch(u32::from_le_bytes([record[4], record[5], record[6], record[7]]) as usize);
     }
 }
 

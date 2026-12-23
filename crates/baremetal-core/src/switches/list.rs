@@ -25,6 +25,8 @@ super::switches! {
         "Host heap blocks from this many KiB are followed by who asked for them, a stack walk each; 128 names more owners";
     LAZY_BLOCKS: Bool = "on", Host, KillSwitch, UnlessZero,
         "Guest stacks and the title's audio heap are mappings paid for as written; 0 = zero-filled host heap blocks";
+    LOAD_STEPS: String = "off", Host, Experimental, Value,
+        "Long frames walk the title's object loader more than once: ms a frame it may take (on = 25); off = one walk a frame";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
     MAP_FAST: Bool = "off", Host, Experimental, OnlyOne,
@@ -68,7 +70,7 @@ super::switches! {
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Title threads at user-interactive QoS: frame = main and present; all or 1 = workers too; asked = those that ask";
     TITLE_VALUES: List = "unset", Host, Experimental, Value,
-        "Numbers held in the title's data: names (sun_min=1e9,rt_off=1) or @<hex offset>:<f32|i32|u32|u64|u8>=<n>; off = none";
+        "Numbers held in the title's data: names (sun_min=1e9), @<hex offset>:<f32|i32|u32|u64|u8>=<n>, task:...; off = none";
     TITLE_VALUES_FILE: String = "title-values.txt in Documents on iOS, else unset", Host, Experimental, Value,
         "File with more of them, read again in play when it changes; an item in it wins over the switch's; off = no file";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
@@ -163,6 +165,8 @@ super::switches! {
         "Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded";
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
         "Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files";
+    FILMS: Enum = "off", Hle, Experimental, Value,
+        "Films from <BAREMETAL_GPK_DIR>/films/films.bin by the video hardware: on = only if its pictures are exact; any; off";
     GUESS_DSP: Bool = "off", Hle, Experimental, Set,
         "Values combine (ir,suspend): ir = reverb from the title's IR; suspend = title suspend notice (not DSP); else synthetic";
     HANDLES_RWLOCK: Bool = "on", Hle, KillSwitch, UnlessZero,
@@ -335,6 +339,8 @@ super::switches! {
         "0 disables colour twins of depth planes for unordered views and later colour reads";
     DRAIN_DEFERRED_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 batches deferred view_records lookups and skips superseded slot mirrors (#1, expires 2026-12-17)";
+    DEPTH_EXPORT_TARGET: Bool = "off", Gpu, Experimental, Number,
+        "1: a pipeline whose pixel program exports depth into no depth target is made, its pass given one never stored";
     DSV_SUBRESOURCES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: draws use base depth and clears reject non-base views (#528, expires 7 days after merge)";
     DUMP_ALL_SHADERS: Bool = "off", Gpu, Diagnostic, Set,
@@ -408,6 +414,8 @@ super::switches! {
         "MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none";
     TEXTURE_WIRED_CEILING_MB: Int = "8192 on iOS, else unset", Gpu, Experimental, Value,
         "MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off";
+    TABLE_AHEAD: String = "0", Gpu, Experimental, Value,
+        "Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none";
     BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
         "Submissions between counts of the copies the budget cannot give up; 64 at once when copies moved 32 MiB; 64: before";
     TEXTURE_SHRINK_FAR_OVER: Int = "unset", Gpu, Experimental, Value,
@@ -428,6 +436,8 @@ super::switches! {
         "Entries in the descriptor-content cache; unset, 0 or not a number gives 8192";
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 takes the title lock at each device descriptor creation and copy instead of deferring it";
+    NAMES_LEND: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0 walks a piece's tables again for texture names, not only what changed since the walk before (expires 2027-01-06)";
     NAMES_ONCE_A_FRAME: Enum = "1", Gpu, Experimental, Value,
         "1: scan texture names once a frame, reuse them after; verify: also full scan (#912, expires 2026-12-17)";
     NAMES_SKIP_PROTECTED: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -450,6 +460,8 @@ super::switches! {
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
+    OWN_LIGHT: String = "off", Gpu, Experimental, Value,
+        "Folder (in Documents on iOS) with plan.txt and Metal source: title passes left out, ours in their place; read in play";
     NOTE_WRITTEN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17)";
     NOTE_WRITTEN_MEMO: Enum = "1", Gpu, Experimental, Value,
@@ -577,7 +589,7 @@ super::switches! {
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SMOOTH: String = "off", Gpu, Experimental, Value,
-        "<pictures a second>[:<steps behind>], as 30:0.5: shows the title's pictures carried to now (expires 2027-01-06)";
+        "<pictures a second>[:<steps behind, 1 or less>], as 30: makes pictures between the title's own (expires 2027-01-06)";
     SUBMIT_AHEAD: Enum = "off", Gpu, Experimental, Value,
         "1: a helper thread scans queued submissions before the submit thread gets there (#127); verify: both scan";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -752,6 +764,8 @@ super::switches! {
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
+    VIEW_TABLE: Enum = "open", Gpu, Diagnostic, Value,
+        "How the view table is shared: open = without a lock; lock = one lock per use; check = lock until this device tested it";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
         "Frees memory/constant views no view heap names; measure: counts them, frees none (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -806,16 +820,24 @@ super::switches! {
         "Without residency sets, a command buffer waits on the GPU for the one before it before its signals and value writes";
     GPU_STALL_S: Int = "45", Metal, Experimental, Value,
         "Seconds with nothing finished and a command buffer that long in flight before the GPU counts as stopped; 0: never";
+    COMPUTE_READY_MOST: Int = "0", Metal, Experimental, Value,
+        "Compute pipelines made at boot that wait for their use while the app has 1 GiB left; 0: 768, fewer when room is short";
     RENDER_RECORD: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0: render and mesh pipeline descriptions are no longer recorded for the warm-up at boot";
     RENDER_WARM: Int = "0", Metal, Experimental, Value,
         "Threads, 0 to 4, that make the render and mesh pipelines earlier runs recorded, from the first render pipeline on";
+    RENDER_WARM_ONCE: Bool = "off", Metal, Experimental, Number,
+        "1: with RENDER_WARM_USED, recorded pipelines no run asked for are made once, for the archive, and let go of";
+    RENDER_WARM_USED: Int = "0", Metal, Experimental, Value,
+        "RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8), and stops when room is short";
     RECOVER_LOST_S: Int = "30", Metal, Experimental, Value,
         "Seconds a command buffer may go unreported before its signals and writes are paid on the CPU; 0: never";
     ORDER_ENCODERS: Bool = "off", Metal, Experimental, Number,
         "1: a command buffer's encoders are chained by fences; 2: across buffers too, and a set's queue waits on no event";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
+    PASS_SPANS: Bool = "off", Metal, Diagnostic, Number,
+        "With BAREMETAL_PASS_TIMING: each pass's start and end on the GPU goes to pass-spans.txt, 128 MiB at most";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,

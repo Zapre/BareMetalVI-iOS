@@ -572,3 +572,11 @@ fn streaming_hole_checks_only_levels_the_phone_can_show() {
         }
     }
 }
+
+#[test]
+fn archives_without_the_levels_decide_over_the_setting() {
+    for asked in [None, Some("0"), Some("1"), Some("1,retained"), Some("2"), Some("2,retained")] {
+        assert_eq!(super::possible(super::parse(asked), true), (2, true), "{asked:?}");
+        assert_eq!(super::possible(super::parse(asked), false), super::parse(asked), "{asked:?}");
+    }
+}

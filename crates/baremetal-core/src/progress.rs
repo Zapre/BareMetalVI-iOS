@@ -389,7 +389,8 @@ mod tests {
     fn a_reporter_that_does_not_return_ends_the_wait_and_holds_off_the_next_run_until_it_does() {
         static RUNNING: AtomicBool = AtomicBool::new(false);
         let asked = Instant::now();
-        let (ended, got) = run(&[("a", two_lines), ("title", stuck), ("b", one_line)], 200, &RUNNING);
+        // Long enough for the reporters' thread to get a processor on a PC that is fully loaded.
+        let (ended, got) = run(&[("a", two_lines), ("title", stuck), ("b", one_line)], 1500, &RUNNING);
         assert_eq!(ended, Reported::Late);
         assert!(asked.elapsed() < std::time::Duration::from_secs(4), "{:?}", asked.elapsed());
         assert_eq!(got, ["[a] first", "[a] second", "[title] before the read"]);

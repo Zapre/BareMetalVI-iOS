@@ -1167,27 +1167,22 @@ fn archive_files(
 /// deleted and written again still loads and hits; tested below).
 const SCRATCH_KEPT: Duration = Duration::from_secs(60 * 60);
 
-/// `<user cache folder>/<bundle id>/com.apple.gpuarchiver`, held for writing by our processes
-/// (a lock file beside it): what appears in it during a write is that write's, and deleted.
+/// The folders Metal leaves them in ([`baremetal_core::sandbox::metal_scratch_dirs`]), held for writing by
+/// our processes (a lock file beside the first): what appears in them during a write is that write's, and deleted.
 struct Scratch {
-    dir: std::path::PathBuf,
-    before: std::collections::HashSet<std::ffi::OsString>,
+    /// Each folder, with the names that were in it before.
+    dirs: Vec<(std::path::PathBuf, std::collections::HashSet<std::ffi::OsString>)>,
     _lock: Option<std::fs::File>,
 }
 
 impl Scratch {
-    fn dir() -> Option<std::path::PathBuf> {
+    fn dirs() -> Vec<std::path::PathBuf> {
         let mut buf = [0u8; 1024];
         // SAFETY: `buf` is writable for its length.
         let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, buf.as_mut_ptr().cast(), buf.len()) };
-        if n == 0 || n > buf.len() {
-            return None;
-        }
-        let mut dir = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n - 1]));
-        if let Some(id) = objc2_foundation::NSBundle::mainBundle().bundleIdentifier() {
-            dir.push(id.to_string());
-        }
-        Some(dir.join("com.apple.gpuarchiver"))
+        let user = (n > 0 && n <= buf.len()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n - 1])));
+        let id = objc2_foundation::NSBundle::mainBundle().bundleIdentifier().map(|id| id.to_string());
+        baremetal_core::sandbox::metal_scratch_dirs(user, id.as_deref(), baremetal_core::sandbox::caches())
     }
 
     fn names(dir: &std::path::Path) -> std::collections::HashSet<std::ffi::OsString> {
@@ -1201,15 +1196,15 @@ impl Scratch {
     }
 
     fn lock() -> Option<Scratch> {
-        let dir = Self::dir()?;
-        let parent = dir.parent()?;
+        let dirs = Self::dirs();
+        let parent = dirs.first()?.parent()?;
         let _ = std::fs::create_dir_all(parent);
         let lock = std::fs::File::create(parent.join("baremetal-gpuarchiver.lock")).ok();
         if let Some(f) = &lock {
             // SAFETY: `f` is an open file.
             unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
         }
-        Some(Scratch { before: Self::names(&dir), dir, _lock: lock })
+        Some(Scratch { dirs: dirs.into_iter().map(|d| (d.clone(), Self::names(&d))).collect(), _lock: lock })
     }
 }
 
@@ -1220,11 +1215,13 @@ static DELETED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::ne
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        for name in Self::names(&self.dir).difference(&self.before) {
-            let p = self.dir.join(name);
-            let _ = std::fs::remove_dir_all(&p);
-            #[cfg(test)]
-            DELETED.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        for (dir, before) in &self.dirs {
+            for name in Self::names(dir).difference(before) {
+                let p = dir.join(name);
+                let _ = std::fs::remove_dir_all(&p);
+                #[cfg(test)]
+                DELETED.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+            }
         }
     }
 }
@@ -1233,8 +1230,7 @@ impl Drop for Scratch {
 /// killed while writing.
 fn sweep_scratch(now: SystemTime) {
     let Some(scratch) = Scratch::lock() else { return };
-    for name in &scratch.before {
-        let p = scratch.dir.join(name);
+    for p in scratch.dirs.iter().flat_map(|(dir, before)| before.iter().map(move |name| dir.join(name))) {
         if std::fs::metadata(&p).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > SCRATCH_KEPT)) {
             let _ = std::fs::remove_dir_all(p);
         }
@@ -1532,7 +1528,7 @@ mod tests {
     #[test]
     fn writing_the_archive_leaves_no_metal_folders() {
         let Some(dev) = test_device() else { return };
-        if Scratch::dir().is_none() {
+        if Scratch::dirs().is_empty() {
             return;
         }
         let deleted = || DELETED.lock().unwrap_or_else(|e| e.into_inner()).clone();

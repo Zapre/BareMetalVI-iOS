@@ -396,6 +396,10 @@ extern "system" fn present(
         tracing::info!(frame, "PresentX");
     }
     #[cfg(target_vendor = "apple")]
+    if frame == 1 {
+        crate::native::live_names::enter(&FRAMES);
+    }
+    #[cfg(target_vendor = "apple")]
     if frame % 64 == 0 {
         crate::native::glue::log_draw_counts(frame);
         crate::native::dropped_work::log(frame);

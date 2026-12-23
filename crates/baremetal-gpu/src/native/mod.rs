@@ -61,10 +61,13 @@ pub(crate) mod descriptor_trace;
 mod gpu_write_span;
 mod held_trace;
 mod stale_views;
+pub(crate) mod table_ahead;
 pub(crate) mod compute_warm;
 #[cfg(any(test, target_vendor = "apple"))]
 pub mod boot_warm;
 pub mod compile_list;
+#[cfg(windows)]
+pub mod render_list;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod compile_once;
 pub(crate) mod follow;
@@ -114,6 +117,7 @@ mod present_planes;
 mod metalfx;
 #[cfg(target_vendor = "apple")]
 pub mod smooth;
+pub(crate) mod own_light;
 pub mod prep_error;
 #[cfg(target_vendor = "apple")]
 mod root_words;
@@ -127,6 +131,8 @@ pub(crate) mod later;
 pub mod list;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod list_local;
+#[cfg(target_vendor = "apple")]
+pub(crate) mod live_names;
 #[cfg(any(test, target_vendor = "apple"))]
 pub(crate) mod skips;
 mod value_writes;

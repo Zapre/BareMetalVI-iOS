@@ -26,6 +26,9 @@
 //!
 //! A map is drawn anew before its turn when the camera has moved or turned so far that the cascades would
 //! not cover the picture, when the light has turned, and when the title has another map or other cascades.
+//! It is drawn whole, with every cascade that is on. So at a car's speed, more than [`MOVED`] a frame, all of
+//! them are drawn in every frame and nothing is saved: the hold does not make up for bringing back cascades
+//! that were off (`docs/switches/BAREMETAL_SUN_HOLD.md` has what that costs).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -441,7 +444,7 @@ mod host {
         }
         tracing::info!(
             live = format_args!("{:#x}", LIVE.as_ptr() as usize),
-            "sun shadows: a map is drawn in one of {every} frames while the camera is nearly still (BAREMETAL_SUN_HOLD; live: that number, read at each frame)"
+            "sun shadows: a map is drawn in one of {every} frames while the camera is nearly still, and in every frame, with all the cascades that are on, when it moves more than {MOVED} m a frame (BAREMETAL_SUN_HOLD; live: that number, read at each frame)"
         );
     }
 }

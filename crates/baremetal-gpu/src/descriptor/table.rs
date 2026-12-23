@@ -20,13 +20,20 @@
 //! - A view made again is marked so in the same word, by compare and swap ([`Table::find`]). A sweep
 //!   frees by compare and swap too, from a word that carries no such mark, so one of the two loses
 //!   and starts again: no record is written that names an entry a sweep is freeing.
+//!
+//! # On a chip that orders memory weakly
+//!
+//! It was written and stressed on x86, which hides a missing order; the phone's Arm chip does not. So
+//! `BAREMETAL_VIEW_TABLE=lock` puts one lock around every use ([`Whole`]), and `=check` has the
+//! phone run the stress test itself at launch ([`super::check`]) and puts the lock on if it finds a fault.
 
 use super::View;
 use std::cell::UnsafeCell;
 use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// An entry's word: its generation in the high half, then these.
 const VALID: u64 = 1 << 31;
@@ -74,7 +81,89 @@ impl Slots {
 struct Stripe(AtomicU32);
 const STRIPES: usize = 64;
 
+/// One lock around every use of the table, if it is on: then no two threads are in it at once, whatever
+/// the chip does with the order of their reads and writes. The rest goes on underneath as without it, so
+/// it can come on at any time. It is for telling a fault of the lock-free table from others, not for speed.
+struct Whole {
+    /// Whether it is on: 0 not asked yet, else one of these.
+    state: AtomicU8,
+    /// The thread inside (0: none) and how many uses it has: a use can begin within another.
+    inside: Mutex<(usize, u32)>,
+    left: Condvar,
+    /// Uses that began without it, as they did not get it in time.
+    without: AtomicU32,
+}
+const OPEN: u8 = 1;
+const LOCKED: u8 = 2;
+/// So long a thread waits for the lock. Then it goes on without: a title that stands still says nothing.
+const PATIENCE: Duration = Duration::from_millis(250);
+
+/// A use of the table: the only one there is, if the lock is on.
+struct Use<'a>(Option<&'a Whole>);
+
+impl Whole {
+    const fn new() -> Self {
+        Self { state: AtomicU8::new(0), inside: Mutex::new((0, 0)), left: Condvar::new(), without: AtomicU32::new(0) }
+    }
+
+    #[inline]
+    fn enter(&self) -> Use<'_> {
+        if self.state.load(Relaxed) == OPEN { Use(None) } else { self.take() }
+    }
+
+    #[cold]
+    fn take(&self) -> Use<'_> {
+        if self.state.load(Relaxed) == 0 {
+            // Another thread's answer, or a check's, stays.
+            let _ = self.state.compare_exchange(0, if super::check::lock_at_first() { LOCKED } else { OPEN }, SeqCst, SeqCst);
+            return self.enter();
+        }
+        let me = me();
+        let inside = self.inside.lock().unwrap_or_else(|e| e.into_inner());
+        let others = |inside: &mut (usize, u32)| inside.0 != 0 && inside.0 != me;
+        let (mut inside, _) = self.left.wait_timeout_while(inside, PATIENCE, others).unwrap_or_else(|e| e.into_inner());
+        if others(&mut inside) {
+            if self.without.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!("view table: its lock was not free for {PATIENCE:?}; this use goes on without it (BAREMETAL_VIEW_TABLE)");
+            }
+            return Use(None);
+        }
+        *inside = (me, inside.1 + 1);
+        Use(Some(self))
+    }
+
+    #[cold]
+    fn leave(&self) {
+        let mut inside = self.inside.lock().unwrap_or_else(|e| e.into_inner());
+        inside.1 -= 1;
+        if inside.1 == 0 {
+            inside.0 = 0;
+            drop(inside);
+            self.left.notify_one();
+        }
+    }
+}
+
+impl Drop for Use<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(whole) = self.0 {
+            whole.leave();
+        }
+    }
+}
+
+/// The calling thread: the address of a variable of its own.
+fn me() -> usize {
+    thread_local!(static ME: u8 = const { 0 });
+    ME.with(|me| std::ptr::from_ref(me) as usize)
+}
+
 pub(super) struct Table {
+    whole: Whole,
+    /// A fault for the tests: a view made again is not marked so.
+    #[cfg(test)]
+    pub(super) forgetful: std::sync::atomic::AtomicBool,
     words: [AtomicPtr<AtomicU64>; CHUNKS],
     views: [AtomicPtr<Cell>; CHUNKS],
     len: AtomicU32,
@@ -115,6 +204,9 @@ pub(super) struct Writer {
 impl Table {
     pub(super) const fn new() -> Self {
         Self {
+            whole: Whole::new(),
+            #[cfg(test)]
+            forgetful: std::sync::atomic::AtomicBool::new(false),
             words: [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS],
             views: [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS],
             len: AtomicU32::new(0),
@@ -140,6 +232,15 @@ impl Table {
         self.len.load(SeqCst) as usize
     }
 
+    /// Whether one lock goes around every use from now on.
+    pub(super) fn lock_every_use(&self, lock: bool) {
+        self.whole.state.store(if lock { LOCKED } else { OPEN }, SeqCst);
+    }
+
+    pub(super) fn locks_every_use(&self) -> bool {
+        self.whole.state.load(SeqCst) == LOCKED
+    }
+
     /// Entry `i`'s word; `i` is below [`Self::len`].
     fn word_of(&self, i: usize) -> &AtomicU64 {
         let (chunk, at) = place(i);
@@ -147,10 +248,30 @@ impl Table {
         unsafe { &*self.words[chunk].load(SeqCst).add(at) }
     }
 
+    /// Entry `i`'s word, if there is such an entry. For a record's number: it is found through the number
+    /// alone. A look at `len` first would be another read, which an Arm chip may do before the one of the
+    /// record: a record of a view just made would then name nothing. (0: not in use, or not an entry yet.)
+    fn word_named(&self, i: usize) -> Option<&AtomicU64> {
+        let (chunk, at) = place(i);
+        let words = self.words.get(chunk)?.load(SeqCst);
+        // SAFETY: a chunk is whole, and zero but for what was made in it, when it is put here, and stays.
+        (!words.is_null()).then(|| unsafe { &*words.add(at) })
+    }
+
     fn cell_of(&self, i: usize) -> &Cell {
         let (chunk, at) = place(i);
         // SAFETY: as `word_of`.
         unsafe { &*self.views[chunk].load(SeqCst).add(at) }
+    }
+
+    /// Asks for the memory of entry `i`, which may be any number (`native::table_ahead`).
+    pub(super) fn touch(&self, i: usize) {
+        use crate::native::table_ahead::{touch, touch_all};
+        if i < self.len.load(Relaxed) as usize {
+            let (chunk, at) = place(i);
+            touch(self.words[chunk].load(Relaxed).wrapping_add(at));
+            touch_all(self.views[chunk].load(Relaxed).wrapping_add(at), size_of::<View>());
+        }
     }
 
     /// Entry `i`'s view.
@@ -165,13 +286,15 @@ impl Table {
 
     /// Announces a reader: until it is dropped, no view it can find is written over.
     pub(super) fn read(&'static self) -> Reading {
+        let within = self.whole.enter();
         let count = &self.readers[stripe()].0;
         count.fetch_add(1, SeqCst);
-        Reading { table: self, count, _here: std::marker::PhantomData }
+        Reading { table: self, count, _within: within, _here: std::marker::PhantomData }
     }
 
     pub(super) fn lock(&self) -> Locked<'_> {
-        Locked { table: self, w: self.writer.lock().unwrap_or_else(|e| e.into_inner()) }
+        let within = self.whole.enter();
+        Locked { table: self, w: self.writer.lock().unwrap_or_else(|e| e.into_inner()), _within: within }
     }
 
     /// The entry of `view` and its generation; `made`: it was made again just now, which keeps it from
@@ -203,6 +326,8 @@ impl Table {
     /// Entry `i`'s generation if it is in use, marked as made in this period if `made`.
     fn current(&self, i: u32, made: bool) -> Option<u32> {
         let at = self.word_of(i as usize);
+        #[cfg(test)]
+        let made = made && !self.forgetful.load(Relaxed);
         let mut now = at.load(SeqCst);
         loop {
             if now & VALID == 0 {
@@ -246,6 +371,8 @@ impl Drop for Table {
 pub(super) struct Reading {
     table: &'static Table,
     count: &'static AtomicU32,
+    /// Ends after the count is taken back.
+    _within: Use<'static>,
     /// Stays on its thread, whose count it is.
     _here: std::marker::PhantomData<*const ()>,
 }
@@ -259,9 +386,8 @@ impl Drop for Reading {
 impl Reading {
     /// The view entry `i` holds at `generation`, and whether a sweep would have freed it.
     pub(super) fn get(&self, i: u32, at: u32) -> Option<(&View, bool)> {
-        let now = (i as usize) < self.table.len();
-        let now = now.then(|| self.table.word_of(i as usize).load(SeqCst))?;
-        // SAFETY: found in use by a reader that came before.
+        let now = self.table.word_named(i as usize)?.load(SeqCst);
+        // SAFETY: found in use by a reader that came before, and its view was written before the word said so.
         (now & VALID != 0 && generation(now) == at).then(|| (unsafe { self.table.view_of(i as usize) }, now & WOULD != 0))
     }
 
@@ -276,6 +402,8 @@ impl Reading {
 pub(super) struct Locked<'a> {
     pub(super) table: &'a Table,
     pub(super) w: MutexGuard<'a, Writer>,
+    /// Ends last.
+    _within: Use<'a>,
 }
 
 impl Locked<'_> {
@@ -534,7 +662,9 @@ impl Table {
         self.wait_for_readers(tries, pause).then(f)
     }
 
-    fn wait_for_readers(&self, tries: usize, mut pause: impl FnMut()) -> bool {
+    pub(super) fn wait_for_readers(&self, tries: usize, mut pause: impl FnMut()) -> bool {
+        // With the lock on nobody is reading once it is had.
+        let _within = self.whole.enter();
         let mut seen = 0;
         for n in 0..tries {
             if n != 0 {
@@ -625,34 +755,8 @@ pub(super) fn hash(view: &View) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::reclaim::tests::sweep_named;
+    use super::super::check::{rng, some};
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::time::{Duration, Instant};
-
-    fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
-        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        move |n| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x >> 8) % n
-        }
-    }
-
-    const VIEWS: u64 = 1 << 10;
-    /// View `n`: memory, constants, or one of 64 resources'.
-    fn some(n: u64) -> View {
-        match n % 4 {
-            0 => View::Constant(n * 256, 256),
-            1 => View::Shader(0x1000 + (n / 4 % 64) as usize, Some([n as u32; 10])),
-            // What tells them apart is far into the view, as an address is.
-            _ => View::Placed(n % 4 == 3, [2; 14], std::array::from_fn(|w| if w == 10 { n as u32 } else { 7 })),
-        }
-    }
-    fn swept(view: &View) -> bool {
-        matches!(view, View::Constant(..) | View::Placed(..))
-    }
 
     /// A thread that found a view again, but has not written its record yet, is waited for before a
     /// sweep reads the heaps; one that does not go ends the sweep instead.
@@ -739,112 +843,70 @@ mod tests {
         assert_eq!(table.lock().w.live, there.len());
     }
 
-    /// Threads record views and write their records into a heap, one decodes what the heap holds, one
-    /// releases resources and one sweeps, all at once. A record always reads as the view it was made
-    /// for; one of memory or constants that is in the heap is never stale.
+    /// With the lock on a thread has the table to itself, however it uses it, and can use it again within a
+    /// use; without the lock nobody waits.
     #[test]
-    fn records_name_their_views_while_views_come_and_go_and_sweeps_run() {
+    fn with_the_lock_on_one_thread_uses_the_table_at_a_time() {
+        for lock in [false, true] {
+            let table: &'static Table = Box::leak(Box::new(Table::new()));
+            table.lock_every_use(lock);
+            let view = some(3);
+            let (i, generation, _) = table.lock().make(hash(&view), &view, true);
+            let uses: [fn(&'static Table); 3] = [|t| drop(t.read()), |t| drop(t.lock()), |t| assert!(t.wait_for_readers(usize::MAX, || std::thread::sleep(Duration::from_millis(1))))];
+            for (n, other) in uses.into_iter().enumerate() {
+                // As a new view is recorded: the use that made it ends after the one that writes its record began.
+                let first = table.lock();
+                let reading = table.read();
+                drop(first);
+                let (tell, came) = std::sync::mpsc::channel();
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        other(table);
+                        tell.send(()).unwrap();
+                    });
+                    // The last one waits for this reader in any case. One that need not wait gets long enough to
+                    // come up on a busy machine; had it waited for the lock instead, `without` would say so below.
+                    let waits = lock || n == 2;
+                    let alone = came.recv_timeout(if waits { PATIENCE / 5 } else { Duration::from_secs(20) }).is_err();
+                    assert_eq!(alone, waits, "use {n}, lock {lock}");
+                    assert_eq!(reading.get(i, generation).map(|(v, _)| v), Some(&view));
+                    drop(reading);
+                    assert!(!alone || came.recv_timeout(Duration::from_secs(20)).is_ok(), "its turn comes");
+                });
+            }
+            assert_eq!(table.whole.without.load(Relaxed), 0);
+        }
+    }
+
+    /// Whoever holds the table and waits for one that wants it does not stop both for good.
+    #[test]
+    fn a_thread_does_not_wait_for_the_lock_for_ever() {
         let table: &'static Table = Box::leak(Box::new(Table::new()));
-        // A record: generation, entry, view.
-        let pack = |i: u32, g: u32, n: u64| u64::from(g) << 32 | u64::from(i) << 10 | n;
-        let heap: Vec<AtomicU64> = (0..200).map(|_| AtomicU64::new(0)).collect();
-        // The title does not make a view of a resource it is releasing.
-        let resources: Vec<std::sync::RwLock<()>> = (0..64).map(|_| std::sync::RwLock::new(())).collect();
-        let stop = AtomicBool::new(false);
-        let (made, decoded, stale, freed, released) = <(AtomicU64, AtomicU64, AtomicU64, AtomicU64, AtomicU64)>::default();
-        let run = Duration::from_millis(std::env::var("BAREMETAL_TABLE_TEST_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500));
+        table.lock_every_use(true);
+        let reading = table.read();
         std::thread::scope(|s| {
-            for thread in 0..4 {
-                let (heap, resources, stop, made) = (&heap, &resources, &stop, &made);
-                s.spawn(move || {
-                    let mut next = rng(100 + thread);
-                    while !stop.load(Relaxed) {
-                        let n = 1 + next(VIEWS - 1);
-                        let view = some(n);
-                        let _held = view.resources().iter().find(|&&r| r != 0).map(|r| resources[r - 0x1000].read().unwrap());
-                        let mut reading = table.read();
-                        let (i, g) = match reading.find(hash(&view), &view, swept(&view)) {
-                            Some(found) => found,
-                            None => {
-                                drop(reading);
-                                let mut t = table.lock();
-                                let (i, g, _) = t.make(hash(&view), &view, swept(&view));
-                                reading = table.read();
-                                (i, g)
-                            }
-                        };
-                        assert_eq!(reading.get(i, g).map(|(v, _)| v), Some(&view), "just made");
-                        if next(64) == 0 {
-                            std::thread::yield_now();
-                        }
-                        heap[next(heap.len() as u64) as usize].store(pack(i, g, n), SeqCst);
-                        drop(reading);
-                        made.fetch_add(1, Relaxed);
-                    }
-                });
-            }
-            for thread in 0..2 {
-                let (heap, stop, decoded, stale) = (&heap, &stop, &decoded, &stale);
-                s.spawn(move || {
-                    let mut next = rng(200 + thread);
-                    while !stop.load(Relaxed) {
-                        let reading = table.read();
-                        for _ in 0..next(40) {
-                            let at = &heap[next(heap.len() as u64) as usize];
-                            let record = at.load(SeqCst);
-                            if record == 0 {
-                                continue;
-                            }
-                            let (i, g, view) = (record as u32 >> 10, (record >> 32) as u32, some(record & 0x3ff));
-                            match reading.get(i, g) {
-                                Some((v, _)) => {
-                                    // Twice: it is not written over while it is looked at.
-                                    for _ in 0..2 {
-                                        assert_eq!(v, &view, "entry {i} at {g}");
-                                        std::hint::spin_loop();
-                                    }
-                                    decoded.fetch_add(1, Relaxed);
-                                }
-                                None => {
-                                    assert!(!swept(&view) || at.load(SeqCst) != record, "a sweep freed entry {i} at {g}, which the heap names");
-                                    stale.fetch_add(1, Relaxed);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            let (heap, resources, stop, freed, released) = (&heap, &resources, &stop, &freed, &released);
-            s.spawn(move || {
-                let mut next = rng(300);
-                while !stop.load(Relaxed) {
-                    let r = next(64) as usize;
-                    let _held = resources[r].write().unwrap();
-                    let mut t = table.lock();
-                    for i in t.w.by_resource.remove(&(0x1000 + r)).unwrap_or_default() {
-                        released.fetch_add(u64::from(t.view(i).resources()[0] == 0x1000 + r && t.release(i)), Relaxed);
-                    }
-                    t.settle();
-                }
-            });
-            s.spawn(move || {
-                while !stop.load(Relaxed) {
-                    if !table.wait_for_readers(1000, std::thread::yield_now) {
-                        continue;
-                    }
-                    let named: Vec<(u32, u32)> = heap.iter().map(|r| r.load(SeqCst)).filter(|&r| r != 0).map(|r| (r as u32 >> 10, (r >> 32) as u32)).collect();
-                    freed.fetch_add(sweep_named(table, &named), Relaxed);
-                }
-            });
-            let started = Instant::now();
-            while started.elapsed() < run && !std::thread::panicking() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            stop.store(true, Relaxed);
+            s.spawn(|| drop(table.read())).join().unwrap();
         });
-        let n = |c: &AtomicU64| c.load(Relaxed);
-        eprintln!("made {}, decoded {}, stale {}, freed by sweeps {}, released {}, entries {}", n(&made), n(&decoded), n(&stale), n(&freed), n(&released), table.len());
-        assert!(n(&made) > 1000 && n(&decoded) > 1000 && n(&freed) > 100 && n(&released) > 100);
-        assert!(table.len() < 1 << 17, "entries are used again: {}", table.len());
+        assert_eq!(table.whole.without.load(Relaxed), 1);
+        drop(reading);
+        std::thread::scope(|s| {
+            s.spawn(|| drop(table.read())).join().unwrap();
+        });
+        assert_eq!(table.whole.without.load(Relaxed), 1, "free again");
+    }
+
+    /// A number no entry has names nothing, also where the chunk is there.
+    #[test]
+    fn a_record_with_a_number_no_entry_has_names_nothing() {
+        let table: &'static Table = Box::leak(Box::new(Table::new()));
+        assert!(table.read().get(0, 1).is_none(), "no chunk");
+        let view = some(3);
+        assert_eq!(table.lock().make(hash(&view), &view, true), (0, 1, true));
+        for i in [1, FIRST as u32 - 1, FIRST as u32, u32::MAX - 1024, u32::MAX] {
+            for generation in [0, 1] {
+                assert!(table.read().get(i, generation).is_none(), "{i} at {generation}");
+            }
+        }
+        assert_eq!(table.read().get(0, 1).map(|(v, _)| v), Some(&view));
     }
 }

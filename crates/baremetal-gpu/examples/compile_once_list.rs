@@ -33,7 +33,7 @@ fn spread<T: Copy>(items: &[T], n: usize) -> Vec<T> {
 /// run's defaults and reads each recorded subobject over them as it does. Its GPU may have stood
 /// in for three target formats it refused (`stand_ins`).
 #[allow(non_camel_case_types, non_snake_case, clippy::upper_case_acronyms)]
-mod key {
+pub mod key {
     macro_rules! newtypes {
         ($($n:ident),*) => {$(
             #[repr(transparent)]

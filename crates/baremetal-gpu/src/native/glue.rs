@@ -1472,6 +1472,7 @@ fn submit_now(queue: This, lists: &Lists, then: Option<(usize, u64, u64)>) {
             let _t = Timer::new(Metric::SubmitPrepTitle);
             segments(t)
         };
+        t.lend_names();
         match then {
             // Only the submit thread pairs, and it runs the shipped (unlocked) path.
             Some(signal) => t.submit_synced_then_signal(queue as usize, segments, signal),
@@ -2665,6 +2666,7 @@ fn present_now(queue: usize, keys: &[usize], frame: Option<u64>) {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
+        super::own_light::presented(t);
         super::smooth::presenting(frame, || t.present(queue, keys), |shown| matches!(shown, Ok(true)))
     });
     let presented = matches!(&shown, Some(Ok(true)));
@@ -4201,7 +4203,14 @@ fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool
     if let Some(g) = graphics.as_mut().filter(|_| rect && one) {
         g.one_rect();
     }
-    (make_host_pipe(t, stages, graphics, rect), console)
+    // What the pipeline was asked for, said once for each refusal by Metal (the refusal itself is
+    // logged by its shaders alone, once a pair).
+    let asked = graphics.as_ref().map(|g| (g.color_formats(), g.depth_format()));
+    let made = make_host_pipe(t, stages, graphics, rect);
+    if matches!(&made, Pipe::Refused(w) if *w == why::CONVERSION) {
+        tracing::warn!(pipeline = key, named = !console, bound = ?targets, ?asked, "a pipeline Metal refused: its targets");
+    }
+    (made, console)
 }
 
 /// The host pipeline of compute pipeline `key` for dispatches of thread counts, made at first
@@ -4641,7 +4650,7 @@ fn with_compute_dispatch(
             return None;
         }
         let left_out = if how == How::Indirect { Kind::IndirectDispatch } else { Kind::Dispatch };
-        if let Some(why) = super::skips::left_out(l.pipeline, left_out) {
+        if let Some(why) = super::own_light::left_out(l, left_out, false) {
             note_left_out(why);
             if pass_on() {
                 pass_note(t, l, &format!("dispatch {how}"), why, true, 1);
@@ -4896,7 +4905,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         // The skip switches name mesh pipelines too (`graphics_inner` is not this path's): a
         // mesh draw of a listed shader was recorded and ran while the log said the list was in
         // effect.
-        if let Some(why) = super::skips::left_out(l.pipeline, Kind::Draw) {
+        if let Some(why) = super::own_light::left_out(l, Kind::Draw, false) {
             note_left_out(why);
             trace_drop(l);
             return None;
@@ -6457,7 +6466,7 @@ fn cold_work_is_taken_once_and_asks_for_one_more_round() {
 }
 
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, records: u32) -> Option<bool> {
-    if let Some(why) = super::skips::left_out(l.pipeline, Kind::Draw) {
+    if let Some(why) = super::own_light::left_out(l, Kind::Draw, false) {
         note_left_out(why);
         trace_drop(l);
         return None;

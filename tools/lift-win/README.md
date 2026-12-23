@@ -456,6 +456,18 @@ instruction. So what is compared is the file that goes to the phone, not a build
 edge values and random bits, every word in every lane for the packs, and all 2^32 inputs a result word of `vpmaddubsw`
 depends on.
 
+## The hot units
+
+`hot_patch.py <out> --units <layer> ... [--only a.c,b.c] [--skip vector]` rewrites units of lifted C: plain 128-bit
+accesses to the stack, tables for sparse switches, a yield in the title's job queue (`BAREMETAL_QUEUE_YIELD=0` spins as
+before), and, unless `--skip vector`, one barrier for a run of 128-bit accesses. That last rule gives up the order among
+128-bit accesses and float loads themselves; the order to whole-number accesses, calls and locks stays. `crt_patch.py`
+does `memcpy` and `memset` of vcruntime140. Rebuild with `rebuild.py --units <out>`.
+
+Checks: `hot_patch.py --self-test`, `check/jump_check.py` (every table against its switch), `check/queue_check.py`,
+`check/crt_check.py`, `check/a64run.py`. An order file must name the per-unit helpers (`_nl_*`, `_nh_*`, `_h_*`,
+`_nanfix*`) too: left out, they end up out of a call's reach and each call to one goes through a stub.
+
 ## Measured (2026-12-10, this PC, 6 jobs beside other work)
 
 | | |

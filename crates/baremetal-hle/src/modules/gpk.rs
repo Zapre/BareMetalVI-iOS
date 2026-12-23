@@ -16,6 +16,10 @@
 //! | 4 | CHUNKED | original bytes in independent chunks (stored / raw deflate / xz); REPLACED: another file image, then zeros |
 //! | 5 | MOVIE | a Bink clip replaced by a transcode: its head, a locator, zeros |
 //! | 6 | ABSENT | a range a sparse (boot) pack does not hold: every read of it is [`Error::Absent`] |
+//! | 7 | ZSTD | a zlib stream stored as zstd of its decoded bytes, filtered and with a dictionary where that helps ([`packed`]) |
+//!
+//! The version in a pack's header says what its rows may be: 2, everything but ZSTD; 3, ZSTD too, and the rows of the
+//! block table that ZSTD rows name are their dictionaries. Everything else is the same in both.
 //!
 //! Flags: 1 LOSSY (the stored decode is not the original's: entropy-reduced texture blocks, zeroed BVH blobs),
 //! 2 PRDX (stored reordered per field, undone here), 4 the builder did not check that libdeflate 12 rebuilds the
@@ -28,7 +32,10 @@
 //!
 //! Plain reads of XZ/BLOCK entries need the original zlib bytes, which are libdeflate level 12 of the decoded
 //! bytes: [`Pack::set_deflater`] takes the compressor; without one such a read is [`Error::NeedsDeflater`].
-//! Boot packs store what the recorded run read plain as RAW/CHUNKED, so they do not need it.
+//! Boot packs store what the recorded run read plain as RAW/CHUNKED, so they do not need it. A pack that holds the
+//! whole archive gets one when it is opened by path ([`Pack::answer_every_read`]).
+//!
+//! A payload called xz here may also be zstd, with or without a dictionary: its first bytes say ([`payload`]).
 //!
 //! No OS APIs beyond positioned file reads; the xz decoder is this module's own ([`xz`]). The same source is
 //! unit-tested on a PC against expectations made with Python's liblzma/zlib from the original files
@@ -79,6 +86,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod clips;
 #[path = "gpk/gaps.rs"]
 pub(crate) mod gaps;
+#[path = "gpk/payload.rs"]
+pub mod payload;
 #[path = "gpk/textures.rs"]
 mod textures;
 #[path = "gpk/shared.rs"]
@@ -92,6 +101,8 @@ mod views;
 pub mod wait;
 #[path = "gpk/xz.rs"]
 pub mod xz;
+#[path = "gpk/packed.rs"]
+mod packed;
 
 #[allow(unused_imports)] // (tools/gpk-check takes this file without the rest of the crate)
 pub(crate) use clips::{by_the_library, reading};
@@ -216,6 +227,7 @@ pub const BLOCK: u8 = 3;
 pub const CHUNKED: u8 = 4;
 pub const MOVIE: u8 = 5;
 pub const ABSENT: u8 = 6;
+pub const ZSTD: u8 = 7;
 
 pub const LOSSY: u8 = 1;
 pub const PRDX: u8 = 2;
@@ -228,7 +240,7 @@ pub struct Entry {
     /// Offset in the original file, and the bytes of it this entry stands for.
     pub orig: u64,
     pub osz: u32,
-    /// Decoded size (XZ, BLOCK, DROPPED), content size (CHUNKED), head size (MOVIE).
+    /// Decoded size (XZ, BLOCK, ZSTD, DROPPED), content size (CHUNKED), head size (MOVIE).
     pub dsz: u32,
     /// Stored offset; BLOCK: block index.
     pub at: u64,
@@ -1227,6 +1239,8 @@ pub struct Pack<S: Source> {
     src: S,
     /// This pack in the store of decoded data.
     id: u64,
+    /// The header's version: 3 allows ZSTD rows.
+    version: u32,
     original_size: u64,
     /// The entry table, left in the pack: where it starts, its rows, and the original offset of every
     /// [`PAGE_ROWS`]-th row.
@@ -1243,6 +1257,8 @@ pub struct Pack<S: Source> {
     /// Dropped streams by original offset: the texture, and the stream's first 4 KB page inside the texture's run
     /// (`u32::MAX`: the table puts it before the run).
     dropped: Vec<(u64, u32, u32)>,
+    /// No row is ABSENT: the pack answers for every byte of the original file.
+    whole: bool,
     deflater: Option<Deflater>,
     /// Where ranges this (sparse) pack does not hold come from and are kept ([`Pack::keep_misses`]).
     more: Option<More>,
@@ -1282,6 +1298,7 @@ impl Decoded {
 
 impl<S: Source> Drop for Pack<S> {
     fn drop(&mut self) {
+        packed::DICTIONARIES_KEPT.forget(self.id);
         let mut k = kept();
         let gone: Vec<(Key, u64)> = k.items.iter().filter(|(key, _)| key.pack == self.id).map(|(key, (used, _))| (*key, *used)).collect();
         for (key, used) in gone {
@@ -1448,7 +1465,8 @@ impl<S: Source> Pack<S> {
     pub fn open(src: S) -> Result<Pack<S>, Error> {
         let mut h = [0u8; 48];
         src.read_at(0, &mut h)?;
-        if &h[..4] != b"GPK2" || u32_at(&h, 4) != 2 {
+        let version = u32_at(&h, 4);
+        if &h[..4] != b"GPK2" || !(2..=3).contains(&version) {
             return bad("not a GPK2 pack");
         }
         let original_size = u64_at(&h, 8);
@@ -1458,7 +1476,7 @@ impl<S: Source> Pack<S> {
         // PAGE_ROWS-th row's offset is noted. The table itself is not kept (module docs).
         let mut firsts = Vec::with_capacity(n.div_ceil(PAGE_ROWS));
         let mut walk = Walk { src: &src, at: et, end: size, buf: Vec::new(), from: 0 };
-        let mut pos = 0;
+        let (mut pos, mut whole) = (0, true);
         for i in 0..n {
             let e = walk.take(32)?;
             let orig = u64_at(e, 0);
@@ -1468,6 +1486,7 @@ impl<S: Source> Pack<S> {
             if i % PAGE_ROWS == 0 {
                 firsts.push(orig);
             }
+            whole &= e[28] != ABSENT;
             pos += u32_at(e, 8) as u64;
         }
         let mut walk = Walk { src: &src, at: bt, end: size, buf: Vec::new(), from: 0 };
@@ -1514,7 +1533,7 @@ impl<S: Source> Pack<S> {
             });
             dropped.shrink_to_fit();
         }
-        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, deflater: None, more: None, clips: clips::Clips::default() })
+        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), version, original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), blocks, tex_at: tt, tex2, tex_rows, dropped, whole, deflater: None, more: None, clips: clips::Clips::default() })
     }
 
     /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
@@ -1612,6 +1631,22 @@ impl<S: Source> Pack<S> {
         self.deflater = Some(Box::new(f));
     }
 
+    /// For a pack of a whole archive (no ABSENT row): plain reads of its packed streams are answered by packing them
+    /// again as the title's builder did ([`payload::deflate`]), and those of a stream whose bytes were given up by a
+    /// stand-in ([`Pack::stand_in`]), so nothing the title can read is refused. A pack
+    /// that holds a part of its archive is left as it was.
+    pub fn answer_every_read(self) -> Self {
+        if self.whole { self.answer_what_it_holds() } else { self }
+    }
+
+    /// The same for a pack that holds a part (to check one on a PC): the ranges it lacks stay refused.
+    pub fn answer_what_it_holds(mut self) -> Self {
+        if self.deflater.is_none() {
+            self.set_deflater(payload::deflate);
+        }
+        self
+    }
+
     pub fn original_size(&self) -> u64 {
         self.original_size
     }
@@ -1652,17 +1687,37 @@ impl<S: Source> Pack<S> {
             if let Some(hit) = kept().items.get(&key).map(|(_, v)| v.clone()) {
                 return Ok(hit);
             }
-            let d = xz::decode_bounded(&self.read(at, len as usize)?, dsz as usize)?;
-            let d = Arc::new(d);
+            // (a dictionary is a block too, one that needs none itself: this goes one step deep)
+            let d = Arc::new(self.unpack(at, len, dsz)?);
             keep(key, &d);
             Ok(d)
         })
     }
 
-    /// An XZ/BLOCK entry's bytes as stored (PRDX not undone).
+    /// Row `k` of the block table as a dictionary other payloads name, ready for use. It is a frame of its own: zstd, or
+    /// xz; it may not need a dictionary itself.
+    fn dictionary(&self, k: u32) -> Result<Arc<baremetal_zstd::Dictionary>, Error> {
+        packed::DICTIONARIES_KEPT.get(self.id, k, || {
+            let Some(&(at, len, size)) = self.blocks.get(k as usize) else { return bad("no such dictionary") };
+            if len == 0 {
+                return Err(Error::Absent { offset: at });
+            }
+            payload::unpack(&self.read(at, len as usize)?, size as usize, None)
+        })
+    }
+
+    /// A payload of `size` decoded bytes in any of its forms ([`payload`]).
+    fn unpack(&self, at: u64, len: u32, size: u32) -> Result<Vec<u8>, Error> {
+        let raw = self.read(at, len as usize)?;
+        let dictionary = payload::dictionary_of(&raw).map(|k| self.dictionary(k)).transpose()?;
+        payload::unpack(&raw, size as usize, dictionary.as_deref())
+    }
+
+    /// An XZ/BLOCK/ZSTD entry's bytes as stored (PRDX not undone).
     fn stored(&self, e: Entry) -> Result<Vec<u8>, Error> {
         match e.codec {
-            XZ => Ok(xz::decode_bounded(&self.read(e.at, e.len as usize)?, e.dsz as usize)?),
+            XZ => self.unpack(e.at, e.len, e.dsz),
+            ZSTD if self.version >= 3 => packed::decode(&self.read(e.at, e.len as usize)?, e.dsz as usize, |k| self.dictionary(k)),
             BLOCK => {
                 let b = self.block(e.at as u32)?;
                 b.get(e.len as usize..e.len as usize + e.dsz as usize).map(<[u8]>::to_vec).ok_or_else(|| Error::Format("stream outside its block".into()))
@@ -1713,7 +1768,7 @@ impl<S: Source> Pack<S> {
     ) -> Result<Option<Decoded>, Error> {
         match e.codec {
             DROPPED => self.decode_entry(e),
-            XZ | BLOCK if zlib && e.osz == source_size => {
+            XZ | BLOCK | ZSTD if zlib && e.osz == source_size => {
                 if e.dsz as usize > capacity { return bad("zlib destination too small"); }
                 self.decode_entry(e)
             }
@@ -1725,7 +1780,7 @@ impl<S: Source> Pack<S> {
         let offset = e.orig;
         match e.codec {
             // Reverse PRDX before publishing, never on another reader's buffer.
-            XZ => self.shared.run(shared::Unit::Stream(e.orig), || self.exact(e).map(Arc::new))
+            XZ | ZSTD => self.shared.run(shared::Unit::Stream(e.orig), || self.exact(e).map(Arc::new))
                 .map(|bytes| Some(Decoded::Stream(bytes))),
             BLOCK if e.flags & PRDX == 0 => {
                 let block = self.block(e.at as u32)?;
@@ -1806,7 +1861,7 @@ impl<S: Source> Pack<S> {
             if len == 0 {
                 return Err(Error::Absent { offset: at });
             }
-            let half = xz::decode(&self.read(at, len as usize)?, dlen as usize)?;
+            let half = self.unpack(at, len, dlen)?;
             textures::expand_half(&tex, &half, &mut run).map_err(Error::Format)?;
         } else {
             for &(off, page, dsize, codec) in &t.level1 {
@@ -1821,7 +1876,9 @@ impl<S: Source> Pack<S> {
                     textures::unpack_stream(codec, &raw, dsize as usize).map_err(Error::Format)?
                 } else {
                     match e.codec {
-                        XZ | BLOCK => self.stored(e)?,
+                        XZ | BLOCK | ZSTD => self.stored(e)?,
+                        // (a stream kept as the title's file has it)
+                        RAW => inflate(true, &self.read(e.at, e.len as usize)?, dsize as usize)?,
                         ABSENT => return Err(Error::Absent { offset: off }),
                         _ => return bad("level 1 stream not stored decoded"),
                     }
@@ -1846,13 +1903,44 @@ impl<S: Source> Pack<S> {
             return Err(Error::NoOriginal { offset: e.orig });
         }
         let Some(deflate) = &self.deflater else { return Err(Error::NeedsDeflater { offset: e.orig }) };
+        let started = std::time::Instant::now();
         let z = deflate(&self.exact(e)?).ok_or_else(|| Error::Format("the compressor failed".into()))?;
+        say_rebuilt(z.len(), started.elapsed());
         if z.len() != e.osz as usize {
             return bad(format!("re-deflating the stream at {:#x} gives {} bytes, not {}", e.orig, z.len(), e.osz));
         }
         let z = Arc::new(z);
         keep(key, &z);
         Ok(z)
+    }
+
+    /// For a plain read of a stream whose original bytes were given up (LOSSY, DROPPED): a zlib stream exactly as long,
+    /// that unpacks to what a zlib request for it gets. If that does not fit in the original's length, it
+    /// unpacks to zeros.
+    fn stand_in(&self, i: usize, e: Entry) -> Result<Arc<Vec<u8>>, Error> {
+        let key = Key { pack: self.id, kind: Kind::Zlib, a: i as u64, b: 0 };
+        if let Some(z) = cached(key) {
+            return Ok(z);
+        }
+        let Some(deflate) = &self.deflater else { return Err(Error::NoOriginal { offset: e.orig }) };
+        let decoded = if e.codec == DROPPED { self.rebuilt(e.orig, e)? } else { self.stored(e)? };
+        let long = e.osz as usize;
+        let z = match deflate(&decoded).filter(|z| z.len() <= long) {
+            Some(z) => z,
+            None => deflate(&vec![0; decoded.len()]).filter(|z| z.len() <= long).ok_or(Error::NoOriginal { offset: e.orig })?,
+        };
+        // empty stored blocks after the two bytes of header; what is left over (at most 4 bytes) follows the stream
+        let spare = long - z.len();
+        let mut all = Vec::with_capacity(long);
+        all.extend_from_slice(&z[..2]);
+        for _ in 0..spare / 5 {
+            all.extend_from_slice(&[0, 0, 0, 0xFF, 0xFF]);
+        }
+        all.extend_from_slice(&z[2..]);
+        all.resize(long, 0);
+        let all = Arc::new(all);
+        keep(key, &all);
+        Ok(all)
     }
 
     fn chunk(&self, i: usize, e: Entry, k: usize) -> Result<Arc<Vec<u8>>, Error> {
@@ -1883,6 +1971,7 @@ impl<S: Source> Pack<S> {
             0 if !joined => raw,
             1 => inflate(false, &raw[start..start + stored], want)?,
             2 => xz::decode(&raw[start..start + stored], want)?,
+            3 => packed::frame(&raw[start..start + stored], want)?,
             _ => return bad("chunk method or length"),
         };
         if d.len() != want {
@@ -1894,7 +1983,8 @@ impl<S: Source> Pack<S> {
     }
 
     /// The original file's bytes `[offset, offset + out.len())`. `Ok(true)`: exactly the original's; `Ok(false)`:
-    /// part of the range is a replacement (a re-encoded file image and zeros; a movie's head, locator and zeros).
+    /// part of the range is a replacement (a re-encoded file image and zeros; a movie's head, locator and zeros;
+    /// a stand-in for a stream whose bytes were given up).
     pub fn read_plain(&self, offset: u64, out: &mut [u8]) -> Result<bool, Error> {
         let Some((mut i, _)) = self.row_before(offset)? else { return Err(Error::OutOfRange { offset }) };
         let (mut pos, end) = (offset, offset + out.len() as u64);
@@ -1921,15 +2011,27 @@ impl<S: Source> Pack<S> {
                 // A stream rebuilt for a decoded request cannot reproduce its original compressed
                 // bytes. A previous sparse build may already have the exact original range on disk.
                 // Only accept a complete checked local range. Never send this case to a live source.
-                DROPPED | XZ | BLOCK if (e.codec == DROPPED || e.flags & LOSSY != 0)
+                DROPPED | XZ | BLOCK | ZSTD if (e.codec == DROPPED || e.flags & LOSSY != 0)
                     && self.more.as_ref().is_some_and(|m| m.local_only) => {
                     let more = self.more.as_ref().expect("local overlay");
-                    more.read(self.original_size, e.orig, e_end, pos, dst).map_err(|error| match error {
-                        Error::Absent { .. } => Error::NoOriginal { offset: e.orig },
-                        other => other,
-                    })?;
+                    match more.read(self.original_size, e.orig, e_end, pos, dst) {
+                        Ok(()) => {}
+                        Err(Error::Absent { .. }) if self.deflater.is_some() => {
+                            exact = false;
+                            dst.copy_from_slice(&self.stand_in(i, e)?[a..a + n]);
+                        }
+                        Err(Error::Absent { .. }) => return Err(Error::NoOriginal { offset: e.orig }),
+                        Err(other) => return Err(other),
+                    }
                 }
-                XZ | BLOCK => match (self.original_zlib(i, e), &self.more) {
+                DROPPED | XZ | BLOCK | ZSTD if (e.codec == DROPPED || e.flags & LOSSY != 0) && self.deflater.is_some() => {
+                    exact = false;
+                    dst.copy_from_slice(&self.stand_in(i, e)?[a..a + n]);
+                }
+                // The stream's original bytes beside the pack cost one read; rebuilding them is a compression.
+                XZ | BLOCK | ZSTD if self.deflater.is_some() && self.beside(pos, pos + n as u64)
+                    && self.more.as_ref().is_some_and(|m| m.read(self.original_size, e.orig, e_end, pos, dst).is_ok()) => {}
+                XZ | BLOCK | ZSTD => match (self.original_zlib(i, e), &self.more) {
                     (Ok(z), _) => dst.copy_from_slice(&z[a..a + n]),
                     // No compressor to rebuild the stream with: its original bytes are looked for where a range
                     // the pack does not hold is looked for (the overlays, then the source), cut to this stream.
@@ -2112,7 +2214,7 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
                 let mut more = pack.clone();
                 more.push(".more");
                 set_default_miss_list(dir.join("gpk-misses.txt"));
-                p.keep_misses(archive, more.into())
+                p.answer_every_read().keep_misses(archive, more.into())
             })
             .map(|p| {
                 let p = Arc::new(p);
@@ -2120,6 +2222,21 @@ pub fn for_host_path(host_path: &std::path::Path) -> Option<Result<Arc<Pack<std:
                 p
             }),
     )
+}
+
+/// Counts the streams packed again for plain reads, and says so at the 1st, 2nd, 4th, ...: each costs a level 12
+/// compression, so an archive that shows up here often should keep those streams as they were (RAW).
+fn say_rebuilt(bytes: usize, took: std::time::Duration) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static STREAMS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static MICROS: AtomicU64 = AtomicU64::new(0);
+    let streams = STREAMS.fetch_add(1, Relaxed) + 1;
+    let bytes = BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+    let micros = MICROS.fetch_add(took.as_micros() as u64, Relaxed) + took.as_micros() as u64;
+    if streams.is_power_of_two() {
+        tracing::info!(streams, bytes, ms = micros / 1000, "gpk: packed streams rebuilt for plain reads");
+    }
 }
 
 /// Says, once per pack, that a pack is there without its marker and is therefore not used. The marker
@@ -2137,6 +2254,33 @@ fn marker_missing(pack: &std::ffi::OsStr) {
         pack = %std::path::Path::new(pack).display(),
         "pack present WITHOUT its marker: NOT used, and the title is told its file is absent. Copy <pack>.done beside the pack (the builder writes it last; a transfer that leaves *.done files out loses it)"
     );
+}
+
+/// How many texture levels the packs below `dir` leave out because the host never shows them (`"n never shown"` in
+/// their markers, which `tools/gpk-pack/repack.py` writes). A request for one of those is answered with next to
+/// nothing, so with such packs the host must not show them, whatever the settings say.
+pub fn levels_left_out(dir: &std::path::Path) -> u64 {
+    fn below(dir: &std::path::Path, deep: u32) -> u64 {
+        let Ok(files) = std::fs::read_dir(dir) else { return 0 };
+        files.flatten().map(|f| {
+            let path = f.path();
+            match f.file_type() {
+                Ok(t) if t.is_dir() && deep > 0 => below(&path, deep - 1),
+                Ok(t) if t.is_file() && path.to_string_lossy().ends_with(".gpk.done") => {
+                    std::fs::read(&path).ok().and_then(|m| marker_number(&m, "\"n never shown\"")).unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }).sum()
+    }
+    below(dir, 8)
+}
+
+/// The number a marker has for `key` (with its quotes).
+fn marker_number(marker: &[u8], key: &str) -> Option<u64> {
+    let text = std::str::from_utf8(marker).ok()?;
+    let rest = text[text.find(key)? + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
 }
 
 /// The pack size a marker records (`"pack": <bytes>`, what `bootpack.py` writes); `None` for the other markers
@@ -2172,6 +2316,25 @@ mod tests {
     }
     mod clip_edge_tests {
         include!("gpk/clip_edge_tests.rs");
+    }
+    mod payload_tests {
+        include!("gpk/payload_tests.rs");
+    }
+
+    #[test]
+    fn levels_left_out_are_counted_from_the_markers() {
+        let dir = std::env::temp_dir().join(format!("gpk-left-out-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data/ttdb")).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        put("levels.rpf.gpk.done", r#"{"pack": 5, "entries": 3}"#);
+        put("b.rpf.gpk.done", "");
+        assert_eq!(levels_left_out(&dir), 0);
+        put("data/ttdb/a.ttpf.gpk.done", r#"{"original": 9, "n never shown": 5090, "n zstd": 3515}"#);
+        put("data/ttdb/b.ttpf.gpk.done", r#"{"n never shown": 2}"#);
+        put("data/ttdb/c.ttpf.gpk.done.prior-1", r#"{"n never shown": 100}"#);
+        assert_eq!(levels_left_out(&dir), 5092);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(levels_left_out(&dir), 0);
     }
 
     #[test]
@@ -2656,7 +2819,8 @@ mod tests {
         assert_eq!(asked(name).len(), 7);
         // the list: the reads of absent ranges as the title asked them, each once a run per outcome
         flush_miss_list();
-        let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).collect();
+        // The list is the process's: a test running beside this one writes its misses there too.
+        let lines: Vec<Vec<String>> = std::fs::read_to_string(&list).unwrap().lines().map(|l| l.split(' ').map(str::to_string).collect()).filter(|l: &Vec<String>| l[1].starts_with("pack/fetch/")).collect();
         let short: Vec<String> = lines.iter().map(|l| format!("{} {} {} {} {} {}", l[0], l[1], l[2], l[3], l[5], l[6])).collect();
         assert_eq!(
             short,

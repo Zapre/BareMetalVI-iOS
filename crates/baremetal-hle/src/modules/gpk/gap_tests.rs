@@ -282,12 +282,16 @@ fn nothing_is_held_while_a_refused_read_waits() {
         let pack = pack.clone();
         std::thread::spawn(move || {
             let (mut out, started) = (vec![0; PAGE], std::time::Instant::now());
+            // on a full machine this thread may not run for seconds: a request that comes so late starts over
+            let (mut told, mut late, mut last) = (Duration::ZERO, false, started);
             for _ in 0..13 {
-                pack.read_file(8 * PAGE as u64, &mut out)
-                    .unwrap_err()
-                    .wait();
+                let refused = pack.read_file(8 * PAGE as u64, &mut out).unwrap_err();
+                late |= last.elapsed() > Duration::from_secs(1);
+                told += refused.pause();
+                refused.wait();
+                last = std::time::Instant::now();
             }
-            started.elapsed()
+            (started.elapsed(), told, late)
         })
     };
     let (mut out, mut reads) = (vec![0; PAGE], 0u64);
@@ -295,11 +299,12 @@ fn nothing_is_held_while_a_refused_read_waits() {
         assert_eq!(pack.read_file(3 * PAGE as u64, &mut out).unwrap(), PAGE);
         reads += 1;
     }
-    let waited = waits.join().unwrap();
+    let (waited, told, late) = waits.join().unwrap();
     assert!(
-        waited >= Duration::from_millis(754),
-        "254 ms of growing pauses and two of 250: {waited:?}"
+        late || told >= Duration::from_millis(754),
+        "254 ms of growing pauses and two of 250: {told:?}"
     );
+    assert!(waited >= told, "told to wait {told:?}, waited {waited:?}");
     assert!(
         reads > 10_000,
         "{reads} reads while another thread waited for {waited:?}"

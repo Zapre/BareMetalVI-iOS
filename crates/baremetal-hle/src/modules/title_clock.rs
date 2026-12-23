@@ -389,6 +389,7 @@ mod imports {
             drop(leasts);
             // (the one place the host knows for a frame's start on the title's main thread)
             crate::modules::offline_objects::frame();
+            crate::modules::load_steps::frame();
         } else if CUTTING.load(Ordering::Relaxed) == thread {
             cut_read(caller);
         }

@@ -19,6 +19,8 @@ pub mod display;
 pub mod dsp;
 #[cfg(target_vendor = "apple")]
 pub mod dstorage;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) mod films;
 pub mod gpk;
 #[cfg(target_vendor = "apple")]
 mod read_cache;
@@ -26,6 +28,7 @@ pub mod gameinput;
 pub mod kernel;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod movie_reads;
+pub(crate) mod load_steps;
 pub(crate) mod offline_objects;
 pub mod rpcrt4;
 pub mod speech;

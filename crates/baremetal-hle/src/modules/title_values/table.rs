@@ -85,9 +85,20 @@ pub(super) enum Place {
     /// This far from the image's base, in its writable data.
     Image(usize),
     /// In the title's drawing phase of this kind, this far from its start.
-    Phase { kind: u32, at: usize },
+    Phase {
+        kind: u32,
+        at: usize,
+    },
     /// In every loudness meter of the title's sound mixer: how many channels it measures.
     Meters,
+    /// The people beyond a distance: how many frames their pose may stay, and that distance (`super::turns`).
+    PeopleEvery,
+    PeopleFrom,
+    /// The task with this hash in the graph the word at this offset points at (`super::turns`).
+    Task {
+        graph: usize,
+        hash: u32,
+    },
 }
 
 /// What a value may do to the title's own.
@@ -131,6 +142,17 @@ const fn at(name: &'static str, at: usize, kind: Kind, least: f64, most: f64) ->
 const fn ruled(mut named: Named, rule: Rule) -> Named {
     named.rule = rule;
     named
+}
+
+/// A switch of the title's drawing phase of this kind.
+const fn phase(name: &'static str, kind: u32, at: usize) -> Named {
+    Named {
+        name,
+        place: Place::Phase { kind, at },
+        kind: U8,
+        rule: Rule::Free,
+        range: (0.0, 1.0),
+    }
 }
 
 /// The names. A live tool of the PC side (`phone_live.py`) uses the same ones.
@@ -182,16 +204,14 @@ pub(super) static NAMED: &[Named] = &[
     at("parked", 0xA4A_7D3C, F32, 0.0, 4.0),
     // The title's own "leave this phase out" byte (+0x51d126e, +0xc63124) of the phase that looks for
     // what goes into the ray tracing structures.
-    Named {
-        name: "rt_off",
-        place: Place::Phase {
-            kind: 0x13,
-            at: 0x751,
-        },
-        kind: U8,
-        rule: Rule::Free,
-        range: (0.0, 1.0),
-    },
+    phase("rt_off", 0x13, 0x751),
+    // The lighting phase's other switch, the one the title clears itself for a frame without a world
+    // (+0x27e5a10). Not +0x751: the title then records a stand-in that reads a null pointer (+0x3261507).
+    phase("lighting", 0x1, 0x753),
+    // The sun's shadow maps; the rain maps; the mirror. Each frame's jobs are not recorded at all.
+    phase("sun_maps_off", 0x16, 0x751),
+    phase("rain_maps_off", 0x28, 0x751),
+    phase("mirror_off", 0x2B, 0x751),
     // Sound: voices mixed at most and what they may cost (+0x4dca10e, +0x4dca142); each sound updated
     // only in its turn (+0x148184d), when its number and the update's agree under a mask (+0x1481867):
     // without the mask that byte does nothing. The title clears the mask in every frame, after the
@@ -236,6 +256,21 @@ pub(super) static NAMED: &[Named] = &[
     at("anim_far", 0x7BD_E76C, F32, 0.0, 10_000.0),
     at("anim_far_8", 0x7BD_E770, F32, 0.0, 10_000.0),
     at("motion", 0x6AC_B3FC, U32, 0.0, 4.0),
+    // People this many metres away or more get a new pose in one of so many frames at least (`super::turns`).
+    Named {
+        name: "people_every",
+        place: Place::PeopleEvery,
+        kind: U32,
+        rule: Rule::Free,
+        range: (1.0, 16.0),
+    },
+    Named {
+        name: "people_from",
+        place: Place::PeopleFrom,
+        kind: F32,
+        rule: Rule::Free,
+        range: (5.0, 1000.0),
+    },
     // Thins hair out with the distance (+0x7fedc1, +0x93530); far below -8 heads go bald.
     at("hair_step", 0x69C_3F28, F32, -8.0, 4.0),
     // PLACE FOR `world_step` AND `sound_round` (when this is merged with `modules/title_clock.rs`): they
@@ -272,7 +307,7 @@ pub(super) struct Item {
 fn span(place: Place, kind: Kind) -> Option<Range<usize>> {
     match place {
         Place::Image(at) => Some(at..at + kind.size()),
-        Place::Phase { .. } | Place::Meters => None,
+        _ => None,
     }
 }
 
@@ -313,9 +348,9 @@ fn short(text: &str) -> &str {
         .map_or(text, |(end, _)| &text[..end])
 }
 
-/// Reads the items of `text`: `<name>=<value>`, `@<hex offset>:<f32|i32|u32|u64|u8>=<value>` or `off`, parted
-/// by commas, semicolons, spaces or line ends; `#` starts a comment that runs to the end of its line. Of
-/// two items for one place the later counts.
+/// Reads the items of `text`: `<name>=<value>`, `@<hex offset>:<f32|i32|u32|u64|u8>=<value>`,
+/// `task:<hex offset>/<hex hash>=<frames>` or `off`, parted by commas, semicolons, spaces or line ends; `#`
+/// starts a comment that runs to the end of its line. Of two items for one place the later counts.
 pub(super) fn parse(text: &str) -> Asked {
     let mut asked = Asked::default();
     let mut unnamed = 0usize;
@@ -375,9 +410,11 @@ pub(super) fn merged(switch: &Asked, file: Option<&Asked>) -> Vec<Item> {
 fn item(word: &str) -> Result<Item, String> {
     let (name, value) = word.split_once('=').ok_or_else(|| {
         let kinds = Kind::ALL.map(Kind::word).join("|");
-        format!("expected <name>=<value>, @<hex offset>:<{kinds}>=<value> or off")
+        format!("expected <name>=<value>, @<hex offset>:<{kinds}>=<value>, task:<hex offset>/<hex hash>=<n> or off")
     })?;
+    let task = name.strip_prefix("task:").map(task).transpose()?;
     let mut item = match name.strip_prefix('@') {
+        _ if task.is_some() => task.ok_or("no task")?,
         Some(at) => anywhere(at)?,
         None => NAMED
             .iter()
@@ -398,6 +435,9 @@ fn item(word: &str) -> Result<Item, String> {
             return Err(format!("{} goes from {least} to {most}", named.name));
         }
     }
+    if matches!(item.place, Place::Task { .. }) && bits > TASK_MOST {
+        return Err(format!("a task goes from 0 (never) to {TASK_MOST}"));
+    }
     item.bits = Some(bits);
     Ok(item)
 }
@@ -413,6 +453,34 @@ impl Named {
             bits: None,
         }
     }
+}
+
+/// The most frames of which a task runs in one.
+const TASK_MOST: u64 = 16;
+
+/// The task `<hex offset of its graph's word>/<hex hash>` names: its value is of how many frames it runs in one,
+/// 0 for none.
+fn task(text: &str) -> Result<Item, String> {
+    let hex = |digits: &str| {
+        let digits = digits.strip_prefix("0x").unwrap_or(digits);
+        u64::from_str_radix(digits, 16).ok()
+    };
+    let wrong = || "expected task:<hex offset>/<hex hash>=<frames>";
+    let (graph, hash) = text.split_once('/').ok_or_else(wrong)?;
+    let graph = hex(graph).ok_or_else(wrong)? as usize;
+    let hash = hex(hash)
+        .and_then(|h| u32::try_from(h).ok())
+        .ok_or_else(wrong)?;
+    if graph % 8 != 0 || !(DATA.contains(&graph) && DATA.contains(&(graph + 7))) {
+        return Err("the graph's word lies outside the title's writable data".into());
+    }
+    Ok(Item {
+        name: Cow::Owned(format!("task:{graph:X}/{hash:08X}")),
+        place: Place::Task { graph, hash },
+        kind: U32,
+        rule: Rule::Free,
+        bits: None,
+    })
 }
 
 /// The place `<hex offset>:<type>` names. One that has a name is that name's, with its range and rule.

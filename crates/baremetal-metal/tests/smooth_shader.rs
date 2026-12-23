@@ -4,7 +4,7 @@
 //! first of `c++`, `clang++` and `g++` that runs; without one the tests say so and pass.
 
 use baremetal_backend::smooth::view::View;
-use baremetal_backend::smooth::warp::{Field, Flow, Planes, Warp, Way, Ways};
+use baremetal_backend::smooth::warp::{Field, Flow, Image, Older, Pair, Planes, Warp, Ways, shown};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -78,13 +78,20 @@ struct Frame {
     picture: Vec<[f32; 4]>,
 }
 
-/// One picture to carry: what the flow pass and the others take.
+/// One picture of the title's: what the flow pass takes.
 struct Layer {
     frame: Frame,
     before: Warp,
     /// One over the distance of a depth of 0, and what a depth of 1 adds.
     depth: [f32; 2],
+}
+
+/// The first picture, the older and the newer, and what carries the newer and the older to the
+/// moment shown.
+struct Case {
+    layers: [Layer; 3],
     warp: Warp,
+    on: Warp,
 }
 
 fn camera(eye: V3, yaw: f32) -> View {
@@ -160,8 +167,10 @@ fn frame(now: &View, was: &View, t: f32) -> Frame {
             .push((1.0 / distance - far) / (now.inverse_distance(1.0) - far));
     }
     for at in cells(PICTURE) {
-        let paint = hit(now, middle(at, PICTURE), t).map_or([0.4, 0.6, 0.9], |(_, p, which)| {
-            let stripe = |v: f32| 0.5 + 0.5 * (v * 3.0 + which as f32).sin();
+        let paint = hit(now, middle(at, PICTURE), t).map_or([0.4, 0.6, 0.9], |(k, p, which)| {
+            // Fainter far away, where a pixel holds more than one stripe.
+            let faint = (6.0 / k).powi(2).min(1.0);
+            let stripe = |v: f32| 0.5 + 0.5 * faint * (v * 3.0 + which as f32).sin();
             [stripe(p[0]), stripe(p[2] + p[1]), 0.2 * which as f32]
         });
         f.picture.push([paint[0], paint[1], paint[2], 1.0]);
@@ -169,14 +178,12 @@ fn frame(now: &View, was: &View, t: f32) -> Frame {
     f
 }
 
-/// Four frames of a camera and what carries the third (and the second) `ahead` of the third.
-fn shot(moves: V3, turn: f32, ahead: f32, straight: bool) -> [Layer; 2] {
+/// Three frames of a camera, and the last `ahead` of its moment.
+fn shot(moves: V3, turn: f32, ahead: f32, straight: bool) -> Case {
     let view = |n: f32| camera([moves[0] * n, moves[1] * n, 1.8 + moves[2] * n], turn * n);
-    let to = view(2.0 + ahead);
-    [2.0, 1.0].map(|n: f32| {
+    let layers = [1.0, 2.0, 3.0].map(|n: f32| {
         let (now, was) = (view(n), view(n - 1.0));
         let far = now.inverse_distance(0.0);
-        let on = 2.0 + ahead - n;
         Layer {
             frame: frame(&now, &was, n),
             before: if straight {
@@ -185,38 +192,41 @@ fn shot(moves: V3, turn: f32, ahead: f32, straight: bool) -> [Layer; 2] {
                 Warp::new(&now, &was, -1.0, 4.0)
             },
             depth: [far, now.inverse_distance(1.0) - far],
-            warp: if straight {
-                Warp::straight(on)
-            } else {
-                Warp::new(&now, &to, on, 4.0)
-            },
         }
-    })
-}
-
-fn sample(texels: &[[f32; 4]], size: [i32; 2], uv: [f32; 2]) -> [f32; 4] {
-    let (x, y) = (uv[0] * size[0] as f32 - 0.5, uv[1] * size[1] as f32 - 0.5);
-    let (left, top) = (x.floor(), y.floor());
-    let (fx, fy) = (x - left, y - top);
-    let at = |x: i32, y: i32| {
-        texels[(y.clamp(0, size[1] - 1) * size[0] + x.clamp(0, size[0] - 1)) as usize]
+    });
+    let carried = |from: f32, ahead: f32| match straight {
+        true => Warp::straight(ahead),
+        false => Warp::new(&view(from), &view(from + ahead), ahead, 4.0),
     };
-    let (l, t) = (left as i32, top as i32);
-    let [a, b, c, d] = [at(l, t), at(l + 1, t), at(l, t + 1), at(l + 1, t + 1)];
-    std::array::from_fn(|i| {
-        (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy
-    })
+    Case {
+        layers,
+        warp: carried(3.0, ahead),
+        on: carried(2.0, 1.0 + ahead),
+    }
 }
 
-/// What one side made of one layer.
+/// What one side made of a case.
 struct Made {
-    flows: Vec<[f32; 4]>,
+    /// Of the first picture, of the older held against it, and of the newer held against that.
+    flows: [Vec<[f32; 4]>; 3],
     marks: Vec<u32>,
     closed: Vec<u32>,
     ways: Vec<[f32; 4]>,
+    /// Trust, and which picture shows it.
+    known: Vec<[f32; 4]>,
+    /// The picture made, the one made if the two are of one shot whatever the count says, and the
+    /// first with the interface over it.
+    pictures: [Vec<[f32; 4]>; 3],
 }
 
-fn expected(l: &Layer) -> (Made, Ways) {
+fn image(l: &Layer) -> Image<'_> {
+    Image {
+        size: PICTURE,
+        texels: &l.frame.picture,
+    }
+}
+
+fn flows(l: &Layer, pair: Option<&Pair>) -> Vec<Flow> {
     let texels: Vec<_> = (l.frame.depth.iter().zip(&l.frame.motion))
         .map(|(&d, m)| {
             let motion = (m[0] > -9999.0).then(|| std::array::from_fn(|i| m[i] / SIZE[i] as f32));
@@ -227,29 +237,94 @@ fn expected(l: &Layer) -> (Made, Ways) {
         size: SIZE,
         texels: &texels,
     };
-    let flows: Vec<Flow> = cells(SIZE).map(|at| planes.flow(&l.before, at)).collect();
+    cells(SIZE)
+        .map(|at| planes.tested(&l.before, at, pair))
+        .collect()
+}
+
+fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
+    let [first, was, now] = c.layers.each_ref().map(image);
+    let start = flows(&c.layers[0], None);
+    let against = |l: usize, now, was, its| {
+        let pair = Pair {
+            now,
+            was,
+            flows: its,
+        };
+        flows(&c.layers[l], Some(&pair))
+    };
+    let old = against(1, was, first, &start);
+    let new = against(2, now, was, &old);
     let field = Field {
         size: SIZE,
-        flows: &flows,
+        flows: &new,
     };
-    let marks = field.land_all(&l.warp);
+    let mut marks = field.land_all(&c.warp);
     let closed = field.close_all(&marks);
-    let ways: Vec<Way> = cells(SIZE)
-        .map(|at| field.settle(&l.warp, &closed, at))
+    let older = Older {
+        before: &c.layers[2].before,
+        warp: &c.on,
+        flows: &old,
+    };
+    let ways: Vec<_> = cells(SIZE)
+        .map(|at| field.settle(&c.warp, &older, &closed, at))
         .collect();
-    let made = Made {
-        flows: flows
-            .iter()
-            .map(|f| [f.own[0], f.own[1], f.near, f.along])
-            .collect(),
+    // The word after the grid: of the texels asked, those that were not outside in the older
+    // picture, and in its upper half those of them whose movement is explained.
+    let asked = cells(SIZE).filter(|at| at[0] % 16 == 8 && at[1] % 16 == 8);
+    let counts = asked.map(|at| {
+        let f = new[(at[1] * SIZE[0] + at[0]) as usize];
+        let ([x, y], grown) = older.before.lands(middle(at, SIZE), f);
+        let inside = grown > 0.0 && x >= 0.0 && y >= 0.0 && x < 1.0 && y < 1.0;
+        if inside {
+            1 + (u32::from(f.explained()) << 16)
+        } else {
+            0
+        }
+    });
+    marks.push(counts.sum());
+    let flat = |w: &baremetal_backend::smooth::warp::Way| {
+        let [to, back] = w.to;
+        [to[0], to[1], back[0], back[1]]
+    };
+    let one = |yes: bool, of: f32| if yes { of } else { 0.0 };
+    let known = |w: &baremetal_backend::smooth::warp::Way| {
+        let seen = one(w.seen[0], 1.0) + one(w.seen[1], 2.0);
+        [w.trust, seen, 0.0, 0.0]
+    };
+    let (flat, known) = (
+        ways.iter().map(flat).collect(),
+        ways.iter().map(known).collect(),
+    );
+    let ways = Ways { size: SIZE, ways };
+    let cut = field.another_shot(older.before);
+    println!("  of two shots: {cut}");
+    let (over, was) = (
+        Image {
+            size: PICTURE,
+            texels: over,
+        },
+        two.then_some(&was),
+    );
+    let [made, one_shot] = [cut, false].map(|cut| -> Vec<[f32; 4]> {
+        cells(PICTURE)
+            .map(|at| shown(&now, was, &ways, cut, c.warp.ahead, middle(at, PICTURE)))
+            .map(|[r, g, b]| [r, g, b, 1.0])
+            .collect()
+    });
+    let covered = cells(PICTURE).zip(&made).map(|(at, c)| {
+        let o = over.texels[(at[1] * PICTURE[0] + at[0]) as usize];
+        let part = |i: usize| c[i] + (o[i] - c[i]) * o[3];
+        [part(0), part(1), part(2), 1.0]
+    });
+    Made {
+        flows: [&start, &old, &new].map(|f| f.iter().map(Flow::texel).collect()),
         marks,
         closed,
-        ways: ways
-            .iter()
-            .map(|w| [w.0[0], w.0[1], f32::from(u8::from(w.1)), 0.0])
-            .collect(),
-    };
-    (made, Ways { size: SIZE, ways })
+        ways: flat,
+        known,
+        pictures: [made.clone(), one_shot, covered.collect()],
+    }
 }
 
 /// The interface plane: a half-clear bar over an empty plane.
@@ -265,41 +340,15 @@ fn overlay() -> Vec<[f32; 4]> {
         .collect()
 }
 
-fn shown(layers: &[Layer; 2], ways: &[Ways; 2], over: &[[f32; 4]], carried: bool) -> Vec<[f32; 4]> {
-    cells(PICTURE)
-        .map(|at| {
-            let uv = middle(at, PICTURE);
-            let there = |(way, landed): Way| ([uv[0] + way[0], uv[1] + way[1]], landed);
-            let (mut from, mut which) = (uv, 0);
-            if carried {
-                let (now, was) = (there(ways[0].at(uv)), there(ways[1].at(uv)));
-                (from, which) = if !now.1 && was.1 {
-                    (was.0, 1)
-                } else {
-                    (now.0, 0)
-                };
-            }
-            let c = sample(&layers[which].frame.picture, PICTURE, from);
-            let o = sample(over, PICTURE, uv);
-            std::array::from_fn(|i| {
-                if i < 3 {
-                    c[i] + (o[i] - c[i]) * o[3]
-                } else {
-                    1.0
-                }
-            })
-        })
-        .collect()
-}
-
-/// The two pictures through the shader: what it made of each, and the picture shown.
+/// The case through the shader. `two`: the older picture helps.
 fn ran(
     program: &Path,
     name: &str,
-    layers: &[Layer; 2],
+    c: &Case,
     over: &[[f32; 4]],
-    flags: [u32; 2],
-) -> ([Made; 2], Vec<[f32; 4]>) {
+    depth_format: bool,
+    two: bool,
+) -> Made {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let [into, out] = ["in", "out"].map(|end| folder.join(format!("smooth_{name}.{end}")));
     let mut words: Vec<u32> = [SIZE, PICTURE]
@@ -307,12 +356,12 @@ fn ran(
         .iter()
         .map(|&n| n as u32)
         .collect();
-    words.extend(flags);
+    words.extend([u32::from(depth_format), u32::from(two)]);
     let mut put = |v: &[f32]| words.extend(v.iter().map(|f| f.to_bits()));
-    for l in layers {
+    for (i, l) in c.layers.iter().enumerate() {
         put(&l.before.words());
-        put(&[l.depth[0], l.depth[1], 0.0, 0.0]);
-        put(&l.warp.words());
+        // Each but the first is held against the one before.
+        put(&[l.depth[0], l.depth[1], i.min(1) as f32, 0.0]);
         l.frame
             .motion
             .iter()
@@ -320,6 +369,14 @@ fn ran(
         l.frame.depth.iter().for_each(|&d| put(&[d, 0.0, 0.0, 1.0]));
         put(l.frame.picture.as_flattened());
     }
+    put(&c.warp.words());
+    put(&c.on.words());
+    let [part, helps] = if two {
+        [1.0 + c.warp.ahead, 1.0]
+    } else {
+        [1.0, 0.0]
+    };
+    put(&[SIZE[0] as f32, SIZE[1] as f32, part, helps]);
     put(over.as_flattened());
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::File::create(&into)
@@ -335,25 +392,29 @@ fn ran(
     let mut words = bytes
         .chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")));
-    let n = (SIZE[0] * SIZE[1]) as usize;
-    let whole =
-        |words: &mut dyn Iterator<Item = u32>, n: usize| words.take(n).collect::<Vec<u32>>();
-    let floats = |words: &mut dyn Iterator<Item = u32>, n: usize| -> Vec<[f32; 4]> {
-        let flat: Vec<f32> = words.take(n * 4).map(f32::from_bits).collect();
-        flat.chunks_exact(4)
-            .map(|c| c.try_into().expect("four floats"))
+    let whole = |words: &mut dyn Iterator<Item = u32>, n: usize| -> Vec<u32> {
+        let taken: Vec<u32> = words.take(n).collect();
+        assert_eq!(taken.len(), n);
+        taken
+    };
+    let floats = |words: &mut dyn Iterator<Item = u32>, size: [i32; 2]| -> Vec<[f32; 4]> {
+        whole(words, (size[0] * size[1]) as usize * 4)
+            .chunks_exact(4)
+            .map(|c| std::array::from_fn(|i| f32::from_bits(c[i])))
             .collect()
     };
-    let made = [(); 2].map(|()| Made {
-        flows: floats(&mut words, n),
-        marks: whole(&mut words, n),
+    let n = (SIZE[0] * SIZE[1]) as usize;
+    let made = Made {
+        flows: [(); 3].map(|()| floats(&mut words, SIZE)),
+        marks: whole(&mut words, n + 1),
         closed: whole(&mut words, n),
-        ways: floats(&mut words, n),
-    });
-    let shown = floats(&mut words, (PICTURE[0] * PICTURE[1]) as usize);
-    assert!(words.next().is_none() && shown.len() == (PICTURE[0] * PICTURE[1]) as usize);
+        ways: floats(&mut words, SIZE),
+        known: floats(&mut words, SIZE),
+        pictures: [(); 3].map(|()| floats(&mut words, PICTURE)),
+    };
+    assert!(words.next().is_none());
     let _ = (std::fs::remove_file(into), std::fs::remove_file(out));
-    (made, shown)
+    made
 }
 
 /// The share of texels that differ by more than `by` in any part.
@@ -368,64 +429,88 @@ fn differ(a: &[u32], b: &[u32]) -> f64 {
     a.iter().zip(b).filter(|(a, b)| a != b).count() as f64 / a.len() as f64
 }
 
-/// Runs both sides on `layers` and compares every step. A number at the edge of a cell or of a rank
+/// Runs both sides on `case` and compares every step. A number at the edge of a cell or of a rank
 /// may fall to either side of it, so a texel in a thousand may differ.
-fn compare(name: &str, layers: &[Layer; 2], depth_format: bool, carried: bool) {
+fn compare(name: &str, case: &Case, depth_format: bool, two: bool) {
     let Some(program) = program() else {
         eprintln!("no C++ compiler: the shader was not compared (set CXX)");
         return;
     };
     let over = overlay();
-    let flags = [u32::from(depth_format), u32::from(carried)];
-    let (made, picture) = ran(program, name, layers, &over, flags);
-    let wanted = layers.each_ref().map(expected);
-    for (which, (got, (want, _))) in made.iter().zip(&wanted).enumerate() {
-        let off = [
-            apart(&got.flows, &want.flows, 1.0e-5),
-            differ(&got.marks, &want.marks),
-            differ(&got.closed, &want.closed),
-            apart(&got.ways, &want.ways, 1.0e-4),
-        ];
-        println!("{name} {which}: flows, marks, closed, ways that differ: {off:?}");
-        assert!(off.iter().all(|&o| o <= 1.0e-3), "{name} {which}: {off:?}");
-        let landed = want.ways.iter().filter(|w| w[2] > 0.5).count();
-        assert!(
-            landed * 20 > want.ways.len(),
-            "{name}: only {landed} cells show something"
-        );
-    }
-    let ways = wanted.map(|(_, w)| w);
-    let off = apart(&picture, &shown(layers, &ways, &over, carried), 2.0e-3);
-    println!("{name}: pixels that differ: {off}");
-    assert!(off <= 1.0e-3, "{name}: {off}");
+    let got = ran(program, name, case, &over, depth_format, two);
+    let want = expected(case, two, &over);
+    let off = [
+        ("first flows", apart(&got.flows[0], &want.flows[0], 1.0e-5)),
+        ("old flows", apart(&got.flows[1], &want.flows[1], 1.0e-4)),
+        ("flows", apart(&got.flows[2], &want.flows[2], 1.0e-4)),
+        ("marks", differ(&got.marks, &want.marks)),
+        ("closed", differ(&got.closed, &want.closed)),
+        ("ways", apart(&got.ways, &want.ways, 1.0e-4)),
+        ("known", apart(&got.known, &want.known, 2.0e-3)),
+        ("made", apart(&got.pictures[0], &want.pictures[0], 2.0e-3)),
+        (
+            "one shot",
+            apart(&got.pictures[1], &want.pictures[1], 2.0e-3),
+        ),
+        ("shown", apart(&got.pictures[2], &want.pictures[2], 2.0e-3)),
+    ];
+    println!("{name}: shares that differ: {off:?}");
+    assert!(off.iter().all(|o| o.1 <= 1.0e-3), "{name}: {off:?}");
+    let count = |of: &dyn Fn(&[f32; 4]) -> bool| want.known.iter().filter(|k| of(k)).count();
+    let n = want.known.len();
+    let (landed, trusted) = (count(&|k| k[1] % 2.0 == 1.0), count(&|k| k[0] > 0.5));
+    println!("  of {n}: landed {landed}, trusted {trusted}");
+    assert!(
+        landed * 20 > n,
+        "{name}: only {landed} cells show something"
+    );
 }
 
 #[test]
 fn the_shader_does_what_the_mathematics_says() {
     let (still, walk, slide) = ([0.0; 3], [0.1, 0.4, 0.0], [0.5, 0.0, 0.02]);
     for (name, moves, turn, ahead) in [
-        ("still", still, 0.0, 0.5),
-        ("turn_on", still, 0.09, 0.5),
-        ("turn_back", still, 0.09, -0.5),
+        ("still", still, 0.0, -0.5),
+        ("turn_on", still, 0.05, 0.5),
+        ("turn_back", still, 0.05, -0.5),
         ("walk_on", walk, 0.02, 0.5),
         ("walk_back", walk, 0.02, -0.25),
         ("slide_far", slide, -0.05, 1.0),
         ("slide_back", slide, -0.05, -0.6),
     ] {
-        compare(name, &shot(moves, turn, ahead, false), false, true);
+        compare(name, &shot(moves, turn, ahead, false), false, ahead < 0.0);
     }
 }
 
 #[test]
-fn the_shader_goes_without_a_camera_from_a_depth_format_and_flat() {
+fn the_shader_goes_without_a_camera_from_a_depth_format_and_without_the_older_picture() {
     let moves = [0.1, 0.4, 0.0];
-    compare("straight", &shot(moves, 0.05, 0.5, true), false, true);
+    compare("straight", &shot(moves, 0.05, -0.5, true), false, true);
     compare("depth_format", &shot(moves, 0.05, -0.5, false), true, true);
-    compare("flat", &shot(moves, 0.05, 0.5, false), false, false);
+    compare("alone", &shot(moves, 0.05, -0.5, false), false, false);
+}
+
+/// A film's bars, and a black thing between them.
+#[test]
+fn the_shader_agrees_on_what_is_black() {
+    for (name, ahead) in [("bars_back", -0.5), ("bars_on", 0.5)] {
+        let mut case = shot([0.5, 0.2, 0.0], 0.05, ahead, false);
+        for l in &mut case.layers {
+            for ([x, y], c) in cells(PICTURE).zip(&mut l.frame.picture) {
+                let bar = y < PICTURE[1] / 9 || y >= PICTURE[1] - PICTURE[1] / 9;
+                let thing = (x - PICTURE[0] / 2).abs() < PICTURE[0] / 8;
+                if bar || thing && y < PICTURE[1] / 2 {
+                    *c = [0.01, 0.0, 0.02, 1.0];
+                }
+            }
+        }
+        compare(name, &case, false, ahead < 0.0);
+    }
 }
 
 /// Planes no title draws: every texel its own distance and movement, so that marks fall everywhere,
-/// far outside too, and cracks and ties are the rule.
+/// far outside too, and cracks and ties are the rule. The pictures are nearly even, so that some
+/// movements explain them and some do not; or not at all, as two shots.
 #[test]
 fn the_shader_agrees_on_noise() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -435,9 +520,19 @@ fn the_shader_agrees_on_noise() {
         seed ^= seed << 17;
         (seed >> 40) as f32 / (1u64 << 24) as f32
     };
-    for (i, spread) in [2.0, 12.0, 90.0].into_iter().enumerate() {
-        let mut layers = shot([0.1, 0.3, 0.0], 0.03, [0.5, -0.5, 1.0][i], false);
-        for l in &mut layers {
+    for (i, (spread, ahead, colours)) in [
+        (2.0, -0.5, 0.3),
+        (12.0, -0.7, 0.2),
+        (90.0, -0.2, 0.1),
+        (12.0, 1.0, 0.1),
+        (12.0, -0.7, 1.0),
+        (12.0, -0.2, 1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut case = shot([0.1, 0.3, 0.0], 0.03, ahead, false);
+        for l in &mut case.layers {
             for (m, d) in l.frame.motion.iter_mut().zip(&mut l.frame.depth) {
                 *m = if next() < 0.1 {
                     [-10000.0; 2]
@@ -450,7 +545,10 @@ fn the_shader_agrees_on_noise() {
                     next().powi(4) * 0.05
                 };
             }
+            for c in &mut l.frame.picture {
+                *c = [next(), next(), next(), 1.0].map(|v| 0.5 + (v - 0.5) * colours);
+            }
         }
-        compare(&format!("noise_{i}"), &layers, false, true);
+        compare(&format!("noise_{i}"), &case, false, ahead < 0.0);
     }
 }

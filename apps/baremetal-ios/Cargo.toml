@@ -40,5 +40,8 @@ diagnostics = [
     "baremetal-hle/diagnostics",
 ]
 
+# Writes the counters of a `-Cprofile-generate` build to Documents/pgo; links in no other build.
+pgo-record = []
+
 [lints]
 workspace = true

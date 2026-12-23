@@ -651,3 +651,129 @@ fn the_index_finds_every_texture_a_range_touches() {
     let free = (0..1 << 8).map(|b| (1usize << 40) + (b << BLOCK_BITS)).find(|&b| all.iter().all(|t| t.1 >= b + (1 << BLOCK_BITS) || t.1 + t.2 <= b));
     assert!(free.is_none_or(|b| !textured(b, 1 << BLOCK_BITS)));
 }
+
+/// Interaction of marks, filling first and kept mirrors: the same random life with the pool table
+/// edited all along gives the same picture whether snapshots are kept or not.
+#[test]
+fn mr_gpu_kept_mirrors_show_what_dropped_ones_do_while_textures_are_made_again() {
+    kept_and_dropped_mirrors_live_alike(1..25);
+}
+
+/// The same with many more lives, a quarter of an hour in one process: the seeds of
+/// `KEPT_MIRROR_SEEDS=<from>-<to>`, so that several processes can share them.
+#[test]
+#[ignore = "takes a quarter of an hour, run it before a release"]
+fn mr_gpu_kept_mirrors_show_what_dropped_ones_do_for_many_lives() {
+    let seeds = std::env::var("KEPT_MIRROR_SEEDS").unwrap_or_else(|_| "25-400".into());
+    let (from, to) = seeds.split_once('-').expect("<from>-<to>");
+    kept_and_dropped_mirrors_live_alike(from.parse().unwrap()..to.parse().unwrap());
+}
+
+fn kept_and_dropped_mirrors_live_alike(seeds: std::ops::Range<u64>) {
+    use crate::native::command_verify::PrepMode;
+    let life = |seed: u64, keep: PrepMode, fill_first: bool| {
+        let mut s = Tables::new(true);
+        s.t.host.mr_set(keep);
+        s.t.incoming.fill_first = fill_first;
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rng = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        let blocks = [0x3000usize, 0x13000, 0x13400, 0x25000, 0x41000];
+        let mut placed: Vec<Option<(usize, usize)>> = vec![None; ENTRIES];
+        let mut seen = Vec::new();
+        for _ in 0..600usize {
+            match rng(12) {
+                0..=2 => {
+                    let (e, b) = (rng(ENTRIES), blocks[rng(blocks.len())]);
+                    let key = s.place(e, b);
+                    placed[e] = Some((key, b));
+                }
+                3..=5 => {
+                    let (b, v) = (blocks[rng(blocks.len())], 1 + rng(250) as u8);
+                    s.fill(b, v);
+                    note(s.address(b), 256);
+                }
+                6 => {
+                    // Pages mapped anew at their place, or far away.
+                    let at = [0usize, 0x10000, 0x20000, 0x40000, 0x80000, 0xc0000][rng(6)];
+                    let pools = s.t.host.memory();
+                    pools.unmapped(s.pool.base + at, 0x10000);
+                    if rng(4) == 0 {
+                        s.submit(&[]);
+                    }
+                    pools.mapped(s.pool.base + at, 0x10000, &s.pool, at);
+                }
+                7 => {
+                    // A record copied into another entry as bytes.
+                    let (from, to) = (rng(ENTRIES), rng(ENTRIES));
+                    if placed[from].is_some() {
+                        s.records[to] = s.records[from];
+                        placed[to] = placed[from];
+                        let _ = s.t.host.mirror(s.records[to].as_ptr() as u64);
+                    }
+                }
+                8 => {
+                    let e = rng(ENTRIES);
+                    if let Some((key, _)) = placed[e] {
+                        s.t.host.release_resource(key);
+                        s.t.texture_released(key);
+                        crate::descriptor::forget(key);
+                        for p in placed.iter_mut() {
+                            if p.is_some_and(|(k, _)| k == key) {
+                                *p = None;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let named: Vec<usize> = placed.iter().flatten().filter(|_| rng(2) == 0).map(|p| p.0).collect();
+                    s.submit(&named);
+                }
+            }
+            let shown: Vec<(bool, u8)> = (0..ENTRIES)
+                .map(|e| {
+                    let texture = s.heap.heap.borrow().get(&e).map_or(0, |h| h.0);
+                    (texture != 0, s.texel_of(texture))
+                })
+                .collect();
+            seen.push(shown);
+        }
+        // Everything settles: what is placed shows what its block holds.
+        let keys: Vec<usize> = placed.iter().flatten().map(|p| p.0).collect();
+        for b in blocks {
+            note(s.address(b), 256);
+        }
+        for _ in 0..80 {
+            s.submit(&keys);
+        }
+        for (e, p) in placed.iter().enumerate() {
+            if let Some((_, b)) = p {
+                assert_eq!(s.texel(e), s.memory[*b], "seed {seed}, {keep:?}, entry {e}");
+            }
+        }
+        (seen, s.t.host.mr_different())
+    };
+    let mut differ = [0usize; 3];
+    for seed in seeds {
+        for fill_first in [false, true] {
+            let (off, _) = life(seed, PrepMode::Off, fill_first);
+            for (n, keep) in [PrepMode::Off, PrepMode::On, PrepMode::Verify].into_iter().enumerate() {
+                let (on, compared) = life(seed, keep, fill_first);
+                if let Some(at) = (0..off.len()).find(|&i| off[i] != on[i]) {
+                    differ[n] += 1;
+                    if differ[n] < 4 {
+                        println!("seed {seed}, fill first {fill_first}, {keep:?}, step {at}: {:?} dropped, {:?} kept", off[at], on[at]);
+                    }
+                }
+                if keep == PrepMode::Verify {
+                    assert_eq!(compared.1, 0, "seed {seed}: {compared:?}");
+                }
+            }
+        }
+    }
+    println!("lives that differ from the first: {differ:?}");
+}

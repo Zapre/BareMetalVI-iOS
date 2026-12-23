@@ -2,7 +2,7 @@
 //! root constants appended little-endian, root views padded to 8 bytes and
 //! appended as a 64-bit GPU address.
 
-use crate::backend::RootArgs;
+use crate::backend::{RootArgs, with_address};
 
 #[test]
 fn root_constants_append_little_endian_words() {
@@ -29,4 +29,12 @@ fn root_address_on_an_empty_buffer_is_just_the_address() {
     let a = RootArgs::default().address(1);
     assert_eq!(a.0.len(), 8);
     assert_eq!(&a.0[..], &[1, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn an_address_stands_at_its_offset_whatever_the_room_held() {
+    let mut room = vec![9; 100];
+    let gpu = 0x0807_0605_0403_0201;
+    assert_eq!(with_address(&mut room, &[1, 2, 3], 8, gpu), [1, 2, 3, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(with_address(&mut room, &[9; 18], 8, gpu), [9, 9, 9, 9, 9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9]);
 }

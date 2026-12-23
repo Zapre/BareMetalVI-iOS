@@ -49,6 +49,7 @@ def main():
     ap.add_argument('work', type=lambda p: Path(p).resolve())
     ap.add_argument('--cases', type=int, default=200)
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--steps', action='store_true', help='how many frames an object takes, and with more walks in a frame: steps_check.c')
     ap.add_argument('--runtime', type=lambda p: Path(p).resolve(), default=RECOMP / 'src')
     a = ap.parse_args()
     if a.work == ROOT or ROOT in a.work.parents:
@@ -76,10 +77,10 @@ def main():
     lib, exe = a.work / 'loader.lib', a.work / 'objects_check.exe'
     build = [
         ['rustc', '--edition', '2024', '--target', 'x86_64-pc-windows-msvc', '--crate-type', 'staticlib', '-C', 'opt-level=2', '-C', 'debug-assertions=on',
-         '-C', 'panic=abort', '-C', 'target-feature=+crt-static', '-A', 'dead_code', HERE / 'objects_check.rs', '-o', lib],
+         '-C', 'panic=abort', '-C', 'target-feature=+crt-static', '-A', 'dead_code', *(['--cfg', 'steps'] if a.steps else []), HERE / 'objects_check.rs', '-o', lib],
         [CLANG, '--target=x86_64-pc-windows-msvc', '-O2', '-ffp-contract=off', '-w', '-mcx16', '-msse4.1', '-mf16c', '-D_CRT_SECURE_NO_WARNINGS',
          '-DIMAGE_BASE=0x140000000ull', '-DRT_TSO', '-DRT_TSO_ALL', '-DRT_LOCK_FENCE', '-isystem', compat, '-I', a.work,
-         HERE / 'objects_check.c', compat / 'win_compat.c', lib, '-lntdll', '-luserenv', '-lws2_32', '-ldbghelp', '-ladvapi32', '-g', '-gcodeview', '-Wl,-map:' + str(a.work / 'objects_check.map'), '-o', exe]]
+         HERE / ('steps_check.c' if a.steps else 'objects_check.c'), compat / 'win_compat.c', lib, '-lntdll', '-luserenv', '-lws2_32', '-ldbghelp', '-ladvapi32', '-g', '-gcodeview', '-Wl,-map:' + str(a.work / 'objects_check.map'), '-o', exe]]
     for cmd in build:
         p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, cwd=ROOT)
         if p.returncode:

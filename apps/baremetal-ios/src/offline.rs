@@ -44,6 +44,7 @@ pub(crate) fn quiet(mode: Mode, profile_marker: bool) -> bool {
 /// from the process environment, since setting "0" still enables some of them.
 pub(crate) const CAPTURES: &[&str] = &[
     "BAREMETAL_POOL_TRACE",
+    "BAREMETAL_PASS_SPANS",
     "BAREMETAL_PASS_TIMING",
     "BAREMETAL_PASS_TIMING_BY_PROGRAM",
     "BAREMETAL_TRACE_FRAME_TIME",

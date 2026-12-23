@@ -775,6 +775,9 @@ fn prepare(start: Start) -> Result<Running> {
     // `BAREMETAL_OFFLINE_OBJECTS`: objects whose bytes are not on the device are not loaded.
     #[cfg(target_arch = "aarch64")]
     crate::modules::offline_objects::watch(&image);
+    // `BAREMETAL_LOAD_STEPS`: more steps of the title's object loader in a long frame.
+    #[cfg(target_arch = "aarch64")]
+    crate::modules::load_steps::watch(&image);
     stubbed_from.extend(report.missing.iter().map(|m| m.dll.to_ascii_lowercase()));
     stubbed_from.sort();
     stubbed_from.dedup();
@@ -790,6 +793,17 @@ fn prepare(start: Start) -> Result<Running> {
     // Offline, a movie of which nothing is there is known by who reads it (`BAREMETAL_OFFLINE_GAPS_ASKER`).
     #[cfg(target_arch = "aarch64")]
     crate::modules::movie_reads::watch(&image);
+    // Packs without the texture levels the host never shows: no setting may ask for them.
+    if let Some(dir) = std::env::var_os("BAREMETAL_GPK_DIR") {
+        let levels = crate::modules::gpk::levels_left_out(std::path::Path::new(&dir));
+        if levels != 0 {
+            tracing::info!(levels, "gpk: the packs leave out the texture levels that are never shown");
+            baremetal_gpu::native::textures::levels_are_left_out();
+        }
+    }
+    // The clips that were converted for it are played by the video hardware (`BAREMETAL_FILMS`).
+    #[cfg(target_arch = "aarch64")]
+    crate::modules::films::watch(&image);
     stage("imports bound");
 
     // The manifest names the title and its storage; the console's fixed drives are the package

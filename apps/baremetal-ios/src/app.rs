@@ -101,6 +101,8 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
         LAST_RUN_UNFINISHED.store(true, Ordering::SeqCst);
     }
     crate::thermal::start();
+    #[cfg(feature = "pgo-record")]
+    crate::pgo::start();
     register_classes();
     autoreleasepool(|_| {
         let delegate = NSString::from_str("BMAppDelegate");

@@ -41,6 +41,18 @@ impl RootArgs {
     }
 }
 
+/// `root` with the GPU address `gpu` at byte `offset` (zeros before it where `root` ends sooner), put
+/// together in `room`.
+pub fn with_address<'a>(room: &'a mut Vec<u8>, root: &[u8], offset: usize, gpu: u64) -> &'a [u8] {
+    room.clear();
+    room.extend_from_slice(root);
+    if room.len() < offset + 8 {
+        room.resize(offset + 8, 0);
+    }
+    room[offset..offset + 8].copy_from_slice(&gpu.to_le_bytes());
+    room
+}
+
 /// One root parameter of a [`RootLayout`]: what a translated shader declares at a register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RootParam {

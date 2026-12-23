@@ -381,6 +381,44 @@ impl TitleViews {
         self.held += 1;
     }
 
+    /// Whether so much of the index is stale that the next look makes it anew.
+    fn overfull(&self) -> bool {
+        self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK
+    }
+
+    /// Makes the index anew from the entries: what [`Self::place`] makes of them one by one, in their order.
+    /// One look in about 70 does it, for all 800,000 views: on the phone, build 2141, that was 13 to 15% of the
+    /// time of all looks, in one frame of a recording. So the lists of the short views keep their memory, and
+    /// a view finds its list by a hash of the bucket, not down the tree.
+    fn reindex(&mut self) {
+        self.large.clear();
+        self.large_ranges.clear();
+        self.flat_large = false;
+        (self.held, self.rebuild) = (0, false);
+        let mut lists: Vec<(u64, Vec<usize>)> = std::mem::take(&mut self.small).into_iter().collect();
+        lists.iter_mut().for_each(|(_, list)| list.clear());
+        let mut list_of: baremetal_core::fast_hash::FxHashMap<u64, usize> = lists.iter().enumerate().map(|(n, &(mib, _))| (mib, n)).collect();
+        let mut large = Vec::new();
+        let mut last = (u64::MAX, 0);
+        for (i, &view) in self.entries.iter() {
+            let Some(mib) = Self::bucket(view.0, view.1) else {
+                large.push((i, view));
+                continue;
+            };
+            if last.0 != mib {
+                let n = *list_of.entry(mib).or_insert_with(|| {
+                    lists.push((mib, Vec::new()));
+                    lists.len() - 1
+                });
+                last = (mib, n);
+            }
+            lists[last.1].1.push(i);
+            self.held += 1;
+        }
+        self.small = lists.into_iter().filter(|(_, list)| !list.is_empty()).collect();
+        large.into_iter().for_each(|(i, view)| self.place(i, view));
+    }
+
     /// Pages reached by [first, last] in a two-MiB window, in bytes relative to its start.
     /// A view shorter than one MiB can cross into the next bucket, but no farther.
     #[inline]
@@ -507,15 +545,7 @@ impl TitleViews {
     ) -> Vec<usize> {
         if !self.rebuild { self.place_moved(); }
         self.moved.clear();
-        if self.rebuild || self.held > 2 * self.entries.len() + Self::SLACK {
-            self.small.clear();
-            self.large.clear();
-            self.large_ranges.clear();
-            self.flat_large = false;
-            (self.held, self.rebuild) = (0, false);
-            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
-            all.into_iter().for_each(|(i, v)| self.place(i, v));
-        }
+        if self.overfull() { self.reindex(); }
         let entries = &self.entries;
         let before = self.large.len();
         let mut found = Vec::new();
@@ -643,69 +673,66 @@ impl OwnShown {
     }
 }
 
-/// A single slot and a few neighbouring slots are common. Keep them
-/// inline, spilling larger lists into a vector. Order is immaterial here:
-/// release and remirroring sort before writing backend entries.
-enum Holders {
-    Small { used: u8, slots: [usize; 4] },
-    Many(Vec<usize>),
+/// The slots a resource was put in, some of which may show something else by now (`live` do show it)
+/// or be listed twice. A single slot and a few neighbouring slots are common: kept inline, larger
+/// lists in a vector.
+struct Holders {
+    live: usize,
+    listed: Listed,
+}
+
+enum Listed {
+    Small { used: u8, slots: [u32; 7] },
+    Many(Vec<u32>),
 }
 
 impl Holders {
-    fn as_slice(&self) -> &[usize] {
-        match self {
-            Self::Small { used, slots } => &slots[..*used as usize],
-            Self::Many(slots) => slots,
+    fn new() -> Self {
+        Self { live: 0, listed: Listed::Small { used: 0, slots: [0; 7] } }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match &self.listed {
+            Listed::Small { used, slots } => &slots[..*used as usize],
+            Listed::Many(slots) => slots,
         }
     }
 
-    fn len(&self) -> usize { self.as_slice().len() }
-
-    fn push(&mut self, index: usize) {
-        match self {
-            Self::Small { used, slots } if (*used as usize) < slots.len() => {
+    fn push(&mut self, index: u32) {
+        match &mut self.listed {
+            Listed::Small { used, slots } if (*used as usize) < slots.len() => {
                 slots[*used as usize] = index;
                 *used += 1;
             }
-            Self::Small { slots, .. } => {
-                let mut v = Vec::with_capacity(slots.len() * 2);
+            Listed::Small { slots, .. } => {
+                let mut v = Vec::with_capacity(slots.len() * 2 + 2);
                 v.extend_from_slice(slots);
                 v.push(index);
-                *self = Self::Many(v);
+                self.listed = Listed::Many(v);
             }
-            Self::Many(slots) => slots.push(index),
+            Listed::Many(slots) => slots.push(index),
         }
     }
 
-    // Move the last slot into the gap. Only its forward position changes.
-    fn swap_remove(&mut self, at: usize) -> Option<usize> {
-        match self {
-            Self::Small { used, slots } => {
-                *used -= 1;
-                slots[at] = slots[*used as usize];
-            }
-            Self::Many(slots) => {
-                slots.swap_remove(at);
-                if slots.capacity() > 256 && slots.len() < slots.capacity() / 8 {
-                    slots.shrink_to_fit();
-                }
-            }
-        }
-        self.as_slice().get(at).copied()
+    /// The listed slots that `slots` says show `resource`, once each and in order.
+    fn current(&self, slots: &Entries<usize>, resource: usize) -> Vec<usize> {
+        let mut now: Vec<usize> = self.as_slice().iter().map(|&i| i as usize)
+            .filter(|i| slots.get(i) == Some(&resource)).collect();
+        now.sort_unstable();
+        now.dedup();
+        debug_assert_eq!(now.len(), self.live);
+        now
     }
 }
 
-#[derive(Clone, Copy)]
-struct BindingSlot {
-    resource: usize,
-    // One-based so Option<BindingSlot> fits the old Option<usize> slot.
-    position: std::num::NonZeroUsize,
-}
-
-/// Forward slots stay paged. All writes, including quick and guest clears,
-/// also unlink the previous reverse edge. No resource or buffer is retained.
+/// What each slot shows, and for each resource the slots it was put in. All writes, including quick
+/// and guest clears, also settle the previous resource's count. No resource or buffer is retained.
+///
+/// A slot that goes on to show something else stays in the old resource's list until that is read or
+/// has grown past its live slots: a ring heap's slots change hands thousands of times a frame, and
+/// taking each out of the middle of a list wrote to another slot, anywhere in the heap.
 pub(super) struct SlotOwners {
-    slots: Entries<BindingSlot>,
+    slots: Entries<usize>,
     reverse: baremetal_core::fast_hash::FxHashMap<usize, Holders>,
 }
 
@@ -714,19 +741,14 @@ impl SlotOwners {
         Self { slots: Entries::new(count, dense), reverse: Default::default() }
     }
 
-    pub(super) fn get(&self, index: &usize) -> Option<&usize> { self.slots.get(index).map(|s| &s.resource) }
+    pub(super) fn get(&self, index: &usize) -> Option<&usize> { self.slots.get(index) }
     pub(super) fn is_empty(&self) -> bool { self.slots.is_empty() }
 
-    fn unlink(&mut self, old: BindingSlot) {
-        let std::collections::hash_map::Entry::Occupied(mut entry) = self.reverse.entry(old.resource)
+    fn unlink(&mut self, resource: usize) {
+        let std::collections::hash_map::Entry::Occupied(mut entry) = self.reverse.entry(resource)
             else { unreachable!("shown entry has an owner") };
-        let slots = entry.get_mut();
-        if slots.len() == 1 {
-            entry.remove();
-        } else if let Some(moved) = slots.swap_remove(old.position.get() - 1) {
-            // The moved entry has the resource and position just vacated.
-            self.slots.insert(moved, old);
-        }
+        entry.get_mut().live -= 1;
+        if entry.get().live == 0 { entry.remove(); }
     }
 
     pub(super) fn remove(&mut self, index: &usize) {
@@ -737,25 +759,30 @@ impl SlotOwners {
 
     pub(super) fn set(&mut self, index: usize, resource: Option<usize>) {
         let Some(resource) = resource else { return self.remove(&index) };
-        if self.get(&index) == Some(&resource) { return; }
-        let slots = self.reverse.entry(resource).or_insert_with(|| Holders::Small { used: 0, slots: [0; 4] });
-        slots.push(index);
-        let position = std::num::NonZeroUsize::new(slots.len()).expect("just added a slot");
-        if let Some(old) = self.slots.insert(index, BindingSlot { resource, position }) {
+        let old = self.slots.insert(index, resource);
+        if old == Some(resource) { return; }
+        let holders = self.reverse.entry(resource).or_insert_with(Holders::new);
+        holders.live += 1;
+        holders.push(u32::try_from(index).expect("a heap's slots have 32-bit numbers"));
+        if holders.as_slice().len() > 3 * holders.live + 16 {
+            let now = holders.current(&self.slots, resource);
+            holders.listed = Listed::Many(now.into_iter().map(|i| i as u32).collect());
+        }
+        if let Some(old) = old {
             self.unlink(old);
         }
     }
 
+    /// The slots that show `resource`, in order.
+    fn of(&self, resource: usize) -> Vec<usize> {
+        self.reverse.get(&resource).map(|h| h.current(&self.slots, resource)).unwrap_or_default()
+    }
+
     fn take(&mut self, resource: usize) -> Vec<usize> {
-        let Some(holders) = self.reverse.remove(&resource) else { return Vec::new() };
-        let mut listed = match holders {
-            Holders::Many(v) => v,
-            small => small.as_slice().to_vec(),
-        };
-        listed.sort_unstable();
+        let listed = self.of(resource);
+        self.reverse.remove(&resource);
         for index in &listed {
-            let old = self.slots.remove(index);
-            debug_assert_eq!(old.map(|s| s.resource), Some(resource));
+            self.slots.remove(index);
         }
         listed
     }
@@ -779,7 +806,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Every entry that shows a title texture, with the texture's key (`BAREMETAL_TRACE_STALE`).
     pub fn shown_entries(&self) -> Vec<(usize, usize)> {
-        self.images.borrow().of.slots.iter().map(|(i, slot)| (i, slot.resource)).collect()
+        self.images.borrow().of.slots.iter().map(|(i, &resource)| (i, resource)).collect()
     }
 
     /// Whether an entry shows title texture `resource`.
@@ -806,7 +833,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// The entries that show title texture `resource` now.
     pub fn entries_of(&self, resource: usize) -> Vec<usize> {
-        self.images.borrow().of.reverse.get(&resource).map(|s| s.as_slice().to_vec()).unwrap_or_default()
+        self.images.borrow().of.of(resource)
     }
 
     /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,
@@ -2287,6 +2314,8 @@ pub enum Cmd<B: GraphicsBackend> {
     /// `number`.
     #[cfg(target_vendor = "apple")]
     Planes { number: u64, root: Vec<Option<Root<B>>> },
+    /// `BAREMETAL_OWN_LIGHT`: a command the plan names stood here, or follows.
+    Own(Rc<super::own_light::Mark<B>>),
 }
 
 impl<B: GraphicsBackend> Cmd<B> {
@@ -2446,6 +2475,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
             },
             #[cfg(target_vendor = "apple")]
             Cmd::Planes { number, root } => Cmd::Planes { number: *number, root: root.clone() },
+            Cmd::Own(mark) => Cmd::Own(mark.clone()),
         }
     }
 }
@@ -2641,7 +2671,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// The graphics root parameters and binding the next draw takes (for traces).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn graphics_args(&self) -> (&[Option<Root<B>>], Option<&Binding>) {
         (&self.state.graphics_root, self.state.graphics_binding.as_deref())
     }
@@ -2654,7 +2684,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// The compute root parameters the next dispatch takes (for traces).
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn compute_args(&self) -> &[Option<Root<B>>] {
         &self.state.compute_root
     }
@@ -3571,11 +3601,10 @@ mod cap_tests {
 
 #[cfg(test)]
 mod slot_owner_tests {
-    use super::{BindingSlot, SlotOwners};
+    use super::SlotOwners;
 
     #[test]
-    fn shared_slots_keep_exact_positions_after_moves_and_clears() {
-        assert_eq!(size_of::<Option<BindingSlot>>(), size_of::<Option<usize>>());
+    fn shared_slots_are_found_exactly_after_moves_and_clears() {
         for dense in [true, false] {
             let mut owners = SlotOwners::new(4096, dense);
             let mut model = vec![None; 4100];
@@ -3606,18 +3635,20 @@ mod slot_owner_tests {
                 if n % 977 == 0 {
                     let mut count = 0;
                     for (&key, list) in &owners.reverse {
-                        assert!(list.len() > 0);
-                        for (at, &index) in list.as_slice().iter().enumerate() {
-                            assert_eq!(model[index], Some(key));
-                            let slot = owners.slots.get(&index).unwrap();
-                            assert_eq!((slot.resource, slot.position.get()), (key, at + 1));
-                            count += 1;
-                        }
+                        let expected: Vec<_> = (0..model.len()).filter(|&j| model[j] == Some(key)).collect();
+                        assert_eq!(owners.of(key), expected);
+                        assert!(list.live > 0 && list.live == expected.len());
+                        assert!(list.as_slice().len() <= 3 * 4100 + 16, "stale slots are dropped");
+                        count += list.live;
                     }
                     assert_eq!(count, owners.slots.len());
                     assert_eq!(count, model.iter().flatten().count());
                 }
             }
+            // One slot going back and forth fills no list.
+            for n in 0..10_000 { owners.set(7, Some(500 + n % 2)); }
+            assert!(owners.reverse.get(&501).unwrap().as_slice().len() <= 19 && !owners.reverse.contains_key(&500));
+            owners.set(7, None);
             for key in 0..257 { owners.take(key); }
             assert!(owners.is_empty() && owners.reverse.is_empty());
         }
@@ -4043,8 +4074,12 @@ mod title_view_cost {
         for i in 0..35_000 { v.insert(800_000 + i, large[(next() % ranges) as usize]); }
         let change = [(0x7_0800_0000usize, 0x7_0800_4000usize), (0x7_4800_0000, 0x7_4808_0000)];
         v.near_moved(&change, |_, _| Some(1));
+        let number = |name: &str, usual: usize| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(usual);
+        let one_by_one = number("BENCH_ONE_BY_ONE", 0) != 0;
+        // Enough for some looks that make the index anew: one in about 70, and it costs many times a usual one.
         let mut looks = Vec::new();
-        for _ in 0..200 {
+        let mut anew = Vec::new();
+        for _ in 0..number("BENCH_LOOKS", 800) {
             let mut written = 0;
             for _ in 0..600 { v.insert(800_000 + (next() % 35_000) as usize, large[(next() % ranges) as usize]); }
             while written < 12_000 {
@@ -4054,16 +4089,90 @@ mod title_view_cost {
                     written += 1;
                 }
             }
+            let due = v.rebuild || v.held + v.moved.len() > 2 * v.entries.len() + TitleViews::SLACK;
             let t = Instant::now();
+            // As it was made anew before: every entry placed by itself.
+            if due && one_by_one {
+                v.place_all();
+                v.moved.clear();
+            }
             // What the host does with what a look gives it.
             let mut known = baremetal_core::fast_hash::HashMap::<(u64, u64), Option<u64>>::default();
             let got = v.near_moved(&change, |a, l| *known.entry((a, l)).or_insert(Some(1)));
             let moved = got.iter().filter(|i| v.get(i).is_some_and(|&(a, l, was)| *known.entry((a, l)).or_insert(Some(1)) != was)).count();
             looks.push(t.elapsed().as_nanos() as f64 / 1e6);
+            if due { anew.push(*looks.last().unwrap()); }
             assert_eq!(moved, 0);
         }
         looks.sort_by(f64::total_cmp);
-        println!("RESULT a look: median {:.3} ms, best {:.3} ms", looks[100], looks[0]);
+        let sum = |ms: &[f64]| ms.iter().sum::<f64>();
+        // A frame pays the mean: the median leaves out the looks that make the index anew.
+        println!(
+            "RESULT a look: mean {:.3} ms, median {:.3} ms, best {:.3} ms; {} of {} made the index anew, {:.1} ms each, {:.0}% of all the time",
+            sum(&looks) / looks.len() as f64, looks[looks.len() / 2], looks[0],
+            anew.len(), looks.len(), sum(&anew) / anew.len().max(1) as f64, 100.0 * sum(&anew) / sum(&looks),
+        );
+        let mut both = [Vec::new(), Vec::new()];
+        for _ in 0..5 {
+            for (one_by_one, ms) in both.iter_mut().enumerate() {
+                let t = Instant::now();
+                if one_by_one == 1 { v.place_all() } else { v.reindex() }
+                ms.push(t.elapsed().as_nanos() as f64 / 1e6);
+            }
+        }
+        let [ours, one_by_one] = both.map(|mut ms| { ms.sort_by(f64::total_cmp); ms[2] });
+        println!("RESULT the index anew: {ours:.1} ms, one by one {one_by_one:.1} ms (median of 5)");
+    }
+
+    impl TitleViews {
+        /// [`Self::reindex`] as it was: every entry placed by itself.
+        fn place_all(&mut self) {
+            self.small.clear();
+            self.large.clear();
+            self.large_ranges.clear();
+            self.flat_large = false;
+            (self.held, self.rebuild) = (0, false);
+            let all: Vec<(usize, TitleView)> = self.entries.iter().map(|(i, &v)| (i, v)).collect();
+            all.into_iter().for_each(|(i, v)| self.place(i, v));
+        }
+    }
+
+    /// The index made anew is the one that placing every entry by itself makes, whatever it held before: views
+    /// that moved or went, buckets nothing is in any more, few large ranges or more than are kept apart.
+    #[test]
+    fn an_index_made_anew_is_the_one_of_every_entry_placed() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (round, ranges) in [(0, 0u64), (1, 40), (2, 2000)] {
+            let mut v = TitleViews::new(20_000, round != 1);
+            for step in 0..4 {
+                // The buckets of a step are only partly those of the step before.
+                for _ in 0..30_000 {
+                    let slot = next() as usize % 20_000;
+                    let r = next();
+                    match r % 8 {
+                        0 => { v.remove(&slot); }
+                        1 if ranges > 0 => { v.insert(slot, (0x9_0000_0000 + (r >> 8) % ranges * (4 << 20), 2 << 20, Some(r))); }
+                        // Kept with the large ones: no memory, or none at all.
+                        2 => { v.insert(slot, (0, 256, None)); }
+                        _ => { v.insert(slot, (0x7_0000_0000 + (step * 100 + (r >> 8) % 300) * (1 << 20) + (r >> 40) % (1 << 20), 256, Some(r))); }
+                    }
+                }
+                if step % 2 == 0 { v.place_moved(); }
+                v.moved.clear();
+                let of = |v: &TitleViews| (v.small.clone(), v.large_ranges.clone(), v.large.clone(), v.flat_large, v.held, v.rebuild);
+                v.reindex();
+                let ours = of(&v);
+                assert!(ours.0.len() > 200 && ours.4 == v.entries.len() && ours.3 == (ranges == 2000), "round {round}, step {step}");
+                v.place_all();
+                assert!(ours == of(&v), "round {round}, step {step}");
+            }
+        }
     }
 
     /// What the mirror path pays per `title_views` write (`TitleViews::insert` and `remove`)

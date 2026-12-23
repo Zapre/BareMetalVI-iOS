@@ -1063,6 +1063,36 @@ fn a_kept_host_shows_the_same_in_many_worlds() {
     }
 }
 
+/// A kept snapshot is judged by the kept rule alone. A quick run (`BAREMETAL_QUICK_REPLAY`) asks the old one, so with
+/// `BAREMETAL_MIRROR_KEEP` it leaves every snapshot to the ordered path, which replays it.
+#[test]
+fn a_quick_run_leaves_kept_snapshots_to_the_ordered_path() {
+    const N: usize = 64;
+    let texture = Box::new(0u64);
+    let key = &*texture as *const u64 as usize;
+    for keep in [PrepMode::Off, PrepMode::On] {
+        let mut side = side(keep, &PHONE);
+        side.h.quick_run = quick_run::Switch::new(PrepMode::On);
+        side.h.replay_in_run = true;
+        let h = &side.h;
+        h.register_texture(key, &Rc::new(50));
+        let mut records = vec![0u32; N * 8];
+        let heap = h.heap(HeapKind::Resource, records.as_mut_ptr() as u64, N).unwrap();
+        heap.records.set(Records::Owned);
+        crate::descriptor::record(records.as_mut_ptr() as u64, View::Shader(key, Some([28, 4, 0, 0, 0, 1, 0, 0, 0, 0])));
+        let first: [u32; 8] = records[..8].try_into().unwrap();
+        let binding = Binding { table_entries: vec![(0, N)], ..Binding::default() };
+        for slot in 0..N {
+            records[slot * 8..][..8].copy_from_slice(&first);
+            h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], Some(&binding));
+        }
+        let (inside, all) = (h.replayed_in_run.get(), h.backend.replays.get());
+        assert!(all >= N as u64 / 2, "{keep:?}: {all} replays");
+        assert_eq!(inside != 0, keep == PrepMode::Off, "{keep:?}: {inside} of {all} replays inside a run");
+        crate::descriptor::forget(key);
+    }
+}
+
 /// What either rule makes again in a heavy frame: 70 submissions, each with an edit of the pool table before it and a
 /// table of 110 slots the title just wrote with some of its 2,800 records, as it does with the next part of its ring.
 #[test]

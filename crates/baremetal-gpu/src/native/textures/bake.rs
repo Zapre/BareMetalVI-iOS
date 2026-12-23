@@ -405,6 +405,22 @@ unsafe fn decode_guest_buf_cached(cache: &mut GuestBufCache, handle: u64, check:
     Some((addr, size, cbv))
 }
 
+/// A word of title memory: read in place where `maps` has it, else as [`read_title_bytes`] does.
+#[inline]
+fn read_word(
+    memory: &PoolTable,
+    maps: &[crate::native::addr::Mapping],
+    map_cache: &mut [(u64, u64, usize, usize, u64, u64); 4],
+    address: u64,
+) -> Option<[u8; 4]> {
+    if let Some((_, ptr)) = resolve_linear(maps, map_cache, address, 4) {
+        // SAFETY: `ptr..ptr+4` is linearly mapped in this pool for the duration of the scan.
+        return Some(unsafe { ptr.cast::<[u8; 4]>().read_volatile() });
+    }
+    let mut word = [0; 4];
+    read_title_bytes(memory, address, &mut word).then_some(word)
+}
+
 /// Resolves the invariant base word and target raw buffer view `(table_addr, table_size)` once
 /// across all `TEXTURE_INDEX_SLOTS` of `source`.
 #[allow(clippy::too_many_arguments)]
@@ -519,25 +535,13 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                 return None;
             }
             let address = address.checked_add(u64::from(at))?;
-            let (word, read) = if !maps.is_empty()
-                && let Some((_, ptr)) = resolve_linear(maps, map_cache, address, 4)
-            {
-                // SAFETY: `ptr..ptr+4` is linearly mapped in this pool for the duration of the scan.
-                (unsafe { ptr.cast::<[u8; 4]>().read_volatile() }, true)
-            } else {
-                let mut word = [0; 4];
-                let read = read_title_bytes(memory, address, &mut word);
-                (word, read)
-            };
+            let word = read_word(memory, maps, map_cache, address);
             if let Some(d) = deps.as_mut()
                 && seen_dep_words.is_none_or(|s| s.insert(address))
             {
-                d.words.push((address, read.then_some(word)));
+                d.words.push((address, word));
             }
-            if !read {
-                return None;
-            }
-            u32::from_le_bytes(word)
+            u32::from_le_bytes(word?)
         }
     } & source.mask;
     let (table_addr, table_size) = raw_view(source.table, source.entry, false, &mut deps)?;
@@ -1362,9 +1366,54 @@ pub(in crate::native) fn scan_slice_words(bytes: &[u8], count: usize, indices: &
     }
 }
 
+/// The view records a scan is done with, by ticket. Each draw has tables of its own, but they
+/// repeat the records of shared buffers, and a buffer is searched once per scan (`seen_buffers`): a
+/// second look at its record adds nothing. A place holds the last ticket put there; one that was
+/// pushed out is only looked up again.
+struct DoneRecords {
+    /// The heap the draws index: the first of the scan. Another heap's draws look everything up.
+    heap: u64,
+    /// `[elsewhere, at a parameter buffer's offset]` ([`is_sbuf_offset`]): the second covers both.
+    /// 0 is no ticket.
+    tickets: Box<[[u64; Self::PLACES]; 2]>,
+}
+
+impl DoneRecords {
+    const PLACES: usize = 1024;
+
+    fn new() -> Self {
+        Self { heap: 0, tickets: Box::new([[0; Self::PLACES]; 2]) }
+    }
+
+    fn clear(&mut self) {
+        if std::mem::take(&mut self.heap) != 0 {
+            self.tickets.as_flattened_mut().fill(0);
+        }
+    }
+
+    /// Whether the record was looked at before for draws that index the heap at `heap`; from now on
+    /// it was.
+    #[inline]
+    fn repeats(&mut self, heap: u64, ticket: u64, params: bool) -> bool {
+        if self.heap != heap {
+            if self.heap != 0 {
+                return false;
+            }
+            self.heap = heap;
+        }
+        let at = (ticket ^ ticket >> 10) as usize % Self::PLACES;
+        let [elsewhere, both] = &mut *self.tickets;
+        if ticket == 0 || both[at] == ticket {
+            return ticket != 0;
+        }
+        std::mem::replace(if params { &mut both[at] } else { &mut elsewhere[at] }, ticket) == ticket
+    }
+}
+
 /// What one kind of heap-indexing work named in a scan: the buffers, words, tables and indices
 /// seen, and the candidate indices by heap (its first entry's address).
 struct ScanPart<B: PresentBackend + DescriptorBackend> {
+    done_records: DoneRecords,
     seen_buffers: HashSet<(u64, u64, usize)>,
     seen_texture_words: HashSet<(u64, u64)>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
@@ -1378,6 +1427,7 @@ struct ScanPart<B: PresentBackend + DescriptorBackend> {
 impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
     fn default() -> Self {
         Self {
+            done_records: DoneRecords::new(),
             seen_buffers: HashSet::default(),
             seen_texture_words: HashSet::default(),
             seen_tables: HashSet::default(),
@@ -1391,6 +1441,7 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
 
 impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
     fn clear_reuse(&mut self) {
+        self.done_records.clear();
         self.seen_buffers.clear();
         self.seen_texture_words.clear();
         self.seen_tables.clear();
@@ -1629,6 +1680,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             ..
         } = self;
         let ScanPart {
+            done_records,
             seen_buffers,
             seen_texture_words,
             seen_tables,
@@ -1754,14 +1806,13 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         if !seen_texture_words.insert((heap_start, address)) {
                             continue;
                         }
-                        let mut word = [0; 4];
-                        let read = read_title_bytes(memory, address, &mut word);
+                        let word = read_word(memory, maps, map_cache, address);
                         if let Some(d) = deps.as_mut()
                             && seen_dep_words.insert(address)
                         {
-                            d.words.push((address, read.then_some(word)));
+                            d.words.push((address, word));
                         }
-                        if read {
+                        if let Some(word) = word {
                             let index = texture_index(word);
                             push_bit_index(index, &mut entry.1, seen_bits, count);
                         }
@@ -2003,6 +2054,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                             }
                                         }
                                         let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
+                                        if done_records.repeats(heap_start, ticket, is_sbuf_offset(b, slot, e - at, sbuf_mask)) {
+                                            continue;
+                                        }
                                         if let Some(&cached) = record_buf_cache.get(&ticket) {
                                             cached_push(e - at, cached);
                                         } else {
@@ -2021,7 +2075,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                             HeldHashMode::Fast => HeldHash::new(fold_record_fast(rec_hash.used, &rec)),
                                             HeldHashMode::Verify => fold_record_verify(rec_hash, &rec),
                                         };
-                                        if let Some(ticket) = vvie_ticket(&rec) {
+                                        if let Some(ticket) = vvie_ticket(&rec)
+                                            && !done_records.repeats(heap_start, ticket, is_sbuf_offset(b, slot, e - at, sbuf_mask))
+                                        {
                                             if let Some(&cached) = record_buf_cache.get(&ticket) {
                                                 cached_push(e - at, cached);
                                             } else {
@@ -2067,6 +2123,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         continue;
                                     }
                                     let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
+                                    if done_records.repeats(heap_start, ticket, is_sbuf_offset(b, slot, e - at, sbuf_mask)) {
+                                        continue;
+                                    }
                                     if let Some(&cached) = record_buf_cache.get(&ticket) {
                                         cached_push(e - at, cached);
                                     } else {
@@ -2079,7 +2138,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         continue;
                                     }
                                     let rec = crate::native::host::record_at(th.start + e as u64 * step);
-                                    if let Some(ticket) = vvie_ticket(&rec) {
+                                    if let Some(ticket) = vvie_ticket(&rec)
+                                        && !done_records.repeats(heap_start, ticket, is_sbuf_offset(b, slot, e - at, sbuf_mask))
+                                    {
                                         if let Some(&cached) = record_buf_cache.get(&ticket) {
                                             cached_push(e - at, cached);
                                         } else {
@@ -2674,16 +2735,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         {
             let _t = ft::Timer::new(Metric::HeldRevalWords);
             for &(addr, was) in &deps.words {
-                let current = if sub_fast && !sub_maps.is_empty()
-                    && let Some((_, ptr)) = resolve_linear(sub_maps, map_cache, addr, 4)
-                {
-                    // SAFETY: `ptr..ptr+4` is linearly mapped in this pool.
-                    Some(unsafe { ptr.cast::<[u8; 4]>().read_volatile() })
-                } else {
-                    let mut word = [0; 4];
-                    read_title_bytes(&memory, addr, &mut word).then_some(word)
-                };
-                if current != was {
+                if read_word(&memory, sub_maps, map_cache, addr) != was {
                     return false;
                 }
             }
@@ -3265,8 +3317,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {
                     t.used = serial;
-                    let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
-                    if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
+                    let is_depth = || t.info.desc().is_some_and(|d| d.format.is_depth());
+                    if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth() {
                         queue_upload = true;
                         found.not_uploaded += 1;
                         let n = bake[3].fetch_add(1, Relaxed);
@@ -3403,8 +3455,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {
                     t.used = serial;
-                    let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
-                    if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
+                    let is_depth = || t.info.desc().is_some_and(|d| d.format.is_depth());
+                    if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth() {
                         queue_upload = true;
                         found.not_uploaded += 1;
                         let n = bake[3].fetch_add(1, Relaxed);

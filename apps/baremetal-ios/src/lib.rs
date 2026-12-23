@@ -49,6 +49,8 @@ mod memwarn;
 mod metal;
 #[cfg(target_os = "ios")]
 mod pad;
+#[cfg(all(target_os = "ios", feature = "pgo-record"))]
+mod pgo;
 #[cfg(target_os = "ios")]
 mod status;
 #[cfg(target_os = "ios")]

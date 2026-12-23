@@ -32,6 +32,7 @@ use std::time::{Duration, SystemTime};
 
 mod hold;
 mod table;
+mod turns;
 
 use hold::{Holder, SafeRead};
 use table::{Asked, Item, merged, parse};
@@ -162,10 +163,16 @@ impl Frames {
             FRAME_OVER => !self.asked.swap(false, Ordering::Relaxed),
             _ => false,
         };
+        let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
         if asked == 0 && !waits {
+            // The second question of a frame changes nothing. In a loading screen everything runs in every
+            // frame: a load may wait for any of it.
+            if at != FRAME_OVER {
+                // SAFETY: the caller's image, on the render thread.
+                unsafe { holder.rest() };
+            }
             return (asked, None);
         }
-        let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the render thread, between two frames: it asks from there only.
         unsafe {
             if asked != 0 {
@@ -706,6 +713,47 @@ mod tests {
         assert!(ask(FRAME_END).is_some());
         assert_eq!(ask(FRAME_OVER), None);
         assert_eq!(image.byte(REFLECTIONS), 0);
+    }
+
+    #[test]
+    fn a_loading_screen_finds_every_task() {
+        /// Every address this test hands out is one of its own.
+        fn own(at: usize, out: &mut [u8]) -> bool {
+            // SAFETY: see above.
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len()) };
+            true
+        }
+        let mut image = Image::new();
+        image.world();
+        let mut node = vec![0u64; 0x100 / 8];
+        node[0xDC / 8] = 5 << 32;
+        let nodes = [node.as_mut_ptr() as u64];
+        let mut graph = [0u64; 0x10];
+        (graph[0x38 / 8], graph[0x40 / 8]) = (1 << 32, nodes.as_ptr() as u64);
+        image.put(0x98F_6A00, &(graph.as_ptr() as u64).to_le_bytes());
+        let base = image.base();
+        let frames = Frames::new(base, own);
+        // SAFETY: the mock image.
+        let ask = |at: usize| unsafe { frames.answer(base + at) };
+        // SAFETY: the mock node.
+        let left_out = || unsafe { ((nodes[0] + 0xE2) as *const u8).read_volatile() } == 1;
+        frames.next.put(parse("task:98F6A00/5=0").items);
+        ask(FRAME_END);
+        assert!(left_out());
+        // The second question of the same frame leaves it so.
+        ask(FRAME_OVER);
+        assert!(left_out());
+        for loading in &RENDER_ASKS[2..] {
+            ask(*loading);
+            assert!(!left_out(), "{loading:#x}");
+            ask(FRAME_END);
+            assert!(left_out());
+            ask(FRAME_OVER);
+        }
+        // And before a reset.
+        image.put(RESET_ASKED, &[1]);
+        assert_eq!(ask(FRAME_END).0, 1);
+        assert!(!left_out());
     }
 
     #[test]

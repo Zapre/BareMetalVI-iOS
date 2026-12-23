@@ -35,7 +35,7 @@ impl Settings {
         };
         Ok(Some(Settings {
             per_second: number(parts.next(), 30.0, 10.0, 120.0)?,
-            behind: number(parts.next(), 0.5, 0.0, 1.0)?,
+            behind: number(parts.next(), 1.0, 0.0, 1.0)?,
         }))
     }
 }
@@ -47,9 +47,10 @@ mod tests {
     #[test]
     fn the_switch_names_a_rate_and_how_far_behind() {
         let some = |per_second, behind| Ok(Some(Settings { per_second, behind }));
-        assert_eq!(Settings::parse("30"), some(30.0, 0.5));
+        // Alone, a rate shows moments between two pictures only.
+        assert_eq!(Settings::parse("30"), some(30.0, 1.0));
         assert_eq!(Settings::parse(" 60:0.25 "), some(60.0, 0.25));
-        assert_eq!(Settings::parse("30:1"), some(30.0, 1.0));
+        assert_eq!(Settings::parse("30:0.5"), some(30.0, 0.5));
         for off in ["", "0", "off"] {
             assert_eq!(Settings::parse(off), Ok(None));
         }

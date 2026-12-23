@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 use super::table::{Item, Kind, Place, Rule, parse, put};
+use super::turns::Turns;
 use super::{MIXER, PHASES, POOL_SIZE, POOL_USED};
 
 /// In the manager: the list of the phases (eight bytes each) and how many there are.
@@ -160,9 +161,16 @@ fn walk(read: SafeRead, manager: usize, kind: u32, byte: usize) -> Result<Found,
     ))
 }
 
-/// Finds the phases for [`Holder`], and keeps the one found while the title keeps it.
+/// The phases [`Holder`] asks for, one of each kind.
 struct Phases {
     read: SafeRead,
+    kinds: Vec<Sought>,
+}
+
+/// A phase that is asked for: kept while the title keeps it, looked for again otherwise. Each kind waits on
+/// its own, so one that is not there keeps no other from being found.
+struct Sought {
+    kind: u32,
     found: Found,
     /// Frames until the next walk after one that found nothing.
     wait: u32,
@@ -176,29 +184,51 @@ impl Phases {
     /// # Safety
     /// As [`Found::stands`].
     unsafe fn phase(&mut self, manager: usize, kind: u32, byte: usize) -> Option<usize> {
+        let at = self.kinds.iter().position(|s| s.kind == kind);
+        let at = at.unwrap_or_else(|| {
+            self.kinds.push(Sought {
+                kind,
+                found: Found::default(),
+                wait: 0,
+                why: None,
+            });
+            self.kinds.len() - 1
+        });
+        let one = &mut self.kinds[at];
         // SAFETY: the caller's manager.
-        if self.found.kind == kind && unsafe { self.found.stands(manager) } {
-            return Some(self.found.phase);
+        if one.found != Found::default() && unsafe { one.found.stands(manager) } {
+            return Some(one.found.phase);
         }
-        self.found = Found::default();
-        if self.wait > 0 && self.why.as_ref().is_some_and(|(at, _)| *at == manager) {
-            self.wait -= 1;
+        one.found = Found::default();
+        if one.wait > 0 && one.why.as_ref().is_some_and(|(at, _)| *at == manager) {
+            one.wait -= 1;
             return None;
         }
         match walk(self.read, manager, kind, byte) {
             Ok(found) => {
-                self.found = found;
-                self.why = None;
+                one.found = found;
+                one.why = None;
                 Some(found.phase)
             }
             Err(why) => {
-                if self.why.as_ref().is_none_or(|(at, _)| *at != manager) {
+                if one.why.as_ref().is_none_or(|(at, _)| *at != manager) {
                     tracing::warn!("title values: {why}; a value for a drawing phase waits");
                 }
-                (self.why, self.wait) = (Some((manager, why)), WALK_AGAIN);
+                (one.why, one.wait) = (Some((manager, why)), WALK_AGAIN);
                 None
             }
         }
+    }
+
+    /// Whether the title still has every phase that was found.
+    ///
+    /// # Safety
+    /// As [`Found::stands`].
+    unsafe fn stand(&self, manager: usize) -> bool {
+        self.kinds.iter().all(|s| {
+            // SAFETY: the caller's manager.
+            s.found == Found::default() || unsafe { s.found.stands(manager) }
+        })
     }
 }
 
@@ -475,15 +505,14 @@ pub(super) struct Holder {
     leaving: Option<Held>,
     phases: Phases,
     meters: Meters,
+    turns: Turns,
 }
 
 impl Holder {
     pub(super) fn new(base: usize, read: SafeRead) -> Holder {
         let phases = Phases {
             read,
-            found: Found::default(),
-            wait: 0,
-            why: None,
+            kinds: Vec::new(),
         };
         Holder {
             base,
@@ -498,6 +527,7 @@ impl Holder {
                 wait: 0,
                 set: 0,
             },
+            turns: Turns::new(read),
         }
     }
 
@@ -533,6 +563,8 @@ impl Holder {
         // SAFETY: the image's word.
         let manager = unsafe { word(self.base + PHASES) };
         if manager == 0 {
+            // SAFETY: the caller's promise.
+            unsafe { self.turns.rest(self.base) };
             return None;
         }
         let items = self.due(next());
@@ -541,13 +573,19 @@ impl Holder {
         // SAFETY: the caller's promise, with a renderer.
         if items.is_none() && unsafe { self.as_left(manager) } {
             // SAFETY: as above.
-            unsafe { self.meters.frame(self.base) };
+            unsafe {
+                self.meters.frame(self.base);
+                self.turns.frame(self.base);
+            }
             return None;
         }
         // SAFETY: as above.
         let back = items.and_then(|items| unsafe { self.change(items, manager) });
         // SAFETY: as above.
-        unsafe { self.meters.frame(self.base) };
+        unsafe {
+            self.meters.frame(self.base);
+            self.turns.frame(self.base);
+        }
         let pool = Pool(self.base);
         self.left.clear();
         for held in &mut self.held {
@@ -560,7 +598,7 @@ impl Holder {
                     phase + at
                 }
                 // Not among these (`change`).
-                Place::Meters => continue,
+                _ => continue,
             };
             // SAFETY: a place of the known build's writable data (`table`), or the phase found above.
             self.left.push(unsafe { held.hold(at, pool) });
@@ -573,10 +611,9 @@ impl Holder {
     /// # Safety
     /// As [`Holder::frame`], with the manager that is there now.
     unsafe fn as_left(&self, manager: usize) -> bool {
-        let found = &self.phases.found;
         // SAFETY: the places the last look was at. A drawing phase's is looked at only while it stands.
         self.left.len() == self.held.len()
-            && (*found == Found::default() || unsafe { found.stands(manager) })
+            && unsafe { self.phases.stand(manager) }
             && self
                 .left
                 .iter()
@@ -599,7 +636,8 @@ impl Holder {
         }
         // A cascade that was drawn until now is left out: what was held stays for a while, without a sun.
         let held = self.held.iter().map(|h| &h.item);
-        let mut first: Vec<Item> = held.chain(&self.meters.asked).cloned().collect();
+        let held = held.chain(&self.meters.asked).chain(self.turns.items());
+        let mut first: Vec<Item> = held.cloned().collect();
         for mut sun in parse(NO_SUN).items {
             sun.name = NO_SUN_NAME.into();
             put(&mut first, sun);
@@ -617,6 +655,7 @@ impl Holder {
         let mut gone = std::mem::take(&mut self.held);
         gone.extend(self.leaving.take());
         let mut meters = None;
+        let (turns, items): (Vec<_>, Vec<_>) = items.into_iter().partition(Turns::takes);
         for item in items {
             if item.place == Place::Meters {
                 meters = Some(item);
@@ -633,7 +672,10 @@ impl Holder {
             self.held.push(held);
         }
         // SAFETY: the caller's promise.
-        let meters = unsafe { self.meters.change(meters, self.base) };
+        let (meters, turns) = unsafe {
+            let meters = self.meters.change(meters, self.base);
+            (meters, self.turns.change(turns, self.base))
+        };
         let mut back = Vec::new();
         for mut held in gone {
             let stands = match held.item.place {
@@ -644,7 +686,7 @@ impl Holder {
                         .phase(manager, kind, at)
                         .is_some_and(|p| p + at == held.at)
                 },
-                Place::Meters => false,
+                _ => false,
             };
             if !stands {
                 continue;
@@ -669,10 +711,12 @@ impl Holder {
             }
         }
         back.extend(meters);
-        let phase = |h: &Held| matches!(h.item.place, Place::Phase { .. });
-        if !self.held.iter().any(phase) {
-            self.phases.found = Found::default();
-        }
+        back.extend(turns);
+        let held = &self.held;
+        self.phases.kinds.retain(|s| {
+            held.iter()
+                .any(|h| matches!(h.item.place, Place::Phase { kind, .. } if kind == s.kind))
+        });
         self.later.is_none().then_some(back)
     }
 
@@ -690,6 +734,17 @@ impl Holder {
             // SAFETY: a place of the image that was held before.
             unsafe { held.give_back() };
         }
+        // SAFETY: the caller's promise.
+        unsafe { self.rest() };
+    }
+
+    /// Nothing is done in turns until the next frame's end: the title is about to load, or loads.
+    ///
+    /// # Safety
+    /// `base` is the mapped image of the known build.
+    pub(super) unsafe fn rest(&mut self) {
+        // SAFETY: the caller's image.
+        unsafe { self.turns.rest(self.base) };
     }
 
     /// What is held and what the title had there, for the log.
@@ -723,7 +778,13 @@ impl Holder {
                 meters.name, self.meters.set
             );
         }
-        let held = match self.held.len() + usize::from(self.meters.asked.is_some()) {
+        let turns = self.turns.line();
+        for turn in &turns {
+            let sep = if line.is_empty() { "" } else { ", " };
+            let _ = write!(line, "{sep}{turn}");
+        }
+        let meters = usize::from(self.meters.asked.is_some());
+        let held = match self.held.len() + meters + turns.len() {
             0 => "none held".to_owned(),
             n => format!("{n} held: {line}"),
         };
@@ -1507,6 +1568,44 @@ mod tests {
     }
 
     #[test]
+    fn phases_of_several_kinds_are_held_each_by_itself() {
+        let mut title = Title::new();
+        // SAFETY: a phase of the mock heap.
+        let byte = |phase: usize, at: usize| unsafe { read(Kind::U8, phase + at) };
+        let scan = title.world(45, 7);
+        // SAFETY: the mock image's manager, its list and a phase in it.
+        let other =
+            |t: &mut Title, i: usize| unsafe { word(word(word(t.base() + PHASES) + LIST) + i * 8) };
+        let light = other(&mut title, 20);
+        title.put(light + KIND, 0x1);
+        title.put(light + 0x750, 0x0100_0000);
+        let mut h = holder(&mut title);
+        let line = frame(&mut h, Some("rt_off=1 lighting=0 sun_maps_off=1")).unwrap();
+        assert!(line.contains("lighting=0 (the title's 1)"), "{line}");
+        assert!(
+            line.contains("sun_maps_off=1 (waits for its drawing phase)"),
+            "{line}"
+        );
+        assert_eq!((byte(scan, 0x751), byte(light, 0x753)), (1, 0));
+        // The one that was not there comes later; the title sets the lighting's byte itself.
+        let sun = other(&mut title, 30);
+        title.put(sun + KIND, 0x16);
+        title.put(light + 0x750, 0x0100_0000);
+        for _ in 0..=WALK_AGAIN {
+            frame(&mut h, None);
+        }
+        assert_eq!((byte(sun, 0x751), byte(light, 0x753)), (1, 0));
+        // One goes, the others stay held; at last every byte is the title's own again.
+        frame(&mut h, Some("rt_off=1"));
+        assert_eq!(
+            (byte(scan, 0x751), byte(light, 0x753), byte(sun, 0x751)),
+            (1, 1, 0)
+        );
+        frame(&mut h, Some(""));
+        assert_eq!(byte(scan, 0x751), 0);
+    }
+
+    #[test]
     fn a_phase_list_that_is_not_as_expected_is_left_alone() {
         type Break<'a> = &'a dyn Fn(&mut Title, usize);
         let broken: [(&str, Break); 7] = [
@@ -1575,7 +1674,7 @@ mod tests {
             assert_eq!(unsafe { read(Kind::U8, phase + 0x751) }, before);
             // It is looked for again now and then, and at once when the renderer is another one.
             let mut frames = 0;
-            while h.phases.wait > 0 {
+            while h.phases.kinds[0].wait > 0 {
                 frame(&mut h, None);
                 frames += 1;
                 assert!(frames <= WALK_AGAIN);
@@ -1642,7 +1741,7 @@ mod tests {
                                 }
                             }
                             if cold {
-                                let found = &h.phases.found;
+                                let found = &h.phases.kinds[0].found;
                                 let entry = found.list + found.index * 8;
                                 let phase = found.phase + KIND;
                                 for at in [h.base + PHASES, found.manager, entry, phase] {
