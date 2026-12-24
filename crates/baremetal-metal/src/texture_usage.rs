@@ -130,6 +130,28 @@ pub(crate) fn shown(made: Format, asked: Format) -> Format {
     if made.is_depth() && !stencil { made } else { asked }
 }
 
+/// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
+/// a block format and its sRGB or signed twin. Never wider than what Metal casts (it asserts on
+/// the rest); a depth view of a colour texture is not one of them.
+pub(crate) fn castable(from: Format, to: Format) -> bool {
+    use Format::*;
+    let twin = |f| match f {
+        Bc1Srgb => Bc1,
+        Bc3Srgb => Bc3,
+        Bc7Srgb => Bc7,
+        Bc6hSigned => Bc6h,
+        f => f,
+    };
+    if matches!(to, D32Float | D32FloatS8 | D16Unorm) {
+        return false;
+    }
+    // Only a packed depth texture has a stencil plane to show, and its view is not made by a cast.
+    if (from == X32Stencil8) != (to == X32Stencil8) {
+        return false;
+    }
+    if from.block().0 == 1 { from.block() == to.block() } else { twin(from) == twin(to) }
+}
+
 /// Whether a view in `to` of a texture of `from` needs no `PixelFormatView`: the same format, or
 /// one that differs in the sRGB encoding alone.
 pub(crate) fn plain_view(from: Format, to: Format) -> bool {
@@ -336,6 +358,21 @@ mod tests {
         assert_eq!(shown(D16Unorm, R16Unorm), D16Unorm);
         assert_eq!(shown(R32Float, R32Uint), R32Uint);
         assert_eq!(shown(Rgba8Unorm, Rgba8UnormSrgb), Rgba8UnormSrgb);
+    }
+
+    /// A stencil view left in a heap over a texture the title has since made anew as colour (the
+    /// render size changed while it ran) has the texel size of a 16-bit float one, and Metal
+    /// ended the app on it.
+    #[test]
+    fn a_colour_texture_has_no_stencil_view() {
+        use Format::*;
+        for made in [Rgba16Float, Rgba16Uint, Rgba8Unorm, R32Float, R8Uint, Bc1, Bc7] {
+            assert!(!castable(made, X32Stencil8), "{made:?}");
+            assert!(!castable(X32Stencil8, made), "{made:?}");
+        }
+        assert!(castable(X32Stencil8, X32Stencil8));
+        assert!(castable(Rgba16Float, Rgba16Uint) && castable(Rgba8Unorm, R32Uint) && castable(Bc7Srgb, Bc7));
+        assert!(!castable(Rgba16Float, D32FloatS8) && !castable(Rgba16Float, R32Float));
     }
 
     #[test]
