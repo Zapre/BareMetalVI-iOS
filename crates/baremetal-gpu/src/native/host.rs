@@ -9236,6 +9236,10 @@ mod table_life_tests;
 #[path = "table_study.rs"]
 mod table_study;
 
+#[cfg(test)]
+#[path = "table_town_study.rs"]
+mod table_town_study;
+
 /// With windows, the length of the chunks of a pool that shaders computing addresses are given
 /// views of ([`addr::Pairs::chunked`]) and that are live or not ([`super::live`]):
 /// `BAREMETAL_POOL_CHUNK_MB`, a power of two, 64 unless set. A live chunk is pinned whole, so
