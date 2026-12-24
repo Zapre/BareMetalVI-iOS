@@ -370,10 +370,10 @@ impl World {
             let mut binding = Binding { table_entries: vec![(0, width)], typed_buffers: self.rng.below(2) == 0, ..Binding::default() };
             if self.by_entry {
                 binding.typed_entries = self.opened(width);
-                // The program names every entry it declares.
+                // The program names every entry it declares, and what it opens.
                 let mut reads = TypedEntries::default();
                 assert!((0..width as u32).all(|n| reads.add(0, n)));
-                binding.table_reads = Some(reads);
+                binding.table_reads = TypedEntries::join(Some(reads), binding.typed_entries);
                 binding.heap_typed_buffers = binding.typed_buffers && self.rng.below(3) == 0;
             }
             for (h, heap) in &self.hosts {
