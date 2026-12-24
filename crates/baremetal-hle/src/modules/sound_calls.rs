@@ -38,6 +38,25 @@ pub enum Told {
     Reset,
 }
 
+impl Told {
+    /// What `AVAudioSessionInterruptionNotification` says with its type and its reason.
+    pub fn of_interruption(kind: Option<usize>, reason: Option<usize>) -> Told {
+        /// `AVAudioSessionInterruptionTypeBegan`; 0 is its end.
+        const BEGAN: usize = 1;
+        /// `AVAudioSessionInterruptionReasonAppWasSuspended`: told when the app is back, of what is over.
+        const SUSPENDED: usize = 1;
+        /// `AVAudioSessionInterruptionReasonRouteDisconnected`: the output went, nobody took it, and no end of it is
+        /// told.
+        const OUTPUT_GONE: usize = 4;
+        match (kind, reason) {
+            (Some(BEGAN), Some(OUTPUT_GONE)) => Told::Route,
+            (Some(BEGAN), reason) if reason != Some(SUSPENDED) => Told::Interrupted,
+            // A game has nothing to press to go on, so it goes on whether or not iOS adds that it should.
+            _ => Told::Ended,
+        }
+    }
+}
+
 /// Time between two looks at a device that plays, less within [`NEAR`] of something told, and at one that does not (a
 /// buffer of the title's sound).
 const LOOK: Duration = Duration::from_millis(250);
@@ -47,10 +66,15 @@ pub(crate) const PASS: Duration = Duration::from_millis(10);
 const QUIET: Duration = Duration::from_secs(1);
 const QUIET_NEAR: Duration = Duration::from_millis(400);
 const NEAR: Duration = Duration::from_secs(5);
-/// A device just opened gets this long to call back, and one that does not open is tried again after at most
-/// [`RARELY`].
+/// A device just opened gets this long to call back, and twice as long each time it did not, up to 16 s: a wireless
+/// output may take seconds to start, and to open it anew would begin them again. The app's first device gets
+/// [`FIRST`]. One that does not open is tried again after at most [`RARELY`].
 const SETTLE: Duration = Duration::from_secs(1);
+const FIRST: Duration = Duration::from_secs(4);
 const RARELY: Duration = Duration::from_secs(5);
+/// Whoever opens a device and is not back after this long hangs in iOS: another one tries, and after twice as long
+/// the next.
+const HANGS: Duration = Duration::from_secs(20);
 /// An interruption nobody said was over: tried this often, if no other app is heard.
 const UNSAID: Duration = Duration::from_secs(10);
 
@@ -84,9 +108,12 @@ pub(crate) struct Keeper {
     aside: bool,
     told: Option<Instant>,
     asked: bool,
-    /// Somebody opens the device now; the device was lost again meanwhile.
-    opening: bool,
+    /// Somebody opens the device now, seen for so long; so many never came back; the device was lost again meanwhile.
+    opening: Option<Duration>,
+    hung: u32,
     lost_again: bool,
+    /// The device was opened and has until `next` to call back.
+    settling: bool,
     tries: u32,
     next: Instant,
 }
@@ -105,10 +132,12 @@ impl Keeper {
             aside,
             told: None,
             asked: true,
-            opening: false,
+            opening: None,
+            hung: 0,
             lost_again: false,
+            settling: there,
             tries: 0,
-            next: now,
+            next: if there { now + FIRST } else { now },
         }
     }
 
@@ -139,24 +168,29 @@ impl Keeper {
             // Opening a device can make one of these itself: that must not hurry the next try.
             Told::Route if self.gone.is_some() => {
                 self.asked = true;
-                self.next = self.next.min(now + SETTLE);
+                if !self.settling {
+                    self.next = self.next.min(now + SETTLE);
+                }
                 return;
             }
             Told::Ended | Told::Route => {}
         }
         (self.held, self.asked) = (None, true);
-        (self.next, self.tries) = (now, 0);
+        (self.next, self.tries, self.settling) = (now, 0, false);
     }
 
     fn die(&mut self) {
         self.dead = true;
-        self.lost_again = self.opening;
+        self.lost_again = self.opening.is_some();
     }
 
     /// The device took no more buffers.
     pub(crate) fn refused(&mut self) {
-        if !self.opening {
+        if self.opening.is_none() {
             self.dead = true;
+            if self.settling {
+                (self.settling, self.next) = (false, self.looked + SETTLE);
+            }
         }
     }
 
@@ -174,7 +208,10 @@ impl Keeper {
             self.quiet = Duration::ZERO;
             if !self.dead {
                 self.gone = None;
-                self.tries = 0;
+                (self.tries, self.hung) = (0, 0);
+                if std::mem::take(&mut self.settling) {
+                    self.next = self.next.min(now + SETTLE);
+                }
                 // It plays: the interruption is over, or was one before the app came back.
                 if self
                     .held
@@ -196,8 +233,16 @@ impl Keeper {
             open: None,
             wait: self.wait,
         };
-        if self.gone.is_some() && !self.aside && !self.opening && now >= self.next {
-            self.opening = true;
+        if let Some(so_long) = &mut self.opening {
+            *so_long += since.min(look);
+            if *so_long >= HANGS * (1 << self.hung.min(4)) {
+                self.hung += 1;
+                (self.opening, self.lost_again) = (None, false);
+            }
+        }
+        if self.gone.is_some() && !self.aside && self.opening.is_none() && now >= self.next {
+            self.opening = Some(Duration::ZERO);
+            self.settling = false;
             plan.open = Some(self.asked);
         }
         plan
@@ -205,18 +250,21 @@ impl Keeper {
 
     /// The device was opened again, or could not be.
     pub(crate) fn opened(&mut self, now: Instant, there: bool) {
-        self.opening = false;
+        self.opening = None;
         let lost_again = std::mem::take(&mut self.lost_again);
         if there && !lost_again {
             self.dead = false;
         }
         if !lost_again {
-            let wait = if self.held.is_some() {
-                UNSAID
-            } else {
-                (LOOK * (1 << self.tries.min(5))).min(RARELY)
-            };
-            self.next = now + if there { wait.max(SETTLE) } else { wait };
+            self.settling = there;
+            self.next = now
+                + if self.held.is_some() {
+                    UNSAID
+                } else if there {
+                    SETTLE * (1 << self.tries.min(4))
+                } else {
+                    (LOOK * (1 << self.tries.min(5))).min(RARELY)
+                };
         }
         self.tries += 1;
         self.quiet = Duration::ZERO;
@@ -317,6 +365,12 @@ mod tests {
         /// The device plays; a device opened now would.
         plays: bool,
         opens: bool,
+        /// Milliseconds from opening it to its first callback, when it has them, and whether that brings a route change.
+        starts: u64,
+        ready: Option<Duration>,
+        route: bool,
+        /// Whoever opens it now hangs.
+        hangs: bool,
         /// When it was to be opened, and whether for a reason.
         tried: Vec<(u64, bool)>,
         /// Milliseconds of the title's sound asked for by the device and by the clock.
@@ -334,6 +388,10 @@ mod tests {
                 calls: 0,
                 plays: true,
                 opens: true,
+                starts: 0,
+                ready: None,
+                route: false,
+                hangs: false,
                 tried: Vec::new(),
                 heard: 0,
                 thrown: 0,
@@ -354,8 +412,18 @@ mod tests {
                 let plan = self.keeper.look(self.at(), self.calls, Duration::ZERO);
                 if let Some(asked) = plan.open {
                     self.tried.push((self.now.as_millis() as u64, asked));
-                    self.plays = self.opens;
-                    self.keeper.opened(self.at(), self.opens);
+                    if !self.hangs {
+                        self.plays = self.opens && self.starts == 0;
+                        self.ready = (self.opens && !self.plays)
+                            .then(|| self.now + Duration::from_millis(self.starts));
+                        self.keeper.opened(self.at(), self.opens);
+                    }
+                    if self.route {
+                        self.tell(Told::Route);
+                    }
+                }
+                if self.ready.is_some_and(|r| self.now >= r) {
+                    (self.plays, self.ready) = (true, None);
                 }
                 let wait = plan.wait.min(end - self.now);
                 self.now += wait;
@@ -597,6 +665,84 @@ mod tests {
             "{} tries in 20 s",
             b.tried.len()
         );
+    }
+
+    /// A wireless output takes its time, and its start is a route change again: it is not opened anew over and over.
+    #[test]
+    fn a_device_that_starts_slowly_is_waited_for() {
+        for (starts, route, within) in [
+            (900, true, 2_000),
+            (2_500, true, 6_000),
+            (2_500, false, 6_000),
+            (7_000, true, 23_000),
+            (12_000, true, 45_000),
+        ] {
+            let mut b = Bench::new();
+            b.run(1_000);
+            (b.starts, b.route, b.plays) = (starts, route, false);
+            b.tell(Told::Route);
+            b.run(within);
+            assert!(b.plays, "{starts} ms, {route}: {:?}", b.tried);
+            let tried = b.tried.len();
+            b.run(20_000);
+            assert_eq!(b.tried.len(), tried);
+            // What was learned about it does not hold up the next time.
+            (b.starts, b.route, b.plays) = (0, false, false);
+            b.run(1_500);
+            assert!(b.plays && b.tried.len() == tried + 1);
+        }
+        // The first device of all is left to start as before, too.
+        let mut b = Bench::new();
+        (b.plays, b.ready) = (false, Some(Duration::from_millis(3_500)));
+        b.run(10_000);
+        assert!(b.plays && b.tried.is_empty(), "{:?}", b.tried);
+    }
+
+    /// iOS may never give back the thread that opens the device: another one tries, but not many of them.
+    #[test]
+    fn whoever_opens_the_device_may_hang() {
+        let mut b = Bench::new();
+        b.run(1_000);
+        (b.plays, b.hangs) = (false, true);
+        b.tell(Told::Reset);
+        b.run(500);
+        b.tell(Told::Reset);
+        b.run(21_000);
+        assert_eq!(b.tried.len(), 2, "{:?}", b.tried);
+        b.hangs = false;
+        b.run(41_000);
+        assert!(b.plays && b.tried.len() == 3, "{:?}", b.tried);
+        // The first one comes back after all: nothing more is opened.
+        b.keeper.opened(b.at(), true);
+        b.run(10_000);
+        assert_eq!((b.plays, b.tried.len()), (true, 3));
+
+        let mut b = Bench::new();
+        (b.plays, b.hangs) = (false, true);
+        b.run(3_600_000);
+        assert!((8..=16).contains(&b.tried.len()), "{} threads hang", b.tried.len());
+    }
+
+    #[test]
+    fn what_an_interruption_says() {
+        for (kind, reason, what) in [
+            (Some(1), Some(0), Told::Interrupted),
+            (Some(1), None, Told::Interrupted),
+            (Some(1), Some(1), Told::Ended),
+            (Some(1), Some(4), Told::Route),
+            (Some(0), None, Told::Ended),
+            (Some(0), Some(4), Told::Ended),
+            (None, None, Told::Ended),
+        ] {
+            assert_eq!(Told::of_interruption(kind, reason), what);
+        }
+        // An output that went is replaced at once, not after the ten seconds of an interruption nobody ends.
+        let mut b = Bench::new();
+        b.run(1_000);
+        b.plays = false;
+        b.tell(Told::of_interruption(Some(1), Some(4)));
+        b.run(600);
+        assert!(b.plays);
     }
 
     #[test]

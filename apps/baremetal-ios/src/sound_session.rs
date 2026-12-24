@@ -120,19 +120,10 @@ fn number(note: *mut AnyObject, key: &CStr) -> Option<usize> {
 }
 
 fn interruption(note: *mut AnyObject) {
-    /// `AVAudioSessionInterruptionTypeBegan`; 0 is its end.
-    const BEGAN: usize = 1;
-    /// `AVAudioSessionInterruptionReasonAppWasSuspended`: told when the app is back, of what is over.
-    const SUSPENDED: usize = 1;
     let kind = number(note, c"AVAudioSessionInterruptionTypeKey");
     let reason = number(note, c"AVAudioSessionInterruptionReasonKey");
     logln!("audio: interruption type={kind:?} reason={reason:?}");
-    // A game has nothing to press to go on, so it goes on whether or not iOS adds that it should.
-    sound_calls::told(if kind == Some(BEGAN) && reason != Some(SUSPENDED) {
-        Told::Interrupted
-    } else {
-        Told::Ended
-    });
+    sound_calls::told(Told::of_interruption(kind, reason));
 }
 
 fn route(note: *mut AnyObject) {

@@ -753,6 +753,7 @@ fn keep(queue: &Weak<MixerQueue>, there: bool) {
             next = now + plan.wait;
         }
         if let Some(asked) = plan.open {
+            tracing::info!(asked, "sound: the device is being opened again");
             let (queue, into) = (queue.clone(), done.clone());
             let opener = std::thread::Builder::new().name("sound device opens".into()).spawn(move || {
                 let (result, old) = match queue.upgrade().map(|q| q.open_again(asked)) {
