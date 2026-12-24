@@ -533,7 +533,7 @@ fn folder(value: Option<String>) -> Option<std::path::PathBuf> {
 
 /// Which path records what stands behind a command that is left out: the title's upscaler may be, and the
 /// planes the smoothing takes behind it (`smooth::after`) are kept all the same.
-#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[cfg(any(test, target_vendor = "apple"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Behind {
     Nothing,
@@ -542,7 +542,7 @@ enum Behind {
     Locked,
 }
 
-#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[cfg(any(test, target_vendor = "apple"))]
 fn behind(kind: super::skips::Kind, fast: bool) -> Behind {
     match (kind, fast) {
         (super::skips::Kind::Draw, _) => Behind::Nothing,
