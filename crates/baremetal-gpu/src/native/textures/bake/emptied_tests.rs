@@ -1,7 +1,7 @@
 //! An emptied texture in a draw's table (`emptied.rs`): shown again before a draw whose shader reads that entry,
 //! and before no other.
 
-use super::super::cloth::tests::{Draw, MASK, MATERIAL, TABLE};
+use super::super::cloth::tests::{Draw, MASK, MATERIAL, TABLE, place};
 use super::super::words::tests::{MASK_AT, TABLE_AT, cover, draw, real};
 use super::super::{FastMode, Work};
 use super::*;
@@ -100,4 +100,38 @@ fn the_bits_of_64_entries_from_any_on() {
     e.clear(130);
     e.clear(5000);
     assert_eq!(e.from(128), 0);
+}
+
+/// A texture that came back stays: the pair is exempt from then on, so that it is not emptied and made again by
+/// turns while it is drawn. That is so as well when its clearing is no longer in the history, which holds the
+/// last 4,096 of the 57,000 and more of a phone's run. One whose very address another placement takes is not emptied.
+#[test]
+fn a_texture_that_came_back_is_not_emptied_and_made_again_by_turns() {
+    for (same, forgotten) in [(false, false), (false, true), (true, false), (true, true)] {
+        HERE.set(Some(true));
+        let (mut d, [table, _]) = tabled(false);
+        if same {
+            d.s.t.kept = crate::native::textures::kept::Kept::new(0);
+            place(&mut d.s, 1, TABLE_AT, 8);
+            let rows = d.s.address(0x6000) as u64;
+            crate::descriptor::record(d.s.records[1].as_ptr() as u64, View::Constant(rows, 48));
+            d.s.rest();
+            // Another description of the same address takes its place, and the entry goes on showing it.
+            assert!(!d.s.t.host.is_covered(table) && d.s.shown(TABLE) != 0);
+        } else {
+            cover(&mut d, TABLE, table, TABLE_AT);
+        }
+        if forgotten {
+            d.s.t.covered_history = Default::default();
+        }
+        let mut shown = Vec::new();
+        for _ in 0..6 * crate::native::textures::HEAP_READ_KEEP {
+            draw(&mut d, FastMode::On);
+            assert_eq!(d.s.texel(TABLE), 0x11, "never black at its draw: same address {same}, forgotten {forgotten}");
+            shown.push(d.s.shown(TABLE));
+        }
+        let made = 1 + shown.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(made, 1, "same address {same}, forgotten {forgotten}");
+        HERE.set(None);
+    }
 }

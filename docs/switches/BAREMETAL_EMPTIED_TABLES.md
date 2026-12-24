@@ -25,6 +25,10 @@ composes skin from an emptied texture writes black into the copy that is drawn f
 None on a phone yet. Of the 566 pixel programs a phone's log named, 561 read entries past the 64th of a table (9,176 of
 17,855 reads); people's go to the 181st. For work without an emptied entry it is a test of a bit mask for each 64 entries.
 
+What it costs in memory is not known. Each texture that comes back is one more host copy, and the budget does not stop that:
+in town a phone had 2,235 MiB of copies with 1,024 allowed, and 6,256 MiB wired at the most, before this switch was there. A
+texture that came back is made once and stays (measured on the PC over 384 submissions).
+
 ## Added by
 
 The branch `energy/black-any`.
