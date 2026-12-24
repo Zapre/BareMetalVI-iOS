@@ -29,6 +29,23 @@
 //! The kept copies have [`MOST`] bytes together. An entry the title never writes again shows its copy
 //! for good, so past that the one kept longest goes as without the switch, and the new one is kept.
 //!
+//! `BAREMETAL_COVERED_HOLD_MIB=<n>`: covered textures do not go black. The rule above emptied 31,000
+//! textures in three minutes of a walk on the phone, up to 5,900 in ten seconds: one nobody named for
+//! 64 submissions, some four pictures, was emptied though its model came into view again a moment
+//! later, and one read only through an index the host does not see was emptied at once. With this
+//! switch covered copies of every size are kept, `n` MiB of them. Past that the one unused longest is
+//! made again small, [`shrink::HELD_SIDE`] texels a side, out of the copy itself
+//! ([`Title::cut_from_copy`]): its entries go on showing a picture, a blurry one, in about a hundredth
+//! of the bytes. Work that names it has it whole again before it runs, as one the budget had shrunk,
+//! and it is then taken for one in use, as a cleared one that was named again is without the switch.
+//!
+//! Every copy counts as a page at least. An entry is cleared in two cases only: the small ones and
+//! those without smaller levels pass three quarters of the `n` MiB (6,144 small ones at 128), and it
+//! is the one of them unused longest; or more than [`CUTS`] would have to be made small in one sync
+//! and the bound is passed by a quarter. While wired memory is past its ceiling a quarter of the `n`
+//! MiB is kept. Those work has named in the last 64 submissions are left alone, so with many of them
+//! the bytes pass the bound for that long: they are what the picture is drawn with.
+//!
 //! [`Title::covered`]: super::super::title::Title
 
 use super::super::host::DescriptorBackend;
@@ -39,6 +56,14 @@ const LOOKS: usize = 32;
 /// Host bytes of the kept copies at most. About 9,000 were seen covered and in use at once, all sizes
 /// counted: 141 MiB if all were 16 KiB.
 const MOST: u64 = 160 << 20;
+/// Held copies made small at one sync at most: each reads a few levels back and makes a texture, under
+/// the title's lock. A walk brings one or two a sync, the loading of a world about 15.
+const CUTS: usize = 32;
+/// Held copies in use that one sync passes over on the way to one that is not.
+const PASSES: usize = 64;
+/// Every held copy counts as at least this much, a page of the phone's memory: how small textures
+/// share pages is Metal's matter. One of at most this many bytes is not made small.
+const SMALL_HELD: u64 = 16 << 10;
 
 /// A small covered copy that is kept.
 struct KeptCopy {
@@ -46,8 +71,14 @@ struct KeptCopy {
     by: usize,
     /// Host bytes.
     bytes: u64,
-    /// The number of its entry in [`Kept::order`].
+    /// The number of its entry in [`Kept::order`] or [`Kept::last`].
     number: u64,
+    /// Made small to be held.
+    cut: bool,
+    /// In [`Kept::last`].
+    last: bool,
+    /// When work had last used it as it was kept, or passed over ([`Title::used_at`]).
+    used: (u64, u64),
 }
 
 /// The title bytes of a texture, at most, that is kept: `kib` KiB, and none without the `marks`
@@ -57,14 +88,27 @@ fn most_kept(kib: Option<&str>, marks: bool) -> usize {
     if marks { kib.saturating_mul(1 << 10) } else { 0 }
 }
 
-/// The small covered copies that heap entries still show.
+/// Host bytes of covered copies of every size that are held (`BAREMETAL_COVERED_HOLD_MIB`), and none
+/// without the `marks`, for the same reason.
+fn most_held(mib: Option<&str>, marks: bool) -> u64 {
+    let mib = mib.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+    if marks { mib.saturating_mul(1 << 20) } else { 0 }
+}
+
+/// The small covered copies that heap entries still show; with a bound to hold, all of them.
 #[derive(Default)]
 pub(in crate::native) struct Kept {
     /// The title bytes of a texture, at most, that is kept (0: none is).
     size: usize,
+    /// Host bytes of the covered copies of every size that are held (0: only small ones are kept).
+    pub(super) hold: u64,
     copies: FastMap<usize, KeptCopy>,
     /// The copies as they were kept, the one kept longest first. Those let go of since are among them.
     order: std::collections::VecDeque<(usize, u64)>,
+    /// The same of the held ones that cannot be made smaller: they go after all of `order`.
+    last: std::collections::VecDeque<(usize, u64)>,
+    /// What those of [`Kept::last`] have of `bytes`.
+    last_bytes: u64,
     /// How often one was kept.
     number: u64,
     bytes: u64,
@@ -72,6 +116,10 @@ pub(in crate::native) struct Kept {
     round: Vec<usize>,
     /// Given up since [`Kept::take_let_go`] was last asked.
     let_go: u64,
+    /// Held copies that are small now; made small, and named by work while small, since the log took them.
+    cuts: usize,
+    made_small: u64,
+    small_used: u64,
 }
 
 impl Kept {
@@ -84,7 +132,8 @@ impl Kept {
                 tracing::warn!("BAREMETAL_COVERED_KEEP_KIB is not used: it needs BAREMETAL_TEXTURE_MARKS=1, or a covered texture would show the bytes of the one over it");
             });
         }
-        Self::new(size)
+        let mib = baremetal_core::switches::COVERED_HOLD_MIB.var().ok();
+        Self { hold: most_held(mib.as_deref(), baremetal_core::switches::TEXTURE_MARKS.on()), ..Self::new(size) }
     }
 
     pub(super) fn new(size: usize) -> Self {
@@ -121,13 +170,71 @@ impl Kept {
     fn keep(&mut self, key: usize, by: usize, bytes: u64) {
         self.forget(key);
         self.number += 1;
-        self.copies.insert(key, KeptCopy { by, bytes, number: self.number });
+        let bytes = self.counted(bytes);
+        self.copies.insert(key, KeptCopy { by, bytes, number: self.number, cut: false, last: false, used: (0, 0) });
         self.bytes += bytes;
         self.order.push_back((key, self.number));
-        if self.order.len() > 2 * self.copies.len() + LOOKS {
-            let copies = &self.copies;
-            self.order.retain(|(key, number)| copies.get(key).is_some_and(|c| c.number == *number));
+        Self::shorten(&mut self.order, &self.copies);
+    }
+
+    /// What a copy of `bytes` counts as.
+    fn counted(&self, bytes: u64) -> u64 {
+        if self.hold > 0 { bytes.max(SMALL_HELD) } else { bytes }
+    }
+
+    /// Drops the entries of a list that stand for nothing any more, once they are most of it.
+    fn shorten(list: &mut std::collections::VecDeque<(usize, u64)>, copies: &FastMap<usize, KeptCopy>) {
+        if list.len() > 2 * copies.len() + LOOKS {
+            list.retain(|(key, number)| copies.get(key).is_some_and(|c| c.number == *number));
         }
+    }
+
+    /// Held copy `key` is the one used last of those that can be made smaller, or of those that cannot
+    /// (`last`), its use being `used` now.
+    fn to_the_back(&mut self, key: usize, last: bool, used: (u64, u64)) {
+        let Some(copy) = self.copies.get_mut(&key) else { return };
+        self.number += 1;
+        self.last_bytes = self.last_bytes - if copy.last { copy.bytes } else { 0 } + if last { copy.bytes } else { 0 };
+        (copy.number, copy.used, copy.last) = (self.number, used, last);
+        let list = if last { &mut self.last } else { &mut self.order };
+        list.push_back((key, self.number));
+        Self::shorten(list, &self.copies);
+    }
+
+    /// Texture `key` has another host texture of `bytes` now.
+    pub(super) fn resize(&mut self, key: usize, bytes: u64) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let bytes = self.counted(bytes);
+        let Some(copy) = self.copies.get_mut(&key) else { return };
+        let grown = bytes > copy.bytes;
+        self.bytes = self.bytes - copy.bytes + bytes;
+        if copy.last {
+            self.last_bytes = self.last_bytes - copy.bytes + bytes;
+        }
+        copy.bytes = bytes;
+        if grown && self.hold > 0 {
+            self.cuts -= usize::from(std::mem::take(&mut copy.cut));
+            let used = copy.used;
+            self.to_the_back(key, false, used);
+        }
+    }
+
+    /// Held copies that are small now, each of which counts as shrunk ([`Title::cut_from_copy`]).
+    pub(super) fn cuts(&self) -> usize {
+        self.cuts
+    }
+
+    /// Held copies made small since the last call, for the log.
+    pub(super) fn take_made_small(&mut self) -> u64 {
+        std::mem::take(&mut self.made_small)
+    }
+
+    /// Those that work named while they were small since the last call, for the log: without the switch
+    /// their entries were empty until then.
+    pub(super) fn take_small_used(&mut self) -> u64 {
+        std::mem::take(&mut self.small_used)
     }
 
     /// `key` is gone or not covered any more. The placement that was over it.
@@ -137,16 +244,22 @@ impl Kept {
         }
         let copy = self.copies.remove(&key)?;
         self.bytes -= copy.bytes;
+        self.cuts -= usize::from(copy.cut);
+        self.last_bytes -= if copy.last { copy.bytes } else { 0 };
         Some(copy.by)
     }
 
     /// The copy kept longest.
     fn oldest(&mut self) -> Option<usize> {
-        while let Some(&(key, number)) = self.order.front() {
-            if self.copies.get(&key).is_some_and(|c| c.number == number) {
+        Self::front(&mut self.order, &self.copies)
+    }
+
+    fn front(list: &mut std::collections::VecDeque<(usize, u64)>, copies: &FastMap<usize, KeptCopy>) -> Option<usize> {
+        while let Some(&(key, number)) = list.front() {
+            if copies.get(&key).is_some_and(|c| c.number == number) {
                 return Some(key);
             }
-            self.order.pop_front();
+            list.pop_front();
         }
         None
     }
@@ -180,10 +293,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Keeps covered copy `key`, which placement `by` covers, if it is small and an entry shows
     /// it. Whether the sweep is done with it.
     pub(super) fn keep_covered(&mut self, key: usize, by: usize) -> bool {
-        if self.kept.size == 0 || !self.covered_clear {
+        let hold = self.kept.hold > 0;
+        if !hold && self.kept.size == 0 || !self.covered_clear {
             return false;
         }
-        let Some(t) = self.textures.get(&key).filter(|t| t.info.size <= self.kept.size) else { return false };
+        let Some(t) = self.textures.get(&key).filter(|t| hold || t.info.size <= self.kept.size) else { return false };
         let bytes = t.host_bytes;
         // One that work in flight holds is looked at again; one whose copy another texture shares
         // stays covered, as without the switch.
@@ -191,10 +305,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return false;
         }
         if self.covered_history.may_cover(by, key) {
-            if !self.make_room(bytes) {
-                return false;
+            if hold {
+                // [`Self::trim_held`] makes the room, at the end of the sweep.
+                self.hold(key, by, bytes);
+            } else {
+                if !self.make_room(bytes) {
+                    return false;
+                }
+                self.kept.keep(key, by, bytes);
             }
-            self.kept.keep(key, by, bytes);
         }
         self.covered.remove(&key);
         true
@@ -221,6 +340,115 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for key in self.kept.looks() {
             self.give_up(key, false);
         }
+        self.trim_held();
+    }
+
+    /// When work last used the copy of texture `key`, as far as the host saw.
+    fn used_at(&self, key: usize) -> (u64, u64) {
+        self.textures.get(&key).map_or((0, 0), |t| (t.used, t.last_named_epoch))
+    }
+
+    /// The top levels to leave off texture `key` for a small copy of it, if it can be made one.
+    fn small_levels(&self, key: usize) -> Option<usize> {
+        let t = self.textures.get(&key)?;
+        let levels = shrink::held_levels(t.info.layout.mips.len(), t.info.width.max(t.info.height));
+        let smaller = t.host_bytes > SMALL_HELD && levels > t.dropped && t.uploads > 0 && !t.blank;
+        (smaller && t.info.dimension != Dimension::Tex3d && !self.full.contains(&key)).then_some(levels)
+    }
+
+    /// Covered copy `key` is held, of whatever size.
+    fn hold(&mut self, key: usize, by: usize, bytes: u64) {
+        // One that cannot be made small is found out when its turn comes: it may not be filled yet.
+        let (used, last) = (self.used_at(key), bytes <= SMALL_HELD);
+        self.kept.keep(key, by, bytes);
+        self.kept.to_the_back(key, last, used);
+        // Small since it was held under another placement.
+        let cut = last && self.shrunk.contains(&key);
+        self.kept.copies.get_mut(&key).expect("just kept").cut = cut;
+        self.kept.cuts += usize::from(cut);
+    }
+
+    /// Whether held copy `key` is to be left as it is for now.
+    fn is_busy(&self, key: usize) -> bool {
+        self.used_at(key) != self.kept.copies[&key].used
+            || self.is_named(key)
+            || self.heap_read_lately(key)
+            || self.incoming.is_wished(key)
+            || self.textures.get(&key).is_some_and(|t| Rc::strong_count(&t.texture) > 2)
+    }
+
+    /// Brings the held copies under their bound: those unused longest are made small, and only where
+    /// that is not possible entries are cleared (module docs).
+    fn trim_held(&mut self) {
+        if self.kept.hold == 0 {
+            return;
+        }
+        let most = if self.wired().excess() > 0 { self.kept.hold / 4 } else { self.kept.hold };
+        let (mut cuts, mut passed) = (0, 0);
+        while self.kept.bytes > most && passed < PASSES {
+            let Some(key) = self.kept.oldest() else { break };
+            let used = self.used_at(key);
+            if self.textures.get(&key).is_some_and(|t| !self.holds_only_memory(key, t)) {
+                // The GPU has written it since: not a picture of its memory, and in use.
+                self.uncover(key);
+            } else if self.is_busy(key) {
+                passed += 1;
+                self.kept.to_the_back(key, false, used);
+            } else if !self.host.texture_in_use(key) || cuts == CUTS {
+                if cuts == CUTS && self.kept.bytes <= most + most / 4 {
+                    break;
+                }
+                if !self.give_up(key, true) {
+                    passed += 1;
+                    self.kept.to_the_back(key, false, used);
+                }
+            } else {
+                let cut = self.small_levels(key).is_some_and(|levels| self.cut_from_copy(key, levels));
+                let used = self.used_at(key);
+                self.kept.to_the_back(key, true, used);
+                if cut {
+                    cuts += 1;
+                    let copy = self.kept.copies.get_mut(&key).expect("held");
+                    copy.cut = true;
+                    let by = copy.by;
+                    self.kept.cuts += 1;
+                    self.kept.made_small += 1;
+                    self.covered_history.record(by, key);
+                }
+            }
+        }
+        // Clearing those frees little while larger ones are in use: they have a bound of their own.
+        passed = 0;
+        while self.kept.last_bytes > most / 4 * 3 && passed < PASSES {
+            let Some(key) = Kept::front(&mut self.kept.last, &self.kept.copies) else { break };
+            if self.is_busy(key) || !self.give_up(key, true) {
+                passed += 1;
+                let used = self.used_at(key);
+                self.kept.to_the_back(key, true, used);
+            }
+        }
+    }
+
+    /// Work names texture `key`, or the title does: if it was held and made small, it is in use, and
+    /// the placement over it does not cover it again (as one cleared and named again, `bake.rs`).
+    pub(super) fn cut_is_used(&mut self, key: usize) {
+        if self.kept.copies.get(&key).is_some_and(|c| c.cut)
+            && let Some(by) = self.uncover(key)
+        {
+            self.covered_history.exempt(by, key);
+            self.kept.small_used += 1;
+        }
+    }
+
+    /// [`Self::uncover`] for one the title uses: whole again if it was held and made small.
+    pub(super) fn uncover_used(&mut self, key: usize) -> Option<usize> {
+        let cut = self.kept.copies.get(&key).is_some_and(|c| c.cut);
+        let by = self.uncover(key);
+        if cut {
+            self.kept.small_used += 1;
+            self.restore_shrunk(key);
+        }
+        by
     }
 
     /// Gives up kept copy `key` unless work uses it, or an entry shows it and is not to be cleared
@@ -228,7 +456,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     fn give_up(&mut self, key: usize, clear: bool) -> bool {
         let Some(&KeptCopy { by, .. }) = self.kept.copies.get(&key) else { return true };
         let Some(t) = self.textures.get(&key).filter(|_| self.covered_history.may_cover(by, key)) else {
-            self.kept.forget(key);
+            // Gone, or in use beside the placement over it.
+            self.uncover_used(key);
             return true;
         };
         let shown = self.host.texture_in_use(key);
@@ -273,3 +502,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 #[cfg(test)]
 #[path = "kept_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "held_tests.rs"]
+mod held_tests;

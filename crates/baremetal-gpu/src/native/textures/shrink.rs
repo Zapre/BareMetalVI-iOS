@@ -69,6 +69,15 @@ pub(super) fn deep_levels(mips: usize, side: u32) -> usize {
     levels_off(mips, side, DEEP_SIDE)
 }
 
+/// The largest side of a held covered copy that is made small (`kept.rs`): the colours and the coarse
+/// pattern of the picture, in about 1 KiB of a compressed format.
+pub(super) const HELD_SIDE: u32 = 32;
+
+/// [`levels_off`] down to [`HELD_SIDE`]: a held covered copy's.
+pub(super) fn held_levels(mips: usize, side: u32) -> usize {
+    levels_off(mips, side, HELD_SIDE)
+}
+
 /// The budget a check keeps to: `limit` (0: none), less what wired memory is past its ceiling
 /// (`excess`), never below [`WIRED_FLOOR`] for that reason. 0: no budget.
 pub(super) fn effective_limit(limit: u64, live: u64, excess: u64) -> u64 {
@@ -287,6 +296,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if !self.shrunk.contains(&key) {
             return;
         }
+        self.cut_is_used(key);
         if self.fills_first(key) {
             self.wish_whole(key);
             return;
@@ -366,7 +376,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// [`RESTORE_PER_CHECK`] shrunk textures whole again. With no budget and no wired excess, all.
     /// None while wired memory past its ceiling is let be (`Wired::hidden`).
     pub(super) fn restore_with_room(&mut self) {
-        if self.shrunk.is_empty() || !self.budget.serial.is_multiple_of(super::RECHECK) || self.wired().hidden {
+        if self.shrunk.len() <= self.kept.cuts() || !self.budget.serial.is_multiple_of(super::RECHECK) || self.wired().hidden {
             return;
         }
         let limit = self.budget_limit();

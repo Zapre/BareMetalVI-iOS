@@ -2786,7 +2786,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// level 0 never arrived, and the texture went on showing its lower levels as title memory
     /// had them). A new host texture with all the levels takes its place under every key that
     /// showed the old one, their entries are written again, and it is filled from title memory
-    /// at the next submission, before the copy runs. `false` (nothing done, the copy is skipped
+    /// at the next submission, before the copy runs; with `BAREMETAL_TEXTURE_FILL_FIRST=1` here,
+    /// before the entries show it. `false` (nothing done, the copy is skipped
     /// as before) for a texture the GPU has written already: its levels are not in title memory.
     #[cfg(any(test, target_vendor = "apple"))]
     pub(super) fn full_levels(&mut self, key: usize) -> bool {
@@ -2811,12 +2812,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             0 => host_texture_bytes(&desc),
             b => b,
         };
+        // `incoming.rs`: entries show the old one until the new one is filled.
+        let filled = self.incoming.fill_copied && self.fills_first(owner);
         let t = self.textures.get_mut(&owner).expect("found above");
         let old_host_bytes = t.host_bytes;
-        t.texture = tex.clone();
-        t.dropped = 0;
+        let last = std::mem::replace(&mut t.texture, tex.clone());
+        let had = std::mem::replace(&mut t.dropped, 0);
         t.host_bytes = new_host_bytes;
         self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
+        self.kept.resize(owner, new_host_bytes);
         self.trimmed.remove(&owner);
         self.shrunk.remove(&owner);
         self.incoming.forget(owner);
@@ -2834,7 +2838,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.blank_keys.retain(|&k| k != owner);
         remove_from_round(&mut self.glyph_keys, &mut self.glyph_cursor, &[owner]);
         watch(|w| w.released(owner));
-        self.unloaded.insert(owner);
+        if filled {
+            self.host.set_dropped_levels(owner, 0, desc.mips);
+            self.fill_whole(owner, &last, had);
+        } else {
+            self.unloaded.insert(owner);
+        }
         let mut keys = vec![owner];
         keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == owner).map(|(&k, _)| k));
         keys.extend(self.shared.get(&owner).into_iter().flatten().map(|&(_, k, _)| k));
@@ -3076,7 +3085,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.host.placed_again(key);
         // Placed again while another placement covers it and its copy is still resident: the
         // title uses both views. The pair is exempt before either is cleared.
-        if let Some(by) = self.uncover(key)
+        if let Some(by) = self.uncover_used(key)
             && self.covered_clear
         {
             self.covered_history.exempt(by, key);
@@ -3198,7 +3207,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.covered_clear {
             return false;
         }
-        let Some(by) = self.uncover(key) else { return false };
+        let Some(by) = self.uncover_used(key) else { return false };
         self.covered_history.exempt(by, key);
         OVERLAP_TRACE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -3229,7 +3238,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for old in over {
             self.host.forget_policy_range(old);
             if self.covered_clear && !self.covered_history.placed_over(key, old) {
-                self.uncover(old);
+                self.uncover_used(old);
             } else if !self.kept.covered_by(old, key) {
                 self.covered.insert(old, key);
             }
@@ -3241,7 +3250,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// stale; keep their records null until the title places it again. BAREMETAL_COVERED_CLEAR=0
     /// keeps upstream's wait: one still shown waits until the title writes another record over
     /// that entry. One named again later is made again from title memory. A small one waits like
-    /// that in either case with `BAREMETAL_COVERED_KEEP_KIB` (`kept.rs`).
+    /// that in either case with `BAREMETAL_COVERED_KEEP_KIB`, and any with
+    /// `BAREMETAL_COVERED_HOLD_MIB` (`kept.rs`).
     ///
     /// shortcut: a sync checks at most [`COVERED_CHECKS`] of them, round-robin (a world keeps ~9,000
     /// covered copies in use, and checking them all took ~8 ms of each submission under the host's
@@ -3834,6 +3844,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         t.dropped = dropped;
         t.host_bytes = new_host_bytes;
         self.budget.live = self.budget.live.saturating_sub(old_host_bytes) + new_host_bytes;
+        self.kept.resize(key, new_host_bytes);
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_vendor = "apple")]
         { t.write_watch = Default::default(); }
@@ -5045,7 +5056,7 @@ impl CoveredHistory {
     /// The title showed that covered copy `old` is in use beside `new`, the placement over its
     /// memory (it placed `old` again, or copied its record): the pair is exempt, as after a
     /// reverse displacement.
-    fn exempt(&mut self, new: usize, old: usize) {
+    pub(super) fn exempt(&mut self, new: usize, old: usize) {
         let pair = (new.min(old), new.max(old));
         if self.released.remove(&(new, old)) {
             self.order.retain(|&p| p != (new, old));
