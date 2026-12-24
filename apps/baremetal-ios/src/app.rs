@@ -825,7 +825,7 @@ fn boot(layer: *mut AnyObject, anyway: bool) {
     BOOTED.store(true, Ordering::SeqCst);
     crate::log::stage_begin("boot");
     crate::vpad::show_at_boot();
-    audio_session();
+    crate::sound_session::start();
     crate::metal::prepare_layer_for_title(layer);
     // Before the title reads anything: what the packs lack comes from the PC, if it is there.
     crate::miss::register();
@@ -835,31 +835,6 @@ fn boot(layer: *mut AnyObject, anyway: bool) {
     match outcome {
         Ok(code) => crate::log::stage_end("boot", &format!("the title exited with code {code}")),
         Err(e) => crate::log::stage_end("boot", &format!("stopped: {e}")),
-    }
-}
-
-/// Sound that plays with the ring switch off and is not mixed away: the playback category.
-fn audio_session() {
-    // SAFETY: AVFAudio's session object, used as documented; the framework is loaded by path.
-    unsafe {
-        libc::dlopen(
-            c"/System/Library/Frameworks/AVFAudio.framework/AVFAudio".as_ptr(),
-            libc::RTLD_NOW,
-        );
-        let Some(cls) = AnyClass::get(c"AVAudioSession") else {
-            logln!("audio: AVAudioSession is not available");
-            return;
-        };
-        let session: *mut AnyObject = msg_send![cls, sharedInstance];
-        let category = ns("AVAudioSessionCategoryPlayback");
-        let none = std::ptr::null_mut::<*mut AnyObject>();
-        let set: bool = msg_send![session, setCategory: &*category, error: none];
-        let active: bool = msg_send![session, setActive: true, error: none];
-        logln!(
-            "audio: playback category {}, session {}",
-            if set { "set" } else { "REFUSED" },
-            if active { "active" } else { "NOT active" }
-        );
     }
 }
 

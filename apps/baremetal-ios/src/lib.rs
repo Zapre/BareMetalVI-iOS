@@ -59,6 +59,8 @@ mod pad;
 #[cfg(all(target_os = "ios", feature = "pgo-record"))]
 mod pgo;
 #[cfg(target_os = "ios")]
+mod sound_session;
+#[cfg(target_os = "ios")]
 mod status;
 #[cfg(target_os = "ios")]
 mod room_ask;

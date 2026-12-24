@@ -96,6 +96,11 @@ impl Halts {
         }
     }
 
+    /// The first sound rises from silence: the device is a new one in the middle of the title's sound.
+    pub(crate) fn rise(&mut self) {
+        self.rising = self.on;
+    }
+
     /// A callback at `now`; how long there was none, if the device ran dry over it by more than [`LEAST`].
     fn woke(&mut self, now: Instant) -> Option<Duration> {
         let last = self.last.replace(now)?;

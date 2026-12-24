@@ -17,16 +17,21 @@
 //!
 //! After the app was held up the queue is given the time it missed as silence (`BAREMETAL_SOUND_HALTS`,
 //! [`crate::modules::sound_halts`]); `render` is not called for it.
+//!
+//! On the phone a thread looks after each queue (`BAREMETAL_SOUND_CALLS`, [`crate::modules::sound_calls`]): while iOS
+//! has taken the device away `render` is called by the clock and its sound thrown away, and the streams stay on the
+//! [`MixerQueue`] while its [`Device`] is made anew.
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use crate::modules::sound_calls::{self, Desk, Keeper, PASS};
 use crate::modules::sound_halts::{self, Fill, Halts};
 
 /// Fills a buffer of interleaved float frames or handles an output failure.
@@ -217,6 +222,12 @@ struct MixerSlots {
 struct MixerState {
     slots: Mutex<MixerSlots>,
     failed: AtomicBool,
+    /// For the keeper, if there is one: the device's callbacks, how long a silence of ours is with it (milliseconds),
+    /// and that it took no more buffers.
+    kept: bool,
+    calls: AtomicU64,
+    silence_ms: AtomicU64,
+    refused: AtomicBool,
 }
 
 /// Owned 1-to-1 by one `AudioQueueRef`: mutated only by its serial `refill` callback, then freed
@@ -237,19 +248,28 @@ struct QueueCtx {
         unsafe extern "C" fn(AudioQueueRef, *mut AudioQueueBuffer, u32, *const c_void) -> OSStatus,
 }
 
-struct MixerQueue {
+/// A started `AudioQueue`.
+struct Device {
     queue: AudioQueueRef,
     ctx: *mut QueueCtx,
+    api: QueueApi,
+}
+
+/// The streams of one format, and the device they play on: none while it could not be opened (with a keeper only).
+struct MixerQueue {
+    device: Mutex<Option<Device>>,
     state: Arc<MixerState>,
     api: QueueApi,
+    rate: u32,
+    channels: u32,
+    desk: Arc<Desk>,
 }
 
 // SAFETY: `AudioQueueRef` is thread-safe and `ctx` is touched only by the serial callback and
 // by `Drop` after `AudioQueueDispose(..., 1)` has stopped all callbacks.
-unsafe impl Send for MixerQueue {}
-unsafe impl Sync for MixerQueue {}
+unsafe impl Send for Device {}
 
-impl Drop for MixerQueue {
+impl Drop for Device {
     fn drop(&mut self) {
         // SAFETY: our queue and context; after synchronous dispose no callback runs.
         unsafe {
@@ -263,10 +283,15 @@ impl Drop for MixerQueue {
 
 struct Hub {
     api: QueueApi,
+    /// Whether each queue gets a keeper.
+    kept: bool,
     queues: Mutex<BTreeMap<(u32, u32), Arc<MixerQueue>>>,
 }
 
-static DEFAULT_HUB: LazyLock<Hub> = LazyLock::new(|| Hub::new(REAL_API));
+static DEFAULT_HUB: LazyLock<Hub> = LazyLock::new(|| {
+    // On the Mac nothing takes the device away.
+    Hub::new(REAL_API, cfg!(target_os = "ios") && baremetal_core::switches::SOUND_CALLS.on())
+});
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -287,6 +312,8 @@ unsafe fn send_silence(ctx: &QueueCtx, queue: AudioQueueRef, halts: &mut Halts, 
     if status != 0 {
         halts.refused();
     }
+    let ms = if status == 0 { length.as_millis() as u64 } else { 0 };
+    ctx.state.silence_ms.store(ms, Ordering::Relaxed);
 }
 
 /// The first frames of a buffer rise from silence.
@@ -295,6 +322,44 @@ fn rise(samples: &mut [f32], channels: usize) {
     for (i, frame) in samples.chunks_exact_mut(channels.max(1)).take(FRAMES).enumerate() {
         let gain = (i + 1) as f32 / (FRAMES + 1) as f32;
         frame.iter_mut().for_each(|s| *s *= gain);
+    }
+}
+
+/// Adds what the streams of `snap` have to `samples`. Called by the device, and by the clock while there is none: a
+/// stream that the other one is asking just now is left out.
+fn mix(snap: &[Arc<Slot>], scratch: &mut [f32], samples: &mut [f32]) {
+    let tid = std::thread::current().id();
+    let scratch = &mut scratch[..samples.len()];
+    for slot in snap {
+        let mut render = {
+            let mut st = lock_unpoisoned(&slot.state);
+            if st.closed {
+                continue;
+            }
+            let Some(r) = st.render.take() else {
+                continue;
+            };
+            st.in_call = Some(tid);
+            r
+        };
+        scratch.fill(0.0);
+        render(Ok(&mut *scratch));
+        for (dst, &src) in samples.iter_mut().zip(scratch.iter()) {
+            *dst += src;
+        }
+        let drop_after = {
+            let mut st = lock_unpoisoned(&slot.state);
+            st.in_call = None;
+            let discard = if st.closed {
+                Some(render)
+            } else {
+                st.render = Some(render);
+                None
+            };
+            slot.done.notify_all();
+            discard
+        };
+        drop(drop_after);
     }
 }
 
@@ -307,8 +372,12 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
             return;
         }
         let started = ctx.started.load(Ordering::Acquire);
+        if started {
+            ctx.state.calls.fetch_add(1, Ordering::Relaxed);
+        }
         let halts = &mut *ctx.halts.get();
         if std::ptr::eq(buffer, ctx.silence.get()) {
+            ctx.state.silence_ms.store(0, Ordering::Relaxed);
             let back = halts.silence_back(Instant::now());
             tracing::info!(
                 silence_ms = back.length.as_millis() as u64,
@@ -349,38 +418,7 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
         }
 
         let tid = std::thread::current().id();
-        let scratch = &mut *ctx.scratch.get();
-        for slot in snap.iter() {
-            let mut render = {
-                let mut st = lock_unpoisoned(&slot.state);
-                if st.closed {
-                    continue;
-                }
-                let Some(r) = st.render.take() else {
-                    continue;
-                };
-                st.in_call = Some(tid);
-                r
-            };
-            scratch[..sample_count].fill(0.0);
-            render(Ok(&mut scratch[..sample_count]));
-            for (dst, &src) in samples.iter_mut().zip(&scratch[..sample_count]) {
-                *dst += src;
-            }
-            let drop_after = {
-                let mut st = lock_unpoisoned(&slot.state);
-                st.in_call = None;
-                let discard = if st.closed {
-                    Some(render)
-                } else {
-                    st.render = Some(render);
-                    None
-                };
-                slot.done.notify_all();
-                discard
-            };
-            drop(drop_after);
-        }
+        mix(snap, &mut *ctx.scratch.get(), samples);
 
         if fill == Fill::Rising {
             rise(samples, (ctx.frame_bytes / 4) as usize);
@@ -391,7 +429,12 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
         buffer.byte_size = ctx.bytes;
         let status = (ctx.enqueue)(queue, buffer, 0, std::ptr::null());
         // shortcut: runtime output failure is detected on enqueue, monitor queue state if a device can stop without another refill.
-        if status != 0 && started && !ctx.closing.swap(true, Ordering::AcqRel) {
+        if status != 0 && started && ctx.state.kept {
+            // The streams stay, and the keeper opens the device again.
+            if !ctx.closing.swap(true, Ordering::AcqRel) {
+                ctx.state.refused.store(true, Ordering::Release);
+            }
+        } else if status != 0 && started && !ctx.closing.swap(true, Ordering::AcqRel) {
             ctx.state.failed.store(true, Ordering::Release);
             for slot in snap.iter() {
                 let mut render = {
@@ -427,13 +470,14 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
     }
 }
 
-impl MixerQueue {
+impl Device {
     fn open_once(
         api: QueueApi,
         format: &AudioStreamBasicDescription,
         bytes: u32,
         state: Arc<MixerState>,
-    ) -> Result<MixerQueue, (&'static str, OSStatus)> {
+        rising: bool,
+    ) -> Result<Device, (&'static str, OSStatus)> {
         let sample_count = bytes as usize / size_of::<f32>();
         let each = Duration::from_micros(u64::from(bytes / format.bytes_per_frame) * 1_000_000 / format.sample_rate as u64);
         let ctx = Box::into_raw(Box::new(QueueCtx {
@@ -489,6 +533,10 @@ impl MixerQueue {
                 }
             }
         }
+        if rising {
+            // SAFETY: as above.
+            unsafe { (*(*ctx).halts.get()).rise() };
+        }
         for _ in 0..buffers() {
             let mut buffer: *mut AudioQueueBuffer = std::ptr::null_mut();
             // SAFETY: the queue just made.
@@ -514,17 +562,13 @@ impl MixerQueue {
             cleanup(queue);
             return Err(("AudioQueueStart", status));
         }
-        // SAFETY: `ctx` stays alive until `MixerQueue::drop` disposes `queue`.
+        // SAFETY: `ctx` stays alive until `Device::drop` disposes `queue`.
         unsafe { (*ctx).started.store(true, Ordering::Release) };
-        Ok(MixerQueue {
-            queue,
-            ctx,
-            state,
-            api,
-        })
+        Ok(Device { queue, ctx, api })
     }
 
-    fn open(api: QueueApi, rate: u32, channels: u32) -> io::Result<Arc<MixerQueue>> {
+    /// `rising`: in place of one that is gone, so that the sound comes back softly.
+    fn open(api: QueueApi, rate: u32, channels: u32, state: &Arc<MixerState>, rising: bool) -> io::Result<Device> {
         if rate == 0 || channels == 0 {
             return Err(io::Error::other(format!(
                 "invalid CoreAudio stream format: {rate} Hz, {channels} channels"
@@ -542,17 +586,13 @@ impl MixerQueue {
             bits_per_channel: 32,
             reserved: 0,
         };
-        let state = Arc::new(MixerState {
-            slots: Mutex::new(MixerSlots::default()),
-            failed: AtomicBool::new(false),
-        });
         // `AudioQueueStart` can fail transiently with OSStatus 'what' (0x77686174, #140 / #336)
         // when the output HAL is reconfiguring. Dispose the failed queue handle and open a fresh
         // one on each retry instead of calling `AudioQueueStart` again on the broken handle.
         let mut last = ("AudioQueueStart", 0);
         for attempt in 0..RETRIES {
-            match Self::open_once(api, &format, bytes, state.clone()) {
-                Ok(q) => return Ok(Arc::new(q)),
+            match Self::open_once(api, &format, bytes, state.clone(), rising) {
+                Ok(d) => return Ok(d),
                 Err((what, status)) => {
                     last = (what, status);
                     if what != "AudioQueueStart" || attempt + 1 == RETRIES {
@@ -573,6 +613,59 @@ impl MixerQueue {
             "{} failed with OSStatus {}",
             last.0, last.1
         )))
+    }
+}
+
+impl MixerQueue {
+    fn open(api: QueueApi, rate: u32, channels: u32, kept: bool) -> io::Result<Arc<MixerQueue>> {
+        let state = Arc::new(MixerState {
+            slots: Mutex::new(MixerSlots::default()),
+            failed: AtomicBool::new(false),
+            kept,
+            calls: AtomicU64::new(0),
+            silence_ms: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
+        });
+        let device = match Device::open(api, rate, channels, &state, false) {
+            Ok(device) => Some(device),
+            Err(e) if kept && rate != 0 && channels != 0 => {
+                tracing::warn!(error = %e, "no audio device yet: sound is mixed and dropped until there is one (BAREMETAL_SOUND_CALLS)");
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let there = device.is_some();
+        let queue = Arc::new(MixerQueue {
+            device: Mutex::new(device),
+            state,
+            api,
+            rate,
+            channels,
+            desk: if kept { Desk::listed() } else { Desk::new() },
+        });
+        if kept {
+            let mine = Arc::downgrade(&queue);
+            std::thread::Builder::new()
+                .name("sound device".into())
+                .spawn(move || keep(&mine, there))?;
+        }
+        Ok(queue)
+    }
+
+    /// Puts a new device in the place of the one that is gone, which is returned.
+    fn open_again(&self, asked: bool) -> io::Result<Option<Device>> {
+        if !sound_calls::session(asked) {
+            return Err(io::Error::other("the audio session is not active"));
+        }
+        let device = Device::open(self.api, self.rate, self.channels, &self.state, true)?;
+        self.state.silence_ms.store(0, Ordering::Relaxed);
+        let old = lock_unpoisoned(&self.device).replace(device);
+        if let Some(old) = &old {
+            // SAFETY: freed by the drop below. Should iOS start it once more, it asks for nothing.
+            unsafe { (*old.ctx).closing.store(true, Ordering::Release) };
+        }
+        self.state.refused.store(false, Ordering::Release);
+        Ok(old)
     }
 
     fn attach(self: &Arc<Self>, render: Render) -> CoreAudio {
@@ -597,10 +690,92 @@ impl MixerQueue {
     }
 }
 
+/// The keeper's thread, for as long as the queue is there: looks at the device four times a second, asks for the
+/// title's sound while there is none, and has it opened again. That runs on a thread of its own, as iOS may take its
+/// time over it and the title's clock must not wait.
+fn keep(queue: &Weak<MixerQueue>, there: bool) {
+    let Some((desk, state, rate, channels)) =
+        queue.upgrade().map(|q| (q.desk.clone(), q.state.clone(), q.rate, q.channels))
+    else {
+        return;
+    };
+    let mut keeper = Keeper::new(Instant::now(), there, sound_calls::aside());
+    let samples = (quantum_frames(rate) * channels) as usize;
+    let (mut out, mut scratch) = (vec![0.0f32; samples], vec![0.0f32; samples]);
+    let mut snap: Vec<Arc<Slot>> = Vec::with_capacity(8);
+    let done: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
+    let (mut next, mut was, mut thrown) = (Instant::now(), None, Duration::ZERO);
+    loop {
+        for what in desk.wait(next) {
+            tracing::info!(?what, "sound: iOS told the app");
+            keeper.told(Instant::now(), what);
+        }
+        if queue.strong_count() == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(result) = lock_unpoisoned(&done).take() {
+            keeper.opened(now, result.is_ok());
+            match result {
+                Ok(()) => tracing::info!("sound: the device was opened again"),
+                Err(e) => tracing::info!(error = %e, "sound: the device does not open yet"),
+            }
+        }
+        if state.refused.swap(false, Ordering::AcqRel) {
+            keeper.refused();
+        }
+        let silence = Duration::from_millis(state.silence_ms.load(Ordering::Relaxed));
+        let plan = keeper.look(now, state.calls.load(Ordering::Relaxed), silence);
+        match (was, keeper.gone()) {
+            (None, Some(_)) => {
+                thrown = Duration::ZERO;
+                tracing::warn!("sound: the device does not call any more; the title's sound goes on and is thrown away (BAREMETAL_SOUND_CALLS)");
+            }
+            (Some(since), None) => tracing::info!(
+                gone_ms = now.saturating_duration_since(since).as_millis() as u64,
+                thrown_ms = thrown.as_millis() as u64,
+                "sound: the device is back"
+            ),
+            _ => {}
+        }
+        was = keeper.gone();
+        if plan.stand_in {
+            // A pass at a time, by the clock; none is made up for time in which the app was frozen.
+            if now >= next {
+                snap.extend(lock_unpoisoned(&state.slots).active.iter().cloned());
+                out.fill(0.0);
+                mix(&snap, &mut scratch, &mut out);
+                snap.clear();
+                thrown += PASS;
+                next = if now.saturating_duration_since(next) > PASS * 20 { now + PASS } else { next + PASS };
+            }
+        } else {
+            next = now + plan.wait;
+        }
+        if let Some(asked) = plan.open {
+            let (queue, into) = (queue.clone(), done.clone());
+            let opener = std::thread::Builder::new().name("sound device opens".into()).spawn(move || {
+                let (result, old) = match queue.upgrade().map(|q| q.open_again(asked)) {
+                    Some(Ok(old)) => (Ok(()), old),
+                    Some(Err(e)) => (Err(e), None),
+                    None => (Ok(()), None),
+                };
+                *lock_unpoisoned(&into) = Some(result);
+                // Last: a queue of media services that ended may be slow to go.
+                drop(old);
+            });
+            if let Err(e) = opener {
+                *lock_unpoisoned(&done) = Some(Err(e));
+            }
+        }
+    }
+}
+
 impl Hub {
-    const fn new(api: QueueApi) -> Self {
+    const fn new(api: QueueApi, kept: bool) -> Self {
         Self {
             api,
+            kept,
             queues: Mutex::new(BTreeMap::new()),
         }
     }
@@ -614,7 +789,7 @@ impl Hub {
         {
             return Ok(existing.attach(render));
         }
-        let created = match MixerQueue::open(self.api, rate, channels) {
+        let created = match MixerQueue::open(self.api, rate, channels, self.kept) {
             Ok(q) => q,
             Err(e) => return Err((e, render)),
         };
@@ -914,7 +1089,7 @@ mod tests {
     fn the_time_of_a_halt_goes_out_as_silence() {
         let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
         lock_unpoisoned(&MOCK).reset();
-        let hub = Hub::new(MOCK_API);
+        let hub = Hub::new(MOCK_API, false);
         let asked = Arc::new(AtomicUsize::new(0));
         let asks = asked.clone();
         let _stream = hub
@@ -974,6 +1149,114 @@ mod tests {
         assert_eq!(asked.load(Ordering::Relaxed), 4);
     }
 
+    /// A stream of 0.5 on a hub with keepers, how often it was asked for sound, and how often it was told of a failure.
+    fn kept_stream(hub: &Hub) -> (CoreAudio, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (asked, failed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (asks, fails) = (asked.clone(), failed.clone());
+        let stream = hub
+            .open(48_000, 2, Box::new(move |out| match out {
+                Ok(out) => {
+                    asks.fetch_add(1, Ordering::Relaxed);
+                    out.fill(0.5);
+                }
+                Err(_) => drop(fails.fetch_add(1, Ordering::Relaxed)),
+            }))
+            .ok()
+            .unwrap();
+        (stream, asked, failed)
+    }
+
+    fn until(what: &str, mut there: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !there() {
+            assert!(start.elapsed() < Duration::from_secs(8), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The device's callbacks for `ms`, and how many there were.
+    fn play(ms: u64) -> usize {
+        let (start, mut n) = (Instant::now(), 0);
+        while start.elapsed() < Duration::from_millis(ms) {
+            pump_once();
+            n += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        n
+    }
+
+    /// iOS takes the device for a call: the title is asked for its sound by the clock, nothing is opened before the call
+    /// is over, and then its sound goes on on a new device.
+    #[test]
+    fn a_call_takes_the_device_and_the_title_goes_on() {
+        use crate::modules::sound_calls::{Told, told};
+        let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
+        lock_unpoisoned(&MOCK).reset();
+        let hub = Hub::new(MOCK_API, true);
+        let (stream, asked, failed) = kept_stream(&hub);
+        let played = play(700);
+        assert_eq!(asked.load(Ordering::Relaxed), played, "the title was asked twice with the device there");
+
+        told(Told::Interrupted);
+        std::thread::sleep(Duration::from_millis(1_500));
+        let alone = asked.load(Ordering::Relaxed) - played;
+        assert!((40..=140).contains(&alone), "asked {alone} times in 1.5 s without a device");
+        assert_eq!(lock_unpoisoned(&MOCK).new_calls, 1, "the device was taken back from a call");
+
+        told(Told::Ended);
+        until("no new device after the call", || !lock_unpoisoned(&MOCK).dispose_calls.is_empty());
+        {
+            let m = lock_unpoisoned(&MOCK);
+            assert_eq!((m.new_calls, m.active_queue, &m.dispose_calls[..]), (2, 0x1002, &[0x1001][..]));
+        }
+        // The sound rises, and the clock asks no more.
+        let first = pump_once();
+        if baremetal_core::switches::SOUND_HALTS.on() {
+            assert!(first[0] > 0.0 && first[0] < 0.01 && first[2 * 64] == 0.5);
+        }
+        play(300);
+        let before = asked.load(Ordering::Relaxed);
+        let played = play(700);
+        assert_eq!(asked.load(Ordering::Relaxed) - before, played);
+        assert_eq!(failed.load(Ordering::Relaxed), 0);
+
+        drop(stream);
+        drop(hub);
+        until("the last device was kept", || lock_unpoisoned(&MOCK).dispose_calls == [0x1001, 0x1002]);
+    }
+
+    /// A device that takes no more buffers, and one that does not open at the start: the stream stays, hears of no
+    /// failure, and gets a device as soon as there is one.
+    #[test]
+    fn a_stream_outlives_its_device() {
+        let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
+        lock_unpoisoned(&MOCK).reset();
+        let hub = Hub::new(MOCK_API, true);
+        let (stream, asked, failed) = kept_stream(&hub);
+        pump_once();
+        lock_unpoisoned(&MOCK).enqueue_fail_status = -66_632;
+        pump_once();
+        lock_unpoisoned(&MOCK).enqueue_fail_status = 0;
+        until("no device after a refused buffer", || lock_unpoisoned(&MOCK).dispose_calls == [0x1001]);
+        play(100);
+        assert!(pump_once().iter().all(|&s| s == 0.5));
+        assert_eq!(failed.load(Ordering::Relaxed), 0);
+        let another = kept_stream(&hub);
+        assert!(pump_once().iter().all(|&s| s == 1.0), "a new stream is not beside the old one");
+        drop((stream, another, hub));
+        until("the last device was kept", || lock_unpoisoned(&MOCK).dispose_calls.len() == 2);
+
+        lock_unpoisoned(&MOCK).reset();
+        lock_unpoisoned(&MOCK).fail_starts_left = RETRIES;
+        let hub = Hub::new(MOCK_API, true);
+        let (_stream, late, _) = kept_stream(&hub);
+        until("nobody asked the title for its sound", || late.load(Ordering::Relaxed) > 0);
+        until("no device was tried again", || lock_unpoisoned(&MOCK).start_calls == RETRIES + 1);
+        play(100);
+        assert!(pump_once().iter().all(|&s| s == 0.5));
+        assert!(asked.load(Ordering::Relaxed) > 0);
+    }
+
     fn pump_once() -> Vec<f32> {
         let (cb, user, q, buf, len) = {
             let m = lock_unpoisoned(&MOCK);
@@ -990,7 +1273,7 @@ mod tests {
     fn windowed_mute_silences_and_restores_output_without_interrupting_rendering() {
         let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
         lock_unpoisoned(&MOCK).reset();
-        let hub = Hub::new(MOCK_API);
+        let hub = Hub::new(MOCK_API, false);
         let pulls = Arc::new(AtomicUsize::new(0));
         let rendered = pulls.clone();
         let _stream = hub
@@ -1040,7 +1323,7 @@ mod tests {
     fn streams_share_one_queue_mix_and_survive_repeated_reactivations() {
         let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
         lock_unpoisoned(&MOCK).reset();
-        let hub = Hub::new(MOCK_API);
+        let hub = Hub::new(MOCK_API, false);
 
         let a = hub
             .open(48_000, 2, Box::new(|out| out.unwrap().fill(0.25)))
@@ -1097,7 +1380,7 @@ mod tests {
             // Fail attempt 0 with 'what' (2003329396); attempt 1 must dispose 0x1001 and start 0x1002.
             m.fail_starts_left = 1;
         }
-        let hub = Hub::new(MOCK_API);
+        let hub = Hub::new(MOCK_API, false);
         let errors = Arc::new(AtomicUsize::new(0));
         let err_count = errors.clone();
         let s1 = hub
@@ -1144,7 +1427,7 @@ mod tests {
     fn reentrant_drop_inside_render_callback_does_not_deadlock() {
         let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
         lock_unpoisoned(&MOCK).reset();
-        let hub = Hub::new(MOCK_API);
+        let hub = Hub::new(MOCK_API, false);
         let self_handle: Arc<Mutex<Option<CoreAudio>>> = Arc::new(Mutex::new(None));
         let inside = self_handle.clone();
         let calls = Arc::new(AtomicUsize::new(0));
