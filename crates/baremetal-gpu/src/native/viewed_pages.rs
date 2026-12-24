@@ -82,6 +82,14 @@ fn under(maps: &[Mapping], at: u64, len: u64) -> Vec<(usize, u64, u64)> {
         .collect()
 }
 
+/// A title address of byte `at` of pool `pool`, from the mapping list: the first `marked` says a
+/// sweep found marked, else the lowest; `None`: nothing maps it.
+fn address_of(maps: &[Mapping], pool: usize, at: u64, marked: &dyn Fn(u64) -> bool) -> Option<u64> {
+    let mut all = maps.iter().filter(|m| m.pool == pool && m.offset <= at && at - m.offset < m.len).map(|m| m.at + (at - m.offset));
+    let lowest = all.next()?;
+    Some(if marked(lowest) { lowest } else { all.find(|&a| marked(a)).unwrap_or(lowest) })
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     /// A view over a span of the title's memory (`spanned`) was written.
     pub(super) fn span_view_written(&self, at: u64, len: u64) {
@@ -188,15 +196,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Before the runs are followed over `maps`: the pages under views count as used, where that
     /// is due.
     pub(super) fn refresh_viewed_pages(&self, maps: &[Mapping], frame: u64) {
+        self.name_pages_without_runs(maps);
         let Some(v) = &self.viewed else { return };
         let mut idle = self.runs_idle.borrow_mut();
         let mut pages = v.pages.borrow_mut();
         if let Some(only) = v.only()
             && pages.due(&idle, frame)
-            && room_for_views(baremetal_metal::wired_room::read().map(|r| r.wired))
         {
-            pages.refresh(&mut idle, frame, only, &|at, len| under(maps, at, len));
+            if room_for_views(baremetal_metal::wired_room::read().map(|r| r.wired)) {
+                pages.refresh(&mut idle, frame, only, &|at, len| under(maps, at, len));
+            } else {
+                // For the policy's line: the pages under views go as any other now.
+                idle.views_had_no_room();
+            }
         }
+    }
+
+    /// For the idle policy's line (`runs_idle::Holes`): the title address at which a lookup
+    /// reached each of the first pages a sweep found marked while idle with no run, and whether a
+    /// buffer view the heaps hold lay over it. A pool page may be mapped at several addresses: the
+    /// one a sweep found marked in that frame or since (it may have read zeros again) is taken, else the lowest.
+    fn name_pages_without_runs(&self, maps: &[Mapping]) {
+        let mut idle = self.runs_idle.borrow_mut();
+        if !idle.unnamed() {
+            return;
+        }
+        let marks = self.use_marks.try_borrow().ok();
+        let views = self.viewed.as_ref().and_then(|v| v.pages.try_borrow().ok());
+        idle.name(&|pool, at, frame| {
+            let marked = |address: u64| marks.as_ref().is_some_and(|m| m.seen.marked_in(address).is_some_and(|last| last >= frame));
+            let address = address_of(maps, pool, at, &marked)?;
+            Some((address, views.as_ref().map(|v| v.has(address))))
+        });
     }
 
     /// Once a frame, the next share of the views the heaps hold.
@@ -402,6 +433,69 @@ mod tests {
         }
         let [p, _] = submit(&h, &heap, None);
         assert!(!shows(&h, &heap, &p, 5));
+    }
+
+    /// A pool page mapped at several title addresses is named by the one a sweep found marked,
+    /// else by the lowest; a page nothing maps has no address.
+    #[test]
+    fn a_pool_page_is_named_by_the_address_the_lookup_came_at() {
+        let map = |at: u64, len: u64, pool: usize, offset: u64| Mapping { at, len, pool, base: 0x3000_0000, pool_len: 1 << 26, offset };
+        let maps = [map(0x8_0000_0000, 2 * PAGE, 1, 4 * PAGE), map(AT, 64 * PAGE, 1, 0), map(AT + (1 << 28), PAGE, 2, 5 * PAGE)];
+        let none = |_: u64| false;
+        assert_eq!(address_of(&maps, 1, 5 * PAGE + 9, &none), Some(0x8_0001_0009), "the lowest");
+        assert_eq!(address_of(&maps, 1, 5 * PAGE + 9, &|a| a == AT + 5 * PAGE + 9), Some(AT + 5 * PAGE + 9));
+        assert_eq!(address_of(&maps, 1, 5 * PAGE, &|_| true), Some(0x8_0001_0000));
+        assert_eq!(address_of(&maps, 1, 6 * PAGE, &none), Some(AT + 6 * PAGE), "past the lower mapping's end");
+        assert_eq!(address_of(&maps, 2, 5 * PAGE, &none), Some(AT + (1 << 28)));
+        assert_eq!(address_of(&maps, 2, 6 * PAGE, &none), None);
+        assert_eq!(address_of(&maps, 3, 0, &none), None);
+    }
+
+    /// For the policy's line: pages a sweep finds marked while idle with no run are named at the
+    /// next follow, each with the address the lookup came at and whether a view the heaps hold lay
+    /// over it.
+    #[test]
+    fn pages_marked_with_no_run_are_named_at_the_next_follow() {
+        let (h, heap) = host(RunsViewed::All);
+        // Pool page 5 is mapped a second time, lower.
+        const LOW: u64 = 0x8_0000_0000;
+        let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 1 << 26, memory_entry: None };
+        h.memory.mapped(LOW as usize, PAGE as usize, &pool, 5 * PAGE as usize);
+        submit(&h, &heap, Some((7, 25)));
+        frames_pass(&h, 40);
+        let frame = crate::frame::current();
+        {
+            let mut idle = h.runs_idle.borrow_mut();
+            for page in [5, 25, 40] {
+                assert!(idle.marked(1, page * PAGE, false, frame), "page {page}: idle, no run");
+            }
+            idle.swept(frame);
+            assert!(idle.unnamed());
+            assert_eq!(idle.named(), [(1, 5, None), (1, 25, None), (1, 40, None)]);
+        }
+        // The sweep saw the lookup of page 5 at the higher address, and so did the next one, before the follow.
+        h.use_marks.borrow_mut().seen.note(AT + 5 * PAGE + 8, None, false, frame);
+        h.use_marks.borrow_mut().seen.note(AT + 5 * PAGE + 8, None, false, frame + 1);
+        submit(&h, &heap, None);
+        let idle = h.runs_idle.borrow();
+        assert!(!idle.unnamed());
+        assert_eq!(
+            idle.named(),
+            [(1, 5, Some((AT + 5 * PAGE, Some(false)))), (1, 25, Some((AT + 25 * PAGE, Some(true)))), (1, 40, Some((AT + 40 * PAGE, Some(false))))]
+        );
+    }
+
+    /// With the views not followed (`off`) the pages are named all the same, and the line says so.
+    #[test]
+    fn pages_are_named_without_views_too() {
+        let (h, heap) = host(RunsViewed::Off);
+        submit(&h, &heap, None);
+        frames_pass(&h, 40);
+        let frame = crate::frame::current();
+        assert!(h.runs_idle.borrow_mut().marked(1, 5 * PAGE, false, frame));
+        h.runs_idle.borrow_mut().swept(frame);
+        submit(&h, &heap, None);
+        assert_eq!(h.runs_idle.borrow().named(), [(1, 5, Some((AT + 5 * PAGE, None)))]);
     }
 
     #[test]

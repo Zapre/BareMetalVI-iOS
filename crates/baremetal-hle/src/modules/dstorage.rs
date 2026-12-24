@@ -26,6 +26,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use baremetal_core::trace_counters::{Totals, totals_clock};
 use baremetal_formats::bcpack::{self, Tables};
 
+use super::load_waits::{By, Stamps, Waits};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
@@ -571,6 +572,8 @@ struct Lanes {
     /// Requests into physical pages.
     pages: u64,
     since: Option<std::time::Instant>,
+    /// Where the reads' time goes, for the same line (`BAREMETAL_TRACE_PLACE`, `load_waits`).
+    waits: Waits,
 }
 
 /// A queue's requests in the scheduler.
@@ -640,6 +643,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     bcpack: Default::default(),
                     pages: 0,
                     since: None,
+                    waits: Waits::new(baremetal_core::switches::TRACE_PLACE.on()),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -692,11 +696,23 @@ impl Scheduler {
     }
 }
 
+/// The calling thread's processor time so far, in nanoseconds.
+fn thread_cpu_ns() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: fills the local `timespec` it is given.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) } != 0 {
+        return 0;
+    }
+    (now.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(now.tv_nsec as u64)
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut file_input = baremetal_core::switches::DSTORAGE_REUSE_FILE_INPUT.on().then(Vec::new);
     let mut class = crate::thread_class::ByNeed::default();
     let mut lanes = scheduler.lock();
+    // Whether each read's share of this thread's processor time is noted (`BAREMETAL_TRACE_PLACE`).
+    let timed = lanes.waits.on();
     loop {
         let job = lanes.start();
         let waiting = lanes.waiting();
@@ -711,6 +727,7 @@ fn work(scheduler: &'static Scheduler) {
             crate::thread_class::apply(class);
         }
         let started = std::time::Instant::now();
+        let cpu_before = timed.then(thread_cpu_ns);
         // A panic killed the worker and left its read running for good, so the status entries
         // behind it never completed (#446). The request is plain data, and what a failed one
         // leaves in its destination is undefined anyway.
@@ -730,9 +747,10 @@ fn work(scheduler: &'static Scheduler) {
         if let (Some(file), Err(_)) = (of_file, result) {
             super::offline_objects::read_failed(file, job.request.offset, job.request.source_size);
         }
+        let cpu = cpu_before.map_or(0, |before| thread_cpu_ns().saturating_sub(before));
         lanes = scheduler.lock();
         lanes.finish(&job, result);
-        lanes.count(&job, started);
+        lanes.count(&job, started, cpu);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -746,9 +764,13 @@ impl Lanes {
         self.lanes.values().map(|l| l.reads.len()).sum()
     }
 
-    /// Counts a finished request; every 5 s a debug line sums them up.
-    fn count(&mut self, job: &Job, started: std::time::Instant) {
+    /// Counts a finished request, of whose time the worker had a processor for `cpu_ns` (0: not noted);
+    /// every 5 s a debug line sums them up.
+    fn count(&mut self, job: &Job, started: std::time::Instant, cpu_ns: u64) {
         let waiting = self.waiting();
+        if self.waits.on() {
+            self.waits.finished(started.elapsed().as_nanos() as u64, cpu_ns);
+        }
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
@@ -764,20 +786,52 @@ impl Lanes {
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::info!(
-                requests = *requests,
-                mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
-                busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
-                reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
-                staging_waits = std::mem::take(&mut self.refused),
-                bcpack_mb = self.bcpack.0 / 1_000_000,
-                bcpack_workers =
-                    format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
-                page_destinations = std::mem::take(&mut self.pages),
-                waiting,
-                "dstorage: last {:.1} s",
-                elapsed.as_secs_f64()
-            );
+            if self.waits.on() {
+                // The same line with where the reads' time went (`load_waits`): counts, and ms summed over reads.
+                let w = self.waits.take();
+                tracing::info!(
+                    requests = *requests,
+                    mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
+                    busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
+                    reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
+                    staging_waits = std::mem::take(&mut self.refused),
+                    bcpack_mb = self.bcpack.0 / 1_000_000,
+                    bcpack_workers =
+                        format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                    page_destinations = std::mem::take(&mut self.pages),
+                    waiting,
+                    enqueued = w.enqueued,
+                    title_submits = w.title_submits,
+                    half_full_submits = w.half_full_submits,
+                    full_submits = w.full_submits,
+                    submitted = w.submitted,
+                    enqueue_to_submit_ms = w.enqueue_to_submit_ms,
+                    started = w.started,
+                    submit_to_start_ms = w.submit_to_start_ms,
+                    finished = w.finished,
+                    start_to_finish_ms = w.start_to_finish_ms,
+                    worker_cpu_ms = w.worker_cpu_ms,
+                    waited_for_room = w.waited_for_room,
+                    room_ms = w.room_ms,
+                    "dstorage: last {:.1} s",
+                    elapsed.as_secs_f64()
+                );
+            } else {
+                tracing::info!(
+                    requests = *requests,
+                    mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
+                    busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
+                    reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
+                    staging_waits = std::mem::take(&mut self.refused),
+                    bcpack_mb = self.bcpack.0 / 1_000_000,
+                    bcpack_workers =
+                        format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                    page_destinations = std::mem::take(&mut self.pages),
+                    waiting,
+                    "dstorage: last {:.1} s",
+                    elapsed.as_secs_f64()
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -803,6 +857,7 @@ impl Lanes {
             return None;
         }
         let (seq, request) = lane.reads.pop_first()?;
+        self.waits.started(request.stamps, self.waits.now());
         let started = std::time::Instant::now();
         let thread = std::thread::current();
         lane.running.insert(
@@ -889,7 +944,8 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(&id) else {
             return;
         };
-        for (seq, command) in sequenced {
+        let now = self.waits.now();
+        for (seq, mut command) in sequenced {
             let hold = !explicit
                 && match &command {
                     Command::Read(r) => r.options & PAGE_DESTINATION != 0,
@@ -901,6 +957,9 @@ impl Lanes {
             if hold {
                 lane.held.push((seq, command));
                 continue;
+            }
+            if let Command::Read(request) = &mut command {
+                self.waits.submitted(&mut request.stamps, now);
             }
             match command {
                 Command::Read(request) => {
@@ -1056,6 +1115,8 @@ enum Command {
 struct HeldRead {
     request: Request,
     file: *mut Instance<File>,
+    /// When it was enqueued and submitted, where that is noted (`load_waits`).
+    stamps: Stamps,
 }
 
 impl HeldRead {
@@ -1066,7 +1127,7 @@ impl HeldRead {
         if !file.is_null() {
             add_ref_instance(file);
         }
-        HeldRead { request, file }
+        HeldRead { request, file, stamps: Stamps::default() }
     }
 }
 
@@ -1089,7 +1150,7 @@ impl std::ops::Deref for HeldRead {
 #[cfg(test)]
 impl From<Request> for HeldRead {
     fn from(request: Request) -> HeldRead {
-        HeldRead { request, file: std::ptr::null_mut() }
+        HeldRead { request, file: std::ptr::null_mut(), stamps: Stamps::default() }
     }
 }
 
@@ -1136,13 +1197,15 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 
 /// Adds a command to the queue; blocks while the queue is full, and
 /// submits on its own once half of it is enqueued, as the console does.
-fn queue(this: QueueRef, command: Command) {
+fn queue(this: QueueRef, mut command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
         return;
     };
     let mut lanes = scheduler.lock();
+    // For the line's waits (`load_waits`): when the title came, and whether it had to wait for room.
+    let (came, mut waited) = (lanes.waits.now(), false);
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             return; // closed: dropped (a status releases its array)
@@ -1160,14 +1223,20 @@ fn queue(this: QueueRef, command: Command) {
                     "dstorage: a full queue's reads into physical pages start before the title's Submit"
                 );
             }
+            lanes.waits.submit(By::Full);
             lanes.submit(id);
             scheduler.work.notify_all();
         }
         let _note = baremetal_core::progress::waiting(&"DirectStorage: enqueue into a full queue", id, 0);
+        waited = true;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+    }
+    if let Command::Read(read) = &mut command {
+        let now = lanes.waits.now();
+        read.stamps = lanes.waits.enqueue(now, if waited { now.saturating_sub(came) } else { 0 });
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1175,6 +1244,7 @@ fn queue(this: QueueRef, command: Command) {
     lane.unsubmitted.push(command);
     if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
+        lanes.waits.submit(By::HalfFull);
         lanes.submit_as(id, false);
         scheduler.work.notify_all();
         let held = lanes.lanes.get(&id).map_or(0, |l| l.held.len());
@@ -1202,6 +1272,7 @@ extern "system" fn submit(this: QueueRef) {
         .get(&id)
         .map_or(0, |l| l.unsubmitted.len() + l.held.len());
     tracing::debug!(commands = pending, "dstorage: submit");
+    lanes.waits.submit(By::Title);
     lanes.submit(id);
     scheduler.work.notify_all();
 }
@@ -2179,6 +2250,42 @@ mod tests {
             bcpack: Default::default(),
             pages: 0,
             since: None,
+            waits: Waits::new(false),
+        }
+    }
+
+    /// With `BAREMETAL_TRACE_PLACE` a read is stamped when it is enqueued, and each of its waits is summed where
+    /// it ends: at the submit that sends it to the workers (the queue's own leaves a read into physical pages
+    /// for the title's), at its start and at its end. Without the switch nothing is noted.
+    #[test]
+    fn the_lines_waits_follow_each_read_through_the_lanes() {
+        for on in [true, false] {
+            let mut l = lanes(STAGING);
+            l.waits = Waits::new(on);
+            l.lanes.insert(0, Lane::new(0, 64));
+            for options in [0, PAGE_DESTINATION] {
+                let mut held: HeldRead = request(options, std::ptr::null_mut(), 16, std::ptr::null(), 0, 16).into();
+                held.stamps = l.waits.enqueue(l.waits.now(), 0);
+                l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(held));
+            }
+            // The queue's own submit: the read into pages is held.
+            l.waits.submit(By::HalfFull);
+            l.submit_as(0, false);
+            let first = l.start().expect("the plain read");
+            assert!(l.start().is_none(), "the other waits for the title");
+            l.finish(&first, Ok(()));
+            l.count(&first, std::time::Instant::now(), 0);
+            let said = l.waits.take();
+            let n = u64::from(on);
+            assert_eq!((said.enqueued, said.half_full_submits, said.title_submits), (2 * n, n, 0));
+            assert_eq!((said.submitted, said.started, said.finished), (n, n, n), "on: {on}");
+            l.waits.submit(By::Title);
+            l.submit(0);
+            let second = l.start().expect("the held read");
+            l.finish(&second, Ok(()));
+            l.count(&second, std::time::Instant::now(), 0);
+            let said = l.waits.take();
+            assert_eq!((said.enqueued, said.title_submits, said.submitted, said.started, said.finished), (0, n, n, n, n));
         }
     }
 

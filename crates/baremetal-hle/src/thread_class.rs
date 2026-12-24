@@ -455,13 +455,72 @@ thread_local! {
     static FUNCTION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a title thread that starts with `function` is the one whose processor time the place trace says
+/// (`traced`: `BAREMETAL_TRACE_PLACE` is on): the streaming thread, by its function in the known build.
+fn kept_for_the_trace(function: Option<usize>, traced: bool) -> bool {
+    traced && function == Some(STREAMING)
+}
+
+/// The title's streaming thread for the place trace (`crate::place`): its Mach port, kept from its start on and
+/// never given back (0: none started through the known build's trampoline since the switch was on).
+#[cfg(target_vendor = "apple")]
+static STREAMING_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The calling thread is the title's streaming thread: its port is kept for [`streaming_cpu_ns`].
+fn keep_streaming_thread() {
+    #[cfg(target_vendor = "apple")]
+    {
+        unsafe extern "C" {
+            fn mach_thread_self() -> u32;
+        }
+        // SAFETY: the calling thread's own port; the right it adds is kept for the life of the process.
+        STREAMING_PORT.store(unsafe { mach_thread_self() }, Relaxed);
+    }
+}
+
+/// The processor time the title's streaming thread has used so far, in nanoseconds; `None` while none is known,
+/// and once it has ended.
+#[cfg_attr(not(all(target_vendor = "apple", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn streaming_cpu_ns() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        const THREAD_EXTENDED_INFO: u32 = 5;
+        const THREAD_EXTENDED_INFO_COUNT: u32 = 28;
+        unsafe extern "C" {
+            fn thread_info(thread: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+        }
+        let port = STREAMING_PORT.load(Relaxed);
+        if port == 0 {
+            return None;
+        }
+        let mut words = [0i32; THREAD_EXTENDED_INFO_COUNT as usize];
+        let mut n = THREAD_EXTENDED_INFO_COUNT;
+        // SAFETY: fills a local of the size it is told, or fails (a thread that has ended).
+        if unsafe { thread_info(port, THREAD_EXTENDED_INFO, words.as_mut_ptr(), &mut n) } != 0 {
+            return None;
+        }
+        // Its first two fields: user and system time, eight bytes of nanoseconds each.
+        let time = |i: usize| (words[i] as u32 as u64) | ((words[i + 1] as u32 as u64) << 32);
+        Some(time(0) + time(2))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    None
+}
+
 /// A title thread starts its own code (on that thread, after any suspension): its class from its
 /// function and the priority the title asked for, logged once.
 pub(crate) fn title_thread_started(start: usize, param: usize, priority: i32) {
-    if !for_title() {
+    let (classed, traced) = (for_title(), baremetal_core::switches::TRACE_PLACE.on());
+    if !classed && !traced {
         return;
     }
     let function = title_function(start, param);
+    if kept_for_the_trace(function, traced) {
+        keep_streaming_thread();
+    }
+    if !classed {
+        return;
+    }
     FUNCTION.set(function);
     let class = if path() { on_path_with(function, priority, load(), streaming()) } else { of_title_thread(function, priority) };
     if let Some(class) = class {
@@ -632,6 +691,19 @@ mod tests {
         // A thread of another build has no known function: its priority decides, under the submit thread.
         assert_eq!(on_path(None, 15), Some(Path));
         assert_eq!(on_path(None, 0), None);
+    }
+
+    /// For the place trace only the title's streaming thread is kept, and only with the switch on; with the
+    /// switch off no thread is known.
+    #[test]
+    fn only_the_streaming_thread_is_kept_for_the_place_trace() {
+        assert!(kept_for_the_trace(Some(STREAMING), true));
+        assert!(!kept_for_the_trace(Some(STREAMING), false), "the switch is off");
+        for other in [Some(RENDER), Some(RECORDER), Some(JOBS), None] {
+            assert!(!kept_for_the_trace(other, true), "{other:?}");
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        assert_eq!(streaming_cpu_ns(), None);
     }
 
     /// `load` asks for both words, and raises the workers over the title's jobs only while reads wait.

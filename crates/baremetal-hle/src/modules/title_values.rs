@@ -34,9 +34,13 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+mod distances;
 mod hold;
 mod table;
 mod turns;
+
+#[cfg_attr(not(all(target_vendor = "apple", target_arch = "aarch64")), allow(unused_imports))]
+pub(crate) use distances::Distances;
 
 use super::stream_budget::grow::ByHand;
 use hold::{Holder, SafeRead};
@@ -94,6 +98,24 @@ pub(super) unsafe fn known_build(base: usize) -> bool {
                 .all(|at| bytes(at - ASK_CALL.len(), ASK_CALL.len()) == ASK_CALL)
             && ((base + METHODS + ASK * 8) as *const u64).read() == (base + ASK_CODE) as u64
     }
+}
+
+/// The distance factors the title draws with now, for the place trace (`BAREMETAL_TRACE_PLACE`); `None` before its
+/// image is mapped and for another build.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub(crate) fn distances_now() -> Option<distances::Factors> {
+    static KNOWN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let base = match KNOWN.get() {
+        Some(known) => (*known)?,
+        None => {
+            // Not settled before the image is mapped.
+            let image = super::stream_budget::image()?;
+            // SAFETY: the main image, mapped with its headers and never unmapped.
+            (*KNOWN.get_or_init(|| image.filter(|&base| unsafe { known_build(base) })))?
+        }
+    };
+    // SAFETY: the known build's writable data, each word read whole and aligned as the title's code reads it.
+    distances::read(&|at| Some(unsafe { std::sync::atomic::AtomicU32::from_ptr((base + at) as *mut u32) }.load(Ordering::Relaxed)))
 }
 
 /// The values to hold from now on, on their way from the thread that reads the file to the render thread.

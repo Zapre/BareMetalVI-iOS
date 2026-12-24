@@ -19,6 +19,7 @@
 //! - `lastrun`, `verdict`: what became of the previous run (the verdict is plain Rust, tested on the PC).
 //! - `standing`: whether the game still makes frames of its own (plain Rust, tested on the PC).
 //! - `pad`, `vpad`: a game controller drives the title's pad; `vpad` is the on-screen one.
+//! - `mark`: when a hold of both sticks is the owner's mark in the log (plain Rust, tested on the PC).
 //! - `thermal`: the phone's thermal state and Low Power Mode in the log.
 //! - `boot`: starting the title (the iOS counterpart of `apps/baremetal/src/native_run.rs`).
 pub mod miss;
@@ -29,6 +30,7 @@ mod offline;
 pub mod storage;
 pub mod sync;
 pub mod standing;
+pub mod mark;
 pub mod room;
 pub mod verdict;
 
