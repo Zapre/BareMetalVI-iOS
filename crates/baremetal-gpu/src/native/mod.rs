@@ -149,6 +149,9 @@ pub(crate) mod list_local;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod live_names;
 #[cfg(any(test, target_vendor = "apple"))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub mod runaway;
+#[cfg(any(test, target_vendor = "apple"))]
 pub(crate) mod skips;
 mod value_writes;
 pub mod memory;

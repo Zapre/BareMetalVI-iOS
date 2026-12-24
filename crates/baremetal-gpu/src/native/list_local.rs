@@ -23,6 +23,7 @@ use baremetal_metal::metal::Metal;
 
 use super::own_light::Named;
 use super::pipeline_trace::{self, Skip, Work};
+use super::runaway;
 use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
@@ -1712,11 +1713,71 @@ pub(super) fn try_set_heaps(this: This, heaps: &[This]) -> bool {
     .unwrap_or(true)
 }
 
-pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
-    if !fast_allowed(glue::FAST_DISPATCH) {
-        return false;
+/// [`glue::with_plain_list_inner`] for one compute command: `record` is asked for it if `may` allows and the
+/// list takes one more ([`runaway`]). One that is left out is done with.
+fn with_compute_list(
+    this: This,
+    may: bool,
+    command: impl FnOnce() -> String,
+    record: impl FnOnce(&mut MetalList) -> bool,
+) -> bool {
+    let mut left = None;
+    let done = glue::with_plain_list_inner(this, |l| match l.compute.next() {
+        runaway::Next::Record => may && record(l),
+        runaway::Next::LeaveOut { first } => {
+            left = Some(first.then(|| format!("{} {}", command(), compute_state(l))));
+            true
+        }
+    });
+    if let Some(what) = left {
+        runaway::left_out(this as usize, what);
     }
-    glue::with_plain_list_inner(this, |l| {
+    done.unwrap_or(may)
+}
+
+/// The program and the arguments a compute command of `l` would run with now, and how the last ones repeat.
+fn compute_state(l: &mut MetalList) -> String {
+    use std::hash::{Hash, Hasher};
+    let program = if l.pipeline == 0 { None } else { crate::pipeline::compute_shader(l.pipeline as This) };
+    let roots = record_compute_roots(l);
+    let fast = &l.fast;
+    let arguments: Vec<String> = fast.root_entries[roots.range()]
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, entry)| match entry {
+            FastRootEntry::None => None,
+            FastRootEntry::View(at) => Some(format!("{slot}: at {at:#x}")),
+            FastRootEntry::Table(heap, index) => Some(format!("{slot}: heap {heap} from {index}")),
+            FastRootEntry::Constants(words) => {
+                Some(format!("{slot}: {:x?}", &fast.root_words[words.range()][..usize::from(words.len).min(16)]))
+            }
+        })
+        .collect();
+    let last = fast.cmds.iter().rev().filter_map(|(_, _, command)| {
+        let FastCmd::Dispatch { pso, roots, groups, threads, indirect, .. } = command else { return None };
+        let mut all = std::hash::DefaultHasher::new();
+        (pso, groups, threads, indirect).hash(&mut all);
+        for entry in &fast.root_entries[roots.range()] {
+            match entry {
+                FastRootEntry::None => 0u8.hash(&mut all),
+                FastRootEntry::View(at) => (1u8, at).hash(&mut all),
+                FastRootEntry::Table(heap, index) => (2u8, heap, index).hash(&mut all),
+                FastRootEntry::Constants(words) => (3u8, &fast.root_words[words.range()]).hash(&mut all),
+            }
+        }
+        Some((*pso, all.finish()))
+    });
+    format!(
+        "of program {} with arguments [{}]; {}",
+        program.as_ref().map_or("?", |p| p.hash.as_str()),
+        arguments.join(", "),
+        runaway::repeats(last)
+    )
+}
+
+pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
+    let may = fast_allowed(glue::FAST_DISPATCH);
+    with_compute_list(this, may, || format!("Dispatch({x}, {y}, {z})"), |l| {
         if left_out(l, super::skips::Kind::Dispatch) {
             return true;
         }
@@ -1772,14 +1833,11 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
             CachedCompute::Other => false,
         }
     })
-    .unwrap_or(true)
 }
 
 pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
-    if !fast_allowed(glue::FAST_THREADS) {
-        return false;
-    }
-    glue::with_plain_list_inner(this, |l| {
+    let may = fast_allowed(glue::FAST_THREADS);
+    with_compute_list(this, may, || format!("a dispatch of {threads:?} threads"), |l| {
         if left_out(l, super::skips::Kind::Dispatch) {
             return true;
         }
@@ -1832,7 +1890,6 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
             CachedCompute::Other => false,
         }
     })
-    .unwrap_or(true)
 }
 
 pub(super) fn try_dispatch_mesh(
@@ -2149,10 +2206,8 @@ pub(super) fn try_indirect_dispatch(
     records: u64,
     count: Option<u64>,
 ) -> bool {
-    if !fast_allowed(glue::FAST_INDIRECT_DISPATCH) {
-        return false;
-    }
-    glue::with_plain_list_inner(this, |l| {
+    let may = fast_allowed(glue::FAST_INDIRECT_DISPATCH);
+    with_compute_list(this, may, || format!("ExecuteIndirect of up to {max} dispatches at {records:#x}"), |l| {
         if left_out(l, super::skips::Kind::IndirectDispatch) {
             return true;
         }
@@ -2201,7 +2256,6 @@ pub(super) fn try_indirect_dispatch(
             CachedCompute::Other => false,
         }
     })
-    .unwrap_or(true)
 }
 
 pub(super) fn try_indirect_draw(
@@ -2768,6 +2822,30 @@ mod tests {
 
         // Drain any remaining retired `Rc`s under `TITLE`.
         glue::with_title(|_| {});
+        crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn a_list_without_an_end_takes_no_more_dispatches_until_its_reset() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let path = format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&path).expect("read affine.dxil");
+        let pipeline = crate::pipeline::test_compute(b"list_local endless compute");
+        glue::install_compute_pipeline(pipeline as usize, &dxil, [64, 1, 1]).expect("install compute pipeline on macOS");
+        let list = crate::list::new_for_native_test();
+        glue::set_pipeline(list, pipeline);
+        let recorded = || glue::with_plain_list_inner(list, |l| l.fast.cmds.len() + l.list.cmds_len()).unwrap();
+        glue::with_plain_list_inner(list, |l| (0..runaway::MOST - 2).for_each(|_| assert_eq!(l.compute.next(), runaway::Next::Record)));
+        for left in [1, 2, 2, 2] {
+            glue::dispatch(list, 1, 1, 1);
+            assert_eq!(recorded(), left);
+        }
+        glue::with_plain_list_inner(list, |l| l.reset());
+        glue::set_pipeline(list, pipeline);
+        glue::dispatch(list, 1, 1, 1);
+        assert_eq!(recorded(), 1);
         crate::list::free_for_native_test(list);
     }
 

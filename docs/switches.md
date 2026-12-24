@@ -28,7 +28,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_CONFIG` | string | baremetal.toml | value | stable | Path of the config file to read instead of ./baremetal.toml; it must exist |
 | `BAREMETAL_DATA_DIR` | string | config, else user cache | value | stable | Folder for what titles save and must keep (persistent storage); must be outside the repository |
 | `BAREMETAL_DECOMMIT_ZERO` | enum | auto | value | experimental | Zeroing decommitted pool pages: auto = drop them if the host can; skip = write touched pages only; write = write all |
-| `BAREMETAL_FACE_TURNS` | string | unset | value | experimental | &lt;run&gt;/&lt;of&gt;: the title runs its face networks in &lt;run&gt; of every &lt;of&gt; frames; faces keep their last shape between |
+| `BAREMETAL_FACE_TURNS` | string | unset | value | experimental | 1/&lt;of&gt;: each face's network runs in one of every &lt;of&gt; frames (up to 16) and the face keeps its last shape between |
 | `BAREMETAL_FIDELITYFX_DIR` | string | unset | value | deprecated | Folder of the user's FidelityFX for PC, used instead of the title's console upscaler (Windows host only) |
 | `BAREMETAL_FOOTPRINT` | int | 5 on iOS, else off | value | diagnostic | Logs the memory footprint and (iOS) what is left before the limit every N seconds and at boot milestones; 0 = off |
 | `BAREMETAL_GAME_DIR` | string | unset | value | stable | Folder of the user's dump of the title |

@@ -71,6 +71,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// The compute commands since `Reset`, which have a most.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) compute: super::runaway::Count,
     /// The target sets of the draws and clears recorded without `TITLE`.
     #[cfg(any(test, target_vendor = "apple"))]
     pub(super) sets: super::off_lock::ListTargets<B>,
@@ -99,6 +102,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            #[cfg(any(test, target_vendor = "apple"))]
+            compute: Default::default(),
             #[cfg(any(test, target_vendor = "apple"))]
             sets: Default::default(),
             #[cfg(target_vendor = "apple")]
