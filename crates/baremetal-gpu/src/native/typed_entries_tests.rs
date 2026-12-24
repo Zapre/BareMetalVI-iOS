@@ -493,6 +493,50 @@ fn a_read_of_an_entrys_words_is_a_read_of_the_entry() {
     assert_eq!(reads(&p), None);
 }
 
+/// A sampler of a table at a fixed place is a read of that entry of 16 bytes. One that a lane picks in
+/// a table may be any of it, and then the table is as long as it always was.
+#[test]
+fn a_sampler_of_a_table_is_a_read_of_it() {
+    let mut rng = Rng(5);
+    let reads = |p: &Program| Binding::of(&p.shader()).table_reads.map(|s| s.list());
+    let sampler = |p: &mut Program, index: Op| {
+        let (one, zero) = (p.int(1), p.int(0));
+        p.call(HEAP, &[index, one, zero]);
+    };
+    let placed = |p: &mut Program, slot: u8, entry: u32| {
+        let (table, by) = (p.data(slot, RootType::Table, 0), p.int(entry * 16));
+        let at = p.add(table, by);
+        p.shifted(8, at, 4)
+    };
+    let mut p = Program::default();
+    let index = p.entry(&mut rng, 1, 5);
+    p.view(index, 1);
+    let index = placed(&mut p, 2, 7);
+    sampler(&mut p, index);
+    assert_eq!(reads(&p), Some(vec![(1, 5), (2, 7)]));
+    // Control flow picks one of two, or the title's own words say which of the heap.
+    let (a, b) = (placed(&mut p, 2, 1), placed(&mut p, 3, 0));
+    let on = p.int(1);
+    let index = p.make(29, vec![a, b, on]);
+    sampler(&mut p, index);
+    let word = p.data(6, RootType::Constants, 1);
+    let bytes = p.shifted(7, word, 4);
+    let index = p.shifted(8, bytes, 4);
+    sampler(&mut p, index);
+    assert_eq!(reads(&p), Some(vec![(1, 5), (2, 1), (2, 7), (3, 0)]));
+    // It is checked against what is declared as every other entry.
+    let of = |n: usize| Binding { table_entries: vec![(1, 6), (2, n), (3, 1)], ..Binding::of(&p.shader()) };
+    assert_eq!(crate::native::table_reach::declared(Some(&of(8)), 2), Some(8));
+    assert_eq!(crate::native::table_reach::declared(Some(&of(7)), 2), None);
+    // A lane's own.
+    let (table, lane) = (p.data(2, RootType::Table, 0), p.call(THREAD, &[]));
+    let by = p.shifted(7, lane, 4);
+    let at = p.add(table, by);
+    let index = p.shifted(8, at, 4);
+    sampler(&mut p, index);
+    assert_eq!(reads(&p), None);
+}
+
 /// Every doubt about a program leaves its whole reach.
 #[test]
 fn a_program_the_scan_does_not_know_keeps_its_whole_reach() {

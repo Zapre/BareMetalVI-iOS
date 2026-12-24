@@ -940,8 +940,8 @@ pub struct Binding {
     /// The table entries the shader (of a draw: both stages) opens as typed buffers; `None`: not
     /// known, so any its tables reach may be one (`BAREMETAL_TYPED_VIEWS`).
     pub typed_entries: Option<super::typed_entries::TypedEntries>,
-    /// The table entries the shader (of a draw: both stages) takes any view from or reads the words
-    /// of; `None`: not known, so it may be any its tables reach (`BAREMETAL_TABLE_READS`).
+    /// The table entries the shader (of a draw: both stages) takes any view or sampler from or reads
+    /// the words of; `None`: not known, so it may be any its tables reach (`BAREMETAL_TABLE_REACH`).
     pub table_reads: Option<super::typed_entries::TypedEntries>,
     /// Whether the shader takes views from the resource heap at indices it computes
     /// (`HostShader::heap`): which ones, no table says (`bake.rs`).
@@ -1636,6 +1636,8 @@ fn scan_dxil_info(
                         let mut root_handles = typed_entries::RootHandles::default();
                         // The byte offsets of the dwords read from the view addresses.
                         let mut word_reads: Vec<u32> = Vec::new();
+                        // The heap indices samplers are taken at.
+                        let mut sampler_reads: Vec<u32> = Vec::new();
                         // The values each cast, extracted value and call is made of (the others
                         // have theirs in their node), one after another, and where each ends.
                         let (mut parts, mut parts_end) = (Vec::new(), Vec::new());
@@ -1861,7 +1863,7 @@ fn scan_dxil_info(
                                             } else if Some(callee) == fn_create_from_heap && ops.len() == 8 {
                                                 let idx_val = u32::try_from(arg(1)?).ok()?;
                                                 match const_raw(arg(2)?) {
-                                                    Some(1) => {}
+                                                    Some(1) => sampler_reads.push(idx_val),
                                                     Some(0) => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
@@ -2315,6 +2317,41 @@ fn scan_dxil_info(
                             } else {
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
+                            }
+                        }
+                        // A sampler is an entry of 16 bytes: of a table at a fixed place, or at an index
+                        // made of other words. One a lane or the title's data picks in a table is any.
+                        'samplers: for index in sampler_reads {
+                            let (mut open, mut done) = (vec![index], Vec::new());
+                            while let Some(v) = open.pop() {
+                                if done.contains(&v) || constant(v).is_some() {
+                                    continue;
+                                }
+                                let named = match node_of(v) {
+                                    _ if done.len() > 128 => false,
+                                    Some(Node::Select(a, b)) => {
+                                        open.extend([a, b]);
+                                        true
+                                    }
+                                    Some(Node::Phi(start, len)) if len != 0 => {
+                                        open.extend(phi_args.iter().skip(start as usize).take(usize::from(len)));
+                                        true
+                                    }
+                                    Some(Node::LShr(address, four))
+                                        if constant(four) == Some(4)
+                                            && let Some((slot, at)) = eval_table_bytes(
+                                                address, 0, user_data, value_base, &const_int, inst_base, &nodes,
+                                            ) =>
+                                    {
+                                        (at as i32) >= 0 && read_set.as_mut().is_some_and(|set| set.add(slot, at >> 4))
+                                    }
+                                    _ => !typed_entries::in_a_table(v, made_of),
+                                };
+                                if !named {
+                                    read_set = None;
+                                    break 'samplers;
+                                }
+                                done.push(v);
                             }
                         }
                         // A dword of an entry's words: at `index << 5` and a constant.
