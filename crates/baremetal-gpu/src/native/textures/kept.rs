@@ -43,8 +43,9 @@
 //! those without smaller levels pass three quarters of the `n` MiB (6,144 small ones at 128), and it
 //! is the one of them unused longest; or more than [`CUTS`] would have to be made small in one sync
 //! and the bound is passed by a quarter. While wired memory is past its ceiling a quarter of the `n`
-//! MiB is kept, reached [`CUTS`] small ones a sync, not by clearing. Those work has named in the last 64 submissions are left alone, so with many of them
-//! the bytes pass the bound for that long: they are what the picture is drawn with.
+//! MiB is kept, reached [`CUTS`] small ones a sync, not by clearing. Those work has named in the last
+//! 64 submissions are left alone, so with many of them the bytes pass the bound for that long: they
+//! are what the picture is drawn with.
 //!
 //! [`Title::covered`]: super::super::title::Title
 
