@@ -464,7 +464,7 @@ enum Part {
 }
 
 fn part_of<B: GraphicsBackend>(b: &Binding, targets: &Targets<B>) -> Option<Part> {
-    let indexed = || b.ps.as_deref().is_some_and(|p| !p.texture_indices.is_empty() || !p.texture_words.indices.is_empty() || p.texture_words.lost != 0);
+    let indexed = || b.ps.as_deref().is_some_and(|p| !p.texture_indices.is_empty() || !p.texture_words.indices.is_empty() || !p.texture_records.indices.is_empty() || p.texture_words.lost != 0);
     match (targets.color.len(), &targets.depth) {
         (COLOURS.., _) => Some(Part::Material),
         (1.., Some(_)) if indexed() => Some(Part::Material),
@@ -773,7 +773,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             let words: &TextureWords = &stage.texture_words;
             let from = if pixel { From::Word } else { From::MeshWord };
-            words::follow(&self.host, &memory, words, roots.clone(), &mut trace.values, |_| {}, |_| true, |index, _| add(index, from));
+            for words in [words, &stage.texture_records] {
+                words::follow(&self.host, &memory, words, roots.clone(), &mut trace.values, None, |_| {}, |_| true, |index, _| add(index, from));
+            }
         }
         // Not all at the same time.
         let until = picture + KNOWN / 2 + id % (KNOWN / 2);

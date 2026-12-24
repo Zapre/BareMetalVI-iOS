@@ -119,7 +119,7 @@ fn a_materials_textures_are_named_every_few_submissions() {
     let mut names = |serial: Option<u64>, draw: &Draw| {
         let mut n = Vec::new();
         let roots = draw.roots.iter().map(|(i, r)| (*i, RootRef::from_root(r)));
-        name(&d.s.t.host, &memory, &draw.b, d.s.heap.start, roots, &mut memo, serial, |_| {}, |i| n.push(i));
+        name(&d.s.t.host, &memory, &draw.b, &d.s.heap, roots, &mut memo, (serial.unwrap_or(0), serial.is_some()), |_| {}, |i| n.push(i));
         n
     };
     let named: Vec<usize> = (1..=17).map(|serial| names(Some(serial), &d).len()).collect();
@@ -136,7 +136,7 @@ fn what_was_read_on_the_way_is_told() {
     let roots = d.roots.iter().map(|(i, r)| (*i, RootRef::from_root(r)));
     let ps = d.b.ps.as_ref().unwrap();
     let mut found = Vec::new();
-    follow(&d.s.t.host, &d.s.t.host.memory(), &ps.texture_words, roots, &mut Vec::new(), |r| match r {
+    follow(&d.s.t.host, &d.s.t.host.memory(), &ps.texture_words, roots, &mut Vec::new(), None, |r| match r {
         Read::Record(_, entry, _) => records.push(entry),
         Read::Word(at, word) => read.push((at as usize - d.s.address(0x5000), word.map(u32::from_le_bytes))),
     }, |_| true, |index, slot| found.push((index, slot)));
@@ -173,6 +173,7 @@ fn every_slot_of_a_layered_material_is_named() {
                 // The last slots lie past the buffer.
                 if at == 0x120 { Some(0x400) } else { (at < 0x400 + 64 * 10).then_some(at / 64) }
             },
+            |_, _| None,
             |place| {
                 places.push(place);
                 going_on

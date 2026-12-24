@@ -5439,7 +5439,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// A heap entry's dword of the view-stride table ([`super::descriptors::stride_word`]).
-    fn stride_word(&self, view: Option<&crate::descriptor::View>) -> u32 {
+    pub(super) fn stride_word(&self, view: Option<&crate::descriptor::View>) -> u32 {
         view.map_or(0, |v| super::descriptors::stride_word(v, &self.resources.borrow()))
     }
 
