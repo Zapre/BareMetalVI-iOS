@@ -238,6 +238,8 @@ pub(crate) struct RunsIdle {
     swept_pages: u64,
     /// `BAREMETAL_POOL_RUNS_CUT_AT_WORLD`: the cut of what the loading left ([`Cut`]).
     cut: Option<Cut>,
+    /// Sweeps before it ([`Self::looks_every`]).
+    cut_sweeps: u32,
     /// `BAREMETAL_POOL_RUNS_IDLE_LOADING`: a burst of first binds makes every page's run again
     /// ([`Self::first_binds`]); and the count of pipelines first bound at the last look.
     burst_restore: bool,
@@ -314,6 +316,8 @@ impl Keeper<'_> {
 /// Drawn frames and sweeps after the world was first drawn before the cut
 /// (`BAREMETAL_POOL_RUNS_CUT_AT_WORLD`): a page the world uses every frame is marked by then.
 const CUT_FRAMES: u64 = 8;
+/// Of [`super::use_marks::SWEEP_FRAMES`] frames each; more where the marks are read more often
+/// ([`RunsIdle::looks_every`]).
 const CUT_SWEEPS: u32 = 3;
 /// Pipelines bound for the first time between two looks at the runs that make a burst
 /// ([`RunsIdle::first_binds`]): the world's first frame bound 1,144 to 1,200 (launches 1797398109,
@@ -347,6 +351,7 @@ impl RunsIdle {
             clock: Clock::Frames,
             swept_pages: 0,
             cut: None,
+            cut_sweeps: CUT_SWEEPS,
             burst_restore: false,
             binds: 0,
             pools: Default::default(),
@@ -433,6 +438,14 @@ impl RunsIdle {
         RunsIdle::with(frames.filter(|_| pages), POOL_RUNS_IDLE_LOADING.on(), POOL_RUNS_CUT_AT_WORLD.on(), POOL_RUNS_IDLE_BURST.on())
             .graceless_when_wired(baremetal_core::pool_runs::graceless_when_wired())
             .remaps_keep_age(baremetal_core::pool_runs::remaps_keep_age())
+            .looks_every(super::use_marks::look().0)
+    }
+
+    /// The marks are read every `frames` frames (`BAREMETAL_POOL_RUNS_LOOK`): the cut ([`Cut`]) waits
+    /// for as many frames as when that was every [`super::use_marks::SWEEP_FRAMES`].
+    fn looks_every(mut self, frames: u64) -> RunsIdle {
+        self.cut_sweeps = CUT_SWEEPS * super::use_marks::SWEEP_FRAMES.div_ceil(frames.max(1)) as u32;
+        self
     }
 
     /// A policy of `frames` (`None`: off) as the switches would make it, for the host and for a
@@ -454,7 +467,7 @@ impl RunsIdle {
     /// The clock's time when the world was first drawn, once the cut is due ([`Cut`]).
     fn cut_due(&self, now: u64) -> Option<u64> {
         let cut = self.cut.as_ref()?;
-        cut.armed.filter(|&armed| cut.sweeps >= CUT_SWEEPS && now >= armed + CUT_FRAMES)
+        cut.armed.filter(|&armed| cut.sweeps >= self.cut_sweeps && now >= armed + CUT_FRAMES)
     }
 
     /// [`Self::new`], counting only frames the GPU drew in ([`Clock::Drawn`]), from a standing start.
@@ -1018,6 +1031,25 @@ mod tests {
             sweep(&mut plain, f, DRAWING);
         }
         assert!(plain.pool(POOL, &[0xff], None, &first_eight, frame).keeps(3));
+    }
+
+    /// With the marks read every frame the cut comes no sooner: what the world first uses in its
+    /// frames 9 to 24 is there.
+    #[test]
+    fn the_cut_waits_as_long_with_a_look_every_frame() {
+        let mut due = Vec::new();
+        for every in [8, 1] {
+            let mut idle = RunsIdle { cut: Some(Cut::default()), ..RunsIdle::drawn(Some(FRAMES)) }.looks_every(every);
+            looked(&mut idle, 50, 0xff, &|p| p < 8);
+            let mut frame = 1_000;
+            sweep(&mut idle, frame, DRAWING);
+            while idle.pool(POOL, &[0xff], None, &|p| p < 8, frame).keeps(3) {
+                frame += every;
+                sweep(&mut idle, frame, DRAWING);
+            }
+            due.push(frame);
+        }
+        assert_eq!(due, [1_024, 1_024]);
     }
 
     /// Counting the loading's frames (`BAREMETAL_POOL_RUNS_IDLE_LOADING`): a burst of first binds

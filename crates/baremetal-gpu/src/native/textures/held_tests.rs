@@ -276,6 +276,36 @@ fn what_cannot_be_made_small_goes_last() {
     w.check();
 }
 
+/// Wired memory goes past its ceiling, for a notification or for good, with the bound full: the bound is
+/// a quarter from one sync to the next. The textures become small some at a time; none is emptied.
+#[test]
+fn pressure_makes_held_textures_small_and_empties_none() {
+    const BLOCKS: usize = 60;
+    let mut w = World::new(BLOCKS, BLOCKS as u64 * LARGE);
+    for i in 0..BLOCKS {
+        w.place(2 * i, 0x21 + i as u8);
+    }
+    submit(&mut w.t, &[]);
+    for i in 0..BLOCKS {
+        w.place(2 * i + 1, 0x77);
+        submit(&mut w.t, &[]);
+    }
+    for _ in 0..HEAP_READ_KEEP + 2 {
+        submit(&mut w.t, &[]);
+    }
+    assert_eq!((w.t.kept.len(), w.t.kept.cuts()), (BLOCKS, 0));
+    wire(&mut w.t, 7202);
+    for sync in 1..5 {
+        submit(&mut w.t, &[]);
+        w.check();
+        assert!(w.t.kept.cuts() <= sync * CUTS);
+        for i in 0..BLOCKS {
+            assert_eq!(w.seen(2 * i), 0x21 + i as u8, "sync {sync}, texture {i}");
+        }
+    }
+    assert!(w.t.kept.bytes() <= BLOCKS as u64 * LARGE / 4);
+}
+
 /// The marks say when a held copy's memory is another's: without them none is held.
 #[test]
 fn nothing_is_held_without_the_marks_or_a_bound() {

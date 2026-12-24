@@ -18,10 +18,13 @@ use baremetal_core::pool_runs::RunsViewed;
 /// A page whose last view went counts for up to two passes more.
 pub(super) const PASS: usize = 64;
 
-/// The phone's wired memory past which views keep no pages, which then go as any other: 500 MiB
-/// under the 6,900 at which our test runs are stopped. In two phone traces the pages views keep are
-/// 130 to 180 MiB of wired memory (380 at the most), and the most the phone held before was 6,078.
-const WIRED_MOST: u64 = 6_400 << 20;
+/// The phone's wired memory past which views keep no pages, which then go as any other: 300 MiB
+/// under the 6,900 at which our test runs are stopped. It is all of the phone's, so it bounds these
+/// pages and the covered textures held (`BAREMETAL_COVERED_HOLD_MIB`) together. The most the phone
+/// had before either was 6,143; in two phone traces the pages views keep are 130 to 180 MiB of
+/// wired memory (380 at the most), the textures 128 and 160 in a burst: 6,450 or less at most times,
+/// so that the pages are not let go for the textures' sake, and 6,690 with every worst case at once.
+const WIRED_MOST: u64 = 6_600 << 20;
 
 /// Whether views keep their pages at the phone's `wired` bytes (`None`: not known).
 fn room_for_views(wired: Option<u64>) -> bool {
@@ -282,8 +285,9 @@ mod tests {
 
     #[test]
     fn views_keep_no_pages_where_the_phone_is_short_of_memory() {
-        assert!(room_for_views(None) && room_for_views(Some(6_078 << 20)));
-        assert!(!room_for_views(Some(6_401 << 20)));
+        // The most seen before, with the pages at their median and 128 MiB of covered textures.
+        assert!(room_for_views(None) && room_for_views(Some((6_143 + 177 + 128) << 20)));
+        assert!(!room_for_views(Some(6_601 << 20)));
     }
 
     /// `off`: as before.
