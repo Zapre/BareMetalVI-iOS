@@ -326,6 +326,7 @@ fn the_first_row_is_looked_up_unless_it_is_255_or_the_scale_is_not_above_zero() 
 /// shaders are: which mesh programs the phone draws people with is not known.
 #[test]
 fn all_finds_a_cloth_draw_without_its_hash() {
+    // The picture is counted for the whole process: another test may have begun some.
     crate::frame::FOR_TEST.set(Some(0));
     let d = Draw::new();
     let mesh = DrawCall::Mesh { groups: [1, 1, 1] };

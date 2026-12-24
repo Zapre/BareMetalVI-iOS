@@ -10,6 +10,7 @@
 #define abs metal_abs
 #define floor metal_floor
 #define log2 metal_log2
+#define sqrt metal_sqrt
 
 #define kernel
 #define vertex
@@ -50,6 +51,7 @@ struct uint2 {
 namespace metal {
 
 inline float log2(float v) { return log2f(v); }
+inline float sqrt(float v) { return sqrtf(v); }
 /// Metal's conversion of a float to an int stops at the ends of the range, C++'s is undefined there.
 inline float floor(float v) {
     float f = floorf(v);
@@ -71,6 +73,7 @@ inline void atomic_fetch_max_explicit(atomic_uint *at, uint v, memory_order) {
     if (v > *at) *at = v;
 }
 inline void atomic_fetch_add_explicit(atomic_uint *at, uint v, memory_order) { *at += v; }
+inline uint atomic_load_explicit(const atomic_uint *at, memory_order) { return *at; }
 
 enum class access { sample, read, write };
 enum class filter { nearest, linear };

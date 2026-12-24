@@ -3,6 +3,7 @@
 pub mod board;
 pub mod judge;
 pub mod pace;
+pub mod rules;
 pub mod turn;
 pub mod view;
 pub mod warp;
@@ -12,7 +13,8 @@ pub mod warp;
 pub struct Settings {
     pub per_second: f64,
     /// How many of the title's steps the moment shown is behind a picture when that comes
-    /// ([`pace::Timeline::new`]).
+    /// ([`pace::Timeline::new`]): up to 1, and what is more is kept in hand for a picture that comes
+    /// late.
     pub behind: f64,
     /// Whether a picture is turned by the stick as it goes to the screen ([`turn`]).
     pub late: turn::Late,
@@ -23,7 +25,7 @@ pub struct Settings {
 /// its turn changes.
 pub const FOLLOW: f32 = 4.0;
 
-const WANT: &str = "<10-120>[:<0-1>[:watch|turn|turn<2-25>]]";
+const WANT: &str = "<10-120>[:<0-1.5>[:watch|turn|turn<2-25>]]";
 
 impl Settings {
     /// `Ok(None)`: not asked for.
@@ -40,7 +42,7 @@ impl Settings {
         };
         Ok(Some(Settings {
             per_second: number(parts.next(), 30.0, 10.0, 120.0)?,
-            behind: number(parts.next(), 1.0, 0.0, 1.0)?,
+            behind: number(parts.next(), 1.0, 0.0, 1.5)?,
             late: match parts.next().map(turn::Late::parse) {
                 None => turn::Late::Off,
                 Some(Some(late)) => late,
@@ -109,6 +111,8 @@ mod tests {
         assert_eq!(Settings::parse("30"), some(30.0, 1.0));
         assert_eq!(Settings::parse(" 60:0.25 "), some(60.0, 0.25));
         assert_eq!(Settings::parse("30:0.5"), some(30.0, 0.5));
+        // More than a step behind: the rest is kept in hand for pictures that come late.
+        assert_eq!(Settings::parse("30:1.35"), some(30.0, 1.35));
         // A third word turns the pictures by the stick; without it nothing of that is on.
         let turned = |text: &str| Settings::parse(text).map(|s| s.map(|s| s.late));
         assert_eq!(

@@ -995,6 +995,8 @@ pub struct Binding {
     pub split_mesh: bool,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
     pub name: Rc<str>,
+    /// A compute pipeline that reads a texture once and never again (`textures/once.rs`).
+    pub reads: super::textures::once::Reads,
     /// A described pipeline's rectangle-list variant whose vertex shader fetches stage-in
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
@@ -1391,6 +1393,7 @@ impl Binding {
             ps_heap_access: None,
             split_mesh: false,
             name: "".into(),
+            reads: Default::default(),
             rect_strip: false,
             bake_meta_cache: BakeMetaCell::default(),
         }

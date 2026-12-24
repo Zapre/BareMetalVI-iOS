@@ -1,13 +1,15 @@
 //! How evenly pictures move with `BAREMETAL_SMOOTH`, over frame times recorded in a run.
 //!
-//! `cargo run --release -p baremetal-backend --example smooth_pace -- <file> [from] [count] [frames a second] [lead] [behind]`
+//! `cargo run --release -p baremetal-backend --example smooth_pace -- <file> [from] [count] [frames a second] [lead] [behind] [turns]`
 //!
 //! The file has one frame time a line, in ms (the `wall=` of a run's `frame time:` lines). With a
 //! rate the times are scaled to it: the unevenness of a slow run at the rate of a faster one.
 //! `lead`: how long before its picture a frame is handed over, in mean intervals (default 1).
-//! `behind`: the steps behind of `BAREMETAL_SMOOTH` (default 1, as there).
+//! `behind`: the steps behind of `BAREMETAL_SMOOTH` (default 1, as there). `turns`: the rules for
+//! fast turns, as `BAREMETAL_SMOOTH_TURNS` (default all; 0: the pace before them).
 
-use baremetal_backend::smooth::pace::{Pacer, Timeline, step_of};
+use baremetal_backend::smooth::pace::{Pacer, STEP, Timeline, step_of};
+use baremetal_backend::smooth::rules::Rules;
 use baremetal_backend::smooth::view::View;
 
 fn main() {
@@ -36,6 +38,8 @@ fn main() {
     let lead = number(4, 1.0) * mean(&times);
 
     let (mut line, mut pacer) = (Timeline::new(30.0, number(5, 1.0), 4.0), Pacer::new(30.0));
+    let rules = Rules::parse(args.get(6).map_or("", |a| a)).expect("turns");
+    line.rule(rules, STEP[1]);
     let (mut at, mut title) = (1.0, 0.0);
     let frames: Vec<(f64, f64, f64)> = times
         .iter()

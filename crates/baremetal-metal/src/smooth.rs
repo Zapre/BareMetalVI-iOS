@@ -21,9 +21,10 @@ use crate::metal::{Metal, Queue};
 use baremetal_backend::smooth::board::{Board, FlowOf, Kept, PICTURES, Shot};
 use baremetal_backend::smooth::judge::{Fit, ROWS, fit, half, row};
 use baremetal_backend::smooth::pace::STEP;
+use baremetal_backend::smooth::rules::Rules;
 use baremetal_backend::smooth::turn;
 use baremetal_backend::smooth::view::View;
-use baremetal_backend::smooth::warp::{Flow, ONE_SHOT, Warp};
+use baremetal_backend::smooth::warp::{CONTRADICTS, Flow, ONE_SHOT, TWO_SHOTS, Warp};
 use baremetal_backend::smooth::{FOLLOW, Settings};
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -128,11 +129,14 @@ struct Tally {
     draw: Spread,
     wait: Spread,
     fit: Option<Fit>,
-    /// The share of the texels looked at whose movement does not explain the title's two pictures,
-    /// of those that were not outside before, and for how many pictures it was so great that the
-    /// presenter takes the two for two shots.
-    unexplained: f32,
+    /// Of the texels looked at that were not outside before: the share whose movement does not
+    /// explain the title's two pictures, and the shares of them that the picture before hides and
+    /// that move by themselves (the rest only looks different), and the share that speaks against the
+    /// camera. How many pictures the presenter takes for two shots, and how many it carries by the
+    /// camera alone.
+    unexplained: [f32; 4],
     shots: u32,
+    unlike: u32,
 }
 
 /// Where the title's threads leave their pictures.
@@ -144,6 +148,8 @@ pub struct Hub {
     last: Mutex<Option<Last>>,
     /// The flow pass, from a depth plane of a colour format and of a depth format.
     flows: [Kernel; 2],
+    /// Which of the rules for fast turns apply.
+    rules: Rules,
     taken: AtomicU32,
     tally: Mutex<Tally>,
 }
@@ -274,7 +280,7 @@ fn encode_flow(
     (planes, scene): (&[Held; 2], &Held),
     older: Option<[&Held; 2]>,
     flow: &Held,
-    (before, depth): (&Warp, [f32; 2]),
+    (before, depth, rules): (&Warp, [f32; 2], Rules),
 ) {
     e.setComputePipelineState(&flows[usize::from(is_depth(planes[1].0.pixelFormat()))]);
     // Without one before, its slots hold something else: none may be empty, and it is not read.
@@ -285,7 +291,7 @@ fn encode_flow(
     }
     let mut words = before.words().to_vec();
     let compared = f32::from(u8::from(older.is_some()));
-    words.extend([depth[0], depth[1], compared, 0.0]);
+    words.extend([depth[0], depth[1], compared, rules.sum() as f32]);
     set_bytes(e, &words, 0);
     dispatch(e, size_of(&flow.0));
 }
@@ -354,9 +360,11 @@ impl Sample {
         })
     }
 
-    /// Once the GPU has written them: what they say of the camera, and the share of them whose
-    /// movement does not explain the pictures, of those that were not outside before.
-    fn fit(&self) -> (Option<Fit>, f32) {
+    /// Once the GPU has written them: what they say of the camera, and of those that were not
+    /// outside before the share whose movement does not explain the pictures, the share the picture
+    /// before hides, the share that moves by itself and is not explained, and the share that speaks
+    /// against the camera.
+    fn fit(&self, rules: Rules) -> (Option<Fit>, [f32; 4]) {
         let [width, height] = self.size;
         let rows = self.rows.0.contents().cast::<[u16; 4]>();
         // SAFETY: the shared buffer holds `ROWS` rows of texels of four 16-bit floats and nothing
@@ -370,19 +378,27 @@ impl Sample {
             ];
             (p, Flow::of(t.map(half)))
         });
-        // As `Field::another_shot` counts them.
+        // As `Field::asked` counts them.
+        let size = self.size.map(|n| n as i32);
+        let edge = i32::from(rules.there);
         let inside = flows.clone().filter(|(p, flow)| {
             let (was, grown) = self.used.lands(*p, *flow);
-            grown > 0.0 && was.iter().all(|v| (0.0..1.0).contains(v))
+            let cell = [0, 1].map(|i| (was[i] * size[i] as f32).floor() as i32);
+            grown > 0.0 && (0..2).all(|i| (edge..size[i] - edge).contains(&cell[i]))
         });
-        let (mut all, mut not) = (0, 0);
+        let (mut all, mut not, mut hidden, mut moving, mut against) = (0, 0, 0, 0, 0);
         for (_, flow) in inside {
+            against += i32::from(flow.against(size));
             all += 1;
             not += i32::from(!flow.explained());
+            hidden += i32::from(flow.hidden);
+            moving += i32::from(!flow.hidden && !flow.explained() && flow.moves(size) > 0.0);
         }
-        let size = self.size.map(|n| n as i32);
         let fit = fit(flows, size, &self.used, &self.judged);
-        (fit, not as f32 / all.max(1) as f32)
+        (
+            fit,
+            [not, hidden, moving, against].map(|n| n as f32 / all.max(1) as f32),
+        )
     }
 }
 
@@ -510,7 +526,7 @@ impl Hub {
             if let Some((of, planes, flow)) = &flow {
                 let e = Encoding::new(cb.computeCommandEncoder().ok_or("no compute encoder")?);
                 let older = older.as_ref().map(|l| [&l.scene, &l.flow]);
-                let way = (&of.before, of.depth);
+                let way = (&of.before, of.depth, self.rules);
                 encode_flow(&e, &self.flows, (planes, &scene), older, flow, way);
                 e.end();
                 if self.taken.fetch_add(1, Relaxed).is_multiple_of(JUDGE_EVERY) {
@@ -544,7 +560,7 @@ impl Hub {
                     return;
                 }
                 self.board.arrived(self.now(), number, picture.clone());
-                let told = sample.as_ref().map(Sample::fit);
+                let told = sample.as_ref().map(|s| s.fit(self.rules));
                 let fit = told.and_then(|t| t.0);
                 if let Some(fit) = fit {
                     self.board.judge(fit);
@@ -553,7 +569,18 @@ impl Hub {
                 tally.take.note(to - from);
                 tally.fit = fit.or(tally.fit);
                 tally.unexplained = told.map_or(tally.unexplained, |t| t.1);
-                tally.shots += u32::from(told.is_some_and(|t| t.1 > 1.0 - ONE_SHOT));
+                // As `Field::shots` takes them, by the rows looked at.
+                let explained = told.map(|t| 1.0 - t.1[0]);
+                let two = if self.rules.camera {
+                    TWO_SHOTS
+                } else {
+                    ONE_SHOT
+                };
+                let wrong = told.is_some_and(|t| t.1[3] > CONTRADICTS) && self.rules.camera;
+                let unlike = explained.is_some_and(|e| e < ONE_SHOT);
+                let flat = explained.is_some_and(|e| e < two) || unlike && wrong;
+                tally.shots += u32::from(flat);
+                tally.unlike += u32::from(unlike && !flat);
             });
             // SAFETY: Metal keeps the block until it has run.
             unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
@@ -584,14 +611,16 @@ impl Hub {
             left_out = t.left_out, failed = t.failed, flat = state.flat,
             interval_ms = interval, lead_ms = lead,
             camera = state.believed, moved_px = fit[0], unexplained_px = fit[1], follow_m = state.follow,
-            unlike_percent = (t.unexplained * 100.0).round(), two_shots = t.shots,
+            unlike_percent = (t.unexplained[0] * 100.0).round(), hidden_percent = (t.unexplained[1] * 100.0).round(),
+            moving_percent = (t.unexplained[2] * 100.0).round(),
+            against_percent = (t.unexplained[3] * 100.0).round(), two_shots = t.shots, by_camera = t.unlike,
             draw_ms = ?t.draw.ms(), wait_ms = ?t.wait.ms(), take_ms = ?t.take.ms(),
             "smooth: shown"
         );
     }
 }
 
-fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings) -> Result<(), String> {
+fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings, rules: Rules) -> Result<(), String> {
     let library = m
         .dev
         .newLibraryWithSource_options_error(&NSString::from_str(shader::SOURCE), None);
@@ -608,13 +637,14 @@ fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings) -> Result<(), Strin
         planes: Mutex::default(),
         last: Mutex::default(),
         flows,
+        rules,
         taken: AtomicU32::new(0),
         tally: Mutex::default(),
     }));
-    // The longest step of the title's world in a frame: what a slow frame turns its camera for.
-    let step = baremetal_core::switches::WORLD_STEP_MS.var().ok();
-    let step = step.and_then(|ms| ms.trim().parse::<f64>().ok());
-    let step = step.filter(|ms| *ms > 0.0).map_or(STEP[1], |ms| ms / 1.0e3);
+    // The longest step of the title's world in a frame, as it is in force: what a slow frame turns its
+    // camera for. The clock has said it before there is a layer.
+    let step = baremetal_core::world_step::longest().unwrap_or(STEP[1]);
+    hub.board.rule(rules, step);
     turn::start(settings.late, step);
     let turner = late::Turner::new(&m.dev, settings.late, layer.pixelFormat());
     screen::spawn(hub, m, layer, library, settings.per_second, turner)?;
@@ -628,15 +658,25 @@ fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings) -> Result<(), Strin
 /// shader does not know.
 pub(crate) fn start(m: &Metal, layer: &CAMetalLayer, hdr: bool) {
     let asked = baremetal_core::switches::SMOOTH.var().unwrap_or_default();
+    let turns = baremetal_core::switches::SMOOTH_TURNS
+        .var()
+        .unwrap_or_default();
     let made = Settings::parse(&asked).and_then(|settings| match settings {
         Some(_) if hdr => Err("not with BAREMETAL_REPORT_HDR".into()),
-        Some(settings) if HUB.get().is_none() => make(m, layer, settings).map(|()| Some(settings)),
+        Some(settings) if HUB.get().is_none() => {
+            let rules = Rules::parse(&turns)?;
+            make(m, layer, settings, rules).map(|()| Some((settings, rules)))
+        }
         _ => Ok(None),
     });
     match made {
         Ok(None) => {}
-        Ok(Some(settings)) => {
-            tracing::info!(?settings, "smooth: pictures between the title's frames")
+        Ok(Some((settings, rules))) => {
+            tracing::info!(
+                ?settings,
+                ?rules,
+                "smooth: pictures between the title's frames"
+            )
         }
         Err(error) => tracing::error!(%error, "smooth: off"),
     }

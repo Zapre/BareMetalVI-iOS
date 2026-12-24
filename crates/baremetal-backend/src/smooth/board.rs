@@ -8,6 +8,7 @@
 
 use super::judge::{Fit, Trust};
 use super::pace::{Counts, Pacer, Shown, Timeline};
+use super::rules::Rules;
 use super::view::View;
 use super::warp::Warp;
 use std::collections::VecDeque;
@@ -127,6 +128,12 @@ impl<S: Shot> Board<S> {
 
     fn lock(&self) -> MutexGuard<'_, Inner<S>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// From now on with `rules` of those for fast turns, for a title whose world moves on by `world`
+    /// seconds in a frame at most ([`Timeline::rule`]).
+    pub fn rule(&self, rules: Rules, world: f64) {
+        self.lock().line.rule(rules, world);
     }
 
     /// The title recorded the pass its planes are kept at, for a picture seen from `view`. Returns

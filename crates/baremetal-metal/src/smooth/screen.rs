@@ -4,7 +4,7 @@
 use super::*;
 use baremetal_backend::smooth::board::{Next, Stage, present};
 use baremetal_backend::smooth::pace::Pacer;
-use baremetal_backend::smooth::warp::TILE;
+use baremetal_backend::smooth::warp::{ASKED, TILE};
 use objc2::Message;
 use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable};
 use std::time::Duration;
@@ -17,8 +17,8 @@ type Drawing = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 /// What carrying a picture needs, for flow textures of one size.
 struct Grid {
     size: [usize; 2],
-    /// A word a cell, one after them that counts the texels a movement explains, and one for each tile
-    /// of `Field::loose`.
+    /// A word a cell, one after them that counts the texels a movement explains, one for each tile of
+    /// `Field::loose`, and one that counts those that speak against the camera.
     marks: Buffer,
     closed: Buffer,
     /// The ways from each cell to the newest picture and to the one before, and what is known of
@@ -32,7 +32,7 @@ const MADE: MTLPixelFormat = MTLPixelFormat::RGB10A2Unorm;
 impl Grid {
     fn words([width, height]: [usize; 2]) -> usize {
         let tiles = |cells: usize| cells.div_ceil(TILE as usize);
-        width * height + 1 + tiles(width) * tiles(height)
+        width * height + 1 + tiles(width) * tiles(height) + 1
     }
 
     fn new(dev: &ProtocolObject<dyn MTLDevice>, size: [usize; 2]) -> Result<Grid, String> {
@@ -58,10 +58,13 @@ impl Grid {
 /// The kernels that make a picture for another moment.
 pub(super) struct Carrier {
     clear: Kernel,
+    ask: Kernel,
     land: Kernel,
     close: Kernel,
     settle: Kernel,
     between: Kernel,
+    /// Which of the rules for fast turns apply, as the kernels take it: their sum.
+    rule: [f32; 4],
     grid: Option<Grid>,
     made: Option<Held>,
 }
@@ -72,6 +75,8 @@ pub(super) struct Of<'a> {
     pub flow: &'a Held,
     /// What carries it to the moment shown.
     pub warp: &'a Warp,
+    /// What carries it to the camera of the frame before it, as its flow was made with.
+    pub back: &'a Warp,
     /// The picture before it, its flow, and what carries this one to that one's camera and that
     /// one to the moment shown.
     pub older: Option<(&'a Held, &'a Held, &'a [Warp; 2])>,
@@ -81,14 +86,17 @@ impl Carrier {
     pub(super) fn new(
         dev: &ProtocolObject<dyn MTLDevice>,
         library: &ProtocolObject<dyn MTLLibrary>,
+        rules: Rules,
     ) -> Result<Carrier, String> {
         let kernel = |name: &str| kernel(dev, library, name);
         Ok(Carrier {
             clear: kernel("smooth_clear")?,
+            ask: kernel("smooth_ask")?,
             land: kernel("smooth_land")?,
             close: kernel("smooth_close")?,
             settle: kernel("smooth_settle")?,
             between: kernel("smooth_between")?,
+            rule: [rules.sum() as f32, 0.0, 0.0, 0.0],
             grid: None,
             made: None,
         })
@@ -107,18 +115,29 @@ impl Carrier {
         }
         let grid = self.grid.as_ref().ok_or("no grid")?;
         let words = of.warp.words();
-        // Without an older picture its slot holds this one's flow: none may be empty.
-        let (its, [before, on]) = match of.older {
-            Some((_, its, ways)) => (its, *ways),
-            None => (of.flow, [-1.0, 1.0 + of.warp.ahead].map(Warp::straight)),
+        // Without an older picture its slot holds this one's flow: none may be empty. What a turn
+        // brought in is told by the way to the camera before all the same.
+        let (its, on) = match of.older {
+            Some((_, its, ways)) => (its, ways[1]),
+            None => (of.flow, Warp::straight(1.0 + of.warp.ahead)),
         };
+        let before = of.back.words();
         e.setComputePipelineState(&self.clear);
         set_buffer(e, &grid.marks, 0);
         dispatch(e, [Grid::words(size), 1]);
-        e.setComputePipelineState(&self.land);
+        // What the two pictures are to each other, before a texel is sent anywhere: one thread
+        // for each texel asked.
+        let asked = size.map(|n| (n + ASKED as usize / 2 - 1) / ASKED as usize);
+        e.setComputePipelineState(&self.ask);
         set_texture(e, of.flow, 0);
+        set_bytes(e, &before, 2);
+        set_bytes(e, &self.rule, 3);
+        if asked.iter().all(|n| *n > 0) {
+            dispatch(e, asked);
+        }
+        e.setComputePipelineState(&self.land);
+        set_texture(e, its, 1);
         set_bytes(e, &words, 1);
-        set_bytes(e, &before.words(), 2);
         dispatch(e, size);
         e.setComputePipelineState(&self.close);
         set_buffer(e, &grid.closed, 1);
@@ -131,9 +150,10 @@ impl Carrier {
         set_texture(e, its, 3);
         set_buffer(e, &grid.closed, 0);
         set_bytes(e, &words, 1);
-        set_bytes(e, &before.words(), 2);
+        set_bytes(e, &before, 2);
         set_bytes(e, &on.words(), 3);
         set_buffer(e, &grid.marks, 4);
+        set_bytes(e, &self.rule, 5);
         dispatch(e, size);
         Ok(grid.ways.clone())
     }
@@ -164,6 +184,7 @@ impl Carrier {
         let two = f32::from(u8::from(of.older.is_some()));
         let [width, height] = grid.size.map(|n| n as f32);
         set_bytes(e, &[width, height, part, two], 1);
+        set_bytes(e, &self.rule, 2);
         dispatch(e, size);
         self.made = Some(made.clone());
         Ok(made)
@@ -234,6 +255,7 @@ impl Screen {
                 scene: &shot.scene,
                 flow,
                 warp,
+                back: &next.shown.back,
                 older: older
                     .and_then(|(o, way)| Some((&o.scene, o.flow.as_ref().filter(fits)?, way))),
             };
@@ -355,8 +377,8 @@ pub(super) fn spawn(
 ) -> Result<(), String> {
     let queue = m.dev.newCommandQueue().ok_or("no command queue")?;
     queue.setLabel(Some(&NSString::from_str("smooth")));
-    let mut carrier = Carrier::new(&m.dev, &library)?;
-    check::run(&m.dev, &queue, &hub.flows, &mut carrier)?;
+    let mut carrier = Carrier::new(&m.dev, &library, hub.rules)?;
+    check::run(&m.dev, &queue, &hub.flows, &mut carrier, hub.rules)?;
     let mut screen = Screen {
         hub,
         layer: layer.retain(),

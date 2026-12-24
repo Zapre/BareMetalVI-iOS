@@ -45,8 +45,14 @@ super::switches! {
         "The title's job queue gives its core away while it waits for another thread's push; 0 = it spins; needs a new lift";
     SAVES_KEPT: Int = "0", Host, Experimental, Value,
         "Copies of the game's saves, one per start that finds them changed: so many of the newest stay, and the last day's";
+    SOUND_REPEATS: Bool = "off", Host, Diagnostic, OnlyOne,
+        "1: logs every 10 s how many decoded sound packets were decoded in the minute before too (what keeping them saves)";
     SOUND_ROUND_MS: Int = "the title's", Host, Experimental, Value,
         "Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15";
+    SOUND_STOPPED_SKIP: Bool = "off", Host, Experimental, OnlyOne,
+        "1: a sound packet that waits for the decoder when the title stops its sound is not decoded (its result is unused)";
+    SOUND_TAKE_OVER: Bool = "off", Host, Experimental, OnlyOne,
+        "1: a sound's end over its stream's count of 2 commands is taken, not refused (refused, that stream is lost for good)";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
         "1: test 256 MiB files under the 3977 MiB stream pool, requiring CPU and Metal alias checks before use";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
@@ -84,9 +90,9 @@ super::switches! {
     UI_SIZE: String = "the title's", Host, Experimental, Value,
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,
-        "Longest step of the title's world in a frame in ms, 67 to 100 (its own is 66.7: slow motion below 15 fps); 0 = its own";
+        "Longest step of the title's world in a frame in ms, 67 to 250 (over 100: game library with step_patch.py); 0 = its own";
     WORLD_STEP_WAITS: Int = "0", Host, Experimental, Value,
-        "With more reads waiting than this (100) WORLD_STEP_MS is the title's own, until none has waited for 1 s; 0 off";
+        "With more reads waiting than this WORLD_STEP_MS is 100 at most (the title's own if 100) till few wait for 1 s; 0 off";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 
@@ -314,7 +320,7 @@ super::switches! {
     BAKE_SCAN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 speeds up bindless bake scans and per-frame name checks. verify compares legacy (#1, expires 2026-12-17)";
     EMPTIED_TABLES: Bool = "on", Gpu, Experimental, UnlessZero,
-        "Before draws, shows again textures emptied as covered whose table entries the pixel shader reads; 0 leaves them black", requires BAKE_SOURCES;
+        "Before draws, shows again textures emptied as covered whose table entries a shader reads; 0 leaves them black", requires BAKE_SOURCES;
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
         "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
     ENTRY_CACHE: String = "off", Gpu, Experimental, Value,
@@ -632,6 +638,8 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SMOOTH: String = "off", Gpu, Experimental, Value,
         "<rate>[:<behind>[:turn|watch]], as 30: pictures between the title's own; turn: led by the stick (expires 2027-01-06)";
+    SMOOTH_TURNS: Int = "15", Gpu, Experimental, Value,
+        "SMOOTH's rules for fast turns, a sum: 1 distance there, 2 by camera, 4 cut by stick, 8 even pace (expires 2027-01-07)", requires SMOOTH;
     SUBMIT_AHEAD: Enum = "off", Gpu, Experimental, Value,
         "1: a helper thread scans queued submissions before the submit thread gets there (#127); verify: both scan";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -642,6 +650,8 @@ super::switches! {
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
+    TILE_COPIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "A ground or shore tile the title copies once is whole and up to date before that copy; 0: as any other texture";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
     TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
@@ -708,6 +718,8 @@ super::switches! {
         "Logs the first dispatch with each flags value and its unknown bits, and the first type-105 indirect one";
     TRACE_DISPATCH_INPUT: String = "unset", Gpu, Diagnostic, Value,
         "<hash>:<table>.<entry>:<constants>.<dword>:<bytes>: logs whether that dispatch's input changed before its buffer ended", requires TRACE_GPU_FAILS;
+    TRACE_DRAW_INPUTS: List = "unset", Gpu, Diagnostic, Value,
+        "Comma list of shader hashes: once in 64 frames, what the GPU has for their draws, against title memory";
     TRACE_FLOW: List = "unset", Gpu, Diagnostic, Value,
         "<seconds>[,<frames>]: after that many seconds, captures the draw flow for that many presents (2)";
     TRACE_FLOW_DRAWS: Bool = "off", Gpu, Diagnostic, Set,

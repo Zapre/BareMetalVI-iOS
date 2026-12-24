@@ -1305,6 +1305,36 @@ fn scan_names(t: &MetalTitle, lists: &glue::Lists, covered: &[bool]) -> baremeta
     t.host.resources_named_from_tables(tables)
 }
 
+/// The tables of `lists`' dispatches that read a texture once (`textures/once.rs`).
+pub(super) fn once_tables_for_lists(t: &MetalTitle, lists: &glue::Lists) -> Vec<super::textures::once::Table<Metal>> {
+    use super::textures::once::{Reads, tables_in};
+    let mut tables = Vec::new();
+    lists.each(|l| {
+        l.done.iter().for_each(|(seg_list, _)| tables_in(seg_list, &mut tables));
+        tables_in(&l.list, &mut tables);
+        let fast = &l.fast;
+        let reads = |pso: u32| fast.compute_pipes[pso as usize].get(t).binding.as_ref().map_or(Reads::Often, |b| b.reads);
+        if (0..fast.compute_pipes.len() as u32).all(|pso| reads(pso) == Reads::Often) {
+            return;
+        }
+        for (_, _, cmd) in &fast.cmds {
+            let FastCmd::Dispatch { pso, roots, .. } = cmd else { continue };
+            let reads = reads(*pso as u32);
+            if reads == Reads::Often {
+                continue;
+            }
+            tables.extend(fast.root_entries[roots.range()].iter().find_map(|entry| match *entry {
+                FastRootEntry::Table(heap, at) => {
+                    let heap = fast.heaps[heap as usize].get(t);
+                    (heap.kind == baremetal_backend::resources::HeapKind::Resource).then(|| (heap.clone(), at, reads))
+                }
+                _ => None,
+            }));
+        }
+    });
+    tables
+}
+
 /// The heap-reading draws and dispatches among `l`'s fast commands.
 fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::bake::HeapDrawScan<Metal>) {
     use super::textures::bake::{RootRef, is_scanned};

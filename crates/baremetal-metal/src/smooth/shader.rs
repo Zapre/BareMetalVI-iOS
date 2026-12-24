@@ -31,6 +31,12 @@ constant int ASKED = 16;
 constant float EXPLAINED = 0.34;
 constant float ONE_SHOT = 0.82;
 constant float INSIDE = 0.4;
+constant float TWO_SHOTS = 0.35;
+constant float2 OWN = float2(1.0, 3.0);
+constant float AGAINST = 24.0;
+constant float CONTRADICTS = 0.33;
+constant float HERE = 1.5;
+constant int STEPS = 4;
 constant float STRAY = 4.0;
 constant int TILE = 16;
 constant float2 LOOSE = float2(0.1, 0.3);
@@ -43,11 +49,17 @@ struct Carry {
 };
 
 /// What the flow pass needs: the way to the camera of the frame before; one over the distance of a
-/// depth of 0 and what a depth of 1 adds to it, and whether there is a picture before to compare with.
+/// depth of 0 and what a depth of 1 adds to it, whether there is a picture before to compare with,
+/// and which of the rules for fast turns apply (`Rules::sum`).
 struct Before {
     Carry carry;
     float4 depth;
 };
+
+/// Whether the rule `bit` (1: `there`, 2: `camera`) is in the sum `rules`.
+static bool rule_has(float rules, uint bit) {
+    return (uint(rules + 0.5) & bit) != 0;
+}
 
 /// Which moment a picture is made for: the cells of the way textures, how much of the newer picture
 /// there is in a mix, and whether the picture before it is there to be mixed with.
@@ -97,6 +109,29 @@ static Flow flow_in(float4 texel) {
 static float trust_in(float doubt, float ahead) {
     float2 range = ahead > 0.0 ? BEYOND : BETWEEN;
     return 1.0 - clamp((doubt - range.x) / (range.y - range.x), 0.0, 1.0);
+}
+
+/// `Flow::by_camera`, for pictures that are unlike (`shots` 1).
+static Flow taken_as(Flow f, int shots) {
+    if (shots == 1) {
+        if (!f.stands) {
+            f.own = float2(0.0, 0.0);
+        }
+        f.doubt = 0.0;
+        f.hidden = false;
+    }
+    return f;
+}
+
+/// `far`.
+static float far_of(float2 v, int2 size) {
+    float x = v.x, y = v.y * (float(size.y) / float(size.x));
+    return sqrt(x * x + y * y) * 640.0;
+}
+
+/// `Flow::moves`.
+static float moves_of(Flow f, int2 size) {
+    return clamp((far_of(f.own, size) - OWN.x) / (OWN.y - OWN.x), 0.0, 1.0);
 }
 
 /// `Image::at`.
@@ -166,6 +201,11 @@ static int2 cell_at(float2 p, int2 size) {
 /// `Field::tiles`, for one side.
 static int tiles_of(int cells) {
     return (cells + TILE - 1) / TILE;
+}
+
+/// The last word of the grid: the texels that speak against the camera (`Field::asked`).
+static int against_at(int2 size) {
+    return size.x * size.y + 1 + tiles_of(size.x) * tiles_of(size.y);
 }
 
 static float tile_in(device const uint *marks, int2 size, int x, int y) {
@@ -283,9 +323,14 @@ static Flow flow_of(texture2d<float, access::read> motion, Depth depth, texture2
         told.doubt = 1.0;
         return told;
     }
-    float2 before = lands_at(b.carry, p, told).at;
+    Landing back = lands_at(b.carry, p, told);
+    float2 before = back.at;
     float2 moves = float2(before.x - p.x, before.y - p.y);
     uint rank = near_rank(near);
+    // How near it was there, and whether it was behind that camera: not in the picture then.
+    bool afar = rule_has(b.depth.w, 1);
+    bool behind = afar && !(back.grown > 0.0);
+    uint had = afar && !behind ? near_rank(near / back.grown) : rank;
     float2 moving = float2(0.0, 0.0), standing = float2(0.0, 0.0);
     const int2 around[5] = {int2(0, 0), int2(AROUND, 0), int2(-AROUND, 0), int2(0, AROUND), int2(0, -AROUND)};
     for (int i = 0; i < 5; i++) {
@@ -298,7 +343,7 @@ static Flow flow_of(texture2d<float, access::read> motion, Depth depth, texture2
         float2 there = float2(q.x + moves.x, q.y + moves.y);
         float4 colour = colour_at(now, q), old = colour_at(was, q);
         standing = float2(standing.x + unlike(colour, old), standing.y + 1.0);
-        if (!covered(flows, size, there, rank)) {
+        if (!(behind || covered(flows, size, there, had))) {
             moving = float2(moving.x + unlike(colour, colour_at(was, there)), moving.y + 1.0);
         }
     }
@@ -306,7 +351,9 @@ static Flow flow_of(texture2d<float, access::read> motion, Depth depth, texture2
     bool black = bar && both_black(now, was, p);
     float stands = standing.x / standing.y;
     float goes = moving.y > 0.0 ? moving.x / moving.y : UNSEEN * UNLIKE;
-    if (black || stands + BETTER < goes) {
+    // It stands on the screen only if that explains the pictures.
+    bool explains = !rule_has(b.depth.w, 2) || min(stands / UNLIKE, 1.0) <= EXPLAINED;
+    if (black || (stands + BETTER < goes && explains)) {
         told = own_flow(b.carry, p, true, p, near);
         told.doubt = min(stands / UNLIKE, 1.0);
         told.stands = true;
@@ -314,7 +361,7 @@ static Flow flow_of(texture2d<float, access::read> motion, Depth depth, texture2
         return told;
     }
     told.doubt = min(goes / UNLIKE, 1.0);
-    told.hidden = covered(flows, size, before, rank);
+    told.hidden = behind || covered(flows, size, before, had);
     told.bar = bar;
     return told;
 }
@@ -351,28 +398,92 @@ kernel void smooth_clear(device uint *marks [[buffer(0)]], uint at [[thread_posi
     marks[at] = EMPTY;
 }
 
-/// Each texel to the cell where it is at the moment shown; the nearest thing stays. The word after
-/// the grid counts, of the texels asked, those that were not outside before, and in its upper half
-/// those of them whose movement is explained (`Field::another_shot`). The words after that are the
-/// tiles of `Field::loose`.
+/// `Field::shots`: 0 for one shot, 1 for one shot of unlike pictures (carried by the camera alone), 2
+/// for two shots. `count` and `against`: what `smooth_ask` counted.
+static int shots_of(uint count, uint against, int2 size, float rules) {
+    int asked = ((size.x + ASKED / 2 - 1) / ASKED) * ((size.y + ASKED / 2 - 1) / ASKED);
+    float inside = float(count & 65535), explained = float(count >> 16);
+    bool unalike = explained < ONE_SHOT * inside;
+    bool few = inside < INSIDE * float(asked);
+    if (!rule_has(rules, 2)) {
+        return unalike || few ? 2 : 0;
+    }
+    if (few || explained < TWO_SHOTS * inside || (unalike && float(against) > CONTRADICTS * inside)) {
+        return 2;
+    }
+    return unalike ? 1 : 0;
+}
+
+/// `Field::looks`. `older`: the flows of the picture before; `before`: the way to its camera.
+static float looks(texture2d<float, access::read> older, constant Carry &before, int2 size, float2 p, Flow f,
+                   float rules) {
+    float moves = moves_of(f, size);
+    if (!rule_has(rules, 2) || moves >= 1.0) {
+        return 1.0;
+    }
+    Landing was = lands_at(before, p, f);
+    int2 there = cell_at(was.at, size);
+    if (!(was.grown > 0.0) || !on_grid(size, there)) {
+        return 1.0;
+    }
+    uint had = near_rank(older.read(uint2(uint(there.x), uint(there.y))).z);
+    return one_surface(had, near_rank(f.near / was.grown)) ? moves : 1.0;
+}
+
+/// `Field::trust`.
+static float trust_of(texture2d<float, access::read> older, constant Carry &before, int2 size, float2 p, Flow f,
+                      float ahead, float rules) {
+    float trust = trust_in(f.doubt, ahead);
+    float moves = trust < 1.0 ? looks(older, before, size, p, f, rules) : 1.0;
+    return moves < 1.0 ? 1.0 - (1.0 - trust) * moves : trust;
+}
+
+/// `Field::asked`: the word after the grid counts, of the texels asked, those that were not outside
+/// before, and in its upper half those of them whose movement is explained. The last word of all
+/// counts those of them that speak against the camera (`Flow::against`). One thread for each texel
+/// asked; `before` is the way to the camera of the frame before, whether its picture helps or not.
+kernel void smooth_ask(texture2d<float, access::read> flow [[texture(0)]],
+                       device atomic_uint *marks [[buffer(0)]],
+                       constant Carry &before [[buffer(2)]],
+                       constant float4 &rule [[buffer(3)]],
+                       uint2 cell [[thread_position_in_grid]]) {
+    int2 size = int2(int(flow.get_width()), int(flow.get_height()));
+    int2 from = int2(int(cell.x) * ASKED + ASKED / 2, int(cell.y) * ASKED + ASKED / 2);
+    if (!on_grid(size, from)) {
+        return;
+    }
+    Flow f = flow_in(flow.read(uint2(uint(from.x), uint(from.y))));
+    Landing was = lands_at(before, middle_of(from, size), f);
+    int2 there = cell_at(was.at, size);
+    int edge = rule_has(rule.x, 1) ? 1 : 0;
+    if (was.grown > 0.0 && there.x >= edge && there.y >= edge && there.x < size.x - edge &&
+        there.y < size.y - edge) {
+        uint count = f.hidden || f.doubt > EXPLAINED ? 1 : 65537;
+        atomic_fetch_add_explicit(&marks[size.x * size.y], count, memory_order_relaxed);
+        if (!f.stands && far_of(f.own, size) > AGAINST) {
+            atomic_fetch_add_explicit(&marks[against_at(size)], 1, memory_order_relaxed);
+        }
+    }
+}
+
+/// Each texel to the cell where it is at the moment shown; the nearest thing stays. The words after
+/// the grid and its count are the tiles of `Field::loose`. `older`: the flows of the picture before.
 kernel void smooth_land(texture2d<float, access::read> flow [[texture(0)]],
+                        texture2d<float, access::read> older [[texture(1)]],
                         device atomic_uint *marks [[buffer(0)]],
                         constant Carry &c [[buffer(1)]],
                         constant Carry &before [[buffer(2)]],
+                        constant float4 &rule [[buffer(3)]],
                         uint2 cell [[thread_position_in_grid]]) {
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 from = int2(int(cell.x), int(cell.y));
-    Flow f = flow_in(flow.read(cell));
-    if (from.x % ASKED == ASKED / 2 && from.y % ASKED == ASKED / 2) {
-        Landing was = lands_at(before, middle_of(from, size), f);
-        if (was.grown > 0.0 && on_grid(size, cell_at(was.at, size))) {
-            uint count = f.hidden || f.doubt > EXPLAINED ? 1 : 65537;
-            atomic_fetch_add_explicit(&marks[size.x * size.y], count, memory_order_relaxed);
-        }
-    }
-    Landing l = lands_at(c, middle_of(from, size), f);
-    if (!f.hidden && f.doubt > EXPLAINED) {
-        Landing was = lands_at(before, middle_of(from, size), f);
+    uint count = atomic_load_explicit(&marks[size.x * size.y], memory_order_relaxed);
+    uint against = atomic_load_explicit(&marks[against_at(size)], memory_order_relaxed);
+    Flow f = taken_as(flow_in(flow.read(cell)), shots_of(count, against, size, rule.x));
+    float2 p = middle_of(from, size);
+    Landing l = lands_at(c, p, f);
+    if (!f.hidden && f.doubt > EXPLAINED && looks(older, before, size, p, f, rule.x) > 0.0) {
+        Landing was = lands_at(before, p, f);
         const int2 places[3] = {from, cell_at(l.at, size), cell_at(was.at, size)};
         const bool there[3] = {true, l.grown > 0.0, was.grown > 0.0};
         int last = -1;
@@ -430,10 +541,36 @@ static float2 point_behind(constant Carry &c, float2 p, Flow f, float2 q) {
     return float2(p.x + (q.x - l.at.x) * l.grown, p.y + (q.y - l.at.y) * l.grown);
 }
 
+static bool within(float2 p) {
+    return p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0;
+}
+
+/// `Field::carried_from`. `older`: the flows of the picture before; `before`: the way to its camera;
+/// `its`: its way to the moment shown.
+static bool carried_from(texture2d<float, access::read> older, constant Carry &before, constant Carry &its,
+                         int2 size, float2 p, Flow f, float2 q) {
+    if (f.stands) {
+        return true;
+    }
+    Landing was = lands_at(before, p, f);
+    int2 there = cell_at(was.at, size);
+    if (!(was.grown > 0.0) || !on_grid(size, there)) {
+        return false;
+    }
+    Flow it = taken_as(flow_in(older.read(uint2(uint(there.x), uint(there.y)))), 1);
+    if (one_surface(near_rank(it.near), near_rank(f.near / was.grown))) {
+        return true;
+    }
+    Landing l = lands_at(its, was.at, it);
+    float off = max(abs(l.at.x - q.x) * float(size.x), abs(l.at.y - q.y) * float(size.y));
+    return l.grown > 0.0 && off <= HERE;
+}
+
 /// From each cell the way to the title's picture (x, y) and to the one before it (z, w), and what is
 /// known of them: how far they are to be trusted (x), and which of the two pictures shows what is
 /// there (y): 1 the title's, 2 the one before, 3 both, and 4 more in or beside a film's black bar.
-/// `loose`: the buffer `smooth_land` wrote, for the tiles after its grid.
+/// `loose`: the buffer `smooth_ask` and `smooth_land` wrote, for the count and the tiles after its
+/// grid.
 kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                           texture2d<float, access::write> ways [[texture(1)]],
                           texture2d<float, access::write> known [[texture(2)]],
@@ -443,14 +580,18 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                           constant Carry &before [[buffer(2)]],
                           constant Carry &its [[buffer(3)]],
                           device const uint *loose [[buffer(4)]],
+                          constant float4 &rule [[buffer(5)]],
                           uint2 cell [[thread_position_in_grid]]) {
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 at = int2(int(cell.x), int(cell.y));
     float2 q = middle_of(at, size);
-    float bar = flow_in(flow.read(cell)).bar ? 4.0 : 0.0;
+    int shots = shots_of(loose[size.x * size.y], loose[against_at(size)], size, rule.x);
+    bool camera = rule_has(rule.x, 2);
+    Flow own = taken_as(flow_in(flow.read(cell)), shots);
+    float bar = own.bar ? 4.0 : 0.0;
     uint mark = mark_at(marks, size, at);
     int2 from = at;
-    float doubt = 0.0;
+    float least = 1.0;
     if (mark != EMPTY) {
         from = texel_in(mark, at);
     } else {
@@ -458,7 +599,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         uint ranks[4] = {0, 0, 0, 0};
         int2 sources[4] = {at, at, at, at};
         int cells[4] = {0, 0, 0, 0};
-        float doubts[4] = {0.0, 0.0, 0.0, 0.0};
+        float trusts[4] = {1.0, 1.0, 1.0, 1.0};
         uint front = 0;
         for (int i = 0; i < 4; i++) {
             for (int k = 1; k <= SEARCH; k++) {
@@ -469,12 +610,15 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                 uint m = marks[beside.y * size.x + beside.x];
                 if (m != EMPTY) {
                     int2 there = texel_in(m, beside);
-                    Flow side = flow_in(flow.read(uint2(uint(there.x), uint(there.y))));
-                    ranks[i] = near_rank(side.near);
-                    doubts[i] = side.doubt;
-                    sources[i] = there;
-                    cells[i] = k;
-                    front = max(front, ranks[i]);
+                    Flow side = taken_as(flow_in(flow.read(uint2(uint(there.x), uint(there.y)))), shots);
+                    // What stands on the screen does not go on where nothing of it is.
+                    if (!camera || side.stands == own.stands) {
+                        ranks[i] = near_rank(side.near);
+                        trusts[i] = trust_of(older, before, size, middle_of(there, size), side, c.along.w, rule.x);
+                        sources[i] = there;
+                        cells[i] = k;
+                        front = max(front, ranks[i]);
+                    }
                     break;
                 }
             }
@@ -496,38 +640,48 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         from = sources[best];
         for (int i = 0; i < 4; i++) {
             if (cells[i] > 0 && ranks[i] <= ranks[best] + SAME) {
-                doubt = max(doubt, doubts[i]);
+                least = min(least, trusts[i]);
             }
         }
     }
-    Flow f = flow_in(flow.read(uint2(uint(from.x), uint(from.y))));
+    Flow f = taken_as(flow_in(flow.read(uint2(uint(from.x), uint(from.y)))), shots);
     float2 p = q;
     float seen = 2.0;
+    float trust = least;
     if (mark != EMPTY) {
         // `Field::follow`.
         p = point_behind(c, middle_of(from, size), f, q);
         int2 there = cell_at(p, size);
         if (on_grid(size, there)) {
-            Flow g = flow_in(flow.read(uint2(uint(there.x), uint(there.y))));
+            Flow g = taken_as(flow_in(flow.read(uint2(uint(there.x), uint(there.y)))), shots);
             if (one_surface(near_rank(g.near), near_rank(f.near))) {
                 p = point_behind(c, p, g, q);
                 f = g;
             }
         }
-        seen = f.hidden ? 1.0 : 3.0;
+        bool shows = shots == 1 ? carried_from(older, before, its, size, p, f, q) : !f.hidden;
+        seen = shows ? 3.0 : 1.0;
+        trust = trust_of(older, before, size, p, f, c.along.w, rule.x);
     } else {
         p = point_behind(c, q, f, q);
-        f.doubt = max(f.doubt, doubt);
+        if (camera) {
+            // In a fast turn the point is far from here, and one step falls short.
+            for (int i = 1; i < STEPS; i++) {
+                p = point_behind(c, p, f, q);
+            }
+        }
     }
     Landing l = lands_at(before, p, f);
     float2 was = l.at;
-    float trust = trust_in(f.doubt, c.along.w);
     if (mark == EMPTY) {
         int2 there = cell_at(was, size);
         bool shows = l.grown > 0.0 && on_grid(size, there);
         if (shows) {
-            Flow g = flow_in(older.read(uint2(uint(there.x), uint(there.y))));
-            shows = near_rank(g.near) <= near_rank(f.near / l.grown) + SAME && g.stands == f.stands;
+            Flow g = taken_as(flow_in(older.read(uint2(uint(there.x), uint(there.y)))), shots);
+            // Beyond the edge of the title's picture nothing of it covers what was there.
+            bool beyond = camera && !within(p);
+            bool nearer = near_rank(g.near) > near_rank(f.near / l.grown) + SAME;
+            shows = (beyond || !nearer) && g.stands == f.stands;
             float2 comes = lands_at(its, was, g).at;
             float off = max(abs(comes.x - q.x) * float(size.x), abs(comes.y - q.y) * float(size.y));
             trust *= 1.0 - clamp(off / STRAY - 1.0, 0.0, 1.0);
@@ -537,10 +691,9 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
     float holds = steady(loose, size, at);
     if (holds < 1.0 && 1.0 + c.along.w >= 0.5) {
         // `Field::settle`: what the title's picture has here may be shown elsewhere already.
-        Flow thing = flow_in(flow.read(cell));
-        Landing goes = lands_at(c, q, thing);
+        Landing goes = lands_at(c, q, own);
         int2 there = cell_at(goes.at, size);
-        if (!thing.hidden && thing.doubt <= EXPLAINED && goes.grown > 0.0 && on_grid(size, there)) {
+        if (!own.hidden && own.doubt <= EXPLAINED && goes.grown > 0.0 && on_grid(size, there)) {
             holds = max(holds, steady(loose, size, there));
         }
     }
@@ -552,10 +705,6 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
 static float2 way_at(float2 mixed, float2 own, float2 cells) {
     float off = max(abs(mixed.x - own.x) * cells.x, abs(mixed.y - own.y) * cells.y);
     return off < APART ? mixed : own;
-}
-
-static bool within(float2 p) {
-    return p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0;
 }
 
 static float4 mix_of(float4 from, float4 to, float part) {
@@ -571,7 +720,7 @@ static float4 one_of(float4 a, float4 b, float part) {
 }
 
 /// `shown`: the title's picture (`now`) and the one before it (`was`) at the moment between them, or
-/// the newest a little after it. `marks`: the grid `smooth_land` wrote.
+/// the newest a little after it. `marks`: the grid `smooth_land` wrote, for the count after it.
 kernel void smooth_between(texture2d<float> now [[texture(0)]],
                            texture2d<float> was [[texture(1)]],
                            texture2d<float> ways [[texture(2)]],
@@ -579,16 +728,14 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
                            texture2d<float, access::write> shown [[texture(4)]],
                            device const uint *marks [[buffer(0)]],
                            constant Moment &m [[buffer(1)]],
+                           constant float4 &rule [[buffer(2)]],
                            uint2 cell [[thread_position_in_grid]]) {
     constexpr sampler mixed(filter::linear, address::clamp_to_edge);
     constexpr sampler single(filter::nearest, address::clamp_to_edge);
     float2 q = middle_of(int2(int(cell.x), int(cell.y)), int2(int(shown.get_width()), int(shown.get_height())));
     bool two = m.two > 0.5;
     int2 size = int2(int(m.cells.x), int(m.cells.y));
-    int asked = ((size.x + ASKED / 2 - 1) / ASKED) * ((size.y + ASKED / 2 - 1) / ASKED);
-    uint count = marks[size.x * size.y];
-    float inside = float(count & 65535), explained = float(count >> 16);
-    if (explained < ONE_SHOT * inside || inside < INSIDE * float(asked)) {
+    if (shots_of(marks[size.x * size.y], marks[against_at(size)], size, rule.x) == 2) {
         float4 one = two && m.part < 0.5 ? colour_at(was, q) : colour_at(now, q);
         shown.write(float4(one.x, one.y, one.z, 1.0), cell);
         return;
