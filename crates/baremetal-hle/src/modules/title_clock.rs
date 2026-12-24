@@ -32,9 +32,12 @@
 //! next time the same thread asks for the time, which the title's loop does (+0x1474e47) before anything it
 //! calls by name reads that length.
 //!
-//! The longest step to ask for is 100 ms. A smoothing of the title's (+0x10301f6) goes 18 times the step of
-//! the way to its goal, without a limit: from 1/9 s on it lands as far behind the goal as it was before it, or
-//! further, and never comes to rest. The title's physics takes the step whole, too (+0xac6a20).
+//! The longest step to ask for is 250 ms, and 100 ms with a game library that has the title's code as it is. A
+//! smoothing of the title's (+0x10301f6) goes 18 times the step of the way to its goal, without a limit: from
+//! 1/9 s on it lands as far behind the goal as it was before it, or further, and never comes to rest. A library
+//! built with `tools/lift-win/step_patch.py` limits that to the whole way and says so with a symbol of its own
+//! (`rt_step_most_ms`, the longest step its code was made for); only such a library is asked for more than 100 ms.
+//! The title's physics takes the step whole (+0xac6a20).
 //!
 //! # The rounds of the sound
 //!
@@ -74,9 +77,15 @@ const LEAST0: usize = 0x684_7660;
 const LEAST1: usize = 0x684_9844;
 /// The title's own longest step (+0x6159ec0).
 const OWN_LONGEST: f32 = 1.0 / 15.0;
-/// The longest step there is an answer for. The title's smoothing of 18 a second (its constant at +0x615d84c)
+/// The longest step there is an answer for: at four frames a second the world still keeps real time.
+const MOST_STEP_MS: u32 = 250;
+/// The longest step for the title's code as it is. Its smoothing of 18 a second (its constant at +0x615d84c)
 /// leaves 1 - 18 * step of the way to its goal after a frame, which must stay within -1 and 1: 111 ms.
-const MOST_STEP_MS: u32 = 100;
+const MOST_OWN_CODE_MS: u32 = 100;
+/// The word of a game library that holds the longest step, in milliseconds, its code was made for
+/// (`tools/lift-win/step_patch.h`). A library without it has the title's code as it is.
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+const LIBRARY_MOST: &std::ffi::CStr = c"rt_step_most_ms";
 
 /// The two clocks whose step has no limit: of real time, and of the world's.
 const REAL_CLOCK: usize = 0xA94_3788;
@@ -113,6 +122,8 @@ const IMAGE_LEAST: usize = ROUND_WANTED + 1;
 
 /// What is asked for now, in milliseconds; 0 for the title's own.
 static LONGEST_MS: AtomicU32 = AtomicU32::new(0);
+/// The longest step the game library in use takes, in milliseconds.
+static LIBRARY_MS: AtomicU32 = AtomicU32::new(MOST_OWN_CODE_MS);
 static ROUND_MS: AtomicU32 = AtomicU32::new(0);
 
 /// The longest step while the world comes in (`BAREMETAL_WORLD_STEP_WAITS`): the title's own, so that it does not go
@@ -142,9 +153,21 @@ impl Loading {
     }
 }
 
-/// The longest step of the world in one frame, from now on: `ms` milliseconds, 0 for the title's own 66.7.
+/// The longest step a game library takes: `said` is the word it says so with ([`LIBRARY_MOST`]), if it has one.
+/// Never less than the title's code takes as it is, never more than there is an answer for.
+fn library_most(said: Option<u32>) -> u32 {
+    said.map_or(MOST_OWN_CODE_MS, |ms| ms.clamp(MOST_OWN_CODE_MS, MOST_STEP_MS))
+}
+
+/// The longest step for `asked` milliseconds with a game library that takes `library`: 0 for the title's own.
+fn granted(asked: u32, library: u32) -> u32 {
+    if asked <= 66 { 0 } else { asked.min(MOST_STEP_MS).min(library) }
+}
+
+/// The longest step of the world in one frame, from now on: `ms` milliseconds, 0 for the title's own 66.7. No
+/// longer than the game library in use takes.
 pub fn set_longest_step(ms: u32) {
-    LONGEST_MS.store(if ms <= 66 { 0 } else { ms.min(MOST_STEP_MS) }, Ordering::Relaxed);
+    LONGEST_MS.store(granted(ms, LIBRARY_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
 }
 
 /// How far apart rounds of the title's sound start, from now on: `ms` milliseconds, 0 for its own 15.
@@ -505,7 +528,18 @@ mod imports {
         };
         use baremetal_core::switches::{SOUND_ROUND_MS, WORLD_STEP_MS, WORLD_STEP_WAITS};
         WAITS.store(WORLD_STEP_WAITS.var().ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0), Ordering::Relaxed);
-        set_longest_step(read("BAREMETAL_WORLD_STEP_MS", WORLD_STEP_MS.var().ok(), MOST_STEP_MS));
+        // SAFETY: the word of the game library attached for this image: a `const unsigned int`, mapped for good.
+        let said = baremetal_rt::unit_symbol(image.base(), LIBRARY_MOST).map(|at| unsafe { at.cast::<u32>().as_ptr().read() });
+        let library = library_most(said);
+        LIBRARY_MS.store(library, Ordering::Relaxed);
+        let asked = read("BAREMETAL_WORLD_STEP_MS", WORLD_STEP_MS.var().ok(), MOST_STEP_MS);
+        set_longest_step(asked);
+        if granted(asked, MOST_STEP_MS) > library {
+            tracing::warn!(
+                "title clock: BAREMETAL_WORLD_STEP_MS={asked} is cut to {library} ms: the game library {} (a library built with tools/lift-win/step_patch.py takes up to {MOST_STEP_MS}; over 111 ms the title's smoothing of 18 a second never comes to rest)",
+                said.map_or("has the title's code as it is".to_owned(), |ms| format!("says its code takes {ms} ms"))
+            );
+        }
         set_sound_round(read("BAREMETAL_SOUND_ROUND_MS", SOUND_ROUND_MS.var().ok(), MOST_ROUND_MS));
         let base = image.base();
         // SAFETY: the mapped image, readable for its length.
@@ -779,21 +813,22 @@ mod tests {
 
     #[test]
     fn the_clocks_of_real_time_keep_it_in_a_frame_that_is_cut() {
-        for scale in [1.0f32, 0.3, 1.5, 0.0] {
+        for (scale, most) in [1.0f32, 0.3, 1.5, 0.0].into_iter().flat_map(|s| [(s, MOST_OWN_CODE_MS), (s, MOST_STEP_MS)]) {
             let (mut own, mut cut) = (Title::new(), Title::new());
             for title in [&mut own, &mut cut] {
                 title.put(SCALE, scale.to_bits());
             }
-            for (i, ms) in [400u64, 1500, 90, 30, 100, 101, 399, 5_000, 400, 66].into_iter().enumerate() {
+            let frames = [400u64, 1500, 90, 30, 100, 101, 399, 5_000, 400, 66, 250, 251, 249, 200, 112];
+            for (i, ms) in frames.into_iter().enumerate() {
                 // The world is paused now and then: its clock then stands still, and nothing is put by for it.
                 let paused = i % 4 == 3 || i == 7;
                 let passed = Duration::from_micros(ms * 1000 + 357);
                 let alone = own.frame_of(passed, 0, paused);
-                let [world, plain] = cut.frame_of(passed, 100, paused);
+                let [world, plain] = cut.frame_of(passed, most, paused);
                 if ms < 67 {
                     assert_eq!([world, plain], alone, "{ms} ms at {scale}");
                 } else {
-                    let longest = passed.as_secs_f32().min(0.1);
+                    let longest = passed.as_secs_f32().min(most as f32 / 1000.0);
                     assert!(near(plain, longest), "{ms} ms at {scale}: {plain}");
                     assert!(scale == 0.0 || near(world, longest * scale), "{ms} ms at {scale}: {world}");
                 }
@@ -805,8 +840,45 @@ mod tests {
                     assert!((time(&cut) - time(&own)).abs() < 0.01, "{ms} ms at {scale}: {} {}", time(&cut), time(&own));
                 }
             }
-            assert_eq!(own.word(REAL_CLOCK), 8089);
+            assert_eq!(own.word(REAL_CLOCK), 9153);
         }
+    }
+
+    /// Four frames a second, and five: the world goes at the speed of real time with the longest step there is, and
+    /// at four tenths of it with the longest the title's code takes as it is.
+    #[test]
+    fn the_world_keeps_real_time_down_to_four_frames_a_second() {
+        for (frame_ms, most, speed) in [(250u64, MOST_STEP_MS, 1.0f32), (200, MOST_STEP_MS, 1.0), (250, MOST_OWN_CODE_MS, 0.4), (300, MOST_STEP_MS, 250.0 / 300.0)] {
+            let mut title = Title::new();
+            let frames = 40;
+            let moved: f32 = (0..frames).map(|_| title.frame(Duration::from_millis(frame_ms), most)[0]).sum();
+            let real = (frames * frame_ms) as f32 / 1000.0;
+            assert!(near(moved / real, speed), "{frame_ms} ms frames, longest {most}: {}", moved / real);
+        }
+    }
+
+    /// Over 100 ms only a game library that says so is asked for; whatever is asked for.
+    #[test]
+    fn a_library_with_the_titles_code_as_it_is_gets_no_step_over_100_ms() {
+        assert_eq!(MOST_STEP_MS, 250);
+        let unchanged = library_most(None);
+        assert_eq!(unchanged, 100);
+        for (asked, want) in [(0, 0), (1, 0), (66, 0), (67, 67), (100, 100), (101, 100), (111, 100), (112, 100), (150, 100), (250, 100), (9999, 100)] {
+            assert_eq!(granted(asked, unchanged), want, "{asked}");
+        }
+        let changed = library_most(Some(250));
+        for (asked, want) in [(0, 0), (66, 0), (67, 67), (100, 100), (111, 111), (112, 112), (150, 150), (200, 200), (250, 250), (251, 250), (9999, 250)] {
+            assert_eq!(granted(asked, changed), want, "{asked}");
+        }
+        // A library made for less, or for more than there is an answer for, and one whose word is no number of
+        // milliseconds.
+        assert_eq!(granted(250, library_most(Some(150))), 150);
+        assert_eq!(granted(250, library_most(Some(100_000))), 250);
+        assert_eq!(granted(250, library_most(Some(0))), 100);
+        assert_eq!(granted(250, library_most(Some(1))), 100);
+        // The setter goes by the library in use: until one has said otherwise, that is the title's code.
+        set_longest_step(250);
+        assert_eq!(LONGEST_MS.swap(0, Ordering::Relaxed), 100);
     }
 
     #[test]
@@ -821,18 +893,36 @@ mod tests {
     }
 
     /// The title's smoothing of a point (+0x10301f6): 18 times the step of the way, then no further than 0.75
-    /// from the goal.
+    /// from the goal. `limited`: the whole way at most, as a changed library has it (`tools/lift-win/step_patch.h`).
+    fn smoothed(limited: bool, step: f32, frames: usize) -> f32 {
+        let share = if limited { (step * 18.0).min(1.0) } else { step * 18.0 };
+        (0..frames).fold(1.0f32, |off, _| (off - off * share).clamp(-0.75, 0.75)).abs()
+    }
+
     #[test]
     fn the_longest_step_leaves_the_titles_fastest_smoothing_at_rest() {
-        let after = |step: f32, frames: usize| {
-            (0..frames).fold(1.0f32, |off, _| (off - off * 18.0 * step).clamp(-0.75, 0.75)).abs()
-        };
+        let after = |step: f32, frames: usize| smoothed(false, step, frames);
         assert!(after(OWN_LONGEST, 40) < 1e-3);
-        assert!(after(MOST_STEP_MS as f32 / 1000.0, 40) < 1e-3);
+        assert!(after(MOST_OWN_CODE_MS as f32 / 1000.0, 40) < 1e-3);
         // What a longer one would do: it swings from side to side without end.
-        for step in [0.15, 0.2, 0.35] {
+        for step in [0.15, 0.2, MOST_STEP_MS as f32 / 1000.0, 0.35] {
             assert_eq!(after(step, 1000), 0.75);
         }
+    }
+
+    /// A changed library's smoothing is the title's below 1/18 s, bit for bit, and at rest after one frame from
+    /// there on: so it is asked for up to 250 ms.
+    #[test]
+    fn a_changed_librarys_smoothing_rests_at_every_step() {
+        for step in [0.01, 1.0 / 30.0, 0.05, 0.055, 1.0 / 18.0] {
+            for frames in 1..8 {
+                assert_eq!(smoothed(true, step, frames).to_bits(), smoothed(false, step, frames).to_bits(), "{step}");
+            }
+        }
+        for ms in (56..=MOST_STEP_MS).chain([1000]) {
+            assert_eq!(smoothed(true, ms as f32 / 1000.0, 1), 0.0, "{ms}");
+        }
+        assert_eq!(granted(MOST_STEP_MS, library_most(Some(MOST_STEP_MS))), MOST_STEP_MS);
     }
 
     /// The rests the sound thread takes, and how long they were, with somebody waiting from `wanted` on.
@@ -886,6 +976,11 @@ mod tests {
         for bad in ["1001", "-1", "0.2", "fast"] {
             assert!(parse("X", Some(bad), 1000).is_err(), "{bad}");
         }
+        // The world's step: 1 to 250.
+        for ms in [1, 67, 100, 111, 112, 200, 250] {
+            assert_eq!(parse("X", Some(&ms.to_string()), MOST_STEP_MS), Ok(ms));
+        }
+        assert!(parse("X", Some("251"), MOST_STEP_MS).is_err());
     }
 
     #[test]
@@ -1034,13 +1129,15 @@ mod tests {
             }
             let mut leasts = [Leasts::default(), Leasts::default()];
             let mut cuts = 0;
-            for i in 0..400usize {
-                let ms = [400u64, 1500, 90, 30, 100, 101, 399, 5_000, 400, 66, 16][i % 11];
-                let scale = [1.0f32, 0.3, 1.5, 0.0][i / 11 % 4];
+            for i in 0..800usize {
+                let ms = [400u64, 1500, 90, 30, 100, 101, 399, 5_000, 400, 66, 16, 250, 251, 200, 112, 249][i % 16];
+                let scale = [1.0f32, 0.3, 1.5, 0.0][i / 16 % 4];
                 let paused = i % 7 == 3;
+                // The longest step: the title's code as it is, then all there is an answer for.
+                let most = if i < 400 { MOST_OWN_CODE_MS } else { MOST_STEP_MS };
                 last += ms * 1_000_000 + 357_000;
                 for (base, longest, leasts) in
-                    images.into_iter().zip([0, 100]).zip(&mut leasts).map(|((b, l), s)| (b, l, s))
+                    images.into_iter().zip([0, most]).zip(&mut leasts).map(|((b, l), s)| (b, l, s))
                 {
                     // The scale is the least of six the title keeps (+0x6dd88f0).
                     for at in 0..7 {
@@ -1077,7 +1174,7 @@ mod tests {
                         if real < OWN_LONGEST {
                             assert_eq!(cut, own, "{what}: +{clock:#x}");
                         } else if scale > 0.0 {
-                            assert!(near(cut, real.min(0.1) * scale), "{what}: +{clock:#x} {cut}");
+                            assert!(near(cut, real.min(most as f32 / 1000.0) * scale), "{what}: +{clock:#x} {cut}");
                             assert!(near(own, OWN_LONGEST * scale.min(1.0)), "{what}: +{clock:#x} {own}");
                         }
                     }
@@ -1085,7 +1182,7 @@ mod tests {
                 // The time the title keeps is the true one.
                 assert_eq!(unsafe { ((cut + LAST) as *const u64).read() }, last);
             }
-            assert!(cuts > 200, "{cuts}");
+            assert!(cuts > 300, "{cuts}");
         }
     }
 }

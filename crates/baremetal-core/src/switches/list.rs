@@ -82,7 +82,7 @@ super::switches! {
     UI_SIZE: String = "the title's", Host, Experimental, Value,
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,
-        "Longest step of the title's world in a frame in ms, 67 to 100 (its own is 66.7: slow motion below 15 fps); 0 = its own";
+        "Longest step of the title's world in a frame in ms, 67 to 250 (over 100: game library with step_patch.py); 0 = its own";
     WORLD_STEP_WAITS: Int = "0", Host, Experimental, Value,
         "With more reads waiting than this (100) WORLD_STEP_MS is the title's own, until none has waited for 1 s; 0 off";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
