@@ -755,7 +755,7 @@ super::switches! {
     TRACE_KIT: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each console kit feature the title uses that the host does not handle";
     TRACE_MEMORY: Int = "unset", Gpu, Diagnostic, Value,
-        "Seconds between memory-by-kind log lines; 0 is off; a non-number means 10. Each report stops the game about a second";
+        "Seconds between memory-by-kind log lines; each stops the game for about a second; 0 or a non-number is off";
     TRACE_MESH_COUNTS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs mesh dispatch group counts and count-buffer values read from title memory, with a tally";
     TRACE_MISSING: Int = "unset", Gpu, Diagnostic, Value,

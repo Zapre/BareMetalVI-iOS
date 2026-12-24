@@ -410,7 +410,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_HELD_WRITES` | bool | off | set | diagnostic | Once a queue head is held on a value for 3 s: where the writes it waits for are, and the held backlogs |
 | `BAREMETAL_TRACE_IC` | int | unset | value | diagnostic | Traces the irradiance cache verify pass one frame in N; empty or 0 is off; a non-number means 16 |
 | `BAREMETAL_TRACE_KIT` | bool | off | set | diagnostic | Logs each console kit feature the title uses that the host does not handle |
-| [`BAREMETAL_TRACE_MEMORY`](#baremetal_trace_memory) | int | unset | value | diagnostic | Seconds between memory-by-kind log lines; 0 is off; a non-number means 10. Each report stops the game about a second |
+| [`BAREMETAL_TRACE_MEMORY`](#baremetal_trace_memory) | int | unset | value | diagnostic | Seconds between memory-by-kind log lines; each stops the game for about a second; 0 or a non-number is off |
 | `BAREMETAL_TRACE_MESH_COUNTS` | bool | off | set | diagnostic | Logs mesh dispatch group counts and count-buffer values read from title memory, with a tally |
 | `BAREMETAL_TRACE_MISSING` | int | unset | value | diagnostic | Logs the first calls of unimplemented object methods; value: bytes shown behind argument 3 (0x40) |
 | `BAREMETAL_TRACE_MISSING_CALLS` | int | 12 | value | diagnostic | Calls logged per unimplemented method slot; a non-number means 12 (needs `BAREMETAL_TRACE_MISSING`) |
@@ -1639,7 +1639,7 @@ Unset: off, on a phone too. (Until 25 December 2026 the phone's defaults filled 
 
 ## Values
 
-`<seconds>` between samples. `0` is off. A value that is not a number means 10.
+`<seconds>` between samples. `0` and anything that is not a number (`off`, `unset`, an empty value) are off.
 
 ## What it logs
 

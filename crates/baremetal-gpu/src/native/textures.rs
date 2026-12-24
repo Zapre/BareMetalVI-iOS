@@ -5275,7 +5275,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && !self.host.ever_unordered(key)
     }
 
-    /// `BAREMETAL_TRACE_MEMORY=<seconds>` (0: off; 10 if not a number): what the host's GPU memory holds,
+    /// `BAREMETAL_TRACE_MEMORY=<seconds>` (0 or no number: off): what the host's GPU memory holds,
     /// by kind, every that many seconds: texture copies (count, host MiB as Metal counts them,
     /// title MiB) by what they are, by format and by size; how many cover the same title memory
     /// (by pool offset: the same range, the same start, any overlap) or hold identical bytes (the
