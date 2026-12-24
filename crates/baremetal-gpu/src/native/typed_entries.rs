@@ -56,6 +56,15 @@ impl TypedEntries {
         Some(all)
     }
 
+    /// Whether every entry lies below `ends`, the declared length of each root slot's table.
+    pub(super) fn within(&self, ends: &[u16; 16]) -> bool {
+        self.slots.iter().zip(ends).all(|(table, &end)| {
+            let end = usize::from(end).min(ENTRIES);
+            let last = table.iter().rposition(|w| *w != 0).map_or(0, |n| n * 64 + 64 - table[n].leading_zeros() as usize);
+            last <= end
+        })
+    }
+
     /// The entries by root slot, for tests and tools.
     #[cfg(test)]
     pub(super) fn list(&self) -> Vec<(usize, usize)> {

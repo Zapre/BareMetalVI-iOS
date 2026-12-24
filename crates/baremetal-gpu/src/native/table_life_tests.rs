@@ -43,7 +43,11 @@ struct World {
     /// The programs say which entries they open as typed buffers, which the hosts after the first
     /// go by (`BAREMETAL_TYPED_VIEWS=entry`).
     by_entry: bool,
+    /// One world at a time: they take their views from one table, where a freed one goes to the next that asks.
+    _alone: std::sync::MutexGuard<'static, ()>,
 }
+
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What a slot holds. Memory a host made for itself has no address both know.
 #[derive(Debug, PartialEq)]
@@ -60,6 +64,7 @@ struct Slot {
 impl World {
     /// `keep`: both switches on that keep a slot whose pages stayed as they were, else as the environment has them.
     fn new(seed: u64, hosts: &[(PrepMode, usize)], keep: bool) -> World {
+        let alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut records = vec![0u32; SLOTS * 8];
         let start = records.as_mut_ptr() as u64;
         let hosts = hosts.iter().map(|&(quick, ahead)| {
@@ -84,7 +89,7 @@ impl World {
         let base = 0x5e00_0000_0000 + (seed as usize & 0xffff) * 0x1_0000;
         let mut w = World {
             rng: Rng(seed | 1), hosts, records, views: Vec::new(), pools: Vec::new(), next_pool: 0,
-            keys: std::array::from_fn(|n| base + n * 0x100), frame: 100, by_entry: false,
+            keys: std::array::from_fn(|n| base + n * 0x100), frame: 100, by_entry: false, _alone: alone,
         };
         (0..3).for_each(|_| w.make_pool());
         (0..14).for_each(|_| w.map());
@@ -365,6 +370,10 @@ impl World {
             let mut binding = Binding { table_entries: vec![(0, width)], typed_buffers: self.rng.below(2) == 0, ..Binding::default() };
             if self.by_entry {
                 binding.typed_entries = self.opened(width);
+                // The program names every entry it declares.
+                let mut reads = TypedEntries::default();
+                assert!((0..width as u32).all(|n| reads.add(0, n)));
+                binding.table_reads = Some(reads);
                 binding.heap_typed_buffers = binding.typed_buffers && self.rng.below(3) == 0;
             }
             for (h, heap) in &self.hosts {
@@ -399,6 +408,86 @@ fn looking_ahead_leaves_every_slot_as_it_was() {
         assert!(looked(1) > 1_000 && looked(2) > looked(1), "too little was looked at ahead");
         assert_eq!((looked(0), looked(3)), (0, 0), "nothing is looked at with the switch off");
     }
+}
+
+/// `BAREMETAL_TABLE_REACH=declared`: every entry the programs declare shows the same as with at least
+/// 16 checked, over submissions whose tables overlap, and the title's other entries are left alone.
+#[test]
+fn a_table_checked_as_far_as_declared_shows_the_same() {
+    use crate::native::table_reach::{FORCED, Mode};
+    const MODES: [Mode; 3] = [Mode::Floor, Mode::Declared, Mode::Check];
+    let (mut bound, mut shorter) = (0, 0);
+    for seed in 1..=4u64 {
+        let mut w = World::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1, &[(PrepMode::On, 0); 3], false);
+        for step in 0..1200 {
+            w.frame += 1;
+            w.write();
+            (0..w.rng.below(4)).for_each(|_| w.event());
+            let frame = w.frame;
+            w.each(|h| {
+                h.submissions.set(h.submissions.get() + 1);
+                h.refresh_spans();
+                h.forget_released();
+                h.follow_title_pages();
+                h.let_go_of_pools();
+                h.release_gone_runs_at(frame);
+                h.prep_scope.set(h.prep_scope.get() + 1);
+            });
+            let tables: Vec<_> = (0..1 + w.rng.below(12)).map(|_| {
+                let (at, width) = (w.rng.below(SLOTS as u64) as usize, w.rng.below(24) as usize);
+                let mut reads = TypedEntries::default();
+                (0..width as u32).for_each(|n| assert!(n % 5 == 3 || reads.add(0, n)));
+                // Now and then one whose reads nobody knows, or that lie past what it declares.
+                let known = w.rng.below(6);
+                let reads = match known {
+                    0 => None,
+                    1 => {
+                        assert!(reads.add(0, width as u32));
+                        Some(reads)
+                    }
+                    _ => Some(reads),
+                };
+                let typed_buffers = w.rng.below(3) == 0;
+                (at, width, Binding { table_entries: vec![(0, width)], typed_buffers, table_reads: reads, ..Binding::default() })
+            }).collect();
+            let mut scopes = Vec::new();
+            w.hosts.iter().for_each(|(h, _)| scopes.push(h.clean_tables.begin(true)));
+            for (at, width, binding) in &tables {
+                for ((h, heap), mode) in w.hosts.iter().zip(MODES) {
+                    FORCED.set(Some(mode));
+                    let root = [Some(Root::Table(heap.clone(), *at))];
+                    h.remirror_tables(&root, Some(binding));
+                    h.materialize_typed_buffers(&root, Some(binding), Some(heap));
+                }
+                FORCED.set(None);
+                for (n, i) in (1..3).flat_map(|n| (*at..(at + width).min(SLOTS)).map(move |i| (n, i))) {
+                    let [a, b] = [w.slot(0, i), w.slot(n, i)];
+                    // One emptied after an attempt that failed, whose view the title has freed or whose
+                    // memory it has unmapped shows nothing, or what an earlier table made of it.
+                    let record = w.hosts[0].0.entry_record(&w.hosts[0].1, i);
+                    let gone = record == [0; 12]
+                        || crate::descriptor::view_records().get(record).is_err();
+                    let nothing = |s: &Slot| s.entry.is_none_or(|e| e == (None, 0));
+                    if (gone || a.unmapped || b.unmapped) && (nothing(&a) || nothing(&b)) {
+                        continue;
+                    }
+                    let shown = |s: &Slot| (s.entry, s.words, s.stamp.map(|s| s.0), s.title.map(|t| (t.0, t.1)));
+                    // One whose memory is gone keeps what its slot showed before, whichever that was.
+                    if a.pending.is_some() && a.pending == b.pending {
+                        continue;
+                    }
+                    assert!(shown(&a) == shown(&b), "seed {seed} step {step}, host {n}, entry {} of {width}:\n{a:x?}\n{b:x?}", i - at);
+                }
+                bound += 1;
+            }
+            drop(scopes);
+        }
+        let writes = |n: usize| w.hosts[n].0.backend.writes.get();
+        assert_eq!(writes(0), writes(2), "check changes nothing");
+        shorter += usize::from(writes(1) * 10 < writes(0) * 9);
+        w.keys.iter().for_each(|&key| crate::descriptor::forget(key));
+    }
+    assert!(bound > 20_000 && shorter == 4, "{bound} tables, less written in {shorter} worlds");
 }
 
 /// `BAREMETAL_MIRROR_KEEP` and `BAREMETAL_DISJOINT_SLOTS` together: in this world a host without the quick run wrote a

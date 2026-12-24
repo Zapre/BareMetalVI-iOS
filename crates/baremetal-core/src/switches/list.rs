@@ -454,6 +454,8 @@ super::switches! {
         "Wired memory past its ceiling counts only as far as less than this many MiB are free or in file pages; serve 1280";
     TABLE_AHEAD: String = "0", Gpu, Experimental, Value,
         "Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none";
+    TABLE_REACH: Enum = "floor", Gpu, Experimental, Value,
+        "declared: a bound table is checked as far as its shaders declare it, not at least 16 entries; check: counts the rest";
     TYPED_VIEWS: Enum = "program", Gpu, Experimental, Value,
         "entry: textures only for table entries a program opens as typed buffers; entry,quick: the others take the quick path";
     BUDGET_RECOUNT: Int = "256", Gpu, Experimental, Value,
