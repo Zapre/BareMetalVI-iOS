@@ -326,7 +326,9 @@ fn all_finds_a_cloth_draw_without_its_hash() {
     let found = lines(&d, &named(Some("all")), NAME, mesh);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].starts_with("cloth: pipeline=mesh 33298f350b29352f scale=0.00390625 rows=[7, 9, 255] lookup=on table{index=0 "), "{}", found[0]);
-    assert!(found[0].ends_with("} frame=0 left_out=0"), "{}", found[0]);
+    // The picture is counted for the whole process: another test may have presented some.
+    let picture = crate::frame::current();
+    assert!(found[0].ends_with(&format!("}} frame={picture} left_out=0")), "{}", found[0]);
     // A list without its hash does not find it, and one with it does.
     assert!(lines(&d, &named(Some("aca064965cbaebb7")), NAME, mesh).is_empty());
     assert_eq!(lines(&d, &named(Some("33298f350b29352f")), NAME, mesh).len(), 1);
