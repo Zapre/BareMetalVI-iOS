@@ -176,7 +176,22 @@ struct State {
     dequeued: u32,
     /// Commands refused as their stream's queue was full, since the decoding thread last looked.
     refused: u32,
+    /// Deactivations that wait for the decoding thread, per stream.
+    stopping: Vec<u32>,
     closing: bool,
+}
+
+/// What the decoding thread leaves out, by the switches of a start.
+#[derive(Clone, Copy, Default)]
+struct Lean {
+    /// `BAREMETAL_SOUND_STOPPED_SKIP`: a packet whose sound the title stops behind it is not decoded.
+    skip_stopped: bool,
+}
+
+impl Lean {
+    fn of_switches() -> Lean {
+        Lean { skip_stopped: baremetal_core::switches::SOUND_STOPPED_SKIP.on() }
+    }
 }
 
 /// A command as the decoding thread runs it.
@@ -201,6 +216,10 @@ pub extern "system" fn XApuConnect(
     output: *mut ConnectOutput,
     handle: *mut *mut Connection,
 ) -> HRESULT {
+    connect(input, output, handle, Lean::of_switches())
+}
+
+fn connect(input: *const ConnectInput, output: *mut ConnectOutput, handle: *mut *mut Connection, lean: Lean) -> HRESULT {
     if input.is_null() || output.is_null() || handle.is_null() {
         return E_INVALIDARG;
     }
@@ -261,6 +280,7 @@ pub extern "system" fn XApuConnect(
             commands: 0,
             dequeued: 0,
             refused: 0,
+            stopping: vec![0; streams],
             closing: false,
         }),
         work: Condvar::new(),
@@ -269,7 +289,7 @@ pub extern "system" fn XApuConnect(
         let (shared, options, event) = (shared.clone(), input.options, event as usize);
         std::thread::Builder::new()
             .name("baremetal Opus decoder".into())
-            .spawn(move || decode_commands(&shared, streams, options, event))
+            .spawn(move || decode_commands(&shared, streams, options, event, lean))
     };
     let Ok(decoder) = decoder else {
         if !event.is_null() {
@@ -341,19 +361,9 @@ pub extern "system" fn XApuEnqueueCommand(
     };
     let now = Instant::now();
     let mut state = lock(connection);
-    let stream = id.stream as usize;
-    if stream >= state.streams {
-        return INVALID_STREAM;
+    if let Err(refusal) = file(&mut state, connection.per_stream, id, job, now) {
+        return refusal;
     }
-    if state.queued[stream] >= connection.per_stream {
-        state.refused = state.refused.saturating_add(1);
-        return QUEUE_FULL;
-    }
-    state.queued[stream] += 1;
-    state.commands = state.commands.wrapping_add(1);
-    let number = state.first + state.results.len() as u64;
-    state.results.push_back(None);
-    state.commands_waiting.push_back((number, id, job, now));
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
@@ -363,12 +373,51 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
+/// Puts a command at the end of the queue, with the place of its result.
+fn file(state: &mut State, per_stream: u32, id: CommandId, job: Command, now: Instant) -> Result<(), HRESULT> {
+    let stream = id.stream as usize;
+    if stream >= state.streams {
+        return Err(INVALID_STREAM);
+    }
+    if state.queued[stream] >= per_stream {
+        state.refused = state.refused.saturating_add(1);
+        return Err(QUEUE_FULL);
+    }
+    state.queued[stream] += 1;
+    state.stopping[stream] += u32::from(matches!(job, Command::Deactivate));
+    state.commands = state.commands.wrapping_add(1);
+    let number = state.first + state.results.len() as u64;
+    state.results.push_back(None);
+    state.commands_waiting.push_back((number, id, job, now));
+    Ok(())
+}
+
+/// The next command for the decoding thread, and whether it is a packet of a sound that is stopped behind it.
+///
+/// The queue is in the order the commands came, so a deactivation that waits for a stream is behind every packet
+/// of that stream taken before it. The title has let the sound go by then: it marks the stream as going at the
+/// call that deactivates it (+0x4f20900) and from there on takes no packet's result for it (+0x4eaa8b8), and it
+/// gives the packet's place in the connection's memory to the next sound at once. Decoding it is work for nothing.
+fn take(state: &mut State) -> Option<(u64, CommandId, Command, Instant, bool)> {
+    let (number, id, job, asked) = state.commands_waiting.pop_front()?;
+    let stopping = &mut state.stopping[id.stream as usize];
+    let stopped = match job {
+        Command::Deactivate => {
+            *stopping -= 1;
+            false
+        }
+        Command::Process(_) => *stopping > 0,
+        _ => false,
+    };
+    Some((number, id, job, asked, stopped))
+}
+
 /// The connection's decoding thread: runs the commands in the order they
 /// came and files each result in its place. The console's decoder is
 /// hardware, and the title polls for results; decoding on the title's
 /// thread held it (and the connection's lock) for 32-121 ms a second on the
 /// phone. The title's mixer plays silence where a packet comes too late.
-fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) -> Watch {
+fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, lean: Lean) -> Watch {
     if let Some(class) = crate::thread_class::sound_decoder() {
         tracing::info!(class, "audio decoder: its thread stands right under the title's mixer (BAREMETAL_THREAD_CLASSES=sound)");
     }
@@ -379,8 +428,9 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) 
     let mut spare: [Vec<OpusDecoder>; 2] = [Vec::new(), Vec::new()];
     // Where a packet is decoded before the frames kept are copied out.
     let mut pcm = vec![0f32; MAX_FRAMES * 2];
+    let mut left_out = LeftOut::new(Instant::now());
     loop {
-        let (number, id, job, asked) = {
+        let (number, id, job, asked, stopped) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut state = shared
                 .work
@@ -390,7 +440,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) 
                 return watch;
             }
             watch.taken(state.commands_waiting.len(), std::mem::take(&mut state.refused));
-            let Some(next) = state.commands_waiting.pop_front() else {
+            let Some(next) = take(&mut state) else {
                 continue;
             };
             next
@@ -436,6 +486,12 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) 
             }
             Command::Notify => {}
             Command::Process(command) => match decoder {
+                Some(_) if stopped && lean.skip_stopped => {
+                    // No frames: the stream's decoder is reset before another sound gets it, and nobody reads
+                    // the output.
+                    (result.input, result.input_length, result.output) = (command.input, command.input_length, command.output);
+                    left_out.packet();
+                }
                 Some(d) => {
                     let begun = Instant::now();
                     process(d, &mut pcm, options, &command, &mut result);
@@ -460,9 +516,46 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) 
             // Our event, closed only after this thread ends.
             SetEvent(event as HANDLE);
         }
-        watch.log(Instant::now());
+        let now = Instant::now();
+        watch.log(now);
+        left_out.log(now);
     }
 }
+
+/// Time between two lines of [`LeftOut`].
+const TOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Packets of stopped sounds that were not decoded (`BAREMETAL_SOUND_STOPPED_SKIP`), for a line when there were any.
+struct LeftOut {
+    since: Instant,
+    packets: u32,
+}
+
+impl LeftOut {
+    fn new(now: Instant) -> LeftOut {
+        LeftOut { since: now, packets: 0 }
+    }
+
+    fn packet(&mut self) {
+        self.packets += 1;
+        #[cfg(test)]
+        LEFT_OUT.fetch_add(1, Relaxed);
+    }
+
+    fn log(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.since) < TOLD_EVERY {
+            return;
+        }
+        if self.packets > 0 {
+            tracing::info!(packets = self.packets, "audio decoder: packets of sounds the title had stopped were not decoded (BAREMETAL_SOUND_STOPPED_SKIP)");
+        }
+        *self = LeftOut::new(now);
+    }
+}
+
+/// Packets left out as their sound was stopped.
+#[cfg(test)]
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Activations that took a kept decoder.
 #[cfg(test)]
@@ -1044,5 +1137,131 @@ mod tests {
         assert_eq!((counts.streams, counts.begun, counts.packets, counts.bad, counts.refused), (1, 1, 1, 0, 0));
         assert!(counts.busy > std::time::Duration::ZERO && counts.busy <= counts.longest && counts.waiting >= 1);
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// A 20 ms mono packet of a tone, as the title's sounds are.
+    fn tone_packet(hz: f32) -> Vec<u8> {
+        let tone: Vec<f32> = (0..960).map(|i| (i as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 0.4).collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        packet[..n].to_vec()
+    }
+
+    fn connected(streams: u32, per_stream: u32, lean: Lean) -> (*mut Connection, *mut u8) {
+        let input = ConnectInput { process: DECODE_OPUS, streams, commands_per_stream: per_stream, memory: 0x10_4000, frames_per_output: 0, options: 1 };
+        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(connect(&input, &mut output, &mut handle, lean), S_OK);
+        (handle, output.memory.cast())
+    }
+
+    fn activation(stream: u32) -> Activate {
+        Activate { id: id(ACTIVATE, stream), channels: 1, init_length: 0, init: std::ptr::null(), start_pitch: 1.0, processing_length: 0, processing: std::ptr::null_mut() }
+    }
+
+    fn result_of(handle: *mut Connection) -> ApuResult {
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(dequeue(handle, result.as_mut_ptr()), S_OK);
+        // SAFETY: written by `XApuDequeueResult`.
+        unsafe { result.assume_init() }
+    }
+
+    /// The title stops a sound while a packet of it still waits for the decoder: with the switch that packet is
+    /// not decoded and its place in the memory, which the title gives to the next sound at once, is not written;
+    /// the result still comes, in its turn, and the stream's next sound decodes as on a new decoder. Without the
+    /// switch the packet is decoded as before.
+    #[test]
+    fn a_packet_of_a_sound_stopped_behind_it_is_not_decoded() {
+        let packet = tone_packet(700.0);
+        for skip in [true, false] {
+            let (handle, base) = connected(4, 2, Lean { skip_stopped: skip });
+            // SAFETY: inside the connection memory.
+            unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, packet.len()) };
+            let give = |command: *const CommandId| assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
+            let packet_into = |stream, at: usize| Process { id: id(PROCESS, stream), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 0, frame_count: 960, input_length: packet.len() as u32, input: base, output_length: 960 * 4, output: base.wrapping_add(at) };
+            let samples = |at: usize| {
+                // SAFETY: 960 mono frames inside the connection memory.
+                unsafe { std::slice::from_raw_parts(base.wrapping_add(at).cast::<f32>(), 960) }.to_vec()
+            };
+            // What a new decoder makes of the packet, on stream 1.
+            let (first, fresh_packet) = (activation(1), packet_into(1, 0x20000));
+            give((&raw const first).cast());
+            give((&raw const fresh_packet).cast());
+            assert_eq!((result_of(handle).error, { result_of(handle).frames }), (S_OK, 960));
+            let fresh = samples(0x20000);
+            assert!(fresh.iter().any(|s| s.abs() > 0.01));
+
+            let begin = activation(0);
+            give((&raw const begin).cast());
+            assert_eq!({ result_of(handle).error }, S_OK);
+            let left_out = LEFT_OUT.load(Relaxed);
+            {
+                // Both under one lock, so the thread sees the packet with its sound's end behind it.
+                // SAFETY: a connection from `XApuConnect`.
+                let connection = unsafe { &*handle };
+                let mut state = lock(connection);
+                let now = Instant::now();
+                file(&mut state, 2, id(PROCESS, 0), Command::Process(packet_into(0, 0x30000)), now).unwrap();
+                file(&mut state, 2, id(DEACTIVATE, 0), Command::Deactivate, now).unwrap();
+                drop(state);
+                connection.shared.work.notify_one();
+            }
+            let (stopped, end) = (result_of(handle), result_of(handle));
+            let (kind, error, frames, length, input, output) = (stopped.id.kind, stopped.error, stopped.frames, stopped.output_length, stopped.input, stopped.output);
+            assert_eq!((kind, error, input, output), (PROCESS, S_OK, base.cast_const(), base.wrapping_add(0x30000)));
+            let (kind, error) = (end.id.kind, end.error);
+            assert_eq!((kind, error), (DEACTIVATE, S_OK));
+            if skip {
+                assert_eq!((frames, length), (0, 0), "a packet of a stopped sound was decoded");
+                assert!(samples(0x30000).iter().all(|s| *s == 0.0), "its output was written");
+                assert_eq!(LEFT_OUT.load(Relaxed), left_out + 1);
+            } else {
+                assert_eq!((frames, length, samples(0x30000) == fresh), (960, 960 * 4, true));
+            }
+            // The stream's next sound: its decoder is as new, whether the last packet went through it or not.
+            let (again, next) = (activation(0), packet_into(0, 0x40000));
+            give((&raw const again).cast());
+            give((&raw const next).cast());
+            assert_eq!((result_of(handle).error, { result_of(handle).frames }), (S_OK, 960));
+            assert_eq!(samples(0x40000), fresh);
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// Only a packet with its own stream's deactivation behind it is one of a stopped sound: not one of another
+    /// stream, not one of the stream's next sound, and no command but a packet.
+    #[test]
+    fn only_packets_in_front_of_their_streams_end_are_of_a_stopped_sound() {
+        let mut state = State { streams: 3, queued: vec![0; 3], results: VecDeque::new(), first: 0, commands_waiting: VecDeque::new(), commands: 0, dequeued: 0, refused: 0, stopping: vec![0; 3], closing: false };
+        let packet = |stream| Command::Process(Process { id: id(PROCESS, stream), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 0, frame_count: 960, input_length: 0, input: std::ptr::null(), output_length: 0, output: std::ptr::null_mut() });
+        let now = Instant::now();
+        // Stream 0: a packet, its end, the next sound with a packet, its end. Stream 1 goes on. Stream 2 only ends.
+        let commands = [
+            (0, Command::Activate(1), false),
+            (0, packet(0), true),
+            (1, packet(1), false),
+            (0, Command::Deactivate, false),
+            (0, Command::Activate(1), false),
+            (0, Command::Notify, false),
+            (0, packet(0), true),
+            (2, Command::Deactivate, false),
+            (0, Command::Deactivate, false),
+            (0, Command::Activate(1), false),
+            (0, packet(0), false),
+            (1, packet(1), false),
+        ];
+        let stopped: Vec<bool> = commands.iter().map(|c| c.2).collect();
+        for (stream, job, _) in commands {
+            file(&mut state, 16, id(0, stream), job, now).unwrap();
+        }
+        assert_eq!(state.stopping, [2, 0, 1]);
+        let taken: Vec<bool> = std::iter::from_fn(|| take(&mut state)).map(|t| t.4).collect();
+        assert_eq!(taken, stopped);
+        assert_eq!(state.stopping, [0, 0, 0]);
+        // A refused command is not counted as waiting.
+        state.queued[1] = 2;
+        assert_eq!(file(&mut state, 2, id(DEACTIVATE, 1), Command::Deactivate, now), Err(QUEUE_FULL));
+        assert_eq!(state.stopping, [0, 0, 0]);
     }
 }
