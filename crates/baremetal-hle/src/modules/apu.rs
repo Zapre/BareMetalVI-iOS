@@ -1389,4 +1389,212 @@ mod tests {
         repeats.due(at(140_000));
         assert!(repeats.seen.is_empty());
     }
+
+    /// Not a test: the core time of the title's sound packets for a scene with 235 voices, as the title drives
+    /// the decoder (256 streams, 128 places, one packet of a voice at a time, results taken every 256 samples).
+    ///
+    /// `cargo test --release -p baremetal-hle --lib -- --ignored --nocapture core_time_of_235_voices`
+    ///
+    /// In the environment (names of this measurement, no switches): `OPUS_BENCH_PACKETS=<file>`: packets of the
+    /// title's own files instead of made ones (`OPKT`, a count, then for each sound a byte of channels, two
+    /// unused, a count and its packets, each behind its length in two bytes). `OPUS_BENCH_VOICES`, `_SECONDS`,
+    /// `_LIFE_MS` (a voice's mean life, 0 = it never ends) and `_LATE` (the decoder has its work done, and
+    /// results are taken, only every so many blocks: a decoder that is behind by up to that).
+    #[test]
+    #[ignore = "a measurement"]
+    fn core_time_of_235_voices() {
+        let number = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let (voices, seconds) = (number("OPUS_BENCH_VOICES", 235) as usize, number("OPUS_BENCH_SECONDS", 10));
+        let (life_ms, late) = (number("OPUS_BENCH_LIFE_MS", 0), number("OPUS_BENCH_LATE", 1).max(1));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // The sounds: the title's own, or tones with noise at the title's rate of bits.
+        let sounds: Vec<Vec<Vec<u8>>> = match std::env::var("OPUS_BENCH_PACKETS") {
+            Ok(path) => {
+                let d = std::fs::read(path).unwrap();
+                assert_eq!(&d[..4], b"OPKT");
+                let mut at = 8;
+                (0..u32::from_le_bytes(d[4..8].try_into().unwrap()))
+                    .map(|_| {
+                        let (channels, count) = (d[at], u32::from_le_bytes(d[at + 3..at + 7].try_into().unwrap()));
+                        at += 7;
+                        let packets: Vec<Vec<u8>> = (0..count)
+                            .map(|_| {
+                                let len = u16::from_le_bytes([d[at], d[at + 1]]) as usize;
+                                at += 2 + len;
+                                d[at - len..at].to_vec()
+                            })
+                            .collect();
+                        (channels == 1).then_some(packets)
+                    })
+                    .flatten()
+                    .collect()
+            }
+            Err(_) => (0..24)
+                .map(|n| {
+                    let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+                    encoder.bitrate_bps = 48_000;
+                    let hz = 90.0 + 37.0 * n as f32;
+                    (0..150)
+                        .map(|p| {
+                            let pcm: Vec<f32> = (0..960)
+                                .map(|i| {
+                                    let t = (p * 960 + i) as f32 / 48_000.0;
+                                    let noise = (random() >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                                    0.3 * (t * hz * std::f32::consts::TAU).sin() + 0.1 * (t * hz * 5.3).sin() + 0.2 * noise
+                                })
+                                .collect();
+                            let mut packet = [0u8; 1500];
+                            let n = encoder.encode(&pcm, 960, &mut packet).unwrap();
+                            packet[..n].to_vec()
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        assert!(!sounds.is_empty());
+        #[derive(Clone, Copy, PartialEq)]
+        enum Stream {
+            Free,
+            Activating,
+            Idle,
+            Decoding(usize),
+            Stopping,
+        }
+        struct Voice {
+            stream: usize,
+            sound: usize,
+            packet: usize,
+            ahead: i64,
+            ends: u64,
+        }
+        for skip in [false, true] {
+            let (handle, base) = connected(256, 2, Lean { skip_stopped: skip, repeats: false });
+            let mut streams = [Stream::Free; 256];
+            let mut places: Vec<usize> = (0..128).rev().collect();
+            let mut playing: Vec<Voice> = Vec::new();
+            let (mut calls, mut packets, mut left_out, mut dry) = (std::time::Duration::ZERO, 0u64, 0u64, 0u64);
+            let _ = take_decode_stats();
+            let (cpu_before, began) = (thread_time(handle), Instant::now());
+            let rounds = seconds * 48_000 / 256;
+            for round in 0..rounds {
+                let call = Instant::now();
+                // Results, as the title takes them at the start of a block.
+                if round % late == 0 {
+                    for _ in 0..XApuGetResultCount(handle, std::ptr::null_mut()) {
+                        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+                        // SAFETY: written by `XApuDequeueResult`.
+                        let result = unsafe { result.assume_init() };
+                        let (kind, stream, frames) = (result.id.kind, result.id.stream as usize, result.frames);
+                        match (kind, streams[stream]) {
+                            (DEACTIVATE, _) => streams[stream] = Stream::Free,
+                            (_, Stream::Stopping) => {
+                                if kind == PROCESS {
+                                    left_out += u64::from(frames == 0);
+                                }
+                            }
+                            (ACTIVATE, _) => streams[stream] = Stream::Idle,
+                            (PROCESS, Stream::Decoding(place)) => {
+                                places.push(place);
+                                streams[stream] = Stream::Idle;
+                                if let Some(v) = playing.iter_mut().find(|v| v.stream == stream) {
+                                    v.ahead += i64::from(frames);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Sounds that end are let go, with whatever waits for them; their places are free at once.
+                playing.retain(|v| {
+                    if v.ends > round {
+                        return true;
+                    }
+                    if let Stream::Decoding(place) = streams[v.stream] {
+                        places.push(place);
+                    }
+                    let end = id(DEACTIVATE, v.stream as u32);
+                    assert_eq!(XApuEnqueueCommand(handle, &raw const end, std::ptr::null_mut()), S_OK);
+                    streams[v.stream] = Stream::Stopping;
+                    false
+                });
+                while playing.len() < voices {
+                    let Some(stream) = streams.iter().position(|s| *s == Stream::Free) else { break };
+                    let begin = activation(stream as u32);
+                    assert_eq!(XApuEnqueueCommand(handle, (&raw const begin).cast(), std::ptr::null_mut()), S_OK);
+                    streams[stream] = Stream::Activating;
+                    let life = if life_ms == 0 { u64::MAX / 2 } else { 1 + random() % (2 * life_ms * 48 / 256) };
+                    let sound = (random() % sounds.len() as u64) as usize;
+                    playing.push(Voice { stream, sound, packet: (random() % sounds[sound].len() as u64) as usize, ahead: 0, ends: round + life });
+                }
+                // The block is mixed: every voice gives 256 samples, and asks for its next packet while its ring
+                // of 240 ms has room for one.
+                for v in &mut playing {
+                    dry += u64::from(v.ahead < 256 && streams[v.stream] != Stream::Activating);
+                    v.ahead = (v.ahead - 256).max(0);
+                    if streams[v.stream] != Stream::Idle || v.ahead > 11_520 - 960 {
+                        continue;
+                    }
+                    let Some(place) = places.pop() else { continue };
+                    let bytes = &sounds[v.sound][v.packet];
+                    v.packet = (v.packet + 1) % sounds[v.sound].len();
+                    // SAFETY: the place's 640 bytes of the connection memory, as the title lays it out.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(place * 0x280), bytes.len().min(0x280)) };
+                    let process = Process { id: id(PROCESS, v.stream as u32), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 0, frame_count: 960, input_length: bytes.len().min(0x280) as u32, input: base.wrapping_add(place * 0x280), output_length: 0xf00, output: base.wrapping_add(0x14000 + place * 0x1e00) };
+                    assert_eq!(XApuEnqueueCommand(handle, (&raw const process).cast(), std::ptr::null_mut()), S_OK);
+                    streams[v.stream] = Stream::Decoding(place);
+                    packets += 1;
+                }
+                calls += call.elapsed();
+                // A decoder that keeps up has all of it done before the next block; one that is behind has it
+                // done only when the title looks again.
+                // SAFETY: a connection from `XApuConnect`.
+                while round % late == late - 1 && lock(unsafe { &*handle }).results.iter().any(Option::is_none) {
+                    std::thread::yield_now();
+                }
+            }
+            let (wall, cpu) = (began.elapsed(), thread_time(handle).zip(cpu_before).map(|(a, b)| a - b));
+            let (decode_ns, decoded) = take_decode_stats();
+            let per = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / seconds as f64;
+            println!(
+                "{voices} voices, {seconds} s of sound, stopped packets {}: {:.0} packets a second asked, {decoded} decoded, {left_out} left out, {dry} dry blocks | decoding {:.1} ms a second of sound ({:.1} us a packet), the decoder's thread {} ms, the title's calls {:.1} ms | took {:.1} s",
+                if skip { "left out" } else { "decoded" },
+                packets as f64 / seconds as f64,
+                decode_ns as f64 / 1e6 / seconds as f64,
+                decode_ns as f64 / 1e3 / decoded.max(1) as f64,
+                cpu.map_or("?".into(), |c| format!("{:.1}", per(c))),
+                per(calls),
+                wall.as_secs_f64()
+            );
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// The processor time the connection's decoding thread has had, where the system tells it.
+    fn thread_time(handle: *mut Connection) -> Option<std::time::Duration> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            unsafe extern "system" {
+                fn GetThreadTimes(thread: *mut c_void, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+            }
+            // SAFETY: a connection from `XApuConnect`, whose thread runs.
+            let thread = unsafe { &*handle }.decoder.as_ref()?.as_raw_handle();
+            let (mut created, mut ended, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+            // SAFETY: the thread's handle, and four counts of 100 ns to write.
+            (unsafe { GetThreadTimes(thread.cast(), &mut created, &mut ended, &mut kernel, &mut user) } != 0)
+                .then(|| std::time::Duration::from_nanos((kernel + user) * 100))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = handle;
+            None
+        }
+    }
 }
