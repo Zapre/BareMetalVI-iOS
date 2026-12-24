@@ -205,7 +205,6 @@ fn plan_waves<T: Copy>(
 #[allow(clippy::single_range_in_vec_init)] // one-range read and write sets read clearest as literals
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn wave(reads: &[Range<u64>], writes: &[Range<u64>]) -> Wave {
         Wave {
@@ -274,14 +273,18 @@ mod tests {
 
     #[test]
     fn compute_dependencies_resolve_only_complete_canonical_pool_ranges() {
-        let pools = PoolRanges(OnceCell::from(Rc::new(RefCell::new(BTreeMap::from([
-            (100, (200, 1000)),
-            (400, (500, 1000)),
-        ])))));
+        let mut map = super::super::alias_ranges::Pools::default();
+        map.insert(100, (200, 1000));
+        map.insert(400, (500, 1000));
+        let pools = PoolRanges(OnceCell::from(Rc::new(RefCell::new(map))));
         assert_eq!(pools.resolve(110, 10), Some(1010..1020));
         assert_eq!(pools.resolve(410, 10), Some(1010..1020));
         assert_eq!(pools.resolve(190, 11), None);
         assert_eq!(pools.resolve(210, 10), None);
         assert_eq!(pools.resolve(100, 0), None);
+        // A plan's lookups are laid out anew after a buffer went.
+        assert_eq!(pools.settled().unwrap().compared_near(410, 420), (1010, 1020));
+        pools.0.get().unwrap().borrow_mut().remove(&400);
+        assert_eq!(pools.settled().unwrap().compared_near(410, 420), (410, 420));
     }
 }
