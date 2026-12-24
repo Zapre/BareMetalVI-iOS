@@ -23,11 +23,13 @@ const HOLE: Duration = Duration::from_millis(40);
 /// A voice that asked for nothing this long stood still: it is not among the holes, of which one pause of the game
 /// would make a hundred.
 const STOOD: Duration = Duration::from_secs(2);
-/// So many packets after a suspected hole tell whether it was one: a mixer that fills the ring asks for them within
-/// [`BURST`], a voice that plays no faster than its sound takes 60 ms and more.
+/// So many packets after a suspected hole tell whether it was one. A mixer that fills the ring asks for each within
+/// [`BURST`] of the last, also with passes of 20 ms and more or a decoder that takes a pass; a voice slow enough to
+/// be suspected ([`HOLE`]) takes longer for each.
 const JUDGES: u32 = 3;
 const BURST: Duration = Duration::from_millis(45);
-/// No packet of any voice was asked for this long, with [`MANY`] active: the whole app stood, and no ring ran out.
+/// No packet of any voice was asked for this long, or one was with the decoder this long, with [`MANY`] active: the
+/// whole app stood, and no ring ran out.
 const HALT: Duration = Duration::from_millis(300);
 const MANY: usize = 8;
 /// A sound that begins with the opening of one that played to its end less than this before goes on with it.
@@ -213,7 +215,7 @@ impl Watch {
             return;
         };
         if let Some(last) = self.last.replace(there) {
-            let stood = asked.saturating_duration_since(last);
+            let stood = asked.saturating_duration_since(last).max(there.saturating_duration_since(begun));
             if stood >= HALT && self.active >= MANY {
                 counts.halts.add(stood);
                 for s in &mut self.streams {
@@ -229,8 +231,9 @@ impl Watch {
         let full = took >= plain && s.until.is_some_and(|u| there < u);
         s.pace = if full { (s.pace.max(plain) * 3 + took) / 4 } else { s.pace.min(took) };
         if let Some((why, hole, came, took_before)) = s.suspect.take() {
+            let slow = took > BURST;
             let (came, took) = (came + 1, took_before + took);
-            if took > BURST {
+            if slow {
                 // It was never short of anything: the title asks as soon as the ring has room for one more.
                 counts.slow += 1;
                 s.pace = took / came;
@@ -540,6 +543,39 @@ mod tests {
         feed(&mut watch, 3_000, 4_000, 5);
         (0..5).for_each(|i| watch.packet(5, at(4_000 + i * 10), at(4_000 + i * 10), at(4_000 + i * 10), Some((&[1], 960))));
         assert_eq!((watch.counts.unasked.count, watch.counts.halts.count), (1, 1));
+    }
+
+    /// The halt falls while the decoder has a packet, as it does one time in five: the orders behind it are no holes.
+    #[test]
+    fn a_halt_with_a_packet_at_the_decoder_is_one_too() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut watch = Watch::new(8, start);
+        (0..8).for_each(|s| watch.begun(s));
+        let feed = |watch: &mut Watch, from: u64, till: u64| {
+            for t in (from..till).step_by(20) {
+                (0..8).for_each(|s| watch.packet(s, at(t), at(t), at(t), Some((&t.to_le_bytes(), 960))));
+            }
+        };
+        feed(&mut watch, 0, 1_000);
+        watch.packet(0, at(1_000), at(1_000), at(2_100), Some((&[1], 960)));
+        (1..8).for_each(|s| watch.packet(s, at(1_000), at(2_100), at(2_100), Some((&[1], 960))));
+        feed(&mut watch, 2_110, 3_000);
+        let c = watch.counts;
+        assert_eq!((c.late.count, c.unasked.count, c.untold, c.halts.count), (0, 0, 0, 1));
+        assert_eq!(c.halts.time, Duration::from_millis(1_100));
+    }
+
+    /// A real hole on a busy phone: the mixer's passes behind it come 20 and 30 ms apart, not 10.
+    #[test]
+    fn a_hole_is_told_with_slow_passes_too() {
+        for every in [20, 30] {
+            let (mut watch, at) = begun();
+            give(&mut watch, &at, 0, 1);
+            give(&mut watch, &at, 200, 201);
+            (1..=6).for_each(|i| give(&mut watch, &at, 201 + i * every, 202 + i * every));
+            assert_eq!((watch.counts.unasked.count, watch.counts.slow), (1, 0), "a pass in {every} ms");
+        }
     }
 
     /// A sound that begins again as soon as it is over: how often, and the silence between.
