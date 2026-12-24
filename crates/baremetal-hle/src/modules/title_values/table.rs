@@ -163,6 +163,12 @@ const fn phase(name: &'static str, kind: u32, at: usize) -> Named {
 /// before one of them is left out, and knows the item by this place.
 pub(super) const CASCADES: usize = 0x84D_E7DA;
 
+/// Where the title has the passes that may go to its second queue (`queue_mask`). A reset makes targets by this
+/// word too (`hold`: before a reset it is the title's own again).
+pub(super) const QUEUE_MASK: usize = 0x76B_8FE0;
+/// The title's copy of [`QUEUE_MASK`] for the frame its render threads work on (+0x2629530).
+pub(super) const QUEUE_MASK_NOW: usize = QUEUE_MASK + 4;
+
 /// The names. A live tool of the PC side (`phone_live.py`) uses the same ones.
 pub(super) static NAMED: &[Named] = &[
     // Under this strength of the sun there is no sun shadow at all (+0x146da97).
@@ -226,8 +232,9 @@ pub(super) static NAMED: &[Named] = &[
     // latch gives 0 by itself while the byte +0xa943959 is 0, and of the fifteen places that ask, four ask for
     // a bit that 0xDE4F has clear (0x20, 0x80, 0x100, 0x2000), so the path without the queue runs in every
     // frame. The title ORs 0x42 into it (+0x5eb7410): bits are only cleared here, and one the title sets again
-    // is cleared again at the next frame's end.
-    ruled(at("queue_mask", 0x76B_8FE0, U32, 0.0, 65535.0), Rule::Mask),
+    // is cleared again at the next frame's end. The bit 0x200 is asked as well when targets are made: at the start
+    // and at every reset (+0x26204b0, +0x1d95620, +0x5793e50): their maker gets another number with the bit.
+    ruled(at("queue_mask", QUEUE_MASK, U32, 0.0, 65535.0), Rule::Mask),
     // Sound: voices mixed at most and what they may cost (+0x4dca10e, +0x4dca142); each sound updated
     // only in its turn (+0x148184d), when its number and the update's agree under a mask (+0x1481867):
     // without the mask that byte does nothing. The title clears the mask in every frame, after the

@@ -94,7 +94,9 @@ value back.
   debugger (23 December 2026, build 2141, 94 frames): the same picture, frames 4 to 7 % shorter, the graphics
   chip's time 5 to 8 % longer. Not tried from the start of a world, and not where the graphics chip is the
   limit. When the title sets bits again (+0x5eb7410 ORs `0x42` into it, at its start), they are cleared again at
-  the next frame's end, and what it wrote is its own number from then on.
+  the next frame's end, and what it wrote is its own number from then on. The bit `0x200` is also asked when
+  targets are made, at the start and at every reset (+0x5793e50), and they are made another way without it. So
+  before a reset the word and its copy are the title's own again, and what is made serves both ways.
 - `reflections` and `indirect` go from 1 to 0 only, once the title has made their targets. When the title
   makes its frame's resources anew (another resolution, back to the menu) it makes these targets only while
   the number is 1. It asks right before whether a reset is wanted, and that question is answered here: both

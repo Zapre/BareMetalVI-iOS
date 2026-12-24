@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 use super::super::sun_hold::last_map;
-use super::table::{CASCADES, Item, Kind, Place, Rule, budget, parse, put};
+use super::table::{CASCADES, Item, Kind, Place, QUEUE_MASK, QUEUE_MASK_NOW, Rule, budget, parse, put};
 use super::turns::Turns;
 use super::{MIXER, PHASES, POOL_SIZE, POOL_USED};
 
@@ -820,16 +820,27 @@ impl Holder {
     /// The title makes its frame's resources anew once this returns: the switches it makes targets by are its
     /// own again until the next frame's end.
     ///
+    /// So is `queue_mask`: some targets are made another way when their pass stays on the one queue (+0x5793e50),
+    /// and nobody has tried those, nor a pass on the second queue with them once the value is given back in play.
+    /// Made for two queues they serve both ways: so it was on the phone when the value came in play. The render
+    /// threads ask the copy of the word, and that is taken anew only as the next frame begins: it is the title's
+    /// own again too.
+    ///
     /// # Safety
     /// As [`Holder::frame`].
     pub(super) unsafe fn before_reset(&mut self) {
+        let queues = |h: &Held| h.item.place == Place::Image(QUEUE_MASK);
         for held in self
             .held
             .iter_mut()
-            .filter(|h| h.item.rule == Rule::Targets)
+            .filter(|h| h.item.rule == Rule::Targets || queues(h))
         {
             // SAFETY: a place of the image that was held before.
-            unsafe { held.give_back() };
+            let own = unsafe { held.give_back() };
+            if let Some(own) = own.filter(|_| queues(held)) {
+                // SAFETY: the word behind it, while no job records and the main thread waits.
+                unsafe { write(Kind::U32, self.base + QUEUE_MASK_NOW, own) };
+            }
         }
         self.forget_maps();
         // SAFETY: the caller's promise.
@@ -1903,6 +1914,44 @@ mod tests {
         let line = frame(&mut h, Some("")).unwrap();
         assert_eq!(line, "none held; given back: queue_mask=66");
         assert!(title.has("queue_mask=0x42") && title.has("sun_min=0.0005") && title.has("cascades=255"));
+    }
+
+    /// A reset makes targets by the queue mask, so it finds the title's own, in the word and in the copy the render
+    /// threads ask; the cascades, which nothing is made by, stay held. The next frame's end takes it away again.
+    #[test]
+    fn a_reset_finds_the_queue_mask_as_the_title_had_it() {
+        const NOW: &str = "@76B8FE4:u32=0xDE4F";
+        let mut title = Title::new();
+        for own in ["sun_min=0.0005", "cascades=255", "queue_mask=0xDE4F", NOW] {
+            title.set(own);
+        }
+        title.world(45, 0);
+        title.draw();
+        let mut h = holder(&mut title);
+        // Nothing of it is held: a reset touches neither word.
+        title.set("@76B8FE4:u32=0");
+        // SAFETY: the mock image.
+        unsafe { h.before_reset() };
+        assert!(title.has("queue_mask=0xDE4F") && title.has("@76B8FE4:u32=0"));
+        frame(&mut h, Some("queue_mask=0 cascades=0xF1"));
+        settled(&mut title, &mut h);
+        for _ in 0..2 {
+            // The title's next frame copies the word.
+            title.set("@76B8FE4:u32=0");
+            assert!(title.has("queue_mask=0") && title.has("cascades=0xF1"));
+            // It asks twice before a reset.
+            for _ in 0..2 {
+                // SAFETY: the mock image.
+                unsafe { h.before_reset() };
+                assert!(title.has("queue_mask=0xDE4F") && title.has(NOW) && title.has("cascades=0xF1"));
+            }
+            frame(&mut h, None);
+            for _ in 0..4 {
+                title.draw();
+                frame(&mut h, None);
+            }
+        }
+        assert!(title.has("queue_mask=0") && title.has("cascades=0xF1"));
     }
 
     /// Measured in the title: after the loading screen, play took its other map, whose far parts still held a
