@@ -137,6 +137,8 @@ struct Turned<'a> {
     views: [View; 3],
     texels: [Vec<(f32, Option<[f32; 2]>)>; 2],
     pictures: [Vec<[f32; 4]>; 2],
+    /// How far from the eye what the camera follows is taken to be (metres).
+    follow: f32,
 }
 
 impl<'a> Turned<'a> {
@@ -161,12 +163,13 @@ impl<'a> Turned<'a> {
             views,
             texels,
             pictures,
+            follow: 4.0,
         }
     }
 
     /// What carries the picture of the time `n` to the camera before it.
     fn before(&self, n: usize) -> Warp {
-        Warp::new(&self.views[n], &self.views[n - 1], -1.0, 4.0)
+        Warp::new(&self.views[n], &self.views[n - 1], -1.0, self.follow)
     }
 
     fn images(&self) -> [Image<'_>; 2] {
@@ -230,10 +233,10 @@ impl<'a> Turned<'a> {
         };
         let (before, to, ahead) = (self.before(2), self.view(part), part - 1.0);
         let shots = field.shots(&before);
-        let warp = Warp::new(&self.views[2], &to, ahead, 4.0);
+        let warp = Warp::new(&self.views[2], &to, ahead, self.follow);
         let older = Older {
             before: &before,
-            warp: &Warp::new(&self.views[1], &to, part, 4.0),
+            warp: &Warp::new(&self.views[1], &to, part, self.follow),
             flows: &older,
         };
         let marks = field.close_all(&field.land_all(&warp, shots));
@@ -524,5 +527,58 @@ fn a_camera_that_stands_shows_what_it_showed() {
         let (new, old) = (two.made(part, Rules::ALL), two.made(part, Rules::OLD));
         let off = (new.iter().zip(&old)).fold(0.0, |off: f32, (a, b)| off.max(apart(*a, *b)));
         assert!(off < 1.0e-3, "{part}: {off}");
+    }
+}
+
+/// A boat over water: the camera goes round it fast while it drives, and it goes along with the
+/// camera. At every moment it is where the camera has it, once, and the water turns behind it.
+#[test]
+fn what_the_camera_follows_stays_before_it_in_a_fast_turn() {
+    // 2.5 m a step, as at 25 m/s in a world that moves on by 100 ms a picture.
+    let drives = [0.0, 2.5, 0.0];
+    let boat = Ball {
+        at: [0.0, 0.0, -1.0],
+        radius: 1.5,
+        moves: drives,
+        told: true,
+    };
+    let world = World {
+        water: -0.12,
+        balls: vec![boat],
+        ..ROOM_ONLY
+    };
+    let turn = turn_of(200.0, LENS);
+    let views = [0.0f32, 1.0, 2.0].map(|n| {
+        let v = round(turn * n, 9.0);
+        View {
+            eye: add_scaled(v.eye, drives, n),
+            ..v
+        }
+    });
+    let two = Turned {
+        follow: 9.0,
+        ..Turned::new(&world, views)
+    };
+    let (shots, explained) = two.shots(Rules::ALL);
+    assert_eq!(shots, Shots::Unlike, "{explained}");
+    let [_, flows] = two.flows(Rules::ALL);
+    let along = flows.iter().filter(|f| f.near > 0.08 && f.along == 1.0);
+    assert!(along.count() > 100, "the boat goes along with the camera");
+    for part in [0.2, 0.4, 0.6, 0.8] {
+        let made = two.made(part, Rules::ALL);
+        let truth = world.picture(&two.view(part), 1.0 + part);
+        let ([whole, half], [one, _]) = (balls(&made), balls(&truth));
+        let is = |c: &[f32; 3]| c[2] > 0.9;
+        let off = made.iter().zip(&truth).filter(|(a, b)| is(a) != is(b));
+        let off = off.count();
+        let wall = two.wrong(&made, part, |hit| hit.along > 12.0);
+        println!(
+            "{part}: the boat {whole} and {half} of {one}, {off} elsewhere; wrong behind it {wall:.3}"
+        );
+        assert!(one > 1500 && off * 10 < one && half * 10 < one, "{part}");
+        assert!(
+            wall < 0.06,
+            "{part}: {wall} of what is behind it is not where it is"
+        );
     }
 }

@@ -420,7 +420,8 @@ impl Planes<'_> {
         // How near it was there: distance is measured along the view, so a turn alone changes it,
         // and what came from near the picture's edge is farther now. Behind that camera it was
         // not in the picture.
-        let behind = self.rules.there && !(grown > 0.0);
+        let in_front = grown > 0.0;
+        let behind = self.rules.there && !in_front;
         let there = if self.rules.there && !behind {
             rank(near / grown)
         } else {
@@ -564,8 +565,8 @@ impl Field<'_> {
         taken(self.flows[self.index(at)], shots)
     }
 
-    /// How much of a movement of its own what is at `p`, of `flow`, has that could be wrong, 0 to
-    /// 1. None if it does not move by itself and the picture before shows the same surface where the
+    /// How much of a movement of its own what is at `p`, of `flow`, has that could be wrong (0 to 1).
+    /// None if it does not move by itself and the picture before shows the same surface where the
     /// camera leaves it: then it has only changed its look. Another thing there is somebody the
     /// title tells no movement of.
     fn looks(&self, older: &Older, p: [f32; 2], flow: &Flow) -> f32 {
@@ -779,8 +780,8 @@ impl Field<'_> {
             return true;
         }
         let (was, grown) = older.before.lands(p, flow);
-        let there = self.cell(was);
-        if !(grown > 0.0) || !self.holds(there) {
+        let (there, in_front) = (self.cell(was), grown > 0.0);
+        if !in_front || !self.holds(there) {
             return false;
         }
         let it = older.flows[self.index(there)].by_camera();
