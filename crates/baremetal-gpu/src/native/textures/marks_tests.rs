@@ -156,6 +156,7 @@ pub(in crate::native::textures) fn submit(t: &mut Title<Recording>, named: &[usi
     let stamp = t.sync_serial + 1;
     for &key in named {
         let last = t.heap_read.insert(key, stamp);
+        t.named_firsts += u64::from(last.is_none());
         t.mark_named(key, last.is_none_or(|s| s + PAUSE < stamp));
     }
     t.sync_dirty();
