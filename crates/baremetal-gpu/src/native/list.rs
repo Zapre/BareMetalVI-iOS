@@ -1254,6 +1254,11 @@ impl TextureWords {
         Self { steps, whole: whole as u16, edge, indices, slots, records, shape, lost: self.lost }
     }
 
+    /// Whether they are of the records of a table.
+    pub(crate) fn of_records(&self) -> bool {
+        !self.records.is_empty()
+    }
+
     /// The buffer views (table and entry) read for each slot.
     pub(crate) fn slot_views(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
         self.steps[usize::from(self.whole)..].iter().filter_map(|s| match *s {

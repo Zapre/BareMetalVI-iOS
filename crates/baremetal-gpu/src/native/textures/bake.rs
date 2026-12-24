@@ -1596,6 +1596,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.flush_counts();
         self.seen_dep_records.clear();
         self.seen_dep_words.clear();
+        self.far_words.new_scan();
         self.found.clear();
         self.draws.clear_reuse();
         self.dispatches.clear_reuse();
@@ -1620,6 +1621,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.vvie_records.clear();
         self.seen_dep_records.clear();
         self.seen_dep_words.clear();
+        self.far_words.new_scan();
         self.found.clear();
         self.draws.clear_reuse();
         self.dispatches.clear_reuse();
@@ -1889,7 +1891,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
         if prepare && words::on() {
             let once = fast && !probe_only && deps.is_none();
-            words::name(&title.host, memory, b, heap, roots.clone(), far_words, once.then_some(title.sync_serial), |read| {
+            words::name(&title.host, memory, b, heap, roots.clone(), far_words, (title.sync_serial, once), |read| {
                 let Some(d) = deps.as_mut() else { return };
                 match read {
                     words::Read::Record(table, entry, record) if seen_dep_records.insert((table.start, entry, entry + 1)) => {

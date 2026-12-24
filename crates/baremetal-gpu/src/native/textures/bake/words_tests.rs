@@ -119,7 +119,7 @@ fn a_materials_textures_are_named_every_few_submissions() {
     let mut names = |serial: Option<u64>, draw: &Draw| {
         let mut n = Vec::new();
         let roots = draw.roots.iter().map(|(i, r)| (*i, RootRef::from_root(r)));
-        name(&d.s.t.host, &memory, &draw.b, &d.s.heap, roots, &mut memo, serial, |_| {}, |i| n.push(i));
+        name(&d.s.t.host, &memory, &draw.b, &d.s.heap, roots, &mut memo, (serial.unwrap_or(0), serial.is_some()), |_| {}, |i| n.push(i));
         n
     };
     let named: Vec<usize> = (1..=17).map(|serial| names(Some(serial), &d).len()).collect();

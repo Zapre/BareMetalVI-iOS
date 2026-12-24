@@ -250,7 +250,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_GUESS_GRAPHICS` | bool | off | set | experimental | Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders |
 | `BAREMETAL_HOLD_LIMIT` | int | unset | value | experimental | Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never |
 | `BAREMETAL_IMAGE_FORMATS` | bool | on | unless 0 | kill switch | 0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge) |
-| `BAREMETAL_KEPT_WORK` | bool | on | unless 0 | kill switch | Work not done in every picture (tiles, ground pages) finds its textures whole and read again; 0: known tiles only |
+| [`BAREMETAL_KEPT_WORK`](#baremetal_kept_work) | bool | on | unless 0 | kill switch | Work not done in every picture (tiles, ground pages) finds its textures whole and read again; 0: known tiles only |
 | `BAREMETAL_LAST_VALUE_WRITE` | bool | on | unless 0 | kill switch | 0: runs each value write (the title's GPU markers), also those a later one of its submission writes over |
 | `BAREMETAL_LIST_BINDS_LOCAL` | bool | on | unless 0 | kill switch | 0 records binds under the title lock; targets: target binds, clears leave it; queue: copies, creations too, 2027-01-06 |
 | `BAREMETAL_LIST_LOCAL` | bool | on | unless 0 | kill switch | 0 restores list recording under the title lock instead of the list-local path |
@@ -1032,6 +1032,47 @@ While a zone is walked, every thread that allocates waits: tenths of a second fo
 gigabyte (a guess, not measured; the line says how long it was). The first count has the
 Objective-C runtime set up every class there is, which takes some MiB for good, before the walk.
 
+### BAREMETAL_KEPT_WORK
+
+One gate for all work whose result the title keeps. Before the submission of such work is committed, every texture it names
+is on the host and shown, has all the levels its pages hold, and is read again if title memory has other bytes.
+
+Most work of a picture is done again in the next one, so a texture that is coarse or behind its memory for a moment does not
+matter. A tile of the shore copied into a map, a page of the ground painted into an atlas, or a person's colour tables packed
+into a target are done once, and keep what they read wrong.
+
+Which work that is, its pipeline's history says, not a list of programs: a dispatch, or a draw without a depth target, whose
+pipeline has not run in every picture lately (256 in a row, with one missed in 64 allowed). A new pipeline counts as such.
+The textures are those of its tables and those the scan before a submission follows, with the records of large tables
+([`BAREMETAL_TEXTURE_RECORDS`](BAREMETAL_TEXTURE_RECORDS.md)) and the chains of a person's program
+([`BAREMETAL_TEXTURE_WORDS`](BAREMETAL_TEXTURE_WORDS.md)).
+
+Up to 128 of them a submission nobody heard a write of are compared with their memory, since the title's own stores are heard
+by nobody: whole up to 16 KiB, by samples above. What such a dispatch writes over a texture through a view of a buffer is
+heard of once it has run. Nothing waits for the GPU or for an event.
+
+## Default
+
+On. It needs `BAREMETAL_TEXTURE_MARKS=1` to hear of writes, and does the rest without.
+
+## Values
+
+`0`: only the tile copies of [`BAREMETAL_TILE_COPIES`](../switches.md), whose programs are listed, find their textures so.
+
+## Measured effect
+
+None on a phone yet. On the PC (release build) 250 draws with a table of their own of eight textures take 1.4 ms, 0.7
+microseconds a texture; 250 dispatches of one table 20 microseconds; a page painted from a table of 107 records 74. Every
+ten seconds the log has a line "work whose result is kept" with what was named, what it would have lacked (`kept_empty`,
+`kept_small`, `kept_coarse`, `kept_behind`, `kept_silent`, `kept_turn`) and the time it took (`kept_us`).
+
+Not covered: bytes the GPU writes and work that reads them before it has run on the host; what a dispatch of every picture
+writes, or one through a root address; a write that falls between the samples of a texture over 16 KiB.
+
+## Added by
+
+The branch `energy/one-rule`, for tiles and pages that kept a texture's state of one moment.
+
 ### BAREMETAL_NATIVE_F16
 
 Translate 16-bit float multiply-adds as one native half operation.
@@ -1367,15 +1408,15 @@ programs runs either way.
 
 All records of the table are followed, 256 at most, since the numbers a page has are in the title's own maps. The table is read
 once a submission, whichever programs pick from it. Its textures are named every 8 submissions, and at once when the
-table or one of the heap entries it names was written. Submissions prepared on helper threads (`BAREMETAL_SUBMIT_AHEAD`) do
+table or one of the heap entries it names was written. A list that waits and is scanned on its own names them once itself. Submissions prepared on helper threads (`BAREMETAL_SUBMIT_AHEAD`) do
 not follow them.
 
 ## Measured effect
 
-None on a phone yet. In the 566 pixel programs a phone's log named it follows 162 indices in 64 programs, among them the
-three of the program that composes the ground's pages (none of its samples is lost now, 12 were) and three in each of the two
-programs of the ground looked at. 4,328 samples are still not followed. On the PC a table of 107 records with three textures each
-takes 80 microseconds a submission, and a further draw of it 0.3. All layers of the table stay in memory with their fine
+None on a phone yet. The program that composes the ground's pages lost 12 samples before and none now. In the 566 pixel
+programs a phone's log named, this follows 162 indices in 64 programs (layered materials, cars, eyes); 4,328 samples
+are still not followed. On the PC a table of 107 records with three textures each
+takes 80 to 110 microseconds a submission, and a further draw of it 0.4. All layers of the table stay in memory with their fine
 levels while the ground is drawn: `host_mib` of [`BAREMETAL_TRACE_GROUND`](BAREMETAL_TRACE_GROUND.md) says how much that is.
 
 ## Added by

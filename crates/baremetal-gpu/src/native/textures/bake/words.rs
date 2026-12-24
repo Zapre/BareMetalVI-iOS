@@ -137,7 +137,6 @@ pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
     // A program reads a few buffers, each many times.
     let views: [std::cell::Cell<Option<OnTheWay>>; 8] = Default::default();
     let next = std::cell::Cell::new(0);
-    let tables_used = tables.is_some();
     let read = std::cell::RefCell::new(&mut read);
     let view = |table: u8, entry: u32| {
         if let Some(known) = views.iter().filter_map(|v| v.get()).find(|v| (v.0, v.1) == (table, entry)) {
@@ -184,7 +183,7 @@ pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
         |table, entry| view(table, entry).map(|(_, size, record)| (record, size)),
         // The same numbers in the buffer of another table are another place.
         |place| {
-            if tables_used {
+            if words.of_records() {
                 words.slot_views().for_each(|(table, entry)| _ = view(table, entry));
             }
             again(views.iter().filter_map(|v| v.get()?.2).fold(place, |h, (address, ..)| super::fold(h, address)))
@@ -209,6 +208,8 @@ pub(super) struct Memo {
     tables: Tables,
     /// The scan is a second look at work another one saw ([`Memo::forget`]).
     pub(super) again: bool,
+    /// The tables of records a scan of a list on its own has read.
+    alone: HashSet<(u64, u64)>,
 }
 
 impl Memo {
@@ -219,6 +220,11 @@ impl Memo {
         self.records.clear();
     }
 
+    /// A scan begins.
+    pub(super) fn new_scan(&mut self) {
+        self.alone.clear();
+    }
+
     #[cfg(any(test, target_vendor = "apple"))]
     /// The textures of the table the last draw picked from, with their records, if it was the first of this submission.
     pub(super) fn layers(&self) -> &[(usize, u32)] {
@@ -226,8 +232,9 @@ impl Memo {
     }
 }
 
-/// Names the textures of a draw's index words to `found`: with `serial`, the number of this submission, not again
-/// those of a material that was named in the last [`AGAIN`] submissions. The records of a table are read by the
+/// Names the textures of a draw's index words to `found`, in the submission of this number: if `once`, not again
+/// those of a material that was named in the last [`AGAIN`] submissions. Else a list is scanned on its own, for a
+/// result that is kept: then all are named, those of one table of records by the first draw of the scan. The records of a table are read by the
 /// first such draw of each submission, and named again at once if they or the heap entries they name have changed:
 /// what is composed of them once is kept.
 #[allow(clippy::too_many_arguments)]
@@ -238,7 +245,7 @@ pub(super) fn name<'a, B: PresentBackend + DescriptorBackend + 'a>(
     heap: &NativeHeap<B>,
     roots: impl Iterator<Item = (usize, RootRef<'a, B>)> + Clone,
     memo: &mut Memo,
-    serial: Option<u64>,
+    (serial, once): (u64, bool),
     mut read: impl FnMut(Read<'_, B>),
     mut found: impl FnMut(usize),
 ) {
@@ -246,13 +253,15 @@ pub(super) fn name<'a, B: PresentBackend + DescriptorBackend + 'a>(
         memo.named.clear();
         memo.records.clear();
     }
-    let Memo { values, named, found: textures, records, tables } = memo;
+    let Memo { values, named, found: textures, records, tables, alone, .. } = memo;
     textures.clear();
     for (w, of_records) in of(b) {
         let mut at = 0;
         let again = |place: u64| {
             at = place;
-            let Some(serial) = serial else { return true };
+            if !once {
+                return !of_records || alone.insert((heap.start, place));
+            }
             let last = named.entry((heap.start, place)).or_insert(u64::MAX);
             // This submission's own draws of it too: its first draw named them.
             let due = *last == u64::MAX || !(*last..*last + if of_records { 1 } else { AGAIN }).contains(&serial);
@@ -261,10 +270,11 @@ pub(super) fn name<'a, B: PresentBackend + DescriptorBackend + 'a>(
             }
             due
         };
-        let Some(serial) = serial.filter(|_| of_records) else {
-            follow(host, memory, w, roots.clone(), values, None, &mut read, again, |index, _| found(index));
+        if !of_records || !once {
+            let tables = of_records.then(|| tables.of(serial));
+            follow(host, memory, w, roots.clone(), values, tables, &mut read, again, |index, _| if !of_records || records_on() { found(index) });
             continue;
-        };
+        }
         textures.clear();
         follow(host, memory, w, roots.clone(), values, Some(tables.of(serial)), &mut read, again, |index, slot| textures.push((index, slot)));
         textures.retain(|t| t.0 < heap.count);

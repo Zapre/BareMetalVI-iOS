@@ -190,8 +190,28 @@ fn without_the_switch_nobody_names_the_layers() {
 fn names(d: &Draw, memo: &mut Memo, serial: u64) -> Vec<usize> {
     let mut n = Vec::new();
     let roots = d.roots.iter().map(|(i, r)| (*i, RootRef::from_root(r)));
-    name(&d.s.t.host, &d.s.t.host.memory(), &d.b, &d.s.heap, roots, memo, Some(serial), |_| {}, |i| n.push(i));
+    name(&d.s.t.host, &d.s.t.host.memory(), &d.b, &d.s.heap, roots, memo, (serial, true), |_| {}, |i| n.push(i));
     n
+}
+
+/// A list scanned on its own, whose result is kept: every scan names all, and tells what it read of the table, once
+/// however many of its draws pick from it.
+#[test]
+fn a_kept_scan_reads_a_table_once() {
+    let (d, _) = page();
+    let mut memo = Memo::default();
+    let mut scan = |first: bool| {
+        if first {
+            memo.new_scan();
+        }
+        let (mut n, mut read) = (Vec::new(), 0);
+        let roots = d.roots.iter().map(|(i, r)| (*i, RootRef::from_root(r)));
+        name(&d.s.t.host, &d.s.t.host.memory(), &d.b, &d.s.heap, roots, &mut memo, (1, false), |r| read += usize::from(matches!(r, Read::Word(..))), |i| n.push(i));
+        n.retain(|&i| i == MASK);
+        (n.len(), read)
+    };
+    let all = (1, MATERIALS * WORDS.len());
+    assert_eq!([scan(true), scan(false), scan(false), scan(true)], [all, (0, 0), (0, 0), all]);
 }
 
 /// A page is composed once: a record or a heap entry the title wrote since is named at the very next submission,

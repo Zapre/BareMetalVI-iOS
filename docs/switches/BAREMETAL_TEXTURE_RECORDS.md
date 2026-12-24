@@ -22,15 +22,15 @@ programs runs either way.
 
 All records of the table are followed, 256 at most, since the numbers a page has are in the title's own maps. The table is read
 once a submission, whichever programs pick from it. Its textures are named every 8 submissions, and at once when the
-table or one of the heap entries it names was written. Submissions prepared on helper threads (`BAREMETAL_SUBMIT_AHEAD`) do
+table or one of the heap entries it names was written. A list that waits and is scanned on its own names them once itself. Submissions prepared on helper threads (`BAREMETAL_SUBMIT_AHEAD`) do
 not follow them.
 
 ## Measured effect
 
-None on a phone yet. In the 566 pixel programs a phone's log named it follows 162 indices in 64 programs, among them the
-three of the program that composes the ground's pages (none of its samples is lost now, 12 were) and three in each of the two
-programs of the ground looked at. 4,328 samples are still not followed. On the PC a table of 107 records with three textures each
-takes 80 microseconds a submission, and a further draw of it 0.3. All layers of the table stay in memory with their fine
+None on a phone yet. The program that composes the ground's pages lost 12 samples before and none now. In the 566 pixel
+programs a phone's log named, this follows 162 indices in 64 programs (layered materials, cars, eyes); 4,328 samples
+are still not followed. On the PC a table of 107 records with three textures each
+takes 80 to 110 microseconds a submission, and a further draw of it 0.4. All layers of the table stay in memory with their fine
 levels while the ground is drawn: `host_mib` of [`BAREMETAL_TRACE_GROUND`](BAREMETAL_TRACE_GROUND.md) says how much that is.
 
 ## Added by
