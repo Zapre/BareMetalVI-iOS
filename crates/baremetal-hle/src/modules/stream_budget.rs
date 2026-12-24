@@ -526,6 +526,12 @@ pub(crate) fn growth() -> Option<grow::Growth> {
     most.map(grow::Growth::new)
 }
 
+/// Whether `frames` new frames of the title with `draws` draws in all show a world, not the start, a menu, a film or a
+/// loading screen. For the app, which tells by it when the loading ends.
+pub fn draws_a_world(frames: u64, draws: u64) -> bool {
+    grow::draws_a_world(frames, draws)
+}
+
 /// What growth goes by at a look, `after` the last one; `None` until the title has its pool and frames.
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub(crate) fn seen(after: std::time::Duration) -> Option<grow::Look> {

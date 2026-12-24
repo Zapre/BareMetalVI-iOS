@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::packed_cache::{PackedCache, Served, Source};
+
 /// Names the file format: part of every key, and the start of every file.
 const MAGIC: &[u8; 4] = b"VML1";
 
@@ -159,7 +161,7 @@ fn is_seedable_entry(name: &str) -> bool {
 
 /// The folder a host without a converter reads its libraries from ([`use_prebuilt`]).
 static PREBUILT: OnceLock<PathBuf> = OnceLock::new();
-static PACKED: OnceLock<Option<crate::packed_cache::PackedCache>> = OnceLock::new();
+static PACKED: OnceLock<Option<PackedCache>> = OnceLock::new();
 
 /// Libraries are read from `dir` from now on, whatever [`use_dir`] named before or names later:
 /// a host without a converter ([`crate::msc::Msc::prebuilt`]) has them nowhere else. The native
@@ -167,7 +169,7 @@ static PACKED: OnceLock<Option<crate::packed_cache::PackedCache>> = OnceLock::ne
 /// a phone would find no library at all and drop every draw.
 pub fn use_prebuilt(dir: PathBuf) {
     let path = PREBUILT.get_or_init(|| dir);
-    PACKED.get_or_init(|| crate::packed_cache::PackedCache::in_dir(path));
+    PACKED.get_or_init(|| PackedCache::in_dir(path));
 }
 
 /// The folder, if libraries are kept.
@@ -204,15 +206,73 @@ pub fn key(parts: &[&[u8]]) -> String {
 /// The payload stored under `key` in `dir`; `None` if there is none or it is damaged. Counted
 /// in [`counts`].
 pub fn read(dir: &Path, key: &str) -> Option<Vec<u8>> {
-    if PREBUILT.get().is_some_and(|p| p == dir)
-        && let Some(pack) = PACKED.get().and_then(Option::as_ref)
-        && let Some(bytes) = pack.read(key)
-        && let Some(payload) = checked_payload(&bytes)
-    {
-        HITS.fetch_add(1, Ordering::Relaxed);
-        return Some(payload.to_vec());
+    let pack = PREBUILT.get().filter(|p| *p == dir).and_then(|_| packed());
+    read_from(pack, dir, key, &SERVED)
+}
+
+fn packed() -> Option<&'static PackedCache> {
+    PACKED.get().and_then(Option::as_ref)
+}
+
+/// Where the look-ups of libraries ended: packed, loose or nowhere.
+static SERVED: Served = Served::new();
+
+/// Where the look-ups of converted libraries ended since the start; crash markers and what else lies in the folder
+/// are not in it, as they are in [`counts`].
+pub fn served() -> crate::packed_cache::Counts {
+    SERVED.now(packed().map(PackedCache::entries))
+}
+
+/// The packed entry, or the single file where there is none or it cannot be used.
+fn read_from(pack: Option<&PackedCache>, dir: &Path, key: &str, served: &Served) -> Option<Vec<u8>> {
+    let count = |source| if is_library_name(key) { served.count(source) };
+    if let Some(pack) = pack {
+        if let Some(bytes) = pack.read(key)
+            && let Some(payload) = checked_payload(&bytes)
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            count(Source::Packed);
+            return Some(payload.to_vec());
+        }
+        if pack.contains(key) {
+            served.count_unusable();
+        }
     }
-    read_at(dir, key, SystemTime::now())
+    let found = read_at(dir, key, SystemTime::now());
+    count(if found.is_some() { Source::Loose } else { Source::Nowhere });
+    found
+}
+
+/// A pack written over the single files must not hide that some of them are still needed, nor a damaged one that the
+/// single files stand in for it: with those deleted the game lacks what the line did not say.
+#[cfg(test)]
+#[test]
+fn a_look_up_is_counted_where_it_ended_and_an_unusable_packed_entry_by_itself() {
+    use crate::packed_cache::tests::write;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let [packed, both, damaged, lost, loose, nowhere] = [1u8, 2, 3, 4, 5, 6].map(|n| blake3::hash(&[n]).to_hex().to_string());
+    let sealed = |payload: &[u8]| [MAGIC.as_slice(), blake3::hash(payload).as_bytes(), payload].concat();
+    write(dir, &[(&packed, &sealed(b"in the pack")), (&both, &sealed(b"in the pack")), (&damaged, b"cut"), (&lost, b"cut")]);
+    for key in [&both, &damaged, &loose] {
+        std::fs::write(dir.join(key), sealed(b"loose")).unwrap();
+    }
+    let (pack, served) = (PackedCache::in_dir(dir).expect("the pack opens"), Served::new());
+    let read = |key: &str| read_from(Some(&pack), dir, key, &served);
+    assert_eq!(read(&packed).as_deref(), Some(&b"in the pack"[..]));
+    assert_eq!(read(&both).as_deref(), Some(&b"in the pack"[..]));
+    assert_eq!(read(&damaged).as_deref(), Some(&b"loose"[..]));
+    assert_eq!(read(&loose).as_deref(), Some(&b"loose"[..]));
+    assert_eq!(read(&lost), None);
+    assert_eq!(read(&nowhere), None);
+    assert_eq!(read("crash-0123456789abcdef"), None, "a marker is no library: not counted as one");
+    let now = served.now(Some(pack.entries()));
+    assert_eq!([Source::Packed, Source::Own, Source::Loose, Source::Nowhere].map(|s| now.of(s)), [2, 0, 2, 2]);
+    assert_eq!((now.unusable, now.entries), (2, Some(4)));
+    // Without a pack every library that is there is loose.
+    let bare = Served::new();
+    assert_eq!(read_from(None, dir, &both, &bare).as_deref(), Some(&b"loose"[..]));
+    assert_eq!(bare.now(None).to_string(), "0 packed (no pack), 0 made here, 1 loose, 0 not found");
 }
 
 fn checked_payload(bytes: &[u8]) -> Option<&[u8]> {

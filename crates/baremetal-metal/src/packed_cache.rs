@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub const NAME: &str = "entries.bmc";
 const HEADER: usize = 16;
@@ -18,6 +19,78 @@ pub struct PackedCache {
     file: File,
     #[cfg(not(unix))]
     seek: std::sync::Mutex<()>,
+}
+
+/// Where a look-up in a cache ended that is kept packed, as single files, or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Packed,
+    /// The phone's own copy, made on the phone.
+    Own,
+    Loose,
+    Nowhere,
+}
+
+/// Where the look-ups ended since the start.
+#[derive(Debug, Default)]
+pub struct Served {
+    ended: [AtomicU64; 4],
+    unusable: AtomicU64,
+}
+
+impl Served {
+    pub const fn new() -> Served {
+        Served { ended: [const { AtomicU64::new(0) }; 4], unusable: AtomicU64::new(0) }
+    }
+
+    pub fn count(&self, source: Source) {
+        self.ended[source as usize].fetch_add(1, Relaxed);
+    }
+
+    /// The pack has the entry, but it cannot be used. The look-up goes on to the single files without a word; once
+    /// those are deleted, that is a shader less.
+    pub fn count_unusable(&self) {
+        self.unusable.fetch_add(1, Relaxed);
+    }
+
+    /// The counts now. `entries`: how many the pack has, if one is open.
+    pub fn now(&self, entries: Option<usize>) -> Counts {
+        Counts { ended: std::array::from_fn(|i| self.ended[i].load(Relaxed)), unusable: self.unusable.load(Relaxed), entries }
+    }
+}
+
+/// [`Served`] at one moment, or between two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    ended: [u64; 4],
+    pub unusable: u64,
+    pub entries: Option<usize>,
+}
+
+impl Counts {
+    pub fn of(&self, source: Source) -> u64 {
+        self.ended[source as usize]
+    }
+
+    /// What came to it after `earlier`.
+    pub fn since(&self, earlier: &Counts) -> Counts {
+        Counts {
+            ended: std::array::from_fn(|i| self.ended[i].saturating_sub(earlier.ended[i])),
+            unusable: self.unusable.saturating_sub(earlier.unusable),
+            entries: self.entries,
+        }
+    }
+}
+
+impl std::fmt::Display for Counts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [packed, own, loose, missing] = self.ended;
+        match self.entries {
+            Some(entries) => write!(f, "{packed} packed (pack of {entries}, {} unusable)", self.unusable)?,
+            None => write!(f, "{packed} packed (no pack)")?,
+        }
+        write!(f, ", {own} made here, {loose} loose, {missing} not found")
+    }
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -99,6 +172,10 @@ impl PackedCache {
         None
     }
 
+    pub fn entries(&self) -> usize {
+        self.index.len() / ROW
+    }
+
     pub fn contains(&self, key: &str) -> bool {
         self.find(key).is_some()
     }
@@ -137,8 +214,25 @@ impl PackedCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A pack of `entries` in `dir`, kept as they are.
+    pub(crate) fn write(dir: &Path, entries: &[(&str, &[u8])]) {
+        let mut entries: Vec<_> = entries.iter().map(|(key, bytes)| (*blake3::Hash::from_hex(key).unwrap().as_bytes(), *bytes)).collect();
+        entries.sort_unstable();
+        let mut at = (HEADER + ROW * entries.len()) as u64;
+        let (mut index, mut data) = (Vec::new(), Vec::new());
+        for (key, bytes) in &entries {
+            index.extend(key);
+            index.extend(at.to_le_bytes());
+            index.extend([(bytes.len() as u32).to_le_bytes(); 2].concat());
+            data.extend(*bytes);
+            at += bytes.len() as u64;
+        }
+        let head = [(entries.len() as u32).to_le_bytes(), crc32fast::hash(&index).to_le_bytes()].concat();
+        std::fs::write(dir.join(NAME), [b"BMCACHE1".as_slice(), &head, &index, &data].concat()).unwrap();
+    }
 
     fn file() -> Vec<u8> {
         let z = miniz_oxide::deflate::compress_to_vec_zlib(&[42; 2048], 6);
