@@ -1574,8 +1574,8 @@ mod tests {
             }
             (is.iter().filter(|i| **i == Is::Free).count(), free.len(), state.over)
         }
-        for seed in 1..=40 {
-            let (streams, places, over) = run(true, seed * 0x9E37_79B9_7F4A_7C15);
+        for seed in 1..=40u64 {
+            let (streams, places, over) = run(true, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             assert_eq!((streams, places), (STREAMS, PLACES), "seed {seed}");
             assert!(over > 0, "seed {seed}: no end came over the count");
         }
