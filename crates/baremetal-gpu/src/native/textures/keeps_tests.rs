@@ -47,6 +47,8 @@ fn a_tile_program_nobody_listed_is_whole_before_its_copy() {
                 let mut s = scene(on, case == "coarse", swap);
                 let mut now = 0x33;
                 s.rest();
+                // The scanner of the process is a minute away, as on the phone.
+                watch(|w| w.released(TILE));
                 match case {
                     "coarse" => s.map_all(),
                     "small" => {
@@ -101,6 +103,7 @@ fn memory_reused_by_another_texture_is_read_before_work_that_keeps() {
         s.rest();
         s.rest();
         assert!(s.t.kept.contains(TILE));
+        watch(|w| w.released(TILE));
         let size = s.info.size;
         s.memory[..size].fill(0x44);
         s.t.host.backend.work.set(Some((5, 4)));
@@ -181,6 +184,7 @@ fn work_that_waits_for_another_queue_is_looked_after() {
     let word = Box::new(0u64);
     let wait = Wait { address: &raw const *word as u64, bytes: 4, comparison: 3, reference: 1, mask: u64::MAX };
     s.t.submit(0x10, vec![(list, vec![wait])]);
+    watch(|w| w.released(TILE));
     let size = s.info.size;
     s.memory[..size].fill(0x44);
     s.t.submit(0x20, vec![(NativeList::default(), Vec::new())]);

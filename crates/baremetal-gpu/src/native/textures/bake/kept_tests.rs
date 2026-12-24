@@ -119,6 +119,9 @@ fn a_persons_table_is_read_before_it_is_packed() {
             paint(&mut d);
         }
         assert_eq!(d.s.texel(MASK), 0x11);
+        for &key in &d.s.keys {
+            watch(|w| w.released(key));
+        }
         d.s.memory[MASK_AT..][..32 * 32 * 4].fill(0x44);
         paint(&mut d);
         assert_eq!(d.s.texel(MASK), if on { 0x44 } else { 0x11 });
