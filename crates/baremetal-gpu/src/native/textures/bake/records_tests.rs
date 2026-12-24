@@ -108,7 +108,12 @@ pub(in crate::native::textures::bake) fn write_number(d: &mut Draw, material: us
 
 /// A page to be composed of the layer in entry [`MASK`], and the layer's key.
 pub(in crate::native::textures::bake) fn page() -> (Draw, usize) {
-    let mut d = Draw::new();
+    page_in(crate::native::textures::marks::tests::ENTRIES)
+}
+
+/// The same in a heap of `entries` entries.
+fn page_in(entries: usize) -> (Draw, usize) {
+    let mut d = Draw::in_heap(1, entries);
     let key = layer(&mut d, MASK, LAYER_AT);
     // The view of the table: records of 128 bytes.
     let address = d.s.address(TABLE_AT) as u64;
@@ -351,4 +356,35 @@ fn the_time_of_a_table() {
         }
         println!("TIME {what}: {:?}", time / 8000);
     }
+}
+
+/// The whole of a submission that composes a page, with and without the layers of its table: `RECORDS_HERE`.
+#[test]
+#[ignore = "a time, not a check"]
+fn the_time_of_a_submission() {
+    for on in [false, true] {
+        RECORDS_HERE.set(Some(on));
+        // A texture of its own for each number.
+        let (mut d, _) = page_in(MASK + 1 + MATERIALS * WORDS.len());
+        d.s.heap.records.set(crate::native::list::Records::Owned);
+        for (n, (m, w)) in (0..MATERIALS).flat_map(|m| WORDS.map(|w| (m, w))).enumerate() {
+            let entry = MASK + 1 + n;
+            d.s.place(entry, 0x80000 + n * 0x400);
+            d.s.memory[TABLE_AT + m * RECORD + w..][..4].copy_from_slice(&(entry as u32).to_le_bytes());
+        }
+        let start = std::time::Instant::now();
+        draw(&mut d, FastMode::On);
+        println!("TIME layers {on}: the first submission {:?}", start.elapsed());
+        let mut times: Vec<_> = (0..1600)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                draw(&mut d, FastMode::On);
+                start.elapsed()
+            })
+            .collect();
+        let mean = times.iter().sum::<std::time::Duration>() / 1600;
+        times.sort_unstable();
+        println!("TIME layers {on}: mean {mean:?} median {:?} 95 % {:?} most {:?}", times[800], times[1520], times[1599]);
+    }
+    RECORDS_HERE.set(None);
 }

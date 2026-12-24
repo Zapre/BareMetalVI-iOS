@@ -34,7 +34,8 @@ None on a phone yet. The program that composes the ground's pages lost 12 sample
 programs a phone's log named, 162 indices in 64 programs have this form. At least 38 of these programs (cars and other
 layered materials) pick from the table of 65,535 records and get nothing; 4,328 samples are not followed at all. On the PC
 a table of 107 records with three textures each takes 4 to 5 microseconds a submission where the heap's records are read
-with plain loads (`BAREMETAL_RECORD_LOADS`), and a further draw of it 0.2. All layers of the table stay in memory with their fine
+with plain loads (`BAREMETAL_RECORD_LOADS`), and a further draw of it 0.2; with the textures named, 0.01 to 0.03 ms a submission
+on average and up to 0.2 ms in one of eight. All layers of the table stay in memory with their fine
 levels while the ground is drawn: `host_mib` of [`BAREMETAL_TRACE_GROUND`](BAREMETAL_TRACE_GROUND.md) says how much that is.
 
 ## Added by
