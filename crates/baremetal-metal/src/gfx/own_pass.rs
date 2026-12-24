@@ -367,6 +367,9 @@ impl Metal {
             let index = e.index;
             let given = what.textures.iter().zip(&pass.textures).find(|(arg, _)| arg.index == index);
             let (arg, title) = given.ok_or_else(|| format!("the function expects a texture at {index}, the plan has none"))?;
+            if title.is_none() && arg.when.is_some_and(|when| !when.uses(&pass.words)) {
+                continue;
+            }
             let t = texture(arg.from, title)?;
             let format = t.pixelFormat();
             if is_depth(format) != e.depth {

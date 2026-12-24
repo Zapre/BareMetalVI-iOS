@@ -99,3 +99,32 @@ fn a_source_that_does_not_compile_is_said() {
     let pass = OwnPass { plan, pass: 0, textures: vec![Some(texture(&metal, Format::Rgba8Unorm))], targets: vec![], buffers: vec![], words: vec![] };
     assert!(checked(&metal, &pass).unwrap_err().contains("does not compile"));
 }
+
+/// `tools/own-upscale` with the kinds of texture the title gives it, first with floats kept and nothing bound
+/// for the packed form, then the other way round.
+#[test]
+fn the_upscale_takes_what_the_title_binds_in_either_form() {
+    let metal = Metal::new().unwrap();
+    let mut upscale = Plan::parse(include_str!("../../../../tools/own-upscale/plan.txt")).unwrap();
+    upscale.text = include_str!("../../../../tools/own-upscale/upscale.metal.txt").into();
+    let plan: &'static Plan = Box::leak(Box::new(upscale));
+    let depth = Rc::new(metal.create_texture(&TextureDesc { render_target: true, ..TextureDesc::d2(Format::D32Float, 8, 8) }).unwrap());
+    let pass = |kept: Option<Format>, packed: Option<Format>| {
+        let given = plan.passes[0].textures.iter().map(|t| match t.index {
+            1 => kept.map(|f| texture(&metal, f)),
+            2 => packed.map(|f| texture(&metal, f)),
+            7 => Some(depth.clone()),
+            10 | 11 => None,
+            _ => Some(texture(&metal, Format::Rgba16Float)),
+        });
+        let (textures, buffer) = (given.collect(), Rc::new(metal.host_buffer(256).unwrap().0));
+        let buffers = vec![(buffer.clone(), buffer.base), (buffer.clone(), buffer.base)];
+        // The title's flag at 0x68: which of the two forms it keeps.
+        let mut words = plan.passes[0].words.clone();
+        words[26] = packed.is_some().into();
+        OwnPass { plan, pass: 0, textures, targets: vec![], buffers, words }
+    };
+    checked(&metal, &pass(Some(Format::Rgba16Float), None)).unwrap();
+    checked(&metal, &pass(None, Some(Format::R32Uint))).unwrap();
+    assert!(checked(&metal, &pass(None, Some(Format::Rgba16Float))).unwrap_err().contains("Uint"), "of another kind is not missing");
+}

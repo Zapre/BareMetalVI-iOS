@@ -1,5 +1,6 @@
-// What src/gfx/ambient_shader.rs uses of Metal's standard library, for a C++ compiler: enough to run
-// its kernels one texel after another on the CPU (tests/ambient_shader.rs). C headers only.
+// What src/gfx/ambient_shader.rs and tools/own-upscale use of Metal's standard library, for a C++ compiler: enough
+// to run their kernels one texel after another on the CPU (tests/ambient_shader.rs, tests/upscale_shader.rs). C
+// headers only.
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -49,6 +50,7 @@ template <typename T> struct vec4 {
         struct { T x, y, z, w; };
         struct { T r, g, b, a; };
         vec3<T> xyz, rgb;
+        vec2<T> xy;
     };
     vec4() : x(0), y(0), z(0), w(0) {}
     explicit vec4(T v) : x(v), y(v), z(v), w(v) {}
@@ -136,6 +138,11 @@ inline float3 cross(float3 a, float3 b) {
 inline float3 normalize(float3 v) { return v / sqrtf(dot(v, v)); }
 
 enum class access { sample, read, write, read_write };
+enum class filter { nearest, linear };
+enum class address { clamp_to_edge };
+struct sampler {
+    constexpr sampler(filter, address) {}
+};
 
 /// Four values a texel, over memory of the caller's; a read outside it ends the program.
 template <typename T, access A = access::sample> struct texture2d {
@@ -147,6 +154,18 @@ template <typename T, access A = access::sample> struct texture2d {
     }
     vec4<T> read(uint2 p) const { return texels[at(p)]; }
     void write(vec4<T> v, uint2 p) const { texels[at(p)] = v; }
+    uint get_width() const { return w; }
+    uint get_height() const { return h; }
+    /// Between the four nearest texels, held at the edge.
+    vec4<T> sample(sampler, float2 uv) const {
+        float x = uv.x * float(w) - 0.5f, y = uv.y * float(h) - 0.5f;
+        float left = floorf(x), top = floorf(y);
+        auto near = [&](float px, float py) {
+            return read(uint2(uint(clamp(px, 0.0f, float(w - 1))), uint(clamp(py, 0.0f, float(h - 1)))));
+        };
+        vec4<T> above = mix(near(left, top), near(left + 1, top), x - left);
+        return mix(above, mix(near(left, top + 1), near(left + 1, top + 1), x - left), y - top);
+    }
 };
 template <typename T, access A = access::sample> struct texture3d {
     vec4<T> *texels;

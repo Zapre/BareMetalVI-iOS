@@ -237,7 +237,7 @@ impl<'c, B: DescriptorBackend> Step<'c, B> {
         for (p, pass) in plan.passes.iter().enumerate() {
             if mark.ids().any(|id| pass.anchor.programs.contains(&id)) {
                 state.counts[p] += 1;
-                if state.counts[p] == pass.anchor.nth {
+                if pass.anchor.at(state.counts[p]) {
                     here.push(p);
                 }
             }
@@ -366,7 +366,19 @@ fn put_together<B: DescriptorBackend>(
         let instead = |why| if old == Old::No { Err(why) } else { kept_texture(i).ok_or(why) };
         now().or_else(instead).map(Some)
     };
-    let textures = pass.textures.iter().map(|t| texture(t.from)).collect::<Result<_, _>>()?;
+    // What is missing of those the title binds only at times: whether that is right its constants say.
+    let mut missing = Vec::new();
+    let mut textures = Vec::with_capacity(pass.textures.len());
+    for t in &pass.textures {
+        textures.push(match (texture(t.from), t.when) {
+            (Ok(found), _) => found,
+            (Err(why), Some(when)) => {
+                missing.push((when, why));
+                None
+            }
+            (Err(why), None) => return Err(why),
+        });
+    }
     let targets = pass.targets.iter().map(|t| texture(t.from)).collect::<Result<_, _>>()?;
     // A buffer's address and the bytes there are from it on; `None`: the title does not say.
     let memory = |input: &Input, mark: &Mark<B>, offset: usize| match input.place {
@@ -422,6 +434,9 @@ fn put_together<B: DescriptorBackend>(
     }
     if let Some(at) = pass.frame_at {
         words[at] = state.frame as u32;
+    }
+    if let Some((_, why)) = missing.into_iter().find(|(when, _)| when.uses(&words)) {
+        return Err(why);
     }
     Ok(Made { pass: OwnPass { plan, pass: p, textures, targets, buffers, words }, new: new.into_inner() })
 }
@@ -516,6 +531,26 @@ fn folder(value: Option<String>) -> Option<std::path::PathBuf> {
     })
 }
 
+/// Which path records what stands behind a command that is left out: the title's upscaler may be, and the
+/// planes the smoothing takes behind it (`smooth::after`) are kept all the same.
+#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behind {
+    Nothing,
+    /// Without the title's lock.
+    ListLocal,
+    Locked,
+}
+
+#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+fn behind(kind: super::skips::Kind, fast: bool) -> Behind {
+    match (kind, fast) {
+        (super::skips::Kind::Draw, _) => Behind::Nothing,
+        (_, true) => Behind::ListLocal,
+        (_, false) => Behind::Locked,
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 pub(super) use recording::{left_out, presented};
 
@@ -529,11 +564,21 @@ mod recording {
     /// Whether the command `l` is about to record is left out, by the plan or by the skip switches
     /// ([`skips::left_out`]): then it is counted, and the words for it are returned. `fast`: the title's
     /// lock is not held; that is the list-local path, which asks about every command first.
+    ///
+    /// The planes the smoothing takes behind the title's upscaler (`smooth::after`) are kept also where
+    /// that one is left out: what it would have read is bound all the same.
     #[inline]
     pub(in crate::native) fn left_out(l: &mut MetalList, kind: Kind, fast: bool) -> Option<&'static str> {
         match crate::pipeline::skip(l.pipeline as This) {
             0 => None,
-            why if why & skips::OWN != 0 && record(l, kind, fast) => Some("a command BAREMETAL_OWN_LIGHT leaves out"),
+            why if why & skips::OWN != 0 && record(l, kind, fast) => {
+                match behind(kind, fast) {
+                    Behind::Nothing => {}
+                    Behind::ListLocal => super::super::list_local::planes_compute(l),
+                    Behind::Locked => super::super::smooth::after(l),
+                }
+                Some("a command BAREMETAL_OWN_LIGHT leaves out")
+            }
             _ => skips::left_out(l.pipeline, kind, fast),
         }
     }
