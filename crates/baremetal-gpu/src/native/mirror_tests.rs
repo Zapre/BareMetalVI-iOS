@@ -55,6 +55,12 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) keep_steps: Cell<bool>,
     /// What `reside_ahead` answers.
     pub(in crate::native) ahead: Cell<bool>,
+    /// Answers `reside_ahead` instead, given the textures with their bytes and whether they wait
+    /// (`textures/swap_order_tests.rs`).
+    #[allow(clippy::type_complexity)]
+    pub(in crate::native) set: RefCell<Option<Box<dyn FnMut(&[(Rc<usize>, u64)], bool) -> Vec<bool>>>>,
+    /// Host bytes of each texture made while `set` is there.
+    pub(in crate::native) sizes: RefCell<HashMap<usize, u64>>,
     /// Texture uploads and entries written, in order.
     pub(in crate::native) steps: RefCell<Vec<Step>>,
     /// Texels uploaded, by host texture, level and slice.
@@ -224,11 +230,20 @@ impl DescriptorBackend for Recording {
         }
     }
 
-    fn reside_ahead(&self, textures: &[Rc<usize>]) -> bool {
-        if self.keep_steps.get() && self.ahead.get() {
-            self.steps.borrow_mut().extend(textures.iter().map(|t| Step::Resident(**t)));
+    fn reside_ahead(&self, textures: &[Rc<usize>], waits: bool) -> Vec<bool> {
+        let resident = match &mut *self.set.borrow_mut() {
+            Some(set) => {
+                let sizes = self.sizes.borrow();
+                let asked: Vec<_> = textures.iter().map(|t| (t.clone(), sizes.get(&**t).copied().unwrap_or(0))).collect();
+                set(&asked, waits)
+            }
+            None => vec![self.ahead.get(); textures.len()],
+        };
+        if self.keep_steps.get() {
+            let made = textures.iter().zip(&resident).filter(|(_, resident)| **resident);
+            self.steps.borrow_mut().extend(made.map(|(t, _)| Step::Resident(**t)));
         }
-        self.ahead.get()
+        resident
     }
 
     fn argument_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {
@@ -451,12 +466,18 @@ impl ResourceBackend for Recording {
             self.kept_until_done.borrow_mut().push_back((self.work_mark(), gone));
         }
     }
-    fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> {
+    fn create_texture(&self, desc: &TextureDesc) -> Result<usize, String> {
         if self.refuse_textures.get() {
             return Err("no texture for the test".to_string());
         }
         self.textures.set(self.textures.get() + 1);
+        if self.set.borrow().is_some() {
+            self.sizes.borrow_mut().insert(self.textures.get(), super::super::textures::host_texture_bytes(desc));
+        }
         Ok(self.textures.get())
+    }
+    fn texture_bytes(&self, t: &usize) -> u64 {
+        self.sizes.borrow().get(t).copied().unwrap_or(0)
     }
     fn create_texture_view(&self, t: &usize, view: &ViewDesc) -> Result<usize, String> {
         let mut views = self.views.borrow_mut();

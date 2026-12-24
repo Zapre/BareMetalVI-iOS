@@ -543,6 +543,44 @@ fn a_reused_block_with_fewer_levels_mapped_shows_the_new_texture() {
     }
 }
 
+/// `a_large_texture_that_streams_in_is_not_read_whole_every_time` with work in flight, the GPU so many
+/// submissions behind: its finer levels go into the copy that is shown (`swap.rs`), and from the
+/// second one on it counts as written all the time. It was read whole at every submission then.
+#[test]
+fn a_large_texture_that_streams_in_under_running_work_is_not_read_every_time() {
+    for back in [false, true] {
+        for (behind, on) in [(2u64, false), (1, true), (3, true), (18, true)] {
+            let mut s = large(true);
+            s.t.incoming.fill_first = true;
+            s.t.incoming.swap.on = on;
+            s.t.host.backend.ahead.set(true);
+            rest(&mut s);
+            let at = s.memory.as_ptr() as usize;
+            let count = DONE[6].load(Relaxed);
+            const CHUNK: usize = 16 << 10;
+            let chunks = s.info.size / CHUNK;
+            let mut mark = 100u64;
+            let mut step = |s: &mut Scene| {
+                s.t.host.backend.work.set(Some((mark, mark - behind)));
+                mark += 1;
+                submit(&mut s.t, &[KEY]);
+            };
+            for i in 0..chunks {
+                let from = if back { chunks - 1 - i } else { i } * CHUNK;
+                s.memory[from..from + CHUNK].fill(0x44);
+                note(at + from, CHUNK);
+                step(&mut s);
+            }
+            let count = DONE[6].load(Relaxed) - count;
+            assert!(count * 3 <= chunks as u64, "last first {back}, GPU {behind} behind, on {on}: read {count} times for {chunks} writes");
+            for _ in 0..LARGE_EVERY {
+                step(&mut s);
+            }
+            assert_eq!((s.dropped(), s.texel(s.floor()), s.texel(10)), (s.floor(), 0x44, 0x44), "whole soon after the last");
+        }
+    }
+}
+
 /// A picture whose memory the title took a part of away, and which may not lack levels: nothing new can be made of
 /// what is left. Work goes on naming it. The phone read some twenty of these again in every frame (23 December 2026).
 #[test]

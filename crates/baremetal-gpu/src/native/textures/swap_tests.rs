@@ -434,3 +434,90 @@ fn an_entry_is_emptied_after_the_work_that_may_read_it() {
         }
     }
 }
+
+/// The budget shrank a texture, and the submission being made names it. Its work has it whole, as
+/// without the switch, since nothing in flight read the small copy; that counts as a wait when work in
+/// flight named it, when a submission read it lately, or when it was asked for by an earlier one.
+#[test]
+fn a_shrunk_texture_is_whole_for_the_work_that_names_it() {
+    for (case, whole) in [("off", true), ("unread", true), ("named", false), ("read", false), ("earlier", false), ("names unknown", false)] {
+        let mut s = Many::new(1, case != "off");
+        s.t.host.backend.work.set(None);
+        let key = s.keys[0];
+        assert!(s.t.shrink(key) > 0);
+        s.t.sync_dirty();
+        let small = s.shown(0);
+        (s.t.gpu_epoch, s.t.retired_epoch) = (if case == "names unknown" { 0 } else { 8 }, 6);
+        s.t.textures.get_mut(&key).unwrap().last_named_epoch = if case == "named" { 7 } else { 6 };
+        s.t.host.backend.work.set(RUNS);
+        let last = (case == "read").then(|| s.t.sync_serial - 1);
+        s.t.restore_for_work(key, last);
+        if case == "earlier" {
+            // Its memory could not be read for the submission that asked.
+            s.t.sync_serial += 1;
+        }
+        s.t.sync_dirty();
+        assert_eq!((s.t.textures[&key].dropped == 0, s.shown(0) != small), (whole, whole), "{case}");
+        let tally = s.t.incoming.swap.tally;
+        assert_eq!((tally.unread, tally.other), (u64::from(case == "unread"), 0), "{case}");
+        assert!(!whole || case == "off" || in_order(&s.t, s.shown(0)));
+        s.t.host.backend.work.set(Some((9, 5)));
+        s.t.sync_dirty();
+        assert_eq!(s.t.textures[&key].dropped, 0, "{case}");
+    }
+}
+
+/// As many finer textures at once as the phone counted in ten seconds, with the GPU a picture of 18
+/// submissions behind and room for 45 of them at a time.
+#[test]
+fn many_finer_levels_come_as_fast_as_the_room_allows() {
+    let mut s = Many::new(190, true);
+    s.t.host.backend.work.set(None);
+    let keys = s.keys.clone();
+    for &key in &keys {
+        assert!(s.t.shrink(key) > 0);
+    }
+    s.t.sync_dirty();
+    s.t.incoming.swap.most = 45 * s.t.textures[&keys[0]].info.size as u64;
+    for &key in &keys {
+        s.t.restore_shrunk(key);
+    }
+    let whole = |s: &Many| keys.iter().filter(|k| s.t.textures[k].dropped == 0).count();
+    let mut after = 0;
+    while whole(&s) < 190 {
+        s.t.host.backend.work.set(Some((1000 + after, 982 + after)));
+        s.t.sync_dirty();
+        after += 1;
+        assert!(after <= 5 * 20, "{} after {after}", whole(&s));
+    }
+    assert_eq!(s.t.incoming.swap.tally.at_limit, 0);
+}
+
+/// The copy that is shown is written while a finer one waits, so that one is behind it. It keeps its
+/// turn, is filled again when that comes, and is not shown before. Each write threw it away with its
+/// time: a texture written at every third submission never became whole.
+#[test]
+fn a_texture_written_in_place_gets_its_finer_level_in_time() {
+    for (behind, every) in [(1u64, 1u64), (3, 1), (3, 2), (3, 3), (6, 3)] {
+        let mut s = scene(true, true);
+        s.t.incoming.swap.limit = Duration::from_secs(3600);
+        let end = finest(&s);
+        // Read into the copy it has whenever it is written (`marks.rs`).
+        s.t.textures.get_mut(&KEY).unwrap().hot_until = u64::MAX;
+        s.map(end, s.info.size);
+        let (mut n, mut last) = (0u64, 0x33);
+        while s.dropped() != s.floor() {
+            assert!(n <= behind + every, "GPU {behind} behind, written at each {every}: not whole after {n} submissions");
+            s.t.host.backend.work.set(Some((100 + n, 100 + n - behind)));
+            if n % every == every - 1 {
+                last = 0x40 + n as u8;
+                s.memory.fill(last);
+                watch(|w| w.dirty.insert(KEY));
+            }
+            s.t.sync_dirty();
+            assert_eq!(s.texel(10), last, "nothing older than what was shown");
+            n += 1;
+        }
+        assert_eq!(s.texel(s.floor()), last);
+    }
+}

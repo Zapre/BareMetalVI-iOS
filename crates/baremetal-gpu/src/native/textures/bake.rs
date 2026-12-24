@@ -3095,7 +3095,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.heap_read.insert(key, stamp);
             self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
             // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
-            self.restore_shrunk(owner);
+            self.restore_for_work(owner, last);
             let serial = self.budget.serial.saturating_add(1);
             let mut queue_upload = false;
             if let Some(t) = self.textures.get_mut(&owner) {
@@ -3314,7 +3314,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.heap_read.insert(key, stamp);
                 self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
                 // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
-                self.restore_shrunk(owner);
+                self.restore_for_work(owner, last);
                 let serial = self.budget.serial.saturating_add(1);
                 let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {
@@ -3452,7 +3452,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.heap_read.insert(key, stamp);
                 self.mark_named(owner, last.is_none_or(|last| stamp.saturating_sub(last) > super::marks::PAUSE));
                 // A shrunk texture a draw reads is made whole again before it runs (`shrink.rs`).
-                self.restore_shrunk(owner);
+                self.restore_for_work(owner, last);
                 let serial = self.budget.serial.saturating_add(1);
                 let mut queue_upload = false;
                 if let Some(t) = self.textures.get_mut(&owner) {

@@ -299,8 +299,10 @@ pub(in crate::native) struct Marks {
     windows: FastMap<usize, bool>,
     /// The last sync a texture changed at, and how often in a row it did.
     changed: FastMap<usize, (u64, u8)>,
-    /// The last sync a texture of more than [`SMALL`] bytes was read again at.
+    /// The last sync a texture of more than [`SMALL`] bytes was read again at, and in how many syncs
+    /// one that is written all the time is ([`LARGE_EVERY`]).
     read: FastMap<usize, u64>,
+    pub(super) large_every: u64,
     /// The span of [`BESIDE_WITHIN`] syncs new large textures were last made in, and their bytes.
     beside: (u64, usize),
     pub(super) beside_most: usize,
@@ -341,6 +343,7 @@ impl Marks {
             windows: FastMap::default(),
             changed: FastMap::default(),
             read: FastMap::default(),
+            large_every: LARGE_EVERY,
             beside: (0, 0),
             beside_most: BESIDE_MOST,
             zeros: FastMap::default(),
@@ -525,7 +528,7 @@ impl Marks {
 
     /// Whether texture `key`, more than [`SMALL`] bytes, was read again too lately to be now.
     fn hold(&self, key: usize, serial: u64) -> bool {
-        self.often(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + LARGE_EVERY)
+        self.often(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + self.large_every)
     }
 
     /// The new contents of texture `key` are shown, at sync `serial`.
@@ -804,8 +807,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.marks.suspects.remove(&key);
         if bytes > SMALL {
             if self.marks.read.len() > 4096 {
-                let serial = self.sync_serial;
-                self.marks.read.retain(|_, at| serial < *at + LARGE_EVERY);
+                let (serial, every) = (self.sync_serial, self.marks.large_every);
+                self.marks.read.retain(|_, at| serial < *at + every);
             }
             self.marks.read.insert(key, self.sync_serial);
         }
@@ -834,10 +837,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let short = pools.any_mapped(t.info.memory as u64, t.info.size as u64)
             && pools.mapped_len(t.info.memory as usize, size) < t.filled.held().min(size);
         if plain || t.blank && !kept || hot && !short || t.info.written_kind() || t.is_glyph_cache() || subresource::on() {
+            // It is read whole again however it goes into the copy, and `hold` goes by that. Without
+            // `swap.rs` such a texture gets a new copy now and then, which counts as well.
+            if hot && !plain && self.incoming.swap.on {
+                self.marks.shown(key, self.sync_serial);
+            }
             return false;
         }
         if self.incoming.is_wished(key) {
-            // Its memory is read for that already.
+            // Its memory is read for that already, or as soon as there is room for the new copy, but
+            // work that names it is not to wait for other contents.
+            self.incoming.rewritten(key);
             return true;
         }
         let bytes = t.host_bytes as usize;

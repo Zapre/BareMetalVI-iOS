@@ -57,11 +57,15 @@ pub(in crate::native) struct Wish<T> {
     /// when it, or one it takes the place of, has waited.
     named: Option<u64>,
     since: Option<std::time::Instant>,
+    /// `swap.rs`: its memory was written since it was asked for, so its read does not wait for room;
+    /// and made for the submission being made, with nothing in flight that read the copy there is.
+    rewritten: bool,
+    unread: bool,
 }
 
 impl<T> Wish<T> {
     fn new(why: Why, dropped: usize, serial: u64, asked: u64) -> Self {
-        Self { why, dropped, serial, made: None, asked, named: None, since: None }
+        Self { why, dropped, serial, made: None, asked, named: None, since: None, rewritten: false, unread: false }
     }
 }
 
@@ -135,6 +139,13 @@ impl<T> Incoming<T> {
     /// Whether a new copy of texture `key` is on its way: its memory is read for that.
     pub(super) fn is_wished(&self, key: usize) -> bool {
         self.wishes.contains_key(&key)
+    }
+
+    /// The memory of texture `key`, for which there is a wish, holds other contents now.
+    pub(super) fn rewritten(&mut self, key: usize) {
+        if let Some(w) = self.wishes.get_mut(&key) {
+            w.rewritten = true;
+        }
     }
 
     fn is_wished_small(&self, key: usize) -> bool {
@@ -613,6 +624,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     r.own = None;
                 }
                 self.drop_wish(r.key);
+                self.drop_behind(r.key);
                 self.ask_later(r.key);
                 return None;
             }
@@ -621,6 +633,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             // A write that changed nothing: booked as any other read that found nothing new.
             Found::Same => {
                 self.drop_wish(r.key);
+                self.drop_changed(r.key);
                 self.found_same(r.key);
                 r.own = None;
                 return None;
@@ -628,6 +641,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             // Nothing to show instead (yet): unmapped again, or not filled.
             Found::Missing | Found::Blank if why == Why::Changed => {
                 self.drop_wish(r.key);
+                self.drop_behind(r.key);
                 if found == Found::Blank {
                     self.zeros_found(r.key);
                 } else if self.any_memory(r.key) {
@@ -638,6 +652,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             Found::Missing | Found::Blank => {
                 self.drop_wish(r.key);
+                self.drop_behind(r.key);
                 self.ask_later(r.key);
                 if found == Found::Missing {
                     // Unmapped since the wish was made; what the copy shows may have changed.
@@ -657,7 +672,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.drop_wish(r.key);
             return None;
         };
-        r.same_levels = r.same_levels || self.is_same_texture(r, dropped);
+        if !r.same_levels {
+            let same = self.same_texture(r, dropped, why == Why::Shrunk);
+            // A smaller one of levels nothing can be compared with is of the texture there is: the
+            // budget shrinks what was not written lately.
+            r.same_levels = same.unwrap_or(why == Why::Shrunk);
+            if same == Some(true) && dropped < t.dropped {
+                self.write_levels_it_has(r, dropped);
+            }
+        }
         if r.levels.is_none() {
             // Smaller, from the copy itself: its memory holds something else, or nothing.
             let Some((levels, mips)) = levels_of_copy(&self.host.backend, &t.texture, t.dropped, dropped, &desc) else {
@@ -850,8 +873,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 ready.push(r);
             }
         }
-        let turn = self.turn_of(filled.iter().map(|r| r.key));
-        ready.extend(filled.into_iter().filter_map(|r| self.show_or_wait(r, turn)));
+        ready.extend(self.show_in_turn(filled));
     }
 }
 
@@ -899,15 +921,14 @@ impl Title<baremetal_metal::metal::Metal> {
     /// The uploads [`Self::start_wishes`] listed are made: their textures are shown, and those
     /// whose title texture went meanwhile are dropped from the list.
     pub(super) fn show_wishes(&mut self, uploads: &mut Vec<PendingUpload>) {
-        let turn = self.turn_of(uploads.iter().filter(|u| u.own).map(|u| u.key));
+        let waits = self.incoming.swap.on;
+        let reads = uploads.iter().filter(|u| waits && u.own).map(PendingUpload::read).collect();
+        let shown: FastMap<usize, u64> = self.show_in_turn(reads).iter().map(|r| (r.key, r.serial)).collect();
         uploads.retain_mut(|u| {
             if !u.own {
                 return true;
             }
-            let shown = match turn {
-                Some(_) => self.show_or_wait(u.read(), turn).map(|r| r.serial),
-                None => self.show_wished(u.key),
-            };
+            let shown = if waits { shown.get(&u.key).copied() } else { self.show_wished(u.key) };
             u.serial = shown.unwrap_or(u.serial);
             shown.is_some()
         });
