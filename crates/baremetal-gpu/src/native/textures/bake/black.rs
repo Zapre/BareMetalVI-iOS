@@ -23,7 +23,7 @@
 //! wrong in the [`BEFORE`] before, told or not, and then for [`WINDOW`] every texture of the people's and the near draws,
 //! three times.
 //!
-//! Its cost while on: at most [`BUDGET`] a picture ([`WHOLE`] for the three pictures a mark tells of), then it goes on
+//! Its cost while on: going through the draws (0.5-0.7 ms for 10,000 on the PC), and at most [`BUDGET`] a picture ([`WHOLE`] for the three pictures a mark tells of), then it goes on
 //! with the next draw in the next picture, people's draws and the others each in a round of their own ([`Round`]). It reads title memory and the shared host textures with the
 //! processor, and waits for nothing. Unset, the lists that ran are not kept and nothing here runs.
 
@@ -288,6 +288,8 @@ struct Spot {
 /// The textures of draws with the same pipeline and arguments.
 struct Known {
     until: u64,
+    /// The last picture its textures were looked at in.
+    seen: u64,
     named: Box<[(u32, From)]>,
 }
 
@@ -673,7 +675,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         } else {
             (spec.budget, [spec.budget * 3 / 4, spec.budget.saturating_sub(trace.first)])
         };
-        let left = budget.saturating_sub(trace.spent);
         let work = self.host.backend.work_mark();
         let mut last: (*const Binding, u32) = (std::ptr::null(), 0);
         let (mut tell, mut told): (Vec<Telling<'_, B>>, HashSet<u64>) = Default::default();
@@ -688,19 +689,24 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             trace.counts.draws += 1;
             trace.counts.composing += u64::from(composes);
             let round = usize::from(!person && !composes);
-            let (used, mut from) = (trace.rounds[round].spent, Duration::ZERO);
-            if !trace.rounds[round].takes(|| {
-                from = began.elapsed();
-                from < left && used < shares[round]
-            }) {
+            // Only looking counts: going through 10,000 draws takes longer than the smallest budgets.
+            let used = [trace.rounds[0].spent, trace.rounds[1].spent];
+            if !trace.rounds[round].takes(|| used[0] + used[1] < budget && used[round] < shares[round]) {
                 continue;
             }
+            let from = Instant::now();
             let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?))));
             let named = self.named_by(b, heap, roots.clone(), trace);
             trace.counts.looked += 1;
             trace.counts.people += u64::from(person);
             trace.counts.lost += u64::from(trace.programs[program as usize].lost);
-            let Some(known) = trace.known.remove(&named) else { continue };
+            let Some(mut known) = trace.known.remove(&named) else { continue };
+            // The same draw again: a car's parts, a street's lamps.
+            if std::mem::replace(&mut known.seen, picture) == picture {
+                trace.known.insert(named, known);
+                trace.rounds[round].spent += from.elapsed();
+                continue;
+            }
             for &(index, from) in &known.named {
                 self.look_at(heap, index as usize, from, (program, composes), work, trace, at, &mut out);
             }
@@ -714,7 +720,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
             trace.known.insert(named, known);
-            trace.rounds[round].spent += began.elapsed().saturating_sub(from);
+            trace.rounds[round].spent += from.elapsed();
         }
         if telling && !tell.is_empty() {
             self.tell_of(trace, tell, at, &mut out);
@@ -777,7 +783,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         // Not all at the same time.
         let until = picture + KNOWN / 2 + id % (KNOWN / 2);
-        trace.known.insert(id, Known { until, named: named.into() });
+        trace.known.insert(id, Known { until, seen: 0, named: named.into() });
         id
     }
 
