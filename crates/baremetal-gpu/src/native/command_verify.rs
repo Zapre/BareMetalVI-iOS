@@ -20,10 +20,23 @@ impl PrepMode {
 }
 
 #[cold]
-pub(super) fn entries<T>(entries: &Entries<T>, range: Range<usize>, mut f: impl FnMut(usize, &T)) {
+pub(super) fn entries<T>(entries: &Entries<T>, range: Range<usize>, f: impl FnMut(usize, &T)) {
     let (mut reference, mut candidate) = (Vec::new(), Vec::new());
     entries.walk(range.clone(), false, |i, v| reference.push((i, v)));
     entries.walk(range.clone(), true, |i, v| candidate.push((i, v)));
+    compared(range, reference, candidate, f);
+}
+
+/// The walk by bits against the one by slots, whose visits are the ones made.
+#[cold]
+pub(super) fn entry_bits<T>(entries: &Entries<T>, range: Range<usize>, f: impl FnMut(usize, &T)) {
+    let (mut reference, mut candidate) = (Vec::new(), Vec::new());
+    entries.walk(range.clone(), false, |i, v| reference.push((i, v)));
+    entries.walk_bits(range.clone(), |i, v| candidate.push((i, v)));
+    compared(range, reference, candidate, f);
+}
+
+fn compared<'a, T>(range: Range<usize>, reference: Vec<(usize, &'a T)>, candidate: Vec<(usize, &'a T)>, mut f: impl FnMut(usize, &'a T)) {
     if !reference
         .iter()
         .zip(&candidate)

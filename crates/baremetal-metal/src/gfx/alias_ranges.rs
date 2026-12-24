@@ -16,6 +16,7 @@
 //!
 //! Plain data, so a test on any host replays it.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -45,9 +46,166 @@ pub(crate) fn compared(backing: &Backing, start: u64, end: u64) -> (u64, u64) {
     }
 }
 
+/// The pools' buffers, and what a plan's ranges are looked up in ([`Pools::settle`]).
+///
+/// A town picture asks ~100,000 times where a range lies, among ~10,000 buffers, and keeps asking
+/// about the same thousand: each dispatch goes over the pairs of the heap it reads. What was found
+/// for a start holds for every start up to the next buffer, until a buffer comes or goes.
+#[derive(Default)]
+pub(crate) struct Pools {
+    map: Backing,
+    /// The map in a row, and the lines of the row asked for lately, both as of `flat`.
+    starts: Vec<u64>,
+    shows: Vec<(u64, u64)>,
+    near: Vec<Cell<Near>>,
+    flat: bool,
+}
+
+/// `[from, until)` runs from a buffer's start to the next one's, so that buffer is the nearest at or
+/// below every address in it. `end` 0: no buffer starts at or below. A line of nothing holds no
+/// address.
+#[derive(Clone, Copy, Default)]
+struct Near {
+    from: u64,
+    until: u64,
+    end: u64,
+    cpu: u64,
+}
+
+/// A town's thousand buffers in use seldom meet in a line.
+const LINES: usize = 1 << 13;
+
+impl Pools {
+    pub(crate) fn insert(&mut self, gpu: u64, value: (u64, u64)) {
+        self.map.insert(gpu, value);
+        self.flat = false;
+    }
+
+    pub(crate) fn remove(&mut self, gpu: &u64) {
+        self.map.remove(gpu);
+        self.flat = false;
+    }
+
+    pub(crate) fn map(&self) -> &Backing {
+        &self.map
+    }
+
+    pub(crate) fn is_settled(&self) -> bool {
+        self.flat
+    }
+
+    /// Lays the buffers out for [`Self::compared_near`] once they changed: for a plan, which
+    /// changes none.
+    pub(crate) fn settle(&mut self) {
+        if self.flat {
+            return;
+        }
+        self.starts.clear();
+        self.shows.clear();
+        for (&at, &shown) in &self.map {
+            self.starts.push(at);
+            self.shows.push(shown);
+        }
+        self.near.clear();
+        self.near.resize(LINES, Cell::default());
+        self.flat = true;
+    }
+
+    /// [`compared`], from the interval `start` is in; from the tree where not settled.
+    #[inline]
+    pub(crate) fn compared_near(&self, start: u64, end: u64) -> (u64, u64) {
+        if !self.flat {
+            return compared(&self.map, start, end);
+        }
+        // Buffers are over whole pages: neighbours differ from bit 14 on.
+        let line = (start >> 14).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - LINES.trailing_zeros());
+        let line = &self.near[line as usize];
+        let mut near = line.get();
+        if start < near.from || start >= near.until {
+            near = self.interval(start);
+            line.set(near);
+        }
+        if end <= start || end > near.end {
+            return (start, end);
+        }
+        // As `backing_of`, which finds nothing where the memory's address would pass the last one.
+        match near.cpu.checked_add(start - near.from).and_then(|at| Some((at, at.checked_add(end - start)?))) {
+            Some(memory) => memory,
+            None => (start, end),
+        }
+    }
+
+    #[inline(never)]
+    fn interval(&self, start: u64) -> Near {
+        let next = self.starts.partition_point(|&at| at <= start);
+        let until = self.starts.get(next).copied().unwrap_or(u64::MAX);
+        match next.checked_sub(1) {
+            Some(i) => Near { from: self.starts[i], until, end: self.shows[i].0, cpu: self.shows[i].1 },
+            None => Near { from: 0, until, end: 0, cpu: 0 },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every start and end around the buffers' edges, asked in an order that finds lines of other
+    /// intervals and of buffers that have gone, says what the tree says.
+    #[test]
+    fn near_intervals_say_what_the_tree_says_as_buffers_come_and_go() {
+        let mut seed = 0x9d2c_5680_1234_5671u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed >> 8
+        };
+        let mut pools = Pools::default();
+        let mut placed = 0;
+        for round in 0..600u64 {
+            // Buffers a page apart, touching and overlapping; one whose memory ends the address space.
+            let gpu = 0x4_0000 + (rand() % 64) * 0x4000;
+            if rand() % 3 == 0 {
+                pools.remove(&gpu);
+            } else {
+                let cpu = if rand() % 9 == 0 { u64::MAX - rand() % 0x6000 } else { 0x9000_0000 + rand() % 8 * 0x4000 };
+                pools.insert(gpu, (gpu + (1 + rand() % 5) * 0x4000, cpu));
+            }
+            // Not settled yet: the tree itself.
+            assert_eq!(pools.compared_near(gpu, gpu + 9), compared(pools.map(), gpu, gpu + 9));
+            pools.settle();
+            for _ in 0..200 {
+                let start = (0x3_c000 + (rand() % 70) * 0x4000).wrapping_add([0, 1, 0x3fff, 0x2000, u64::MAX][rand() as usize % 5]);
+                let end = [start, start + 1, start + 0x4000, start - 1, start + 0x3_0000][rand() as usize % 5];
+                let reference = compared(pools.map(), start, end);
+                assert_eq!(pools.compared_near(start, end), reference, "round {round} {start:x}..{end:x}");
+                placed += usize::from(reference != (start, end));
+            }
+            for (start, end) in [(0, 0), (0, 9), (u64::MAX, u64::MAX), (u64::MAX - 1, u64::MAX)] {
+                assert_eq!(pools.compared_near(start, end), compared(pools.map(), start, end));
+            }
+        }
+        assert!(placed > 20_000, "ranges some buffer holds: {placed}");
+    }
+
+    /// What the tree is asked for: once for an interval, not once for a range.
+    #[test]
+    fn a_repeated_range_is_found_without_the_tree() {
+        let mut pools = Pools::default();
+        pools.insert(0x8000, (0x1_0000, 0x5000_0000));
+        pools.settle();
+        assert_eq!(pools.compared_near(0x8000, 0x8010), (0x5000_0000, 0x5000_0010));
+        // Map and row lose the buffer behind the line's back: only the line can still say this.
+        pools.map.clear();
+        pools.starts.clear();
+        assert_eq!(pools.compared_near(0x8000, 0x8010), (0x5000_0000, 0x5000_0010));
+        // A buffer that goes takes the line with it.
+        pools.remove(&0x8000);
+        assert_eq!(pools.compared_near(0x8000, 0x8010), (0x8000, 0x8010));
+        pools.settle();
+        assert_eq!(pools.compared_near(0x8000, 0x8010), (0x8000, 0x8010));
+    }
 
     /// Two buffers over the same 8 MiB of a pool at unrelated GPU addresses: the run and an extra
     /// run beside it.

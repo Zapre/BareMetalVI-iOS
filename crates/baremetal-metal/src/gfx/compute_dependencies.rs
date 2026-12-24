@@ -10,7 +10,7 @@ use std::cell::{OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 
-type Pools = RefCell<super::alias_ranges::Backing>;
+type Pools = RefCell<super::alias_ranges::Pools>;
 
 #[derive(Default)]
 pub(crate) struct PoolRanges(OnceCell<Rc<Pools>>);
@@ -55,12 +55,22 @@ impl PoolRanges {
     }
 
     pub(super) fn resolve(&self, gpu: u64, len: u64) -> Option<Range<u64>> {
-        super::alias_ranges::backing_of(&self.0.get()?.borrow(), gpu, len)
+        super::alias_ranges::backing_of(self.0.get()?.borrow().map(), gpu, len)
     }
 
     /// The pools' buffers, borrowed for a dispatch's lookups; none tracked yet: `None`.
-    pub(super) fn backing(&self) -> Option<std::cell::Ref<'_, super::alias_ranges::Backing>> {
+    pub(super) fn backing(&self) -> Option<std::cell::Ref<'_, super::alias_ranges::Pools>> {
         self.0.get().map(|p| p.borrow())
+    }
+
+    /// [`Self::backing`] laid out for lookups by interval, which a buffer that came or went since
+    /// the last plan undid.
+    pub(super) fn settled(&self) -> Option<std::cell::Ref<'_, super::alias_ranges::Pools>> {
+        let pools = self.0.get()?;
+        if !pools.borrow().is_settled() {
+            pools.borrow_mut().settle();
+        }
+        Some(pools.borrow())
     }
 }
 
@@ -195,7 +205,6 @@ fn plan_waves<T: Copy>(
 #[allow(clippy::single_range_in_vec_init)] // one-range read and write sets read clearest as literals
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn wave(reads: &[Range<u64>], writes: &[Range<u64>]) -> Wave {
         Wave {
@@ -264,14 +273,18 @@ mod tests {
 
     #[test]
     fn compute_dependencies_resolve_only_complete_canonical_pool_ranges() {
-        let pools = PoolRanges(OnceCell::from(Rc::new(RefCell::new(BTreeMap::from([
-            (100, (200, 1000)),
-            (400, (500, 1000)),
-        ])))));
+        let mut map = super::super::alias_ranges::Pools::default();
+        map.insert(100, (200, 1000));
+        map.insert(400, (500, 1000));
+        let pools = PoolRanges(OnceCell::from(Rc::new(RefCell::new(map))));
         assert_eq!(pools.resolve(110, 10), Some(1010..1020));
         assert_eq!(pools.resolve(410, 10), Some(1010..1020));
         assert_eq!(pools.resolve(190, 11), None);
         assert_eq!(pools.resolve(210, 10), None);
         assert_eq!(pools.resolve(100, 0), None);
+        // A plan's lookups are laid out anew after a buffer went.
+        assert_eq!(pools.settled().unwrap().compared_near(410, 420), (1010, 1020));
+        pools.0.get().unwrap().borrow_mut().remove(&400);
+        assert_eq!(pools.settled().unwrap().compared_near(410, 420), (410, 420));
     }
 }

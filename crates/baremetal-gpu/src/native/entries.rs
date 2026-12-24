@@ -18,6 +18,10 @@ pub struct Entries<T> {
     occupied: usize,
     page_mode: PrepMode,
     page_live: Vec<u16>,
+    /// A bit per slot that holds something, for a table asked over and over about spans that hold
+    /// next to nothing ([`Self::sparse_spans`]); else empty.
+    bits: Vec<u64>,
+    bit_mode: PrepMode,
 }
 
 impl<T> Entries<T> {
@@ -25,6 +29,23 @@ impl<T> Entries<T> {
         static MODE: OnceLock<PrepMode> = OnceLock::new();
         let mode = *MODE.get_or_init(|| PrepMode::read(&baremetal_core::switches::ENTRIES_PAGE_LIVE));
         Self::with_mode(count, dense, mode)
+    }
+
+    /// A table whose walks ([`Self::for_each_in`]) go by a bit per slot (`BAREMETAL_ENTRIES_BITS`):
+    /// the twin tables are walked over every bound table of every command, and in a town only a few
+    /// of a page's 256 slots hold anything, so the slots themselves (4 KiB a page) were read for it.
+    pub fn sparse_spans(count: usize, dense: bool) -> Self {
+        static MODE: OnceLock<PrepMode> = OnceLock::new();
+        let mode = *MODE.get_or_init(|| PrepMode::read(&baremetal_core::switches::ENTRIES_BITS));
+        Self::new(count, dense).with_bits(mode)
+    }
+
+    fn with_bits(mut self, mode: PrepMode) -> Self {
+        if self.dense.is_some() && mode != PrepMode::Off {
+            self.bits = vec![0; self.slots.div_ceil(64)];
+            self.bit_mode = mode;
+        }
+        self
     }
 
     fn with_mode(count: usize, dense: bool, mode: PrepMode) -> Self {
@@ -41,6 +62,8 @@ impl<T> Entries<T> {
             occupied: 0,
             page_mode,
             page_live,
+            bits: Vec::new(),
+            bit_mode: PrepMode::Off,
         }
     }
 
@@ -64,6 +87,7 @@ impl<T> Entries<T> {
         let old = match self.dense.as_mut().and_then(|d| d.slot(index, true)) {
             Some(slot) => {
                 let old = slot.replace(value);
+                if let Some(word) = self.bits.get_mut(index / 64) { *word |= 1 << (index % 64); }
                 if !self.page_live.is_empty() {
                     self.page_live[index / PAGE] += u16::from(old.is_none());
                 }
@@ -82,6 +106,11 @@ impl<T> Entries<T> {
             Some(d) if *index < self.slots => {
                 let live = self.page_live.get_mut(*index / PAGE);
                 if live.as_deref() == Some(&0) { return None; }
+                if let Some(word) = self.bits.get_mut(*index / 64) {
+                    let bit = 1 << (*index % 64);
+                    if *word & bit == 0 { return None; }
+                    *word &= !bit;
+                }
                 let old = d.slot(*index, false).and_then(Option::take);
                 if let Some(live) = live { *live -= u16::from(old.is_some()); }
                 old
@@ -99,6 +128,7 @@ impl<T> Entries<T> {
         self.sparse.clear();
         self.occupied = 0;
         self.page_live.fill(0);
+        self.bits.fill(0);
     }
 
     /// Asks for the memory of the slots `range` (`table_ahead`); a page not made is left out.
@@ -133,11 +163,41 @@ impl<T> Entries<T> {
     pub fn values(&self) -> impl Iterator<Item = &T> { self.iter().map(|(_, v)| v) }
 
     /// The held entries of `range` in index order (a bound table's span: no allocation).
+    #[inline]
     pub fn for_each_in(&self, range: Range<usize>, f: impl FnMut(usize, &T)) {
+        match self.bit_mode {
+            PrepMode::Off => {}
+            PrepMode::On => return self.walk_bits(range, f),
+            PrepMode::Verify => return command_verify::entry_bits(self, range, f),
+        }
         match self.page_mode {
             PrepMode::Off => self.walk(range, false, f),
             PrepMode::On => self.walk(range, true, f),
             PrepMode::Verify => command_verify::entries(self, range, f),
+        }
+    }
+
+    /// [`Self::walk`] by the bits: a slot is read only where one says it holds something.
+    #[inline]
+    pub(super) fn walk_bits<'a>(&'a self, range: Range<usize>, mut f: impl FnMut(usize, &'a T)) {
+        if self.occupied == 0 { return; }
+        let end = range.end.min(self.slots);
+        if let Some(d) = &self.dense && range.start < end {
+            let (lo, hi) = (range.start / 64, (end - 1) / 64);
+            for (w, &word) in self.bits[lo..=hi].iter().enumerate().map(|(i, word)| (lo + i, word)) {
+                if word == 0 { continue; }
+                let mut left = word;
+                if w == lo { left &= u64::MAX << (range.start % 64); }
+                if w == hi { left &= u64::MAX >> (63 - (end - 1) % 64); }
+                while left != 0 {
+                    let i = w * 64 + left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    if let Some(v) = d.get(i) { f(i, v); }
+                }
+            }
+        }
+        if !self.sparse.is_empty() && range.start < range.end {
+            self.sparse.range(range).for_each(|(&i, v)| f(i, v));
         }
     }
 
@@ -213,7 +273,7 @@ mod tests {
     #[test]
     fn dense_pages_match_the_reference_map() {
         const N: usize = 9000;
-        let mut dense = Entries::with_mode(N, true, PrepMode::On);
+        let mut dense = Entries::with_mode(N, true, PrepMode::On).with_bits(PrepMode::On);
         let mut sparse = Entries::new(N, false);
         let mut seed = 0x243f6a8885a308d3u64;
         for n in 0..50_000u64 {
@@ -238,10 +298,13 @@ mod tests {
             if n % 997 == 0 {
                 assert!(dense.iter().eq(sparse.iter()));
                 assert!(dense.values().eq(sparse.values()));
-                for range in [4000..4200, 4095..4097, 4096..4096, N - 20..N + 2, N..N + 9] {
+                for range in [i..i, i..i + 1, i.saturating_sub(63)..i + 65, 0..N + 9, 4000..4200, 4095..4097, 4096..4096, N - 20..N + 2, N..N + 9] {
                     let (mut fast, mut old, mut reference) = (Vec::new(), Vec::new(), Vec::new());
                     dense.for_each_in(range.clone(), |i, v| fast.push((i, *v)));
                     dense.walk(range.clone(), false, |i, v| old.push((i, *v)));
+                    let mut checked = Vec::new();
+                    command_verify::entry_bits(&dense, range.clone(), |i, v| checked.push((i, *v)));
+                    assert_eq!(checked, old);
                     sparse.for_each_in(range, |i, v| reference.push((i, *v)));
                     assert_eq!(fast, reference);
                     assert_eq!(fast, old);
@@ -270,6 +333,53 @@ mod tests {
             entries.for_each_in(PAGE - 1..3 * PAGE + 2, |i, &v| visits.push((i, v)));
             assert_eq!(visits, [(PAGE - 1, PAGE - 1), (3 * PAGE, 3 * PAGE), (3 * PAGE + 1, 3 * PAGE + 1)]);
         }
+    }
+
+    /// A walk of a span reads the bits and the slots that hold something: a bit cleared behind the
+    /// table's back hides its slot from the walk by bits only.
+    #[test]
+    fn a_walk_by_bits_reads_only_slots_that_hold_something() {
+        let mut t = Entries::with_mode(1000, true, PrepMode::On).with_bits(PrepMode::On);
+        for i in [3, 64, 700] { t.insert(i, i); }
+        t.bits[1] = 0;
+        let seen = |t: &Entries<usize>| { let mut v = Vec::new(); t.for_each_in(0..1000, |i, _| v.push(i)); v };
+        assert_eq!(seen(&t), [3, 700]);
+        // The check takes the slots' answer.
+        t.bit_mode = PrepMode::Verify;
+        assert_eq!(seen(&t), [3, 64, 700]);
+        assert!(Entries::<usize>::with_mode(1000, false, PrepMode::On).with_bits(PrepMode::On).bits.is_empty(), "the reference has no slots");
+    }
+
+    /// The twin tables of a town picture: 8,500 draws and 1,300 dispatches, each with tables of 90
+    /// and 16 slots at places of their own in a ring heap, a page with a few slots that hold something.
+    #[test]
+    #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+    fn twin_tables_of_a_town_picture() {
+        use std::{hint::black_box, time::Instant};
+        const SLOTS: usize = 1 << 20;
+        let measure = |mode| {
+            let tables: [_; 3] = std::array::from_fn(|t| {
+                let mut e = Entries::with_mode(SLOTS, true, PrepMode::On).with_bits(mode);
+                (0..SLOTS).step_by(97 + t * 40).for_each(|i| { e.insert(i, i); });
+                e
+            });
+            let mut times = [0.0; 9];
+            for time in &mut times {
+                let (start, mut sum) = (Instant::now(), 0);
+                for c in 0..9_800 {
+                    for (at, n) in [(c * 106 % SLOTS, 90), ((c * 106 + 90) % SLOTS, 16)] {
+                        let at = black_box(at);
+                        tables.iter().for_each(|t| t.for_each_in(at..at + n, |_, &v| sum += v));
+                    }
+                }
+                black_box(sum);
+                *time = start.elapsed().as_secs_f64() * 1e3;
+            }
+            times.sort_by(f64::total_cmp);
+            times[4]
+        };
+        let (off, on) = (measure(PrepMode::Off), measure(PrepMode::On));
+        println!("twin tables, ms a picture: by slots {off:.2}, by bits {on:.2}");
     }
 
     #[test]

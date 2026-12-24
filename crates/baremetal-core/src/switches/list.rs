@@ -395,6 +395,8 @@ super::switches! {
         "`<dir>,<seconds>[,<every>]`: writes drawn colour targets as images once (or every N s) after that time", requires TRACE_TARGETS;
     DUMP_TITLE: List = "unset", Gpu, Diagnostic, Value,
         "`<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images", requires TRACE_TARGETS;
+    ENTRIES_BITS: Enum = "1", Gpu, Experimental, Value,
+        "1 walks the twin tables of a heap by a bit per held slot, not slot by slot; verify: both, counts differences";
     ENTRIES_PAGE_LIVE: Enum = "1", Gpu, Experimental, Value,
         "1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16)";
     FAST_HASH: Enum = "1", Gpu, Experimental, Value,
@@ -526,6 +528,8 @@ super::switches! {
         "With pool windows, MiB of a pool that one view for address-computing shaders shows; 128 if the view pairs run out";
     POOL_PAGES_GAP_KB: Int = "0", Gpu, Experimental, Value,
         "With BAREMETAL_POOL_PAIRS=pages, KiB of CPU-only pages a view goes over to hold the next GPU pages: fewer, longer views";
+    PAGE_VIEW_GROUPS: Enum = "1", Gpu, Experimental, Value,
+        "1: page views redo only changed groups of mappings, whatever pieces the CPU has; verify: whole walk too; 0: as before";
     POOL_PAGES_HIDE: List = "cpu,free", Gpu, Experimental, Value,
         "With BAREMETAL_POOL_PAIRS=pages, pages left without a view: cpu (mapped for the CPU only), free (a pager's), or none";
     POOL_TEXTURE_PAGES: Bool = "off", Gpu, Experimental, Number,
@@ -860,6 +864,8 @@ super::switches! {
         "1: no implicit full barrier between command lists of one submit; the title's own barriers still order (#681)";
     COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "1: no buffer-hazard barrier between back-to-back dispatches of one pipeline; picture bisection aid for #329 (#681)";
+    HAZARD_NEAR: Enum = "1", Metal, Experimental, Value,
+        "1: compute hazards keep where pool ranges lie until a buffer comes or goes; verify: asks the tree too; 0: tree only";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,
