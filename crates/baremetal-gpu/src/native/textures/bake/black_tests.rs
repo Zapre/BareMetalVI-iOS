@@ -353,8 +353,8 @@ fn the_trace_of_black_surfaces_runs_alone() {
     }
 }
 
-/// Going through a town's draws takes longer than a small budget: what is left for looking does not depend on it,
-/// and the same draw again costs none of it.
+/// Going through a town's draws takes longer than a small budget: what is left for looking does not depend on it.
+/// A texture many draws share counts once a picture.
 #[test]
 fn many_draws_leave_the_time_for_looking() {
     let ((d, _), mut run) = (person(), Run::new());

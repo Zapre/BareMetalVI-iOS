@@ -701,8 +701,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             trace.counts.people += u64::from(person);
             trace.counts.lost += u64::from(trace.programs[program as usize].lost);
             let Some(mut known) = trace.known.remove(&named) else { continue };
-            // The same draw again: a car's parts, a street's lamps.
-            if std::mem::replace(&mut known.seen, picture) == picture {
+            // The same draw again: a car's parts, a street's lamps. It saves time only ([`Self::look_at`] looks at
+            // a texture once a picture anyway); a mark may come in the middle of a picture and tells of all.
+            if std::mem::replace(&mut known.seen, picture) == picture && !telling {
                 trace.known.insert(named, known);
                 trace.rounds[round].spent += from.elapsed();
                 continue;
