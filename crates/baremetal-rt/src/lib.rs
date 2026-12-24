@@ -174,6 +174,18 @@ pub fn unresolved_caller() -> u64 {
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 /// Every attached image, `(base, end)`; the first is the main one.
 static RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Every lifted unit attached with [`attach_unit`]: its image's base and its library's handle, open for good.
+static UNITS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Where the lifted unit of the image at `base` has its symbol `name`, if it has one. A unit built with a change
+/// of ours to the title's code says so with a symbol of its own (`tools/lift-win/step_patch.py`), which a unit
+/// built without it lacks; an image that was not attached as a unit has none.
+pub fn unit_symbol(base: usize, name: &std::ffi::CStr) -> Option<std::ptr::NonNull<c_void>> {
+    let units = UNITS.read().unwrap_or_else(|e| e.into_inner());
+    let lib = units.iter().find(|u| u.0 == base)?.1;
+    // SAFETY: a handle `attach_unit` opened and never closes; the name ends in a NUL.
+    std::ptr::NonNull::new(unsafe { dlsym(lib as *mut c_void, name.as_ptr()) })
+}
 
 fn note_image(base: usize, len: usize) {
     let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
@@ -364,6 +376,7 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
     // SAFETY: `rt_unit` is the RtUnit record of rt_unit.c.
     unsafe { (rt.image_add)(base, len as u64, record) };
     note_image(base as usize, len);
+    UNITS.write().unwrap_or_else(|e| e.into_inner()).push((base as usize, lib as usize));
     Ok(())
 }
 

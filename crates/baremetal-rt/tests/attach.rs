@@ -101,6 +101,12 @@ fn a_unit_lifted_from_another_build_of_the_image_is_refused() {
     unsafe { baremetal_rt::attach_unit(&unit_b, own.base() as *mut u8, own.len()) }
         .expect("its own image");
     assert!(baremetal_rt::contains(own.base() as u64 + 0x1000));
+
+    // A unit is asked for a symbol of its own by its image: it has its table, and none that says it was built with
+    // a change to the title's code; an image whose unit was refused has no unit to ask.
+    assert!(baremetal_rt::unit_symbol(own.base(), c"rt_unit").is_some());
+    assert!(baremetal_rt::unit_symbol(own.base(), c"rt_step_most_ms").is_none());
+    assert!(baremetal_rt::unit_symbol(other.base(), c"rt_unit").is_none());
 }
 
 /// `RtEntry` and `RtUnit` (rt.h).

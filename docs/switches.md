@@ -62,8 +62,8 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_TITLE_VALUES`](#baremetal_title_values) | list | unset | value | experimental | Numbers held in the title's data: names (sun_min=1e9), @&lt;hex offset&gt;:&lt;f32\|i32\|u32\|u64\|u8&gt;=&lt;n&gt;, task:...; off = none |
 | [`BAREMETAL_TITLE_VALUES_FILE`](#baremetal_title_values_file) | string | title-values.txt in Documents on iOS, else unset | value | experimental | File with more of them, read again in play when it changes; an item in it wins over the switch's; off = no file |
 | `BAREMETAL_UI_SIZE` | string | the title's | value | experimental | Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160) |
-| `BAREMETAL_WORLD_STEP_MS` | int | the title's | value | experimental | Longest step of the title's world in a frame in ms, 67 to 100 (its own is 66.7: slow motion below 15 fps); 0 = its own |
-| `BAREMETAL_WORLD_STEP_WAITS` | int | 0 | value | experimental | With more reads waiting than this (100) WORLD_STEP_MS is the title's own, until none has waited for 1 s; 0 off |
+| `BAREMETAL_WORLD_STEP_MS` | int | the title's | value | experimental | Longest step of the title's world in a frame in ms, 67 to 250 (over 100: game library with step_patch.py); 0 = its own |
+| `BAREMETAL_WORLD_STEP_WAITS` | int | 0 | value | experimental | With more reads waiting than this WORLD_STEP_MS is 100 at most (the title's own if 100) till few wait for 1 s; 0 off |
 | `BAREMETAL_XMEM_HEAP_POOL_MIB` | int | unset | value | experimental | XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none |
 
 ## Command-line front end (`apps/baremetal`) (27)

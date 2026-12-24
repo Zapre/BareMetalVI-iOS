@@ -276,6 +276,54 @@ unset or 0 gives the title's own loop. The tool checks a digest of the title's f
 `check/stream_check.py` runs the changed functions beside the unchanged ones on this PC, with models in place of the
 functions they call.
 
+## Long steps of the title's world: `step_patch.py`
+
+The host can let the title's world step by the time a frame took, up to 250 ms (`BAREMETAL_WORLD_STEP_MS`,
+`crates/baremetal-hle/src/modules/title_clock.rs`). The title's own longest step is 1/15 s, and three of its functions are
+only right for short steps: they go a rate times the step of the way to a goal, without a limit.
+
+- f_102ffa0 takes a point it keeps for each person 18 times the step of the way to its goal. Past 1/18 s the point
+  passes the goal; from 1/9 s on it never comes to rest and swings by 0.75 around its goal in every frame.
+- f_4b4fc60 turns whoever follows a line of points 10 times the step of the way towards the line's direction. Past
+  1/10 s the heading passes the line; from 1/5 s on it lands as far on the other side, or further, in every frame.
+- f_2c8fe70 keeps a direction and takes it 10 times the step of the way (2 times for some) to where its owner looks and
+  goes. Past 1/10 s it passes that; from 1/5 s on it hardly settles, and at 1/4 s it swings by 34 degrees to either side.
+
+`step_patch.py` writes the three changed units:
+
+```
+python tools\lift-win\step_patch.py --units <units> [--units <other patched units>] <lift input>\<stem>.exe <patched>
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units ... --units <patched> --reuse <work of the base's build> --as-reused
+python tools\lift-win\check\step_check.py --units <the same folders> <patched> <lift input>\<stem>.exe <check folder> --dylib <new dist>\lib<stem>.dylib
+python tools\lift-win\check\step_objects.py <a unit's object in the base's build> <work>\obj\<the unit>.o   (a pair a unit)
+```
+
+`step_patch.h` holds the changes: the share of the way is min(1, rate * step). The smoothing is the same up to 1/18 s,
+bit for bit, the turn and the direction up to 1/10 s, which is every step the host gave until now; beyond that the value is at its
+goal after the frame, which is what the title's own code gives at just that step. Between 1/18 and 1/9 s the title's
+smoothing passes the goal and swings back to it over some frames; the changed code does not. The changed library exports
+`rt_step_most_ms` (250), and the host asks only a library that has it for a step over 100 ms: with any other library a
+longer step asked for is cut to 100 ms, with a line in the log.
+
+The tool checks a digest of the title's functions and of the constants the changes rest on, takes a unit in the
+lifter's, `tighten.py`'s or `hot_patch.py`'s form, and stops unless the product of step and rate is there once and is
+used as the share of the way (`check/step_patch_test.py` tests the refusals on text written for it).
+`check/step_check.py` runs the title's own x86-64 code, its lifted C and the changed lifted C on this PC, with models in
+place of the functions they call: the lifted C is the title's code bit for bit, the change is the unchanged code
+wherever rate * step is 1 or less, and beyond it the title's code at the step that is the whole way; frames in a row
+show the swing before and the rest after. Given the unchanged units for both sides, or units that lack one of the changes, it fails. With `--dylib <the finished
+library>` the arm64 code of the three functions and of the two below them is taken out of the library, written as C
+instruction by instruction (`check/a64run.py`'s reading) and run as one more side of every case, which must give the
+changed lifted C's bytes: what is compared is what ships. Given the library without the changes it fails.
+`check/step_objects.py` says what the changes did to the three objects: one function each, a compare and a select.
+`check/a64run.py` now follows every island the linker puts in front of a far function (it read only the first one behind
+a name, and stopped a case at a call through a later one).
+
+`rebuild.py --reuse` may be given several times, for a base that itself reused another build's objects: the first folder
+that has a unit's object gives it. `--as-reused` compiles a changed unit with the header and flags of the build that
+made its base object, so that the object differs only where the unit's text does: without it the unit gets this
+checkout's header, and every function that uses a helper the header has changed since comes out different.
+
 ## An entry probe in a few lifted functions: `probe.py`
 
 `probe.py` makes a dist folder in which a few lifted functions log their guest registers, and memory reached from
