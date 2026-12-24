@@ -7,12 +7,15 @@
 //! the decoder would have given. A sound that begins anew and a loop that resets its stream find their packets again.
 //!
 //! A decoder whose packets came from here falls [`Behind`]. When the store has no more of its sound it first decodes
-//! what it missed, at most [`FAR`] packets; the title has 240 ms of each voice ahead.
+//! what it missed, at most [`FAR`] packets; the title has 240 ms of each voice ahead. All decoders together miss at
+//! most [`MISSED`] bytes.
 //!
 //! All of it belongs to the decoding thread: there is no lock.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use opus_pure::OpusDecoder;
@@ -21,15 +24,19 @@ use opus_pure::OpusDecoder;
 const MOST_MB: usize = 24;
 /// Samples of one place: a mono packet of 20 ms. Longer ones and stereo (34 of 65,560 sounds) are not kept.
 const PLACE: usize = 960;
-/// A place, what is known of it and its entry in the index, which has up to twice the room it needs.
-const PLACE_BYTES: usize = PLACE * 4 + size_of::<Kept>() + 2 * (size_of::<(u128, u32)>() + 1);
+/// A place, what is known of it and its entry in the index, which has up to four times the room it needs.
+const PLACE_BYTES: usize = PLACE * 4 + size_of::<Kept>() + 4 * (size_of::<(u128, u32)>() + 1);
 /// Counters of how often a packet was asked for lately, and after how many packets all of them are halved (40 s).
 const COUNTERS: usize = 1 << 18;
 const HALVED: u32 = 200_000;
 /// The least used of so many places, picked by chance, makes room.
 const PICKED: usize = 8;
-/// What is set aside for the packets that all decoders missed: 0.55 MB at the most in the recorded walk.
+/// What is set aside for the packets that all decoders missed: 0.66 MB at the most in the recorded walk, with the
+/// room that is not in use. Of the packets themselves half as much is kept: a list has up to twice the room it needs.
 const MISSED: usize = 1 << 20;
+const MISSED_BYTES: usize = MISSED / 2;
+/// Bytes of room a stream's list may keep when it is empty.
+const LEAST_ROOM: usize = 1 << 10;
 /// A decoder falls no further behind than this many packets (about 7 ms of decoding on the phone).
 const FAR: usize = 256;
 /// Time between two lines in the log.
@@ -70,31 +77,49 @@ pub(super) struct Behind {
     lengths: VecDeque<u32>,
     bytes: Vec<u8>,
     from: usize,
+    /// Bytes missed by all streams of the connection.
+    all: Rc<Cell<usize>>,
 }
 
 impl Behind {
-    pub(super) fn new() -> Behind {
+    /// One for each stream of a connection.
+    pub(super) fn of_streams(streams: usize) -> Vec<Behind> {
+        let all = Rc::default();
+        (0..streams).map(|_| Behind::new(&all)).collect()
+    }
+
+    fn new(all: &Rc<Cell<usize>>) -> Behind {
         Behind {
             key: 0,
             lengths: VecDeque::new(),
             bytes: Vec::new(),
             from: 0,
+            all: all.clone(),
         }
     }
 
-    /// The stream's decoder is new or was reset.
+    /// The stream's decoder is new, was reset or is let go of.
     pub(super) fn reset(&mut self) {
         self.key = 0;
+        self.all
+            .set(self.all.get() - (self.bytes.len() - self.from));
         self.lengths.clear();
         self.bytes.clear();
         // The title has 256 streams: a long sound's room is not kept in each.
-        self.bytes.shrink_to(1 << 12);
+        self.bytes.shrink_to(LEAST_ROOM);
+        self.lengths.shrink_to(LEAST_ROOM / 64);
         self.from = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
     }
 
     fn missed(&mut self, packet: &[u8]) {
         self.lengths.push_back(packet.len() as u32);
         self.bytes.extend_from_slice(packet);
+        self.all.set(self.all.get() + packet.len());
     }
 
     /// Decodes the first packet missed, if there is one.
@@ -106,8 +131,10 @@ impl Behind {
         // A packet that is refused now would have been then, too.
         let _ = decoder.decode(packet, frames, pcm);
         self.from += packet.len();
-        if self.lengths.is_empty() || self.from > 1 << 12 {
+        self.all.set(self.all.get() - packet.len());
+        if self.from * 2 >= self.bytes.len() {
             self.bytes.drain(..self.from);
+            self.bytes.shrink_to((self.bytes.len() * 2).max(LEAST_ROOM));
             self.from = 0;
         }
         true
@@ -172,6 +199,11 @@ pub(super) struct Store {
     chance: u64,
     counts: Counts,
     told: Instant,
+    /// The packet that is decoded: the title's own memory may be written meanwhile, and then the samples would be kept
+    /// under the key of another packet and given for it from then on.
+    packet: Vec<u8>,
+    /// Bytes of packets that all streams together may have missed.
+    missed_most: usize,
 }
 
 impl Store {
@@ -186,13 +218,16 @@ impl Store {
             most,
             places: Vec::with_capacity(most),
             pcm: Vec::with_capacity(most * PLACE),
-            index: HashMap::with_capacity_and_hasher(most, BuildHasherDefault::default()),
+            // With no more than this in use at half of it, entries that were taken out never make it grow.
+            index: HashMap::with_capacity_and_hasher(2 * most + 2, BuildHasherDefault::default()),
             asked: vec![0; COUNTERS],
             since_halved: 0,
             halved: 0,
             chance: 1,
             counts: Counts::default(),
             told: now,
+            packet: Vec::new(),
+            missed_most: MISSED_BYTES,
         }
     }
 
@@ -213,17 +248,22 @@ impl Store {
                 .decode(packet, frames, pcm)
                 .map(|n| &pcm[..n * channels]);
         }
-        behind.key = after(behind.key, packet);
+        let mut own = std::mem::take(&mut self.packet);
+        own.clear();
+        own.extend_from_slice(packet);
+        behind.key = after(behind.key, &own);
         let uses = self.count(behind.key);
         if let Some(&at) = self.index.get(&behind.key) {
             let place = &mut self.places[at as usize];
             (place.uses, place.at) = (uses, self.halved);
-            behind.missed(packet);
+            behind.missed(&own);
+            self.packet = own;
             self.counts.kept += 1;
             #[cfg(test)]
             GIVEN.lock().unwrap().insert(behind.key);
-            if behind.lengths.len() > FAR {
-                behind.catch_up(decoder, frames, pcm);
+            while (behind.lengths.len() > FAR || behind.all.get() > self.missed_most)
+                && behind.catch_up(decoder, frames, pcm)
+            {
                 self.counts.caught_up += 1;
             }
             return Ok(&self.pcm[at as usize * PLACE..][..usize::from(place.len)]);
@@ -234,7 +274,9 @@ impl Store {
         }
         self.counts.caught_up += waited;
         self.counts.longest = self.counts.longest.max(waited);
-        let n = decoder.decode(packet, frames, pcm)?;
+        let decoded = decoder.decode(&own, frames, pcm);
+        self.packet = own;
+        let n = decoded?;
         self.keep(behind.key, uses, &pcm[..n]);
         Ok(&pcm[..n])
     }
@@ -386,7 +428,7 @@ mod tests {
         fn new() -> Both {
             Both {
                 decoder: decoder(),
-                behind: Behind::new(),
+                behind: Behind::new(&Rc::default()),
                 plain: decoder(),
             }
         }
@@ -496,6 +538,78 @@ mod tests {
         assert_eq!((c.longest, c.caught_up), (FAR as u32, FAR as u32 + 40));
     }
 
+    /// Many long sounds out of the store at once: what their decoders missed keeps to its share, also when most of the
+    /// streams stand still, and the samples are right.
+    #[test]
+    fn all_decoders_together_miss_only_so_much() {
+        let packets = sound(31, 60, false);
+        let mut store = Store::with_places(1000, Instant::now());
+        store.missed_most = packets.iter().map(Vec::len).sum::<usize>() * 3;
+        let mut streams = Behind::of_streams(20).into_iter().map(|behind| Both {
+            behind,
+            ..Both::new()
+        });
+        let mut first = streams.next().unwrap();
+        packets.iter().for_each(|p| first.play(&mut store, p));
+        let mut streams: Vec<Both> = streams.collect();
+        for both in &mut streams {
+            for p in &packets {
+                both.play(&mut store, p);
+                assert!(both.behind.all.get() <= store.missed_most);
+            }
+        }
+        assert!(store.counts.kept == 19 * 60 && store.counts.caught_up >= 16 * 60);
+        // Streams that are let go of give their share back, all of it.
+        streams.iter_mut().for_each(Both::reset);
+        first.reset();
+        assert_eq!(first.behind.all.get(), 0);
+        let caught_up = store.counts.caught_up;
+        packets.iter().for_each(|p| first.play(&mut store, p));
+        assert_eq!(store.counts.caught_up, caught_up);
+    }
+
+    /// The title may write to its memory while a packet is decoded: what is kept under a packet's key is that packet's
+    /// samples all the same.
+    #[test]
+    fn a_packet_written_over_while_it_is_decoded_spoils_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+        let (one, other) = (sound(50, 1, false).remove(0), sound(51, 1, false).remove(0));
+        let len = one.len().min(other.len());
+        let memory: Vec<AtomicU8> = one[..len].iter().map(|&b| AtomicU8::new(b)).collect();
+        let done = AtomicBool::new(false);
+        let mut spoilt = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Relaxed) {
+                    for packet in [&other, &one] {
+                        memory.iter().zip(packet).for_each(|(m, &b)| m.store(b, Relaxed));
+                        let since = Instant::now();
+                        while since.elapsed() < Duration::from_micros(5) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            });
+            // SAFETY: as the title's memory is read; the bytes are there for as long as the slice.
+            let packet = unsafe { std::slice::from_raw_parts(memory.as_ptr().cast::<u8>(), len) };
+            let mut pcm = vec![0f32; FRAMES];
+            for _ in 0..200 {
+                let mut store = Store::with_places(10, Instant::now());
+                let (mut behind, mut decoder) = (Behind::new(&Rc::default()), decoder());
+                let _ = store.decode(&mut behind, &mut decoder, packet, FRAMES, &mut pcm);
+                for real in [&one[..len], &other[..len]] {
+                    if let Some(&at) = store.index.get(&after(0, real)) {
+                        let n = self::decoder().decode(real, FRAMES, &mut pcm).unwrap();
+                        let kept = &store.pcm[at as usize * PLACE..][..n];
+                        spoilt += u32::from(bits(kept) != bits(&pcm[..n]));
+                    }
+                }
+            }
+            done.store(true, Relaxed);
+        });
+        assert_eq!(spoilt, 0, "another packet's samples were kept");
+    }
+
     /// The store keeps to its size, with all it needs beside the samples, and what is asked for often stays.
     #[test]
     fn the_store_keeps_to_its_size() {
@@ -512,7 +626,7 @@ mod tests {
             store.most
         });
         assert_eq!(sizes[1], sizes[2]);
-        assert!(sizes[1] > 6000, "{sizes:?}");
+        assert!(sizes[1] > 5900, "{sizes:?}");
 
         let mut store = Store::with_places(50, Instant::now());
         let often = after(1, b"often");
@@ -535,6 +649,22 @@ mod tests {
             (store.places.len(), store.pcm.len(), store.index.len()),
             (50, 50 * PLACE, 50)
         );
+        // Entries that come and go do not make the index grow.
+        for places in [50, 57, 100, 450, 6057] {
+            let mut store = Store::with_places(places, Instant::now());
+            let room = store.index.capacity();
+            for i in 0..places as u64 * 40 {
+                let key = after(3, &i.to_le_bytes());
+                if i >= places as u64 {
+                    let old = after(3, &(i - places as u64).to_le_bytes());
+                    store.index.remove(&old);
+                }
+                store.index.insert(key, 0);
+            }
+            // What was taken out can lessen it until the index is put in order again.
+            assert_eq!(store.index.len(), places);
+            assert!(store.index.capacity() <= room, "{places}: from {room} to {}", store.index.capacity());
+        }
         assert!(store.index.contains_key(&often));
         assert_eq!(store.pcm[store.index[&often] as usize * PLACE], 0.5);
     }

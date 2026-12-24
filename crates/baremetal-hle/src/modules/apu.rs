@@ -470,7 +470,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
     let mut left_out = LeftOut::new(Instant::now());
     let mut repeats = lean.repeats.then(|| Repeats::new(streams, Instant::now()));
     let mut store = Store::of_megabytes(lean.store_mb, Instant::now());
-    let mut behind: Vec<Behind> = (0..streams).map(|_| Behind::new()).collect();
+    let mut behind = Behind::of_streams(streams);
     loop {
         let (number, id, job, asked, stopped) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -479,6 +479,10 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
                 .wait_while(state, |s| s.commands_waiting.is_empty() && !s.closing)
                 .unwrap_or_else(|e| e.into_inner());
             if state.closing {
+                #[cfg(test)]
+                if decoders.iter().zip(&behind).any(|(d, b)| d.is_none() && !b.is_empty()) {
+                    MISSED_BY_NOBODY.fetch_add(1, Relaxed);
+                }
                 return watch;
             }
             watch.taken(state.commands_waiting.len(), std::mem::take(&mut state.refused));
@@ -519,6 +523,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
             Command::Deactivate => {
                 if let Some(d) = decoder.take() {
                     spare[d.channels() - 1].push(d);
+                    behind[stream].reset();
                     watch.ended(stream);
                 }
                 if let Some(r) = &mut repeats {
@@ -695,6 +700,10 @@ impl Repeats {
 /// Packets left out as their sound was stopped.
 #[cfg(test)]
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Connections that ended with missed packets kept for a stream that was let go of.
+#[cfg(test)]
+static MISSED_BY_NOBODY: AtomicU64 = AtomicU64::new(0);
 
 /// Activations that took a kept decoder.
 #[cfg(test)]
@@ -1410,7 +1419,10 @@ mod tests {
             assert_eq!(play(0), fresh);
             give((&raw const second).cast());
             assert_eq!(play(1), fresh);
+            // What its decoder missed goes with a sound, not with the next one of its stream.
+            give(&raw const end);
             assert_eq!(XApuDisconnect(handle), S_OK);
+            assert_eq!(MISSED_BY_NOBODY.load(Relaxed), 0);
         }
     }
 
