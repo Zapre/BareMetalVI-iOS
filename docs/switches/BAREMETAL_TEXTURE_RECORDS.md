@@ -20,17 +20,21 @@ programs runs either way.
 
 `0`: these layers are not named, as before.
 
-All records of the table are followed, 256 at most, since the numbers a page has are in the title's own maps. The table is read
-once a submission, whichever programs pick from it. Its textures are named every 8 submissions, and at once when the
-table or one of the heap entries it names was written. A list that waits and is scanned on its own names them once itself. Submissions prepared on helper threads (`BAREMETAL_SUBMIT_AHEAD`) do
+All records of a table of up to 256 are followed, since the numbers a page has are in the title's own maps. Of a larger table
+none is: the title keeps the records of all things in the world in one of 65,535, and its first ones are other things'. The
+table is read once a submission, whichever programs pick from it. Its textures are named every 8 submissions, and at once
+when its bytes or one of the heap entries it names changed; a copy of it at another address is the same table. A texture
+named this way is read again whenever its memory changed, however often that is, and before others: a page keeps what it is
+composed of. A list that waits and is scanned on its own names them once itself. Submissions prepared on helper threads (`BAREMETAL_SUBMIT_AHEAD`) do
 not follow them.
 
 ## Measured effect
 
 None on a phone yet. The program that composes the ground's pages lost 12 samples before and none now. In the 566 pixel
-programs a phone's log named, this follows 162 indices in 64 programs (layered materials, cars, eyes); 4,328 samples
-are still not followed. On the PC a table of 107 records with three textures each
-takes 80 to 110 microseconds a submission, and a further draw of it 0.4. All layers of the table stay in memory with their fine
+programs a phone's log named, 162 indices in 64 programs have this form. At least 38 of these programs (cars and other
+layered materials) pick from the table of 65,535 records and get nothing; 4,328 samples are not followed at all. On the PC
+a table of 107 records with three textures each takes 4 to 5 microseconds a submission where the heap's records are read
+with plain loads (`BAREMETAL_RECORD_LOADS`), and a further draw of it 0.2. All layers of the table stay in memory with their fine
 levels while the ground is drawn: `host_mib` of [`BAREMETAL_TRACE_GROUND`](BAREMETAL_TRACE_GROUND.md) says how much that is.
 
 ## Added by

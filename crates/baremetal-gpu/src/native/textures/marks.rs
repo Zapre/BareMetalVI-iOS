@@ -304,6 +304,9 @@ pub(in crate::native) struct Marks {
     /// one that is written all the time is ([`LARGE_EVERY`]).
     read: FastMap<usize, u64>,
     pub(super) large_every: u64,
+    /// Textures that pictures the title keeps are composed of (`bake/words.rs`), and the sync they were last named
+    /// at: such a picture keeps what it is composed of, so they are read first and wait for no turn.
+    composed: FastMap<usize, u64>,
     /// The span of [`BESIDE_WITHIN`] syncs new large textures were last made in, and their bytes.
     beside: (u64, usize),
     pub(super) beside_most: usize,
@@ -345,6 +348,7 @@ impl Marks {
             changed: FastMap::default(),
             read: FastMap::default(),
             large_every: LARGE_EVERY,
+            composed: FastMap::default(),
             beside: (0, 0),
             beside_most: BESIDE_MOST,
             zeros: FastMap::default(),
@@ -529,7 +533,19 @@ impl Marks {
 
     /// Whether texture `key`, more than [`SMALL`] bytes, was read again too lately to be now.
     fn hold(&self, key: usize, serial: u64) -> bool {
-        self.often(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + self.large_every)
+        self.often(key, serial) && !self.is_composed(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + self.large_every)
+    }
+
+    /// Work named at sync `serial` composes pictures of texture `key`.
+    pub(super) fn composed(&mut self, key: usize, serial: u64) {
+        if self.composed.len() > 4096 {
+            self.composed.retain(|_, at| serial <= *at + HEAP_READ_KEEP);
+        }
+        self.composed.insert(key, serial);
+    }
+
+    fn is_composed(&self, key: usize, serial: u64) -> bool {
+        self.composed.get(&key).is_some_and(|&at| serial <= at + HEAP_READ_KEEP)
     }
 
     /// The new contents of texture `key` are shown, at sync `serial`.
@@ -761,6 +777,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if looks.len() > LOOKS {
             // What the submission reads does not wait behind views nobody uses yet.
             looks.sort_by_cached_key(|&key| !self.named_now(key));
+        }
+        if looks.len() > 1 && !self.marks.composed.is_empty() {
+            // Nor do those a page is composed of, once, behind what is drawn anew in each picture.
+            looks.sort_by_key(|&key| !self.marks.is_composed(key, self.sync_serial));
         }
         for key in looks {
             match self.differs(key, &mut left) {

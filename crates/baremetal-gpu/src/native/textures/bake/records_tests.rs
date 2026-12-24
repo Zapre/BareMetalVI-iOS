@@ -165,6 +165,22 @@ fn a_layer_with_other_bytes_is_read_before_its_page_is_composed() {
     }
 }
 
+/// A layer comes in by many storage reads, and pages are composed all the while: each has what was there then.
+#[test]
+fn a_layer_read_in_piece_by_piece_is_never_behind() {
+    for mode in [FastMode::Off, FastMode::On] {
+        let (mut d, _) = page();
+        d.s.rest();
+        draw(&mut d, mode);
+        for value in 0x21..0x2c {
+            d.s.memory[LAYER_AT..][..(SIDE * SIDE * 4) as usize].fill(value);
+            note(d.s.address(LAYER_AT), (SIDE * SIDE * 4) as usize);
+            draw(&mut d, mode);
+            assert_eq!(d.s.texel(MASK), value, "{mode:?}: the page is composed from an older piece");
+        }
+    }
+}
+
 /// With the switch off all is as it was.
 #[test]
 fn without_the_switch_nobody_names_the_layers() {
@@ -237,6 +253,37 @@ fn a_table_at_another_address_is_another_table() {
     assert_eq!(names(&d, &mut memo, 1), [MASK]);
 }
 
+/// Of a table of all things in the world the first records are other things': none is named.
+#[test]
+fn a_table_of_the_whole_world_is_not_followed() {
+    let (d, _) = page();
+    let Some(View::Placed(false, words, mut view)) = d.s.t.host.entry_view_of(&d.s.heap, 2) else { panic!("the table's view") };
+    for (records, named) in [(256, vec![MASK]), (257, vec![]), (6000, vec![])] {
+        view[6] = records;
+        crate::descriptor::record(d.s.records[2].as_ptr() as u64, View::Placed(false, words, view));
+        let mut n = names(&d, &mut Memo::default(), 1);
+        n.retain(|&i| i == MASK);
+        assert_eq!(n, named, "{records} records");
+    }
+}
+
+/// The title writes the same table to another place for each picture: it is named as often as one that stays.
+#[test]
+fn a_copy_of_a_table_is_the_same_table() {
+    let (mut d, _) = page();
+    let Some(View::Placed(false, words, mut view)) = d.s.t.host.entry_view_of(&d.s.heap, 2) else { panic!("the table's view") };
+    d.s.memory.copy_within(TABLE_AT..TABLE_AT + MATERIALS * RECORD, TABLE_AT + 0x4000);
+    let mut memo = Memo::default();
+    let named: Vec<u64> = (1..=2 * AGAIN)
+        .filter(|serial| {
+            view[10] = d.s.address(TABLE_AT + (serial % 2) as usize * 0x4000) as u32;
+            crate::descriptor::record(d.s.records[2].as_ptr() as u64, View::Placed(false, words, view));
+            !names(&d, &mut memo, *serial).is_empty()
+        })
+        .collect();
+    assert_eq!(named, [1, 1 + AGAIN]);
+}
+
 /// A second program that picks from the same table has nothing to add in the same submission.
 #[test]
 fn programs_of_one_table_read_it_once() {
@@ -265,6 +312,9 @@ fn the_records_of_the_titles_programs() {
                     "PROGRAM {name} exact {} words {} records {} lost {}",
                     b.texture_indices.len(), b.texture_words.indices.len(), b.texture_records.indices.len(), b.texture_words.lost
                 );
+                if b.texture_records.of_records() {
+                    println!("RECORDS {name} {:?}", b.texture_records);
+                }
             }
             Err(why) => println!("PROGRAM {name} refused: {why}"),
         }
@@ -281,14 +331,24 @@ fn the_time_of_a_table() {
             d.s.memory[TABLE_AT + m * RECORD + word..][..4].copy_from_slice(&(MASK as u32).to_le_bytes());
         }
     }
+    // As on the phone: the heap's records are read with plain loads.
+    d.s.heap.records.set(crate::native::list::Records::Owned);
+    let Some(View::Placed(false, words, mut view)) = d.s.t.host.entry_view_of(&d.s.heap, 2) else { panic!("the table's view") };
+    d.s.memory.copy_within(TABLE_AT..TABLE_AT + MATERIALS * RECORD, TABLE_AT + 0x4000);
     let mut memo = Memo::default();
-    for (what, step) in [("read, nothing new", 1), ("a second draw of the submission", 0)] {
-        let start = std::time::Instant::now();
+    for (what, step, places) in [("read, nothing new", 1, 1), ("a copy at another place", 1, 2), ("a second draw of the submission", 0, 1)] {
+        let mut time = std::time::Duration::ZERO;
         let mut serial = 1;
         for _ in 0..8000 {
             serial += step;
+            if places > 1 {
+                view[10] = d.s.address(TABLE_AT + (serial % places) as usize * 0x4000) as u32;
+                crate::descriptor::record(d.s.records[2].as_ptr() as u64, View::Placed(false, words, view));
+            }
+            let start = std::time::Instant::now();
             std::hint::black_box(names(&d, &mut memo, serial));
+            time += start.elapsed();
         }
-        println!("TIME {what}: {:?}", start.elapsed() / 8000);
+        println!("TIME {what}: {:?}", time / 8000);
     }
 }

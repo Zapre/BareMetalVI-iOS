@@ -317,8 +317,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let pages: Vec<_> = executed.iter().flatten().flat_map(|l| &l.cmds).filter_map(composes).collect();
         with(|g, out| {
             let at = Instant::now();
-            let now = std::mem::take(&mut g.now);
+            let mut now = std::mem::take(&mut g.now);
             if let Some(heap) = pages.first() {
+                if !now.keys().any(|place| place.0 == heap.start) {
+                    // The list waited for another queue: its table was read with an earlier submission.
+                    now.extend(g.layers.iter().filter(|(place, _)| place.0 == heap.start).map(|(&place, l)| (place, l.state)));
+                }
                 let memory = self.host.memory();
                 let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
                 for (&(_, index), &state) in now.iter().filter(|(place, _)| place.0 == heap.start) {

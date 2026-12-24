@@ -781,7 +781,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let words: &TextureWords = &stage.texture_words;
             let from = if pixel { From::Word } else { From::MeshWord };
             for words in [words, &stage.texture_records] {
-                words::follow(&self.host, &memory, words, roots.clone(), &mut trace.values, None, |_| {}, |_| true, |index, _| add(index, from));
+                words::follow(&self.host, &memory, words, roots.clone(), &mut trace.values, None, |_| {}, |_, _| true, |index, _| add(index, from));
             }
         }
         // Not all at the same time.

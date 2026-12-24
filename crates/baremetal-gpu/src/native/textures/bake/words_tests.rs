@@ -139,7 +139,7 @@ fn what_was_read_on_the_way_is_told() {
     follow(&d.s.t.host, &d.s.t.host.memory(), &ps.texture_words, roots, &mut Vec::new(), None, |r| match r {
         Read::Record(_, entry, _) => records.push(entry),
         Read::Word(at, word) => read.push((at as usize - d.s.address(0x5000), word.map(u32::from_le_bytes))),
-    }, |_| true, |index, slot| found.push((index, slot)));
+    }, |_, _| true, |index, slot| found.push((index, slot)));
     assert_eq!(found, [(MASK, 0)]);
     assert_eq!(records, [2], "the buffer's view, once");
     assert_eq!(read, [(MATERIAL, Some(NUMBER)), (NUMBER as usize * 100 + WORD, Some(MASK as u32))]);

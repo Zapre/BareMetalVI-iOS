@@ -1303,15 +1303,24 @@ impl TextureWords {
                     WordStep::Root { slot, dword } => root(slot, dword),
                     WordStep::Word { table, entry, at } => of(at).and_then(|at| word(table, entry, at)),
                     WordStep::Slot => Some(lane),
-                    WordStep::Record { table, entry, or } => {
-                        sizes(table, entry).and_then(|(size, bytes)| {
-                            let size = if size == 0 { or } else { size };
-                            let records = bytes.checked_div(size)?;
-                            if self.records.contains(&(i as u16)) {
-                                *slots = records.min(TEXTURE_INDEX_RECORDS).max(*slots);
-                            }
-                            Some(size)
-                        })
+                    WordStep::Record { table, entry, or } => sizes(table, entry).and_then(|(size, bytes)| {
+                        let size = if size == 0 { or } else { size };
+                        let records = bytes.checked_div(size)?;
+                        if self.records.contains(&(i as u16)) && records <= TEXTURE_INDEX_RECORDS {
+                            *slots = records.max(*slots);
+                        }
+                        Some(size)
+                    }),
+                    // A slot picks a record of this table, if it has that many and is one that is followed.
+                    WordStep::Mul(a, b)
+                        if self.records.contains(&b)
+                            && self.steps[usize::from(a)] == WordStep::Slot
+                            && let WordStep::Record { table, entry, .. } = self.steps[usize::from(b)] =>
+                    {
+                        of(b).filter(|&size| {
+                            let records = sizes(table, entry).map_or(0, |(_, bytes)| bytes / size);
+                            records <= TEXTURE_INDEX_RECORDS && lane < records
+                        }).map(|size| lane * size)
                     }
                     WordStep::Add(a, b) => two(a, b).map(|(a, b)| a.wrapping_add(b)),
                     WordStep::Sub(a, b) => two(a, b).map(|(a, b)| a.wrapping_sub(b)),
@@ -1337,7 +1346,8 @@ impl TextureWords {
         let slots = match (self.slots, self.records.is_empty()) {
             (false, _) => 1,
             (true, true) => TEXTURE_INDEX_SLOTS,
-            (true, false) => slots,
+            // At least once, for the indices no slot is in.
+            (true, false) => slots.max(1),
         };
         for lane in 0..slots {
             run(whole, self.steps.len(), lane, &mut 0, values);
@@ -1353,7 +1363,9 @@ impl TextureWords {
 /// The material slots a [`StageTextureIndex`] with a stride is followed over.
 pub const TEXTURE_INDEX_SLOTS: u32 = 16;
 
-/// The records of a table that are followed at most: the ground's table of materials has 107.
+/// The records of a table that is followed at most: the ground's table of materials has 107, that of the eyes 130.
+/// Of a larger one nothing is named. The records of all things in the world are in one of 65,535 (cars, layered
+/// materials): which few of them a pixel picks is not known, and the first ones are other things'.
 pub const TEXTURE_INDEX_RECORDS: u32 = 256;
 
 /// One statically bounded resource-heap access of a translated shader stage.
