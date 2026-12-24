@@ -67,9 +67,11 @@ fn exact(bytes: u64) -> String {
     format!("{} GB", text.trim_end_matches('0').trim_end_matches('.'))
 }
 
-/// For the log.
-fn gb(bytes: u64) -> String {
-    format!("{:.2} GB", bytes as f64 / 1e9)
+/// For the log, two digits after the point, and never rounded up either: a start is refused with "6.99 GB really empty, 7
+/// GB asked for", not with 7.00.
+pub fn gb(bytes: u64) -> String {
+    let hundredths = bytes / (10 * MB);
+    format!("{}.{:02} GB", hundredths / 100, hundredths % 100)
 }
 
 impl Short {
@@ -297,15 +299,12 @@ mod tests {
             words(9 * GB, 10 * GB).ends_with("needs 10 GB."),
             "a whole ten keeps its nought"
         );
-        let line = Short {
-            empty: 5_240 * MB,
-            limit: 7 * GB,
+        for (empty, said) in [(5_240 * MB, "5.24"), (7 * GB - 1, "6.99"), (0, "0.00")] {
+            let limit = 7 * GB;
+            let line = Short { empty, limit }.line();
+            let start = format!("boot: NOT STARTED: {said} GB really empty, 7 GB asked for");
+            assert!(line.starts_with(&start), "{line}");
         }
-        .line();
-        assert!(
-            line.starts_with("boot: NOT STARTED: 5.24 GB really empty, 7 GB asked for"),
-            "{line}"
-        );
     }
 
     /// The lines of a watch over `rooms`, a look every two seconds.

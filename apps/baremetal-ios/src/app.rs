@@ -1110,7 +1110,7 @@ fn storage_report() {
         // Record both estimates in the same launch. Reclaimable space
         // can make the important-use estimate much higher than statfs.
         let free = crate::data::free_both();
-        let gb = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |b| format!("{:.2} GB", b as f64 / 1e9));
+        let gb = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), crate::room::gb);
         logln!(
             "storage: immediately free {}, available for important use {}. Offline launch skips automatic cleanup.",
             gb(free.file_system), gb(free.important)

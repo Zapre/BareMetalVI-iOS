@@ -7,13 +7,15 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use baremetal_metal::packed_cache::Counts;
+use baremetal_metal::packed_cache::{self, Counts};
 
 use crate::logln;
 use crate::room::{self, Short, Told, Watch};
 
 /// The game's start: when, and what the shader files had been read for before it (the checks read them too).
-static GAME: OnceLock<(Instant, [Counts; 2])> = OnceLock::new();
+static GAME: OnceLock<(Instant, Files)> = OnceLock::new();
+/// Metal libraries, then translations: `None` where nothing counts those.
+type Files = (Counts, Option<Counts>);
 
 /// Starts the thread. Once, at launch.
 pub fn start() {
@@ -42,12 +44,11 @@ pub fn game_starts() {
     let _ = GAME.set((Instant::now(), shader_files()));
 }
 
-/// Metal libraries, then translations.
-fn shader_files() -> [Counts; 2] {
-    [
+fn shader_files() -> Files {
+    (
         baremetal_metal::disk::served(),
-        baremetal_gpu::shader_cache::served().unwrap_or_default(),
-    ]
+        baremetal_gpu::shader_cache::served(),
+    )
 }
 
 fn watch() {
@@ -81,11 +82,12 @@ fn watch() {
             );
             drawn = now;
             if let Some(when) = told.look(began.elapsed(), world) {
-                let files = shader_files();
+                let (libraries, translations) = shader_files();
+                let libraries = libraries.since(&before.0);
+                let translations = translations.map(|t| t.since(&before.1.unwrap_or_default()));
                 logln!(
-                    "shader files {when}: libraries {}; translations {}",
-                    files[0].since(&before[0]),
-                    files[1].since(&before[1])
+                    "{}",
+                    packed_cache::line(&when, &libraries, translations.as_ref())
                 );
             }
         }

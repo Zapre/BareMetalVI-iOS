@@ -349,7 +349,7 @@ pub fn inventory() {
         }
     }
     if let Some(free) = free_bytes() {
-        logln!("data: {} GB really empty on the phone", free >> 30);
+        logln!("data: {} really empty on the phone", crate::room::gb(free));
     }
 }
 
