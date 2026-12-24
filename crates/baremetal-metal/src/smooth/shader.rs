@@ -535,11 +535,10 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         seen = shows ? 2.0 : 0.0;
     }
     float holds = steady(loose, size, at);
-    if (holds < 1.0) {
-        // `Field::settle`: what the nearer picture has here may be shown elsewhere already.
-        bool first = 1.0 + c.along.w < 0.5;
-        Flow thing = flow_in(first ? older.read(cell) : flow.read(cell));
-        Landing goes = first ? lands_at(its, q, thing) : lands_at(c, q, thing);
+    if (holds < 1.0 && 1.0 + c.along.w >= 0.5) {
+        // `Field::settle`: what the title's picture has here may be shown elsewhere already.
+        Flow thing = flow_in(flow.read(cell));
+        Landing goes = lands_at(c, q, thing);
         int2 there = cell_at(goes.at, size);
         if (!thing.hidden && thing.doubt <= EXPLAINED && goes.grown > 0.0 && on_grid(size, there)) {
             holds = max(holds, steady(loose, size, there));

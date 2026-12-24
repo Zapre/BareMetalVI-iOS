@@ -640,15 +640,12 @@ impl Field<'_> {
     ) -> Way {
         let mut way = self.leads(warp, older, marks, cell);
         let mut steady = self.steady(loose, cell);
-        if steady < 1.0 {
-            // The nearer picture as it is would show what is here in it, which may be shown where it
+        if steady < 1.0 && 1.0 + warp.ahead >= 0.5 {
+            // The title's picture as it is would show what is here in it, which may be shown where it
             // is at this moment too, beside what is not explained: a lamp post stood there twice.
-            let (thing, carries) = if 1.0 + warp.ahead < 0.5 {
-                (older.flows[self.index(cell)], older.warp)
-            } else {
-                (self.flow_at(cell), warp)
-            };
-            let (at, grown) = carries.lands(centre(self.size, cell), thing);
+            // Of the picture before nobody knows so well where its things went.
+            let thing = self.flow_at(cell);
+            let (at, grown) = warp.lands(centre(self.size, cell), thing);
             let at = self.cell(at);
             if thing.explained() && grown > 0.0 && self.holds(at) {
                 steady = steady.max(self.steady(loose, at));
