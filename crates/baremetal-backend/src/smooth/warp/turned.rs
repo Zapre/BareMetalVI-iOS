@@ -392,11 +392,19 @@ fn two_shots_stay_two_shots() {
 /// it.
 #[test]
 fn what_moves_by_itself_in_unlike_pictures_is_seen_once() {
-    let turn = turn_of(230.0, LENS);
-    let views = three(turn, |yaw| turning(yaw, LENS));
-    // 12 m before the camera of the second picture, a little to its right.
-    let ahead = add_scaled(views[2].eye, views[2].back, -12.0);
-    for told in [false, true] {
+    let turns = [
+        three(turn_of(230.0, LENS), |yaw| turning(yaw, LENS)),
+        // Round the middle of the room as well: the ball moves before the wall by that too.
+        three(turn_of(150.0, LENS), |yaw| round(yaw, 9.0)),
+    ];
+    for (views, told) in [
+        (turns[0], false),
+        (turns[0], true),
+        (turns[1], false),
+        (turns[1], true),
+    ] {
+        // 12 m before the camera of the second picture, a little to its right.
+        let ahead = add_scaled(views[2].eye, views[2].back, -12.0);
         for moves in [[2.5, 0.0, 0.0], [0.3, 0.0, 0.4]] {
             let ball = Ball {
                 at: sub(
@@ -418,7 +426,10 @@ fn what_moves_by_itself_in_unlike_pictures_is_seen_once() {
             assert!(one > 300, "a ball of {one} pixels");
             for part in [0.1, 0.3, 0.45, 0.55, 0.7, 0.9] {
                 let [whole, half] = balls(&two.made(part, Rules::ALL));
-                let what = format!("told {told}, {moves:?}, {part}: {whole} and {half} of {one}");
+                let round = views[0].eye != views[1].eye;
+                let what = format!(
+                    "round {round}, told {told}, {moves:?}, {part}: {whole} and {half} of {one}"
+                );
                 assert!(whole * 10 > one * 7 && whole * 10 < one * 13, "{what}");
                 assert!(half * 8 < one, "{what}");
             }
