@@ -19,8 +19,27 @@ use opus_pure::OpusDecoder;
 
 // The native macOS host's own events: the title waits on the handle through
 // `host_posix`'s `WaitForSingleObject`.
+#[cfg(target_vendor = "apple")]
 use crate::host_posix::{CloseHandle, CreateEventW, SetEvent};
 type HANDLE = *mut c_void;
+
+/// On other hosts this module is built for its tests alone, which run the decoding as the title drives it but
+/// have no event to wait on: none is made, and a connection that asks for one is refused.
+#[cfg(not(target_vendor = "apple"))]
+mod no_events {
+    use super::HANDLE;
+    pub(super) fn CreateEventW(_: *const std::ffi::c_void, _: i32, _: i32, _: *const u16) -> HANDLE {
+        std::ptr::null_mut()
+    }
+    pub(super) fn SetEvent(_: HANDLE) -> i32 {
+        0
+    }
+    pub(super) fn CloseHandle(_: HANDLE) -> i32 {
+        0
+    }
+}
+#[cfg(not(target_vendor = "apple"))]
+use no_events::{CloseHandle, CreateEventW, SetEvent};
 
 use super::sound_watch::Watch;
 use super::xasync::E_INVALIDARG;
@@ -214,8 +233,8 @@ pub extern "system" fn XApuConnect(
         return E_OUTOFMEMORY;
     }
     let event = if input.options & RESULT_EVENT != 0 {
-        // SAFETY: plain auto-reset event, no name.
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        // A plain auto-reset event, no name.
+        let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
         if event.is_null() {
             // SAFETY: allocated above with `layout`.
             unsafe { std::alloc::dealloc(memory, layout) };
@@ -292,8 +311,8 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
         let _ = decoder.join();
     }
     if !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { CloseHandle(connection.event) };
+        // Our event.
+        CloseHandle(connection.event);
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
@@ -627,6 +646,7 @@ mod tests {
     }
 
     /// The result event is a handle the title waits on: ours on both hosts.
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn a_result_signals_the_connections_event() {
         use crate::host_posix::WaitForSingleObject;
