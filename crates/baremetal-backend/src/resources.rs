@@ -974,7 +974,7 @@ pub struct AmbientPass<T> {
 
 #[derive(Clone, Copy)]
 pub enum AmbientConstants {
-    Constant([u32; 17]),
+    Constant([u32; 18]),
     Estimate([u32; 29]),
     VolumeScale([u32; 1]),
 }
