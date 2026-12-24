@@ -672,11 +672,8 @@ fn fill_block(context: Context, voice: &mut Voice) -> bool {
     let Some(mut out) = heap_pin(address, BLOCK_BYTES) else {
         return false;
     };
-    for pair in out.bytes_mut().as_chunks_mut::<2>().0 {
-        let sample = voice.pcm.pop_front().unwrap_or(0);
-        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-        pair.copy_from_slice(&sample.to_le_bytes());
-    }
+    let peak = take_samples(&mut voice.pcm, out.bytes_mut());
+    voice.trace.peak = voice.trace.peak.max(peak);
     drop(out);
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     let write = (write + 1) % size;
@@ -690,6 +687,27 @@ fn fill_block(context: Context, voice: &mut Voice) -> bool {
         context.set_field(1, 31, 1, 0);
     }
     true
+}
+
+/// Moves the oldest samples to `out`, zeros behind them if there are too few, and gives the loudest. A run at a time,
+/// not sample by sample: at the voices of a street this copy took a tenth of the decoding thread.
+fn take_samples(pcm: &mut VecDeque<i16>, out: &mut [u8]) -> i16 {
+    let out = out.as_chunks_mut::<2>().0;
+    let count = pcm.len().min(out.len());
+    let (out, silence) = out.split_at_mut(count);
+    let (first, second) = pcm.as_slices();
+    let edge = first.len().min(count);
+    let mut peak = 0i16;
+    let (front, back) = out.split_at_mut(edge);
+    for (out, pcm) in [(front, first), (back, second)] {
+        for (pair, &sample) in out.iter_mut().zip(pcm) {
+            peak = peak.max(sample.saturating_abs());
+            *pair = sample.to_le_bytes();
+        }
+    }
+    silence.fill([0; 2]);
+    pcm.drain(..count);
+    peak
 }
 
 /// How long a voice whose inputs ran out waits for the title to refill one
@@ -774,7 +792,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
+        let decoder = xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize]);
+        if baremetal_core::switches::SOUND_XMA_PLAIN.on() {
+            decoder.with_plain_loops()
+        } else {
+            decoder
+        }
     });
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
@@ -1174,6 +1197,65 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The time of a block taken in runs and sample by sample:
+    /// `cargo test --release -p baremetal-hle a_block_taken_in_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing"]
+    fn a_block_taken_in_time() {
+        let mut best = [f64::MAX; 2];
+        for _ in 0..200 {
+            for (quick, best) in [true, false].into_iter().zip(&mut best) {
+                let mut pcm: VecDeque<i16> = (0..64 * 1024).map(|v| (v * 31) as i16).collect();
+                let mut out = [0u8; BLOCK_BYTES];
+                let begun = Instant::now();
+                let mut blocks = 0;
+                while pcm.len() >= BLOCK_BYTES / 2 {
+                    let peak = if quick {
+                        take_samples(&mut pcm, &mut out)
+                    } else {
+                        let mut peak = 0i16;
+                        for pair in out.as_chunks_mut::<2>().0 {
+                            let sample = pcm.pop_front().unwrap_or(0);
+                            peak = peak.max(sample.saturating_abs());
+                            pair.copy_from_slice(&sample.to_le_bytes());
+                        }
+                        peak
+                    };
+                    std::hint::black_box((peak, &out));
+                    blocks += 1;
+                }
+                *best = best.min(begun.elapsed().as_secs_f64() * 1e9 / f64::from(blocks));
+            }
+        }
+        println!("a block: in runs {:.0} ns, sample by sample {:.0} ns", best[0], best[1]);
+    }
+
+    /// Blocks taken in runs are what taking them sample by sample gave, wherever the queue wraps round and with fewer
+    /// samples than a block.
+    #[test]
+    fn a_block_of_samples_is_taken_in_runs() {
+        let (mut quick, mut plain) = (VecDeque::new(), VecDeque::new());
+        let mut next = 0u32;
+        for round in 0..500 {
+            for _ in 0..(round * 37 % 300) {
+                next = next.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let sample = if next >> 24 == 0 { i16::MIN } else { (next >> 16) as i16 };
+                quick.push_back(sample);
+                plain.push_back(sample);
+            }
+            let (mut a, mut b) = ([1u8; BLOCK_BYTES], [2u8; BLOCK_BYTES]);
+            let peak = take_samples(&mut quick, &mut a);
+            let mut loudest = 0i16;
+            for pair in b.as_chunks_mut::<2>().0 {
+                let sample = plain.pop_front().unwrap_or(0);
+                loudest = loudest.max(sample.saturating_abs());
+                *pair = sample.to_le_bytes();
+            }
+            assert_eq!((a, peak), (b, loudest), "round {round}");
+            assert_eq!(quick, plain);
+        }
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
