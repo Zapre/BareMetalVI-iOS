@@ -38,6 +38,7 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `rt_off` | 0 | `1`: no search for what goes into the ray tracing structures |
 | `lighting` | 1 | `0`: the title does no lighting at all: surfaces are black, sky and HUD stay. For measuring, and for a lighting of our own |
 | `sun_maps_off`, `rain_maps_off`, `mirror_off` | 0 | `1`: the sun's shadow maps, the rain maps, the mirror picture are not drawn |
+| `queue_mask` | 56911 (`0xDE4F`) | The passes that may go to the title's second queue, a bit each, 0 to 65535. `0`: every pass on the one graphics queue. Only clears bits. A trial, in no settings file: see [below](#what-it-does) |
 | `lod0` to `lod6` | 1 | Factors on the distances of the seven detail levels |
 | `people_lod`, `vehicle_lod` | 1 | The same for people and vehicles |
 | `lod_scale` | 1 | The settings' factor for all of them; the title takes at least 1 in story scenes |
@@ -83,6 +84,17 @@ value back.
   the whole map then. It has two maps, play takes another than most cutscenes, and a reset makes both anew: the
   same happens when it first uses one that has not been cleared. The log has the line below each time. After a
   cutscene that sets the cascades itself, the far shadows of one frame can stay in the part that is left out.
+- `queue_mask` only takes bits away from the title's word, as `cascades` does; no shadow map is cleared for it.
+  A pass asks for its bit before it goes to the second queue (fifteen places, +0x522dda0). The title copies the
+  word once a frame for the threads that record (+0x2629530), and the values are written while none of them
+  records, so a frame is recorded with one value. `0` is a state the title's code has: that copy is 0 by itself
+  while its byte +0xa943959 is 0, and four of the fifteen ask for a bit its own number has clear, so the path
+  without the queue runs in every frame. This build sets that byte at its start, so by itself it never runs with
+  all bits clear. With `0` no work of one queue waits for a value of the other. Set once on a phone with a
+  debugger (23 December 2026, build 2141, 94 frames): the same picture, frames 4 to 7 % shorter, the graphics
+  chip's time 5 to 8 % longer. Not tried from the start of a world, and not where the graphics chip is the
+  limit. When the title sets bits again (+0x5eb7410 ORs `0x42` into it, at its start), they are cleared again at
+  the next frame's end, and what it wrote is its own number from then on.
 - `reflections` and `indirect` go from 1 to 0 only, once the title has made their targets. When the title
   makes its frame's resources anew (another resolution, back to the menu) it makes these targets only while
   the number is 1. It asks right before whether a reset is wanted, and that question is answered here: both
