@@ -463,24 +463,32 @@ pub(super) fn force_drop_top_mip() -> impl Drop {
     Guard
 }
 
-/// Whether a texture of this DXGI format holds bumps, gloss or masks and no colour: linear BC1, BC3 and
-/// BC7, and BC4 and BC5. The title's colour textures are the sRGB ones. A typeless BC1, BC3 or BC7
-/// does not say what it is and keeps its levels; whole numbers (the ground's material maps), HDR and
-/// uncompressed textures are none.
+/// Whether a texture of this DXGI format mostly holds bumps, gloss or masks: linear BC1, BC3 and BC7, and
+/// BC5. The title's colour textures are the sRGB ones, but not all of them: its interface pictures are linear
+/// (they have two levels, [`MAP_LEVELS`] spares them), and so are the prints of vehicles and tattoos, which
+/// nothing here tells from gloss maps. BC4 is none: it holds writing on vehicles and the material numbers of
+/// clothes, in little room. A typeless BC1, BC3 or BC7 does not say what it is; whole numbers (the ground's
+/// material maps), HDR and uncompressed textures are none.
 fn data_map(format: u32) -> bool {
-    matches!(format, 71 | 77 | 79..=84 | 98)
+    matches!(format, 71 | 77 | 82..=84 | 98)
 }
+
+/// Levels a [`data_map`] must have left at [`shrink::TAIL_SIDE`] and below, or it is an interface picture.
+const MAP_LEVELS: usize = 4;
 
 /// Levels to leave off a sampled-only 2D texture, given the setting (0 to 3): one when it is
 /// large and has a level below its top, two when the setting allows it and it is very large with
 /// two levels below its top, and with 3 as many of a [`data_map`] as bring it to
-/// [`shrink::TAIL_SIDE`]. A texture always keeps at least one level.
+/// [`shrink::TAIL_SIDE`] if [`MAP_LEVELS`] are left. A texture always keeps at least one level.
 fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usize, largest_side: u32, format: u32) -> usize {
     if setting == 0 || written_by_gpu || volume {
         return 0;
     }
     if setting >= 3 && data_map(format) {
-        return shrink::tail_levels(mips, largest_side);
+        let tail = shrink::tail_levels(mips, largest_side);
+        if mips - tail >= MAP_LEVELS {
+            return tail;
+        }
     }
     if setting >= 2 && mips >= 3 && largest_side >= DROP_SECOND_MIP_MIN_SIDE {
         2

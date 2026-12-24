@@ -593,18 +593,20 @@ fn data_maps_are_shown_at_256_by_their_format() {
         let _setting = super::force_value(value);
         TextureInfo { format, ..image(Swizzle::SW_64KB_S, 16, side, height, mips) }.dropped_levels()
     };
-    // Linear BC1, BC3, BC4, BC5, BC7.
-    for format in [71, 77, 79, 80, 81, 82, 83, 84, 98] {
+    // Linear BC1, BC3, BC5, BC7.
+    for format in [71, 77, 82, 83, 84, 98] {
         for (side, height, mips, two, three) in [
             (4096, 4096, 13, 2, 4), (2048, 1024, 12, 1, 3), (1024, 1024, 11, 1, 2), (512, 512, 10, 0, 1), (512, 16, 10, 0, 1),
             (64, 512, 10, 0, 1), (300, 300, 9, 0, 1), (256, 256, 9, 0, 0), (1024, 1024, 1, 0, 0), (1024, 1024, 2, 1, 1),
+            // Interface pictures: two levels. Writing and pictures, which stay as they are.
+            (512, 256, 2, 0, 0), (512, 64, 2, 0, 0), (1024, 64, 4, 1, 1), (4096, 4096, 7, 2, 2), (512, 512, 5, 0, 1),
         ] {
             assert_eq!(floor("2,retained", format, side, height, mips), two, "{format} {side} {mips}");
             assert_eq!(floor("3,retained", format, side, height, mips), three, "{format} {side} {mips}");
         }
     }
-    // Colour, typeless, HDR, uncompressed and whole-number textures.
-    for format in [72, 75, 78, 99, 70, 73, 76, 97, 95, 96, 28, 29, 30, 12, 57, 62] {
+    // Colour, typeless, HDR, uncompressed and whole-number textures, and BC4: writing and material numbers.
+    for format in [79, 80, 81, 72, 75, 78, 99, 70, 73, 76, 97, 95, 96, 28, 29, 30, 12, 57, 62] {
         for (side, mips, levels) in [(4096, 13, 2), (1024, 11, 1), (512, 10, 0)] {
             assert_eq!(floor("3,retained", format, side, side, mips), levels, "{format} {side}");
         }
