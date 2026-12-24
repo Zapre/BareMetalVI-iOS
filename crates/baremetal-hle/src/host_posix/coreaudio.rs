@@ -778,6 +778,8 @@ mod tests {
         active_queue: usize,
         active_cb: Option<(OutputCallback, *mut c_void)>,
         buffers: Vec<(*mut AudioQueueBuffer, Vec<u8>)>,
+        /// The buffers given to the device, in order.
+        given: Vec<*mut AudioQueueBuffer>,
     }
 
     // SAFETY: test-only mock guarded by `MOCK`'s `Mutex`.
@@ -794,6 +796,7 @@ mod tests {
         active_queue: 0,
         active_cb: None,
         buffers: Vec::new(),
+        given: Vec::new(),
     });
     static MOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -812,6 +815,7 @@ mod tests {
             self.enqueue_fail_status = 0;
             self.active_queue = 0;
             self.active_cb = None;
+            self.given.clear();
         }
     }
 
@@ -859,11 +863,13 @@ mod tests {
 
     unsafe extern "C" fn mock_enqueue(
         _queue: AudioQueueRef,
-        _buffer: *mut AudioQueueBuffer,
+        buffer: *mut AudioQueueBuffer,
         _packets: u32,
         _desc: *const c_void,
     ) -> OSStatus {
-        lock_unpoisoned(&MOCK).enqueue_fail_status
+        let mut m = lock_unpoisoned(&MOCK);
+        m.given.push(buffer);
+        m.enqueue_fail_status
     }
 
     unsafe extern "C" fn mock_start(_queue: AudioQueueRef, _time: *const c_void) -> OSStatus {
@@ -932,13 +938,20 @@ mod tests {
         assert!(pump_once().iter().all(|&s| s == 0.0));
         let trial = silence().1.0;
         assert_eq!(trial, 250 * 48 * 8);
+        // It is with the device, in front of the buffer that came back.
+        let given = || std::mem::take(&mut lock_unpoisoned(&MOCK).given);
+        let was = given();
+        assert_eq!(was.iter().filter(|&&b| b == silence().0).count(), 1);
+        assert_eq!(was[was.len() - 2], silence().0);
         let come_back = || {
             let (cb, user) = lock_unpoisoned(&MOCK).active_cb.unwrap();
             cb(user, std::ptr::null_mut(), silence().0);
         };
         come_back();
+        assert_eq!(given(), [silence().0]);
         let rest = silence().1.0;
-        let missed = 340 * 48 * 8;
+        // All but 30 ms, which goes out in buffers.
+        let missed = (340 - 30) * 48 * 8;
         assert!(rest.is_multiple_of(8) && rest != trial, "{rest} bytes of silence");
         assert!((trial + rest) as usize + quantum_frames(48_000) as usize * 8 >= missed, "{rest} bytes of silence");
         let mut quiet = 1;
@@ -948,13 +961,15 @@ mod tests {
                 break samples;
             }
             quiet += 1;
-            assert!(quiet <= buffers() + 2, "still silent");
+            assert!(quiet <= buffers() / 2 + 5, "still silent");
         };
         assert_eq!(asked.load(Ordering::Relaxed), 2, "the title was asked for time that is over");
         assert!(rising[0] > 0.0 && rising[0] < 0.01 && rising[2 * 64] == 0.5);
         assert!(pump_once().iter().all(|&s| s == 0.5));
         // The silence comes back by itself, and stays.
+        given();
         come_back();
+        assert_eq!(given(), [], "more silence than was missed");
         assert!(pump_once().iter().all(|&s| s == 0.5));
         assert_eq!(asked.load(Ordering::Relaxed), 4);
     }

@@ -13,7 +13,8 @@
 //!
 //! Whether the device counts the time it had nothing is only known by what it does: silence that takes its own time
 //! to come back was played, so it was not missed, and no more of it is sent. The first one is a short one, and so is
-//! each after one that was played.
+//! each after one that was played. Until one was thrown away a halt that missed less than that is left alone, and
+//! after [`TRIALS`] played in a row all are: on a device that waits every silence is only one more.
 //
 // Ported from nothing: what the device does was read in the phone's log.
 
@@ -24,12 +25,18 @@ use std::time::{Duration, Instant};
 
 /// Less missed than this is left to the device: it makes it up within a cycle or two.
 const LEAST: Duration = Duration::from_millis(40);
+/// The device may have had so much more to play than its callbacks tell, as it is a cycle ahead of them. The long
+/// silence is shorter by this, and buffers of silence make up the rest: all of it is over when the device gets it, and
+/// none is played by one that begins a buffer it is only partly late with at its start.
+const SPARE: Duration = Duration::from_millis(30);
 /// The longest silence that goes out at once.
 pub(crate) const MOST: Duration = Duration::from_secs(2);
 /// From this on the app was not held up but put aside, and the device may have stood as well: a short silence first,
 /// as when it is not known yet what the device does.
 const ASIDE: Duration = Duration::from_secs(5);
 const PROBE: Duration = Duration::from_millis(250);
+/// So many silences played in a row, and the device is taken for one that waits.
+const TRIALS: u32 = 3;
 
 /// What a buffer that came back is to be filled with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +65,8 @@ pub(crate) struct Halts {
     rising: bool,
     /// The device threw the last long silence away.
     proven: bool,
+    /// It played the last ones, so many.
+    played: u32,
     /// The long silence that is with the device: since when, and how long it is.
     out: Option<(Instant, Duration)>,
 }
@@ -82,6 +91,7 @@ impl Halts {
             still: 0,
             rising: false,
             proven: false,
+            played: 0,
             out: None,
         }
     }
@@ -96,8 +106,15 @@ impl Halts {
         if gap < silence + full + LEAST {
             return None;
         }
-        self.till.get_or_insert(last + full);
-        self.still = self.buffers / 2;
+        let missed = gap - full;
+        if missed >= ASIDE {
+            self.played = 0;
+        }
+        if self.till.is_none() && !self.proven && (missed < PROBE + SPARE || self.played >= TRIALS) {
+            return None;
+        }
+        self.till.get_or_insert(last + full + SPARE);
+        self.still = self.buffers / 2 + (SPARE.as_micros() / self.each.as_micros().max(1)) as u32;
         Some(gap)
     }
 
@@ -138,7 +155,8 @@ impl Halts {
         }
         let short = !self.proven || held.is_some_and(|h| h >= ASIDE);
         let silence = self.send(now, if short { PROBE } else { MOST });
-        // With all of it given, half the buffers more: until the device's next cycle, and for the title's passes.
+        // With all of it given, [`SPARE`] and half the buffers more: until the device's next cycle, and for the
+        // title's passes.
         if self.owed(now).is_zero() {
             self.still -= 1;
         }
@@ -153,13 +171,16 @@ impl Halts {
 
     /// The long silence came back at `now`.
     pub(crate) fn silence_back(&mut self, now: Instant) -> Returned {
-        self.woke(now);
+        let held = self.woke(now).is_some();
         let (since, length) = self.out.take().unwrap_or((now, Duration::ZERO));
         let after = now.saturating_duration_since(since);
+        // Held up again with the silence out: when it would have come back is not known, and the new time is missed too.
+        // The callbacks are late on a busy phone, so not much less than its length counts as thrown away.
+        let played = !held && after * 4 >= length * 3;
         // Shorter than a few of the device's cycles tells nothing.
-        let played = after * 2 >= length;
-        if length >= PROBE {
+        if length >= PROBE && !held {
             self.proven = !played;
+            self.played = if played { self.played + 1 } else { 0 };
         }
         if played && self.till.is_some() {
             // Not thrown away: the device had missed nothing (or this was a last short piece).
@@ -168,7 +189,7 @@ impl Halts {
         Returned {
             length,
             after,
-            again: self.send(now, MOST),
+            again: self.send(now, if self.proven || !held { MOST } else { PROBE }),
         }
     }
 
@@ -409,9 +430,12 @@ mod tests {
     /// One hole no longer than the halt, however long it was and wherever in the device's cycle it fell.
     #[test]
     fn a_halt_of_any_length_is_one_hole() {
-        for length in [130, 375, 1_100, 1_990, 2_100, 3_155, 4_900, 5_100, 60_000] {
+        for length in [130, 200, 375, 1_100, 1_990, 2_100, 3_155, 4_900, 5_100, 60_000] {
             for phase in [0, 3, 8, 13, 19] {
-                let r = play(true, &[(4_000 + phase, length)], true);
+                // A short one is made up once the device has shown what it does with silence that is late.
+                let first = if length < 375 { &[(2_000, 600)][..] } else { &[] };
+                let mut r = play(true, &[first, &[(4_000 + phase, length)]].concat(), true);
+                r.holes.drain(..first.len());
                 assert_eq!(
                     (r.dry_spells, r.lost, r.holes.len()),
                     (0, 0, 1),
@@ -458,7 +482,7 @@ mod tests {
         );
     }
 
-    /// The order after a halt: a short silence as a trial, the rest once the device threw it away, half the buffers
+    /// The order after a halt: a short silence as a trial, the rest once the device threw it away, a few buffers
     /// silent, then sound that rises once. The next halt goes out in one piece.
     #[test]
     fn the_silence_goes_in_front() {
@@ -472,7 +496,8 @@ mod tests {
         assert!((1..6).all(|_| halts.back(now) == (None, Silence, None)));
         // What is left at the next cycle: the time it took is missed too, and six buffers went out.
         let now = now + ms(21);
-        let rest = ms(1_000 - 250 - 60 + 21);
+        // All but SPARE, which goes out in buffers.
+        let rest = ms(1_000 - 30 - 250 - 60 + 21);
         let back = halts.silence_back(now);
         assert_eq!(
             (back.length, back.after, back.again),
@@ -481,14 +506,18 @@ mod tests {
         let fills = |halts: &mut Halts, now| (0..5).map(|_| halts.back(now).1).collect::<Vec<_>>();
         assert_eq!(
             fills(&mut halts, now),
-            [Silence, Silence, Silence, Rising, Sound]
+            [Silence, Silence, Silence, Silence, Silence]
         );
         assert_eq!(halts.silence_back(now + ms(21)).again, None);
+        assert_eq!(
+            fills(&mut halts, now + ms(21)),
+            [Silence, Rising, Sound, Sound, Sound]
+        );
         let now = now + ms(21 + 1_060);
-        assert_eq!(halts.back(now), (Some(ms(1_000)), Silence, Some(ms(1_060))));
+        assert_eq!(halts.back(now), (Some(ms(970)), Silence, Some(ms(1_060))));
         assert_eq!(
             fills(&mut halts, now),
-            [Silence, Silence, Rising, Sound, Sound]
+            [Silence, Silence, Silence, Silence, Silence]
         );
     }
 
@@ -511,6 +540,70 @@ mod tests {
             let r = play(true, &[(4_000, length)], false);
             assert_eq!(r.holes.len(), 1, "{length} ms: {:?}", r.holes);
             assert!(r.holes[0].1 <= length + more, "{length} ms: {:?}", r.holes);
+        }
+    }
+
+    /// On a device that waits the silences are only more silence. After three played in a row there are no more, and
+    /// short halts never get one; a device that throws them away again after the app was put aside gets them again.
+    #[test]
+    fn a_device_that_waits_gets_three_silences_and_no_more() {
+        let quiet = |on, halts: &[(u64, u64)]| {
+            play(on, halts, false).holes.iter().map(|h| h.1).sum::<u64>()
+        };
+        for (halts, more) in [
+            ((0..12).map(|i| (3_000 + i * 2_000, 1_100)).collect::<Vec<_>>(), 1_300),
+            ((0..30).map(|i| (3_000 + i * 300, 110)).collect(), 0),
+        ] {
+            let (on, off) = (quiet(true, &halts), quiet(false, &halts));
+            assert!(on <= off + more, "{on} ms quiet, {off} without the repair");
+        }
+        let ms = Duration::from_millis;
+        let mut now = Instant::now();
+        let mut halts = Halts::new(true, BUFFERS, ms(10));
+        halts.back(now);
+        // One so short that its silence would tell nothing is left alone, however often it comes.
+        for _ in 0..5 {
+            now += ms(330);
+            assert_eq!(halts.back(now), (None, Fill::Sound, None));
+        }
+        let mut sent = Vec::new();
+        for (held, after) in [(1_000, 270), (1_000, 270), (1_000, 270), (1_000, 270), (9_000, 21), (1_000, 21)] {
+            now += ms(held);
+            let silence = halts.back(now).0;
+            sent.push(silence.map(|d| d.as_millis()));
+            if silence.is_some() {
+                now += ms(after);
+                while halts.silence_back(now).again.is_some() {
+                    now += ms(after);
+                }
+            }
+            (0..12).for_each(|_| _ = halts.back(now));
+        }
+        assert_eq!(sent, [Some(250), Some(250), Some(250), None, Some(250), Some(910)]);
+    }
+
+    /// The device refuses the long silence: sound goes on with the next buffer, and nothing is owed.
+    #[test]
+    fn a_refused_silence_is_forgotten() {
+        let start = Instant::now();
+        let mut halts = Halts::new(true, BUFFERS, Duration::from_millis(10));
+        halts.back(start);
+        let now = start + Duration::from_secs(1);
+        assert_eq!(halts.back(now).0, Some(PROBE));
+        halts.refused();
+        assert_eq!(halts.back(now), (None, Fill::Rising, None));
+        assert_eq!(halts.back(now), (None, Fill::Sound, None));
+    }
+
+    /// The app is held up again before the silence for the last halt is back: that says nothing about the device, and
+    /// the new halt is made up like any other.
+    #[test]
+    fn a_halt_with_the_silence_out_is_made_up_too() {
+        for apart in [3, 9, 15, 20] {
+            let r = play(true, &[(4_000, 1_100), (5_100 + apart, 1_100)], true);
+            let quiet = r.holes.iter().map(|h| h.1).sum::<u64>();
+            assert!(quiet <= 2_200 + 100, "{apart} ms apart: {:?}", r.holes);
+            assert!(r.fastest < 1.2, "{apart} ms apart: asked for {} times real time", r.fastest);
         }
     }
 
