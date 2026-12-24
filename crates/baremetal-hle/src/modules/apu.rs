@@ -1426,6 +1426,80 @@ mod tests {
         }
     }
 
+    /// All at once, as the phone has it: a sound that plays from the store is stopped with a packet waiting, that packet is
+    /// left out, and the end comes over the stream's count. What its decoder had missed goes with it: the next sound of
+    /// the stream begins from the store too and then has a packet of its own, which its decoder can only decode right
+    /// when it catches up on that sound's packets and no others.
+    #[test]
+    fn a_stopped_sound_from_the_store_leaves_nothing_for_the_next_one() {
+        let packets = [311.0f32, 523.7, 834.1, 1371.3].map(tone_packet);
+        let place = |i: usize| i * 0x1000;
+        let set_up = |lean: Lean| {
+            let (handle, base) = connected(4, 2, lean);
+            for (i, p) in packets.iter().enumerate() {
+                // SAFETY: inside the connection memory, each packet in its own place.
+                unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), base.wrapping_add(place(i)), p.len()) };
+            }
+            (handle, base)
+        };
+        let packet = |base: *mut u8, stream: u32, i: usize| Process { id: id(PROCESS, stream), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 0, frame_count: 960, input_length: packets[i].len() as u32, input: base.wrapping_add(place(i)), output_length: 960 * 4, output: base.wrapping_add(0x20000) };
+        let begin = |handle, stream: u32| {
+            let first = activation(stream);
+            assert_eq!(XApuEnqueueCommand(handle, (&raw const first).cast(), std::ptr::null_mut()), S_OK);
+            assert_eq!({ result_of(handle).error }, S_OK);
+        };
+        let play = |handle, base: *mut u8, stream: u32, which: &[usize]| -> Vec<Vec<u32>> {
+            let one = |&i: &usize| {
+                let process = packet(base, stream, i);
+                assert_eq!(XApuEnqueueCommand(handle, (&raw const process).cast(), std::ptr::null_mut()), S_OK);
+                let result = result_of(handle);
+                assert_eq!((result.error, { result.frames }), (S_OK, 960));
+                // SAFETY: 960 mono frames inside the connection memory.
+                unsafe { std::slice::from_raw_parts(base.wrapping_add(0x20000).cast::<u32>(), 960) }.to_vec()
+            };
+            which.iter().map(one).collect()
+        };
+        // What the decoder alone makes of the sounds.
+        let (plain, base) = set_up(Lean::default());
+        begin(plain, 0);
+        let long = play(plain, base, 0, &[0, 1, 2, 0]);
+        begin(plain, 1);
+        let other = play(plain, base, 1, &[3, 2, 1]);
+        assert_eq!(XApuDisconnect(plain), S_OK);
+
+        let (handle, base) = set_up(Lean { skip_stopped: true, repeats: true, take_over: true, store_mb: 24 });
+        // Both sounds are in the store, but for the last packet of the second.
+        begin(handle, 1);
+        assert_eq!(play(handle, base, 1, &[0, 1, 2, 0]), long);
+        begin(handle, 2);
+        assert_eq!(play(handle, base, 2, &[3, 2]), other[..2]);
+        // The first one on another stream, all from the store: its decoder has missed two packets.
+        begin(handle, 0);
+        assert_eq!(play(handle, base, 0, &[0, 1]), long[..2]);
+        {
+            // Two packets that wait fill the count of 2, and the end comes over it, all under one lock.
+            // SAFETY: a connection from `XApuConnect`.
+            let connection = unsafe { &*handle };
+            let mut state = lock(connection);
+            let now = Instant::now();
+            for i in [2, 0] {
+                file(&mut state, 2, id(PROCESS, 0), Command::Process(packet(base, 0, i)), now).unwrap();
+            }
+            file(&mut state, 2, id(DEACTIVATE, 0), Command::Deactivate, now).unwrap();
+            drop(state);
+            connection.shared.work.notify_one();
+        }
+        for (kind, frames) in [(PROCESS, 0), (PROCESS, 0), (DEACTIVATE, 0)] {
+            let result = result_of(handle);
+            assert_eq!(({ result.id.kind }, result.error, { result.frames }), (kind, S_OK, frames));
+        }
+        // The next sound of the stream: two packets from the store, then one that nobody has decoded behind these.
+        begin(handle, 0);
+        assert_eq!(play(handle, base, 0, &[3, 2, 1]), other);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+        assert_eq!(MISSED_BY_NOBODY.load(Relaxed), 0);
+    }
+
     /// What a connection of so many streams shares before its first command.
     fn idle(streams: usize, take_over: bool) -> State {
         State { streams, queued: vec![0; streams], results: VecDeque::new(), first: 0, commands_waiting: VecDeque::new(), commands: 0, dequeued: 0, refused: 0, stopping: vec![0; streams], take_over, over: 0, closing: false }
