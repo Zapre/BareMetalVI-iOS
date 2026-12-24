@@ -714,6 +714,40 @@ const IDLE_SPANS: usize = 64;
 /// One entry per mapped pool, in the order expected by the live scan. Consecutive
 /// mappings of one pool are common enough to collapse before allocating and sorting.
 fn mapped_pools(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
+    use page_chunks::Mode;
+    let mode = Mode::read();
+    if mode == Mode::Old {
+        return mapped_pools_sorted(maps);
+    }
+    let pools = mapped_pools_seen(maps);
+    if mode == Mode::Verify {
+        let sorted = mapped_pools_sorted(maps);
+        if pools != sorted {
+            tracing::warn!(?pools, ?sorted, "the pools of the mappings differ");
+        }
+        return sorted;
+    }
+    pools
+}
+
+/// ~40 pools under ~60,000 mappings, whose neighbours are often of two pools in turn: a pool is
+/// looked for among those seen and not listed again to be sorted away.
+fn mapped_pools_seen(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
+    let mut seen = FxHashSet::default();
+    let mut last = [None; 2];
+    for m in maps {
+        let pool = (m.pool, m.base, m.pool_len);
+        if !last.contains(&Some(pool)) {
+            seen.insert(pool);
+            last = [Some(pool), last[0]];
+        }
+    }
+    let mut pools: Vec<_> = seen.into_iter().collect();
+    pools.sort_unstable();
+    pools
+}
+
+fn mapped_pools_sorted(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
     let mut pools = Vec::new();
     for m in maps {
         let pool = (m.pool, m.base, m.pool_len);
@@ -9119,6 +9153,30 @@ mod tests {
         // A view running past its mapping goes to the multi-mapping resolver.
         assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
         assert!(h.maps.borrow().is_none());
+    }
+
+    /// The pools of a mapping list whichever way they are gathered, and the time of a list as a
+    /// town's: 60,000 mappings, most of the streaming pool's pages with others' between them.
+    #[test]
+    fn pools_of_the_mappings_are_the_same_seen_or_sorted() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let maps: Vec<Mapping> = (0..60_000u64)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let pool = if seed % 5 < 3 { 20 } else { (seed >> 9) as usize % 41 };
+                Mapping { at: i << 17, len: 1 << 16, pool, base: pool << 30, pool_len: 1 << 29, offset: (seed >> 20) % 8192 << 16 }
+            })
+            .collect();
+        let time = |f: fn(&[Mapping]) -> Vec<(usize, usize, u64)>| {
+            let t = std::time::Instant::now();
+            (0..20).for_each(|_| { std::hint::black_box(f(std::hint::black_box(&maps))); });
+            t.elapsed().as_secs_f64() * 50.0
+        };
+        assert_eq!(mapped_pools_seen(&maps), mapped_pools_sorted(&maps));
+        assert_eq!(mapped_pools_seen(&[]), mapped_pools_sorted(&[]));
+        println!("ms a list: sorted {:.3}, seen {:.3}", time(mapped_pools_sorted), time(mapped_pools_seen));
     }
 
     #[test]
