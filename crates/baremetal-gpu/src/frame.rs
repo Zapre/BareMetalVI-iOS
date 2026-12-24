@@ -82,7 +82,17 @@ pub(crate) extern "system" fn schedule(
 /// Frames begun so far (frame waits that ended).
 /// Fault reports need the same counter as submission logs without taking the title lock.
 pub fn current() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = FOR_TEST.get() {
+        return frame;
+    }
     FRAME.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own frame count on its thread, in place of the process's ([`current`]).
+    pub(crate) static FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a

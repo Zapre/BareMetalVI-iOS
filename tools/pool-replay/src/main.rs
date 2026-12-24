@@ -19,6 +19,8 @@ mod regions;
 mod runs_idle;
 #[path = "../../../crates/baremetal-gpu/src/native/follow.rs"]
 mod follow;
+#[path = "../../../crates/baremetal-gpu/src/native/view_pages.rs"]
+mod view_pages;
 #[path = "../../../crates/baremetal-gpu/src/native/pool_trace.rs"]
 mod pool_trace;
 #[path = "../../../crates/baremetal-gpu/src/native/pool_replay.rs"]
@@ -27,6 +29,12 @@ mod pool_replay;
 mod use_marks {
     /// `baremetal-gpu`'s `native::use_marks::SWEEP_FRAMES`.
     pub(crate) const SWEEP_FRAMES: u64 = 8;
+
+    /// `native::use_marks::look`, for `RunsIdle::from_switch`, which a replay does not use: its policies
+    /// are the arguments', and the sweeps are the trace's.
+    pub(crate) fn look() -> (u64, std::time::Duration) {
+        (SWEEP_FRAMES, std::time::Duration::from_secs(1))
+    }
 }
 
 fn main() {

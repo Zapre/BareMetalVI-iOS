@@ -590,6 +590,9 @@ fn say(suspects: usize, refused: usize, kept: &mut kept::Kept) {
         covered_kept = kept.len(),
         covered_kept_kib = kept.bytes() >> 10,
         covered_let_go = kept.take_let_go(),
+        covered_small = kept.cuts(),
+        covered_made_small = kept.take_made_small(),
+        covered_small_used = kept.take_small_used(),
         covered_cleared = cleared.checked_sub(before).unwrap_or(cleared),
         "texture marks since the last line"
     );

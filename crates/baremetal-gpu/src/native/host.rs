@@ -331,6 +331,8 @@ mod trace_hooks;
 mod view_holes;
 #[path = "view_scan.rs"]
 mod view_scan;
+#[path = "viewed_pages.rs"]
+mod viewed_pages;
 pub use mirror_cache::{DescriptorBackend, GuestFeedback, GuestJob};
 #[path = "guest_descriptors.rs"]
 mod guest_descriptors;
@@ -496,6 +498,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     null_textures: RefCell<Option<null_textures::NullTextures<B::Texture>>>,
     /// `BAREMETAL_POOL_RUNS_IDLE=<frames>`: pages no lookup marked lately get no run (`runs_idle`).
     runs_idle: RefCell<super::runs_idle::RunsIdle>,
+    /// `BAREMETAL_POOL_RUNS_VIEWED`: pages under the title's buffer views stay (`viewed_pages`).
+    viewed: Option<viewed_pages::Viewed<B>>,
     /// `BAREMETAL_MEMORY_TABLE_FAST=...-patch`: tables over runs patched from the last one built
     /// (`table_patch`).
     table_patch: RefCell<super::table_patch::Patcher>,
@@ -1088,6 +1092,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if runs_idle.on() {
             memory.track_idle_edits();
         }
+        let viewed = viewed_pages::Viewed::new(if runs_idle.on() { baremetal_core::pool_runs::viewed() } else { baremetal_core::pool_runs::RunsViewed::Off });
         NativeHost {
             backend,
             own_light: RefCell::default(),
@@ -1186,6 +1191,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             idling: RefCell::default(),
             idled_runs: Cell::new(None),
             runs_idle: RefCell::new(runs_idle),
+            viewed,
             table_patch: RefCell::default(),
             regions,
             gone_runs: RefCell::new(gone_runs::GoneRuns::new(baremetal_core::switches::POOL_RELEASE_GONE_RUNS.on()).configured(baremetal_core::switches::POOL_RELEASE_REWRITE.var_os().as_deref())),
@@ -3013,7 +3019,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
+            title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries).noting(self.viewed.as_ref().map(|v| v.fresh.clone()))),
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
             own_buffers: RefCell::new(super::list::OwnShown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -4464,6 +4470,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(span) = span {
                             let again = heap.spanned.borrow_mut().insert(index, span).is_some();
+                            self.span_view_written(addr, u64::from(size));
                             self.trace_span_view(heap, index, addr, u64::from(size), again);
                         }
                         // A view one pool run holds is followed as a wrap is: the title maps
@@ -5816,6 +5823,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let bits = live.views();
         let view = self.page_view(generation, &maps);
         let (chunk, frame) = (live.chunk(), crate::frame::current());
+        self.refresh_viewed_pages(&maps, frame);
         // `BAREMETAL_POOL_TEXTURE_PAGES=1`: pages only sampled textures lie on get no run, and a
         // run that holds one is cut around it once the title's count of them changed.
         let textures = super::texture_pages::on().then(|| self.texture_pages.borrow().hidden().clone());
@@ -6077,14 +6085,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(())
     }
 
-    /// Every `use_marks::SWEEP_FRAMES` frames: the pages marked since the last sweep, each noted
+    /// Every [`use_marks::look`](super::use_marks::look) frames: the pages marked since the last sweep, each noted
     /// with its run, and every `LINE_FRAMES` frames the measure line (`super::use_marks`).
     fn sweep_use_marks(&self) {
         use super::use_marks as um;
         let frame = crate::frame::current();
         let mut m = self.use_marks.borrow_mut();
         let now = std::time::Instant::now();
-        if !um::due(frame, m.last_sweep, um::SWEEP_FRAMES, now, m.swept_at, um::SWEEP_STOOD) {
+        let (every, stood) = um::look();
+        if !um::due(frame, m.last_sweep, every, now, m.swept_at, stood) {
             return;
         }
         (m.last_sweep, m.swept_at) = (frame, Some(now));
@@ -6358,6 +6367,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let table = self.memory_table(&heap)?;
         self.write_pairs(&heap)?;
+        self.table_given(&heap, &table);
         let gpu = self.backend.gpu_address(&table.buf, table.ptr());
         p.bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
@@ -7999,6 +8009,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_vendor = "apple")]
         drop(prep);
         batch_check.report(self.submissions.get());
+        self.settle_viewed_pages(&mut preps);
         self.translate_guests();
 
         // `BAREMETAL_TRACE_SPLIT_DRAWS`: a draw of a named pipeline runs in a pass of its own.

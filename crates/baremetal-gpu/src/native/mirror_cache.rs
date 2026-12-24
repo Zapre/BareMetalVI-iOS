@@ -505,6 +505,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(span) = c.span {
             // The span's range: the view lies inside it.
             let again = heap.spanned.borrow_mut().insert(index, span).is_some();
+            self.span_view_written(span.0.0 as u64, span.0.1 as u64);
             self.trace_span_view(heap, index, span.0.0 as u64, span.0.1 as u64, again);
         }
         if let Some(title) = c.title {

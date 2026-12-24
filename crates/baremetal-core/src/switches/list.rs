@@ -337,6 +337,8 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    COVERED_HOLD_MIB: Int = "0", Gpu, Experimental, Value,
+        "Covered copies stay shown in this many MiB, those unused longest as small ones (128 to try; TEXTURE_MARKS=1); 0: off";
     COVERED_KEEP_KIB: Int = "0", Gpu, Experimental, Value,
         "Covered copies of at most this many KiB keep their entries (16 to try; needs TEXTURE_MARKS=1); 0: none do";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
@@ -542,6 +544,10 @@ super::switches! {
         "File the pool runs' policy inputs go to, for a replay on a PC; relative: under Documents (logs/pool); ,cap=<MiB>";
     POOL_RUNS_IDLE: String = "off", Gpu, Experimental, Value,
         "POOL_PAIRS=pages: shaders mark runs (measure); <frames> lets runs unmarked that long go; ,wired no grace; ,same remaps";
+    POOL_RUNS_VIEWED: Enum = "stream", Gpu, Experimental, Value,
+        "With POOL_RUNS_IDLE=<frames>: pages under the title's buffer views stay: stream (that pool's), all, or off";
+    POOL_RUNS_LOOK: Int = "1", Gpu, Experimental, Value,
+        "With POOL_RUNS_IDLE: frames between two reads of the shaders' marks, 1 to 8; 8: as before (a page black that long)";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
         "MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
@@ -638,6 +644,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "1 drops mip 0 of sampled textures (side >= 1024), 2 also mip 1 (>= 4096); ,retained reads kept mips (review 2027-01-05)";
+    TEXTURE_FILL_COPIED: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "With TEXTURE_FILL_FIRST, a texture given all its levels for a GPU copy is filled before entries show it; 0: after";
     TEXTURE_FILL_FIRST: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: a texture made again with other levels is filled before entries show it; zeros of unmapped pages never replace one";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,

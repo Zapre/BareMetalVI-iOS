@@ -85,6 +85,12 @@ pub(crate) struct Policy {
     /// Mapping changes from the trace's records as `same` takes them, without its comparison: the
     /// like-for-like baseline.
     pub titlemap: bool,
+    /// `BAREMETAL_POOL_RUNS_VIEWED`: pages under the title's buffer views ([`Record::View`]) are
+    /// never idle (`view_pages`): those of the stream pool (`Some(true)`) or of all pools. Takes
+    /// mapping changes as `titlemap` does.
+    pub viewed: Option<bool>,
+    /// Pages only textures lie on are shown too, as on a phone with `BAREMETAL_POOL_TEXTURE_PAGES=0`.
+    pub textures: bool,
 }
 
 /// Frames a gone run's buffer that no command named stays: the page tables and pairs of the work
@@ -93,12 +99,12 @@ const UNNAMED_GOES_AFTER: u64 = 16;
 
 impl Policy {
     pub fn off() -> Policy {
-        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None, release_unnamed: false, wired: None, same: false, titlemap: false }
+        Policy { name: "off".into(), frames: None, loading: false, cut: false, burst: false, stream_only: false, keep_runs: false, longest: None, gap: 0, release_after: None, release_unnamed: false, wired: None, same: false, titlemap: false, viewed: None, textures: false }
     }
 
     /// `name:key=value,key,...` with keys `idle=<frames>`, `loading`, `cut`, `burst`, `stream_only`,
     /// `keep`, `longest=<n>[k|m]`, `gap=<n>[k|m]`, `release=<frames>`, `wired=<MiB>`, `same`,
-    /// `titlemap`.
+    /// `titlemap`, `viewed`, `viewed_stream`, `textures`.
     pub fn parse(spec: &str) -> Result<Policy, String> {
         let (name, rest) = spec.split_once(':').unwrap_or((spec, ""));
         let mut p = Policy { name: name.trim().to_string(), ..Policy::off() };
@@ -120,6 +126,9 @@ impl Policy {
                 "wired" => p.wired = Some(v.parse().map_err(|e| format!("wired: {e}"))?),
                 "same" => p.same = true,
                 "titlemap" => p.titlemap = true,
+                "viewed" => p.viewed = Some(false),
+                "viewed_stream" => p.viewed = Some(true),
+                "textures" => p.textures = true,
                 "loading" => p.loading = true,
                 "cut" => p.cut = true,
                 "burst" => p.burst = true,
@@ -288,6 +297,10 @@ pub(crate) struct Replay {
     maps: TitleMap,
     touched: Vec<(u64, u64)>,
     followed_generation: Option<u64>,
+    /// With `viewed`: the pages under the title's views, and what each heap entry shows.
+    views: super::view_pages::ViewPages,
+    entries: HashMap<u64, (u64, u64)>,
+    passed: Option<u64>,
 }
 
 impl Replay {
@@ -321,14 +334,30 @@ impl Replay {
             maps: TitleMap::default(),
             touched: Vec::new(),
             followed_generation: None,
+            views: Default::default(),
+            entries: HashMap::new(),
+            passed: None,
         }
     }
 
     pub fn record(&mut self, r: &Record) {
+        // The host gives the pages of views written since the last page table their runs before it
+        // hands out the next: here, before whatever comes after a series of views.
+        if self.views.has_fresh() && !matches!(r, Record::View { .. } | Record::Map { .. } | Record::Unmap { .. } | Record::Buffer { .. }) {
+            let (maps, only) = (&self.maps, self.viewed_pool());
+            let back = self.views.take_fresh(&mut self.idle, self.frame, only, &|at, n| maps.pool_ranges(at, n));
+            if back != 0 && !self.pools.is_empty() {
+                self.summary.own_follows += 1;
+                self.follow(self.frame, Some(&[]));
+            }
+        }
         match r {
             Record::Follow { frame, counted, first_bound, generation, mapped, pools } => {
                 self.frame = *frame;
                 self.pools = pools.iter().map(PoolNow::of).collect();
+                if self.policy.textures {
+                    self.pools.iter_mut().for_each(|p| p.textures.clear());
+                }
                 (self.counted, self.first_bound, self.generation) = (*counted, *first_bound, *generation);
                 self.follow(*frame, mapped.as_deref());
             }
@@ -372,6 +401,12 @@ impl Replay {
                 self.maps.cut(*title_at, title_at + len);
                 self.touched.push((*title_at, title_at + len));
             }
+            Record::View { frame, entry, title_at, len, .. } if self.policy.viewed.is_some() => {
+                self.frame = *frame;
+                if self.entries.insert(*entry, (*title_at, *len)) != Some((*title_at, *len)) {
+                    self.views.add(*title_at, *len, true);
+                }
+            }
             // What the title maps and writes does not depend on the policy: `stale` reads them.
             Record::Map { .. } | Record::Unmap { .. } | Record::View { .. } | Record::Write { .. } => {}
         }
@@ -382,10 +417,27 @@ impl Replay {
     /// `NativeHost::follow_runs` runs.
     /// Whether mapping changes come from the trace's records (`same`, `titlemap`).
     fn derived(&self) -> bool {
-        self.policy.same || self.policy.titlemap
+        self.policy.same || self.policy.titlemap || self.policy.viewed.is_some()
+    }
+
+    /// The pool whose viewed pages count (`viewed_stream`); `None`: every pool's.
+    fn viewed_pool(&self) -> Option<usize> {
+        self.policy.viewed.filter(|&stream| stream).and(self.header.stream_pool.map(|s| s as usize))
     }
 
     fn follow(&mut self, frame: u64, mapped: Option<&[(u64, u64, u64)]>) {
+        if self.policy.viewed.is_some() && self.views.due(&self.idle, frame) {
+            // The host goes through its heaps in 64 frames (`viewed_pages::PASS`).
+            if self.passed.is_none_or(|at| frame >= at + 64) {
+                for &(at, len) in self.entries.values() {
+                    self.views.add(at, len, false);
+                }
+                self.views.passed();
+                self.passed = Some(frame);
+            }
+            let (maps, only) = (&self.maps, self.viewed_pool());
+            self.views.refresh(&mut self.idle, frame, only, &|at, n| maps.pool_ranges(at, n));
+        }
         if self.derived() {
             return self.follow_derived(frame);
         }
@@ -473,15 +525,7 @@ impl Replay {
             let maps = &self.maps;
             let texture = |pool: usize, page: u64| pools.iter().any(|p| p.id == pool && bit(&p.textures, page));
             let changed = |_| Some(ranges.clone());
-            let pool_ranges = |at: u64, len: u64| {
-                maps.pieces(at, at + len)
-                    .into_iter()
-                    .filter_map(|(s, e, pool, off)| {
-                        let (lo, hi) = (s.max(at), e.min(at + len));
-                        Some((pool? as usize, off + (lo - s), hi - lo))
-                    })
-                    .collect()
-            };
+            let pool_ranges = |at: u64, len: u64| maps.pool_ranges(at, len);
             let over = |start: u64, end: u64| {
                 maps.pieces(start, end)
                     .into_iter()
@@ -914,6 +958,17 @@ impl TitleMap {
             .map(|s| {
                 let (e, pool, off) = self.0[&s];
                 (s, e, pool, off)
+            })
+            .collect()
+    }
+
+    /// The pool ranges `(pool, offset, length)` under `[at, at + len)`, as `PoolTable::pool_ranges`.
+    fn pool_ranges(&self, at: u64, len: u64) -> Vec<(usize, u64, u64)> {
+        self.pieces(at, at + len)
+            .into_iter()
+            .filter_map(|(s, e, pool, off)| {
+                let (lo, hi) = (s.max(at), e.min(at + len));
+                Some((pool? as usize, off + (lo - s), hi - lo))
             })
             .collect()
     }
@@ -1676,6 +1731,20 @@ mod tests {
         assert_eq!(short.peak_runs_mib, long.peak_runs_mib);
     }
 
+    /// `viewed`: ten pages of the made-up run let go before their only use, which read zeros there,
+    /// have their runs once a view shows them, before the sweep that finds them used.
+    #[test]
+    fn pages_under_a_view_are_not_missed() {
+        let (header, mut recs) = made_up();
+        let at = recs.iter().position(|r| matches!(r, Record::Sweep { frame: 400, .. })).unwrap();
+        recs.insert(at, Record::View { frame: 399, entry: 1, title_at: 0x5000_0000 + 600 * PAGE, pool: 1, offset: 600 * PAGE, len: 10 * PAGE, writable: false, again: false, buffer: None });
+        recs.insert(0, Record::Map { frame: 0, title_at: 0x5000_0000, len: MB64, pool: Some(1), offset: 0, gpu: true });
+        let touches = |policy: &str| replay(&header, &recs, Policy::parse(policy).unwrap()).0.touches;
+        assert_eq!(touches("as before:idle=64,titlemap"), 10);
+        assert_eq!(touches("all:idle=64,viewed"), 0);
+        assert_eq!(touches("the stream pool's:idle=64,viewed_stream"), 0);
+    }
+
     #[test]
     fn policies_parse() {
         assert_eq!(
@@ -1694,7 +1763,9 @@ mod tests {
                 release_unnamed: true,
                 wired: None,
                 same: false,
-                titlemap: false
+                titlemap: false,
+                viewed: None,
+                textures: false,
             }
         );
         assert!(Policy::parse("x:bogus").is_err());

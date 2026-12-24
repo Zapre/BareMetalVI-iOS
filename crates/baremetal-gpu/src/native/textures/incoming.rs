@@ -61,6 +61,9 @@ struct Later {
 /// The wishes of a title, by the key that owns the copy.
 pub(in crate::native) struct Incoming<T> {
     pub(in crate::native) fill_first: bool,
+    /// `BAREMETAL_TEXTURE_FILL_COPIED`: the same for a texture a GPU copy gives all its levels
+    /// ([`Title::full_levels`]).
+    pub(super) fill_copied: bool,
     wishes: FastMap<usize, Wish<T>>,
     later: FastMap<usize, Later>,
     /// The first sync at which a wait of `later` not listed yet ends.
@@ -71,6 +74,7 @@ impl<T> Incoming<T> {
     pub(in crate::native) fn from_env() -> Self {
         Self {
             fill_first: baremetal_core::switches::TEXTURE_FILL_FIRST.on(),
+            fill_copied: baremetal_core::switches::TEXTURE_FILL_COPIED.on(),
             wishes: FastMap::default(),
             later: FastMap::default(),
             next: u64::MAX,
@@ -582,7 +586,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         if r.levels.is_none() {
             // Smaller, from the copy itself: its memory holds something else, or nothing.
-            let Some((levels, mips)) = levels_of_copy(&self.host.backend, t, dropped, &desc) else {
+            let Some((levels, mips)) = levels_of_copy(&self.host.backend, &t.texture, t.dropped, dropped, &desc) else {
                 self.drop_wish(r.key);
                 return None;
             };
@@ -659,6 +663,80 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         .fetch_add(1, Relaxed);
         say();
         self.textures.get(&key).map(|t| t.serial)
+    }
+
+    /// Texture `key` made again at once without its top `dropped` levels, out of the copy it has and
+    /// not of its memory, which holds another texture by now: its entries show the small one, filled,
+    /// from here on. It counts as shrunk, so it is made whole when work names it. `false` (nothing
+    /// done) when there is no such texture.
+    pub(super) fn cut_from_copy(&mut self, key: usize, dropped: usize) -> bool {
+        let Some(t) = self.textures.get(&key) else { return false };
+        let Some(desc) = t.info.host_desc_without(dropped) else { return false };
+        let Some((levels, mips)) = levels_of_copy(&self.host.backend, &t.texture, t.dropped, dropped, &desc) else { return false };
+        let (floor, last) = (t.info.dropped_levels(), t.last);
+        let Ok(tex) = self.host.texture(&desc) else { return false };
+        upload_levels(&self.host.backend, &tex, &levels);
+        if self.put_in_place(key, tex, dropped, &desc, floor).is_none() {
+            return false;
+        }
+        let t = self.textures.get_mut(&key).expect("put in place");
+        // Its picture is whole. The hash is of what the large one was read from, more bytes than this
+        // one would be: no look at its memory finds it unchanged.
+        (t.uploads, t.uploaded_mips, t.last, t.filled.held) = (1, mips, last, usize::MAX);
+        self.trimmed.remove(&key);
+        self.trimmed_queue.retain(|&k| k != key);
+        self.shrunk.insert(key);
+        true
+    }
+
+    /// The picture of texture `key` in its host texture `from`, which has none of the top `had`, as every level of one of `desc`: the levels it lacks are the
+    /// next smaller one with each of its blocks four times. For a texture whose memory does not hold
+    /// them. `None` for a volume.
+    #[cfg(any(test, target_vendor = "apple"))]
+    fn levels_for_whole(&self, key: usize, from: &B::Texture, had: usize) -> Option<Vec<Level>> {
+        let info = &self.textures.get(&key)?.info;
+        let desc = info.desc()?;
+        let (mut levels, _) = levels_of_copy(&self.host.backend, from, had, had, &info.host_desc_without(had)?)?;
+        levels.iter_mut().for_each(|l| l.mip += had);
+        let (block, bytes) = desc.format.block();
+        for mip in (0..had).rev() {
+            let blocks = |side: usize| (side >> mip).max(1).div_ceil(block);
+            let (wide, high) = (blocks(desc.width as usize), blocks(desc.height as usize));
+            let mut larger = Vec::new();
+            for l in levels.iter().filter(|l| l.mip == mip + 1) {
+                let (from_wide, from_high) = (l.row / bytes, l.slice_pitch / l.row);
+                let mut texels = Vec::with_capacity(wide * high * bytes);
+                for y in 0..high {
+                    let row = &l.texels[(y / 2).min(from_high - 1) * l.row..][..l.row];
+                    for x in 0..wide {
+                        texels.extend_from_slice(&row[(x / 2).min(from_wide - 1) * bytes..][..bytes]);
+                    }
+                }
+                larger.push(Level { rows: None, mip, slice: l.slice, texels, row: wide * bytes, slice_pitch: wide * high * bytes });
+            }
+            levels.append(&mut larger);
+        }
+        Some(levels)
+    }
+
+    /// Fills texture `key`, just made with every level and shown by nothing yet: from title memory
+    /// where all of it is there, else with the picture of its last one, `from`, which had none of the
+    /// top `had` levels.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) fn fill_whole(&mut self, key: usize, from: &B::Texture, had: usize) {
+        let jobs = self.jobs(vec![key]);
+        self.sync(jobs);
+        if self.textures.get(&key).is_some_and(|t| t.uploads == 0 || t.blank || t.partial)
+            && let Some(levels) = self.levels_for_whole(key, from, had)
+            && let Some(t) = self.textures.get_mut(&key)
+        {
+            upload_levels(&self.host.backend, &t.texture, &levels);
+            (t.uploads, t.uploaded_mips, t.blank, t.filled.held) = (t.uploads.max(1), u32::MAX, false, usize::MAX);
+            self.blank_keys.retain(|&k| k != key);
+        }
+        if self.textures.get(&key).is_some_and(|t| t.last.is_none()) {
+            self.unloaded.insert(key);
+        }
     }
 
     /// Makes, fills and shows the textures `ready` was read for on behalf of wishes, and leaves
@@ -739,10 +817,10 @@ impl Title<baremetal_metal::metal::Metal> {
     }
 }
 
-/// The levels of `t`'s host texture that one without the title's top `dropped` levels (`desc`)
+/// The levels of host texture `from`, which has none of the title's top `had`, that one without the title's top `dropped` levels (`desc`)
 /// keeps, read back, and the title levels they are. `None` for a volume, whose depth halves too.
-fn levels_of_copy<B: ResourceBackend>(backend: &B, t: &Tracked<B>, dropped: usize, desc: &TextureDesc) -> Option<(Vec<Level>, u32)> {
-    let off = dropped.checked_sub(t.dropped)?;
+fn levels_of_copy<B: ResourceBackend>(backend: &B, from: &B::Texture, had: usize, dropped: usize, desc: &TextureDesc) -> Option<(Vec<Level>, u32)> {
+    let off = dropped.checked_sub(had)?;
     let slices = match desc.dim {
         TexDim::D2 => 1,
         TexDim::D2Array => desc.depth_or_layers,
@@ -755,7 +833,7 @@ fn levels_of_copy<B: ResourceBackend>(backend: &B, t: &Tracked<B>, dropped: usiz
         let slice_pitch = row * (desc.height >> mip).max(1).div_ceil(block);
         for slice in 0..slices {
             let mut texels = vec![0u8; slice_pitch];
-            backend.read_texture(&t.texture, mip + off, slice, &mut texels, row, slice_pitch);
+            backend.read_texture(from, mip + off, slice, &mut texels, row, slice_pitch);
             levels.push(Level { rows: None, mip, slice, texels, row, slice_pitch });
         }
         mips |= 1u32.checked_shl((mip + dropped) as u32).unwrap_or(0);
