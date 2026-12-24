@@ -692,6 +692,8 @@ super::switches! {
         "0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder";
     TRACE_BIND: Bool = "off", Gpu, Diagnostic, Set,
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
+    TRACE_BLACK: String = "off", Gpu, Diagnostic, Value,
+        "1 or <us a picture>[,<names file>]: names the material textures that can only be black or wrong, and why";
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CLOTH: List = "unset", Gpu, Diagnostic, Value,

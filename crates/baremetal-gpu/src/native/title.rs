@@ -1380,6 +1380,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
             self.trace_cloth(&executed);
+            self.trace_black(&executed);
             // Their commands' vectors are used again, as those of lists no trace read are.
             for lists in executed {
                 self.host.keep_commands(lists);
