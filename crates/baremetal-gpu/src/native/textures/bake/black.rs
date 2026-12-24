@@ -363,7 +363,7 @@ struct Telling<'a, B: GraphicsBackend> {
 struct Trace {
     names: Option<HashMap<Box<str>, Box<str>>>,
     programs: Vec<Program>,
-    numbers: HashMap<usize, u32>,
+    numbers: HashMap<usize, (u32, u64)>,
     known: HashMap<u64, Known>,
     spots: HashMap<(u64, usize), Spot>,
     /// By heap: the picture each entry was last looked at.
@@ -438,15 +438,39 @@ pub(super) fn on() -> bool {
 }
 
 /// The pixel shader each binding's pipeline was made with, by the binding's address: a mesh pipeline's name has its
-/// mesh shader only.
-static PIXELS: std::sync::Mutex<Option<HashMap<usize, Box<str>>>> = std::sync::Mutex::new(None);
+/// mesh shader only. An address is used again once its pipeline is gone, so each has the number of its making.
+#[derive(Default)]
+struct Pixels {
+    made: u64,
+    by: HashMap<usize, (u64, Option<Box<str>>)>,
+}
+
+impl Pixels {
+    fn made(&mut self, binding: usize, pixel: Option<&str>) {
+        self.made += 1;
+        self.by.insert(binding, (self.made, pixel.map(Into::into)));
+    }
+}
+
+fn pixels<R>(f: impl FnOnce(&mut Pixels) -> R) -> R {
+    // Tests free their bindings while others make theirs.
+    #[cfg(test)]
+    {
+        thread_local!(static PIXELS: std::cell::RefCell<Pixels> = std::cell::RefCell::default());
+        PIXELS.with_borrow_mut(f)
+    }
+    #[cfg(not(test))]
+    {
+        static PIXELS: std::sync::Mutex<Option<Pixels>> = std::sync::Mutex::new(None);
+        f(PIXELS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+    }
+}
 
 /// A pipeline was made with pixel shader `pixel`.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn made_with<B: GraphicsBackend>(pipe: &crate::native::title::Pipe<B>, pixel: Option<&str>) {
-    if let (crate::native::title::Pipe::Render(_, Some(b)), Some(pixel), true) = (pipe, pixel, on()) {
-        let mut pixels = PIXELS.lock().unwrap_or_else(|e| e.into_inner());
-        pixels.get_or_insert_default().insert(Rc::as_ptr(b) as usize, pixel.into());
+    if let (crate::native::title::Pipe::Render(_, Some(b)), true) = (pipe, on()) {
+        pixels(|p| p.made(Rc::as_ptr(b) as usize, pixel));
     }
 }
 
@@ -537,12 +561,13 @@ impl Trace {
     /// The number of the program of `b`.
     fn program(&mut self, b: &Rc<Binding>) -> u32 {
         let at = Rc::as_ptr(b) as usize;
-        if let Some(&n) = self.numbers.get(&at)
+        let (made, pixel) = pixels(|p| p.by.get(&at).cloned()).unwrap_or_default();
+        if let Some(&(n, was)) = self.numbers.get(&at)
+            && was == made
             && *self.programs[n as usize].name == *b.name
         {
             return n;
         }
-        let pixel = PIXELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.get(&at).cloned());
         // A pipeline of a vertex shader has both in its name.
         let pixel = pixel.or_else(|| b.name.split_once("pixel ").map(|p| p.1.split(' ').next().unwrap_or("").into()));
         let called = pixel.as_ref().and_then(|p| self.names.as_ref()?.get(p).cloned());
@@ -555,7 +580,7 @@ impl Trace {
             lost: words(b) + b.ps.as_deref().map_or(0, words),
         });
         let n = self.programs.len() as u32 - 1;
-        self.numbers.insert(at, n);
+        self.numbers.insert(at, (n, made));
         n
     }
 
