@@ -35,19 +35,27 @@ fn eight() -> TextureWords {
 #[ignore = "a time, not a check"]
 fn the_time_of_the_repairs() {
     let first = MASK + 1 + MATERIALS * WORDS.len();
-    let (mut d, _) = page_in(first + PEOPLE);
+    let (mut d, _) = page_in(first + PEOPLE + 1);
     d.s.heap.records.set(crate::native::list::Records::Owned);
     for (n, (m, w)) in (0..MATERIALS).flat_map(|m| WORDS.map(|w| (m, w))).enumerate() {
-        d.s.place(MASK + 1 + n, 0x80000 + n * 0x400);
+        layer_of(&mut d, MASK + 1 + n, 0x80000 + n * 0x400, [13, 1]);
         d.s.memory[TABLE_AT + m * RECORD + w..][..4].copy_from_slice(&((MASK + 1 + n) as u32).to_le_bytes());
     }
     for n in 0..PEOPLE {
-        d.s.place(first + n, 0xD2000 + n * 0x400);
+        layer_of(&mut d, first + n, 0xD2000 + n * 0x400, [13, 1]);
     }
+    d.s.submit(&[]);
     let mut put = |at: usize, v: usize| d.s.memory[0x5000 + at..][..4].copy_from_slice(&(v as u32).to_le_bytes());
     (0..PLACES).for_each(|n| put(4 * n, n % NUMBERS));
     (0..8 * NUMBERS).for_each(|n| put(4 * (PLACES + n), first + n % PEOPLE));
     let page = d.lists(NAME, DrawCall::Mesh { groups: [1, 1, 1] });
+    // The people's buffer, beside the ground's table.
+    let address = d.s.address(0x5000) as u64;
+    let (mut words, mut view) = ([0; 14], [0; 16]);
+    words[0] = 1;
+    (view[1], view[6], view[7], view[10], view[11]) = (1, 0x400, 4, address as u32, (address >> 32) as u32);
+    crate::descriptor::record(d.s.records[first + PEOPLE].as_ptr() as u64, View::Placed(false, words, view));
+    d.roots[0].1 = Root::Table(d.s.heap.clone(), first + PEOPLE);
     let reads = (0..5).flat_map(|c| (0..6).map(move |i| StageHeapElem::Table { slot: 1, offset: c * 40 + i, writes: false }));
     d.b.heap_access.bounded = reads.collect();
     d.b.ps = Some(Rc::new(Binding { texture_words: eight(), ..Binding::default() }));
@@ -67,7 +75,8 @@ fn the_time_of_the_repairs() {
             for (what, words, records, emptied) in [
                 ("none", false, false, false),
                 ("words", true, false, false),
-                ("ground", false, true, false),
+                // Not without the words: their switch turns both off.
+                ("words and ground", true, true, false),
                 ("emptied", false, false, true),
                 ("all", true, true, true),
                 ("none again", false, false, false),
@@ -90,6 +99,10 @@ fn the_time_of_the_repairs() {
                         syncs.push(start.elapsed() - scan);
                     }
                 }
+                let lately = |keys: &[usize]| keys.iter().filter(|k| d.s.t.heap_read_lately(**k)).count();
+                let (layers, people) = d.s.keys[d.s.keys.len() - PEOPLE - MATERIALS * WORDS.len()..].split_at(MATERIALS * WORDS.len());
+                // A root constant may be an index too, which names a quarter of them in every case.
+                assert_eq!((lately(layers) == layers.len(), lately(people) == people.len()), (records, words), "{what}");
                 scans.sort_unstable();
                 syncs.sort_unstable();
                 println!(
