@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(any(test, target_vendor = "apple"))]
 mod cloth;
+mod emptied;
 mod words;
 #[cfg(test)]
 mod scan_tests;
@@ -220,6 +221,13 @@ pub(crate) struct Sources {
 /// `None` because the fragment shader has zero user-data dwords and no root views).
 pub(crate) fn is_heap_draw(b: &Binding) -> bool {
     b.bake_meta().is_heap_draw
+}
+
+/// Whether the scan before a submission looks at a draw with `b` at all: one that indexes the heap, or
+/// one whose tables are looked at for emptied textures.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn is_scanned_draw(b: &Binding) -> bool {
+    is_heap_draw(b) || emptied::reads(b)
 }
 
 fn is_root_cbv(b: &Binding, slot: usize) -> bool {
@@ -1655,7 +1663,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     ) where
         B: 'a,
     {
-        if !is_heap_draw(b) {
+        // Entries of its tables whose texture was emptied as covered, and which it reads.
+        let mut emptied = emptied::Found::default();
+        if work == Work::Draws && !self.probe_only {
+            emptied::read_by(&title.host, b, heap, roots.clone(), &mut emptied);
+        }
+        if !is_heap_draw(b) && emptied.is_empty() {
             return;
         }
         if self.since.is_none() {
@@ -1715,6 +1728,16 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         } else {
             seen_bits_by_heap.entry(heap_start).or_default()
         };
+        for index in emptied {
+            if fast {
+                push_bit_index(index, &mut entry.1, seen_bits, count);
+            } else if seen_indices.insert((heap_start, index)) {
+                entry.1.push(index);
+            }
+        }
+        if !is_heap_draw(b) {
+            return;
+        }
         let trace = heap_draw_trace_spec().is_some_and(|(hashes, _)| {
             hashes.iter().any(|h| b.name.contains(h)) && crate::frame::current().is_multiple_of(17)
         });

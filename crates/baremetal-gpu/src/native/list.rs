@@ -188,6 +188,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// so unchanged entries are retried only once the pool table or registered resources change.
     pub pending_mirror: std::cell::RefCell<Entries<PendingMirror>>,
     pub images: std::cell::RefCell<Shown>,
+    /// The entries that stopped showing a texture because it was given up.
+    pub emptied: std::cell::RefCell<EmptiedEntries>,
     /// The entries that show a host-memory buffer (`NativeHost::own_buffer`), by buffer key.
     pub own_buffers: std::cell::RefCell<OwnShown>,
     /// The entries that show a buffer view through a span buffer (`NativeHost::span`): which
@@ -225,6 +227,33 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
     /// not be read, with what that attempt left them compared with. Here, they go with the heap.
     pub(crate) unread: super::descriptor_trace::Unread,
+}
+
+/// Entries that show nothing since the texture they showed was given up: a bit each, which may stay set once
+/// the entry shows something again ([`Self::clear`] is its reader's to call).
+#[derive(Default)]
+pub struct EmptiedEntries(Vec<u64>);
+
+impl EmptiedEntries {
+    pub fn set(&mut self, index: usize) {
+        if self.0.len() <= index / 64 {
+            self.0.resize(index / 64 + 1, 0);
+        }
+        self.0[index / 64] |= 1 << (index % 64);
+    }
+
+    pub fn clear(&mut self, index: usize) {
+        if let Some(bits) = self.0.get_mut(index / 64) {
+            *bits &= !(1 << (index % 64));
+        }
+    }
+
+    /// The bits of the 64 entries from `index` on.
+    pub fn from(&self, index: usize) -> u64 {
+        let word = |i: usize| self.0.get(i).copied().unwrap_or(0);
+        let (at, by) = (index / 64, index % 64);
+        word(at) >> by | if by == 0 { 0 } else { word(at + 1) << (64 - by) }
+    }
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -852,6 +881,8 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     pub fn take_entries(&self, resource: usize) -> Vec<usize> {
         let Shown { of, gone } = &mut *self.images.borrow_mut();
         let listed = of.take(resource);
+        let mut emptied = self.emptied.borrow_mut();
+        listed.iter().for_each(|&i| emptied.set(i));
         if listed.is_empty() {
             gone.remove(&resource);
         } else {

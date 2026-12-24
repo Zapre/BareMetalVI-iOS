@@ -313,6 +313,8 @@ super::switches! {
         "1 widens held record and buffer hashes. verify compares legacy hashes (#681, expires 14 days after merge)", requires BAKE_HELD_ONCE;
     BAKE_SCAN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 speeds up bindless bake scans and per-frame name checks. verify compares legacy (#1, expires 2026-12-17)";
+    EMPTIED_TABLES: Bool = "on", Gpu, Experimental, UnlessZero,
+        "Before draws, shows again textures emptied as covered whose table entries the pixel shader reads; 0 leaves them black", requires BAKE_SOURCES;
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
         "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
     ENTRY_CACHE: String = "off", Gpu, Experimental, Value,
