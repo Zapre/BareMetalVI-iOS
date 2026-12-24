@@ -406,7 +406,7 @@ fn past_the_most_bytes_the_copy_kept_longest_goes() {
         heap.shows(i, Some(key));
     }
     // Room for three of them.
-    f.title.kept.bytes = MOST - 3 * EACH;
+    (f.title.kept.bytes, f.title.kept.table_bytes) = (MOST - 3 * EACH, MOST - 3 * EACH);
     let mut cover = |i: usize, used: &[usize]| {
         for &i in used {
             f.title.heap_read.insert(keys[i], f.title.sync_serial + 1);
@@ -459,7 +459,7 @@ fn past_the_most_bytes_a_covered_copy_goes_as_before() {
     for (held, kept) in [(MOST - (16 << 10), true), (MOST - (16 << 10) + 1, false)] {
         let mut f = CoveredCopies::new();
         f.title.kept = Kept::new(KEEP);
-        f.title.kept.bytes = held;
+        (f.title.kept.bytes, f.title.kept.table_bytes) = (held, held);
         let old = f.place(0, 64);
         let heap = f.show(old);
         f.place(0x800, 16);

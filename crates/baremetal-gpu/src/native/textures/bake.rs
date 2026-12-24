@@ -42,6 +42,8 @@ use super::untimed::{self as ft, Metric};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(any(test, target_vendor = "apple"))]
+mod cloth;
 #[cfg(test)]
 mod scan_tests;
 

@@ -1379,6 +1379,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_vendor = "apple")]
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
+            self.trace_cloth(&executed);
         }
     }
 
