@@ -53,6 +53,8 @@ pub(in crate::native) struct Recording {
     uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     /// When set, what a GPU reading heap entries at any moment could tell is kept (`steps`).
     pub(in crate::native) keep_steps: Cell<bool>,
+    /// What `reside_ahead` answers.
+    pub(in crate::native) ahead: Cell<bool>,
     /// Texture uploads and entries written, in order.
     pub(in crate::native) steps: RefCell<Vec<Step>>,
     /// Texels uploaded, by host texture, level and slice.
@@ -85,6 +87,8 @@ pub(in crate::native) enum Step {
     Filled(usize),
     /// A heap entry was written to show this host texture.
     Entry(usize),
+    /// This host texture is resident for all work from here on (`reside_ahead`).
+    Resident(usize),
 }
 /// One thing the recording backend was handed that the owner can see the result of.
 #[derive(Clone, Debug, PartialEq)]
@@ -218,6 +222,13 @@ impl DescriptorBackend for Recording {
         } else {
             job.entries.iter().map(|entry| entry.index).collect()
         }
+    }
+
+    fn reside_ahead(&self, textures: &[Rc<usize>]) -> bool {
+        if self.keep_steps.get() && self.ahead.get() {
+            self.steps.borrow_mut().extend(textures.iter().map(|t| Step::Resident(**t)));
+        }
+        self.ahead.get()
     }
 
     fn argument_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {

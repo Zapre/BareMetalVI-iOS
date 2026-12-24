@@ -54,6 +54,13 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn same_descriptor(&self, _a: &Self::Descriptor, _b: &Self::Descriptor) -> Option<bool> {
         None
     }
+
+    /// Makes `textures`, which no heap entry may show yet, resident for all work committed from here
+    /// on (`textures/swap.rs`), for long enough that the heaps' own sets have them by then. `false`
+    /// where that cannot be, or not for all of them.
+    fn reside_ahead(&self, _textures: &[Rc<Self::Texture>]) -> bool {
+        false
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -83,6 +90,9 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
+    }
+    fn reside_ahead(&self, textures: &[Rc<Self::Texture>]) -> bool {
+        baremetal_metal::metal::Metal::reside_ahead(self, textures)
     }
     fn names_any(&self, entry: &Self::Descriptor, buffers: &[Rc<Self::Buffer>]) -> bool {
         entry.allocation().is_some_and(|a| buffers.iter().any(|b| b.allocation() == a))

@@ -114,6 +114,7 @@ impl Job {
             #[cfg(target_vendor = "apple")]
             row_base,
             own: None,
+            same_levels: false,
             key: self.key,
             serial: self.serial,
             bytes: self.read_size,

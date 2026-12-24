@@ -300,7 +300,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     fn undo_cut(&mut self, key: usize, left: u64, first: bool) -> Undone {
         // The smaller copy is not there yet: the texture still has its levels, and is about to lose
         // them (`incoming.rs`).
-        if self.incoming.is_wished(key) {
+        if self.incoming.is_coming(key) {
             return Undone::Later;
         }
         let Some(t) = self.textures.get(&key).filter(|t| self.shrunk.contains(&key) && !t.kept_from_memory()) else {

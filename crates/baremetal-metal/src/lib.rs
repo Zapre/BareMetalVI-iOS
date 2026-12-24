@@ -18,6 +18,9 @@ pub mod once;
 mod residency;
 #[cfg(any(target_vendor = "apple", test))]
 mod heap_commit;
+/// Textures resident before the entries that show them (`BAREMETAL_TEXTURE_SWAP_WAIT`).
+#[cfg(any(target_vendor = "apple", test))]
+mod ahead;
 #[cfg(any(target_vendor = "apple", test))]
 mod texture_usage;
 /// A lower graphics clock asked of the driver (`BAREMETAL_GPU_CLOCK`).

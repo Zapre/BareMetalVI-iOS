@@ -281,6 +281,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// `key` is gone or not covered any more. The placement that covered it.
     pub(super) fn uncover(&mut self, key: usize) -> Option<usize> {
         let kept = self.kept.forget(key);
+        self.incoming.swap.no_clear(key);
         self.covered.remove(&key).or(kept)
     }
 
@@ -305,6 +306,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return false;
         }
         if self.covered_history.may_cover(by, key) {
+            self.wants_clear(key);
             if hold {
                 // [`Self::trim_held`] makes the room, at the end of the sweep.
                 self.hold(key, by, bytes);
@@ -373,7 +375,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.used_at(key) != self.kept.copies[&key].used
             || self.is_named(key)
             || self.heap_read_lately(key)
-            || self.incoming.is_wished(key)
+            || self.incoming.is_coming(key)
             || self.textures.get(&key).is_some_and(|t| Rc::strong_count(&t.texture) > 2)
     }
 
@@ -469,6 +471,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         {
             return false;
         }
+        if shown && !self.may_clear(key) {
+            return false;
+        }
+        let Some(t) = self.textures.get(&key) else { return true };
         let info = t.info.clone();
         self.covered_history.record(by, key);
         if shown {
