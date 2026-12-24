@@ -76,8 +76,9 @@ impl Near {
     }
 }
 
-/// A town's thousand buffers in use seldom meet in a line.
-const LINES: usize = 1 << 13;
+/// A town's thousand buffers in use are asked for at some five pages each, a line a page: with half as
+/// many lines the pages drove each other out. 512 KiB.
+const LINES: usize = 1 << 14;
 
 /// Buffers are over whole pages: neighbours differ from this bit on.
 const PAGE_BITS: u32 = 14;
