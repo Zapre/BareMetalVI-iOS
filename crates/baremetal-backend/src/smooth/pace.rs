@@ -8,8 +8,14 @@
 //! they lie on both sides of the picture, and on average the moment shown is as old as with every
 //! picture held until the next. A picture that comes early waits for the moments of the one before
 //! it. It never guesses a camera: a moment is shown only between two cameras the title has given.
+//!
+//! The moment moves on at the title's own mean speed, a step for each of its pictures as they come
+//! on average, and a little faster or slower by how far it is from where it should be. It does not
+//! run faster towards a picture as the time for it runs out, and with more than a whole step behind
+//! a picture that comes late finds it still on its way.
 
-use super::view::View;
+use super::rules::Rules;
+use super::view::{View, add_scaled, dot, sub};
 use super::warp::Warp;
 use std::collections::VecDeque;
 
@@ -17,7 +23,8 @@ use std::collections::VecDeque;
 /// (its frame timer; seconds): below 15 frames a second the world runs slower than life.
 pub const STEP: [f64; 2] = [1.0 / 30.0, 1.0 / 15.0];
 /// A camera that turns (radians) or moves (metres) more than this in one frame, or whose lens
-/// widens or narrows by more than this ratio, is another shot.
+/// widens or narrows by more than this ratio, is another shot. The turn and the way are those of a
+/// world that moves on by `STEP[1]` in a frame ([`is_cut`]).
 const CUT: [f32; 3] = [0.5, 8.0, 1.2];
 /// How much of what is new each frame adds to the two means below.
 const FOLLOW: f64 = 0.25;
@@ -30,11 +37,31 @@ const KEPT: usize = 16;
 const ENOUGH: [f64; 2] = [1.1, 1.3];
 /// But only after so many of them in a row: not the few that catch up after a slow one.
 const IN_A_ROW: u32 = 15;
+/// How much each new picture adds to the mean time between two that the moment's speed goes by: it
+/// is to be even from one picture to the next.
+const SLOWLY: f64 = 0.1;
+/// The moment shown moves faster or slower than the title's mean speed by the first of it for each
+/// step it is from where it should be, and by the second at most.
+const TOWARDS: [f64; 2] = [0.6, 0.2];
+/// So many steps more than one can be kept behind, for pictures that come late: the picture before
+/// the two shown must still be there.
+const IN_HAND: f64 = 0.5;
 
-/// Whether `b` is another shot than `a`, not the next frame of it.
-fn is_cut(a: &View, b: &View) -> bool {
+/// Whether `b` is another shot than `a`, not the next frame of it. `stick`: the longest step of the
+/// title's world in a frame (seconds) and how far from the eye what the camera follows is (metres).
+/// With them the cut is told by what a stick can do: the camera turns as far as the world's step is
+/// long, however long the frame took, and it goes round what it follows, so that its eye moves
+/// far in a fast turn while the point it goes round does not. Without them, by the turn and the eye's
+/// way alone.
+fn is_cut(a: &View, b: &View, stick: Option<(f64, f32)>) -> bool {
     let lens = (a.tan_y / b.tan_y).max(b.tan_y / a.tan_y);
-    a.turned(b) > CUT[0] || a.moved(b) > CUT[1] || lens > CUT[2]
+    let Some((step, follow)) = stick else {
+        return a.turned(b) > CUT[0] || a.moved(b) > CUT[1] || lens > CUT[2];
+    };
+    let longer = (step / STEP[1]).max(1.0) as f32;
+    let about = |v: &View| add_scaled(v.eye, v.back, -follow);
+    let way = sub(about(b), about(a));
+    a.turned(b) > CUT[0] * longer || dot(way, way).sqrt() > CUT[1] * longer || lens > CUT[2]
 }
 
 /// How long the world moved on in a frame that came `interval` after the one before.
@@ -73,6 +100,9 @@ pub struct Shown {
     /// what carries that one to this moment: there it shows the same, and what the picture itself
     /// does not.
     pub before: Option<[Warp; 2]>,
+    /// What carries the picture to the camera of the frame before it (`ahead` -1), as its flow was
+    /// made with, whether that frame's picture helps or not: what a turn brought in is told by it.
+    pub back: Warp,
 }
 
 /// Counts since [`Timeline::take_counts`], for the log.
@@ -97,11 +127,19 @@ pub struct Timeline {
     /// Means: from one picture to the next, and from a frame handed over to its picture.
     interval: Option<f64>,
     lead: Option<f64>,
+    /// The first of them once more, of more pictures ([`SLOWLY`]).
+    slow: Option<f64>,
     /// When, and which moment of the title, was shown last; and the title's seconds a second.
     shown: Option<(f64, f64)>,
     rate: f64,
-    /// How many steps behind the moment shown is when a picture comes, at least.
+    /// How many steps behind the moment shown is when a picture comes, at least; and how many more
+    /// are kept in hand for one that comes late.
     behind: f64,
+    in_hand: f64,
+    /// Which of the rules for fast turns apply, and the longest step of the title's world in a frame
+    /// (seconds).
+    rules: Rules,
+    world: f64,
     /// How far from the eye what the camera follows is (metres).
     pub follow: f32,
     /// The presenter's interval, whether the title keeps up with it by itself, and for how many
@@ -115,7 +153,9 @@ pub struct Timeline {
 impl Timeline {
     /// `per_second`: how many pictures the presenter shows. `behind`: how many steps before a new
     /// picture's own moment the moment shown is when it comes: 0 shows what is newest and carries
-    /// pictures farthest, 1 never carries one on, however late the next is.
+    /// pictures farthest, 1 never carries one on, however late the next is. What is more than 1 is
+    /// kept in hand: so many steps before the picture's own moment the moment shown is when the
+    /// next picture is expected, and it goes on from there while that one is late.
     pub fn new(per_second: f64, behind: f64, follow: f32) -> Timeline {
         Timeline {
             frames: VecDeque::new(),
@@ -124,9 +164,13 @@ impl Timeline {
             older: None,
             interval: None,
             lead: None,
+            slow: None,
             shown: None,
             rate: 0.0,
             behind: behind.clamp(0.0, 1.0),
+            in_hand: (behind - 1.0).clamp(0.0, IN_HAND),
+            rules: Rules::ALL,
+            world: STEP[1],
             follow,
             wanted: 1.0 / per_second,
             enough: false,
@@ -135,13 +179,20 @@ impl Timeline {
         }
     }
 
+    /// From now on with `rules` of those for fast turns, for a title whose world moves on by
+    /// `world` seconds in a frame at most.
+    pub fn rule(&mut self, rules: Rules, world: f64) {
+        (self.rules, self.world) = (rules, world);
+    }
+
     /// The title handed a frame over at `now`, drawn with the camera `view` (`None`: not known).
     /// `carried`: the planes to carry its picture with were kept. Returns its number.
     pub fn handed_over(&mut self, now: f64, view: Option<View>, carried: bool) -> u64 {
         let last = self.frames.back().copied();
         let step = last.map_or(STEP[1], |l| step_of(now - l.at));
+        let stick = self.rules.rate.then_some((self.world, self.follow));
         let cut = match (last.and_then(|l| l.view), view) {
-            (Some(a), Some(b)) => is_cut(&a, &b),
+            (Some(a), Some(b)) => is_cut(&a, &b, stick),
             // Known on one side only: nothing to go along.
             (a, b) => a.is_some() != b.is_some(),
         };
@@ -206,9 +257,13 @@ impl Timeline {
             |old: Option<f64>, new: f64| Some(old.map_or(new, |old| old + FOLLOW * (new - old)));
         match self.picture {
             Some((_, last)) if now - last < PAUSE => {
-                self.interval = mean(self.interval, now - last)
+                self.interval = mean(self.interval, now - last);
+                let slow = self
+                    .slow
+                    .map_or(now - last, |s| s + SLOWLY * (now - last - s));
+                self.slow = Some(slow);
             }
-            _ => self.interval = None,
+            _ => (self.interval, self.slow) = (None, None),
         }
         let bound = self.wanted * ENOUGH[usize::from(self.enough)];
         let quick = self.interval.is_some_and(|i| i < bound);
@@ -253,6 +308,7 @@ impl Timeline {
                 ahead: 0.0,
                 warp: None,
                 before: None,
+                back: Warp::straight(-1.0),
             })
         };
         let Some(&picture) = self.frame(newest) else {
@@ -286,9 +342,32 @@ impl Timeline {
                     None => (came + interval).max(now + lead),
                 };
                 let goal = picture.title + (1.0 - behind) * next.map_or(picture.step, |f| f.step);
-                let wanted = (goal - shown).max(0.0) / (comes - then).max(passed).max(1.0 / 60.0);
-                self.rate += (wanted - self.rate) * (1.0 - (-passed / interval).exp());
-                shown + self.rate * passed
+                if self.rules.steady {
+                    // A step of the title for each of its pictures, as they come on average: where
+                    // the moment is on that way if it is what was kept in hand short of the goal
+                    // when the next picture is expected. Whatever is left to there, the speed stays
+                    // near the title's: nothing is made up for as the time runs out. A picture that
+                    // is not even on its way when it should be there is expected an interval late
+                    // at most: the moment comes to the newest picture when the title stands.
+                    let speed = picture.step / self.slow.unwrap_or(interval);
+                    let comes = comes.min(came + 2.0 * interval);
+                    let due = goal - self.in_hand * picture.step - (comes - now) * speed;
+                    // After a pause it begins where it should be.
+                    if passed > interval {
+                        self.rate = speed;
+                        due
+                    } else {
+                        let off = (due - shown - speed * passed) / picture.step;
+                        let nearer = (TOWARDS[0] * off).clamp(-TOWARDS[1], TOWARDS[1]);
+                        self.rate = speed * (1.0 + nearer);
+                        shown + self.rate * passed
+                    }
+                } else {
+                    let left = (goal - shown).max(0.0);
+                    let wanted = left / (comes - then).max(passed).max(1.0 / 60.0);
+                    self.rate += (wanted - self.rate) * (1.0 - (-passed / interval).exp());
+                    shown + self.rate * passed
+                }
             }
             _ => picture.title,
         };
@@ -325,13 +404,15 @@ impl Timeline {
             (Some(view), Some(to)) => Warp::new(&view, &to, ahead, from.follow),
             _ => Warp::straight(ahead),
         };
+        let back = self.before(number);
         let before = last.filter(|f| since < 0.0 && f.carried);
-        let before = before.map(|f| [self.before(number), warp(f, 1.0 + ahead)]);
+        let before = before.map(|f| [back, warp(f, 1.0 + ahead)]);
         Some(Shown {
             number,
             ahead,
             warp: Some(warp(&picture, ahead)),
             before,
+            back,
         })
     }
 
@@ -415,7 +496,14 @@ mod tests {
     /// Runs a timeline over frames that come `intervals` apart, each handed over `lead` seconds
     /// before its picture is there, shown 30 times a second.
     fn run(intervals: &[f64], lead: f64, behind: f64) -> Run {
+        run_as(intervals, &|_| lead, behind, Rules::ALL)
+    }
+
+    /// The same with the rules `rules`, the frame `n` handed over `lead(n)` seconds before its
+    /// picture is there.
+    fn run_as(intervals: &[f64], lead: &dyn Fn(usize) -> f64, behind: f64, rules: Rules) -> Run {
         let (mut line, mut pacer) = (Timeline::new(30.0, behind, 4.0), Pacer::new(30.0));
+        line.rule(rules, STEP[1]);
         let (mut at, mut title) = (1.0, 0.0);
         let frames: Vec<(f64, f64)> = intervals
             .iter()
@@ -425,6 +513,12 @@ mod tests {
                 (at, title)
             })
             .collect();
+        // In the order of the frames, whatever their leads.
+        let mut handed = vec![];
+        for (n, frame) in frames.iter().enumerate() {
+            let last = handed.last().map_or(0.0, |h| h + 0.02);
+            handed.push((frame.0 - lead(n)).max(last).min(frame.0));
+        }
         let (mut over, mut there) = (0, 0);
         let (mut run, mut before) = (
             Run {
@@ -433,11 +527,11 @@ mod tests {
             },
             None::<f64>,
         );
-        let mut now = 1.0 - lead;
+        let mut now = handed[0];
         while now < at {
             now = pacer.due(false).max(now);
-            while over < frames.len() && frames[over].0 - lead <= now {
-                line.handed_over(frames[over].0 - lead, Some(turning(frames[over].1)), true);
+            while over < frames.len() && handed[over] <= now {
+                line.handed_over(handed[over], Some(turning(frames[over].1)), true);
                 over += 1;
             }
             while there < frames.len() && frames[there].0 <= now {
@@ -474,6 +568,18 @@ mod tests {
     /// stops its last picture is shown as it is.
     #[test]
     fn whatever_the_title_does_the_moment_shown_is_a_possible_one() {
+        // With more than a step behind the moments lie before the pictures all the same.
+        let all = [1.0, 0.8, 0.5, 0.0];
+        for (rules, behinds) in [
+            (Rules::ALL, all),
+            (Rules::OLD, all),
+            (Rules::ALL, [1.35; 4]),
+        ] {
+            whatever_it_does(rules, behinds);
+        }
+    }
+
+    fn whatever_it_does(rules: Rules, behinds: [f64; 4]) {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -482,8 +588,9 @@ mod tests {
             (seed >> 40) as f64 / (1u64 << 24) as f64
         };
         for round in 0..300 {
-            let behind = [1.0, 0.8, 0.5, 0.0][round % 4];
+            let behind = behinds[round % 4];
             let (mut line, mut pacer) = (Timeline::new(30.0, behind, 4.0), Pacer::new(30.0));
+            line.rule(rules, STEP[1]);
             let (typical, lead) = (0.03 + 0.4 * next(), 0.7 * next());
             let mut at = 1.0;
             let mut turned = 0.0;
@@ -524,8 +631,9 @@ mod tests {
                 };
                 let moment = line.shown.expect("just shown").1;
                 // The next step may be twice as long as the last.
-                let most = if behind == 1.0 { 0.0 } else { 2.0 };
-                let what = format!("round {round}, behind {behind}, at {now:.3}: {shown:?}");
+                let most = if behind >= 1.0 { 0.0 } else { 2.0 };
+                let what =
+                    format!("{rules:?}, round {round}, behind {behind}, at {now:.3}: {shown:?}");
                 assert!(shown.ahead.is_finite(), "{what}");
                 assert!((-1.001..=most + 0.001).contains(&shown.ahead), "{what}");
                 assert!(shown.before.is_none() || shown.ahead < 0.0, "{what}");
@@ -539,7 +647,7 @@ mod tests {
             }
             // It comes to rest there ever more slowly.
             let (number, ahead) = last.expect("something was shown");
-            assert_eq!(number, 59, "round {round}, behind {behind}");
+            assert_eq!(number, 59, "{rules:?}, round {round}, behind {behind}");
             assert!(
                 ahead.abs() < 0.05,
                 "round {round}, behind {behind}: {ahead}"
@@ -730,16 +838,24 @@ mod tests {
             (0.400, false, 1),
             (0.010, false, 10),
         ] {
-            for _ in 0..times {
+            let mut carried = 0;
+            for n in 0..times {
                 at += interval;
                 title += step_of(interval);
                 line.handed_over(at, Some(turning(title)), true);
                 line.arrived(at + 0.01, number);
                 number += 1;
+                let shown = line.show(at + 0.02).expect("a picture");
+                carried += u32::from(n + 5 >= times && shown.warp.is_some());
             }
             assert_eq!(line.is_flat(), flat, "{interval} s a frame");
-            let shown = line.show(at + 0.02).expect("a picture");
-            assert_eq!(shown.warp.is_none(), flat);
+            // Of the last five, each as it comes, or most at another moment than their own.
+            let fits = if flat {
+                carried == 0
+            } else {
+                carried * 2 > times.min(5)
+            };
+            assert!(fits, "{interval} s a frame: {carried} carried");
         }
         assert_eq!(line.take_counts().flat, 0, "they could all be carried");
     }
@@ -751,20 +867,24 @@ mod tests {
         let mut line = Timeline::new(30.0, 0.5, 4.0);
         // A lens that jumps is a cut too.
         let a = turning(0.0);
-        assert!(is_cut(
-            &a,
-            &View {
-                tan_y: a.tan_y * 0.8,
-                ..a
-            }
-        ));
-        assert!(!is_cut(
-            &a,
-            &View {
-                tan_y: a.tan_y * 0.95,
-                ..turning(0.066)
-            }
-        ));
+        for stick in [None, Some((STEP[1], 4.0))] {
+            assert!(is_cut(
+                &a,
+                &View {
+                    tan_y: a.tan_y * 0.8,
+                    ..a
+                },
+                stick
+            ));
+            assert!(!is_cut(
+                &a,
+                &View {
+                    tan_y: a.tan_y * 0.95,
+                    ..turning(0.066)
+                },
+                stick
+            ));
+        }
         let elsewhere = View {
             eye: add_scaled(turning(0.0).eye, [1.0, 0.0, 0.0], 50.0),
             ..turning(0.0)
@@ -816,7 +936,8 @@ mod tests {
                     number: i,
                     ahead: 0.0,
                     warp: None,
-                    before: None
+                    before: None,
+                    back: Warp::straight(-1.0),
                 })
             );
         }
@@ -867,6 +988,174 @@ mod tests {
             if let Some(shown) = line.show(at + 0.03) {
                 assert!(shown.number + 3 > i, "{} at {i}", shown.number);
             }
+        }
+    }
+
+    /// The times between the title's pictures while its camera turns and new scenery is loaded, as
+    /// uneven as on the phone (ms).
+    const TURNING: [u32; 19] = [
+        300, 333, 267, 433, 367, 300, 633, 267, 333, 467, 300, 367, 267, 533, 333, 300, 433, 267,
+        367,
+    ];
+
+    /// A minute of such pictures, each handed over about 400 ms before it is there, give or take 90.
+    fn while_turning(behind: f64, rules: Rules) -> Run {
+        let intervals: Vec<f64> = (0..9)
+            .flat_map(|_| TURNING)
+            .map(|ms| f64::from(ms) / 1000.0)
+            .collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let leads: Vec<f64> = (intervals.iter())
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                0.31 + 0.18 * ((seed >> 40) as f64 / (1u64 << 24) as f64)
+            })
+            .collect();
+        run_as(&intervals, &|n| leads[n], behind, rules)
+    }
+
+    /// How often the view stood for 100 ms and more: three pictures shown in a row or more that
+    /// moved nothing.
+    fn stands(moved: &[f64]) -> usize {
+        let runs = moved.split(|&m| m > 0.0);
+        runs.filter(|still| still.len() >= 3).count()
+    }
+
+    /// The longest steps of the view over its shortest: those only one in twenty is longer than, over
+    /// those only one in twenty is shorter than, of the pictures that moved.
+    fn swell(moved: &[f64]) -> f64 {
+        let mut steps: Vec<f64> = moved.iter().copied().filter(|&m| m > 0.0).collect();
+        steps.sort_by(f64::total_cmp);
+        steps[steps.len() * 19 / 20] / steps[steps.len() / 20]
+    }
+
+    /// Pictures that come unevenly, as they do while the camera turns: the view goes on at one
+    /// speed. It neither runs faster and faster towards each picture, to fall back at the next, nor
+    /// stands when one is late; with something kept in hand it never stands at all. Before, it
+    /// stood at every other picture.
+    #[test]
+    fn late_pictures_do_not_stop_the_view() {
+        let old = while_turning(1.0, Rules::OLD);
+        let (old_stands, old_swell) = (stands(&old.moved[60..]), swell(&old.moved[60..]));
+        println!("as before: {old_stands} stands, steps swell {old_swell:.2} times");
+        assert!(
+            old_stands > 15 && old_swell > 2.5,
+            "{old_stands}, {old_swell}"
+        );
+        for (behind, most) in [(1.0, old_stands / 2), (1.25, 4), (1.35, 1)] {
+            let run = while_turning(behind, Rules::ALL);
+            let (stands, swell) = (stands(&run.moved[60..]), swell(&run.moved[60..]));
+            println!("{behind} behind: {stands} stands, steps swell {swell:.2} times");
+            assert!(
+                stands <= most,
+                "{behind} behind: the view stood {stands} times"
+            );
+            assert!(swell < 1.6, "{behind} behind: steps swell {swell} times");
+            assert!(
+                run.ahead.iter().all(|a| (-1.0..=0.0).contains(a)),
+                "between two pictures"
+            );
+        }
+    }
+
+    /// One picture among even ones takes 150 ms longer than the others, and nothing tells before it
+    /// is there. With something kept in hand the view is still on its way when it comes. Before, the
+    /// view had reached the picture before and stood there, as it does with nothing in hand.
+    #[test]
+    fn a_picture_that_comes_late_finds_the_view_on_its_way() {
+        let mut intervals = vec![0.3; 60];
+        (intervals[40], intervals[41]) = (0.45, 0.15);
+        let lead = |n: usize| if n == 40 { 0.55 } else { 0.4 };
+        for rules in [Rules::OLD, Rules::ALL] {
+            let run = run_as(&intervals, &lead, 1.0, rules);
+            assert_eq!(stands(&run.moved[150..]), 1, "{rules:?}: it stands");
+        }
+        let run = run_as(&intervals, &lead, 1.35, Rules::ALL);
+        let settled = &run.moved[150..];
+        assert_eq!(stands(settled), 0);
+        // Nor does it make up for it in a hurry.
+        let most = settled.iter().fold(0.0f64, |most, &m| most.max(m));
+        assert!(
+            most < 1.3 * mean(settled),
+            "{} times the mean",
+            most / mean(settled)
+        );
+    }
+
+    /// The title stands (it loads): the view comes to its newest picture and rests there, also with
+    /// something kept in hand; and it goes on from there without a jump.
+    #[test]
+    fn a_title_that_stands_is_shown_to_its_newest_picture() {
+        let mut intervals = vec![0.3; 50];
+        intervals[30] = 1.6;
+        for behind in [1.0, 1.35] {
+            let run = run_as(&intervals, &|_| 0.4, behind, Rules::ALL);
+            let step = STEP[1];
+            let at_rest = run
+                .ahead
+                .windows(30)
+                .any(|w| w.iter().all(|a| a.abs() < 0.02));
+            assert!(
+                at_rest,
+                "{behind} behind: it never came to the newest picture"
+            );
+            let most = run.moved.iter().fold(0.0f64, |most, &m| most.max(m));
+            assert!(
+                most < 0.3 * step,
+                "{behind} behind: a jump of {} steps",
+                most / step
+            );
+        }
+    }
+
+    /// A camera `far` behind what it follows at `about`, turned by `yaw`.
+    fn following(about: [f32; 3], yaw: f32, far: f32) -> View {
+        let v = camera([0.0; 3], yaw, -0.1);
+        View {
+            eye: add_scaled(about, v.back, far),
+            ..v
+        }
+    }
+
+    /// At three pictures a second the title turns its camera in one frame as far as the stick does
+    /// in a whole step of its world, and the camera goes round what it follows: its eye moves metres
+    /// in a fast turn while the boat it follows hardly does. Neither is another shot.
+    #[test]
+    fn a_turn_of_the_stick_is_no_cut() {
+        let world = 0.1;
+        let boat = |n: f32| [0.0, 4.0 * n, 1.5];
+        // The fastest the stick turns: 6 radians a second, round a boat 9.5 m ahead at 40 m/s.
+        let (a, b) = (
+            following(boat(0.0), 0.2, 9.5),
+            following(boat(1.0), 0.8, 9.5),
+        );
+        assert!(a.turned(&b) > 0.59 && a.moved(&b) > 8.0);
+        assert!(is_cut(&a, &b, None), "it was one before");
+        // Whatever distance the timeline takes the boat to be at.
+        for follow in [4.0, 9.5, 12.0] {
+            assert!(!is_cut(&a, &b, Some((world, follow))), "{follow} m");
+        }
+        // A world that moves on by less in a frame turns the camera by less.
+        assert!(is_cut(&a, &b, Some((STEP[1], 9.5))));
+        // Another place, another way to look or another lens is a cut as before.
+        let elsewhere = following([30.0, 0.0, 1.5], 0.25, 9.5);
+        let round = following(boat(0.0), 1.2, 9.5);
+        let narrow = View {
+            tan_y: a.tan_y * 0.7,
+            ..a
+        };
+        for other in [elsewhere, round, narrow] {
+            assert!(is_cut(&a, &other, None) && is_cut(&a, &other, Some((world, 9.5))));
+        }
+        // And so the timeline joins the two frames, or does not.
+        for (rules, cuts) in [(Rules::ALL, 0), (Rules::OLD, 1)] {
+            let mut line = Timeline::new(30.0, 1.0, 9.5);
+            line.rule(rules, world);
+            line.handed_over(1.0, Some(a), true);
+            line.handed_over(1.3, Some(b), true);
+            assert_eq!(line.take_counts().cuts, cuts, "{rules:?}");
         }
     }
 

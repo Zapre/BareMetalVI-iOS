@@ -628,6 +628,8 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SMOOTH: String = "off", Gpu, Experimental, Value,
         "<rate>[:<behind>[:turn|watch]], as 30: pictures between the title's own; turn: led by the stick (expires 2027-01-06)";
+    SMOOTH_TURNS: Int = "15", Gpu, Experimental, Value,
+        "SMOOTH's rules for fast turns, a sum: 1 distance there, 2 by camera, 4 cut by stick, 8 even pace (expires 2027-01-07)", requires SMOOTH;
     SUBMIT_AHEAD: Enum = "off", Gpu, Experimental, Value,
         "1: a helper thread scans queued submissions before the submit thread gets there (#127); verify: both scan";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,

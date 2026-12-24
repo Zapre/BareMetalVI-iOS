@@ -6,7 +6,7 @@
 use super::screen::{Carrier, Of};
 use super::*;
 use baremetal_backend::smooth::Kernels;
-use baremetal_backend::smooth::warp::{Field, Image, Older, Pair, Planes, Way, Ways, shown};
+use baremetal_backend::smooth::warp::{Field, Image, Older, Pair, Planes, Shots, Way, Ways, shown};
 
 const SIZE: [usize; 2] = [96, 54];
 /// How high a film's black bars are above and below, in texels.
@@ -113,6 +113,7 @@ fn compare(
     flows: &[Kernel; 2],
     carrier: &mut Carrier,
     depth_format: MTLPixelFormat,
+    rules: Rules,
 ) -> Result<[f64; 3], String> {
     let [first, was, now] = [0.0, 1.0, 2.0].map(|n| camera([0.05 * n, 0.2 * n, 1.8], 0.02 * n));
     let before = [
@@ -185,7 +186,7 @@ fn compare(
         (&old.0, &old.1),
         None,
         &old_flow,
-        (&before[0], depth),
+        (&before[0], depth, rules),
     );
     let older = Some([&old.1, &old_flow]);
     encode_flow(
@@ -194,12 +195,13 @@ fn compare(
         (&new.0, &new.1),
         older,
         &new_flow,
-        (&before[1], depth),
+        (&before[1], depth, rules),
     );
     let of = Of {
         scene: &new.1,
         flow: &new_flow,
         warp: &warp,
+        back: &before[1],
         older: Some((&old.1, &old_flow, &older_ways)),
     };
     let [ways, known] = carrier.encode(dev, &e, &of)?;
@@ -257,6 +259,7 @@ fn compare(
         let planes = Planes {
             size: grid,
             texels: &frames[which].texels,
+            rules,
         };
         let differs = |(cell, got): &([usize; 2], &Flow)| {
             let want = planes.tested(&before[which], at(*cell), pair);
@@ -272,14 +275,16 @@ fn compare(
     let field = Field {
         size: grid,
         flows: &new,
+        rules,
     };
-    let marks = field.close_all(&field.land_all(&warp));
-    let loose = field.loose(&warp, &older_ways[0]);
     let older = Older {
         before: &older_ways[0],
         warp: &older_ways[1],
         flows: &old,
     };
+    let shots = field.shots(&before[1]);
+    let marks = field.close_all(&field.land_all(&warp, shots));
+    let loose = field.loose(&warp, &older, shots);
     let got: Vec<Way> = (texels::<8>(&ways).iter().zip(texels::<4>(&known)))
         .map(|(ways, known)| {
             let ([x, y, u, v], [trust, seen]) = (halves(ways), halves(known));
@@ -293,7 +298,7 @@ fn compare(
         })
         .collect();
     let ways_differ = cells().zip(&got).filter(|(cell, got)| {
-        let want = field.settle(&warp, &older, [&marks, &loose], at(*cell));
+        let want = field.settle(&warp, &older, [&marks, &loose], at(*cell), shots);
         (want.seen, want.bar) != (got.seen, got.bar)
             || (0..2).any(|i| off(want.to[i], got.to[i], 0.5))
             || (want.trust - got.trust).abs() > 0.03
@@ -304,7 +309,7 @@ fn compare(
         size: grid,
         ways: got,
     };
-    let cut = field.another_shot(&before[1]);
+    let cut = shots == Shots::Two;
     let made_differ = cells().zip(texels::<4>(&made)).filter(|(cell, got)| {
         let want = shown(&now, Some(&was), &ways, cut, warp.ahead, middle(*cell));
         // Ten bits a part, red lowest.
@@ -320,11 +325,12 @@ pub(super) fn run(
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     flows: &[Kernel; 2],
     carrier: &mut Carrier,
+    rules: Rules,
 ) -> Result<(), String> {
     let mut checked = false;
     for format in [MTLPixelFormat::R32Float, MTLPixelFormat::Depth32Float] {
         let [flows, ways, made] =
-            match autoreleasepool(|_| compare(dev, queue, flows, carrier, format)) {
+            match autoreleasepool(|_| compare(dev, queue, flows, carrier, format, rules)) {
                 Ok(shares) => shares,
                 Err(error) => {
                     tracing::warn!(depth = ?format, %error, "smooth: the kernels were not checked");

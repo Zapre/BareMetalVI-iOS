@@ -3,9 +3,10 @@
 //! names of Metal's library it uses (`metal_shim/`). The compiler is the one `CXX` names, or the
 //! first of `c++`, `clang++` and `g++` that runs; without one the tests say so and pass.
 
+use baremetal_backend::smooth::rules::Rules;
 use baremetal_backend::smooth::view::View;
 use baremetal_backend::smooth::warp::{
-    Field, Flow, Image, Older, Pair, Planes, TILE, Warp, Ways, shown,
+    Field, Flow, Image, Older, Pair, Planes, Shots, TILE, Warp, Ways, shown,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -88,12 +89,13 @@ struct Layer {
     depth: [f32; 2],
 }
 
-/// The first picture, the older and the newer, and what carries the newer and the older to the
-/// moment shown.
+/// The first picture, the older and the newer, what carries the newer and the older to the moment
+/// shown, and which of the rules for fast turns apply.
 struct Case {
     layers: [Layer; 3],
     warp: Warp,
     on: Warp,
+    rules: Rules,
 }
 
 fn camera(eye: V3, yaw: f32) -> View {
@@ -204,6 +206,7 @@ fn shot(moves: V3, turn: f32, ahead: f32, straight: bool) -> Case {
         layers,
         warp: carried(3.0, ahead),
         on: carried(2.0, 1.0 + ahead),
+        rules: Rules::ALL,
     }
 }
 
@@ -230,7 +233,7 @@ fn image(l: &Layer) -> Image<'_> {
     }
 }
 
-fn flows(l: &Layer, pair: Option<&Pair>) -> Vec<Flow> {
+fn flows(l: &Layer, pair: Option<&Pair>, rules: Rules) -> Vec<Flow> {
     let texels: Vec<_> = (l.frame.depth.iter().zip(&l.frame.motion))
         .map(|(&d, m)| {
             let motion = (m[0] > -9999.0).then(|| std::array::from_fn(|i| m[i] / SIZE[i] as f32));
@@ -240,54 +243,48 @@ fn flows(l: &Layer, pair: Option<&Pair>) -> Vec<Flow> {
     let planes = Planes {
         size: SIZE,
         texels: &texels,
+        rules,
     };
     cells(SIZE)
         .map(|at| planes.tested(&l.before, at, pair))
         .collect()
 }
 
-fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
+/// What the mathematics makes of a case, and what it takes its last two pictures for.
+fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> (Made, Shots) {
     let [first, was, now] = c.layers.each_ref().map(image);
-    let start = flows(&c.layers[0], None);
+    let start = flows(&c.layers[0], None, c.rules);
     let against = |l: usize, now, was, its| {
         let pair = Pair {
             now,
             was,
             flows: its,
         };
-        flows(&c.layers[l], Some(&pair))
+        flows(&c.layers[l], Some(&pair), c.rules)
     };
     let old = against(1, was, first, &start);
     let new = against(2, now, was, &old);
     let field = Field {
         size: SIZE,
         flows: &new,
+        rules: c.rules,
     };
-    let mut marks = field.land_all(&c.warp);
-    let closed = field.close_all(&marks);
     let older = Older {
         before: &c.layers[2].before,
         warp: &c.on,
         flows: &old,
     };
-    let loose = field.loose(&c.warp, older.before);
+    let shots = field.shots(older.before);
+    let mut marks = field.land_all(&c.warp, shots);
+    let closed = field.close_all(&marks);
+    let loose = field.loose(&c.warp, &older, shots);
     let ways: Vec<_> = cells(SIZE)
-        .map(|at| field.settle(&c.warp, &older, [&closed, &loose], at))
+        .map(|at| field.settle(&c.warp, &older, [&closed, &loose], at, shots))
         .collect();
     // The word after the grid: of the texels asked, those that were not outside in the older
     // picture, and in its upper half those of them whose movement is explained.
-    let asked = cells(SIZE).filter(|at| at[0] % 16 == 8 && at[1] % 16 == 8);
-    let counts = asked.map(|at| {
-        let f = new[(at[1] * SIZE[0] + at[0]) as usize];
-        let ([x, y], grown) = older.before.lands(middle(at, SIZE), f);
-        let inside = grown > 0.0 && x >= 0.0 && y >= 0.0 && x < 1.0 && y < 1.0;
-        if inside {
-            1 + (u32::from(f.explained()) << 16)
-        } else {
-            0
-        }
-    });
-    marks.push(counts.sum());
+    let [_, inside, explained] = field.asked(older.before);
+    marks.push(inside + (explained << 16));
     let flat = |w: &baremetal_backend::smooth::warp::Way| {
         let [to, back] = w.to;
         [to[0], to[1], back[0], back[1]]
@@ -302,8 +299,8 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
         ways.iter().map(known).collect(),
     );
     let ways = Ways { size: SIZE, ways };
-    let cut = field.another_shot(older.before);
-    println!("  of two shots: {cut}");
+    let cut = shots == Shots::Two;
+    println!("  taken for: {shots:?} ({explained} of {inside} explained)");
     let (over, was) = (
         Image {
             size: PICTURE,
@@ -322,7 +319,7 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
         let part = |i: usize| c[i] + (o[i] - c[i]) * o[3];
         [part(0), part(1), part(2), 1.0]
     });
-    Made {
+    let made = Made {
         flows: [&start, &old, &new].map(|f| f.iter().map(Flow::texel).collect()),
         marks,
         loose,
@@ -330,7 +327,8 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
         ways: flat,
         known,
         pictures: [made.clone(), one_shot, covered.collect()],
-    }
+    };
+    (made, shots)
 }
 
 /// The interface plane: a half-clear bar over an empty plane.
@@ -362,12 +360,13 @@ fn ran(
         .iter()
         .map(|&n| n as u32)
         .collect();
-    words.extend([u32::from(depth_format), u32::from(two)]);
+    words.extend([u32::from(depth_format), u32::from(two), c.rules.sum()]);
     let mut put = |v: &[f32]| words.extend(v.iter().map(|f| f.to_bits()));
     for (i, l) in c.layers.iter().enumerate() {
         put(&l.before.words());
         // Each but the first is held against the one before.
-        put(&[l.depth[0], l.depth[1], i.min(1) as f32, 0.0]);
+        let rules = c.rules.sum() as f32;
+        put(&[l.depth[0], l.depth[1], i.min(1) as f32, rules]);
         l.frame
             .motion
             .iter()
@@ -442,13 +441,18 @@ fn differ(a: &[u32], b: &[u32]) -> f64 {
 /// may fall to either side of it, so a texel in a thousand may differ. Returns how many cells are in
 /// or beside a film's black bar, if there was something to compare with.
 fn compare(name: &str, case: &Case, depth_format: bool, two: bool) -> Option<usize> {
+    compared(name, case, depth_format, two).map(|c| c.0)
+}
+
+/// [`compare`], and what the mathematics takes the last two pictures for.
+fn compared(name: &str, case: &Case, depth_format: bool, two: bool) -> Option<(usize, Shots)> {
     let Some(program) = program() else {
         eprintln!("no C++ compiler: the shader was not compared (set CXX)");
         return None;
     };
     let over = overlay();
     let got = ran(program, name, case, &over, depth_format, two);
-    let want = expected(case, two, &over);
+    let (want, shots) = expected(case, two, &over);
     let off = [
         ("first flows", apart(&got.flows[0], &want.flows[0], 1.0e-5)),
         ("old flows", apart(&got.flows[1], &want.flows[1], 1.0e-4)),
@@ -476,7 +480,7 @@ fn compare(name: &str, case: &Case, depth_format: bool, two: bool) -> Option<usi
         landed * 20 > n,
         "{name}: only {landed} cells show something"
     );
-    Some(bars)
+    Some((bars, shots))
 }
 
 #[test]
@@ -575,6 +579,84 @@ fn the_shader_agrees_on_noise() {
                 *c = [next(), next(), next(), 1.0].map(|v| 0.5 + (v - 0.5) * colours);
             }
         }
-        compare(&format!("noise_{i}"), &case, false, ahead < 0.0);
+        for rules in [Rules::ALL, Rules::OLD] {
+            case.rules = rules;
+            compare(
+                &format!("noise_{i}_{}", rules.sum()),
+                &case,
+                false,
+                ahead < 0.0,
+            );
+        }
+    }
+}
+
+/// A picture of `case` whose floor looks different in every picture, as water does: no movement
+/// explains it, though it stands in the world.
+fn with_water(mut case: Case) -> Case {
+    for (n, l) in case.layers.iter_mut().enumerate() {
+        for (at, c) in cells(PICTURE).zip(&mut l.frame.picture) {
+            // The floor is what has no blue.
+            if c[2] == 0.0 && at[1] > PICTURE[1] / 2 {
+                let wave = ((at[0] * 7 + at[1] * 13) as f32 * 0.37 + n as f32 * 2.1).sin();
+                *c = [0.5 + 0.4 * wave, c[1], 0.0, 1.0];
+            }
+        }
+    }
+    case
+}
+
+/// Turns as fast as a stick turns the camera at three pictures a second, with every sum of the
+/// rules for them: a turn alone, a turn over water, and a turn into another picture altogether.
+/// The two sides agree on what the pictures are taken for and on every step after it, and each of
+/// the three answers comes up.
+#[test]
+fn the_shader_agrees_in_fast_turns() {
+    let still = [0.0; 3];
+    let round = [0.9, 0.3, 0.0];
+    let mut taken = vec![];
+    for sum in [15, 0, 1, 2, 3, 13] {
+        for (name, moves, turn, ahead) in [
+            ("fast_back", still, 0.3, -0.75),
+            ("fast_half", still, -0.3, -0.45),
+            ("fast_on", still, 0.25, 0.5),
+            ("fast_round", round, 0.2, -0.3),
+        ] {
+            for water in [false, true] {
+                let mut case = shot(moves, turn, ahead, false);
+                if water {
+                    case = with_water(case);
+                }
+                case.rules = Rules::of(sum);
+                let name = format!("{name}_{sum}_{}", u8::from(water));
+                let two = ahead < 0.0;
+                if let Some((_, shots)) = compared(&name, &case, false, two) {
+                    taken.push((sum, shots));
+                }
+                if two && water && sum == 15 {
+                    // The same without the older picture's help, as after a picture left out.
+                    compare(&format!("{name}_alone"), &case, false, false);
+                }
+            }
+        }
+        // Another picture altogether after a turn, of which the title's planes say nothing new.
+        let mut case = shot(still, 0.3, -0.5, false);
+        for (at, c) in cells(PICTURE).zip(&mut case.layers[2].frame.picture) {
+            *c = match (at[0] / 8 + at[1] / 8) % 2 {
+                0 => [1.0, 0.0, 1.0, 1.0],
+                _ => [0.0, 1.0, 0.6, 1.0],
+            };
+        }
+        case.rules = Rules::of(sum);
+        if let Some((_, shots)) = compared(&format!("fast_cut_{sum}"), &case, false, true) {
+            taken.push((sum, shots));
+        }
+    }
+    if program().is_some() {
+        for shots in [Shots::One, Shots::Unlike, Shots::Two] {
+            assert!(taken.contains(&(15, shots)), "never {shots:?}: {taken:?}");
+        }
+        // Without the rule for them unlike pictures are two shots.
+        assert!(taken.iter().all(|t| t.0 & 2 != 0 || t.1 != Shots::Unlike));
     }
 }

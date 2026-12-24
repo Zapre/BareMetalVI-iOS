@@ -2,15 +2,30 @@
 //! seen by a camera that follows a person or a car: each way of making a picture at a moment
 //! between two frames is compared with the picture the street really shows then.
 //!
-//! `cargo run --release -p baremetal-backend --example smooth_eval -- [folder for pictures] [--quick]`
+//! `cargo run --release -p baremetal-backend --example smooth_eval -- [folder for pictures] [--quick] [--turns=<sum>]`
+//!
+//! `--turns`: which of the rules for fast turns apply, as `BAREMETAL_SMOOTH_TURNS` (0: none).
+//! `--threads=<n>`: on so many threads at most (16).
 //!
 //! The title advances its world by at most 1/15 s a frame, so below 15 frames a second every frame
 //! is one such step whatever the rate; a slower title only needs more pictures inside a step.
 
+use baremetal_backend::smooth::rules::Rules;
 use baremetal_backend::smooth::view::{Rows, View, carry};
-use baremetal_backend::smooth::warp::{self, Field, Flow, Image, Older, Pair, Planes, Warp, Ways};
+use baremetal_backend::smooth::warp::{
+    self, Field, Flow, Image, Older, Pair, Planes, Shots, Warp, Ways,
+};
 use baremetal_backend::smooth::{FOLLOW, judge};
 use std::io::Write;
+use std::sync::OnceLock;
+
+/// The rules for fast turns that apply (`--turns`), and the most threads (`--threads`).
+static RULES: OnceLock<Rules> = OnceLock::new();
+static THREADS: OnceLock<usize> = OnceLock::new();
+
+fn rules() -> Rules {
+    *RULES.get().unwrap_or(&Rules::ALL)
+}
 
 const STEP: f32 = 1.0 / 15.0;
 /// The picture and the depth and motion planes the title makes on the phone.
@@ -46,9 +61,17 @@ enum Shot {
     Drive,
     /// In a car at 20 m/s, turning at 40 degrees a second.
     DriveBend,
+    /// Standing, the camera going round at 265 degrees a second: a fast turn of the stick at three
+    /// pictures a second (230 of 1280 pixels a picture).
+    TurnFast,
+    /// The same while walking.
+    WalkTurnFast,
 }
 
-const SHOTS: [(Shot, &str); 7] = [
+/// A fast turn of the stick in one step (radians).
+const FAST: f32 = 0.309;
+
+const SHOTS: [(Shot, &str); 9] = [
     (Shot::Turn, "standing, camera turns 100 deg/s"),
     (Shot::Walk, "walking"),
     (Shot::WalkTurn, "walking, camera turns 100 deg/s"),
@@ -56,6 +79,8 @@ const SHOTS: [(Shot, &str); 7] = [
     (Shot::TurnStops, "walking, the turn stops"),
     (Shot::Drive, "driving 25 m/s"),
     (Shot::DriveBend, "driving 20 m/s in a bend"),
+    (Shot::TurnFast, "standing, camera turns 265 deg/s"),
+    (Shot::WalkTurnFast, "walking, camera turns 265 deg/s"),
 ];
 
 /// The step the comparisons start from.
@@ -87,6 +112,13 @@ fn actor(shot: Shot, t: f32) -> Actor {
         },
         Shot::Walk => walk(0.12),
         Shot::WalkTurn => walk(turn * t),
+        Shot::TurnFast => Actor {
+            at: [0.3, 2.0, 0.0],
+            heading: 0.4,
+            yaw: FAST * (t - FRAME),
+            driving: false,
+        },
+        Shot::WalkTurnFast => walk(FAST * (t - FRAME)),
         Shot::TurnStarts => walk(turn * (t - FRAME).max(0.0)),
         Shot::TurnStops => walk(turn * (t - FRAME).min(0.0)),
         Shot::Drive => {
@@ -426,7 +458,7 @@ struct Picture {
 fn rows<T: Send>(height: usize, out: &mut [T], width: usize, run: impl Fn(usize, &mut [T]) + Sync) {
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
-        .min(16);
+        .min(*THREADS.get().unwrap_or(&16));
     let next = std::sync::Mutex::new(out.chunks_mut(width).enumerate().take(height));
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -568,6 +600,7 @@ fn flows(texels: &[(f32, Option<[f32; 2]>)], before: &Warp, spread: bool) -> Vec
     let planes = Planes {
         size: PLANES.map(|n| n as i32),
         texels,
+        rules: rules(),
     };
     let mut out = vec![Flow::default(); w * h];
     rows(h, &mut out, w, |y, row| {
@@ -642,15 +675,14 @@ fn followed(shot: Shot) -> f32 {
 }
 
 /// The ways from the camera `to`, `ahead` steps after step `FRAME`, to the picture of that step and
-/// to the one before, by the flows of the one before and of this; and whether the two are taken for
-/// two shots.
+/// to the one before, by the flows of the one before and of this; and what the two are taken for.
 fn sent(
     shot: Shot,
     [older, flows]: [&[Flow]; 2],
     follow: f32,
     ahead: f32,
     to: &View,
-) -> (Ways, bool) {
+) -> (Ways, Shots) {
     let (now, was) = (camera(shot, FRAME), camera(shot, FRAME - 1.0));
     let warp = Warp::new(&now, to, ahead, follow);
     let before = Warp::new(&now, &was, -1.0, follow);
@@ -662,17 +694,19 @@ fn sent(
     let field = Field {
         size: PLANES.map(|n| n as i32),
         flows,
+        rules: rules(),
     };
-    let marks = field.close_all(&field.land_all(&warp));
-    let loose = field.loose(&warp, &before);
+    let shots = field.shots(&before);
+    let marks = field.close_all(&field.land_all(&warp, shots));
+    let loose = field.loose(&warp, &older, shots);
     let mut ways = vec![warp::Way::default(); flows.len()];
     rows(PLANES[1], &mut ways, PLANES[0], |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
-            *out = field.settle(&warp, &older, [&marks, &loose], [x as i32, y as i32]);
+            *out = field.settle(&warp, &older, [&marks, &loose], [x as i32, y as i32], shots);
         }
     });
     let size = field.size;
-    (Ways { size, ways }, field.another_shot(&before))
+    (Ways { size, ways }, shots)
 }
 
 /// The flows of the last of `frames`, held against its picture and the one before
@@ -689,6 +723,7 @@ fn tested(shot: Shot, frames: [&Frame; 2], pictures: [Image; 2]) -> [Vec<Flow>; 
         let planes = Planes {
             size: PLANES.map(|n| n as i32),
             texels: &frames[which].planes,
+            rules: rules(),
         };
         let mut out = vec![Flow::default(); planes.texels.len()];
         rows(PLANES[1], &mut out, PLANES[0], |y, row| {
@@ -732,7 +767,11 @@ fn carried(shot: Shot, frames: [&Frame; 2], way: Way, ahead: f32, to: &View) -> 
             let before = Warp::new(&now, &was, -1.0, frame.follow);
             [(); 2].map(|()| flows(&frame.planes, &before, true))
         };
-        let (ways, cut) = sent(shot, [&older, &flows], frame.follow, ahead, to);
+        let (ways, shots) = sent(shot, [&older, &flows], frame.follow, ahead, to);
+        if way == Way::Made {
+            TAKEN.with(|t| t.set(Some(shots)));
+        }
+        let cut = shots == Shots::Two;
         let older = (ahead < 0.0).then_some(&was);
         rows(h, &mut out, w, |y, row| {
             for (x, out) in row.iter_mut().enumerate() {
@@ -797,6 +836,11 @@ fn carried(shot: Shot, frames: [&Frame; 2], way: Way, ahead: f32, to: &View) -> 
     }
 }
 
+thread_local! {
+    /// What the two pictures of the last picture made were taken for.
+    static TAKEN: std::cell::Cell<Option<Shots>> = const { std::cell::Cell::new(None) };
+}
+
 // --- the comparison -----------------------------------------------------------------------------
 
 struct Score {
@@ -840,6 +884,13 @@ fn save(folder: &str, name: &str, p: &Picture) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let quick = args.iter().any(|a| a == "--quick");
+    if let Some(sum) = args.iter().find_map(|a| a.strip_prefix("--turns=")) {
+        let _ = RULES.set(Rules::parse(sum).expect("--turns"));
+    }
+    if let Some(n) = args.iter().find_map(|a| a.strip_prefix("--threads=")) {
+        let _ = THREADS.set(n.parse::<usize>().expect("--threads").max(1));
+    }
+    println!("rules for fast turns: {:?}", rules());
     let folder = args.iter().find(|a| !a.starts_with("--"));
     if let Some(f) = folder {
         std::fs::create_dir_all(f).expect("folder for pictures");
@@ -911,6 +962,10 @@ fn main() {
                         s.own,
                         s.bad * 100.0
                     );
+                    if way == Way::Made {
+                        let taken = TAKEN.with(|t| t.take());
+                        line += &taken.map_or(String::new(), |t| format!(" ({t:?})"));
+                    }
                     if let (Some(f), true) = (folder, known) {
                         save(
                             f,

@@ -22,7 +22,14 @@
 //! seen twice, half of him each time ([`one_of`]). So nothing is torn apart by a wrong movement, and
 //! at both ends the title's own picture stands. Beyond the newest picture nothing can be compared:
 //! there only movements beyond doubt are carried on, and the rest stays as it is.
+//!
+//! What does not move by itself, and is the surface the picture before shows where the camera leaves
+//! it, has only changed its look (water, leaves, light): there is no movement to doubt, and the
+//! camera carries it ([`Field::looks`]). And two pictures too unlike for their movements, but not
+//! unlike enough for two shots ([`Shots`]), are carried by the camera alone ([`Flow::by_camera`]):
+//! the view turns on, and what moved in it by itself is shown as one of the two pictures has it.
 
+use super::rules::Rules;
 use super::view::{Rows, View, add_scaled, carry, sub};
 
 /// The title clears its motion vectors to -10000 where nothing writes them (the sky).
@@ -51,6 +58,10 @@ const UNSEEN: f32 = 0.27;
 /// So much less unlike must a texel be if it stands on the screen, to take that for the title's
 /// movement.
 const BETTER: f32 = 0.03;
+/// So many steps are taken towards the point of the title's picture that lands on a cell nothing
+/// landed on, from the cell itself ([`back`]): in a fast turn the point is far away, and one step
+/// falls short by a third of the way at the picture's edge.
+const STEPS: usize = 4;
 /// A film's black bars move with nothing, though the planes tell of the things behind them. No part
 /// of them is brighter than `BLACK` in either picture, they lie within `BAR` of the picture from two
 /// opposite edges, and they reach from one side to the other: that is asked at `ACROSS` points. A
@@ -68,10 +79,22 @@ const DIFFER: [f32; 2] = [0.05, 0.1];
 /// picture before shows them, and their doubt is `EXPLAINED` or less), or if fewer than `INSIDE` of
 /// all were not outside. Of 212 pictures the 10 between two shots had 0.15 and less, films so fast
 /// that people came out double or in pieces 0.42 to 0.80, the others 0.84 and more.
-const ASKED: i32 = 16;
+pub const ASKED: i32 = 16;
 const EXPLAINED: f32 = 0.34;
 pub const ONE_SHOT: f32 = 0.82;
 const INSIDE: f32 = 0.4;
+/// With fewer explained than this, of those that were not outside before, the two pictures are two
+/// shots whatever the cameras say: of the recorded pictures the 11 between two shots had 0.31 and
+/// less, and no other less than 0.36. From here to `ONE_SHOT` they are of one shot but unlike
+/// ([`Shots`]).
+pub const TWO_SHOTS: f32 = 0.35;
+/// A movement of its own of less than the first, in 640ths of the picture's width a frame, is none,
+/// and from the second on it is one ([`Flow::moves`]): the title's vectors and its camera agree to
+/// about half of the first.
+const OWN: [f32; 2] = [1.0, 3.0];
+/// Where the picture before shows another thing than the title's, the camera leaves that thing here
+/// if it lands within so many cells: then the two pictures tell differently of this very place.
+const HERE: f32 = 1.5;
 /// What only the picture before shows is taken from there if its own movement leads here too: by
 /// more than this many texels beside, it is trusted less, by twice as many not at all.
 const STRAY: f32 = 4.0;
@@ -137,6 +160,27 @@ impl Flow {
     fn trust(&self, ahead: f32) -> f32 {
         let [from, to] = if ahead > 0.0 { BEYOND } else { BETWEEN };
         1.0 - ((self.doubt - from) / (to - from)).clamp(0.0, 1.0)
+    }
+
+    /// How much of a movement of its own it has, 0 to 1, in planes of `size` ([`OWN`]).
+    pub fn moves(&self, size: [i32; 2]) -> f32 {
+        let high = size[1] as f32 / size[0] as f32;
+        let (x, y) = (self.own[0], self.own[1] * high);
+        let far = (x * x + y * y).sqrt() * 640.0;
+        ((far - OWN[0]) / (OWN[1] - OWN[0])).clamp(0.0, 1.0)
+    }
+
+    /// As it is taken while the title's two pictures are unlike ([`Shots::Unlike`]): it stands in the
+    /// world or goes along with the camera, whatever the title says of it, and that is not doubted.
+    /// Only what stands on the screen stays there. Whether the picture before shows it is asked of
+    /// that picture ([`Field::settle`]).
+    pub fn by_camera(self) -> Flow {
+        Flow {
+            own: if self.stands { self.own } else { [0.0; 2] },
+            doubt: 0.0,
+            hidden: false,
+            ..self
+        }
     }
 }
 
@@ -328,6 +372,7 @@ impl Pair<'_> {
 pub struct Planes<'a> {
     pub size: [i32; 2],
     pub texels: &'a [(f32, Option<[f32; 2]>)],
+    pub rules: Rules,
 }
 
 impl Planes<'_> {
@@ -370,15 +415,24 @@ impl Planes<'_> {
         let Some(pair) = pair else {
             return Flow { doubt: 1.0, ..told };
         };
-        let (was, _) = before.lands(p, told);
+        let (was, grown) = before.lands(p, told);
         let moves = [was[0] - p[0], was[1] - p[1]];
+        // How near it was there: distance is measured along the view, so a turn alone changes it,
+        // and what came from near the picture's edge is farther now. Behind that camera it was
+        // not in the picture.
+        let behind = self.rules.there && !(grown > 0.0);
+        let there = if self.rules.there && !behind {
+            rank(near / grown)
+        } else {
+            rank(near)
+        };
         // Whether the picture before has something nearer there, or ends.
         let covered = |p: [f32; 2]| {
             let cell: [i32; 2] =
                 std::array::from_fn(|i| (p[i] * self.size[i] as f32).floor() as i32);
             let holds = (0..2).all(|i| (0..self.size[i]).contains(&cell[i]));
-            let nearer = |f: &Flow| rank(f.near) > rank(near) + SAME;
-            !holds || nearer(&pair.flows[(cell[1] * self.size[0] + cell[0]) as usize])
+            let nearer = |f: &Flow| rank(f.near) > there + SAME;
+            behind || !holds || nearer(&pair.flows[(cell[1] * self.size[0] + cell[0]) as usize])
         };
         // How unlike the pictures are if it moves as the title says, and if it stands on the
         // screen; how many texels say so.
@@ -408,7 +462,11 @@ impl Planes<'_> {
         } else {
             UNSEEN * UNLIKE
         };
-        if black || stands + BETTER < goes {
+        // Of water that looks different in every picture one way is as unlike as the other, and
+        // which is less so is chance: in a turn every such texel that stood on the screen was a
+        // piece of the picture left behind. It stands if that explains the pictures.
+        let explains = !self.rules.camera || doubt(stands) <= EXPLAINED;
+        if black || (stands + BETTER < goes && explains) {
             return Flow {
                 doubt: doubt(stands),
                 stands: true,
@@ -468,10 +526,23 @@ pub struct Older<'a> {
     pub flows: &'a [Flow],
 }
 
+/// What the title's two pictures are to each other, by how much of what was not outside before the
+/// movements explain ([`Field::shots`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shots {
+    /// One shot: each thing is carried by its own movement.
+    One,
+    /// One shot, but too unlike for that: all is carried by the camera alone ([`Flow::by_camera`]).
+    Unlike,
+    /// Two shots, or as good as that: each picture is shown as it is for its half of the time.
+    Two,
+}
+
 /// The flow texture and the landing grid, both `size` texels.
 pub struct Field<'a> {
     pub size: [i32; 2],
     pub flows: &'a [Flow],
+    pub rules: Rules,
 }
 
 impl Field<'_> {
@@ -488,13 +559,47 @@ impl Field<'_> {
         std::array::from_fn(|i| (p[i] * self.size[i] as f32).floor() as i32)
     }
 
-    fn flow_at(&self, at: [i32; 2]) -> Flow {
-        self.flows[self.index(at)]
+    /// The flow of the texel `at` as it is taken for pictures that are `shots` to each other.
+    fn flow_at(&self, at: [i32; 2], shots: Shots) -> Flow {
+        taken(self.flows[self.index(at)], shots)
+    }
+
+    /// How much of a movement of its own what is at `p`, of `flow`, has that could be wrong, 0 to
+    /// 1. None if it does not move by itself and the picture before shows the same surface where the
+    /// camera leaves it: then it has only changed its look. Another thing there is somebody the
+    /// title tells no movement of.
+    fn looks(&self, older: &Older, p: [f32; 2], flow: &Flow) -> f32 {
+        let moves = flow.moves(self.size);
+        if !self.rules.camera || moves >= 1.0 {
+            return 1.0;
+        }
+        let (was, grown) = older.before.lands(p, *flow);
+        let there = self.cell(was);
+        let same = grown > 0.0
+            && self.holds(there)
+            && rank(older.flows[self.index(there)].near).abs_diff(rank(flow.near / grown)) <= SAME;
+        if same { moves } else { 1.0 }
+    }
+
+    /// How far the movement of what is at `p`, of `flow`, is to be trusted `ahead` of the picture, 0
+    /// to 1: by its doubt, as far as it has a movement that could be wrong.
+    fn trust(&self, older: &Older, p: [f32; 2], flow: &Flow, ahead: f32) -> f32 {
+        let trust = flow.trust(ahead);
+        let moves = if trust < 1.0 {
+            self.looks(older, p, flow)
+        } else {
+            1.0
+        };
+        if moves < 1.0 {
+            1.0 - (1.0 - trust) * moves
+        } else {
+            trust
+        }
     }
 
     /// Sends the texel `from` to the cell it lands on: which one, and what it writes there.
-    pub fn land(&self, warp: &Warp, from: [i32; 2]) -> Option<(usize, u32)> {
-        let flow = self.flow_at(from);
+    pub fn land(&self, warp: &Warp, from: [i32; 2], shots: Shots) -> Option<(usize, u32)> {
+        let flow = self.flow_at(from, shots);
         let (at, grown) = warp.lands(centre(self.size, from), flow);
         let to = self.cell(at);
         let seen = grown > 0.0 && self.holds(to);
@@ -502,11 +607,11 @@ impl Field<'_> {
     }
 
     /// The grid of all texels sent.
-    pub fn land_all(&self, warp: &Warp) -> Vec<u32> {
+    pub fn land_all(&self, warp: &Warp, shots: Shots) -> Vec<u32> {
         let mut marks = vec![EMPTY; self.flows.len()];
         for y in 0..self.size[1] {
             for x in 0..self.size[0] {
-                if let Some((at, mark)) = self.land(warp, [x, y]) {
+                if let Some((at, mark)) = self.land(warp, [x, y], shots) {
                     marks[at] = marks[at].max(mark);
                 }
             }
@@ -520,17 +625,23 @@ impl Field<'_> {
     }
 
     /// How many texels whose movement does not explain the title's pictures each tile has to do
-    /// with: they are there, or land there, or were there before.
-    pub fn loose(&self, warp: &Warp, before: &Warp) -> Vec<u32> {
+    /// with: they are there, or land there, or were there before. What has only changed its look
+    /// has no movement that could be wrong ([`Field::looks`]). `older`: the picture before, as for
+    /// [`Field::settle`].
+    pub fn loose(&self, warp: &Warp, older: &Older, shots: Shots) -> Vec<u32> {
         let tiles = self.tiles();
+        let before = older.before;
         let mut loose = vec![0; (tiles[0] * tiles[1]) as usize];
         for y in 0..self.size[1] {
             for x in 0..self.size[0] {
-                let flow = self.flow_at([x, y]);
+                let flow = self.flow_at([x, y], shots);
                 if flow.hidden || flow.doubt <= EXPLAINED {
                     continue;
                 }
                 let p = centre(self.size, [x, y]);
+                if self.looks(older, p, &flow) <= 0.0 {
+                    continue;
+                }
                 let mut last = None;
                 for (at, grown) in [(p, 1.0), warp.lands(p, flow), before.lands(p, flow)] {
                     let cell = self.cell(at);
@@ -578,14 +689,14 @@ impl Field<'_> {
     /// The point of the title's picture that lands on `q`, following the texel `from` that landed
     /// near it: from where that texel is, and once more from the place this gives, if the picture
     /// shows the same thing there. And the flow of what is there.
-    fn follow(&self, warp: &Warp, from: [i32; 2], q: [f32; 2]) -> ([f32; 2], Flow) {
-        let flow = self.flow_at(from);
+    fn follow(&self, warp: &Warp, from: [i32; 2], q: [f32; 2], shots: Shots) -> ([f32; 2], Flow) {
+        let flow = self.flow_at(from, shots);
         let p = back(warp, centre(self.size, from), flow, q);
         let cell = self.cell(p);
         if !self.holds(cell) {
             return (p, flow);
         }
-        let there = self.flow_at(cell);
+        let there = self.flow_at(cell, shots);
         let same = rank(there.near).abs_diff(rank(flow.near)) <= SAME;
         if same {
             (back(warp, p, there, q), there)
@@ -630,21 +741,23 @@ impl Field<'_> {
     }
 
     /// The ways from the middle of `cell` to what is shown there. `marks`: the grid, its cracks
-    /// closed. `loose`: the counts of its tiles.
+    /// closed. `loose`: the counts of its tiles. `shots`: what the two pictures are to each other,
+    /// as for the grid and the tiles.
     pub fn settle(
         &self,
         warp: &Warp,
         older: &Older,
         [marks, loose]: [&[u32]; 2],
         cell: [i32; 2],
+        shots: Shots,
     ) -> Way {
-        let mut way = self.leads(warp, older, marks, cell);
+        let mut way = self.leads(warp, older, marks, cell, shots);
         let mut steady = self.steady(loose, cell);
         if steady < 1.0 && 1.0 + warp.ahead >= 0.5 {
             // The title's picture as it is would show what is here in it, which may be shown where it
             // is at this moment too, beside what is not explained: a lamp post stood there twice.
             // Of the picture before nobody knows so well where its things went.
-            let thing = self.flow_at(cell);
+            let thing = self.flow_at(cell, shots);
             let (at, grown) = warp.lands(centre(self.size, cell), thing);
             let at = self.cell(at);
             if thing.explained() && grown > 0.0 && self.holds(at) {
@@ -655,28 +768,67 @@ impl Field<'_> {
         way
     }
 
+    /// Whether the picture before shows what the camera alone carries from `p` in the title's
+    /// picture, of `flow`, to `q` ([`Shots::Unlike`]): it has the same surface where that came from.
+    /// If it has another thing there, nearer or farther, and the camera leaves that thing here as
+    /// well, the two pictures tell differently of this very place, and each is shown for its half
+    /// of the time: what moved by itself stays whole. If the camera takes it elsewhere, it uncovered
+    /// what is here, and only the title's picture has that.
+    fn carried_from(&self, older: &Older, p: [f32; 2], flow: Flow, q: [f32; 2]) -> bool {
+        if flow.stands {
+            return true;
+        }
+        let (was, grown) = older.before.lands(p, flow);
+        let there = self.cell(was);
+        if !(grown > 0.0) || !self.holds(there) {
+            return false;
+        }
+        let it = older.flows[self.index(there)].by_camera();
+        if rank(it.near).abs_diff(rank(flow.near / grown)) <= SAME {
+            return true;
+        }
+        let (at, grown) = older.warp.lands(was, it);
+        let off = |i: usize| ((at[i] - q[i]) * self.size[i] as f32).abs();
+        grown > 0.0 && off(0).max(off(1)) <= HERE
+    }
+
     /// [`Field::settle`], but for what is around the cell.
-    fn leads(&self, warp: &Warp, older: &Older, marks: &[u32], cell: [i32; 2]) -> Way {
+    fn leads(
+        &self,
+        warp: &Warp,
+        older: &Older,
+        marks: &[u32],
+        cell: [i32; 2],
+        shots: Shots,
+    ) -> Way {
         let q = centre(self.size, cell);
-        let bar = self.flow_at(cell).bar;
+        let bar = self.flow_at(cell, shots).bar;
         // A thing at `p` in the title's picture, and where the one before had it.
-        let way = |p: [f32; 2], flow: Flow, seen: [bool; 2]| {
+        let way = |p: [f32; 2], flow: Flow, seen: [bool; 2], trust: f32| {
             let (was, _) = older.before.lands(p, flow);
             Way {
                 to: [p, was].map(|p| [p[0] - q[0], p[1] - q[1]]),
                 seen,
-                trust: flow.trust(warp.ahead),
+                trust,
                 bar,
             }
         };
         let mark = self.mark_at(marks, cell);
         if mark != EMPTY {
-            let (p, flow) = self.follow(warp, source(mark, cell), q);
-            return way(p, flow, [true, !flow.hidden]);
+            let (p, flow) = self.follow(warp, source(mark, cell), q, shots);
+            let before = match shots {
+                Shots::Unlike => self.carried_from(older, p, flow, q),
+                _ => !flow.hidden,
+            };
+            let trust = self.trust(older, p, &flow, warp.ahead);
+            return way(p, flow, [true, before], trust);
         }
         // Not in the title's picture: a thing there hides it. What landed nearest to it on each of
         // the four sides, by its distance: the nearest of those things moved on from here, and what
-        // lies behind it is the closest of the others.
+        // lies behind it is the closest of the others. What stands on the screen (a film's bar) does
+        // not go on into a place where the title's picture has nothing that stands: a turn took
+        // the picture between the bars away from there, and the bars stayed.
+        let stands = self.flow_at(cell, shots).stands;
         let mut beside = [(0, cell, 0); 4];
         for (side, step) in beside.iter_mut().zip([[1, 0], [-1, 0], [0, 1], [0, -1]]) {
             for k in 1..=SEARCH {
@@ -684,7 +836,10 @@ impl Field<'_> {
                 let m = self.mark_at(marks, c);
                 if m != EMPTY {
                     let from = source(m, c);
-                    *side = (rank(self.flow_at(from).near), from, k);
+                    let there = self.flow_at(from, shots);
+                    if !self.rules.camera || there.stands == stands {
+                        *side = (rank(there.near), from, k);
+                    }
                     break;
                 }
             }
@@ -712,21 +867,34 @@ impl Field<'_> {
         // something nearer is there, or something that stands while this moves (a film's bars).
         // The doubt about one side is about all that are as far off: the next cell may take another
         // side, and lines would be drawn between them.
-        let mut flow = self.flow_at(from);
+        let flow = self.flow_at(from, shots);
         let as_far = rank(flow.near) + SAME;
+        let trust_of = |from: [i32; 2]| {
+            let flow = self.flow_at(from, shots);
+            self.trust(older, centre(self.size, from), &flow, warp.ahead)
+        };
+        let mut trust = trust_of(from);
         for &(rank, source, k) in &beside {
             if k > 0 && rank <= as_far {
-                flow.doubt = flow.doubt.max(self.flow_at(source).doubt);
+                trust = trust.min(trust_of(source));
             }
         }
-        let p = back(warp, q, flow, q);
+        let mut p = back(warp, q, flow, q);
+        if self.rules.camera {
+            for _ in 1..STEPS {
+                p = back(warp, p, flow, q);
+            }
+        }
         let (was, grown) = older.before.lands(p, flow);
-        let mut way = way(p, flow, [false, false]);
+        let mut way = way(p, flow, [false, false], trust);
         let there = self.cell(was);
         if grown > 0.0 && self.holds(there) {
-            let there = older.flows[self.index(there)];
-            way.seen[1] =
-                rank(there.near) <= rank(flow.near / grown) + SAME && there.stands == flow.stands;
+            let there = taken(older.flows[self.index(there)], shots);
+            // Beyond the edge of the title's picture nothing of it covers what was there: a turn
+            // took it out of the picture, whatever is nearer than what is beside it.
+            let beyond = self.rules.camera && p.iter().any(|v| !(0.0..=1.0).contains(v));
+            let nearer = rank(there.near) > rank(flow.near / grown) + SAME;
+            way.seen[1] = (beyond || !nearer) && there.stands == flow.stands;
             // Leaves beside here that move each in its way would tear what is there into stripes.
             let (at, _) = older.warp.lands(was, there);
             let off = |i: usize| ((at[i] - q[i]) * self.size[i] as f32).abs();
@@ -735,24 +903,58 @@ impl Field<'_> {
         way
     }
 
-    /// Whether the title's two pictures are of two shots, whatever the camera says, or as good as
-    /// that: too much of what was not outside before is explained by no movement. What a turn
-    /// brings in says nothing. `before`: as for [`flow`].
-    pub fn another_shot(&self, before: &Warp) -> bool {
+    /// Of the texels asked: how many there are, how many of them were not outside before, and how
+    /// many of those a movement explains. `before`: as for [`flow`]. A texel that was in the
+    /// outermost cells before may have the flow of the one beside it ([`Planes::tested`]), which was
+    /// outside: it says as little.
+    pub fn asked(&self, before: &Warp) -> [u32; 3] {
         let (mut asked, mut inside, mut explained) = (0, 0, 0);
+        let edge = i32::from(self.rules.there);
         for y in (ASKED / 2..self.size[1]).step_by(ASKED as usize) {
             for x in (ASKED / 2..self.size[0]).step_by(ASKED as usize) {
-                let flow = self.flow_at([x, y]);
+                let flow = self.flows[self.index([x, y])];
                 let (was, grown) = before.lands(centre(self.size, [x, y]), flow);
+                let was = self.cell(was);
                 asked += 1;
-                if grown > 0.0 && self.holds(self.cell(was)) {
+                if grown > 0.0 && (0..2).all(|i| (edge..self.size[i] - edge).contains(&was[i])) {
                     inside += 1;
-                    explained += i32::from(flow.explained());
+                    explained += u32::from(flow.explained());
                 }
             }
         }
-        let [asked, inside, explained] = [asked, inside, explained].map(|n| n as f32);
-        explained < ONE_SHOT * inside || inside < INSIDE * asked
+        [asked, inside, explained]
+    }
+
+    /// What the title's two pictures are to each other, whatever the camera says: two shots, or as
+    /// good as that, if too much of what was not outside before is explained by no movement. What a
+    /// turn brings in says nothing. `before`: as for [`flow`].
+    pub fn shots(&self, before: &Warp) -> Shots {
+        let [asked, inside, explained] = self.asked(before).map(|n| n as f32);
+        let unlike = explained < ONE_SHOT * inside;
+        let few = inside < INSIDE * asked;
+        if !self.rules.camera {
+            return if unlike || few {
+                Shots::Two
+            } else {
+                Shots::One
+            };
+        }
+        if few || explained < TWO_SHOTS * inside {
+            Shots::Two
+        } else if unlike {
+            Shots::Unlike
+        } else {
+            Shots::One
+        }
+    }
+}
+
+/// `flow` as it is taken for pictures that are `shots` to each other.
+fn taken(flow: Flow, shots: Shots) -> Flow {
+    if shots == Shots::Unlike {
+        flow.by_camera()
+    } else {
+        flow
     }
 }
 
@@ -883,6 +1085,9 @@ pub fn shown(
 }
 
 #[cfg(test)]
+mod turned;
+
+#[cfg(test)]
 mod tests {
     use super::super::view::tests::camera;
     use super::*;
@@ -896,19 +1101,29 @@ mod tests {
             .collect()
     }
 
-    /// The ways by the flows of the picture before and of this one.
-    fn settled([older, flows]: [&[Flow]; 2], warp: &Warp) -> Ways {
-        let field = Field { size: SIZE, flows };
-        let marks = field.close_all(&field.land_all(warp));
+    /// The ways by the flows of the picture before and of this one, taken for one shot.
+    fn settled(flows: [&[Flow]; 2], warp: &Warp) -> Ways {
+        settled_as(flows, warp, Shots::One)
+    }
+
+    /// The same for two pictures that are `shots` to each other.
+    fn settled_as([older, flows]: [&[Flow]; 2], warp: &Warp, shots: Shots) -> Ways {
+        let field = Field {
+            size: SIZE,
+            flows,
+            rules: Rules::ALL,
+        };
+        let marks = field.close_all(&field.land_all(warp, shots));
         let cells = 0..SIZE[0] * SIZE[1];
         let older = Older {
             before: &Warp::straight(-1.0),
             warp: &Warp::straight(1.0 + warp.ahead),
             flows: older,
         };
-        let loose = field.loose(warp, older.before);
+        let loose = field.loose(warp, &older, shots);
+        let cell = |i: i32| [i % SIZE[0], i / SIZE[0]];
         let ways = cells
-            .map(|i| field.settle(warp, &older, [&marks, &loose], [i % SIZE[0], i / SIZE[0]]))
+            .map(|i| field.settle(warp, &older, [&marks, &loose], cell(i), shots))
             .collect();
         Ways { size: SIZE, ways }
     }
@@ -990,6 +1205,7 @@ mod tests {
         let planes = Planes {
             size: [5, 5],
             texels: &texels,
+            rules: Rules::ALL,
         };
         let near = |x, y| planes.flow(&Warp::straight(-1.0), [x, y]).near;
         assert_eq!(
@@ -1098,8 +1314,9 @@ mod tests {
         let field = Field {
             size: SIZE,
             flows: &flows,
+            rules: Rules::ALL,
         };
-        let open = field.land_all(&warp);
+        let open = field.land_all(&warp, Shots::One);
         assert!(
             open.iter().filter(|m| **m == EMPTY).count() > 500,
             "it grows by two thirds"
@@ -1215,7 +1432,11 @@ mod tests {
             let [was, now] = self.images();
             let cells = |i: i32| [i % SIZE[0], i / SIZE[0]];
             let all = |texels, pair: Option<&Pair>| -> Vec<Flow> {
-                let planes = Planes { size: SIZE, texels };
+                let planes = Planes {
+                    size: SIZE,
+                    texels,
+                    rules: Rules::ALL,
+                };
                 let flow = |i| planes.tested(&before, cells(i), pair);
                 (0..SIZE[0] * SIZE[1]).map(flow).collect()
             };
@@ -1230,23 +1451,25 @@ mod tests {
             [flows, held]
         }
 
-        /// Whether they are taken for two shots.
-        fn cut(&self) -> bool {
+        /// What they are taken for.
+        fn shots(&self) -> Shots {
             let [_, flows] = self.flows();
             let field = Field {
                 size: SIZE,
                 flows: &flows,
+                rules: Rules::ALL,
             };
-            field.another_shot(&Warp::straight(-1.0))
+            field.shots(&Warp::straight(-1.0))
         }
 
-        /// The picture `ahead` of the second, as of two shots if `cut`: each of its points and its
+        /// The picture `ahead` of the second, the two taken for `shots`: each of its points and its
         /// colour there.
-        fn shown(&self, ahead: f32, cut: bool) -> Vec<([f32; 2], [f32; 3])> {
+        fn shown(&self, ahead: f32, shots: Shots) -> Vec<([f32; 2], [f32; 3])> {
             let [older, flows] = self.flows();
-            let ways = settled([&older, &flows], &Warp::straight(ahead));
+            let ways = settled_as([&older, &flows], &Warp::straight(ahead), shots);
             let [was, now] = self.images();
             let was = (ahead < 0.0).then_some(&was);
+            let cut = shots == Shots::Two;
             (0..FINE[0] * FINE[1])
                 .map(|i| centre(FINE, [i % FINE[0], i / FINE[0]]))
                 .map(|q| (q, shown(&now, was, &ways, cut, ahead, q)))
@@ -1289,7 +1512,7 @@ mod tests {
         // around the edge, and the side where new things come in, may stay the title's own picture.
         let tile = TILE as f32 / SIZE[0] as f32;
         for ahead in [-0.5, 0.5] {
-            for (q, got) in two.shown(ahead, false) {
+            for (q, got) in two.shown(ahead, Shots::One) {
                 let away = (q[0] - 0.5).abs() < 0.12 || q[0] > 0.85;
                 let near = (q[0] - 0.5).abs() < tile || q[0] > 0.85 - tile;
                 let want = paint(q, 1.0 + ahead);
@@ -1316,11 +1539,15 @@ mod tests {
             "{doubted} of {}",
             flows.len()
         );
-        assert!(two.cut());
+        assert_eq!(two.shots(), Shots::Two);
         let [was, now] = two.images();
         // As two shots: each picture for its half of the time.
         for (ahead, of) in [(-0.8, was), (-0.3, now), (0.4, now)] {
-            assert!(two.shown(ahead, true).iter().all(|&(q, c)| c == of.at(q)));
+            assert!(
+                two.shown(ahead, Shots::Two)
+                    .iter()
+                    .all(|&(q, c)| c == of.at(q))
+            );
         }
         // Taken for one shot all the same: the nearer, but for the few that agree by chance.
         let ways = settled([&older, &flows], &Warp::straight(-0.25));
@@ -1348,7 +1575,7 @@ mod tests {
             let paint = |p: [f32; 2], t: f32| paint(p, t * way);
             let two = Two::new(paint, |_, _| (0.05, Some([0.0, by * way])));
             for ahead in [-0.75, -0.5, -0.25] {
-                for (q, c) in two.shown(ahead, false) {
+                for (q, c) in two.shown(ahead, Shots::One) {
                     // But for the pixels the edge is in.
                     if [0.125, 0.875].iter().all(|e| (q[1] - e).abs() > 0.02) {
                         let bright = c[0].max(c[1]).max(c[2]);
@@ -1368,9 +1595,9 @@ mod tests {
         let [_, flows] = two.flows();
         let hidden = flows.iter().filter(|f| f.hidden).count();
         assert!(hidden * 20 > flows.len() * 9, "{hidden} of {}", flows.len());
-        assert!(!two.cut());
+        assert_eq!(two.shots(), Shots::One);
         // Where both show it, it is where it is.
-        let half = two.shown(-0.5, false);
+        let half = two.shown(-0.5, Shots::One);
         let off = (half.iter())
             .filter(|(q, _)| q[0] > 0.3 && q[0] < 0.7)
             .map(|&(q, c)| apart(c, paint(q, 0.5)))
@@ -1400,7 +1627,7 @@ mod tests {
         // From the middle on, while it goes, a band not explained shows the newer picture.
         for (ahead, walls) in [(-0.75, 432), (-0.55, 432), (-0.5, 100), (-0.25, 0)] {
             let (mut wall, mut all) = (0, 0);
-            for (q, [_, green, _]) in two.shown(ahead, false) {
+            for (q, [_, green, _]) in two.shown(ahead, Shots::One) {
                 if (0.015..0.06).contains(&q[0]) {
                     assert!(!(0.21..0.59).contains(&green), "both at {q:?}: {green}");
                     wall += i32::from(green < 0.21);
@@ -1435,7 +1662,7 @@ mod tests {
         };
         let two = Two::new(paint, says);
         for ahead in [-0.4, -0.25] {
-            let shown = two.shown(ahead, false);
+            let shown = two.shown(ahead, Shots::One);
             let red = |(_, c): &&([f32; 2], [f32; 3])| c[0] > 0.6;
             let is = shown.iter().filter(red).count();
             let is_there = shown.iter().filter(red);
@@ -1469,7 +1696,7 @@ mod tests {
         let two = Two::new(paint, says);
         let ghosts = |ahead: f32| {
             let through = |c: &[f32; 3]| c[0] > 0.2 && c[0] < 0.8;
-            let shown = two.shown(ahead, false);
+            let shown = two.shown(ahead, Shots::One);
             shown.iter().filter(|(_, c)| through(c)).count() * 1000 / shown.len()
         };
         let most = [-0.8, -0.6, -0.5, -0.4, -0.2].map(ghosts);
@@ -1485,6 +1712,44 @@ mod tests {
             for told in [true, false] {
                 let ghosts = twice(turn, 0.2, told);
                 assert!(ghosts <= 5, "turn {turn}, told {told}: {ghosts} of 1000");
+            }
+        }
+    }
+
+    /// A film the title's camera says nothing of: somebody walks fast before a wall that changes its
+    /// look a little everywhere, and the title's vectors know of him or do not. The pictures are too
+    /// unlike for their movements and not unlike enough for two shots: every pixel shows one of the
+    /// two as it stands, the nearer in time where they differ, as when they were taken for two shots.
+    /// Nobody is carried anywhere, so nobody is seen twice or in pieces.
+    #[test]
+    fn a_film_without_a_camera_is_held_when_its_pictures_are_unlike() {
+        const RED: [f32; 3] = [0.9, 0.1, 0.1];
+        for told in [true, false] {
+            let him = |p: [f32; 2], t: f32| {
+                (p[0] - 0.3 - 0.25 * t).abs() < 0.08 && (0.2..0.9).contains(&p[1])
+            };
+            let paint = |p: [f32; 2], t: f32| match him(p, t) {
+                true => RED,
+                false if p[1] > 0.75 => {
+                    cloth([p[0] * (1.0 + 0.3 * t), p[1]]).map(|c| 0.3 + 0.4 * c)
+                }
+                false => [0.1, 0.5 + 0.1 * (p[0] * 40.0).sin(), 0.7],
+            };
+            let says = |p: [f32; 2], t: f32| match him(p, t) {
+                true => (0.5, Some([if told { -0.25 } else { 0.0 }, 0.0])),
+                false => (0.1, Some([0.0; 2])),
+            };
+            let two = Two::new(paint, says);
+            assert_eq!(two.shots(), Shots::Unlike, "told {told}");
+            let [was, now] = two.images();
+            for ahead in [-0.8f32, -0.55, -0.45, -0.2] {
+                for (q, got) in two.shown(ahead, Shots::Unlike) {
+                    let held = one_of(was.at(q), now.at(q), 1.0 + ahead);
+                    assert!(
+                        apart(got, held) < 1.0e-3,
+                        "told {told}, {ahead}, {q:?}: {got:?}"
+                    );
+                }
             }
         }
     }
@@ -1514,12 +1779,15 @@ mod tests {
     }
 
     /// Each cell of what the title's picture hides takes the nearest side for what goes on there:
-    /// a doubt about one side is about the whole gap, unless a nearer thing is there.
+    /// a doubt about one side is about the whole gap, unless a nearer thing is there. What only
+    /// changed its look is no doubt about a movement.
     #[test]
     fn a_gap_is_trusted_as_a_whole() {
         let (before, warp) = (Warp::straight(-1.0), Warp::straight(-0.5));
-        for (near, trust) in [(0.1, 0.0), (0.5, 1.0)] {
-            // All stands, and from the middle on nothing is sure.
+        let moves = 4.0 / SIZE[0] as f32;
+        for (near, own, trust) in [(0.1, moves, 0.0), (0.5, moves, 1.0), (0.1, 0.0, 1.0)] {
+            // The left half stands, and of the right half nothing is sure: it moves by itself, or
+            // it stands as well and looks different.
             let says = |i: i32| {
                 let p = centre(SIZE, [i % SIZE[0], i / SIZE[0]]);
                 let sure = flow(&before, p, Some([0.0; 2]), 0.1);
@@ -1528,6 +1796,7 @@ mod tests {
                     false => Flow {
                         doubt: 1.0,
                         near,
+                        own: [own, 0.0],
                         ..sure
                     },
                 }
@@ -1536,8 +1805,9 @@ mod tests {
             let field = Field {
                 size: SIZE,
                 flows: &flows,
+                rules: Rules::ALL,
             };
-            let mut marks = field.land_all(&warp);
+            let mut marks = field.land_all(&warp, Shots::One);
             for (i, m) in marks.iter_mut().enumerate() {
                 if (30..34).contains(&(i as i32 % SIZE[0])) {
                     *m = EMPTY;
@@ -1549,8 +1819,8 @@ mod tests {
                 flows: &flows,
             };
             for x in 30..34 {
-                let way = field.leads(&warp, &older, &marks, [x, 18]);
-                assert_eq!(way.trust, trust, "{near} {x}");
+                let way = field.leads(&warp, &older, &marks, [x, 18], Shots::One);
+                assert_eq!(way.trust, trust, "{near} {own} {x}");
             }
         }
     }
@@ -1591,13 +1861,13 @@ mod tests {
                     edges[0] || edges[1] || [0.25, 0.8].iter().any(|e| (q[1] - e).abs() < 0.05);
                 !edges && apart(got, paint(q, t)) > 0.12
             };
-            let all = two.shown(ahead, false);
+            let all = two.shown(ahead, Shots::One);
             let wrong = all.iter().filter(wrong).count();
             assert!(wrong * 200 < all.len(), "{ahead}: {wrong} of {}", all.len());
         }
         let [was, now] = two.images();
         for (ahead, of) in [(-1.0, was), (-1.0e-6, now)] {
-            for (q, got) in two.shown(ahead, false) {
+            for (q, got) in two.shown(ahead, Shots::One) {
                 assert!(apart(got, of.at(q)) < 0.03, "{ahead} {q:?}");
             }
         }
@@ -1631,6 +1901,7 @@ mod tests {
             let planes = Planes {
                 size,
                 texels: &texels[i],
+                rules: Rules::ALL,
             };
             (0..n)
                 .map(|i| planes.tested(&before, cell(i), pair))
@@ -1646,16 +1917,18 @@ mod tests {
         let field = Field {
             size,
             flows: &flows,
+            rules: Rules::ALL,
         };
         let warp = Warp::straight(ahead);
-        let marks = field.close_all(&field.land_all(&warp));
-        let loose = field.loose(&warp, &before);
+        let marks = field.close_all(&field.land_all(&warp, Shots::One));
         let older = Older {
             before: &before,
             warp: &Warp::straight(1.0 + ahead),
             flows: &first,
         };
-        let ways = (0..n).map(|i| field.settle(&warp, &older, [&marks, &loose], cell(i)));
+        let loose = field.loose(&warp, &older, Shots::One);
+        let ways =
+            (0..n).map(|i| field.settle(&warp, &older, [&marks, &loose], cell(i), Shots::One));
         let ways = Ways {
             size,
             ways: ways.collect(),
@@ -1720,7 +1993,7 @@ mod tests {
             false => (0.05, Some([0.0; 2])),
         };
         let two = Two::new(paint, says);
-        let row: Vec<_> = (two.shown(-0.5, false).into_iter())
+        let row: Vec<_> = (two.shown(-0.5, Shots::One).into_iter())
             .filter(|(q, _)| (q[1] - 0.5).abs() < 0.5 / FINE[1] as f32 + 1e-6)
             .collect();
         let rows = row.len() / FINE[0] as usize;
@@ -1756,7 +2029,7 @@ mod tests {
             true => (0.2, Some([-by, 0.0])),
             false => (0.02, Some([0.0; 2])),
         };
-        let all = Two::new(paint, says).shown(ahead, false);
+        let all = Two::new(paint, says).shown(ahead, Shots::One);
         let t = 1.0 + ahead;
         let edge = 1.5 / SIZE[1] as f32;
         let within = (all.iter()).filter(|(q, _)| holds(*q, t, -0.5 * edge));
@@ -1807,8 +2080,9 @@ mod tests {
         let field = Field {
             size: SIZE,
             flows: &flows,
+            rules: Rules::ALL,
         };
-        let open = field.land_all(&Warp::straight(1.0));
+        let open = field.land_all(&Warp::straight(1.0), Shots::One);
         let holes = |marks: &[u32]| marks.iter().filter(|m| **m == EMPTY).count();
         let shut = field.close_all(&open);
         assert!(holes(&open) > 300, "{}", holes(&open));
