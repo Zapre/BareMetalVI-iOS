@@ -9,7 +9,8 @@
 //! `xaudio2`, `xstore` stubs.
 
 pub mod app_state;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod apu;
 pub mod audio;
 #[cfg(any(all(target_vendor = "apple", target_arch = "aarch64"), test))]
