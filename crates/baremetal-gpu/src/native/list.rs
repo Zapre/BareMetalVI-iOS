@@ -244,6 +244,10 @@ pub enum Records {
 /// under it when written (see [`NativeHeap::title_views`]).
 pub type TitleView = (u64, u64, Option<u64>);
 
+/// Title ranges `(address, length)` of views written into heap entries that showed another range or
+/// none, for `NativeHost::settle_viewed_pages` to take.
+pub type Fresh = std::rc::Rc<std::cell::RefCell<Vec<(u64, u64)>>>;
+
 /// [`NativeHeap::title_views`]: the entries, read as [`Entries`], and an index of them by address,
 /// so `NativeHost::follow_title_pages` finds the views over the ranges the pool table changed
 /// without walking all of them (up to ~800,000 in a world run). The mirror path writes these
@@ -270,6 +274,8 @@ pub struct TitleViews {
     held: usize,
     /// `moved` outgrew the entries (writes without a look): the next look rebuilds the index.
     rebuild: bool,
+    /// Where new ranges are noted (`BAREMETAL_POOL_RUNS_VIEWED`).
+    fresh: Option<Fresh>,
 }
 
 impl TitleViews {
@@ -293,7 +299,14 @@ impl TitleViews {
             large: Vec::new(),
             held: 0,
             rebuild: false,
+            fresh: None,
         }
+    }
+
+    /// Notes each range written over another, or into an empty entry, in `fresh`.
+    pub fn noting(mut self, fresh: Option<Fresh>) -> Self {
+        self.fresh = fresh;
+        self
     }
 
     /// Whether `(addr, len)` is kept in `small`: short, and with a wrap range that cannot overflow.
@@ -310,6 +323,11 @@ impl TitleViews {
 
     pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
         let old = self.entries.insert(index, view);
+        if let Some(fresh) = &self.fresh
+            && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1))
+        {
+            fresh.borrow_mut().push((view.0, view.1));
+        }
         // A look reads the live range even when its end crosses into the next MiB.
         if !self.rebuild && old.is_none_or(|o| {
             // Two large views can belong to different lists even when

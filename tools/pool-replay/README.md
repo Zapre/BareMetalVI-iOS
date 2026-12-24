@@ -22,6 +22,9 @@ A policy is `name:key=value,...`:
 | `longest=<n>[k\|m]` | a cap on run length, under the host's |
 | `gap=<n>[k\|m]` | `BAREMETAL_POOL_PAGES_GAP_KB` |
 | `release=<frames>` | `BAREMETAL_POOL_RELEASE_GONE_RUNS`, modelled as a buffer held that many frames |
+| `same` | `BAREMETAL_POOL_RUNS_IDLE=<frames>,same`, with the mapping changes from the trace's own records |
+| `viewed`, `viewed_stream` | `BAREMETAL_POOL_RUNS_VIEWED=all`, `stream` |
+| `textures` | `BAREMETAL_POOL_TEXTURE_PAGES=0`, for a trace made with 1 |
 
 With no policies given, the usual set is replayed (`pool_replay::usual`). Each policy gets one line:
 - peak runs;

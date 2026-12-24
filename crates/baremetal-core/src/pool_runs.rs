@@ -95,6 +95,42 @@ pub fn asked() -> Result<RunsIdle, &'static str> {
         .map_err(String::as_str)
 }
 
+/// `BAREMETAL_POOL_RUNS_VIEWED`: whose pages under the title's buffer views never go for want of
+/// marks (the GPU side's `view_pages`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunsViewed {
+    /// None: a page no lookup marked goes, and reads zeros at the next until a sweep finds its mark.
+    Off,
+    /// The title's stream pool's (textures and geometry: every such miss in two phone traces).
+    Stream,
+    /// Every pool's.
+    All,
+}
+
+/// `off` or `0`, `all`, anything else [`RunsViewed::Stream`].
+pub fn viewed_of(raw: &str) -> RunsViewed {
+    match raw.trim() {
+        "off" | "0" => RunsViewed::Off,
+        "all" => RunsViewed::All,
+        _ => RunsViewed::Stream,
+    }
+}
+
+/// What the switch asks for. The host reads it as it is made.
+pub fn viewed() -> RunsViewed {
+    viewed_of(&switches::POOL_RUNS_VIEWED.value())
+}
+
+/// `BAREMETAL_POOL_RUNS_LOOK`: the frames between two reads of the shaders' marks; `None`: not a
+/// number.
+pub fn look_frames() -> Option<u64> {
+    look_frames_of(&switches::POOL_RUNS_LOOK.value())
+}
+
+pub fn look_frames_of(raw: &str) -> Option<u64> {
+    raw.trim().parse().ok()
+}
+
 impl RunsIdle {
     /// Whether shaders are to mark the runs they reach (measured or acted on).
     pub fn marks(self) -> bool {

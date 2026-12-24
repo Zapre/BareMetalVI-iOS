@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-/// Frames between two reads of the marks.
+/// Frames between two reads of the marks, unless `BAREMETAL_POOL_RUNS_LOOK` says otherwise ([`look`]).
 pub(crate) const SWEEP_FRAMES: u64 = 8;
 /// Frames between two lines.
 pub(crate) const LINE_FRAMES: u64 = 64;
@@ -23,6 +23,20 @@ pub(crate) const LINE_FRAMES: u64 = 64;
 /// table, so a page asked back is made again while it stands (`runs_idle`); and a line this long.
 pub(crate) const SWEEP_STOOD: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const LINE_STOOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `BAREMETAL_POOL_RUNS_LOOK=<frames>`: the frames between two reads of the marks, and the time while
+/// frames stand. A page a lookup found without its run reads zeros until the read after, so at five
+/// pictures a second eight frames, or the second, were a long black moment. Read once.
+pub(crate) fn look() -> (u64, std::time::Duration) {
+    static LOOK: std::sync::OnceLock<(u64, std::time::Duration)> = std::sync::OnceLock::new();
+    *LOOK.get_or_init(|| look_of(baremetal_core::pool_runs::look_frames()))
+}
+
+/// [`look`] for a number of frames; `None` or more than [`SWEEP_FRAMES`]: as many as those.
+fn look_of(frames: Option<u64>) -> (u64, std::time::Duration) {
+    let every = frames.unwrap_or(SWEEP_FRAMES).clamp(1, SWEEP_FRAMES);
+    (every, SWEEP_STOOD * every as u32 / SWEEP_FRAMES as u32)
+}
 
 /// Whether a sweep (or a line) is due in frame `frame` at `now`, the last one having been in frame
 /// `last` at `at` (`None`: none yet): `every` frames on, or `stood` later where frames stand.
@@ -196,6 +210,20 @@ pub(crate) fn line(w8: &Window, w64: &Window, all: (usize, u64), stream_all: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look every picture: a page asked back in one is there in the next that can know of it; the
+    /// longest is what it was before.
+    #[test]
+    fn a_look_every_picture_is_due_at_the_next() {
+        let t = std::time::Instant::now();
+        let (every, stood) = look();
+        assert!(due(101, 100, every, t, Some(t), stood));
+        assert!(!due(100, 100, every, t, Some(t), stood));
+        assert!(due(100, 100, every, t + std::time::Duration::from_millis(125), Some(t), stood));
+        assert_eq!(look_of(Some(8)), (SWEEP_FRAMES, SWEEP_STOOD));
+        assert_eq!(look_of(None), (SWEEP_FRAMES, SWEEP_STOOD));
+        assert_eq!(look_of(Some(0)).0, 1);
+    }
 
     /// A sweep comes every 8 frames, or a second after the last where frames stand; none by time
     /// before the first.

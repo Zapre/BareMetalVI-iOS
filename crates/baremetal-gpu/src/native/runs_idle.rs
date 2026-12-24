@@ -727,6 +727,40 @@ impl RunsIdle {
         }
     }
 
+    /// The pages over bytes `[at, at + n)` of pool `pool` lie under a buffer view of the title's in
+    /// frame `frame` ([`super::view_pages`]): they count as used. Returns how many the policy had
+    /// let go, or would at its next look.
+    pub fn viewed(&mut self, pool: usize, at: u64, n: u64, frame: u64) -> u64 {
+        if !self.on() {
+            return 0;
+        }
+        let (frames, frame) = (self.frames, self.now(frame));
+        let cut = self.cut_due(frame);
+        let Some(p) = self.pools.get_mut(&pool) else { return 0 };
+        let end = at.saturating_add(n).div_ceil(PAGE).min(p.last.len() as u64);
+        let mut back = 0;
+        for page in at / PAGE..end {
+            back += u64::from(bit(&p.shown, page) && p.idle_cut(page, frame, frames, cut));
+            let last = &mut p.last[page as usize];
+            *last = (*last).max(frame);
+        }
+        back
+    }
+
+    /// The runs are to be followed again before the next page table is given out.
+    pub fn follow_again(&mut self) {
+        self.stamp += 1;
+    }
+
+    /// The frames a page may go unused, and frame `frame` by the clock they are counted in.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn time(&self, frame: u64) -> u64 {
+        self.now(frame)
+    }
+
     /// A sweep in frame `frame` found the page at byte `at` of pool `pool` marked (`held`: a run
     /// holds it). Returns whether it was idle with no run over it: it, and the pages of its MiB
     /// ([`TOGETHER`]), are shown again from now, and the runs are to be followed again

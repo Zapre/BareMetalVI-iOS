@@ -542,6 +542,10 @@ super::switches! {
         "File the pool runs' policy inputs go to, for a replay on a PC; relative: under Documents (logs/pool); ,cap=<MiB>";
     POOL_RUNS_IDLE: String = "off", Gpu, Experimental, Value,
         "POOL_PAIRS=pages: shaders mark runs (measure); <frames> lets runs unmarked that long go; ,wired no grace; ,same remaps";
+    POOL_RUNS_VIEWED: Enum = "stream", Gpu, Experimental, Value,
+        "With POOL_RUNS_IDLE=<frames>: pages under the title's buffer views stay: stream (that pool's), all, or off";
+    POOL_RUNS_LOOK: Int = "1", Gpu, Experimental, Value,
+        "With POOL_RUNS_IDLE: frames between two reads of the shaders' marks, 1 to 8; 8: as before (a page black that long)";
     POOL_WINDOW_MB: Int = "auto", Gpu, Experimental, Value,
         "MiB of a title pool one GPU buffer shows (a power of two), so less is pinned; 0: whole pools; unset: 32 on iOS";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,

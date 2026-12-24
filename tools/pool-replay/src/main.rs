@@ -19,6 +19,8 @@ mod regions;
 mod runs_idle;
 #[path = "../../../crates/baremetal-gpu/src/native/follow.rs"]
 mod follow;
+#[path = "../../../crates/baremetal-gpu/src/native/view_pages.rs"]
+mod view_pages;
 #[path = "../../../crates/baremetal-gpu/src/native/pool_trace.rs"]
 mod pool_trace;
 #[path = "../../../crates/baremetal-gpu/src/native/pool_replay.rs"]
