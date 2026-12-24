@@ -234,6 +234,58 @@ pub(super) fn collector(
     })
 }
 
+/// How a plan finds where a range lies (`BAREMETAL_HAZARD_NEAR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NearMode {
+    Off,
+    On,
+    Verify,
+}
+
+impl NearMode {
+    pub(super) fn of(value: &str) -> Self {
+        match value {
+            "0" | "off" => Self::Off,
+            "verify" => Self::Verify,
+            _ => Self::On,
+        }
+    }
+}
+
+/// [`collector`] from the intervals looked up lately ([`alias_ranges::Pools`]), which outlive a
+/// plan and go when a buffer comes or goes there. `VERIFY`: from the tree, with what the
+/// intervals say beside it.
+pub(super) fn near_collector<const VERIFY: bool>(
+    out: &mut Vec<Access>,
+    pools: &alias_ranges::Pools,
+) -> impl FnMut(u64, u64, bool, bool) {
+    collect_using(out, move |start, end, _| {
+        let near = pools.compared_near(start, end);
+        if VERIFY {
+            return checked(near, alias_ranges::compared(pools.map(), start, end));
+        }
+        near
+    })
+}
+
+/// The tree's answer, said when the interval's was another.
+fn checked(near: (u64, u64), tree: (u64, u64)) -> (u64, u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU64 = AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Relaxed) + 1;
+    if near != tree {
+        let wrong = WRONG.fetch_add(1, Relaxed) + 1;
+        if wrong <= 64 {
+            tracing::warn!(wrong, ?near, ?tree, "hazard intervals: a range lies elsewhere than the tree says");
+        }
+    }
+    if asked.is_power_of_two() && asked >= 1 << 20 {
+        tracing::info!(asked, wrong = WRONG.load(Relaxed), "hazard intervals checked against the tree");
+    }
+    tree
+}
+
 fn collect_using(
     out: &mut Vec<Access>,
     mut compare: impl FnMut(u64, u64, bool) -> (u64, u64),
@@ -550,6 +602,128 @@ mod tests {
                 assert_eq!(actual, expected);
             }
             assert_eq!(cache.resolve(16_384, 8, 10), alias_ranges::compared(&pools, 8, 10));
+        }
+    }
+
+    /// The spans of a plan's dispatches are the same three ways, and stay so when a buffer goes
+    /// between two plans.
+    #[test]
+    fn near_spans_match_the_tree_and_follow_buffers_that_go() {
+        let mut pools = alias_ranges::Pools::default();
+        for i in 0..40u64 {
+            pools.insert(0x10_0000 + i * 0x4000, (0x10_0000 + (i + 1) * 0x4000, 0x7000_0000 + (i % 7) * 0x4000));
+        }
+        let raw: Vec<Access> = (0..400u64)
+            .map(|i| {
+                let start = 0x0f_c000 + (i * 13 % 44) * 0x4000 + i % 3;
+                span(start, start + 0x3ffe, i % 5 == 0, i % 2 == 0)
+            })
+            .collect();
+        for gone in 0..40u64 {
+            let (mut tree, mut near, mut verify) = (vec![], vec![], vec![]);
+            collect::<true>(&mut tree, Some(pools.map()), &raw);
+            for a in &raw {
+                // One range at a time too: a collector keeps no more than the last one.
+                near_collector::<false>(&mut near, &pools)(a.start, a.end, a.writes, a.pool_pairs);
+            }
+            let mut check = near_collector::<true>(&mut verify, &pools);
+            raw.iter().for_each(|a| check(a.start, a.end, a.writes, a.pool_pairs));
+            drop(check);
+            assert_eq!(near, tree);
+            assert_eq!(verify, tree);
+            pools.remove(&(0x10_0000 + gone * 0x4000));
+        }
+        assert_eq!(["0", "1", "", "verify"].map(NearMode::of), [NearMode::Off, NearMode::On, NearMode::On, NearMode::Verify]);
+    }
+
+    /// A town picture's dispatches (phone recordings of 24 December: 1,294 dispatches in ~150 plans,
+    /// 9,713 pool buffers of which ~1,300 are in use): the old way (tree with the memo of
+    /// repeated pairs) against the intervals.
+    #[test]
+    #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+    fn measure_a_town_picture_of_range_lookups() {
+        use std::{hint::black_box, time::Instant};
+        let mut seed = 0x5bd1_e995u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed >> 8
+        };
+        let mut pools = alias_ranges::Pools::default();
+        let mut bases = Vec::new();
+        let mut at = 0x11_0000_0000u64;
+        for _ in 0..9713 {
+            let len = 0x4000 * (1 + rand() % 16);
+            pools.insert(at, (at + len, 0x7_0000_0000 + rand() % (1 << 32)));
+            bases.push((at, len));
+            at += len + 0x4000 * (rand() % 2);
+        }
+        let used: Vec<_> = (0..1300).map(|_| bases[rand() as usize % bases.len()]).collect();
+        for (pairs, views) in [(96usize, 14), (64, 14), (32, 48), (8, 80)] {
+            // Each plan's heap holds one run of pairs, written twice; a dispatch adds its own views.
+            let plans: Vec<Vec<Vec<Access>>> = (0..150)
+                .map(|_| {
+                    let first = rand() as usize % (used.len() - pairs);
+                    (0..9)
+                        .map(|_| {
+                            let mut raw = Vec::new();
+                            for &(s, l) in &used[first..first + pairs] {
+                                raw.extend([span(s, s + l, false, true); 2]);
+                            }
+                            for _ in 0..views {
+                                let (s, l) = used[rand() as usize % used.len()];
+                                let s = s + rand() % (l / 2);
+                                raw.push(span(s, s + 256, rand() % 4 == 0, false));
+                            }
+                            raw
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut times = [[0.0f64; 9]; 3];
+            for i in 0..9 {
+                let t = Instant::now();
+                for plan in &plans {
+                    let mut memo = PairLookups::new(pools.map());
+                    for raw in plan {
+                        out.clear();
+                        if memo.active() {
+                            let mut f = memo.collect(&mut out);
+                            raw.iter().for_each(|a| f(a.start, a.end, a.writes, a.pool_pairs));
+                        } else {
+                            let mut f = collector(&mut out, Some(pools.map()));
+                            raw.iter().for_each(|a| f(a.start, a.end, a.writes, a.pool_pairs));
+                        }
+                        black_box(&out);
+                    }
+                }
+                times[0][i] = t.elapsed().as_secs_f64() * 1e3;
+                // The loader's mappings: runs come or go ~6 times a picture, or before every submission.
+                for (n, every, runs) in [(1, 25, 1), (2, 5, 12)] {
+                let t = Instant::now();
+                for (p, plan) in plans.iter().enumerate() {
+                    if p % every == 0 {
+                        for k in 0..runs {
+                            let (at, shown) = pools.map().range(bases[(p * 97 + k * 31) % bases.len()].0..).next().map(|(&at, &shown)| (at, shown)).unwrap();
+                            pools.remove(&at);
+                            pools.insert(at, shown);
+                        }
+                    }
+                    for raw in plan {
+                        out.clear();
+                        let mut f = near_collector::<false>(&mut out, &pools);
+                        raw.iter().for_each(|a| f(a.start, a.end, a.writes, a.pool_pairs));
+                        drop(f);
+                        black_box(&out);
+                    }
+                }
+                times[n][i] = t.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+            times.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
+            println!("{pairs} pairs and {views} views a dispatch, ms a picture: before {:.2}, after {:.2}, with buffers moving before each submission {:.2}", times[0][4], times[1][4], times[2][4]);
         }
     }
 

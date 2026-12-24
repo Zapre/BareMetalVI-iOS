@@ -16,7 +16,9 @@
 //! the views of a typed format get their textures in the whole heap for it. Only when a part of the
 //! index is a table's address, or nothing the scan knows ([`in_a_table`]), may it be any entry of a
 //! bound table: then the whole reach is taken as with `program`. So it is when the scan does not
-//! understand the program.
+//! understand the program. And a program that computes the index of a typed buffer also gets the
+//! textures of the entries its tables declare and its code never names: a view it names as another
+//! kind of buffer is not the one it computes.
 //!
 //! `entry,quick`: a structured view of 4, 8 or 16 bytes that the program at hand does not open as
 //! typed is written on the quick path of the plain buffer views, with its mark. Before, each took
@@ -46,6 +48,12 @@ impl TypedEntries {
         word.map(|word| *word |= 1 << (entry % 64)).is_some()
     }
 
+    /// Whether `all` has everything this set has.
+    fn inside(&self, all: &Self) -> bool {
+        (all.elsewhere || !self.elsewhere)
+            && self.slots.iter().flatten().zip(all.slots.iter().flatten()).all(|(a, b)| a & !b == 0)
+    }
+
     /// What two stages open together, if it is known of both.
     pub(super) fn join(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         let (mut all, b) = (a?, b?);
@@ -54,6 +62,27 @@ impl TypedEntries {
         }
         all.elsewhere |= b.elsewhere;
         Some(all)
+    }
+
+    /// Whether every entry lies below `ends`, the declared length of each root slot's table.
+    pub(super) fn within(&self, ends: &[u16; 16]) -> bool {
+        self.slots.iter().zip(ends).all(|(table, &end)| {
+            let end = usize::from(end).min(ENTRIES);
+            let last = table.iter().rposition(|w| *w != 0).map_or(0, |n| n * 64 + 64 - table[n].leading_zeros() as usize);
+            last <= end
+        })
+    }
+
+    /// With every entry below `ends` that is not in `named`: the ones a program declares and never
+    /// names, which only an index it computes could mean. `None` when a set cannot name them.
+    pub(super) fn with_unnamed(mut self, named: &Self, ends: &[u16; 16]) -> Option<Self> {
+        for (slot, &end) in ends.iter().enumerate() {
+            for n in 0..usize::from(end) {
+                let known = named.slots.get(slot)?.get(n / 64)?;
+                self.slots[slot][n / 64] |= !known & 1 << (n % 64);
+            }
+        }
+        Some(self)
     }
 
     /// The entries by root slot, for tests and tools.
@@ -91,9 +120,11 @@ impl Rule {
             return None;
         }
         let set = binding?.typed_entries.as_ref()?;
+        // A computed heap index could mean an entry the program declares but never names.
+        let set = if set.elsewhere { binding?.bake_meta().typed_or_unnamed.as_ref()? } else { set };
         // The first stage's binding has the pixel stage's entries too (`shaders::make_render`).
         match &binding?.ps {
-            Some(ps) if ps.typed_buffers && TypedEntries::join(Some(*set), ps.typed_entries) != Some(*set) => None,
+            Some(ps) if ps.typed_buffers && !ps.typed_entries.is_some_and(|p| p.inside(set)) => None,
             _ => Some(set),
         }
     }

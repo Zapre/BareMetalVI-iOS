@@ -714,6 +714,40 @@ const IDLE_SPANS: usize = 64;
 /// One entry per mapped pool, in the order expected by the live scan. Consecutive
 /// mappings of one pool are common enough to collapse before allocating and sorting.
 fn mapped_pools(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
+    use page_chunks::Mode;
+    let mode = Mode::read();
+    if mode == Mode::Old {
+        return mapped_pools_sorted(maps);
+    }
+    let pools = mapped_pools_seen(maps);
+    if mode == Mode::Verify {
+        let sorted = mapped_pools_sorted(maps);
+        if pools != sorted {
+            tracing::warn!(?pools, ?sorted, "the pools of the mappings differ");
+        }
+        return sorted;
+    }
+    pools
+}
+
+/// ~40 pools under ~60,000 mappings, whose neighbours are often of two pools in turn: a pool is
+/// looked for among those seen and not listed again to be sorted away.
+fn mapped_pools_seen(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
+    let mut seen = FxHashSet::default();
+    let mut last = [None; 2];
+    for m in maps {
+        let pool = (m.pool, m.base, m.pool_len);
+        if !last.contains(&Some(pool)) {
+            seen.insert(pool);
+            last = [Some(pool), last[0]];
+        }
+    }
+    let mut pools: Vec<_> = seen.into_iter().collect();
+    pools.sort_unstable();
+    pools
+}
+
+fn mapped_pools_sorted(maps: &[Mapping]) -> Vec<(usize, usize, u64)> {
     let mut pools = Vec::new();
     for m in maps {
         let pool = (m.pool, m.base, m.pool_len);
@@ -2841,6 +2875,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror_bound_index(heap, index).is_ok_and(|done| done)
     }
 
+    /// Whether entry `index` of `heap` was last mirrored from `record`.
+    pub(super) fn shows_record(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12]) -> bool {
+        heap.mirrored.borrow().get(&index).is_some_and(|s| s.record == *record)
+    }
+
     /// Keep a known binding through refresh, even if another heap covers
     /// the same address. Preserve the caller's stamp and retry policy.
     fn mirror_bound_index(&self, heap: &NativeHeap<B>, index: usize) -> Result<bool, String> {
@@ -3026,9 +3065,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unmapped: Default::default(),
             waiting: Default::default(),
             emptied: Default::default(),
-            twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            twin_uavs: RefCell::new(super::entries::Entries::sparse_spans(count, self.dense_entries)),
+            twin_srvs: RefCell::new(super::entries::Entries::sparse_spans(count, self.dense_entries)),
+            depth_srvs: RefCell::new(super::entries::Entries::sparse_spans(count, self.dense_entries)),
             used: Default::default(),
             typed_pending: RefCell::new(super::list::PendingTyped::new(
                 self.descriptor_batch != descriptor_batch::Mode::Off,
@@ -4075,7 +4114,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && self.slot_current(heap, index, stamp, dependencies.memory, dependencies.resources,
                             || views.get_or_insert_with(crate::descriptor::view_records).get(record).is_ok())
                 }
-                None => same_record(&record, &[0; 12]),
+                None => same_record(&record, &[0; 12]) && !super::table_reach::emptied(pending.get(&index)),
             };
             if !current
                 && pending.get(&index)
@@ -4904,6 +4943,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
+            if end == *at && super::table_reach::mode() == super::table_reach::Mode::Declared { continue; }
             // The trace (#15): how far the shaders can read this table when they are all known,
             // what the draw needs of it (as far as they read, even past what is checked), and the
             // attempts past that bound.
@@ -4931,6 +4971,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
+            if super::table_reach::mode() == super::table_reach::Mode::Check { self.left_out(h, slot, *at, end, binding); }
             let mut gaps = self.clean_tables.gaps(table, dependencies);
             if !live {
                 gaps.clear();
@@ -5087,7 +5128,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.
                 let res_gen = self.resources_epoch.get();
-                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index)
+                    && !super::table_reach::emptied(h.pending_mirror.borrow().get(&index)))
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
                 {
@@ -5746,6 +5788,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (views_changed, views) = super::give_back::pager_views();
         let made_for = (generation, views_changed);
         let views = if hide_free { views } else { Vec::new() };
+        let mode = page_chunks::Mode::read();
+        let mut by_groups = None;
         if maps.len() >= 8192 {
             // The mapping slice may already be older than the live table.
             // Take only edits through this slice. Classify the dirty groups
@@ -5762,12 +5806,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else { 0 };
                     Some((view.as_ref(), edits, visibility))
                 });
-                self.page_chunks.borrow_mut().update(maps, &views, prior, |starts| {
+                let mut cache = self.page_chunks.borrow_mut();
+                cache.mode = mode;
+                cache.update(maps, &views, prior, |starts| {
                     if hide_cpu { super::cpu_kind::cpu_only_snapshot(starts.iter().copied()) }
                     else { (0, vec![false; starts.len()]) }
                 })
             };
-            if let Some(next) = next {
+            if mode == page_chunks::Mode::Verify {
+                by_groups = next;
+            } else if let Some(next) = next {
                 let view = Rc::new(next);
                 *self.page_view.borrow_mut() = Some((made_for, view.clone()));
                 return view;
@@ -5799,6 +5847,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for_gpu.shrink_to_fit();
         }
         let view = Rc::new(PageView { visibility, reach: super::regions::reachable(&pieces), for_gpu: Rc::new(for_gpu), paged });
+        // `verify`. A protection between the two walks says nothing of either.
+        if by_groups.is_some_and(|v| v.visibility == visibility && !page_chunks::same(&v, &view)) {
+            *self.page_chunks.borrow_mut() = page_chunks::Cache::default();
+        }
         *self.page_view.borrow_mut() = Some((made_for, view.clone()));
         view
     }
@@ -6472,9 +6524,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unmapped: Default::default(),
             waiting: Default::default(),
             emptied: Default::default(),
-            twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
-            twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
-            depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            twin_uavs: RefCell::new(super::entries::Entries::sparse_spans(0, self.dense_entries)),
+            twin_srvs: RefCell::new(super::entries::Entries::sparse_spans(0, self.dense_entries)),
+            depth_srvs: RefCell::new(super::entries::Entries::sparse_spans(0, self.dense_entries)),
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
@@ -8796,6 +8848,12 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
         return count;
     };
     // The binding keeps the longest range of its first slots, at least 16.
+    if floor >= 16
+        && super::table_reach::mode() == super::table_reach::Mode::Declared
+        && let Some(n) = super::table_reach::declared(binding, slot)
+    {
+        return n;
+    }
     if let Some(&n) = binding.and_then(|b| b.bake_meta().table_max_entries.get(usize::from(slot)))
         && floor >= 16
         && n < u16::MAX
@@ -9114,6 +9172,30 @@ mod tests {
         assert!(h.maps.borrow().is_none());
     }
 
+    /// The pools of a mapping list whichever way they are gathered, and the time of a list as a
+    /// town's: 60,000 mappings, most of the streaming pool's pages with others' between them.
+    #[test]
+    fn pools_of_the_mappings_are_the_same_seen_or_sorted() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let maps: Vec<Mapping> = (0..60_000u64)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let pool = if seed % 5 < 3 { 20 } else { (seed >> 9) as usize % 41 };
+                Mapping { at: i << 17, len: 1 << 16, pool, base: pool << 30, pool_len: 1 << 29, offset: (seed >> 20) % 8192 << 16 }
+            })
+            .collect();
+        let time = |f: fn(&[Mapping]) -> Vec<(usize, usize, u64)>| {
+            let t = std::time::Instant::now();
+            (0..20).for_each(|_| { std::hint::black_box(f(std::hint::black_box(&maps))); });
+            t.elapsed().as_secs_f64() * 50.0
+        };
+        assert_eq!(mapped_pools_seen(&maps), mapped_pools_sorted(&maps));
+        assert_eq!(mapped_pools_seen(&[]), mapped_pools_sorted(&[]));
+        println!("ms a list: sorted {:.3}, seen {:.3}", time(mapped_pools_sorted), time(mapped_pools_seen));
+    }
+
     #[test]
     fn twin_copies_before_fast_matches_legacy() {
         let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
@@ -9224,6 +9306,10 @@ mod table_life_tests;
 #[cfg(test)]
 #[path = "table_study.rs"]
 mod table_study;
+
+#[cfg(test)]
+#[path = "table_town_study.rs"]
+mod table_town_study;
 
 /// With windows, the length of the chunks of a pool that shaders computing addresses are given
 /// views of ([`addr::Pairs::chunked`]) and that are live or not ([`super::live`]):

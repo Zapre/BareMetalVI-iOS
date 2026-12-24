@@ -2,7 +2,7 @@
 //! typed buffers, on programs made here record by record as the translator writes them.
 use super::list::{Binding, PendingTyped};
 use super::typed_entries::{Rule, TypedEntries, TypedPromote};
-use baremetal_shader::emit::{HEAP_VIEWS, HostShader, ROOT_SRV_VIEW, UserData};
+use baremetal_shader::emit::{HEAP_VIEWS, HostShader, MEMORY_SPACE, ROOT_SRV_VIEW, UserData};
 use baremetal_shader::{HwStage, RootType};
 
 struct Rng(u64);
@@ -86,6 +86,8 @@ struct Program {
     records: Vec<(u64, Vec<Op>)>,
     values: u32,
     user_data: Vec<UserData>,
+    /// The table entries an index was made for, each of which a view is taken at.
+    named: std::collections::BTreeSet<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +108,8 @@ const KINDS: [u32; 6] = [10, 11, 12, 2, 10 | 0x1000, 11 | 0x1000];
 /// After them the kind of the root arguments' block, and where it is bound.
 const BLOCK: u64 = KINDS.len() as u64;
 const PLACE: u64 = BLOCK + 1;
+/// Where the host's copy of the entries' words is bound.
+const WORDS: u64 = PLACE + 1;
 
 impl Program {
     fn int(&mut self, value: u32) -> Op {
@@ -156,6 +160,7 @@ impl Program {
     }
     /// The index of entry `entry` of the table at root `slot`.
     fn entry(&mut self, rng: &mut Rng, slot: u8, entry: u32) -> Op {
+        self.named.insert((slot.into(), entry as usize));
         let table = self.data(slot, RootType::Table, 0);
         let mut at = table;
         let mut left = entry * 32;
@@ -170,6 +175,22 @@ impl Program {
         at = if rng.below(2) == 0 { self.add(at, left) } else { self.add(left, at) };
         let index = self.shifted(8, at, 5);
         self.guarded(rng, index)
+    }
+    /// The handle of the entries' words.
+    fn words(&mut self) -> Op {
+        let zero = self.int(0);
+        let made = self.call(BINDING, &[Op::Kind(WORDS), zero, zero]);
+        self.call(ANNOTATE, &[made, Op::Kind(1)])
+    }
+    /// Reads word `word` of the entry at heap index `index`.
+    fn word_of(&mut self, words: Op, index: Op, word: u32) {
+        let (one, four) = (self.int(1), self.int(4));
+        let mut at = self.shifted(7, index, 5);
+        if word != 0 {
+            let by = self.int(4 * word);
+            at = self.add(at, by);
+        }
+        self.call(RAW_LOAD, &[words, at, four, one, four]);
     }
     /// One of two values: a select or a phi.
     fn either(&mut self, rng: &mut Rng, a: Op, b: Op) -> Op {
@@ -261,9 +282,9 @@ impl Program {
         let mut b = Bits::default();
         let functions = CALLS.len() as u64 + 1;
         // The kinds' first words are constants too, then the kinds, then the root block's place.
-        let ints: Vec<u32> = self.ints.iter().chain(&KINDS).copied().chain([0, 2, 13]).collect();
+        let ints: Vec<u32> = self.ints.iter().chain(&KINDS).copied().chain([0, 2, 13, 1, MEMORY_SPACE]).collect();
         let kinds = functions + ints.len() as u64;
-        let first = kinds + KINDS.len() as u64 + 2;
+        let first = kinds + KINDS.len() as u64 + 3;
         b.block(8, 2, |b| {
             b.block(17, WIDTH, |b| {
                 let name = |b: &mut Bits, s: &str| b.record(19, &s.bytes().map(u64::from).collect::<Vec<_>>());
@@ -289,6 +310,7 @@ impl Program {
                 b.record(7, &[block, zero]);
                 b.record(1, &[2]);
                 b.record(7, &[zero, zero, zero, constants]);
+                b.record(7, &[block + 1, block + 1, block + 2, zero]);
             });
             b.block(14, WIDTH, |b| {
                 let calls = CALLS.iter().enumerate();
@@ -341,10 +363,11 @@ impl Program {
 #[test]
 fn a_scan_names_the_entries_a_program_opens_as_typed_and_no_fewer() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let (mut named, mut whole, mut elsewhere) = (0, 0, 0);
+    let (mut named, mut whole, mut elsewhere, mut known) = (0, 0, 0, 0);
     for round in 0..6000 {
         let mut p = Program::default();
         let mut opened = Some((std::collections::BTreeSet::new(), false));
+        let mut unknown = false;
         for _ in 0..1 + rng.below(6) {
             let kind = rng.below(KINDS.len() as u64) as usize;
             let mut entries = Vec::new();
@@ -391,6 +414,11 @@ fn a_scan_names_the_entries_a_program_opens_as_typed_and_no_fewer() {
                     p.guarded(&mut rng, index)
                 }
             };
+            unknown |= lost;
+            if rng.below(4) == 0 {
+                let words = p.words();
+                p.word_of(words, index, rng.below(8) as u32);
+            }
             let view = p.view(index, kind);
             let one = p.int(1);
             p.call(TYPED_LOAD, &[view, one]);
@@ -406,6 +434,10 @@ fn a_scan_names_the_entries_a_program_opens_as_typed_and_no_fewer() {
         assert!(b.typed_buffers);
         let found = b.typed_entries.map(|s| (s.list().into_iter().collect(), s.elsewhere));
         assert_eq!(found, opened, "program {round}");
+        let nameable = p.named.iter().all(|&(slot, entry)| slot < 4 && entry < 256);
+        let reads = b.table_reads.map(|s| s.list().into_iter().collect());
+        assert_eq!(reads, (nameable && !unknown).then_some(p.named), "what program {round} reads of its tables");
+        known += usize::from(reads.is_some());
         match found {
             None => whole += 1,
             Some((_, true)) => elsewhere += 1,
@@ -413,6 +445,96 @@ fn a_scan_names_the_entries_a_program_opens_as_typed_and_no_fewer() {
         }
     }
     assert!(named > 900 && whole > 900 && elsewhere > 300, "too few of a kind: {named} {whole} {elsewhere}");
+    assert!(known > 900, "too few whose reads are known: {known}");
+}
+
+/// A read of the host's copy of an entry's words is a read of the entry, and one nobody can place may
+/// be of any.
+#[test]
+fn a_read_of_an_entrys_words_is_a_read_of_the_entry() {
+    let mut rng = Rng(9);
+    let reads = |p: &Program| Binding::of(&p.shader()).table_reads.map(|s| s.list());
+    let start = |rng: &mut Rng| {
+        let mut p = Program::default();
+        let index = p.entry(rng, 1, 5);
+        p.view(index, 1);
+        let words = p.words();
+        (p, words)
+    };
+    let (mut p, words) = start(&mut rng);
+    for (slot, entry, word) in [(0, 3, 0), (2, 9, 3)] {
+        let index = p.entry(&mut rng, slot, entry);
+        p.word_of(words, index, word);
+    }
+    assert_eq!(reads(&p), Some(vec![(0, 3), (1, 5), (2, 9)]));
+    // A word past its entry is the next one's.
+    let index = p.entry(&mut rng, 0, 20);
+    p.word_of(words, index, 8 + 2);
+    assert_eq!(reads(&p), Some(vec![(0, 3), (0, 21), (1, 5), (2, 9)]));
+    // At an index out of the title's memory it is an entry of the title's choice.
+    let bytes = p.elsewhere(&mut rng, 0);
+    let index = p.shifted(8, bytes, 5);
+    let before = reads(&p);
+    p.word_of(words, index, 1);
+    assert!(before.is_some() && reads(&p).is_some());
+    // At one with a table's address in it, or in another way than word by word, nobody knows.
+    let bytes = p.in_a_table(&mut rng, 1);
+    let index = p.shifted(8, bytes, 5);
+    p.word_of(words, index, 0);
+    assert_eq!(reads(&p), None);
+    let (mut p, words) = start(&mut rng);
+    let (four, all) = (p.int(4), p.int(15));
+    let at = p.int(64);
+    p.call(RAW_LOAD, &[words, at, four, all, four]);
+    assert_eq!(reads(&p), None);
+    let (mut p, words) = start(&mut rng);
+    let one = p.int(1);
+    p.call(TYPED_LOAD, &[words, one]);
+    assert_eq!(reads(&p), None);
+}
+
+/// A sampler of a table at a fixed place is a read of that entry of 16 bytes. One that a lane picks in
+/// a table may be any of it, and then the table is as long as it always was.
+#[test]
+fn a_sampler_of_a_table_is_a_read_of_it() {
+    let mut rng = Rng(5);
+    let reads = |p: &Program| Binding::of(&p.shader()).table_reads.map(|s| s.list());
+    let sampler = |p: &mut Program, index: Op| {
+        let (one, zero) = (p.int(1), p.int(0));
+        p.call(HEAP, &[index, one, zero]);
+    };
+    let placed = |p: &mut Program, slot: u8, entry: u32| {
+        let (table, by) = (p.data(slot, RootType::Table, 0), p.int(entry * 16));
+        let at = p.add(table, by);
+        p.shifted(8, at, 4)
+    };
+    let mut p = Program::default();
+    let index = p.entry(&mut rng, 1, 5);
+    p.view(index, 1);
+    let index = placed(&mut p, 2, 7);
+    sampler(&mut p, index);
+    assert_eq!(reads(&p), Some(vec![(1, 5), (2, 7)]));
+    // Control flow picks one of two, or the title's own words say which of the heap.
+    let (a, b) = (placed(&mut p, 2, 1), placed(&mut p, 3, 0));
+    let on = p.int(1);
+    let index = p.make(29, vec![a, b, on]);
+    sampler(&mut p, index);
+    let word = p.data(6, RootType::Constants, 1);
+    let bytes = p.shifted(7, word, 4);
+    let index = p.shifted(8, bytes, 4);
+    sampler(&mut p, index);
+    assert_eq!(reads(&p), Some(vec![(1, 5), (2, 1), (2, 7), (3, 0)]));
+    // It is checked against what is declared as every other entry.
+    let of = |n: usize| Binding { table_entries: vec![(1, 6), (2, n), (3, 1)], ..Binding::of(&p.shader()) };
+    assert_eq!(crate::native::table_reach::declared(Some(&of(8)), 2), Some(8));
+    assert_eq!(crate::native::table_reach::declared(Some(&of(7)), 2), None);
+    // A lane's own.
+    let (table, lane) = (p.data(2, RootType::Table, 0), p.call(THREAD, &[]));
+    let by = p.shifted(7, lane, 4);
+    let at = p.add(table, by);
+    let index = p.shifted(8, at, 4);
+    sampler(&mut p, index);
+    assert_eq!(reads(&p), None);
 }
 
 /// Every doubt about a program leaves its whole reach.
@@ -523,6 +645,15 @@ fn the_rule_asks_for_what_both_stages_open() {
     assert_eq!(on.opened(Some(&Binding { ps: Some(unknown), ..draw.clone() })), None);
     assert_eq!(on.opened(Some(&Binding { typed_entries: None, ..draw })), None);
     assert_eq!(on.opened(None), None);
+    // One that also computes the index of a typed buffer: with it go the entries it declares and never
+    // names. Of a program whose reads nobody knows, all.
+    let mut far = both;
+    far.elsewhere = true;
+    let table = Binding { typed_buffers: true, typed_entries: Some(far), table_entries: vec![(0, 73)], ..Binding::default() };
+    assert_eq!(on.opened(Some(&table)), None);
+    let reads = of(&(0..73).filter(|n| ![5, 71].contains(n)).collect::<Vec<_>>());
+    let table = Binding { table_reads: reads, bake_meta_cache: Default::default(), ..table };
+    assert_eq!(on.opened(Some(&table)).unwrap().list(), [(0, 1), (0, 2), (0, 5), (0, 70), (0, 71)]);
     // A program nobody knows gets every entry, one without a typed buffer none.
     assert!(TypedPromote::of(true, None, 0, 5).wants(1000) && !TypedPromote::of(false, None, 0, 5).wants(5));
 }
