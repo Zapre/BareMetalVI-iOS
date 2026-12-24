@@ -46,6 +46,8 @@ pub(super) mod incoming;
 pub(super) mod kept;
 pub(super) mod marks;
 pub(crate) mod once;
+#[cfg(any(test, target_vendor = "apple"))]
+pub(super) mod trace_inputs;
 pub(super) mod patience;
 mod retained;
 pub use retained::levels_are_left_out;

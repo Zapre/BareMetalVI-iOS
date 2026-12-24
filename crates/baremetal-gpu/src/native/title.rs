@@ -474,6 +474,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) incoming: super::textures::incoming::Incoming<B::Texture>,
     /// What is heard of writes into title memory (`textures/marks.rs`).
     pub(super) marks: super::textures::marks::Marks,
+    /// `BAREMETAL_TRACE_DRAW_INPUTS` (`textures/trace_inputs.rs`).
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) inputs: super::textures::trace_inputs::Inputs<B>,
     /// What the title's work reads once and never again (`textures/once.rs`).
     pub(super) once: super::textures::once::Once<B>,
     /// `BAREMETAL_TEXTURE_PATIENCE`: what the texture budget waits for (`textures/patience.rs`).
@@ -691,6 +694,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             shrunk: Default::default(),
             incoming: super::textures::incoming::Incoming::from_env(),
             marks: super::textures::marks::Marks::from_env(),
+            #[cfg(any(test, target_vendor = "apple"))]
+            inputs: super::textures::trace_inputs::Inputs::from_env(),
             once: Default::default(),
             patience: super::textures::patience::Patience::from_env(),
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
@@ -932,7 +937,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.pump();
     }
 
-    fn push_segments(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+    fn push_segments(&mut self, queue: usize, mut segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        #[cfg(any(test, target_vendor = "apple"))]
+        self.trace_inputs(segments.iter_mut().map(|(l, _)| l));
         #[cfg(any(test, target_vendor = "apple"))]
         let again = {
             self.watch_once(segments.iter().map(|(l, _)| l));

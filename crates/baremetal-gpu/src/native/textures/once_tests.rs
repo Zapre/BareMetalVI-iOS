@@ -303,3 +303,30 @@ fn a_submission_makes_the_tile_whole() {
     assert_eq!(s.dropped(), 0);
     assert_eq!(s.t.once.copied.len(), 1);
 }
+
+/// The trace of what the chip has (`trace_inputs.rs`) for such a copy: the tile, the place in the map
+/// before and after, the constants. The tile is held against the texels title memory has.
+#[test]
+fn the_trace_shows_a_tile_copy() {
+    use super::super::trace_inputs::{Against, Inputs};
+    let mut s = Scene::new(TILE_COPY, false, true);
+    s.t.inputs = Inputs::new("947b28df8f05e62f");
+    let mut list = s.copy(0);
+    let mut named = NativeList::default();
+    let Some(Cmd::Dispatch { pso, root, heaps, groups, threads, indirect, count, records }) = list.cmds.pop() else { panic!() };
+    let binding = Binding { name: TILE_COPY.into(), ..pso.binding.clone().unwrap() };
+    let pso = Rc::new(ComputePso { pso: (), threads: pso.threads, binding: Some(binding) });
+    named.cmds.push(Cmd::Dispatch { pso, root, heaps, groups, threads, indirect, count, records });
+    s.t.trace_inputs(std::iter::once(&mut named));
+    let kind = |c: &Cmd<Recording>| match c {
+        Cmd::Dispatch { .. } => 'd',
+        Cmd::CopyTexture { .. } => 't',
+        Cmd::CopyBufferToTexture { .. } => 'b',
+        _ => '?',
+    };
+    assert_eq!(named.cmds.iter().map(kind).collect::<String>(), "ttbdt");
+    let parts = &s.t.inputs.looks[0].parts;
+    assert!(matches!(&parts[0].against, Against::Memory(Some(b)) if b.len() == 256 * 256 * 4 && b.iter().all(|&b| b == 0x33)));
+    assert!(matches!(parts[1].against, Against::After), "{}", parts[1].name);
+    assert!(parts[0].name.contains("512x512 R32Float of 512 uploads=1 left_off=0"), "{}", parts[0].name);
+}
