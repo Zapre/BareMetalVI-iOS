@@ -664,10 +664,11 @@ fn sent(
         flows,
     };
     let marks = field.close_all(&field.land_all(&warp));
+    let loose = field.loose(&warp, &before);
     let mut ways = vec![warp::Way::default(); flows.len()];
     rows(PLANES[1], &mut ways, PLANES[0], |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
-            *out = field.settle(&warp, &older, &marks, [x as i32, y as i32]);
+            *out = field.settle(&warp, &older, [&marks, &loose], [x as i32, y as i32]);
         }
     });
     let size = field.size;

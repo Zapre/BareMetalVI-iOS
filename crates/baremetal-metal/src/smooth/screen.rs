@@ -4,6 +4,7 @@
 use super::*;
 use baremetal_backend::smooth::board::{Next, Stage, present};
 use baremetal_backend::smooth::pace::Pacer;
+use baremetal_backend::smooth::warp::TILE;
 use objc2::Message;
 use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable};
 use std::time::Duration;
@@ -16,7 +17,8 @@ type Drawing = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 /// What carrying a picture needs, for flow textures of one size.
 struct Grid {
     size: [usize; 2],
-    /// A word a cell, and one after them that counts the texels a movement explains.
+    /// A word a cell, one after them that counts the texels a movement explains, and one for each tile
+    /// of `Field::loose`.
     marks: Buffer,
     closed: Buffer,
     /// The ways from each cell to the newest picture and to the one before, and what is known of
@@ -28,8 +30,13 @@ struct Grid {
 const MADE: MTLPixelFormat = MTLPixelFormat::RGB10A2Unorm;
 
 impl Grid {
+    fn words([width, height]: [usize; 2]) -> usize {
+        let tiles = |cells: usize| cells.div_ceil(TILE as usize);
+        width * height + 1 + tiles(width) * tiles(height)
+    }
+
     fn new(dev: &ProtocolObject<dyn MTLDevice>, size: [usize; 2]) -> Result<Grid, String> {
-        let words = (size[0] * size[1] + 1) * size_of_val(&0u32);
+        let words = Grid::words(size) * size_of_val(&0u32);
         let buffer = || {
             dev.newBufferWithLength_options(words, MTLResourceOptions::StorageModePrivate)
                 .ok_or("no grid")
@@ -107,7 +114,7 @@ impl Carrier {
         };
         e.setComputePipelineState(&self.clear);
         set_buffer(e, &grid.marks, 0);
-        dispatch(e, [size[0] * size[1] + 1, 1]);
+        dispatch(e, [Grid::words(size), 1]);
         e.setComputePipelineState(&self.land);
         set_texture(e, of.flow, 0);
         set_bytes(e, &words, 1);
@@ -126,6 +133,7 @@ impl Carrier {
         set_bytes(e, &words, 1);
         set_bytes(e, &before.words(), 2);
         set_bytes(e, &on.words(), 3);
+        set_buffer(e, &grid.marks, 4);
         dispatch(e, size);
         Ok(grid.ways.clone())
     }
@@ -163,7 +171,7 @@ impl Carrier {
 }
 
 fn set_buffer(e: &ProtocolObject<dyn MTLComputeCommandEncoder>, b: &Buffer, at: usize) {
-    // SAFETY: a live buffer of a word a cell and one more, in a slot the kernels index by cell.
+    // SAFETY: a live buffer of `Grid::words`, in a slot the kernels index within them.
     unsafe { e.setBuffer_offset_atIndex(Some(b), 0, at) };
 }
 

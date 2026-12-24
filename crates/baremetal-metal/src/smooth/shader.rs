@@ -18,7 +18,7 @@ constant int REACH = 511;
 constant uint EMPTY = 0;
 constant float APART = 0.75;
 constant float UNLIKE = 0.25;
-constant float2 BETWEEN = float2(0.2, 0.48);
+constant float2 BETWEEN = float2(0.35, 0.7);
 constant float2 BEYOND = float2(0.12, 0.32);
 constant float UNSEEN = 0.27;
 constant float BETTER = 0.03;
@@ -32,6 +32,8 @@ constant float EXPLAINED = 0.34;
 constant float ONE_SHOT = 0.82;
 constant float INSIDE = 0.4;
 constant float STRAY = 4.0;
+constant int TILE = 16;
+constant float2 LOOSE = float2(0.1, 0.3);
 
 /// `Warp`: its rows, then the fourth column for what goes along with the camera, and how many
 /// frames of the title ahead the moment is.
@@ -159,6 +161,31 @@ static bool on_grid(int2 size, int2 at) {
 
 static int2 cell_at(float2 p, int2 size) {
     return int2(int(floor(p.x * float(size.x))), int(floor(p.y * float(size.y))));
+}
+
+/// `Field::tiles`, for one side.
+static int tiles_of(int cells) {
+    return (cells + TILE - 1) / TILE;
+}
+
+static float tile_in(device const uint *marks, int2 size, int x, int y) {
+    int2 tiles = int2(tiles_of(size.x), tiles_of(size.y));
+    x = clamp(x, 0, tiles.x - 1);
+    y = clamp(y, 0, tiles.y - 1);
+    int cells = min(size.x - x * TILE, TILE) * min(size.y - y * TILE, TILE);
+    return float(marks[size.x * size.y + 1 + y * tiles.x + x]) / float(cells);
+}
+
+/// `Field::steady`.
+static float steady(device const uint *marks, int2 size, int2 cell) {
+    float2 at = float2((float(cell.x) + 0.5) / float(TILE) - 0.5, (float(cell.y) + 0.5) / float(TILE) - 0.5);
+    int x = int(floor(at.x)), y = int(floor(at.y));
+    float fx = at.x - float(x), fy = at.y - float(y);
+    float a = tile_in(marks, size, x, y), b = tile_in(marks, size, x, y + 1);
+    float top = a + (tile_in(marks, size, x + 1, y) - a) * fx;
+    float low = b + (tile_in(marks, size, x + 1, y + 1) - b) * fx;
+    float share = top + (low - top) * fy;
+    return 1.0 - clamp((share - LOOSE.x) / (LOOSE.y - LOOSE.x), 0.0, 1.0);
 }
 
 static uint mark_at(device const uint *marks, int2 size, int2 at) {
@@ -326,7 +353,8 @@ kernel void smooth_clear(device uint *marks [[buffer(0)]], uint at [[thread_posi
 
 /// Each texel to the cell where it is at the moment shown; the nearest thing stays. The word after
 /// the grid counts, of the texels asked, those that were not outside before, and in its upper half
-/// those of them whose movement is explained (`Field::another_shot`).
+/// those of them whose movement is explained (`Field::another_shot`). The words after that are the
+/// tiles of `Field::loose`.
 kernel void smooth_land(texture2d<float, access::read> flow [[texture(0)]],
                         device atomic_uint *marks [[buffer(0)]],
                         constant Carry &c [[buffer(1)]],
@@ -343,6 +371,21 @@ kernel void smooth_land(texture2d<float, access::read> flow [[texture(0)]],
         }
     }
     Landing l = lands_at(c, middle_of(from, size), f);
+    if (!f.hidden && f.doubt > EXPLAINED) {
+        Landing was = lands_at(before, middle_of(from, size), f);
+        const int2 places[3] = {from, cell_at(l.at, size), cell_at(was.at, size)};
+        const bool there[3] = {true, l.grown > 0.0, was.grown > 0.0};
+        int last = -1;
+        for (int i = 0; i < 3; i++) {
+            if (there[i] && on_grid(size, places[i])) {
+                int tile = places[i].y / TILE * tiles_of(size.x) + places[i].x / TILE;
+                if (tile != last) {
+                    atomic_fetch_add_explicit(&marks[size.x * size.y + 1 + tile], 1, memory_order_relaxed);
+                }
+                last = tile;
+            }
+        }
+    }
     if (!(l.grown > 0.0)) {
         return;
     }
@@ -390,6 +433,7 @@ static float2 point_behind(constant Carry &c, float2 p, Flow f, float2 q) {
 /// From each cell the way to the title's picture (x, y) and to the one before it (z, w), and what is
 /// known of them: how far they are to be trusted (x), and which of the two pictures shows what is
 /// there (y): 1 the title's, 2 the one before, 3 both, and 4 more in or beside a film's black bar.
+/// `loose`: the buffer `smooth_land` wrote, for the tiles after its grid.
 kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                           texture2d<float, access::write> ways [[texture(1)]],
                           texture2d<float, access::write> known [[texture(2)]],
@@ -398,6 +442,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
                           constant Carry &c [[buffer(1)]],
                           constant Carry &before [[buffer(2)]],
                           constant Carry &its [[buffer(3)]],
+                          device const uint *loose [[buffer(4)]],
                           uint2 cell [[thread_position_in_grid]]) {
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 at = int2(int(cell.x), int(cell.y));
@@ -489,6 +534,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
         }
         seen = shows ? 2.0 : 0.0;
     }
+    trust *= steady(loose, size, at);
     ways.write(float4(p.x - q.x, p.y - q.y, was.x - q.x, was.y - q.y), cell);
     known.write(float4(trust, seen + bar, 0.0, 0.0), cell);
 }
@@ -505,6 +551,13 @@ static bool within(float2 p) {
 static float4 mix_of(float4 from, float4 to, float part) {
     return float4(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part,
                   from.z + (to.z - from.z) * part, 1.0);
+}
+
+/// `one_of`.
+static float4 one_of(float4 a, float4 b, float part) {
+    float differ = clamp((unlike(a, b) - DIFFER.x) / DIFFER.y, 0.0, 1.0);
+    float more = part >= 0.5 ? 1.0 : 0.0;
+    return mix_of(a, b, part + (more - part) * differ);
 }
 
 /// `shown`: the title's picture (`now`) and the one before it (`was`) at the moment between them, or
@@ -542,22 +595,31 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
         float4 here = colour_at(now, q), there = two ? colour_at(was, q) : here;
         float4 none = float4(0.0, 0.0, 0.0, 0.0);
         if (max(unlike(here, none), unlike(there, none)) < BLACK) {
-            here = two ? mix_of(there, here, m.part) : here;
+            here = two ? one_of(there, here, m.part) : here;
             shown.write(float4(here.x, here.y, here.z, 1.0), cell);
             return;
         }
     }
     bool has_new = seen % 2 == 1 && within(from);
     bool has_old = two && seen >= 2 && within(before);
-    float4 made = float4(0.0, 0.0, 0.0, 0.0);
+    float4 made = float4(0.0, 0.0, 0.0, 0.0), older = made, newer = made;
+    if (has_new) {
+        newer = colour_at(now, from);
+    }
+    if (has_old) {
+        older = colour_at(was, before);
+    }
+    if (!(has_new && has_old && unlike(older, newer) <= DIFFER.x)) {
+        // One of them may come out of a film's bar, which hides what goes there.
+        has_new = has_new && known.sample(single, from).y < 3.5;
+        has_old = has_old && known.sample(single, before).y < 3.5;
+    }
     if (has_new && has_old) {
-        float4 older = colour_at(was, before), newer = colour_at(now, from);
-        trust = min(trust, 1.0 - clamp((unlike(older, newer) - DIFFER.x) / DIFFER.y, 0.0, 1.0));
-        made = mix_of(older, newer, m.part);
+        made = one_of(older, newer, m.part);
     } else if (has_new) {
-        made = colour_at(now, from);
+        made = newer;
     } else if (has_old) {
-        made = colour_at(was, before);
+        made = older;
     } else {
         trust = 0.0;
     }
@@ -565,9 +627,9 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
     if (trust < 1.0) {
         float4 plain = colour_at(now, q);
         if (two) {
-            plain = mix_of(colour_at(was, q), plain, m.part);
+            plain = one_of(colour_at(was, q), plain, m.part);
         }
-        made = mix_of(plain, made, trust);
+        made = trust > 0.0 ? one_of(plain, made, trust) : plain;
     }
     shown.write(float4(made.x, made.y, made.z, 1.0), cell);
 }

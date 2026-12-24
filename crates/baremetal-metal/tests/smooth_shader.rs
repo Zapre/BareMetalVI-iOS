@@ -4,7 +4,9 @@
 //! first of `c++`, `clang++` and `g++` that runs; without one the tests say so and pass.
 
 use baremetal_backend::smooth::view::View;
-use baremetal_backend::smooth::warp::{Field, Flow, Image, Older, Pair, Planes, Warp, Ways, shown};
+use baremetal_backend::smooth::warp::{
+    Field, Flow, Image, Older, Pair, Planes, TILE, Warp, Ways, shown,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -210,6 +212,8 @@ struct Made {
     /// Of the first picture, of the older held against it, and of the newer held against that.
     flows: [Vec<[f32; 4]>; 3],
     marks: Vec<u32>,
+    /// Of the tiles.
+    loose: Vec<u32>,
     closed: Vec<u32>,
     ways: Vec<[f32; 4]>,
     /// Trust, and which picture shows it.
@@ -266,8 +270,9 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
         warp: &c.on,
         flows: &old,
     };
+    let loose = field.loose(&c.warp, older.before);
     let ways: Vec<_> = cells(SIZE)
-        .map(|at| field.settle(&c.warp, &older, &closed, at))
+        .map(|at| field.settle(&c.warp, &older, [&closed, &loose], at))
         .collect();
     // The word after the grid: of the texels asked, those that were not outside in the older
     // picture, and in its upper half those of them whose movement is explained.
@@ -320,6 +325,7 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> Made {
     Made {
         flows: [&start, &old, &new].map(|f| f.iter().map(Flow::texel).collect()),
         marks,
+        loose,
         closed,
         ways: flat,
         known,
@@ -404,9 +410,12 @@ fn ran(
             .collect()
     };
     let n = (SIZE[0] * SIZE[1]) as usize;
+    let tiles = SIZE.map(|n| (n as usize).div_ceil(TILE as usize));
+    let tiles = tiles[0] * tiles[1];
     let made = Made {
         flows: [(); 3].map(|()| floats(&mut words, SIZE)),
         marks: whole(&mut words, n + 1),
+        loose: whole(&mut words, tiles),
         closed: whole(&mut words, n),
         ways: floats(&mut words, SIZE),
         known: floats(&mut words, SIZE),
@@ -445,6 +454,7 @@ fn compare(name: &str, case: &Case, depth_format: bool, two: bool) -> Option<usi
         ("old flows", apart(&got.flows[1], &want.flows[1], 1.0e-4)),
         ("flows", apart(&got.flows[2], &want.flows[2], 1.0e-4)),
         ("marks", differ(&got.marks, &want.marks)),
+        ("loose", differ(&got.loose, &want.loose)),
         ("closed", differ(&got.closed, &want.closed)),
         ("ways", apart(&got.ways, &want.ways, 1.0e-4)),
         ("known", apart(&got.known, &want.known, 2.0e-3)),
