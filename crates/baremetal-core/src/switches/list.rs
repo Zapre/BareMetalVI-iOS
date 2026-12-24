@@ -665,7 +665,7 @@ super::switches! {
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
-        "1 drops mip 0 of sampled textures (side >= 1024), 2 also mip 1 (>= 4096); ,retained reads kept mips (review 2027-01-05)";
+        "1 drops mip 0 (side >= 1024), 2 mip 1 too (>= 4096), 3 data maps to 256; ,retained reads kept mips (review 2027-01-05)";
     TEXTURE_FILL_COPIED: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "With TEXTURE_FILL_FIRST, a texture given all its levels for a GPU copy is filled before entries show it; 0: after";
     TEXTURE_FILL_FIRST: Bool = "off", Gpu, Experimental, OnlyOne,

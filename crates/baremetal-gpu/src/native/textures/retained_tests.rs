@@ -90,6 +90,8 @@ fn parsing_and_unsupported_inputs_keep_the_full_read() {
         ("2", (2, false)),
         ("1,retained", (1, true)),
         ("2,retained", (2, true)),
+        ("3,retained", (3, true)),
+        ("3", (0, false)),
         ("2,other", (0, false)),
         ("retained", (0, false)),
     ] {
@@ -576,7 +578,74 @@ fn streaming_hole_checks_only_levels_the_phone_can_show() {
 #[test]
 fn archives_without_the_levels_decide_over_the_setting() {
     for asked in [None, Some("0"), Some("1"), Some("1,retained"), Some("2"), Some("2,retained")] {
-        assert_eq!(super::possible(super::parse(asked), true), (2, true), "{asked:?}");
-        assert_eq!(super::possible(super::parse(asked), false), super::parse(asked), "{asked:?}");
+        assert_eq!(super::possible(super::parse(asked), 2), (2, true), "{asked:?}");
+        assert_eq!(super::possible(super::parse(asked), 3), (3, true), "{asked:?}");
+        assert_eq!(super::possible(super::parse(asked), 0), super::parse(asked), "{asked:?}");
+    }
+    assert_eq!(super::possible(super::parse(Some("3,retained")), 2), (3, true), "asked for less than they hold");
+}
+
+/// `3,retained`: a bump or mask map keeps what is at most 256 texels a side, by the format the title gives; everything
+/// else is as with `2,retained`.
+#[test]
+fn data_maps_are_shown_at_256_by_their_format() {
+    let floor = |value: &str, format: u32, side: u32, height: u32, mips: u32| {
+        let _setting = super::force_value(value);
+        TextureInfo { format, ..image(Swizzle::SW_64KB_S, 16, side, height, mips) }.dropped_levels()
+    };
+    // Linear BC1, BC3, BC5, BC7.
+    for format in [71, 77, 82, 83, 84, 98] {
+        for (side, height, mips, two, three) in [
+            (4096, 4096, 13, 2, 4), (2048, 1024, 12, 1, 3), (1024, 1024, 11, 1, 2), (512, 512, 10, 0, 1), (512, 16, 10, 0, 1),
+            (64, 512, 10, 0, 1), (300, 300, 9, 0, 1), (256, 256, 9, 0, 0), (1024, 1024, 1, 0, 0), (1024, 1024, 2, 1, 1),
+            // Interface pictures: two levels. Writing and pictures, which stay as they are.
+            (512, 256, 2, 0, 0), (512, 64, 2, 0, 0), (1024, 64, 4, 1, 1), (4096, 4096, 7, 2, 2), (512, 512, 5, 0, 1),
+        ] {
+            assert_eq!(floor("2,retained", format, side, height, mips), two, "{format} {side} {mips}");
+            assert_eq!(floor("3,retained", format, side, height, mips), three, "{format} {side} {mips}");
+        }
+    }
+    // Colour, typeless, HDR, uncompressed and whole-number textures, and BC4: writing and material numbers.
+    for format in [79, 80, 81, 72, 75, 78, 99, 70, 73, 76, 97, 95, 96, 28, 29, 30, 12, 57, 62] {
+        for (side, mips, levels) in [(4096, 13, 2), (1024, 11, 1), (512, 10, 0)] {
+            assert_eq!(floor("3,retained", format, side, side, mips), levels, "{format} {side}");
+        }
+    }
+    let _setting = super::force_value("3,retained");
+    let map = image(Swizzle::SW_64KB_S, 16, 1024, 1024, 11);
+    for flags in [RENDER_TARGET, UNORDERED_ACCESS, DEPTH_STENCIL] {
+        assert_eq!(TextureInfo { format: 98, flags, ..map.clone() }.dropped_levels(), 0, "{flags}");
+    }
+    assert_eq!(TextureInfo { format: 98, dimension: Dimension::Tex3d, ..map }.dropped_levels(), 0);
+}
+
+/// The levels left out are never looked at: what memory holds there does not reach the host texture.
+#[test]
+fn the_left_out_levels_of_a_data_map_are_never_read() {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    for (value, format, side) in [("2,retained", 98, 512), ("3,retained", 98, 256), ("3,retained", 99, 512)] {
+        let _setting = super::force_value(value);
+        let mut info = TextureInfo { format, ..image(Swizzle::SW_64KB_S, 16, 1024, 1024, 11) };
+        let kept = prefix(&info, (1024u32 / side).ilog2() as usize).unwrap();
+        let mut data = vec![0x33u8; info.size];
+        data[kept..].fill(0xEE);
+        let pool = PoolInfo { id: 1, base: data.as_ptr() as usize, len: data.len(), memory_entry: None };
+        info.memory = data.as_ptr();
+        let pools = Arc::new(PoolTable::default());
+        pools.pool_created(&pool);
+        pools.mapped(pool.base, data.len(), &pool, 0);
+        let mut t = Title::new(Recording::default(), pools);
+        t.host.backend.keep_steps.set(true);
+        t.texture_created(KEY, info.clone());
+        assert!(t.realize(KEY));
+        t.textures.get_mut(&KEY).unwrap().last_named_epoch = 1;
+        let jobs = t.dirty_jobs();
+        assert_eq!((jobs.len(), jobs[0].read_size, jobs[0].skip), (1, kept, 11 - side.ilog2() as usize - 1), "{value} {format}");
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(KEY), 1);
+        let texels = t.host.backend.texels.borrow();
+        assert!(!texels.is_empty() && texels.values().all(|l| l.iter().all(|&b| b == 0x33)), "{value} {format}");
+        drop(texels);
+        t.texture_released(KEY);
     }
 }

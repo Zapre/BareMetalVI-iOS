@@ -1619,6 +1619,24 @@ fn fill_at(
     Ok(())
 }
 
+/// With `BAREMETAL_TEXTURE_DROP_TOP_MIP=3,retained`, notes which texture format the archive names for what was written
+/// at `at`, for the count of textures the title gives another one (`textures/archive.rs`). A destination in scattered
+/// pages is not noted.
+fn note_texture(request: &Request, at: usize, written: &Result<usize, HRESULT>) {
+    use baremetal_gpu::native::textures::archive::{self, Wrote};
+    if !archive::on() {
+        return;
+    }
+    let len = request.destination_size as usize;
+    let stream = (request.options & MEMORY_SOURCE == 0).then(|| {
+        // SAFETY: a file object we created; the title keeps it open.
+        let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        file.pack.as_ref().and_then(|p| p.texture_stream(request.offset))
+    });
+    let stream = stream.flatten().map(|s| (s.format, s.rebuilt));
+    archive::wrote(at, len, Wrote::of(stream, len, written.as_ref().ok().copied()));
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1637,6 +1655,7 @@ fn into_destination(
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let written = fill(out);
+        note_texture(request, request.destination as usize, &written);
         #[cfg(target_vendor = "apple")]
         super::xmem_physical::report_bytes(
             request.destination as usize, written.as_ref().copied().unwrap_or(len),
@@ -1656,7 +1675,11 @@ fn into_destination(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
-        return fill(window.bytes()).map(drop);
+        let out = window.bytes();
+        let at = out.as_ptr() as usize;
+        let written = fill(out);
+        note_texture(request, at, &written);
+        return written.map(drop);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -2112,6 +2135,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The setting is read once a process: the check runs in one of its own, with it and without.
+    #[test]
+    fn what_a_read_writes_is_noted_with_the_archives_format_only_with_the_setting() {
+        use baremetal_gpu::native::textures::archive::{Wrote, waiting};
+        const NAME: &str = "BAREMETAL_TEXTURE_DROP_TOP_MIP";
+        const CHILD: &str = "NOTED_READS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "modules::dstorage::tests::what_a_read_writes_is_noted_with_the_archives_format_only_with_the_setting";
+            for value in ["2,retained", "3,retained"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test])
+                    .env(CHILD, "1")
+                    .env(NAME, value)
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && text.contains("1 passed"), "{value}: {text}");
+            }
+            return;
+        }
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&[b'A'; 64], 6);
+        let mut original = super::super::gpk::texture_index(512, &[(1024, 85)], &[(98, 85)]);
+        original.resize(1024, 0);
+        original.extend(&packed);
+        let mut file = packed_zlib_file(super::super::gpk::XZ, &packed, false);
+        // A pack of one raw row.
+        let table = 48 + original.len();
+        let mut data = vec![0u8; table + 32];
+        data[..4].copy_from_slice(b"GPK2");
+        data[4] = 2;
+        data[8..16].copy_from_slice(&(original.len() as u64).to_le_bytes());
+        data[16] = 1;
+        for at in [24, 32] {
+            data[at..at + 8].copy_from_slice(&((table + if at == 32 { 32 } else { 0 }) as u64).to_le_bytes());
+        }
+        data[48..table].copy_from_slice(&original);
+        for at in [8, 12, 24] {
+            data[table + at..table + at + 4].copy_from_slice(&(original.len() as u32).to_le_bytes());
+        }
+        data[table + 16] = 48;
+        let mut whole = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut whole, &data).unwrap();
+        file.state.pack = Some(std::sync::Arc::new(super::super::gpk::Pack::open(whole).unwrap()));
+        let src = std::ptr::from_ref(&file).cast();
+        let mut out = [0u8; 64];
+        let at = out.as_ptr() as usize;
+        execute(&request(ZLIB, out.as_mut_ptr().cast(), 64, src, 1024, packed.len()), None).unwrap();
+        assert_eq!(out, [b'A'; 64]);
+        execute(&request(0, out.as_mut_ptr().cast(), 16, src, 0, 16), None).unwrap();
+        let noted = [(at, 64, Wrote::Level(98)), (at, 16, Wrote::Other)];
+        assert_eq!(waiting(), if std::env::var(NAME).unwrap().starts_with('3') { &noted[..] } else { &[] });
     }
 
     #[test]

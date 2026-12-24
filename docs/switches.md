@@ -364,7 +364,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TABLE_CLEAN` | bool | on | unless 0 | kill switch | 0: disables the check that skips re-reading descriptor tables found clean within one submission |
 | `BAREMETAL_TABLE_CLEAN_RANGES` | bool | on | unless 0 | kill switch | 0: a descriptor table that overlaps entries already found clean in a submission is read whole again |
 | `BAREMETAL_TEXTURE_BACK` | enum | water | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
-| `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | 1 drops mip 0 of sampled textures (side &gt;= 1024), 2 also mip 1 (&gt;= 4096); ,retained reads kept mips (review 2027-01-05) |
+| `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | 1 drops mip 0 (side &gt;= 1024), 2 mip 1 too (&gt;= 4096), 3 data maps to 256; ,retained reads kept mips (review 2027-01-05) |
 | `BAREMETAL_TEXTURE_FILL_COPIED` | bool | on | unless 0 | kill switch | With TEXTURE_FILL_FIRST, a texture given all its levels for a GPU copy is filled before entries show it; 0: after |
 | `BAREMETAL_TEXTURE_FILL_FIRST` | bool | off | only 1 | experimental | 1: a texture made again with other levels is filled before entries show it; zeros of unmapped pages never replace one |
 | `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
