@@ -67,6 +67,8 @@ super::switches! {
         "Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried";
     STREAM_GROW: Int = "off", Host, Experimental, Value,
         "MiB the streaming budget may grow to in play, by 128 while the title refuses and memory has room; serve 2560";
+    STREAM_MARGIN_MIB: Int = "0", Host, Experimental, Value,
+        "MiB (to 256; try 32) the title's texture levels leave free so that no request is refused; 0 = none; needs a new lift";
     STREAM_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "Lift input: the title's streaming pool and its budgets in MiB, baked into the lift; unset = its own (3977 as a Series S)";
     STREAM_RELIEF: String = "off", Host, Experimental, Value,

@@ -868,6 +868,7 @@ mod tests {
                 used,
                 budget,
                 refused: budget - used < MIB,
+                margin: 0,
                 pool: image.word(POOL_SIZE),
                 wired: 5700 * MIB,
                 ceiling: 7168 * MIB,

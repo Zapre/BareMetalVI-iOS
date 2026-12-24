@@ -24,6 +24,8 @@ Looked at every two seconds. A raise of 128 MiB needs all of this:
   (start, films, menu, loading screens), and that frame had 2,102 at the least. A frame that stands does not count.
 - The title refused its streaming in at least half of the last ten seconds, and does now, with less than 128 MiB of its
   budget left.
+  With `BAREMETAL_STREAM_MARGIN_MIB=<n>` the title's textures leave <n> MiB free and nothing is refused: a budget used up
+  to <n> * 1.5 + 16 MiB counts as a refusal then.
 - Room in all of the last ten seconds: wired memory 512 MiB under `BAREMETAL_TEXTURE_WIRED_CEILING_MB`, and 1,280 MiB
   left for the app. And no look that found wired memory past its ceiling for 60 s.
 - Ten seconds since the last raise, and the relief of `BAREMETAL_STREAM_RELIEF` not at work.
