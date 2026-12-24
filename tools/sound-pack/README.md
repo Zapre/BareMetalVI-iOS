@@ -21,6 +21,7 @@ python -B test_sound_pack.py                                     # no game data
   1/3-octave levels come out more than 3 dB off on average gets two and three times that, or stays as it is.
 - A looping effect keeps the rate of the original in the few packets around both ends, and its first packet needs none before it:
   or the coding errors of the two ends meet in a click each time round.
+  In the head the loop's start counts one channel, the length all of them.
 - Containers with header flag 0x400000 (one more word in the head: where their second part begins) are not touched.
 - The encoder needs libopus (`LIBOPUS`, a path to the library), numpy and zstandard.
 - What goes in and comes out is made from your own copy of the game: it stays outside the repository.

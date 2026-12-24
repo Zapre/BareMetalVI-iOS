@@ -71,6 +71,13 @@ class Encoding(unittest.TestCase):
             self.assertLess(np.abs(R.decode(new[100:140] + new[:3], 2)[-960:] - R.decode(new[:3], 2)[-960:]).max(), 0.01)
         self.assertLess(max(care), 0.3); self.assertGreater(max(plain), 0.9)   # (plain: what it is without that care)
 
+    def test_a_loop_that_begins_later_is_cared_for_there(self):
+        # its start counts one channel, its length both: two channels, 400 packets, back to packet 299
+        name, tags = effect(opus(tone(8, 2, 440), 96), 2, 5); head = bytearray(tags[0][1]); struct.pack_into('<i', head, 4, 298 * 960); tags[0] = T_SFX, bytes(head)
+        out, _ = R.reencode(container([(name, tags)])); b = Awc(out); self.assertEqual(b.sfx_header(0)['loop'], (298 * 960, 398 * 960))
+        size = [len(p) for f in R.split_frames(b.payload(b.find(0, T_DATA))) for p in f]
+        self.assertGreater(min(size[297:302]), 2 * np.median(size)); self.assertLess(max(size[148:153]), 1.5 * np.median(size))
+
     def test_music_in_several_streams_keeps_its_blocks(self):
         chs = [1, 2, 1]; a = several([opus(tone(9, c, 200 + 60 * k, k), 64) for k, c in enumerate(chs)], chs, 0x20000, 130)
         out, rep = R.reencode(a, multi_kbps=24)
