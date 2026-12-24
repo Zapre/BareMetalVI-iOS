@@ -154,6 +154,67 @@ fn overlapping_reads_share_one_decode_even_during_budget_shrink() {
 }
 
 #[test]
+fn a_larger_store_keeps_streams_stored_alone_as_xz_and_only_those() {
+    let _one = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    // 64 times 'A' as a zstd frame: one block of a repeated byte
+    let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 64, 0x03, 0x02, 0, b'A'];
+    for (budget, xz_reads) in [(CACHE_DEFAULT, 2), (2 * CACHE_DEFAULT, 1)] {
+        set_cache_budget(budget);
+        let p = pack(false);
+        p.src.paused.store(false, SeqCst);
+        for _ in 0..2 {
+            assert_eq!(&p.decoded_view(256).unwrap().unwrap()[..], b"abcdefgh".repeat(32));
+        }
+        assert_eq!(p.src.reads.load(SeqCst), xz_reads, "store of {budget}");
+        // what is given up is unpacked again
+        set_cache_budget(0);
+        assert_eq!(p.decoded(256).unwrap().unwrap(), b"abcdefgh".repeat(32));
+        assert_eq!(p.src.reads.load(SeqCst), xz_reads + 1);
+
+        set_cache_budget(budget);
+        let p = Pack::open(Delay {
+            data: pack_of(&frame, &[(64, 64, 48, frame.len() as u32, XZ, 0)], None),
+            reads: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        })
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(p.decoded(0).unwrap().unwrap(), [b'A'; 64]);
+        }
+        assert_eq!(p.src.reads.load(SeqCst), 2, "zstd is quick enough");
+    }
+    set_cache_budget(CACHE_DEFAULT);
+}
+
+#[test]
+fn a_kept_stream_is_in_order_and_one_that_is_too_large_is_not_kept() {
+    let _one = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    set_cache_budget(2 * CACHE_DEFAULT);
+    let p = pack(false);
+    p.src.paused.store(false, SeqCst);
+    let (_, e) = p.entry_at(256).unwrap();
+    assert!(e.dsz as usize <= stream_room());
+    let mut bytes = p.decoded(256).unwrap().unwrap();
+    // the caller's copy is its own
+    bytes[0] = 0;
+    assert_eq!(p.decoded(256).unwrap().unwrap(), b"abcdefgh".repeat(32));
+    assert_eq!(p.src.reads.load(SeqCst), 1);
+    // a stream whose fields do not parse is refused each time, and nothing of it is kept
+    let mut p = pack(false);
+    p.src.paused.store(false, SeqCst);
+    let table = p.table_at as usize;
+    p.src.data[table + 2 * 32 + 29] = PRDX;
+    for _ in 0..2 {
+        assert!(matches!(p.decoded_view(256), Err(Error::Format(_))));
+    }
+    assert_eq!(p.src.reads.load(SeqCst), 2);
+    assert!(stream_room() < 4 << 20);
+    set_cache_budget(CACHE_DEFAULT);
+    assert_eq!(stream_room(), 0);
+}
+
+#[test]
 fn invalid_transforms_and_block_ranges_are_rejected() {
     let _one = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
     let mut p = pack(false);

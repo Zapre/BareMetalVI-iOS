@@ -53,7 +53,8 @@
 //!   one store for all packs with one budget in bytes ([`set_cache_budget`], `BAREMETAL_GPK_CACHE_MB`, 32 MiB
 //!   unless said otherwise), least recently used out first. It used to be per pack and counted in items (16
 //!   blocks of up to 2 MB, 8 runs of up to 22 MB, 16 chunks of 256 KB, 8 streams, for each of 79 packs).
-//! - A request's own buffers (the stored bytes read, the decoded bytes) live for that request only.
+//! - A request's own buffers (the stored bytes read, the decoded bytes) live for that request only. With a store
+//!   larger than the usual, streams stored alone as xz are kept in it too ([`stream_room`]).
 //!
 //! [`cache_use`] and [`Pack::index_bytes`] give the numbers.
 //!
@@ -311,13 +312,15 @@ fn pages_kept() -> usize {
 pub const CACHE_DEFAULT: usize = 32 << 20;
 
 /// What a kept buffer is: a solid block (block index), a texture's rebuilt run (texture index), an entry's
-/// re-deflated stream (entry index), a chunk of a CHUNKED entry (entry index, chunk index).
+/// re-deflated stream (entry index), a chunk of a CHUNKED entry (entry index, chunk index), a stream stored alone
+/// as xz (original offset).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kind {
     Block,
     Run,
     Zlib,
     Chunk,
+    Stream,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -396,6 +399,15 @@ fn keep(key: Key, v: &Arc<Vec<u8>>) {
     let budget = k.budget;
     k.shrink_to(budget);
     k.peak = k.peak.max(k.bytes);
+}
+
+/// The largest stream stored alone that is kept between reads: a 32nd of the store, and none with the usual store or a
+/// smaller one. Only xz is kept: it takes ten times as long to unpack as zstd or zlib. The parts of the map no recorded
+/// play has been to are in that form, and a play asks for a place's streams again and again: with 128 MiB instead of 32
+/// it unpacks 13 to 29 % less xz (four recorded plays; 12 to 17 % by the solid blocks alone).
+fn stream_room() -> usize {
+    let budget = kept().budget;
+    if budget > CACHE_DEFAULT { budget / 32 } else { 0 }
 }
 
 /// The store of decoded data, all packs together.
@@ -1751,9 +1763,13 @@ impl<S: Source> Pack<S> {
 
     /// A payload of `size` decoded bytes in any of its forms ([`payload`]).
     fn unpack(&self, at: u64, len: u32, size: u32) -> Result<Vec<u8>, Error> {
-        let raw = self.read(at, len as usize)?;
-        let dictionary = payload::dictionary_of(&raw).map(|k| self.dictionary(k)).transpose()?;
-        payload::unpack(&raw, size as usize, dictionary.as_deref())
+        self.unpack_read(&self.read(at, len as usize)?, size)
+    }
+
+    /// [`Pack::unpack`] with the payload already read.
+    fn unpack_read(&self, raw: &[u8], size: u32) -> Result<Vec<u8>, Error> {
+        let dictionary = payload::dictionary_of(raw).map(|k| self.dictionary(k)).transpose()?;
+        payload::unpack(raw, size as usize, dictionary.as_deref())
     }
 
     /// An XZ/BLOCK/ZSTD entry's bytes as stored (PRDX not undone).
@@ -1771,11 +1787,39 @@ impl<S: Source> Pack<S> {
 
     /// An XZ/BLOCK entry's decoded bytes (PRDX undone; LOSSY entries: the pack's version).
     fn exact(&self, e: Entry) -> Result<Vec<u8>, Error> {
-        let mut d = self.stored(e)?;
+        Self::in_order(e, self.stored(e)?)
+    }
+
+    /// An entry's bytes as stored, with PRDX undone.
+    fn in_order(e: Entry, mut d: Vec<u8>) -> Result<Vec<u8>, Error> {
         if e.flags & PRDX != 0 && !prdx_inverse(&mut d) {
             return bad(format!("PRDX entry at {:#x} does not parse", e.orig));
         }
         Ok(d)
+    }
+
+    /// A stream stored alone (XZ, ZSTD) for a request, kept if it is xz and small enough ([`stream_room`]).
+    fn stream(&self, e: Entry) -> Result<Arc<Vec<u8>>, Error> {
+        let key = Key { pack: self.id, kind: Kind::Stream, a: e.orig, b: 0 };
+        let may_keep = e.codec == XZ && e.dsz as usize <= stream_room();
+        if may_keep && let Some(d) = cached(key) {
+            return Ok(d);
+        }
+        self.shared.run(shared::Unit::Stream(e.orig), || {
+            if !may_keep {
+                return self.exact(e).map(Arc::new);
+            }
+            // Another reader may have finished between our cache miss and registration.
+            if let Some(hit) = kept().items.get(&key).map(|(_, v)| v.clone()) {
+                return Ok(hit);
+            }
+            let raw = self.read(e.at, e.len as usize)?;
+            let d = Arc::new(Self::in_order(e, self.unpack_read(&raw, e.dsz)?)?);
+            if raw.starts_with(&xz::MAGIC) {
+                keep(key, &d);
+            }
+            Ok(d)
+        })
     }
 
     /// The decoded bytes of the stream that starts at `offset`: a stored stream (XZ, BLOCK) or a dropped texture
@@ -1826,8 +1870,7 @@ impl<S: Source> Pack<S> {
         let offset = e.orig;
         match e.codec {
             // Reverse PRDX before publishing, never on another reader's buffer.
-            XZ | ZSTD => self.shared.run(shared::Unit::Stream(e.orig), || self.exact(e).map(Arc::new))
-                .map(|bytes| Some(Decoded::Stream(bytes))),
+            XZ | ZSTD => self.stream(e).map(|bytes| Some(Decoded::Stream(bytes))),
             BLOCK if e.flags & PRDX == 0 => {
                 let block = self.block(e.at as u32)?;
                 let lo = e.len as usize;

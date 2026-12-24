@@ -17,6 +17,9 @@ impl std::error::Error for XzError {}
 
 type R<T> = Result<T, XzError>;
 
+/// The first bytes of an .xz stream.
+pub const MAGIC: [u8; 6] = [0xFD, b'7', b'z', b'X', b'Z', 0];
+
 fn varint(d: &[u8], at: &mut usize) -> R<u64> {
     let (mut v, mut shift) = (0u64, 0);
     loop {
@@ -49,7 +52,7 @@ pub fn decode_bounded(src: &[u8], expected: usize) -> R<Vec<u8>> {
 }
 
 fn decode_stream(src: &[u8], size_hint: usize, limit: usize) -> R<Vec<u8>> {
-    if src.len() < 12 || src[..6] != [0xFD, b'7', b'z', b'X', b'Z', 0] {
+    if src.len() < 12 || src[..6] != MAGIC {
         return Err(XzError("not an xz stream"));
     }
     let check_len = match src[7] & 0x0F {
@@ -320,6 +323,8 @@ impl Lzma {
         let end = out.len() + unpacked;
         out.reserve(unpacked);
         let (pb_mask, lp_mask) = ((1usize << self.pb) - 1, (1usize << self.lp) - 1);
+        // Most of the chunk; the loop below does its last bytes, and all that this one does not take.
+        self.quick(&mut rc, out, base, end)?;
         let mut state = self.state;
         let [mut rep0, mut rep1, mut rep2, mut rep3] = self.reps;
         while out.len() < end {
@@ -423,6 +428,286 @@ impl Lzma {
     }
 }
 
+/// Input a symbol can take at most: it has 48 bits at most (match, repeat, 10 of the length, 6 of the slot, 26 direct,
+/// 4 of the alignment), and each asks for one byte at most.
+const SYMBOL_IN: usize = 64;
+/// Output a symbol can write at most, with what a copy in steps of 16 writes past its end: 273 + 15.
+const SYMBOL_OUT: usize = 320;
+
+impl Lzma {
+    /// The bulk of a chunk: what [`Lzma::decode`] does, without a check for each byte. It stops where a symbol might
+    /// need more input or room than the chunk has left, and leaves the rest to the caller. The bits of literals, lengths
+    /// and distances are as good as random, so they are taken without branches; a wrong guess costs more than a bit.
+    #[inline(never)]
+    fn quick(&mut self, rc: &mut Rc, out: &mut Vec<u8>, base: usize, end: usize) -> R<()> {
+        use std::hint::select_unpredictable as pick;
+        let [mut rep0, mut rep1, mut rep2, mut rep3] = self.reps;
+        let mut state = self.state;
+        if rc.src.len() < rc.at + SYMBOL_IN || end - out.len() < SYMBOL_OUT || out.capacity() < end || state >= STATES {
+            return Ok(());
+        }
+        let (lc, pb_mask, lp_mask) = (self.lc, (1usize << self.pb) - 1, (1usize << self.lp) - 1);
+        assert!(lc <= 8 && pb_mask < 16 && self.lit.len() >= (lp_mask + 1) * (0x300 << lc));
+        let lit = self.lit.as_mut_ptr();
+        let (mut range, mut code) = (rc.range, rc.code);
+        // SAFETY: input: a turn begins only while SYMBOL_IN bytes are left, and takes fewer. Output: a turn begins only
+        // while SYMBOL_OUT bytes are left before `end`, which is within the capacity, and writes fewer. Matches: each
+        // distance is checked against the bytes since `base` before it is used, and a literal after a match uses the
+        // distance of that match, or of one in an earlier chunk: `out` only grows. Tables: a tree's index has as many bits as its table;
+        // `state` is below STATES; the literal table's size is checked above.
+        unsafe {
+            let whole_out = out.as_mut_ptr();
+            let first = whole_out.add(base);
+            let mut op = whole_out.add(out.len());
+            let op_last = whole_out.add(end - SYMBOL_OUT);
+            let mut ip = rc.src.as_ptr().add(rc.at);
+            let ip_last = rc.src.as_ptr().add(rc.src.len() - SYMBOL_IN);
+            let mut fault = false;
+
+            macro_rules! normalize {
+                () => {
+                    if range < 1 << 24 {
+                        range <<= 8;
+                        code = (code << 8) | *ip as u32;
+                        ip = ip.add(1);
+                    }
+                };
+            }
+            // the bits of a state
+            macro_rules! of_state {
+                ($t:ident) => { (&raw mut self.$t).cast::<u16>().add(state) };
+                ($t:ident, $pos_state:expr) => { (&raw mut self.$t).cast::<u16>().add(state * 16 + $pos_state) };
+            }
+            // a bit that decides what follows: with a branch
+            macro_rules! branch {
+                ($p:expr) => {{
+                    let p: *mut u16 = $p;
+                    normalize!();
+                    let v = *p as u32;
+                    let bound = (range >> 11) * v;
+                    if code < bound {
+                        range = bound;
+                        *p = (v + ((2048 - v) >> 5)) as u16;
+                        false
+                    } else {
+                        range -= bound;
+                        code -= bound;
+                        *p = (v - (v >> 5)) as u16;
+                        true
+                    }
+                }};
+            }
+            // a bit that is only a value: without one
+            macro_rules! value {
+                ($p:expr) => {{
+                    let p: *mut u16 = $p;
+                    let v = *p as u32;
+                    value!(p, v)
+                }};
+                ($p:expr, $v:expr) => {{
+                    let v: u32 = $v;
+                    normalize!();
+                    let bound = (range >> 11) * v;
+                    let one = code >= bound;
+                    range = pick(one, range.wrapping_sub(bound), bound);
+                    code = pick(one, code.wrapping_sub(bound), code);
+                    // one: v - (v >> 5); zero: v + ((2048 - v) >> 5)
+                    let step = pick(one, v, v.wrapping_sub(2048 - 31)) as i32 >> 5;
+                    *$p = v.wrapping_sub(step as u32) as u16;
+                    one
+                }};
+            }
+            // the bits of a tree, highest first: both probabilities that may come next are read before the bit is known
+            macro_rules! tree {
+                ($p:expr, $($bit:literal)+) => {{
+                    let t: *mut u16 = $p;
+                    let mut m = 1usize;
+                    let mut v = *t.add(1) as u32;
+                    $(
+                        let _ = $bit;
+                        let next = t.add(m << 1);
+                        let (v0, v1) = (*next as u32, *next.add(1) as u32);
+                        let one = value!(t.add(m), v);
+                        v = pick(one, v1, v0);
+                        m = (m << 1) + one as usize;
+                    )+
+                    let one = value!(t.add(m), v);
+                    (m << 1) + one as usize
+                }};
+            }
+            macro_rules! length {
+                ($l:expr, $pos_state:expr) => {{
+                    let l: *mut Len = $l;
+                    if !branch!(&raw mut (*l).choice) {
+                        tree!((&raw mut (*l).low[$pos_state]).cast::<u16>(), 0 1) - 8
+                    } else if !branch!(&raw mut (*l).choice2) {
+                        tree!((&raw mut (*l).mid[$pos_state]).cast::<u16>(), 0 1)
+                    } else {
+                        tree!((&raw mut (*l).high).cast::<u16>(), 0 1 2 3 4 5 6) - 256 + 16
+                    }
+                }};
+            }
+
+            while op <= op_last && ip <= ip_last {
+                let pos = op.offset_from(first) as usize;
+                let pos_state = pos & pb_mask;
+                if !branch!(of_state!(is_match, pos_state)) {
+                    let prev = if pos != 0 { *op.sub(1) as usize } else { 0 };
+                    let probs = lit.add((((pos & lp_mask) << lc) + (prev >> (8 - lc))) * 0x300);
+                    let symbol = if state < 7 {
+                        state = state.saturating_sub(3);
+                        tree!(probs, 0 1 2 3 4 5 6)
+                    } else {
+                        state -= if state < 10 { 3 } else { 6 };
+                        // the byte at the last distance leads as long as it was right
+                        let mut lead = (*op.sub(rep0 as usize + 1) as usize) << 1;
+                        let (mut offs, mut of_lead, mut m) = (0x100usize, lead & 0x100, 1usize);
+                        let mut at = probs.add(0x100 + of_lead + 1);
+                        let mut v = *at as u32;
+                        macro_rules! led {
+                            ($($bit:literal)+) => {$(
+                                let _ = $bit;
+                                lead <<= 1;
+                                let (offs0, offs1) = (offs ^ of_lead, of_lead);
+                                let (lead0, lead1) = (lead & offs0, lead & offs1);
+                                let (at0, at1) = (probs.add(offs0 + lead0 + (m << 1)), probs.add(offs1 + lead1 + (m << 1) + 1));
+                                let (v0, v1) = (*at0 as u32, *at1 as u32);
+                                let one = value!(at, v);
+                                offs = pick(one, offs1, offs0);
+                                of_lead = pick(one, lead1, lead0);
+                                at = pick(one, at1, at0);
+                                v = pick(one, v1, v0);
+                                m = (m << 1) + one as usize;
+                            )+};
+                        }
+                        led!(0 1 2 3 4 5 6);
+                        let _ = (offs, of_lead);
+                        let one = value!(at, v);
+                        (m << 1) + one as usize
+                    };
+                    *op = symbol as u8;
+                    op = op.add(1);
+                    continue;
+                }
+                let len;
+                if branch!(of_state!(is_rep)) {
+                    if !branch!(of_state!(is_rep_g0)) {
+                        if !branch!(of_state!(is_rep0_long, pos_state)) {
+                            if rep0 as usize >= pos {
+                                fault = true;
+                                break;
+                            }
+                            state = if state < 7 { 9 } else { 11 };
+                            *op = *op.sub(rep0 as usize + 1);
+                            op = op.add(1);
+                            continue;
+                        }
+                    } else {
+                        let dist;
+                        if !branch!(of_state!(is_rep_g1)) {
+                            dist = rep1;
+                        } else {
+                            if !branch!(of_state!(is_rep_g2)) {
+                                dist = rep2;
+                            } else {
+                                dist = rep3;
+                                rep3 = rep2;
+                            }
+                            rep2 = rep1;
+                        }
+                        rep1 = rep0;
+                        rep0 = dist;
+                    }
+                    len = length!(&raw mut self.rep_len, pos_state) + 2;
+                    state = if state < 7 { 8 } else { 11 };
+                } else {
+                    rep3 = rep2;
+                    rep2 = rep1;
+                    rep1 = rep0;
+                    let l = length!(&raw mut self.len, pos_state);
+                    len = l + 2;
+                    state = if state < 7 { 7 } else { 10 };
+                    let slot = tree!((&raw mut self.slot[l.min(3)]).cast::<u16>(), 0 1 2 3 4) as u32 - 64;
+                    if slot < 4 {
+                        rep0 = slot;
+                    } else {
+                        let direct = (slot >> 1) - 1;
+                        let mut dist = (2 | (slot & 1)) << direct;
+                        if slot < 14 {
+                            let t = (&raw mut self.special).cast::<u16>().add((dist - slot) as usize);
+                            let mut m = 1usize;
+                            for i in 0..direct {
+                                let bit = value!(t.add(m - 1));
+                                m = (m << 1) + bit as usize;
+                                dist += (bit as u32) << i;
+                            }
+                        } else {
+                            let mut v = 0u32;
+                            for _ in 0..direct - 4 {
+                                normalize!();
+                                range >>= 1;
+                                code = code.wrapping_sub(range);
+                                let t = 0u32.wrapping_sub(code >> 31);
+                                code = code.wrapping_add(range & t);
+                                v = (v << 1).wrapping_add(t.wrapping_add(1));
+                            }
+                            dist = dist.wrapping_add(v << 4);
+                            let t = (&raw mut self.align).cast::<u16>();
+                            let mut m = 1usize;
+                            for i in 0..4 {
+                                let bit = value!(t.add(m - 1));
+                                m = (m << 1) + bit as usize;
+                                dist = dist.wrapping_add((bit as u32) << i);
+                            }
+                        }
+                        rep0 = dist;
+                    }
+                }
+                if rep0 as usize >= pos {
+                    fault = true;
+                    break;
+                }
+                let dist = rep0 as usize + 1;
+                let stop = op.add(len);
+                if dist >= 16 {
+                    let mut from = op.sub(dist).cast_const();
+                    loop {
+                        std::ptr::copy_nonoverlapping(from, op, 16);
+                        op = op.add(16);
+                        from = from.add(16);
+                        if op >= stop { break; }
+                    }
+                } else if dist == 1 {
+                    std::ptr::write_bytes(op, *op.sub(1), len);
+                } else {
+                    // the pattern byte by byte until a whole number of it is 16 bytes or more, then in steps
+                    let whole = dist * 16usize.div_ceil(dist);
+                    let from = op.sub(dist);
+                    let alone = len.min(whole - dist);
+                    for i in 0..alone {
+                        *op.add(i) = *from.add(i);
+                    }
+                    op = op.add(alone);
+                    while op < stop {
+                        std::ptr::copy_nonoverlapping(op.sub(whole), op, 16);
+                        op = op.add(16);
+                    }
+                }
+                op = stop;
+            }
+            rc.at = ip.offset_from(rc.src.as_ptr()) as usize;
+            out.set_len(op.offset_from(whole_out) as usize);
+            if fault {
+                return Err(XzError("distance past the start"));
+            }
+        }
+        (rc.range, rc.code) = (range, code);
+        self.state = state;
+        self.reps = [rep0, rep1, rep2, rep3];
+        Ok(())
+    }
+}
+
 /// The caller checked the dictionary and the remaining chunk length. For overlapping
 /// copies, every completed copy extends the pattern available at its original start.
 #[inline]
@@ -441,6 +726,10 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "xz_tests.rs"]
+mod made;
 
 #[cfg(test)]
 mod tests {
