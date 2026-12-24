@@ -21,8 +21,9 @@
 //! A mark only makes a texture suspect. The submission that names it (the scans run before
 //! [`Title::begin_sync`]) reads its kept levels again, whole when bytes were written, by its samples
 //! otherwise; a suspect no scan names is read a little later if an entry shows it. The new contents
-//! go into a new host texture, filled before the entries show it (`incoming.rs`), never into one
-//! that work in flight reads; a texture that changes all the time is still written in place.
+//! go into a new host texture, filled before the entries show it (`incoming.rs`); a texture that
+//! changes all the time is still written in place, and with `BAREMETAL_TEXTURE_SWAP_WAIT` any is that
+//! can be (`swap.rs`).
 //!
 //! What is left to the scanner: stores by title code, and buffer writes by shaders, into a texture
 //! that is neither small nor placed lately. A copy the GPU makes is heard once it has run, so work
@@ -829,7 +830,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // One that waits for its first write or was written in place already goes on so. A kept
         // covered one never does: what it shows is not what its block holds.
         let kept = self.kept.contains(key);
-        let hot = !kept && (t.hot_until == u64::MAX || t.hot_until != 0 && t.uploads > 1);
+        let hot = !kept && (t.hot_until == u64::MAX || t.hot_until != 0 && t.uploads > t.first_uploads);
         // Not one whose finest levels are gone: what is there now does not fill the copy it has,
         // which would keep the last picture ([`incoming::lost`]).
         let size = t.sync_size();

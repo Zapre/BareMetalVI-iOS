@@ -171,6 +171,7 @@ fn a_table_in_a_reused_block_is_read_before_the_work_that_packs_it() {
     for on in [false, true] {
         for view_first in [false, true] {
             let mut s = Tables::new(on);
+            s.t.incoming.swap.on = false;
             let key = s.place(0, 0x3000);
             s.submit(&[key]);
             assert_eq!(s.texel(0), 0x11);
@@ -289,6 +290,7 @@ pub(super) fn rest(s: &mut Scene) {
 fn a_finished_storage_read_shows_when_the_texture_is_named() {
     for on in [false, true] {
         let mut s = large(on);
+        s.t.incoming.swap.on = false;
         rest(&mut s);
         let (last, since) = (s.shown(), s.step());
         // No entry shows it to a shader the scans cannot follow.
@@ -390,6 +392,7 @@ fn pages_mapped_anew_are_compared() {
 #[test]
 fn a_texture_that_changes_all_the_time_is_written_in_place() {
     let mut s = Tables::new(true);
+    s.t.incoming.swap.on = false;
     let key = s.place(0, 0x3000);
     s.submit(&[key]);
     s.rest();

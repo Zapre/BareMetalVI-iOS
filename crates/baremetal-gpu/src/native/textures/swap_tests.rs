@@ -129,23 +129,34 @@ fn a_turn_comes_however_busy_the_gpu_is() {
     assert_eq!((s.dropped(), s.texel(s.floor())), (s.floor(), 7), "the last contents");
 }
 
-/// No wait lasts longer than the limit, whatever the GPU does.
+/// No wait lasts longer than the limit, whatever the GPU does. One with a mark has four times as long:
+/// it ends by itself, and at three pictures a second only after a second or more.
 #[test]
 fn the_limit_ends_a_wait() {
-    let mut s = scene(true, true);
-    s.t.incoming.swap.limit = Duration::from_millis(40);
-    let had = s.shown();
-    s.map(finest(&s), s.info.size);
-    s.t.sync_dirty();
-    assert_eq!(s.shown(), had);
-    std::thread::sleep(Duration::from_millis(50));
-    s.t.sync_dirty();
-    assert_eq!((s.dropped(), s.t.incoming.swap.tally.at_limit), (s.floor(), 1));
+    for marked in [false, true] {
+        let mut s = scene(true, true);
+        s.t.host.backend.ahead.set(marked);
+        let later = |s: &mut Scene, seconds| {
+            s.t.incoming.swap.waiting.get_mut(&KEY).expect("waits").turn.since -= Duration::from_secs(seconds);
+            s.t.sync_dirty();
+        };
+        let had = s.shown();
+        s.map(finest(&s), s.info.size);
+        s.t.sync_dirty();
+        assert_eq!(s.shown(), had);
+        s.t.incoming.swap.limit = Duration::from_secs(10);
+        later(&mut s, 11);
+        assert_eq!(s.shown() == had, marked);
+        if marked {
+            later(&mut s, 30);
+        }
+        assert_eq!((s.dropped(), s.t.incoming.swap.tally.at_limit), (s.floor(), 1));
+    }
 }
 
 /// The foreign case: the block is given to another texture of the same description while the last one
-/// waits for its finer level. New work must not see the last one: the new one is shown at once,
-/// filled and resident first, and the one that waited never.
+/// waits for its finer level. No work must see the last one: the levels of the new one that the copy
+/// shown has go into it at once, and its finest level comes with the turn.
 #[test]
 fn another_texture_in_the_same_block_is_shown_at_once() {
     for on in [false, true] {
@@ -155,12 +166,13 @@ fn another_texture_in_the_same_block_is_shown_at_once() {
         let since = s.step();
         s.memory.fill(0x44);
         look_again(&mut s);
-        assert_eq!((s.dropped(), s.texel(s.floor()), s.texel(10)), (s.floor(), 0x44, 0x44), "on: {on}");
-        assert_eq!(in_order(&s.t, s.shown()), on, "resident for the work that reads it");
+        let dropped = s.floor() + usize::from(on);
+        assert_eq!((s.dropped(), s.texel(dropped), s.texel(10)), (dropped, 0x44, 0x44), "on: {on}");
         s.t.host.backend.work.set(Some((99, 98)));
         s.t.sync_dirty();
         s.t.sync_dirty();
-        assert_eq!(s.texel(10), 0x44);
+        assert_eq!((s.dropped(), s.texel(s.floor()), s.texel(10)), (s.floor(), 0x44, 0x44));
+        assert_eq!(in_order(&s.t, s.shown()), on, "resident for the work that reads it");
         // Each entry written since shows the texture of 0x44.
         let steps = s.t.host.backend.steps.borrow();
         let texels = s.t.host.backend.texels.borrow();
@@ -188,7 +200,8 @@ fn a_finer_level_is_written_into_the_texture_that_is_shown() {
 }
 
 /// The table case: a small texture of one level that work reads once. It never waits: the first work
-/// after the title wrote it reads the new one, which is resident by then.
+/// after the title wrote it reads the new contents, and so does work in flight, as on the console,
+/// where it had named them before the host read them.
 #[test]
 fn a_small_table_is_new_for_the_next_work() {
     for on in [false, true] {
@@ -203,8 +216,8 @@ fn a_small_table_is_new_for_the_next_work() {
         s.fill(0x3000, 0x22);
         marks::note(s.address(0x3000), 256);
         s.submit(&[key]);
-        assert_eq!((s.texel(0), s.texel_of(had)), (0x22, 0x11), "and work in flight has the last one");
-        assert_eq!(in_order(&s.t, s.shown(0)), on);
+        assert_eq!((s.texel(0), s.shown(0) == had), (0x22, on));
+        assert_eq!(s.texel_of(had), if on { 0x22 } else { 0x11 }, "for work in flight");
         assert_eq!(s.t.incoming.swap.held(), (0, 0));
     }
 }

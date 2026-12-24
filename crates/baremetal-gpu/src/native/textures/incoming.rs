@@ -662,11 +662,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 return None;
             }
         };
-        if why == Why::Changed && dropped == t.dropped && self.goes_in_place(r, dropped) {
-            self.drop_wish(r.key);
-            self.written_in_place(r.key);
-            r.own = None;
-            return None;
+        if !r.same_levels && why != Why::Shrunk && dropped <= t.dropped && self.goes_in_place(r, dropped) {
+            if dropped == t.dropped {
+                self.drop_wish(r.key);
+                self.written_in_place(r.key);
+                r.own = None;
+                return None;
+            }
+            self.write_levels_it_has(r, dropped);
+            r.same_levels = true;
         }
         let Some(desc) = t.info.host_desc_without(dropped) else {
             self.drop_wish(r.key);

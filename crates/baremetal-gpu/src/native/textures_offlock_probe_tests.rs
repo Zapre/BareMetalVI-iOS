@@ -34,6 +34,7 @@ fn tracked(memory: &[u8], key: usize) -> Tracked<Recording> {
         last: Some(crate::native::content_hash::hash(memory)),
         parts: Default::default(),
         uploads: 2,
+        first_uploads: 1,
         uploaded_mips: 1,
         hot_until: 100,
         probe: Some(crate::native::content_hash::hash(memory)),
