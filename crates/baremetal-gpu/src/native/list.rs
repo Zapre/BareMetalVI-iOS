@@ -954,6 +954,8 @@ pub struct Binding {
     pub memory_uses: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
     pub texture_indices: Vec<StageTextureIndex>,
+    /// The other texture indices the stage samples through that a draw's constants and buffers give.
+    pub texture_words: TextureWords,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
     /// when `ps` is `None` because the pixel shader had no user-data or root views of its own).
     pub ps_heap_access: Option<StageHeapAccess>,
@@ -1055,6 +1057,178 @@ pub struct StageTextureIndex {
     /// Found only by #230's wider analysis (a word a lane picks among several, a view base or a
     /// slot stride): followed only with `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS`.
     pub wide: bool,
+}
+
+/// One step of the arithmetic a stage finds texture indices by; the numbers are of earlier steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordStep {
+    Const(u32),
+    /// Dword `dword` of root constants `slot`.
+    Root { slot: u8, dword: u32 },
+    /// The dword at the byte offset step `at` gives in the raw buffer view (or constant buffer) of
+    /// entry `entry` of root table `table`.
+    Word { table: u8, entry: u32, at: u16 },
+    /// A number that differs from pixel to pixel, which picks a material's slot: each of the first
+    /// [`TEXTURE_INDEX_SLOTS`] in turn.
+    Slot,
+    Add(u16, u16),
+    Sub(u16, u16),
+    Mul(u16, u16),
+    And(u16, u16),
+    Or(u16, u16),
+    Shl(u16, u16),
+    LShr(u16, u16),
+}
+
+impl WordStep {
+    /// The steps it reads.
+    fn of(self) -> [Option<u16>; 2] {
+        match self {
+            WordStep::Const(_) | WordStep::Root { .. } | WordStep::Slot => [None; 2],
+            WordStep::Word { at, .. } => [Some(at), None],
+            WordStep::Add(a, b) | WordStep::Sub(a, b) | WordStep::Mul(a, b) | WordStep::And(a, b) | WordStep::Or(a, b)
+            | WordStep::Shl(a, b) | WordStep::LShr(a, b) => [Some(a), Some(b)],
+        }
+    }
+
+    fn renumbered(self, to: impl Fn(u16) -> u16) -> Self {
+        use WordStep::*;
+        match self {
+            Const(_) | Root { .. } | Slot => self,
+            Word { table, entry, at } => Word { table, entry, at: to(at) },
+            Add(a, b) => Add(to(a), to(b)),
+            Sub(a, b) => Sub(to(a), to(b)),
+            Mul(a, b) => Mul(to(a), to(b)),
+            And(a, b) => And(to(a), to(b)),
+            Or(a, b) => Or(to(a), to(b)),
+            Shl(a, b) => Shl(to(a), to(b)),
+            LShr(a, b) => LShr(to(a), to(b)),
+        }
+    }
+}
+
+/// The texture indices a stage samples through that no [`StageTextureIndex`] says: words found through
+/// words of other buffers, at any arithmetic a processor can do for the whole draw (a person's material
+/// number times 100 bytes, that number itself read from the person's block), or for each material slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextureWords {
+    /// Each step after those it reads: first those that say where the material is (`whole` of them),
+    /// then the index words and what differs from slot to slot.
+    steps: Vec<WordStep>,
+    whole: u16,
+    /// The steps before `whole` that a later one reads: with the same values the same textures are named.
+    edge: Vec<u16>,
+    /// The steps whose value is a texture index.
+    pub indices: Vec<u16>,
+    /// Whether an index differs from slot to slot.
+    slots: bool,
+    /// Samples whose index the analysis follows neither here nor in [`Binding::texture_indices`].
+    pub lost: u32,
+}
+
+impl TextureWords {
+    /// The most steps kept for one stage.
+    const MOST: usize = 1024;
+
+    pub(crate) fn step(&mut self, step: WordStep) -> Option<u16> {
+        if let Some(at) = self.steps.iter().position(|s| *s == step) {
+            return Some(at as u16);
+        }
+        (self.steps.len() < Self::MOST).then(|| {
+            self.steps.push(step);
+            self.steps.len() as u16 - 1
+        })
+    }
+
+    /// The words found: steps nothing reads left out, and the others in the order of [`Self::steps`].
+    pub(crate) fn done(self) -> Self {
+        let n = self.steps.len();
+        // What each step is needed for, and whether it differs from slot to slot.
+        let (mut used, mut inner, mut lane) = (vec![false; n], vec![false; n], vec![false; n]);
+        for &i in &self.indices {
+            used[usize::from(i)] = true;
+        }
+        for i in (0..n).rev() {
+            if !used[i] {
+                continue;
+            }
+            for of in self.steps[i].of().into_iter().flatten().map(usize::from) {
+                (used[of], inner[of]) = (true, true);
+            }
+        }
+        for i in 0..n {
+            lane[i] = self.steps[i] == WordStep::Slot || self.steps[i].of().into_iter().flatten().any(|o| lane[usize::from(o)]);
+        }
+        let first = |i: usize| inner[i] && !lane[i];
+        let order: Vec<usize> = (0..n).filter(|&i| used[i] && first(i)).chain((0..n).filter(|&i| used[i] && !first(i))).collect();
+        let whole = order.iter().filter(|&&i| first(i)).count();
+        let mut to = vec![0u16; n];
+        for (new, &old) in order.iter().enumerate() {
+            to[old] = new as u16;
+        }
+        let number = |i: u16| to[usize::from(i)];
+        let steps: Vec<WordStep> = order.iter().map(|&i| self.steps[i].renumbered(number)).collect();
+        let mut edge: Vec<u16> = steps[whole..].iter().flat_map(|s| s.of()).flatten().filter(|&o| usize::from(o) < whole).collect();
+        edge.sort_unstable();
+        edge.dedup();
+        let mut indices: Vec<u16> = self.indices.iter().map(|&i| number(i)).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let slots = self.indices.iter().any(|&i| lane[usize::from(i)]);
+        Self { steps, whole: whole as u16, edge, indices, slots, lost: self.lost }
+    }
+
+    /// The texture indices for a draw: `root` gives a dword of its root constants, `word` the dword at a
+    /// byte offset of the buffer of a table's entry; `found` gets each index and the slot it is of. An index
+    /// one of whose words cannot be read is left out. Once it is known where the material is, `again` is asked,
+    /// with a number of that place, whether to go on. `values` is kept between calls for its room.
+    pub fn follow(
+        &self,
+        values: &mut Vec<Option<u32>>,
+        mut root: impl FnMut(u8, u32) -> Option<u32>,
+        mut word: impl FnMut(u8, u32, u32) -> Option<u32>,
+        again: impl FnOnce(u64) -> bool,
+        mut found: impl FnMut(u32, u32),
+    ) {
+        values.clear();
+        values.resize(self.steps.len(), None);
+        let mut run = |from: usize, to: usize, lane: u32, values: &mut Vec<Option<u32>>| {
+            for i in from..to {
+                let of = |n: u16| values[usize::from(n)];
+                let two = |a: u16, b: u16| Some((of(a)?, of(b)?));
+                values[i] = match self.steps[i] {
+                    WordStep::Const(k) => Some(k),
+                    WordStep::Root { slot, dword } => root(slot, dword),
+                    WordStep::Word { table, entry, at } => of(at).and_then(|at| word(table, entry, at)),
+                    WordStep::Slot => Some(lane),
+                    WordStep::Add(a, b) => two(a, b).map(|(a, b)| a.wrapping_add(b)),
+                    WordStep::Sub(a, b) => two(a, b).map(|(a, b)| a.wrapping_sub(b)),
+                    WordStep::Mul(a, b) => two(a, b).map(|(a, b)| a.wrapping_mul(b)),
+                    WordStep::And(a, b) => two(a, b).map(|(a, b)| a & b),
+                    WordStep::Or(a, b) => two(a, b).map(|(a, b)| a | b),
+                    WordStep::Shl(a, b) => two(a, b).and_then(|(a, b)| a.checked_shl(b)),
+                    WordStep::LShr(a, b) => two(a, b).and_then(|(a, b)| a.checked_shr(b)),
+                };
+            }
+        };
+        let whole = usize::from(self.whole);
+        run(0, whole, 0, values);
+        let place = self.edge.iter().fold(self as *const Self as u64, |h, &e| {
+            let value = values[usize::from(e)].map_or(u64::MAX, u64::from);
+            (h.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95)
+        });
+        if !again(place) {
+            return;
+        }
+        for lane in 0..if self.slots { TEXTURE_INDEX_SLOTS } else { 1 } {
+            run(whole, self.steps.len(), lane, values);
+            for &n in &self.indices {
+                if let Some(index) = values[usize::from(n)] {
+                    found(index, lane);
+                }
+            }
+        }
+    }
 }
 
 /// The material slots a [`StageTextureIndex`] with a stride is followed over.
@@ -1168,6 +1342,7 @@ impl Binding {
             // The only `memory_writes` this host takes (`shaders::unsupported`).
             memory_uses: shader.memory_writes,
             texture_indices: info.texture_indices,
+            texture_words: info.texture_words,
             ps_heap_access: None,
             split_mesh: false,
             name: "".into(),
@@ -1234,6 +1409,7 @@ struct DxilInfo {
     buffer_only: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
+    texture_words: TextureWords,
 }
 
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
@@ -1261,6 +1437,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             buffer_only: false,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
+            texture_words: TextureWords::default(),
         })
 }
 
@@ -1328,9 +1505,12 @@ fn scan_dxil_info(
         Sub(u32, u32),
         LShr(u32, u32),
         Shl(u32, u32),
+        Mul(u32, u32),
         And(u32, u32),
         Select(u32, u32),
         Phi(u32, u16),
+        /// A value as the first lane, or another one, has it.
+        First(u32),
     }
 
     struct HeapHandle {
@@ -1378,11 +1558,14 @@ fn scan_dxil_info(
     let mut fn_annotate: Option<u64> = None;
     let mut fn_cbuf_load_i32: Option<u64> = None;
     let mut fn_raw_buf_load_f32: Option<u64> = None;
+    let mut fn_first_lane: Option<u64> = None;
+    let mut fn_lane_at: Option<u64> = None;
     let mut texture_reads = Vec::new();
     let mut stage_unbounded = false;
     let mut stage_unbounded_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
     let mut texture_indices = Vec::new();
+    let mut texture_words = TextureWords::default();
     let mut scratch = Vec::new();
     let mut ops = Vec::new();
 
@@ -1559,6 +1742,10 @@ fn scan_dxil_info(
                                             fn_annotate = Some(val_id);
                                         } else if scratch == b"dx.op.cbufferLoadLegacy.i32" {
                                             fn_cbuf_load_i32 = Some(val_id);
+                                        } else if scratch == b"dx.op.waveReadLaneFirst.i32" {
+                                            fn_first_lane = Some(val_id);
+                                        } else if scratch == b"dx.op.waveReadLaneAt.i32" {
+                                            fn_lane_at = Some(val_id);
                                         } else if scratch == b"dx.op.rawBufferLoad.f32" {
                                             fn_raw_buf_load_f32 = Some(val_id);
                                         } else if scratch.starts_with(b"dx.op.textureLoad.")
@@ -1645,6 +1832,7 @@ fn scan_dxil_info(
                                             let node = match ops[2] {
                                                 0 => Node::Add(a, b),
                                                 1 => Node::Sub(a, b),
+                                                2 => Node::Mul(a, b),
                                                 7 => Node::Shl(a, b),
                                                 8 => Node::LShr(a, b),
                                                 10 => Node::And(a, b),
@@ -1806,6 +1994,8 @@ fn scan_dxil_info(
                                                     }
                                                     _ => Node::Other,
                                                 }
+                                            } else if (Some(callee) == fn_first_lane && ops.len() == 6) || (Some(callee) == fn_lane_at && ops.len() == 7) {
+                                                Node::First(u32::try_from(arg(1)?).ok()?)
                                             } else if Some(callee) == fn_create_from_heap && ops.len() == 8 {
                                                 let idx_val = u32::try_from(arg(1)?).ok()?;
                                                 match const_raw(arg(2)?) {
@@ -2155,27 +2345,146 @@ fn scan_dxil_info(
                             let wide = picked || base_view.is_some() || stride != 0;
                             Some(StageTextureIndex { table, entry, constants, dword, mask, byte_offset, base_view, stride, wide })
                         };
+                        // The root constants' dword a user-data dword is.
+                        let root_dword = |word: u32| {
+                            user_data.iter().find(|u| u.index == word && u.root == RootType::Constants).map(|u| (u.slot, u.dword))
+                        };
+                        // The number of bits every value a phi merges is shifted up by.
+                        let one_shift = |v: u32| -> Option<u32> {
+                            let Node::Phi(start, len) = node_of(v)? else { return None };
+                            let mut of = phi_args.iter().skip(start as usize).take(usize::from(len)).map(|&a| match node_of(a)? {
+                                Node::Shl(_, k) => constant(k),
+                                _ => None,
+                            });
+                            let first = of.next()??;
+                            of.all(|k| k == Some(first)).then_some(first)
+                        };
                         // Recognize the translated 32-byte resource-heap index of a loaded word,
                         // or of each of the words a lane picks from (a material slot's, #230).
-                        let loaded_textures = |index, out: &mut Vec<StageTextureIndex>| {
-                            let Some(Node::LShr(address, shift)) = node_of(index) else { return };
-                            let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return };
-                            let Some(Node::Shl(word, up)) = node_of(shifted) else { return };
-                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
-                                return;
+                        // Whether it has that form.
+                        let loaded_textures = |index, out: &mut Vec<StageTextureIndex>, words_out: &mut TextureWords| -> bool {
+                            // The host's null in its place unless the view there is of the kind sampled.
+                            let guarded = match node_of(index) {
+                                Some(Node::Select(index, null)) if constant(null).is_some() => Some(skip_null_guard(index)),
+                                _ => None,
+                            };
+                            let Some(Node::LShr(address, shift)) = node_of(guarded.unwrap_or(index)) else { return false };
+                            let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return false };
+                            if add != 0 || constant(shift) != Some(5) {
+                                return false;
                             }
-                            let mut words = vec![(word, false)];
+                            // The shifted word itself, or the first lane's of it (all lanes', for a helper lane).
+                            let mut shifts = vec![shifted];
+                            let mut words = Vec::new();
                             for _ in 0..TEXTURE_INDEX_WORDS {
-                                let Some((w, picked)) = words.pop() else { return };
+                                let Some(v) = shifts.pop() else { break };
+                                match node_of(v) {
+                                    Some(Node::First(x)) => shifts.push(x),
+                                    Some(Node::Select(t, f)) => shifts.extend([t, f]),
+                                    Some(Node::Shl(word, up)) if constant(up) == Some(5) => words.push((word, guarded.is_some() || shifted != v)),
+                                    _ => return false,
+                                }
+                            }
+                            if !shifts.is_empty() {
+                                return false;
+                            }
+                            words.sort_unstable();
+                            words.dedup();
+                            for _ in 0..TEXTURE_INDEX_WORDS {
+                                let Some((w, picked)) = words.pop() else { return true };
                                 match node_of(w) {
                                     Some(Node::Select(t, f)) => words.extend([(t, true), (f, true)]),
+                                    Some(Node::First(x)) => words.push((x, true)),
                                     Some(Node::Phi(start, len)) => words.extend(
                                         phi_args.iter().skip(start as usize).take(usize::from(len)).map(|&a| (a, true)),
                                     ),
-                                    _ => out.extend(loaded_word(w, picked)),
+                                    _ => {
+                                        let exact = loaded_word(w, picked);
+                                        out.extend(exact);
+                                        if exact.is_none_or(|e| e.wide) {
+                                            let mut lane = None;
+                                            let of = uniform(w, 0, &node_of, &constant, &raw_view, &root_dword, &one_shift, &mut lane, words_out);
+                                            match of {
+                                                Some(n) => words_out.indices.push(n),
+                                                None if exact.is_none() => words_out.lost += 1,
+                                                None => {}
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                            true
                         };
+                        /// The step of `out` that gives value `v`, if it is made of constants, root constants
+                        /// and words of buffers, and of one number `lane` that differs from pixel to pixel and
+                        /// picks a slot: scaled to 4 bytes or more. Buffer words below it are not taken for one.
+                        #[allow(clippy::too_many_arguments)]
+                        fn uniform(
+                            v: u32,
+                            depth: u8,
+                            node: &dyn Fn(u32) -> Option<Node>,
+                            constant: &dyn Fn(u32) -> Option<u32>,
+                            raw_view: &dyn Fn(u32) -> Option<(u8, u32)>,
+                            root: &dyn Fn(u32) -> Option<(u8, u32)>,
+                            one_shift: &dyn Fn(u32) -> Option<u32>,
+                            lane: &mut Option<u32>,
+                            out: &mut TextureWords,
+                        ) -> Option<u16> {
+                            if let Some(k) = constant(v) {
+                                return out.step(WordStep::Const(k));
+                            }
+                            if depth > 24 {
+                                return None;
+                            }
+                            let mut of = |v, out: &mut TextureWords| uniform(v, depth + 1, node, constant, raw_view, root, one_shift, lane, out);
+                            let step = match node(v)? {
+                                Node::UserDword(word) => root(word).map(|(slot, dword)| WordStep::Root { slot, dword })?,
+                                Node::RawBits { index, offset } => {
+                                    let (table, entry) = raw_view(index)?;
+                                    WordStep::Word { table, entry, at: of(offset, out)? }
+                                }
+                                Node::Add(a, b) => WordStep::Add(of(a, out)?, of(b, out)?),
+                                Node::Sub(a, b) => WordStep::Sub(of(a, out)?, of(b, out)?),
+                                Node::And(a, b) => WordStep::And(of(a, out)?, of(b, out)?),
+                                Node::Or(a, b) => WordStep::Or(of(a, out)?, of(b, out)?),
+                                Node::LShr(a, b) => WordStep::LShr(of(a, out)?, of(b, out)?),
+                                Node::First(a) => return of(a, out),
+                                Node::Select(a, b) => {
+                                    // A helper lane's own, or the first lane's of the same.
+                                    let same = matches!(node(b), Some(Node::First(f)) if f == a);
+                                    return if same { of(a, out) } else { None };
+                                }
+                                Node::Shl(a, k) | Node::Mul(a, k) => {
+                                    let shifts = matches!(node(v), Some(Node::Shl(..)));
+                                    let whole = of(a, out).and_then(|a| Some((a, of(k, out)?)));
+                                    let (a, k) = match whole {
+                                        Some(whole) => whole,
+                                        None => {
+                                            // A factor may stand on either side.
+                                            let (x, k) = match (constant(k), constant(a)) {
+                                                (Some(k), _) => (a, k),
+                                                (None, Some(a)) if !shifts => (k, a),
+                                                _ => return None,
+                                            };
+                                            let fits = if shifts { (2..=8).contains(&k) } else { (4..=4096).contains(&k) && k.is_multiple_of(4) };
+                                            if !fits || lane.is_some_and(|l| l != x) {
+                                                return None;
+                                            }
+                                            *lane = Some(x);
+                                            (out.step(WordStep::Slot)?, out.step(WordStep::Const(k))?)
+                                        }
+                                    };
+                                    if shifts { WordStep::Shl(a, k) } else { WordStep::Mul(a, k) }
+                                }
+                                Node::Phi(..) => {
+                                    let k = one_shift(v).filter(|k| (2..=8).contains(k) && lane.is_none_or(|l| l == v))?;
+                                    *lane = Some(v);
+                                    WordStep::Shl(out.step(WordStep::Slot)?, out.step(WordStep::Const(k))?)
+                                }
+                                _ => return None,
+                            };
+                            out.step(step)
+                        }
                         // What a heap index is made of (`typed_entries::in_a_table`).
                         let made_of = |v: u32, out: &mut Vec<u32>| -> bool {
                             let Some(node) = node_of(v) else { return const_raw(u64::from(v)).is_some() };
@@ -2186,6 +2495,7 @@ fn scan_dxil_info(
                                     out.extend(phi_args.iter().skip(start as usize).take(usize::from(len)));
                                     return len != 0;
                                 }
+                                Node::First(a) => out.push(a),
                                 // A table's address, or a root constant's or another heap's word.
                                 Node::UserDword(word) => {
                                     let mut data = user_data.iter().filter(|u| u.index == word).peekable();
@@ -2201,7 +2511,7 @@ fn scan_dxil_info(
                                     out.extend(of);
                                     return !of.is_empty();
                                 }
-                                Node::UserCbv | Node::UserRow(_) | Node::MemoryTable => return false,
+                                Node::UserCbv | Node::UserRow(_) | Node::MemoryTable | Node::Mul(..) => return false,
                             }
                             true
                         };
@@ -2211,9 +2521,7 @@ fn scan_dxil_info(
                         for handle in heap_handles {
                             let writes = !handle.annotated || handle.writes;
                             let idx_id = skip_null_guard(handle.index);
-                            if handle.sampled && !writes {
-                                loaded_textures(idx_id, &mut texture_indices);
-                            }
+                            let followed = handle.sampled && !writes && loaded_textures(idx_id, &mut texture_indices, &mut texture_words);
                             visiting.clear();
                             seen.clear();
                             local.clear();
@@ -2250,6 +2558,7 @@ fn scan_dxil_info(
                             if bounded {
                                 stage_bounded.extend_from_slice(&local);
                             } else {
+                                texture_words.lost += u32::from(handle.sampled && !writes && !followed);
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
                             }
@@ -2276,6 +2585,7 @@ fn scan_dxil_info(
             bounded: stage_bounded,
         },
         texture_indices,
+        texture_words: texture_words.done(),
     })
 }
 

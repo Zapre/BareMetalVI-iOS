@@ -676,6 +676,8 @@ super::switches! {
         "A texture made without its finest mips gets them once work names it, not when the title maps them (loading)";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TEXTURE_WORDS: Bool = "on", Gpu, Experimental, UnlessZero,
+        "Before draws, prepares textures named through a chain of buffers (skin, clothes, layered things); 0 leaves them black", requires TABLE_TEXTURE_INDICES;
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,

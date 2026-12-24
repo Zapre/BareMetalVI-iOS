@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(any(test, target_vendor = "apple"))]
 mod cloth;
+mod words;
 #[cfg(test)]
 mod scan_tests;
 
@@ -1479,6 +1480,8 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     guest_buf_cache: GuestBufCache,
     /// `BakeScanFastBufs` counted here and flushed on reuse, not once per buffer.
     fast_bufs: u64,
+    /// Scratch and memo of the index words that lie further away ([`words`]).
+    far_words: words::Memo,
     seen_dep_records: HashSet<(u64, usize, usize)>,
     seen_dep_words: HashSet<u64>,
     found: Vec<TableSource>,
@@ -1536,6 +1539,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             record_buf_cache_epoch: crate::resource::object_epoch(),
             guest_buf_cache: HashMap::default(),
             fast_bufs: 0,
+            far_words: words::Memo::default(),
             seen_dep_records: HashSet::default(),
             seen_dep_words: HashSet::default(),
             found: Vec::new(),
@@ -1669,6 +1673,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             record_buf_cache,
             guest_buf_cache,
             fast_bufs,
+            far_words,
             seen_dep_records,
             seen_dep_words,
             found,
@@ -1852,6 +1857,25 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     }
                 }
             }
+        }
+        if prepare && words::on() {
+            let once = fast && !probe_only && deps.is_none();
+            words::name(&title.host, memory, b, heap_start, roots.clone(), far_words, once.then_some(title.sync_serial), |read| {
+                let Some(d) = deps.as_mut() else { return };
+                match read {
+                    words::Read::Record(table, entry, record) if seen_dep_records.insert((table.start, entry, entry + 1)) => {
+                        d.records.push((table.clone(), entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&record))));
+                    }
+                    words::Read::Word(address, word) if seen_dep_words.insert(address) => d.words.push((address, word)),
+                    _ => {}
+                }
+            }, |index| {
+                if fast {
+                    push_bit_index(index, &mut entry.1, seen_bits, count);
+                } else if index < count && seen_indices.insert((heap_start, index)) {
+                    entry.1.push(index);
+                }
+            });
         }
         let hash_mode = deps.as_ref().map_or(HeldHashMode::Legacy, |d| d.hash_mode);
         let has_bufs = bufs.is_some();
