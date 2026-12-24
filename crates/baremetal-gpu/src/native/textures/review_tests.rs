@@ -639,11 +639,12 @@ fn a_read_that_arrives_ends_the_wait_for_good() {
 /// there sees it wrong no longer than a large one that changes all the time is left alone.
 ///
 /// The scanner thread finds what it finds by the clock, in one life and not in the other: it is kept away from the
-/// texture, or the lives differ by its luck (half of the runs did with `BAREMETAL_TEXTURE_FILL_FIRST=1`).
+/// texture, or the lives differ by its luck (half of the runs did with `BAREMETAL_TEXTURE_FILL_FIRST=1`). With it at
+/// work, as on the phone, the second holds all the same.
 #[test]
 fn the_wait_shows_nothing_later_in_random_lives() {
     // For each step whether the picture is what the mapped memory holds, and the longest it was not.
-    let life = |seed: u64, wait: u64| -> (Vec<bool>, u64) {
+    let life = |seed: u64, wait: u64, scanned: bool| -> (Vec<bool>, u64) {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut random = move |n: u64| {
             state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
@@ -684,10 +685,12 @@ fn the_wait_shows_nothing_later_in_random_lives() {
             s.t.host.backend.refuse_textures.set(refused);
             let named = random(4) != 0;
             submit(&mut s.t, if named { &[KEY] } else { &[] });
-            watch(|w| {
-                w.entries.remove(&KEY);
-                w.seen.remove(&KEY);
-            });
+            if !scanned {
+                watch(|w| {
+                    w.entries.remove(&KEY);
+                    w.seen.remove(&KEY);
+                });
+            }
             let is_right = s.texel(s.dropped()) == value;
             right.push(is_right);
             wrong = if is_right || refused { 0 } else { wrong + u64::from(named) };
@@ -696,10 +699,12 @@ fn the_wait_shows_nothing_later_in_random_lives() {
         (right, longest)
     };
     for seed in 1..=30 {
-        let ((before, _), (now, wrong)) = (life(seed, 0), life(seed, REFUSED_LONGEST));
+        let ((before, _), (now, wrong)) = (life(seed, 0, false), life(seed, REFUSED_LONGEST, false));
         let late: Vec<bool> = before.iter().zip(&now).map(|(b, n)| *b && !*n).collect();
         let longest = late.split(|l| !l).map(<[bool]>::len).max().unwrap();
         assert!(longest <= 2, "seed {seed}: {longest} steps later than without the wait");
-        assert!(wrong < LARGE_EVERY, "seed {seed}: named, with room and wrong for {wrong} submissions");
+        for wrong in [wrong, life(seed, REFUSED_LONGEST, true).1] {
+            assert!(wrong < LARGE_EVERY, "seed {seed}: named, with room and wrong for {wrong} submissions");
+        }
     }
 }
