@@ -354,6 +354,78 @@ fn a_wish_ends_with_the_copy_it_was_made_for() {
     assert!(s.t.incoming.wishes.is_empty() && s.t.textures.is_empty());
 }
 
+/// A GPU copy names the top level of a texture made without it. Off, its entry showed the new
+/// texture before it was filled. On, the new one is filled first: from memory, or where that does not
+/// hold the top level (`mapped` in part) with the picture the last copy had. The copy lands in it.
+#[test]
+fn a_texture_given_all_its_levels_for_a_copy_is_filled_before_it_is_shown() {
+    use crate::native::copies::{Copied, Rows, Start, TextureCopy};
+    use crate::native::list::{Cmd, NativeList};
+    let coarse = kept_end(&Scene::new(true, None).info.layout, 1);
+    for (on, whole) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut s = Scene::new(true, (!whole).then_some(coarse));
+        s.t.incoming.fill_copied = on;
+        if whole {
+            assert!(s.t.shrink(KEY) > 0);
+            s.t.sync_dirty();
+        } else {
+            s.memory[coarse..].fill(0);
+        }
+        assert_eq!(s.dropped(), if whole { 2 } else { 1 });
+        let (last, since) = (s.shown(), s.step());
+        let rows = [0x99u8; 4096];
+        let copy = TextureCopy::FromRows {
+            src: Rows { address: rows.as_ptr() as u64, len: rows.len(), row_pitch: 256, slice_pitch: 4096 },
+            dst: (KEY, Start { mip: 0, slice: 0, origin: [0; 3] }),
+            size: [64, 64, 1],
+        };
+        let mut list = NativeList::default();
+        assert_eq!(copy.record(&mut s.t, &mut list, |_, _| {}), Copied::Recorded);
+        let shown = s.shown();
+        assert_ne!(shown, last);
+        let first: Vec<u8> = [0, 1, 2, 10].map(|mip| s.texel(mip)).to_vec();
+        assert_eq!(first, [if on { 0x33 } else { 0 }; 4], "on: {on}, whole: {whole}: as soon as it is shown");
+        assert_eq!(s.seen_empty(since).0.len(), usize::from(!on));
+        assert!(list.cmds.iter().any(|c| matches!(c, Cmd::CopyBufferToTexture { dst, .. } if **dst == shown)), "the copy writes the one that is shown");
+        s.t.sync_dirty();
+        assert_eq!(s.shown(), shown);
+        let finest = if on || whole { 0x33 } else { 0 };
+        assert_eq!((s.texel(0), s.texel(1), s.texel(10)), (finest, 0x33, 0x33), "on: {on}, whole: {whole}");
+        // The GPU's from now on: nothing is read over what the copy wrote.
+        s.memory.fill(0x44);
+        watch(|w| w.dirty.insert(KEY));
+        let step = s.step();
+        s.t.sync_dirty();
+        assert_eq!((s.step(), s.shown()), (step, shown));
+        let t = &s.t.textures[&KEY];
+        assert_eq!((s.t.budget.live, t.dropped, s.t.unloaded.len()), (t.host_bytes, 0, 0));
+    }
+}
+
+/// A level that is missing is the next smaller one with each block four times, also where a side is
+/// odd in blocks or down to one.
+#[test]
+fn a_missing_level_is_made_from_the_next_smaller_one() {
+    let mut s = Scene::new(true, None);
+    assert!(s.t.shrink(KEY) > 0);
+    s.t.sync_dirty();
+    let texture = s.shown();
+    // 256 texels a side: 64 blocks of 16 bytes. Each says where it is.
+    let blocks: Vec<u8> = (0..64 * 64).flat_map(|i| [(i % 64) as u8, (i / 64) as u8].repeat(8)).collect();
+    s.t.host.backend.texels.borrow_mut().insert((texture, 0, 0), blocks);
+    let levels = s.t.levels_for_whole(KEY, &texture, 2).unwrap();
+    assert_eq!(levels.len(), 11);
+    for (mip, side) in [(1, 128), (0, 256)] {
+        let level = levels.iter().find(|l| l.mip == mip).unwrap();
+        assert_eq!((level.row, level.slice_pitch, level.texels.len()), (side * 16, side * side * 16, side * side * 16));
+        let up = side / 64;
+        for (x, y) in [(0, 0), (1, 0), (side - 1, 3), (5, side - 1), (side - 1, side - 1)] {
+            let at = (y * side + x) * 16;
+            assert_eq!(level.texels[at..at + 2], [(x / up) as u8, (y / up) as u8], "level {mip}, block {x} {y}");
+        }
+    }
+}
+
 /// A texture never filled has nothing to keep showing: made again at once, as without the switch.
 #[test]
 fn an_empty_copy_is_replaced_at_once() {
@@ -369,6 +441,8 @@ impl Title<Recording> {
     pub(in crate::native) fn mr_fill_first(&mut self) {
         self.incoming.fill_first = true;
         self.marks = marks::Marks::new(true);
+        // A texture given all its levels takes the picture of its last copy where memory has none.
+        self.host.backend.keep_steps.set(true);
     }
 
     /// 0: a sync; 1: smaller; 2: whole again; 3: a copy names every level.
