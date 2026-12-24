@@ -14,8 +14,11 @@
 //! An [`Output`] asks for frames: the render function is called on the
 //! device's thread with a buffer of interleaved 32-bit floats to fill, and
 //! stops being called when the output is dropped.
+//!
+//! After the app was held up the queue is given the time it missed as silence (`BAREMETAL_SOUND_HALTS`,
+//! [`crate::modules::sound_halts`]); `render` is not called for it.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
@@ -23,6 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+use crate::modules::sound_halts::{self, Fill, Halts};
 
 /// Fills a buffer of interleaved float frames or handles an output failure.
 pub type Render = Box<dyn FnMut(io::Result<&mut [f32]>) + Send>;
@@ -220,7 +225,12 @@ struct QueueCtx {
     state: Arc<MixerState>,
     scratch: UnsafeCell<Vec<f32>>,
     snapshot: UnsafeCell<Vec<Arc<Slot>>>,
+    /// What the device missed while the app was held up, and the buffer that carries it as silence.
+    halts: UnsafeCell<Halts>,
+    silence: Cell<*mut AudioQueueBuffer>,
     bytes: u32,
+    frame_bytes: u32,
+    rate: u32,
     started: AtomicBool,
     closing: AtomicBool,
     enqueue:
@@ -262,6 +272,32 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Gives the device the long silence, `length` of it.
+///
+/// # Safety
+/// In the queue's callback, and the silence is not with the device.
+unsafe fn send_silence(ctx: &QueueCtx, queue: AudioQueueRef, halts: &mut Halts, length: Duration) {
+    // SAFETY: the queue's own buffer, all zeros since it was made, and not with the device.
+    let status = unsafe {
+        let frames = (length.as_micros() * u128::from(ctx.rate)).div_ceil(1_000_000) as u32;
+        let buffer = ctx.silence.get();
+        (*buffer).byte_size = (frames * ctx.frame_bytes).min((*buffer).capacity);
+        (ctx.enqueue)(queue, buffer, 0, std::ptr::null())
+    };
+    if status != 0 {
+        halts.refused();
+    }
+}
+
+/// The first frames of a buffer rise from silence.
+fn rise(samples: &mut [f32], channels: usize) {
+    const FRAMES: usize = 64;
+    for (i, frame) in samples.chunks_exact_mut(channels.max(1)).take(FRAMES).enumerate() {
+        let gain = (i + 1) as f32 / (FRAMES + 1) as f32;
+        frame.iter_mut().for_each(|s| *s *= gain);
+    }
+}
+
 extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut AudioQueueBuffer) {
     // SAFETY: `user` is our `QueueCtx`, alive until the queue is disposed;
     // `buffer` is one of ours, and AudioToolbox serialises callbacks per queue.
@@ -271,6 +307,35 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
             return;
         }
         let started = ctx.started.load(Ordering::Acquire);
+        let halts = &mut *ctx.halts.get();
+        if std::ptr::eq(buffer, ctx.silence.get()) {
+            let back = halts.silence_back(Instant::now());
+            tracing::info!(
+                silence_ms = back.length.as_millis() as u64,
+                back_after_ms = back.after.as_millis() as u64,
+                next_ms = back.again.map_or(0, |d| d.as_millis() as u64),
+                "sound: the silence for a halt came back from the device"
+            );
+            if let Some(length) = back.again {
+                send_silence(ctx, queue, halts, length);
+            }
+            return;
+        }
+        let mut fill = Fill::Sound;
+        if started {
+            let (silence, now_with, held) = halts.back(Instant::now());
+            fill = now_with;
+            if let Some(length) = silence {
+                send_silence(ctx, queue, halts, length);
+            }
+            if let Some(held) = held {
+                tracing::info!(
+                    held_ms = held.as_millis() as u64,
+                    silence_ms = silence.map_or(0, |d| d.as_millis() as u64),
+                    "sound: the device had nothing while the app was held up; the time it missed goes out as silence (BAREMETAL_SOUND_HALTS)"
+                );
+            }
+        }
         let buffer = &mut *buffer;
         let sample_count = ctx.bytes as usize / size_of::<f32>();
         let samples = std::slice::from_raw_parts_mut(buffer.data.cast::<f32>(), sample_count);
@@ -278,7 +343,7 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
 
         let snap = &mut *ctx.snapshot.get();
         snap.clear();
-        if started {
+        if started && fill != Fill::Silence {
             let slots = lock_unpoisoned(&ctx.state.slots);
             snap.extend(slots.active.iter().cloned());
         }
@@ -317,6 +382,9 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
             drop(drop_after);
         }
 
+        if fill == Fill::Rising {
+            rise(samples, (ctx.frame_bytes / 4) as usize);
+        }
         if WINDOW_MUTE.load(Ordering::Relaxed) {
             samples.fill(0.0);
         }
@@ -367,11 +435,16 @@ impl MixerQueue {
         state: Arc<MixerState>,
     ) -> Result<MixerQueue, (&'static str, OSStatus)> {
         let sample_count = bytes as usize / size_of::<f32>();
+        let each = Duration::from_micros(u64::from(bytes / format.bytes_per_frame) * 1_000_000 / format.sample_rate as u64);
         let ctx = Box::into_raw(Box::new(QueueCtx {
             state: state.clone(),
             scratch: UnsafeCell::new(vec![0.0; sample_count]),
             snapshot: UnsafeCell::new(Vec::with_capacity(8)),
+            halts: UnsafeCell::new(Halts::new(false, buffers(), each)),
+            silence: Cell::new(std::ptr::null_mut()),
             bytes,
+            frame_bytes: format.bytes_per_frame,
+            rate: format.sample_rate as u32,
             started: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             enqueue: api.enqueue_buffer,
@@ -402,6 +475,19 @@ impl MixerQueue {
         if status != 0 {
             cleanup(std::ptr::null_mut());
             return Err(("AudioQueueNewOutput", status));
+        }
+        // The long silence for after a halt; without it there is nothing to repair with.
+        if baremetal_core::switches::SOUND_HALTS.on() {
+            let bytes = format.sample_rate as u32 * sound_halts::MOST.as_secs() as u32 * format.bytes_per_frame;
+            let mut buffer: *mut AudioQueueBuffer = std::ptr::null_mut();
+            // SAFETY: the queue just made; no callback runs before it is started.
+            unsafe {
+                if (api.allocate_buffer)(queue, bytes, &mut buffer) == 0 && !buffer.is_null() {
+                    (*buffer).data.cast::<u8>().write_bytes(0, bytes as usize);
+                    (*ctx).silence.set(buffer);
+                    *(*ctx).halts.get() = Halts::new(true, buffers(), each);
+                }
+            }
         }
         for _ in 0..buffers() {
             let mut buffer: *mut AudioQueueBuffer = std::ptr::null_mut();
@@ -692,6 +778,8 @@ mod tests {
         active_queue: usize,
         active_cb: Option<(OutputCallback, *mut c_void)>,
         buffers: Vec<(*mut AudioQueueBuffer, Vec<u8>)>,
+        /// The buffers given to the device, in order.
+        given: Vec<*mut AudioQueueBuffer>,
     }
 
     // SAFETY: test-only mock guarded by `MOCK`'s `Mutex`.
@@ -708,6 +796,7 @@ mod tests {
         active_queue: 0,
         active_cb: None,
         buffers: Vec::new(),
+        given: Vec::new(),
     });
     static MOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -726,6 +815,7 @@ mod tests {
             self.enqueue_fail_status = 0;
             self.active_queue = 0;
             self.active_cb = None;
+            self.given.clear();
         }
     }
 
@@ -773,11 +863,13 @@ mod tests {
 
     unsafe extern "C" fn mock_enqueue(
         _queue: AudioQueueRef,
-        _buffer: *mut AudioQueueBuffer,
+        buffer: *mut AudioQueueBuffer,
         _packets: u32,
         _desc: *const c_void,
     ) -> OSStatus {
-        lock_unpoisoned(&MOCK).enqueue_fail_status
+        let mut m = lock_unpoisoned(&MOCK);
+        m.given.push(buffer);
+        m.enqueue_fail_status
     }
 
     unsafe extern "C" fn mock_start(_queue: AudioQueueRef, _time: *const c_void) -> OSStatus {
@@ -815,6 +907,72 @@ mod tests {
         dispose: mock_dispose,
         retry_delay: Duration::ZERO,
     };
+
+    /// After a halt the device gets the time it missed as one long silence, and the title is not asked for it;
+    /// then its sound goes on. With the switch off the title is asked at once, as before.
+    #[test]
+    fn the_time_of_a_halt_goes_out_as_silence() {
+        let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
+        lock_unpoisoned(&MOCK).reset();
+        let hub = Hub::new(MOCK_API);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let asks = asked.clone();
+        let _stream = hub
+            .open(48_000, 2, Box::new(move |out| {
+                asks.fetch_add(1, Ordering::Relaxed);
+                out.unwrap().fill(0.5);
+            }))
+            .ok()
+            .unwrap();
+        let silence = || {
+            let m = lock_unpoisoned(&MOCK);
+            let &(buffer, ref bytes) = m.buffers.first().unwrap();
+            assert!(bytes.iter().all(|&b| b == 0));
+            // SAFETY: made by `mock_alloc_buf`, kept until the next reset.
+            (buffer, unsafe { ((*buffer).byte_size, (*buffer).capacity) })
+        };
+        assert_eq!(silence().1, (0, 2 * 48_000 * 8));
+        assert!(pump_once().iter().all(|&s| s == 0.5));
+        std::thread::sleep(Duration::from_millis(340 + 10 * buffers() as u64));
+        // A short one first; as it is back at once, not played, what is left of the time follows.
+        assert!(pump_once().iter().all(|&s| s == 0.0));
+        let trial = silence().1.0;
+        assert_eq!(trial, 250 * 48 * 8);
+        // It is with the device, in front of the buffer that came back.
+        let given = || std::mem::take(&mut lock_unpoisoned(&MOCK).given);
+        let was = given();
+        assert_eq!(was.iter().filter(|&&b| b == silence().0).count(), 1);
+        assert_eq!(was[was.len() - 2], silence().0);
+        let come_back = || {
+            let (cb, user) = lock_unpoisoned(&MOCK).active_cb.unwrap();
+            cb(user, std::ptr::null_mut(), silence().0);
+        };
+        come_back();
+        assert_eq!(given(), [silence().0]);
+        let rest = silence().1.0;
+        // All but 30 ms, which goes out in buffers.
+        let missed = (340 - 30) * 48 * 8;
+        assert!(rest.is_multiple_of(8) && rest != trial, "{rest} bytes of silence");
+        assert!((trial + rest) as usize + quantum_frames(48_000) as usize * 8 >= missed, "{rest} bytes of silence");
+        let mut quiet = 1;
+        let rising = loop {
+            let samples = pump_once();
+            if samples.iter().any(|&s| s != 0.0) {
+                break samples;
+            }
+            quiet += 1;
+            assert!(quiet <= buffers() / 2 + 5, "still silent");
+        };
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "the title was asked for time that is over");
+        assert!(rising[0] > 0.0 && rising[0] < 0.01 && rising[2 * 64] == 0.5);
+        assert!(pump_once().iter().all(|&s| s == 0.5));
+        // The silence comes back by itself, and stays.
+        given();
+        come_back();
+        assert_eq!(given(), [], "more silence than was missed");
+        assert!(pump_once().iter().all(|&s| s == 0.5));
+        assert_eq!(asked.load(Ordering::Relaxed), 4);
+    }
 
     fn pump_once() -> Vec<f32> {
         let (cb, user, q, buf, len) = {
