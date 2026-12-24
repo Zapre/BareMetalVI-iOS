@@ -150,6 +150,8 @@ impl Title<Metal> {
             }
         };
         super::super::list_local::keep_heap_draw_sources_for_lists(self, lists);
+        let once = super::super::list_local::once_tables_for_lists(self, lists);
+        self.keep_once_sources(once);
         named
     }
 }

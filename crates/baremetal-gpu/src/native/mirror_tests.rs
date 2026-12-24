@@ -11,6 +11,8 @@ mod policy_slot_tests;
 mod mirror_keep_tests;
 #[path = "long_study.rs"]
 mod long_study;
+#[path = "sea_draw_tests.rs"]
+mod sea_draw_tests;
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {

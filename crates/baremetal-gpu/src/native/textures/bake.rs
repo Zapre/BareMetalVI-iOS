@@ -3542,7 +3542,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// host again for a heap-indexed read: a covered copy is placed again (the title still reads
     /// it, so the placement that covered it does not cover it again), an evicted or pending one
     /// made.
-    fn make_for_heap_read(&mut self, key: usize, placed: Option<(u64, [u32; 14])>) -> &'static str {
+    pub(super) fn make_for_heap_read(&mut self, key: usize, placed: Option<(u64, [u32; 14])>) -> &'static str {
         if self.host.is_covered(key) {
             self.host.placed_again(key);
             self.covered_history.revived(key);

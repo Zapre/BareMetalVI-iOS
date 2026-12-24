@@ -648,6 +648,8 @@ super::switches! {
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
+    TILE_COPIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "A ground or shore tile the title copies once is whole and up to date before that copy; 0: as any other texture";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
     TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
@@ -710,6 +712,8 @@ super::switches! {
         "Logs the first dispatch with each flags value and its unknown bits, and the first type-105 indirect one";
     TRACE_DISPATCH_INPUT: String = "unset", Gpu, Diagnostic, Value,
         "<hash>:<table>.<entry>:<constants>.<dword>:<bytes>: logs whether that dispatch's input changed before its buffer ended", requires TRACE_GPU_FAILS;
+    TRACE_DRAW_INPUTS: List = "unset", Gpu, Diagnostic, Value,
+        "Comma list of shader hashes: once in 64 frames, what the GPU has for their draws, against title memory";
     TRACE_FLOW: List = "unset", Gpu, Diagnostic, Value,
         "<seconds>[,<frames>]: after that many seconds, captures the draw flow for that many presents (2)";
     TRACE_FLOW_DRAWS: Bool = "off", Gpu, Diagnostic, Set,
