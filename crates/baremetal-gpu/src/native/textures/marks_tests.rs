@@ -16,8 +16,8 @@ pub(in crate::native::textures) struct Tables {
     pools: Arc<PoolTable>,
     pool: PoolInfo,
     pub(in crate::native::textures) memory: Vec<u8>,
-    heap: Rc<NativeHeap<Recording>>,
-    records: Box<[[u32; 8]; ENTRIES]>,
+    pub(in crate::native::textures) heap: Rc<NativeHeap<Recording>>,
+    pub(in crate::native::textures) records: Box<[[u32; 8]; ENTRIES]>,
     pub(in crate::native::textures) keys: Vec<usize>,
 }
 
