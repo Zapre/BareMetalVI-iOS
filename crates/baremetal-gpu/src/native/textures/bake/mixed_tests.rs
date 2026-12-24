@@ -7,7 +7,7 @@ use super::cloth::tests::{Draw, place};
 use super::words::records_tests::{RECORD, TABLE_AT, WORDS, layer_sized, page_in, write_number};
 use super::*;
 use crate::native::host::mirror_tests::Recording;
-use crate::native::list::{NativeList, Root, StageHeapAccess, StageHeapElem};
+use crate::native::list::{NativeList, StageHeapAccess, StageHeapElem};
 use crate::native::table_reach::{FORCED, Mode};
 use crate::native::textures::marks::note;
 use crate::native::textures::{HEAP_READ_KEEP, retained, watch};
@@ -270,8 +270,7 @@ fn a_long_random_life_with_all_repairs() {
 }
 
 #[test]
-#[ignore = "minutes: BAREMETAL_TEST_SEEDS=<n> --release --ignored"]
+#[ignore = "about a minute: --release --ignored"]
 fn a_much_longer_random_life() {
-    let seeds = std::env::var("BAREMETAL_TEST_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(10);
-    long(4000, 100..100 + seeds);
+    long(4000, 100..116);
 }
