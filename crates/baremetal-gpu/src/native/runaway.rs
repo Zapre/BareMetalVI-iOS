@@ -16,9 +16,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// The most compute commands (dispatches of any kind, an indirect one is one) a list takes. In the phone's
-/// good logs of 24 December the busiest stretch of some hundred frames has about 17,000 a frame, over all
-/// lists; this is 15 times that, 59 MB of commands, and a 16th of what the endless list had.
+/// The most compute commands (dispatches of any kind, an indirect one is one) a list takes. On the phone in
+/// December 2026 the title made at most 4,310 direct ones a frame, over all lists. A looser count, by heap
+/// lookups and with indirect ones, has 17,000 a frame at most on 24 December and 52,000 in an older build's
+/// first frames of the world. This is 5 times the highest of these, 59 MB of commands, and a 16th of what the
+/// endless list had.
 pub(crate) const MOST: u32 = 1 << 18;
 
 /// How many of the last commands [`Repeats`] looks at.
