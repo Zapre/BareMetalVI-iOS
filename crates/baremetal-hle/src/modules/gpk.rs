@@ -1669,9 +1669,17 @@ impl<S: Source> Pack<S> {
     /// For a pack of a whole archive (no ABSENT row): plain reads of its packed streams are answered by packing them
     /// again as the title's builder did ([`payload::deflate`]), and those of a stream whose bytes were given up by a
     /// stand-in ([`Pack::stand_in`]), so nothing the title can read is refused. A pack
-    /// that holds a part of its archive is left as it was.
+    /// that holds a part of its archive does the same for that part when there is no source to ask for the
+    /// original's bytes ([`use_local_overlays_only`]), and is left as it was when there is one.
     pub fn answer_every_read(self) -> Self {
-        if self.whole { self.answer_what_it_holds() } else { self }
+        self.answer_every_read_of(offline())
+    }
+
+    fn answer_every_read_of(self, offline: bool) -> Self {
+        if !self.whole && offline {
+            tracing::info!(entries = self.count, "gpk: a pack that holds a part packs its streams again for plain reads");
+        }
+        if self.whole || offline { self.answer_what_it_holds() } else { self }
     }
 
     /// The same for a pack that holds a part (to check one on a PC): the ranges it lacks stay refused.

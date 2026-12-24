@@ -147,8 +147,13 @@ fn a_whole_pack_answers_plain_reads_of_its_streams() {
     let mut part = whole;
     let table = u64_at(&part, 24) as usize;
     part[table + 32 + 28] = ABSENT;
-    let p = Pack::open(part).unwrap().answer_every_read();
+    let p = Pack::open(part.clone()).unwrap().answer_every_read_of(false);
     assert!(matches!(p.read_plain(at + 5, &mut out), Err(Error::NeedsDeflater { .. })));
+    // with no source to ask, the part it holds is answered, and what it lacks stays missing
+    let p = Pack::open(part).unwrap().answer_every_read_of(true);
+    assert!(p.read_plain(at + 5, &mut out).unwrap());
+    assert_eq!(out, ZLIB[5..45]);
+    assert!(matches!(p.read_plain(z + 5, &mut out), Err(Error::Absent { .. })));
 }
 
 #[test]
