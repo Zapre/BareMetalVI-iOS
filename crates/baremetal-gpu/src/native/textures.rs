@@ -2845,8 +2845,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             self.unloaded.insert(owner);
         }
-        self.incoming.swap.shown_now(&tex);
-        self.reside_fresh();
+        self.shown_for_copy(&tex);
         let mut keys = vec![owner];
         keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == owner).map(|(&k, _)| k));
         keys.extend(self.shared.get(&owner).into_iter().flatten().map(|&(_, k, _)| k));
@@ -3831,6 +3830,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return None;
         }
         let new_tex = self.host.texture(desc).ok()?;
+        self.incoming.swap.shown_now(&new_tex);
         let bytes = self.put_in_place(key, new_tex, dropped, desc, floor)?;
         self.unloaded.insert(key);
         Some(bytes)
@@ -5490,7 +5490,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             if !self.shrunk.is_empty() {
                 let owner = self.owner_of(key);
-                self.restore_shrunk(self.sharing_object(owner).unwrap_or(owner));
+                let owner = self.sharing_object(owner).unwrap_or(owner);
+                self.restore_for_work(owner, self.heap_read.get(&owner).copied());
             }
         }
     }

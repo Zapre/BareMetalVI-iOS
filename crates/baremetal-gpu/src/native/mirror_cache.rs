@@ -55,11 +55,11 @@ pub trait DescriptorBackend: GraphicsBackend {
         None
     }
 
-    /// Makes `textures`, which no heap entry may show yet, resident for all work committed from here
-    /// on (`textures/swap.rs`), for long enough that the heaps' own sets have them by then. `false`
-    /// where that cannot be, or not for all of them.
-    fn reside_ahead(&self, _textures: &[Rc<Self::Texture>]) -> bool {
-        false
+    /// Makes `textures` resident for all work committed from here on (`textures/swap.rs`), for long
+    /// enough that the heaps' own sets have them by then: whether each is. `waits`: heap entries show
+    /// them only after a yes, so there is room set aside for them.
+    fn reside_ahead(&self, textures: &[Rc<Self::Texture>], _waits: bool) -> Vec<bool> {
+        vec![false; textures.len()]
     }
 }
 
@@ -91,8 +91,8 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
     }
-    fn reside_ahead(&self, textures: &[Rc<Self::Texture>]) -> bool {
-        baremetal_metal::metal::Metal::reside_ahead(self, textures)
+    fn reside_ahead(&self, textures: &[Rc<Self::Texture>], waits: bool) -> Vec<bool> {
+        baremetal_metal::metal::Metal::reside_ahead(self, textures, waits)
     }
     fn names_any(&self, entry: &Self::Descriptor, buffers: &[Rc<Self::Buffer>]) -> bool {
         entry.allocation().is_some_and(|a| buffers.iter().any(|b| b.allocation() == a))

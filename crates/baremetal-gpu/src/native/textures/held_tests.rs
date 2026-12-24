@@ -161,6 +161,34 @@ fn a_large_covered_texture_is_not_emptied() {
     }
 }
 
+/// Work names a held copy that was made small, and its block has its picture again. Without the
+/// switch the entry shows the whole copy at once. With it the small one stays until the work in flight
+/// is done: it is held for work that reads it at an index the host does not see.
+#[test]
+fn a_small_held_one_is_whole_again_after_the_work_in_flight() {
+    for on in [false, true] {
+        let mut w = World::new(1, 2 * SMALL);
+        w.t.incoming.swap.on = on;
+        w.t.gpu_epoch = 1;
+        w.t.host.backend.ahead.set(true);
+        w.place(0, 0x22);
+        submit(&mut w.t, &[]);
+        w.place(1, 0x77);
+        submit(&mut w.t, &[]);
+        assert_eq!((w.dropped(0), w.seen(0), w.t.kept.cuts()), (4, 0x22, 1));
+        let (key, size) = (w.keys[0], w.t.textures[&w.keys[0]].info.size);
+        w.memory[..size].fill(0x22);
+        w.t.host.backend.work.set(Some((5, 4)));
+        w.t.restore_for_work(key, None);
+        submit(&mut w.t, &[key]);
+        assert_eq!((w.dropped(0), w.seen(0)), (if on { 4 } else { 0 }, 0x22));
+        w.t.host.backend.work.set(Some((7, 5)));
+        // The first of them finds other bytes in the block than the last whole copy was read from.
+        (0..2).for_each(|_| submit(&mut w.t, &[key]));
+        assert_eq!((w.dropped(0), w.seen(0)), (0, 0x22));
+    }
+}
+
 /// Past the bound the texture unused longest is made small, filled before its entry shows it, from
 /// the picture it has. Named again it is whole before that work runs, and is not covered again.
 #[test]

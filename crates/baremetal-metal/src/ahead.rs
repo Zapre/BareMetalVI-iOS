@@ -6,93 +6,37 @@
 //! range has the texture resident, and one that reaches it at an index the host does not see samples
 //! nothing. This set holds what `reside_ahead` is given from that moment, and is committed at once:
 //! it is on every queue from the queue's first submission, so all command buffers committed from then
-//! on have it. A member leaves after [`KEEP`]: its entries were written within a second of its coming
-//! (`baremetal-gpu`'s `textures/swap.rs`), and the heaps' own sets were committed since.
+//! on have it. A member leaves when the heaps' own sets have it, or the title gives it up (`members.rs`).
 //!
 //! The set retains nothing, so the members are retained here, and after they left until the work
 //! made before that is done.
 
-use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
-
-/// The longest a texture waits for its entries (1 s), the longest a heap's set waits for its commit
-/// (0.5 s), and as much again.
-const KEEP: Duration = Duration::from_secs(2);
-/// Bytes of the members at most. They are textures the title has anyway: this bounds what one it gave
-/// up meanwhile holds on to.
-const MOST: u64 = 128 << 20;
-
-/// The members, by allocation.
-pub(crate) struct Members<T> {
-    held: HashMap<usize, (T, u64, Instant)>,
-    /// As they came or were asked for again, the longest ago first.
-    order: VecDeque<(usize, Instant)>,
-    bytes: u64,
-}
-
-impl<T> Default for Members<T> {
-    fn default() -> Self {
-        Self { held: HashMap::new(), order: VecDeque::new(), bytes: 0 }
-    }
-}
-
-impl<T> Members<T> {
-    /// Allocation `key` of `bytes` is wanted at `now`: `None` when there is no room for it, else
-    /// whether it is new.
-    pub(crate) fn want(&mut self, key: usize, bytes: u64, now: Instant, member: impl FnOnce() -> T) -> Option<bool> {
-        if let Some(held) = self.held.get_mut(&key) {
-            held.2 = now;
-            self.order.push_back((key, now));
-            return Some(false);
-        }
-        if self.bytes + bytes > MOST {
-            return None;
-        }
-        self.held.insert(key, (member(), bytes, now));
-        self.order.push_back((key, now));
-        self.bytes += bytes;
-        Some(true)
-    }
-
-    /// Those nobody asked for in the last [`KEEP`]: members no more.
-    pub(crate) fn over(&mut self, now: Instant) -> Vec<T> {
-        let mut over = Vec::new();
-        while let Some(&(key, at)) = self.order.front() {
-            if now.saturating_duration_since(at) < KEEP {
-                break;
-            }
-            self.order.pop_front();
-            // Asked for again later otherwise.
-            if self.held.get(&key).is_some_and(|h| h.2 == at)
-                && let Some((member, bytes, _)) = self.held.remove(&key)
-            {
-                self.bytes -= bytes;
-                over.push(member);
-            }
-        }
-        over
-    }
-}
+mod members;
 
 #[cfg(target_vendor = "apple")]
 mod set {
-    use super::Members;
+    use super::members::Members;
     use crate::gfx::{RESIDENCY, Res, Texture};
     use crate::metal::Metal;
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{MTLDevice, MTLResidencySet, MTLResidencySetDescriptor, MTLResource};
-    use std::cell::{OnceCell, RefCell};
-    use std::rc::Rc;
-    use std::time::Instant;
+    use std::cell::{Cell, OnceCell, RefCell};
+    use std::rc::{Rc, Weak};
+    use std::time::{Duration, Instant};
 
     type Set = Retained<ProtocolObject<dyn MTLResidencySet>>;
 
-    /// The set and its members, made at the first submission.
+    /// The time between two looks for members to let go when none comes: each is a commit of its own.
+    const LOOK: Duration = Duration::from_millis(250);
+
+    /// The set and its members, made at the first submission. A member's texture is gone once neither
+    /// the title nor an entry has it.
     #[derive(Default)]
     pub(crate) struct Ahead {
         set: OnceCell<Option<Set>>,
-        members: RefCell<Members<Res>>,
+        members: RefCell<Members<(Res, Weak<Texture>)>>,
+        looked: Cell<Option<Instant>>,
     }
 
     impl Metal {
@@ -111,9 +55,12 @@ mod set {
             self.ahead.set.get_or_init(make).as_ref()
         }
 
-        /// Lets go of the members that were in the set for their time. Whether the set changed.
+        /// Lets go of the members that were in the set for their time and of those that are gone; work
+        /// committed before has what it has, as with the heaps' own sets. Whether the set changed.
         fn ahead_over(&self, set: &Set, now: Instant) -> bool {
-            let over = self.ahead.members.borrow_mut().over(now);
+            self.ahead.looked.set(Some(now));
+            let over = self.ahead.members.borrow_mut().over(now, |(_, texture)| texture.strong_count() == 0);
+            let over: Vec<Res> = over.into_iter().map(|(resource, _)| resource).collect();
             for texture in &over {
                 set.removeAllocation(ProtocolObject::from_ref(&**texture));
             }
@@ -125,6 +72,7 @@ mod set {
         /// At each submission: what is over leaves without a new texture coming.
         pub(crate) fn ahead_round(&self) {
             if let Some(Some(set)) = self.ahead.set.get()
+                && self.ahead.looked.get().is_some_and(|at| at.elapsed() >= LOOK)
                 && let Some(_changes) = RESIDENCY.changes()
                 && self.ahead_over(set, Instant::now())
             {
@@ -132,28 +80,28 @@ mod set {
             }
         }
 
-        /// Makes `textures` resident for every command buffer committed from here on, for two
-        /// seconds. `false` when that is not so for all of them.
-        pub fn reside_ahead(&self, textures: &[Rc<Texture>]) -> bool {
+        /// Makes `textures` resident for every command buffer committed from here on, for as long as
+        /// [`Members::want`] says: whether each is.
+        pub fn reside_ahead(&self, textures: &[Rc<Texture>], waits: bool) -> Vec<bool> {
+            let none = || vec![false; textures.len()];
             // Not before the queues have it.
-            let Some(Some(set)) = self.ahead.set.get() else { return false };
-            let Some(_changes) = RESIDENCY.changes() else { return false };
+            let Some(Some(set)) = self.ahead.set.get() else { return none() };
+            let Some(_changes) = RESIDENCY.changes() else { return none() };
             let now = Instant::now();
             let mut changed = self.ahead_over(set, now);
-            let (mut all, mut added) = (true, false);
+            let mut added = false;
             let mut members = self.ahead.members.borrow_mut();
+            let mut resident = Vec::with_capacity(textures.len());
             for texture in textures {
                 let resource = texture.resource();
                 let key = Retained::as_ptr(&resource).cast::<()>() as usize;
                 let bytes = MTLResource::allocatedSize(&*resource) as u64;
-                match members.want(key, bytes, now, || resource.clone()) {
-                    Some(true) => {
-                        set.addAllocation(ProtocolObject::from_ref(&*resource));
-                        (changed, added) = (true, true);
-                    }
-                    Some(false) => {}
-                    None => all = false,
+                let new = members.want(key, bytes, waits, now, || (resource.clone(), Rc::downgrade(texture)));
+                if new == Some(true) {
+                    set.addAllocation(ProtocolObject::from_ref(&*resource));
+                    (changed, added) = (true, true);
                 }
+                resident.push(new.is_some());
             }
             drop(members);
             if changed {
@@ -164,44 +112,9 @@ mod set {
             if added && self.request_residency && crate::pool_relief::wired_excess().is_none() {
                 set.requestResidency();
             }
-            all
+            resident
         }
     }
 }
 #[cfg(target_vendor = "apple")]
 pub(crate) use set::Ahead;
-
-#[cfg(test)]
-mod tests {
-    use super::{KEEP, MOST, Members};
-    use std::time::{Duration, Instant};
-
-    /// A member stays for its time from when it was last asked for, and is retained as long.
-    #[test]
-    fn a_member_leaves_after_its_time() {
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut m = Members::default();
-        assert_eq!(m.want(1, 10, at(0), || 'a'), Some(true));
-        assert_eq!(m.want(2, 10, at(500), || 'b'), Some(true));
-        assert_eq!(m.want(1, 10, at(1000), || unreachable!()), Some(false));
-        let keep = KEEP.as_millis() as u64;
-        assert!(m.over(at(keep)).is_empty(), "asked for again since");
-        assert_eq!(m.over(at(500 + keep)), ['b']);
-        assert_eq!(m.over(at(999 + keep)), []);
-        assert_eq!(m.over(at(1000 + keep)), ['a']);
-        assert_eq!((m.bytes, m.held.len(), m.order.len()), (0, 0, 0));
-    }
-
-    /// What the title gave up meanwhile is held on to within a bound, and room comes back.
-    #[test]
-    fn the_members_are_bounded() {
-        let start = Instant::now();
-        let mut m = Members::default();
-        assert_eq!(m.want(1, MOST - 5, start, || ()), Some(true));
-        assert_eq!(m.want(2, 6, start, || ()), None);
-        assert_eq!(m.want(3, 5, start, || ()), Some(true));
-        assert_eq!(m.over(start + KEEP).len(), 2);
-        assert_eq!(m.want(2, 6, start + KEEP, || ()), Some(true));
-    }
-}

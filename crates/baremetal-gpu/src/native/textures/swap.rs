@@ -4,27 +4,36 @@
 //! The GPU reads heap entries while it runs. `incoming.rs` fills a new host texture and then writes
 //! the entries at once, so work committed before went on with a texture that was not resident for it:
 //! one part of a picture showed a wall as it is and the rest showed it black. With the switch
-//! ([`Title::show_or_wait`]):
+//! ([`Title::show_in_turn`]):
 //!
 //! - A texture of the same picture with other levels (finer ones mapped, shrunk, whole again) waits
 //!   for its turn. As soon as it is filled it is made resident for all work committed from then on
 //!   ([`DescriptorBackend::reside_ahead`]) and the work mark of that moment is kept. Once the work
 //!   before that mark has finished, whatever is running has it resident, and the entries are written:
 //!   that takes about a picture and cannot starve, however busy the GPU is. Until then the old copy
-//!   is shown, which is right and only less sharp. Where the backend cannot do that, the turn comes
-//!   when no work is running at all. [`LIMIT`] ends every wait.
+//!   is shown, which is right and only less sharp. Where the backend has no room for it, it is asked
+//!   again at each sync; where it never can, the turn comes when no work is running at all. [`LIMIT`]
+//!   ends every wait.
+//! - One that is whole again because the submission being made names it is shown at once if nothing in
+//!   flight read its small copy: that is known ([`Title::restore_for_work`]).
 //! - A copy whose own levels are not what memory holds any more never waits, since it would show the
 //!   last texture's picture to work that wants the next one, and work may read a small table only
 //!   once. If it is the same texture with a finer level written (its coarse levels are the same), the
 //!   levels go into the host texture that is shown, as on the console: work in flight does not read
 //!   a level the title is writing, and no entry changes. If it is another texture, the title has
 //!   finished with the last one, or it would not have written over it: the entries are written at
-//!   once, with the new texture resident first.
+//!   once, with the new texture resident first. Levels written into the copy that is shown put one that
+//!   waits behind it: it keeps its turn and is filled again when that comes.
+//! - A texture given all its levels for a GPU copy into it is shown at once: the copy is encoded next.
 //! - An entry is emptied (a covered copy given up) only when the work committed before that was first
 //!   wanted has finished ([`Title::may_clear`]).
 //!
+//! What is shown at once under work in flight is counted, and the log says how much of it that work
+//! had named ([`Tally`]).
+//!
 //! Work that was held back is committed after the mark, so it has the new texture resident like any
-//! other. Textures that wait are held twice, [`MOST`] bytes of them at most.
+//! other. Textures that wait are held twice; past [`MOST`] bytes of them nothing more is read for one
+//! that would wait.
 //!
 //! [`DescriptorBackend::reside_ahead`]: crate::native::host::DescriptorBackend::reside_ahead
 
@@ -44,7 +53,7 @@ const COARSE_SLICES: u32 = 16;
 /// What stands in the books once a waiting texture is shown.
 enum After {
     /// What the read that filled it found.
-    Read(Ready),
+    Read(Box<Ready>),
     /// It was filled out of the old copy ([`Title::cut_from_copy`]): the levels it has, and what the
     /// old one was read from.
     Cut(u32, Option<Hash>),
@@ -52,10 +61,11 @@ enum After {
 
 /// When a filled texture may be shown.
 #[derive(Clone, Copy)]
-pub(super) struct Turn {
-    /// The mark after which all work has it resident; `None` where nothing made it so.
+struct Turn {
+    /// The mark after which all work has it resident; `None` as long as nothing made it so, and the
+    /// backend is asked again at each sync.
     mark: Option<u64>,
-    /// Since when it, or one it took the place of, has waited.
+    /// Since when it, or one of the same levels it took the place of, has waited.
     since: Instant,
 }
 
@@ -67,11 +77,10 @@ struct Waiting<T> {
     dropped: usize,
     /// The copy it takes the place of ([`Tracked::serial`]).
     serial: u64,
-    /// Uploads that copy had had: a later one is newer than this texture.
+    /// Uploads that copy had had. After a later one this texture is behind it: it is filled again
+    /// when its turn comes, and shown then.
     uploads: u64,
     turn: Turn,
-    /// Made without asking the backend yet ([`Title::reside_fresh`]).
-    unasked: bool,
     after: After,
     bytes: u64,
     /// Host bytes less than the copy that is shown has.
@@ -97,9 +106,14 @@ pub(in crate::native) struct Tally {
     pub other_named: u64,
     /// Finer levels written into the texture shown.
     pub in_place: u64,
+    /// Whole again at once under work in flight, none of which read the small copy.
+    pub unread: u64,
+    /// Given all their levels at once under work in flight, for the GPU copy that comes next.
+    pub for_copy: u64,
     /// Entries not emptied yet.
     pub clears_held: u64,
-    /// Textures made resident ahead, those the backend had no room for, and the time it took.
+    /// Textures made resident ahead, those shown though the backend had no room for them, and the
+    /// time it took.
     pub resident: u64,
     pub not_resident: u64,
     pub resident_us: u64,
@@ -222,9 +236,11 @@ impl<T> Swap<T> {
             other_picture = t.other,
             other_picture_named = t.other_named,
             levels_in_place = t.in_place,
+            whole_unread = t.unread,
+            whole_for_a_copy = t.for_copy,
             clears_held = t.clears_held,
             resident = t.resident,
-            not_resident = t.not_resident,
+            shown_not_resident = t.not_resident,
             resident_us = t.resident_us,
             "entries given another texture under work in flight, since the last line"
         );
@@ -237,64 +253,113 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.host.backend.work_mark().is_some_and(|mark| !self.host.backend.work_done(mark))
     }
 
-    /// Makes `textures` resident for all work committed from here on. The mark that work comes after.
-    fn reside(&mut self, textures: &[Rc<B::Texture>]) -> Option<u64> {
+    /// Makes `textures` resident for all work committed from here on: whether each is. `waits`: entries
+    /// show them only once it is.
+    fn reside(&mut self, textures: &[Rc<B::Texture>], waits: bool) -> Vec<bool> {
         if textures.is_empty() {
-            return None;
+            return Vec::new();
         }
         let started = Instant::now();
-        let ahead = self.host.backend.reside_ahead(textures);
+        let has = self.host.backend.reside_ahead(textures, waits);
+        let had = has.iter().filter(|&&has| has).count();
         let tally = &mut self.incoming.swap.tally;
         tally.resident_us += started.elapsed().as_micros() as u64;
-        *(if ahead { &mut tally.resident } else { &mut tally.not_resident }) += textures.len() as u64;
-        // After the backend's answer: work begun meanwhile is waited for as well.
-        ahead.then(|| self.host.backend.work_mark()).flatten()
+        tally.resident += had as u64;
+        tally.not_resident += if waits { 0 } else { (has.len() - had) as u64 };
+        has
     }
 
-    /// The textures of the wishes for `keys`, filled just now, are resident from here on: when their
-    /// turn comes.
-    pub(super) fn turn_of(&mut self, keys: impl Iterator<Item = usize>) -> Option<Turn> {
-        if !self.incoming.swap.on {
-            return None;
+    /// The host textures made for the wishes that read `reads` are filled, and resident from here on.
+    /// Those shown now come back as the reads of the copies there are now. The turn of others has not
+    /// come, and a later sync shows them ([`Self::show_turns`]); and some title textures went meanwhile.
+    pub(super) fn show_in_turn(&mut self, mut reads: Vec<Ready>) -> Vec<Ready> {
+        let made = |t: &Self, r: &Ready| Some(t.incoming.wishes.get(&r.key)?.made.as_ref()?.0.clone());
+        reads.retain(|r| made(self, r).is_some());
+        let (wait, now): (Vec<_>, Vec<_>) = reads.into_iter().partition(|r| self.may_wait(r));
+        let textures = |t: &Self, reads: &[Ready]| reads.iter().filter_map(|r| made(t, r)).collect::<Vec<_>>();
+        let has = self.reside(&textures(self, &wait), true);
+        self.reside(&textures(self, &now), false);
+        // After the backend's answer: work begun meanwhile is waited for as well.
+        let (mark, since) = (self.host.backend.work_mark(), Instant::now());
+        let marks = has.into_iter().map(|has| mark.filter(|_| has)).chain(std::iter::repeat(None));
+        let mut shown = Vec::new();
+        for (mut r, mark) in wait.into_iter().chain(now).zip(marks) {
+            if let Some(turn) = self.must_wait(&r, Turn { mark, since }) {
+                self.let_wait(r, turn);
+            } else if let Some(serial) = self.show_wished(r.key) {
+                r.serial = serial;
+                shown.push(r);
+            }
         }
-        let made = |k| self.incoming.wishes.get(&k)?.made.as_ref().map(|(tex, _)| tex.clone());
-        let textures: Vec<_> = keys.filter_map(made).collect();
-        let mark = self.reside(&textures);
-        Some(Turn { mark, since: Instant::now() })
+        shown
     }
 
     /// What entries have come to show without a turn is resident from the next work on, and so are
-    /// the textures that were made small out of the old copy, whose turn comes after it.
+    /// the textures that wait and are not yet: those made small out of the old copy, and those there
+    /// was no room for.
     pub(in crate::native) fn reside_fresh(&mut self) {
         let swap = &mut self.incoming.swap;
-        let mut textures: Vec<_> = std::mem::take(&mut swap.fresh).iter().filter_map(std::rc::Weak::upgrade).collect();
-        let unasked: Vec<usize> = swap.waiting.iter().filter(|(_, w)| w.unasked).map(|(&k, _)| k).collect();
-        if !unasked.is_empty() {
-            let small: Vec<_> = unasked.iter().map(|k| swap.waiting[k].tex.clone()).collect();
-            let mark = self.reside(&small);
-            for key in unasked {
-                let w = self.incoming.swap.waiting.get_mut(&key).expect("listed above");
-                (w.turn.mark, w.unasked) = (mark, false);
-            }
+        let fresh: Vec<_> = std::mem::take(&mut swap.fresh).iter().filter_map(std::rc::Weak::upgrade).collect();
+        let (keys, textures): (Vec<usize>, Vec<_>) =
+            swap.waiting.iter().filter(|(_, w)| w.turn.mark.is_none()).map(|(&k, w)| (k, w.tex.clone())).unzip();
+        let has = self.reside(&textures, true);
+        let mark = self.host.backend.work_mark();
+        for (key, _) in keys.iter().zip(has).filter(|(_, has)| *has) {
+            self.incoming.swap.waiting.get_mut(key).expect("listed above").turn.mark = mark;
         }
-        // Of what is shown already nothing depends on the answer: no more than the bound at a time.
-        let mut room = self.incoming.swap.most;
-        textures.retain(|t| {
-            let bytes = self.host.backend.texture_bytes(t);
-            room.checked_sub(bytes).inspect(|&left| room = left).is_some()
-        });
-        self.reside(&textures);
+        self.reside(&fresh, false);
+    }
+
+    /// Every entry of a texture is about to show `tex`, its copy with all its levels, for a GPU copy
+    /// that is encoded next. It cannot wait: that copy names the new texture, and work after it reads
+    /// what it wrote there. Work in flight may meet it, unlike the new work.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(in crate::native) fn shown_for_copy(&mut self, tex: &Rc<B::Texture>) {
+        self.incoming.swap.shown_now(tex);
+        self.incoming.swap.tally.for_copy += u64::from(self.incoming.swap.on && self.work_runs());
+        self.reside_fresh();
+    }
+
+    /// [`Title::restore_shrunk`] for the submission being made, which names shrunk texture `key`; `last`
+    /// is the sync at which work last read it through an index the host saw, before this submission.
+    /// Its work is to have it whole (`shrink.rs`), and that takes nothing from the work in flight if none
+    /// of it read the small copy: the budget shrinks only what nothing has read for longer than work is
+    /// in flight. A covered copy that is held waits: it is held for work the host does not see (`kept.rs`).
+    pub(in crate::native) fn restore_for_work(&mut self, key: usize, last: Option<u64>) {
+        if !self.shrunk.contains(&key) {
+            return;
+        }
+        let new = !self.incoming.is_coming(key) && !self.kept.contains(key);
+        self.restore_shrunk(key);
+        let unread = new
+            && self.incoming.swap.on
+            // Whether the names of work in flight are kept at all.
+            && self.gpu_epoch > 0
+            && last.is_none_or(|last| self.sync_serial.saturating_sub(last) >= marks::PAUSE)
+            && self.textures.get(&key).is_some_and(|t| t.last_named_epoch <= self.retired_epoch);
+        if unread && let Some(w) = self.incoming.wishes.get_mut(&key) {
+            w.unread = true;
+        }
+    }
+
+    /// Whether wish `w` was made for the submission being made, and nothing in flight read the copy it
+    /// takes the place of. The submissions after it do.
+    fn is_unread(&self, w: &Wish<B::Texture>) -> bool {
+        w.unread && self.sync_serial <= w.asked + 1
     }
 
     /// The keys with a wish whose memory this sync reads: while textures wait, only as many more as
     /// [`MOST`] has room for, the ones that free memory first and then the oldest. New contents never
-    /// wait here.
+    /// wait here, nor does what is shown at once or fills a texture there is already.
     pub(super) fn wishes_to_read(&self) -> Vec<usize> {
         let unmade = self.incoming.wishes.iter().filter(|(_, w)| w.made.is_none());
         if !self.incoming.swap.on || !self.work_runs() {
             return unmade.map(|(&k, _)| k).collect();
         }
-        let mut keys: Vec<_> = unmade.map(|(&k, w)| (w.why != Why::Changed, w.why != Why::Shrunk, w.asked, k)).collect();
+        let waits = |k: &usize, w: &Wish<_>| self.incoming.swap.waiting.get(k).is_some_and(|x| x.dropped == w.dropped);
+        let mut keys: Vec<_> = unmade
+            .map(|(&k, w)| (w.why != Why::Changed && !w.rewritten && !self.is_unread(w) && !waits(&k, w), w.why != Why::Shrunk, w.asked, k))
+            .collect();
         keys.sort_unstable();
         let mut held = self.incoming.swap.bytes;
         keys.retain(|&(may_wait, _, _, key)| {
@@ -310,25 +375,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         keys.into_iter().map(|k| k.3).collect()
     }
 
-    /// The host texture made for the wish that read `r` is filled. It is shown now, and `r` comes back
-    /// as the read of the copy there is now; or its turn has not come, and it is shown by a later sync
-    /// ([`Self::show_turns`]); or the title texture went meanwhile.
-    pub(super) fn show_or_wait(&mut self, mut r: Ready, turn: Option<Turn>) -> Option<Ready> {
-        if let Some(turn) = turn
-            && let Some(turn) = self.must_wait(&r, turn)
-        {
-            let w = self.incoming.wishes.remove(&r.key)?;
-            let (tex, desc) = w.made?;
-            let bytes = self.bytes_of(&tex, &desc);
-            let (key, serial) = (r.key, w.serial);
-            let (why, dropped, after) = (w.why, w.dropped, After::Read(r));
-            let t = self.textures.get(&key)?;
-            let (uploads, frees) = (t.uploads, t.host_bytes.saturating_sub(bytes));
-            self.incoming.swap.add(key, Waiting { tex, desc, why, dropped, serial, uploads, turn, unasked: false, after, bytes, frees, stale: false });
-            return None;
-        }
-        r.serial = self.show_wished(r.key)?;
-        Some(r)
+    /// The texture made for the wish that read `r` waits for `turn`.
+    fn let_wait(&mut self, r: Ready, turn: Turn) {
+        let key = r.key;
+        let Some(w) = self.incoming.wishes.remove(&key) else { return };
+        let (Some((tex, desc)), Some(t)) = (w.made, self.textures.get(&key)) else { return };
+        let bytes = self.bytes_of(&tex, &desc);
+        let (uploads, frees) = (t.uploads, t.host_bytes.saturating_sub(bytes));
+        let (why, dropped, serial, after) = (w.why, w.dropped, w.serial, After::Read(Box::new(r)));
+        self.incoming.swap.add(key, Waiting { tex, desc, why, dropped, serial, uploads, turn, after, bytes, frees, stale: false });
     }
 
     fn bytes_of(&self, tex: &B::Texture, desc: &TextureDesc) -> u64 {
@@ -338,25 +393,28 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
+    /// Whether work in flight may read the copy that the texture made for the wish that read `r` takes
+    /// the place of, and that copy is good enough for the work that comes.
+    fn may_wait(&self, r: &Ready) -> bool {
+        let (Some(w), Some(t)) = (self.incoming.wishes.get(&r.key), self.textures.get(&r.key)) else { return false };
+        r.same_levels && t.uploads > 0 && !t.blank && !self.is_unread(w) && self.work_runs()
+    }
+
     /// The turn the texture made for the wish that read `r` has to wait for, if any.
     fn must_wait(&mut self, r: &Ready, turn: Turn) -> Option<Turn> {
         let w = self.incoming.wishes.get(&r.key)?;
         let t = self.textures.get(&r.key).filter(|t| t.serial == w.serial && !t.kept_from_memory())?;
         // One filled before goes on with the turn it had.
         let turn = Turn { mark: w.named.or(turn.mark), since: w.since.unwrap_or(turn.since) };
-        let runs = self.work_runs();
         let bytes = w.made.as_ref().map_or(0, |(tex, desc)| self.bytes_of(tex, desc));
+        let (waits, runs, unread) = (self.may_wait(r), self.work_runs(), self.is_unread(w) && r.same_levels);
         let named = t.last_named_epoch > self.retired_epoch;
-        let empty = t.uploads == 0 || t.blank;
-        let same = w.why == Why::Shrunk || r.same_levels;
         let swap = &mut self.incoming.swap;
-        if !runs {
-            swap.tally.at_once += 1;
-            return None;
-        }
-        if empty || !same {
-            swap.tally.other += 1;
-            swap.tally.other_named += u64::from(named);
+        if !waits {
+            swap.tally.at_once += u64::from(!runs);
+            swap.tally.unread += u64::from(runs && unread);
+            swap.tally.other += u64::from(runs && !unread);
+            swap.tally.other_named += u64::from(runs && !unread && named);
             return None;
         }
         if turn.mark.is_some_and(|mark| self.host.backend.work_done(mark)) {
@@ -377,57 +435,90 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return false;
         }
         // A level of zeros is not among those read: it would keep the texels it has.
-        self.textures.get(&r.key).is_some_and(|t| all_levels(t, r, dropped)) && self.is_same_texture(r, dropped)
+        self.textures.get(&r.key).is_some_and(|t| all_levels(t, r, dropped)) && self.same_texture(r, dropped, false) == Some(true)
     }
 
     /// Whether the coarse levels of the read `r` (from `dropped` down) are those its copy shows: it is
-    /// the same texture then, whatever was written to finer ones. `false` where there is none to
-    /// compare besides the finest read.
-    pub(super) fn is_same_texture(&self, r: &Ready, dropped: usize) -> bool {
+    /// the same texture then, whatever was written to finer ones. `None` where there is none to
+    /// compare. The finest level read counts only for a `small` copy, all of whose levels the shown one
+    /// has.
+    pub(super) fn same_texture(&self, r: &Ready, dropped: usize, small: bool) -> Option<bool> {
         if !self.incoming.swap.on || !self.work_runs() {
-            return false;
+            return None;
         }
-        let (Some(t), Some((levels, mips, Ok(())))) = (self.textures.get(&r.key), &r.levels) else { return false };
+        let (Some(t), Some((levels, mips, Ok(())))) = (self.textures.get(&r.key), &r.levels) else { return None };
         let layout = &t.info.layout;
+        if t.uploads == 0 || t.blank || t.info.dimension == Dimension::Tex3d || layout.slices > COARSE_SLICES {
+            return None;
+        }
         let all = layout.mips.len();
         let side = |m: usize| (t.info.width.max(t.info.height) as usize >> m).max(1);
-        let Some(coarse) = (dropped + 1..all).find(|&m| m >= t.dropped && side(m) <= COARSE) else { return false };
-        t.uploads > 0
-            && !t.blank
-            && t.info.dimension != Dimension::Tex3d
-            && layout.slices <= COARSE_SLICES
-            && (coarse..all).all(|m| m < 32 && mips & (1 << m) != 0)
-            && levels.iter().filter(|l| l.mip + dropped >= coarse).all(|l| {
-                let mut had = vec![0u8; l.texels.len()];
-                self.host.backend.read_texture(&t.texture, l.mip + dropped - t.dropped, l.slice, &mut had, l.row, l.slice_pitch);
-                l.rows.is_none() && had == l.texels
-            })
+        let coarse = (dropped + 1..all).find(|&m| m >= t.dropped && side(m) <= COARSE);
+        let coarse = coarse.or((small && side(dropped) <= COARSE).then_some(dropped))?;
+        let there = (coarse..all).all(|m| m < 32 && mips & (1 << m) != 0);
+        Some(there && levels.iter().filter(|l| l.mip + dropped >= coarse).all(|l| {
+            let mut had = vec![0u8; l.texels.len()];
+            self.host.backend.read_texture(&t.texture, l.mip + dropped - t.dropped, l.slice, &mut had, l.row, l.slice_pitch);
+            l.rows.is_none() && had == l.texels
+        }))
     }
 
-    /// The finer levels a read found for texture `key` go into the copy it has.
+    /// The read `r` (from `dropped` down) found finer levels than its copy has, and some of those it has
+    /// written: these go into it as [`Self::goes_in_place`] says, and only the finer ones wait.
+    pub(super) fn write_levels_it_has(&self, r: &Ready, dropped: usize) {
+        let (Some(t), Some((levels, ..))) = (self.textures.get(&r.key), &r.levels) else { return };
+        if self.kept.contains(r.key) {
+            return;
+        }
+        let finer = t.dropped - dropped;
+        let has = levels.iter().filter(|l| l.mip >= finer && l.rows.is_none());
+        let has: Vec<Level> = has
+            .map(|l| Level { rows: None, mip: l.mip - finer, slice: l.slice, texels: l.texels.clone(), row: l.row, slice_pitch: l.slice_pitch })
+            .collect();
+        upload_levels(&self.host.backend, &t.texture, &has);
+    }
+
+    /// The finer levels a read found for texture `key` go into the copy it has. One that waits is
+    /// behind that copy then ([`Waiting::uploads`]).
     pub(super) fn written_in_place(&mut self, key: usize) {
         self.incoming.swap.tally.in_place += 1;
         self.marks.shown(key, self.sync_serial);
-        // One that waits was read before they were written.
-        self.drop_waiting(key);
     }
 
     /// The texture that waited for `key`, for a read that found every level of one without the top
     /// `dropped`: nothing shows it, so it can be filled again and keeps its turn. Any other one is
-    /// let go; the new one waits no longer than that one would have.
+    /// let go; the new one waits no longer than that one would have, unless it is finer: it has a turn
+    /// of its own then, and there are only so many levels.
     pub(super) fn waited_for(&mut self, key: usize, dropped: usize, r: &Ready) -> (Option<Rc<B::Texture>>, Option<u64>, Option<Instant>) {
         let Some(w) = self.incoming.swap.take(key) else { return (None, None, None) };
         let Some(t) = self.textures.get(&key).filter(|t| t.serial == w.serial) else { return (None, None, None) };
-        let since = Some(w.turn.since);
-        if w.dropped != dropped || !all_levels(t, r, dropped) || w.unasked {
-            // Neither small nor uncut now, unless the new one is for that too.
-            let why = self.incoming.wishes.get(&key).map(|w| w.why);
-            if why != Some(w.why) {
-                self.over(key, w.why);
-            }
-            return (None, None, since);
+        if w.dropped == dropped && all_levels(t, r, dropped) {
+            return (Some(w.tex), w.turn.mark, Some(w.turn.since));
         }
-        (Some(w.tex), w.turn.mark, since)
+        // Neither small nor uncut now, unless the new one is for that too.
+        let why = self.incoming.wishes.get(&key).map(|w| w.why);
+        if why != Some(w.why) {
+            self.over(key, w.why);
+        }
+        (None, None, (dropped >= w.dropped).then_some(w.turn.since))
+    }
+
+    /// Nothing came of the read for texture `key`. One that waited to be filled again waits no longer:
+    /// the copy that is shown is newer.
+    pub(super) fn drop_behind(&mut self, key: usize) {
+        if let (Some(w), Some(t)) = (self.incoming.swap.waiting.get(&key), self.textures.get(&key))
+            && t.uploads != w.uploads
+        {
+            self.drop_waiting(key);
+        }
+    }
+
+    /// The memory of texture `key` holds again what its copy shows: other contents that waited to take
+    /// its place are not there any more.
+    pub(super) fn drop_changed(&mut self, key: usize) {
+        if self.incoming.swap.waiting.get(&key).is_some_and(|w| w.why == Why::Changed) {
+            self.drop_waiting(key);
+        }
     }
 
     /// The texture that waits for `key` comes to nothing: it keeps the copy it has.
@@ -480,7 +571,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let turn = Turn { mark: None, since: Instant::now() };
         let (serial, uploads, after) = (t.serial, t.uploads, After::Cut(mips, t.last));
         let frees = t.host_bytes.saturating_sub(bytes);
-        swap.add(key, Waiting { tex: tex.clone(), desc: *desc, why: Why::Shrunk, dropped, serial, uploads, turn, unasked: true, after, bytes, frees, stale: false });
+        swap.add(key, Waiting { tex: tex.clone(), desc: *desc, why: Why::Shrunk, dropped, serial, uploads, turn, after, bytes, frees, stale: false });
         // The bounds of `kept.rs` count what it is about to be.
         self.kept.resize(key, bytes);
         true
@@ -501,41 +592,48 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     fn show_due(&mut self) {
         let backend = &self.host.backend;
         let idle = !self.work_runs();
-        let (mut due, mut over) = (Vec::new(), Vec::new());
+        let (mut due, mut over, mut refill) = (Vec::new(), Vec::new(), Vec::new());
         for (&key, w) in &self.incoming.swap.waiting {
-            if self.textures.get(&key).is_none_or(|t| t.serial != w.serial || t.uploads != w.uploads || t.kept_from_memory()) {
+            let t = self.textures.get(&key).filter(|t| t.serial == w.serial && !t.kept_from_memory());
+            let behind = t.is_some_and(|t| t.uploads != w.uploads);
+            if t.is_none() || behind && matches!(w.after, After::Cut(..)) {
                 over.push(key);
                 continue;
             }
             let limit = w.turn.since.elapsed() >= self.incoming.swap.limit;
-            // Its memory is read again at this sync: what that finds is shown instead.
-            if self.incoming.wishes.contains_key(&key) && !limit {
-                continue;
-            }
             let turn = idle || w.turn.mark.is_some_and(|mark| backend.work_done(mark));
-            if turn || limit {
+            // Its memory is read again at this sync: what that finds is shown instead.
+            let wished = self.incoming.wishes.contains_key(&key);
+            if behind && (turn || limit) && !wished {
+                refill.push((key, w.why, w.dropped));
+            } else if !behind && (limit || turn && !wished) {
                 due.push((key, turn));
             }
         }
         for key in over {
             self.drop_waiting(key);
         }
+        for (key, why, dropped) in refill {
+            self.wish(key, why, dropped);
+        }
         let mut ready = Vec::new();
         for (key, turn) in due {
             let Some(w) = self.incoming.swap.take(key) else { continue };
             // A wish for the copy that goes now: what it was made for is read for the next one.
             let again = self.incoming.wishes.remove(&key).is_some() || w.stale;
-            let tally = &mut self.incoming.swap.tally;
             if turn {
-                tally.note_wait(w.turn.since);
+                self.incoming.swap.tally.note_wait(w.turn.since);
             } else {
-                tally.at_limit += 1;
+                self.incoming.swap.tally.at_limit += 1;
+                if w.turn.mark.is_none() {
+                    self.reside(std::slice::from_ref(&w.tex), false);
+                }
             }
             let wish = Wish { made: Some((w.tex, w.desc)), ..Wish::new(w.why, w.dropped, w.serial, self.sync_serial) };
             self.incoming.wishes.insert(key, wish);
             let Some(serial) = self.show_wished(key) else { continue };
             match w.after {
-                After::Read(r) => ready.push(Ready { serial, ..r }),
+                After::Read(r) => ready.push(Ready { serial, ..*r }),
                 After::Cut(mips, last) => self.note_cut(key, mips, last),
             }
             if again && !self.keeps_picture(key) {
@@ -586,3 +684,7 @@ impl Tally {
 #[cfg(test)]
 #[path = "swap_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "swap_order_tests.rs"]
+mod order_tests;

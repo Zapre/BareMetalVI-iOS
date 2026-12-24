@@ -38,6 +38,8 @@
 //! ([`Title::cut_from_copy`]): its entries go on showing a picture, a blurry one, in about a hundredth
 //! of the bytes. Work that names it has it whole again before it runs, as one the budget had shrunk,
 //! and it is then taken for one in use, as a cleared one that was named again is without the switch.
+//! With `BAREMETAL_TEXTURE_SWAP_WAIT=1` it is whole once the work in flight is done, about a picture
+//! later (`swap.rs`): that work may read it at such an index.
 //!
 //! Every copy counts as a page at least. An entry is cleared in two cases only: the small ones and
 //! those without smaller levels pass three quarters of the `n` MiB (6,144 small ones at 128), and it
