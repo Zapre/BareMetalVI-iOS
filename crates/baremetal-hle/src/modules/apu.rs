@@ -17,6 +17,8 @@ use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 
+use super::sound_store::{self, Behind, Store};
+
 // The native macOS host's own events: the title waits on the handle through
 // `host_posix`'s `WaitForSingleObject`.
 #[cfg(target_vendor = "apple")]
@@ -194,12 +196,14 @@ struct Lean {
     repeats: bool,
     /// `BAREMETAL_SOUND_TAKE_OVER`: a deactivation over its stream's count is taken, not refused.
     take_over: bool,
+    /// `BAREMETAL_SOUND_STORE_MB`: the most that decoded packets kept for the next time may take.
+    store_mb: usize,
 }
 
 impl Lean {
     fn of_switches() -> Lean {
         use baremetal_core::switches;
-        Lean { skip_stopped: switches::SOUND_STOPPED_SKIP.on(), repeats: switches::SOUND_REPEATS.on(), take_over: switches::SOUND_TAKE_OVER.on() }
+        Lean { skip_stopped: switches::SOUND_STOPPED_SKIP.on(), repeats: switches::SOUND_REPEATS.on(), take_over: switches::SOUND_TAKE_OVER.on(), store_mb: sound_store::megabytes(&switches::SOUND_STORE_MB.value()) }
     }
 }
 
@@ -465,6 +469,8 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
     let mut pcm = vec![0f32; MAX_FRAMES * 2];
     let mut left_out = LeftOut::new(Instant::now());
     let mut repeats = lean.repeats.then(|| Repeats::new(streams, Instant::now()));
+    let mut store = Store::of_megabytes(lean.store_mb, Instant::now());
+    let mut behind = Behind::of_streams(streams);
     loop {
         let (number, id, job, asked, stopped) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,6 +479,10 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
                 .wait_while(state, |s| s.commands_waiting.is_empty() && !s.closing)
                 .unwrap_or_else(|e| e.into_inner());
             if state.closing {
+                #[cfg(test)]
+                if decoders.iter().zip(&behind).any(|(d, b)| d.is_none() && !b.is_empty()) {
+                    MISSED_BY_NOBODY.fetch_add(1, Relaxed);
+                }
                 return watch;
             }
             watch.taken(state.commands_waiting.len(), std::mem::take(&mut state.refused));
@@ -499,6 +509,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
                     match reused.map_or_else(|| OpusDecoder::new(48_000, channels as usize), Ok) {
                         Ok(d) => {
                             *decoder = Some(d);
+                            behind[stream].reset();
                             watch.begun(stream);
                             S_OK
                         }
@@ -512,6 +523,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
             Command::Deactivate => {
                 if let Some(d) = decoder.take() {
                     spare[d.channels() - 1].push(d);
+                    behind[stream].reset();
                     watch.ended(stream);
                 }
                 if let Some(r) = &mut repeats {
@@ -521,6 +533,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
             Command::Reset => {
                 if let Some(d) = decoder {
                     let _ = d.reset_state();
+                    behind[stream].reset();
                     watch.reset(stream);
                 }
             }
@@ -534,7 +547,8 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
                 }
                 Some(d) => {
                     let begun = Instant::now();
-                    process(d, &mut pcm, options, &command, &mut result);
+                    let kept = store.as_mut().map(|s| (s, &mut behind[stream]));
+                    process(d, kept, &mut pcm, options, &command, &mut result);
                     let packet = (result.error == S_OK)
                         // SAFETY: the title's packet, which was decoded just now.
                         .then(|| unsafe { std::slice::from_raw_parts(command.input, command.input_length as usize) });
@@ -565,6 +579,9 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
         left_out.log(now);
         if let Some(r) = &mut repeats {
             r.log(now);
+        }
+        if let Some(s) = &mut store {
+            s.log(now);
         }
     }
 }
@@ -684,6 +701,10 @@ impl Repeats {
 #[cfg(test)]
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
+/// Connections that ended with missed packets kept for a stream that was let go of.
+#[cfg(test)]
+static MISSED_BY_NOBODY: AtomicU64 = AtomicU64::new(0);
+
 /// Activations that took a kept decoder.
 #[cfg(test)]
 static REUSED: AtomicU64 = AtomicU64::new(0);
@@ -722,16 +743,16 @@ pub(crate) fn take_decode_stats() -> (u64, u64) {
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, pcm: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut OpusDecoder, kept: Option<(&mut Store, &mut Behind)>, pcm: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
     let started = std::time::Instant::now();
     #[cfg(test)]
     DECODED_HERE.with(|n| n.set(n.get() + 1));
-    decode(decoder, pcm, options, command, result);
+    decode(decoder, kept, pcm, options, command, result);
     DECODE_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     DECODE_PACKETS.fetch_add(1, Relaxed);
 }
 
-fn decode(decoder: &mut OpusDecoder, pcm: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
+fn decode(decoder: &mut OpusDecoder, kept: Option<(&mut Store, &mut Behind)>, pcm: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -745,18 +766,20 @@ fn decode(decoder: &mut OpusDecoder, pcm: &mut [f32], options: u32, command: &Pr
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let pcm = &mut pcm[..MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
-        Ok(n) => n,
-        Err(_) => {
-            result.error = BAD_PACKET;
-            return;
-        }
+    let samples = match kept {
+        Some((store, behind)) => store.decode(behind, decoder, packet, MAX_FRAMES, pcm),
+        None => decoder.decode(packet, MAX_FRAMES, pcm).map(|n| &pcm[..n * channels]),
     };
+    let Ok(samples) = samples else {
+        result.error = BAD_PACKET;
+        return;
+    };
+    let decoded = samples.len() / channels;
     let first = (command.first_frame as usize).min(decoded);
     let frames = (decoded - first)
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
-    let kept = &pcm[first * channels..(first + frames) * channels];
+    let kept = &samples[first * channels..(first + frames) * channels];
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
@@ -1353,6 +1376,53 @@ mod tests {
             assert_eq!((result_of(handle).error, { result_of(handle).frames }), (S_OK, 960));
             assert_eq!(samples(0x40000), fresh);
             assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// The title plays a sound again, on the same stream after a reset or an end and on another one: with the store its packets
+    /// are not decoded again, without it they are, and the title gets the same samples.
+    #[test]
+    fn a_sound_played_again_is_not_decoded_again() {
+        for (store_mb, hz) in [(24usize, 1234.5f32), (0, 987.6)] {
+            let packet = tone_packet(hz);
+            let (handle, base) = connected(4, 2, Lean { store_mb, ..Lean::default() });
+            // SAFETY: inside the connection memory.
+            unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, packet.len()) };
+            let give = |command: *const CommandId| {
+                assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
+                assert_eq!({ result_of(handle).error }, S_OK);
+            };
+            // Three packets, of which the title leaves out some of the frames, as after a jump.
+            let play = |stream: u32| -> Vec<Vec<u32>> {
+                (0..3u32)
+                    .map(|i| {
+                        let at = base.wrapping_add(0x20001);
+                        let process = Process { id: id(PROCESS, stream), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 312 * (i % 2), frame_count: 960, input_length: packet.len() as u32, input: base, output_length: 960 * 4, output: at };
+                        give((&raw const process).cast());
+                        // SAFETY: the frames asked for, inside the connection memory.
+                        let bytes = unsafe { std::slice::from_raw_parts(at, (960 - 312 * (i as usize % 2)) * 4) };
+                        bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+                    })
+                    .collect()
+            };
+            let (first, second, reset, end) = (activation(0), activation(1), id(RESET, 0), id(DEACTIVATE, 0));
+            give((&raw const first).cast());
+            let fresh = play(0);
+            assert_ne!(fresh[0], fresh[2]);
+            assert!(!sound_store::was_given(&packet));
+            give(&raw const reset);
+            assert_eq!(play(0), fresh);
+            assert_eq!(sound_store::was_given(&packet), store_mb > 0);
+            // The next sound of the stream has nothing to do with what its decoder missed.
+            give(&raw const end);
+            give((&raw const first).cast());
+            assert_eq!(play(0), fresh);
+            give((&raw const second).cast());
+            assert_eq!(play(1), fresh);
+            // What its decoder missed goes with a sound, not with the next one of its stream.
+            give(&raw const end);
+            assert_eq!(XApuDisconnect(handle), S_OK);
+            assert_eq!(MISSED_BY_NOBODY.load(Relaxed), 0);
         }
     }
 

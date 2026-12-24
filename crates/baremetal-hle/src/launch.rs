@@ -499,6 +499,9 @@ pub fn set_foreground(active: bool) {
     baremetal_gpu::set_window_hidden(!active);
     // Held buttons and keys are let go when the app leaves the front, as upstream's window does.
     crate::modules::gameinput::set_live_input(active);
+    if active {
+        crate::modules::sound_calls::told(crate::modules::sound_calls::Told::Front);
+    }
     tracing::info!(active, "boot: app foreground state");
 }
 
@@ -507,6 +510,9 @@ pub fn set_foreground(active: bool) {
 /// the phone freezes it. Not on leaving the front: the control centre and the
 /// notification centre do that too.
 pub fn set_background(background: bool) {
+    if background {
+        crate::modules::sound_calls::told(crate::modules::sound_calls::Told::Aside);
+    }
     crate::modules::app_state::changed(background);
 }
 

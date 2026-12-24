@@ -45,6 +45,8 @@ super::switches! {
         "The title's job queue gives its core away while it waits for another thread's push; 0 = it spins; needs a new lift";
     SAVES_KEPT: Int = "0", Host, Experimental, Value,
         "Copies of the game's saves, one per start that finds them changed: so many of the newest stay, and the last day's";
+    SOUND_CALLS: Bool = "on", Host, KillSwitch, UnlessZero,
+        "iPhone: 0 = after a call, an alarm, Siri or a changed output nothing opens the sound again, and the title's stands";
     SOUND_HALTS: Bool = "on", Host, KillSwitch, UnlessZero,
         "0: after the app was held up the title is asked for the sound of that time too, which the device throws away, as before";
     SOUND_REPEATS: Bool = "off", Host, Diagnostic, OnlyOne,
@@ -53,6 +55,8 @@ super::switches! {
         "Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15";
     SOUND_STOPPED_SKIP: Bool = "off", Host, Experimental, OnlyOne,
         "1: a sound packet that waits for the decoder when the title stops its sound is not decoded (its result is unused)";
+    SOUND_STORE_MB: Int = "24", Host, Experimental, Value,
+        "MiB (24 at most) for decoded sound packets, given again to the same sound without decoding; 0 = all are decoded";
     SOUND_TAKE_OVER: Bool = "off", Host, Experimental, OnlyOne,
         "1: a sound's end over its stream's count of 2 commands is taken, not refused (refused, that stream is lost for good)";
     SOUND_XMA_PLAIN: Bool = "off", Host, Experimental, OnlyOne,
