@@ -2,6 +2,9 @@
 //! they repeat (`baremetal_backend::smooth::warp`). `tests/smooth_shader.rs` compares the two where
 //! the shader is compiled as C++; here Metal's compiler and this GPU have their say, in one line of
 //! the log. A GPU that does something else altogether shows none of its pictures.
+//!
+//! The same pictures once more in a turn as fast as a stick's ([`FAST`]), where they are carried by
+//! the camera alone: said in the log as well, and no reason to show none.
 
 use super::screen::{Carrier, Of};
 use super::*;
@@ -11,6 +14,12 @@ use baremetal_backend::smooth::warp::{Field, Image, Older, Pair, Planes, Shots, 
 const SIZE: [usize; 2] = [96, 54];
 /// How high a film's black bars are above and below, in texels.
 const BARS: usize = 4;
+/// How far the camera turns from one picture to the next (radians): as in play at fifteen pictures
+/// a second and more, and as a stick turns it at three to four. In the fast turn the mathematics
+/// takes the two pictures for unlike ones, 10 of the 17 texels asked explained
+/// (`Shots::Unlike`): neither one shot nor two for a count that is off by a few.
+const SLOW: f32 = 0.02;
+const FAST: f32 = 0.25;
 
 /// The camera at `eye`, `yaw` radians round.
 fn camera(eye: [f32; 3], yaw: f32) -> View {
@@ -113,9 +122,9 @@ fn compare(
     flows: &[Kernel; 2],
     carrier: &mut Carrier,
     depth_format: MTLPixelFormat,
-    rules: Rules,
-) -> Result<[f64; 3], String> {
-    let [first, was, now] = [0.0, 1.0, 2.0].map(|n| camera([0.05 * n, 0.2 * n, 1.8], 0.02 * n));
+    (rules, turn): (Rules, f32),
+) -> Result<([f64; 3], Shots), String> {
+    let [first, was, now] = [0.0, 1.0, 2.0].map(|n| camera([0.05 * n, 0.2 * n, 1.8], turn * n));
     let before = [
         Warp::new(&was, &first, -1.0, FOLLOW),
         Warp::new(&now, &was, -1.0, FOLLOW),
@@ -316,7 +325,8 @@ fn compare(
         let got = u32::from_le_bytes(**got);
         (0..3).any(|i| ((got >> (10 * i) & 1023) as f32 / 1023.0 - want[i]).abs() > 0.02)
     });
-    Ok([flows_differ, ways_differ, share(made_differ.count())])
+    let shares = [flows_differ, ways_differ, share(made_differ.count())];
+    Ok((shares, shots))
 }
 
 /// `Err`: the pictures of these kernels are not to be shown.
@@ -329,27 +339,31 @@ pub(super) fn run(
 ) -> Result<(), String> {
     let mut checked = false;
     for format in [MTLPixelFormat::R32Float, MTLPixelFormat::Depth32Float] {
-        let [flows, ways, made] =
-            match autoreleasepool(|_| compare(dev, queue, flows, carrier, format, rules)) {
-                Ok(shares) => shares,
+        for turn in [SLOW, FAST] {
+            let of = (rules, turn);
+            let compared = autoreleasepool(|_| compare(dev, queue, flows, carrier, format, of));
+            let ([flows, ways, made], taken) = match compared {
+                Ok(told) => told,
                 Err(error) => {
-                    tracing::warn!(depth = ?format, %error, "smooth: the kernels were not checked");
+                    tracing::warn!(depth = ?format, turn, %error, "smooth: the kernels were not checked");
                     continue;
                 }
             };
-        checked = true;
-        match Kernels::of(&[flows, ways, made]) {
-            Kernels::Right => {
-                tracing::info!(depth = ?format, flows, ways, made, "smooth: the GPU does what the mathematics says");
-            }
-            Kernels::Rough => {
-                tracing::error!(depth = ?format, flows, ways, made, "smooth: the GPU does something else than the mathematics (shares of cells)");
-            }
-            Kernels::Wrong => {
-                return Err(format!(
-                    "the GPU does something else than the mathematics, from a depth of {format:?} in \
-                     these shares: flows {flows:.3}, ways {ways:.3}, pictures {made:.3}"
-                ));
+            // Only the slow turn says whether pictures are shown: that is what it said before.
+            checked |= turn == SLOW;
+            match Kernels::of(&[flows, ways, made]) {
+                Kernels::Right => {
+                    tracing::info!(depth = ?format, turn, ?taken, flows, ways, made, "smooth: the GPU does what the mathematics says");
+                }
+                Kernels::Wrong if turn == SLOW => {
+                    return Err(format!(
+                        "the GPU does something else than the mathematics, from a depth of {format:?} in \
+                         these shares: flows {flows:.3}, ways {ways:.3}, pictures {made:.3}"
+                    ));
+                }
+                Kernels::Rough | Kernels::Wrong => {
+                    tracing::error!(depth = ?format, turn, ?taken, flows, ways, made, "smooth: the GPU does something else than the mathematics (shares of cells)");
+                }
             }
         }
     }
