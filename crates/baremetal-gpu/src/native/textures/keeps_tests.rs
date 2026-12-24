@@ -186,6 +186,13 @@ fn work_that_waits_for_another_queue_is_looked_after() {
     s.t.submit(0x20, vec![(NativeList::default(), Vec::new())]);
     assert_eq!(s.texel(), 0x44, "stored before the work it waits with runs");
     assert!(s.t.once.keeps.counts.waiting > 0);
+    // However long it waits, that is not running.
+    for picture in 2..600 {
+        crate::frame::FOR_TEST.set(Some(picture));
+        s.t.submit(0x20, vec![(NativeList::default(), Vec::new())]);
+    }
+    crate::frame::FOR_TEST.set(None);
+    assert!(s.pso.binding.as_ref().unwrap().runs.is_kept());
 }
 
 /// What the gate takes with the work of a picture in town: `cargo test --release -- --ignored the_time`.

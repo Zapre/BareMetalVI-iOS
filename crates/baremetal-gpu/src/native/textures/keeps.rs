@@ -7,7 +7,7 @@
 //! again, which may be never: sea that is gone, ground that is black or another place's, a white shirt.
 //!
 //! Nothing in a command says that its result is kept (the painter of the ground's pages draws a whole
-//! scratch target from its corner). What its pipeline did before does ([`super::once::Runs`]): work that is not done
+//! scratch target from its corner). What its pipeline did before does ([`Runs`]): work that is not done
 //! in every picture is taken for such work, and so is all of a pipeline that is new. Draws with a depth
 //! target are the picture itself and are left out.
 //!
@@ -30,6 +30,7 @@
 use super::super::host::DescriptorBackend;
 use super::super::list::{Binding, Cmd, NativeHeap};
 use super::bake::{HeapDrawScan, RootRef, is_scanned};
+use super::once::Runs;
 use super::{NativeList, Title, mapped_mip_drop, marks};
 use crate::descriptor::{View, view_records};
 use baremetal_backend::resources::{HeapKind, PresentBackend};
@@ -157,6 +158,11 @@ impl<B: PresentBackend + DescriptorBackend> KeptWork<B> {
 
     /// The same for all such work in `list`.
     pub(in crate::native) fn visit_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
+        let picture = self.picture;
+        self.visit_those(title, list, |runs| runs.keeps(picture));
+    }
+
+    fn visit_those(&mut self, title: &Title<B>, list: &NativeList<B>, kept: impl Fn(&Runs) -> bool) {
         for cmd in &list.cmds {
             let (b, root, heap, indirect, dispatch) = match cmd {
                 Cmd::Dispatch { pso, root, heaps, indirect, .. } => {
@@ -166,7 +172,7 @@ impl<B: PresentBackend + DescriptorBackend> KeptWork<B> {
                 Cmd::Draw { binding: Some(b), root, heaps, targets, indirect, .. } if targets.depth.is_none() => (&**b, root, &heaps.0, *indirect, false),
                 _ => continue,
             };
-            if b.runs.keeps(self.picture) {
+            if kept(&b.runs) {
                 let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?))));
                 self.visit(title, b, heap.as_ref(), roots, indirect, dispatch);
             }
@@ -208,7 +214,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut work = match scratch {
             Some(mut w) => {
                 w.scan.clear_reuse_with_maps(memory, true, maps);
-                w.scan.name_all_again();
                 w
             }
             None => KeptWork {
@@ -222,8 +227,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             },
         };
         (work.picture, work.since) = (picture, Instant::now());
+        work.scan.name_all_again();
         for list in self.held.segments() {
-            work.visit_list(self, list);
+            work.visit_those(self, list, Runs::is_kept);
         }
         work.waiting = work.work;
         Some(work)
@@ -343,9 +349,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         t.used = self.budget.serial.saturating_add(1);
         let (own, bytes) = (t.kept_from_memory() || t.info.render_target() || t.info.written_kind(), t.sync_size());
-        let last = self.heap_read.insert(owner, stamp);
+        self.heap_read.insert(owner, stamp);
         self.heap_read.insert(key, stamp);
-        self.named_firsts += u64::from(last.is_none());
         if own {
             // What the GPU drew there is no copy of title memory.
             return;

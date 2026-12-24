@@ -207,11 +207,14 @@ pub(super) struct Memo {
     found: Vec<(usize, u32)>,
     records: HashMap<(u64, u64), (u64, u64)>,
     tables: Tables,
+    /// The scan is a second look at work another one saw ([`Memo::forget`]).
+    pub(super) again: bool,
 }
 
 impl Memo {
     /// Every material and record is named again when it is met.
     pub(super) fn forget(&mut self) {
+        self.again = true;
         self.named.clear();
         self.records.clear();
     }

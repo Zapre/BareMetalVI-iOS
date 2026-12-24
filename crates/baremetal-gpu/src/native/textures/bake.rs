@@ -1906,7 +1906,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 }
             });
             #[cfg(any(test, target_vendor = "apple"))]
-            if ground::on() {
+            if ground::on() && !far_words.again {
                 title.ground_before(memory, heap, far_words.layers());
             }
         }
@@ -2425,7 +2425,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         out
     }
 
-    /// The next scan names the textures of far index words though the last ones did ([`words::Memo`]).
+    /// The next scan names the textures of far index words though the last ones did ([`words::Memo`]), and is not
+    /// the one the trace of the ground's layers follows.
     pub(super) fn name_all_again(&mut self) {
         self.far_words.forget();
     }

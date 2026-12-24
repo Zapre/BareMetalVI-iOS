@@ -87,6 +87,11 @@ impl Runs {
             let less = missed.saturating_mul(MISSED).min(u64::from(COUNTED)) as u16;
             self.row.set(self.row.get().saturating_sub(less).saturating_add(1).min(COUNTED));
         }
+        self.is_kept()
+    }
+
+    /// The same for work that is not in this picture's count: it was, and waits.
+    pub(in crate::native) fn is_kept(&self) -> bool {
         self.row.get() < OFTEN
     }
 }
