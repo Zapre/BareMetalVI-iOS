@@ -866,11 +866,14 @@ fn wake_decoder() {
                 .spawn(|| {
                     // With the word `sound` this thread stands right under the title's mixer, like the one that
                     // decodes its Opus packets: a voice whose ring it fills late is silent for that long.
+                    #[cfg(test)]
+                    let asked = crate::thread_class::SOUND_DECODERS.load(Ordering::Relaxed);
                     if let Some(class) = crate::thread_class::sound_decoder() {
                         tracing::info!(class, "XMA decoder: its thread stands right under the title's mixer (BAREMETAL_THREAD_CLASSES=sound)");
                     }
+                    // For the test: the count of those who asked went up around the call, so this thread did.
                     #[cfg(test)]
-                    CLASS_ASKED.store(true, Ordering::Release);
+                    CLASS_ASKED.store(1 + u8::from(crate::thread_class::SOUND_DECODERS.load(Ordering::Relaxed) > asked), Ordering::Release);
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz
@@ -887,9 +890,9 @@ fn wake_decoder() {
         .unpark();
 }
 
-/// Whether the decoding thread has asked for its class.
+/// 0 until the decoding thread has started; then 2 if it asked for its class as it did, 1 if it did not.
 #[cfg(test)]
-static CLASS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLASS_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Runs an XMA command; false for one this does not know.
 fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
@@ -1991,18 +1994,23 @@ mod tests {
 
     /// The thread that fills the XMA voices' rings asks for the class of a sound decoder as it starts, so that the
     /// word `sound` of BAREMETAL_THREAD_CLASSES puts it over the job workers like the Opus one.
+    ///
+    /// The thread starts once in a process, here or in a test that ran before: what it saw around its own call
+    /// tells, whichever test started it.
     #[test]
     fn the_xma_decoding_thread_asks_for_the_class_of_a_sound_decoder() {
-        let before = crate::thread_class::SOUND_DECODERS.load(Ordering::Relaxed);
-        let started = CLASS_ASKED.load(Ordering::Acquire);
         wake_decoder();
         let begun = Instant::now();
-        while !CLASS_ASKED.load(Ordering::Acquire) {
-            assert!(begun.elapsed() < Duration::from_secs(5), "the thread never asked");
-            std::thread::yield_now();
-        }
-        // It asks once, when it starts: here, or in a test that ran before in this process.
-        assert!(started || crate::thread_class::SOUND_DECODERS.load(Ordering::Relaxed) > before);
+        let asked = loop {
+            match CLASS_ASKED.load(Ordering::Acquire) {
+                0 => {
+                    assert!(begun.elapsed() < Duration::from_secs(5), "the thread never started");
+                    std::thread::yield_now();
+                }
+                asked => break asked,
+            }
+        };
+        assert_eq!(asked, 2, "the thread started without asking for its class");
     }
 
     /// A voice whose input ran out goes on when the title refills it within
