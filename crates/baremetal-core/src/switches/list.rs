@@ -53,6 +53,8 @@ super::switches! {
         "1: a sound packet that waits for the decoder when the title stops its sound is not decoded (its result is unused)";
     SOUND_TAKE_OVER: Bool = "off", Host, Experimental, OnlyOne,
         "1: a sound's end over its stream's count of 2 commands is taken, not refused (refused, that stream is lost for good)";
+    SOUND_XMA_PLAIN: Bool = "off", Host, Experimental, OnlyOne,
+        "1: the title's XMA sounds are decoded with the plain loops of before (the same samples, more core time)";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
         "1: test 256 MiB files under the 3977 MiB stream pool, requiring CPU and Metal alias checks before use";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
