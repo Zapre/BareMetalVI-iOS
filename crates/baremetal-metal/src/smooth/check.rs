@@ -274,6 +274,7 @@ fn compare(
         flows: &new,
     };
     let marks = field.close_all(&field.land_all(&warp));
+    let loose = field.loose(&warp, &older_ways[0]);
     let older = Older {
         before: &older_ways[0],
         warp: &older_ways[1],
@@ -292,7 +293,7 @@ fn compare(
         })
         .collect();
     let ways_differ = cells().zip(&got).filter(|(cell, got)| {
-        let want = field.settle(&warp, &older, &marks, at(*cell));
+        let want = field.settle(&warp, &older, [&marks, &loose], at(*cell));
         (want.seen, want.bar) != (got.seen, got.bar)
             || (0..2).any(|i| off(want.to[i], got.to[i], 0.5))
             || (want.trust - got.trust).abs() > 0.03
