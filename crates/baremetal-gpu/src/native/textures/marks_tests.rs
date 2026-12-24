@@ -17,7 +17,7 @@ pub(in crate::native::textures) struct Tables {
     pool: PoolInfo,
     pub(in crate::native::textures) memory: Vec<u8>,
     pub(in crate::native::textures) heap: Rc<NativeHeap<Recording>>,
-    pub(in crate::native::textures) records: Box<[[u32; 8]; ENTRIES]>,
+    pub(in crate::native::textures) records: Box<[[u32; 8]]>,
     pub(in crate::native::textures) keys: Vec<usize>,
 }
 
@@ -26,6 +26,11 @@ const WIDTH: u32 = 13;
 
 impl Tables {
     pub(in crate::native::textures) fn new(on: bool) -> Self {
+        Self::with_entries(on, ENTRIES)
+    }
+
+    /// The same with a heap of so many entries.
+    pub(in crate::native::textures) fn with_entries(on: bool, entries: usize) -> Self {
         take_notes();
         let memory = vec![0x11u8; 1 << 20];
         let pool = PoolInfo { id: 1, base: memory.as_ptr() as usize, len: memory.len(), memory_entry: None };
@@ -36,8 +41,8 @@ impl Tables {
         t.marks = Marks::new(on);
         t.incoming.fill_first = false;
         t.host.backend.keep_steps.set(true);
-        let records = Box::new([[0u32; 8]; ENTRIES]);
-        let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, ENTRIES).unwrap();
+        let records = vec![[0u32; 8]; entries].into_boxed_slice();
+        let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, entries).unwrap();
         Self { t, pools, pool, memory, heap, records, keys: Vec::new() }
     }
 

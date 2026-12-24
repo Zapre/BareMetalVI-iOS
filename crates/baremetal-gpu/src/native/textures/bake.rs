@@ -225,10 +225,10 @@ pub(crate) fn is_heap_draw(b: &Binding) -> bool {
     b.bake_meta().is_heap_draw
 }
 
-/// Whether the scan before a submission looks at a draw with `b` at all: one that indexes the heap, or
-/// one whose tables are looked at for emptied textures.
+/// Whether the scan before a submission looks at work with `b` at all: such as indexes the heap, or
+/// whose tables are looked at for emptied textures.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-pub(crate) fn is_scanned_draw(b: &Binding) -> bool {
+pub(crate) fn is_scanned(b: &Binding) -> bool {
     is_heap_draw(b) || emptied::reads(b)
 }
 
@@ -1667,7 +1667,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     {
         // Entries of its tables whose texture was emptied as covered, and which it reads.
         let mut emptied = emptied::Found::default();
-        if work == Work::Draws && !self.probe_only {
+        if !self.probe_only {
             emptied::read_by(&title.host, b, heap, roots.clone(), &mut emptied);
         }
         if !is_heap_draw(b) && emptied.is_empty() {

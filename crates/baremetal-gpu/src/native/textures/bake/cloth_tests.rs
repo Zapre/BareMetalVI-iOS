@@ -79,7 +79,12 @@ impl Draw {
 
     /// The draw with a colour table `high` texels high.
     fn with_table(high: u32) -> Self {
-        let mut s = Tables::new(true);
+        Self::in_heap(high, crate::native::textures::marks::tests::ENTRIES)
+    }
+
+    /// The same in a heap of `entries` entries.
+    pub(in crate::native::textures::bake) fn in_heap(high: u32, entries: usize) -> Self {
+        let mut s = Tables::with_entries(true, entries);
         s.t.covered_clear = true;
         for (entry, address, high) in [(TABLE, 0x3000, high), (MASK, 0x4000, 1)] {
             let (key, words) = place(&mut s, entry, address, high);

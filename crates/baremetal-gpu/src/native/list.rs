@@ -1003,13 +1003,16 @@ pub struct Binding {
     pub bake_meta_cache: BakeMetaCell,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct BakeMeta {
     pub is_heap_draw: bool,
     pub has_tex_idx: bool,
     pub root_cbv_mask: u64,
     pub table_max_entries: [u16; 16],
     pub ps_sbuf_masks: [u64; 16],
+    /// The table entries any stage reads: the root slot, an entry of its table that is a multiple of 64, and
+    /// a bit for each of the 64 from there on. People's programs read past the 180th.
+    pub table_reads: Box<[(u8, u32, u64)]>,
 }
 
 #[doc(hidden)]
@@ -1056,7 +1059,18 @@ impl Binding {
                     }
                 }
             }
+            let mut table_reads: Vec<(u8, u32, u64)> = Vec::new();
+            for el in self.heap_access.bounded.iter().chain(self.ps_heap_access.iter().flat_map(|a| &a.bounded)) {
+                if let &StageHeapElem::Table { slot, offset, writes: false } = el {
+                    let (from, bit) = (offset / 64 * 64, 1u64 << (offset % 64));
+                    match table_reads.iter_mut().find(|r| (r.0, r.1) == (slot, from)) {
+                        Some(r) => r.2 |= bit,
+                        None => table_reads.push((slot, from, bit)),
+                    }
+                }
+            }
             BakeMeta {
+                table_reads: table_reads.into(),
                 is_heap_draw,
                 has_tex_idx,
                 root_cbv_mask,

@@ -3,9 +3,9 @@
 
 use super::super::cloth::tests::{Draw, MASK, MATERIAL, TABLE};
 use super::super::words::tests::{MASK_AT, TABLE_AT, cover, draw, real};
-use super::super::FastMode;
+use super::super::{FastMode, Work};
 use super::*;
-use crate::native::list::Root;
+use crate::native::list::{Root, StageHeapAccess};
 
 /// A draw that names its two textures through table entries only: `TABLE` is read by its pixel stage,
 /// `MASK` lies in the same table and is not.
@@ -40,6 +40,47 @@ fn an_emptied_entry_the_shader_reads_is_shown_again_before_the_draw() {
                 }
                 assert_eq!(d.s.shown(MASK), 0, "an old record no shader reads stays empty");
                 HERE.set(None);
+            }
+        }
+    }
+}
+
+/// People's programs read textures from the 107th to the 181st entry of their table, a road's mesh program
+/// reads the colour of the road, and compute programs compose skin: whoever reads it, and wherever it is.
+#[test]
+fn an_emptied_entry_is_shown_again_for_every_stage_and_place() {
+    for entry in [5usize, 63, 64, 130, 180] {
+        for (work, pixel) in [(Work::Draws, true), (Work::Draws, false), (Work::Dispatches, false)] {
+            for fast in [false, true] {
+                for on in [false, true] {
+                    HERE.set(Some(on));
+                    let mut d = Draw::in_heap(1, 200);
+                    let (key, other) = (real(&mut d, entry, TABLE_AT), real(&mut d, entry + 1, MASK_AT));
+                    let access = StageHeapAccess {
+                        bounded: vec![StageHeapElem::Table { slot: 1, offset: entry as u32, writes: false }],
+                        unbounded: false,
+                        unbounded_writes: false,
+                    };
+                    d.b.ps = None;
+                    d.b.ps_heap_access = pixel.then(|| access.clone());
+                    d.b.heap_access = if pixel { StageHeapAccess::default() } else { access };
+                    d.b.table_entries = vec![(1, 200)];
+                    cover(&mut d, entry + 1, other, MASK_AT);
+                    cover(&mut d, entry, key, TABLE_AT);
+                    let mut scan = d.s.t.take_bake_scan_scratch(fast);
+                    let roots = d.roots.iter().map(|(i, r)| (*i, RootRef::from_root(r)));
+                    scan.visit(&d.s.t, &d.b, &d.s.heap, roots, None, work);
+                    d.s.t.finish_heap_draw_scan(scan);
+                    d.s.submit(&[]);
+                    let what = format!("entry {entry}, {work:?}, pixel {pixel}, fast {fast}, the switch is {on}");
+                    assert_eq!(d.s.shown(entry) != 0, on, "{what}");
+                    assert_eq!(super::super::is_scanned(&d.b), on, "{what}");
+                    if on {
+                        assert_eq!(d.s.texel(entry), 0x11, "{what}");
+                    }
+                    assert_eq!(d.s.shown(entry + 1), 0, "nobody reads it: {what}");
+                    HERE.set(None);
+                }
             }
         }
     }
