@@ -641,10 +641,9 @@ fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings, rules: Rules) -> Re
         taken: AtomicU32::new(0),
         tally: Mutex::default(),
     }));
-    // The longest step of the title's world in a frame: what a slow frame turns its camera for.
-    let step = baremetal_core::switches::WORLD_STEP_MS.var().ok();
-    let step = step.and_then(|ms| ms.trim().parse::<f64>().ok());
-    let step = step.filter(|ms| *ms > 0.0).map_or(STEP[1], |ms| ms / 1.0e3);
+    // The longest step of the title's world in a frame, as it is in force: what a slow frame turns its
+    // camera for. The clock has said it before there is a layer.
+    let step = baremetal_core::world_step::longest().unwrap_or(STEP[1]);
     hub.board.rule(rules, step);
     turn::start(settings.late, step);
     let turner = late::Turner::new(&m.dev, settings.late, layer.pixelFormat());
