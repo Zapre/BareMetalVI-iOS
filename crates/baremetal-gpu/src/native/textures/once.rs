@@ -354,3 +354,7 @@ fn same_place(a: &Held, b: &Held) -> bool {
 #[cfg(test)]
 #[path = "once_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tile_names_tests.rs"]
+mod tile_names_tests;

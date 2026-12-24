@@ -128,7 +128,7 @@ pub(super) fn gpu_wrote(ranges: &[(usize, u64, u64)]) {
 }
 
 /// The ranges noted since the last call, sorted and merged, and whether some were lost.
-fn take_notes() -> (Vec<(usize, usize)>, bool) {
+pub(super) fn take_notes() -> (Vec<(usize, usize)>, bool) {
     let (mut ranges, lost) = {
         let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut notes.ranges), std::mem::take(&mut notes.lost))
