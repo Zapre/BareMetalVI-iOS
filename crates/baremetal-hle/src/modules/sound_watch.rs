@@ -3,9 +3,12 @@
 //!
 //! The title asks for one packet (20 ms) of a voice at a time and keeps up to 240 ms ahead in a ring the voice
 //! has. A voice whose ring is empty plays silence and then goes on where it was, so a hole is not to be seen in
-//! what reaches the device. Here it is worked out from when each packet was asked for and when it was there, at
-//! the sound's own speed: one the title plays slower lasts longer than is reckoned, one it plays faster not as
-//! long.
+//! what reaches the device. Here it is worked out from when each packet was asked for and when it was there.
+//!
+//! How fast the title plays a sound is not known. One played at a third of its speed asks every 60 ms, and was taken
+//! for one with 40 ms of silence in each packet, a hundred and fifty holes a line (phone, 25 December 2026). What
+//! comes next tells them apart: the title's mixer asks in every pass while the ring has room, so behind a real hole
+//! the packets come in a burst, and a slow voice goes on as slowly as before.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -15,11 +18,20 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_secs(10);
 /// The most a voice has ahead: the title's ring of 11,520 frames.
 const AHEAD: Duration = Duration::from_millis(240);
-/// A shorter hole is not counted: a sound played at a lower pitch makes 20 ms last for longer.
+/// A shorter hole is not counted.
 const HOLE: Duration = Duration::from_millis(40);
 /// A voice that asked for nothing this long stood still: it is not among the holes, of which one pause of the game
 /// would make a hundred.
 const STOOD: Duration = Duration::from_secs(2);
+/// So many packets after a suspected hole tell whether it was one: a mixer that fills the ring asks for them within
+/// [`BURST`], a voice that plays no faster than its sound takes 60 ms and more.
+const JUDGES: u32 = 3;
+const BURST: Duration = Duration::from_millis(45);
+/// No packet of any voice was asked for this long, with [`MANY`] active: the whole app stood, and no ring ran out.
+const HALT: Duration = Duration::from_millis(300);
+const MANY: usize = 8;
+/// A sound that begins with the opening of one that played to its end less than this before goes on with it.
+const NEXT: Duration = Duration::from_secs(1);
 /// The packets of a sound's opening (half a second): files begin with the same few packets of silence.
 const OPENING: u32 = 25;
 /// The same opening again within this time counts.
@@ -31,8 +43,25 @@ struct Stream {
     active: bool,
     /// When what it was given is played to its end; `None` before the first packet.
     until: Option<Instant>,
+    /// When its first packet was there.
+    from: Option<Instant>,
+    /// The last packet was there, and how long one lasts when the title plays the sound slowly.
+    last: Option<Instant>,
+    pace: Duration,
+    /// It was sent back to a place of the sound since the last packet: a loop, mostly.
+    back: bool,
+    /// A hole that the next packets have to prove: what for, how long, how many came since and how long the title
+    /// took to ask for them.
+    suspect: Option<(Why, Duration, u32, Duration)>,
     /// Packets of the opening so far, and what they are; none are added after a reset (a loop).
     opening: (u32, u64),
+}
+
+impl Stream {
+    /// How long a full ring lasts, with packets that would last `plain` at the sound's own speed.
+    fn ring(&self, plain: Duration) -> Duration {
+        AHEAD.mul_f64(self.pace.max(plain).as_secs_f64() / plain.as_secs_f64())
+    }
 }
 
 /// Holes in the title's voices, and how long they were together.
@@ -47,6 +76,15 @@ impl Holes {
         self.count += 1;
         self.time += time;
     }
+}
+
+/// What a voice that ran dry waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    Decoder,
+    Title,
+    /// The title, to begin the next round of a loop.
+    Loop,
 }
 
 /// What is counted between two lines.
@@ -66,6 +104,16 @@ pub(super) struct Counts {
     pub(super) late: Holes,
     /// Voices that ran dry because the next packet was asked for too late.
     pub(super) unasked: Holes,
+    /// The same where a sound was sent back to its beginning or another place.
+    pub(super) looped: Holes,
+    /// What looked like a hole and was a sound played slowly.
+    pub(super) slow: u32,
+    /// The sound ended or went elsewhere before it could be told.
+    pub(super) untold: u32,
+    /// Sounds that went on with one that had just ended ([`NEXT`]), and the silence between the two.
+    pub(super) next: Holes,
+    /// Times the whole app stood ([`HALT`]).
+    pub(super) halts: Holes,
     /// Voices that asked for nothing for [`STOOD`] and longer and then went on.
     pub(super) stood: u32,
     /// From a packet's order to its sound, the longest; and the orders that waited at the most.
@@ -75,12 +123,33 @@ pub(super) struct Counts {
     pub(super) busy: Duration,
 }
 
+impl Counts {
+    fn prove(&mut self, why: Why, hole: Duration) {
+        match why {
+            Why::Decoder => self.late.add(hole),
+            Why::Title => self.unasked.add(hole),
+            Why::Loop => self.looped.add(hole),
+        }
+    }
+}
+
 pub(super) struct Watch {
     since: Instant,
     streams: Vec<Stream>,
     /// When each opening was last played.
-    openings: HashMap<u64, Instant>,
+    openings: HashMap<u64, Opening>,
+    /// The last packet of any voice was there.
+    last: Option<Instant>,
+    active: usize,
     counts: Counts,
+}
+
+/// The first half second of a sound that was played.
+#[derive(Clone, Copy)]
+struct Opening {
+    at: Instant,
+    /// When the sound was played to its end, once it ended.
+    over: Option<Instant>,
 }
 
 impl Watch {
@@ -89,23 +158,35 @@ impl Watch {
             since: now,
             streams: vec![Stream::default(); streams],
             openings: HashMap::new(),
+            last: None,
+            active: 0,
             counts: Counts::default(),
         }
     }
 
     pub(super) fn begun(&mut self, stream: usize) {
+        self.active += usize::from(!self.streams[stream].active);
         self.streams[stream] = Stream { active: true, ..Stream::default() };
         self.counts.begun += 1;
     }
 
     pub(super) fn ended(&mut self, stream: usize) {
-        self.streams[stream] = Stream::default();
+        let s = std::mem::take(&mut self.streams[stream]);
+        self.active -= usize::from(s.active);
+        self.counts.untold += u32::from(s.suspect.is_some());
+        if let (OPENING, Some(at)) = (s.opening.0, s.from) {
+            self.openings.entry(s.opening.1).or_insert(Opening { at, over: None }).over = s.until;
+        }
     }
 
-    /// The title goes to another place of the sound: what it had ahead says nothing any more.
+    /// The title goes to another place of the sound; what the voice has ahead is played meanwhile.
     pub(super) fn reset(&mut self, stream: usize) {
-        self.streams[stream].until = None;
-        self.streams[stream].opening.0 = OPENING;
+        let s = &mut self.streams[stream];
+        s.back = s.until.is_some();
+        self.counts.untold += u32::from(s.suspect.take().is_some());
+        if s.opening.0 < OPENING {
+            s.opening.0 = OPENING + 1;
+        }
     }
 
     /// A command was taken while `waiting` were there, itself among them, and `refused` more were not let in since
@@ -131,29 +212,73 @@ impl Watch {
             counts.bad += 1;
             return;
         };
+        if let Some(last) = self.last.replace(there) {
+            let stood = asked.saturating_duration_since(last);
+            if stood >= HALT && self.active >= MANY {
+                counts.halts.add(stood);
+                for s in &mut self.streams {
+                    (s.until, s.last) = (s.until.map(|t| t + stood), s.last.map(|t| t + stood));
+                }
+            }
+        }
         let s = &mut self.streams[stream];
+        let plain = Duration::from_micros(u64::from(frames) * 1000 / 48);
+        let last = s.last.replace(there).unwrap_or(asked);
+        let took = asked.saturating_duration_since(last);
+        // The title waited as long as a packet lasts and the voice still had some: its ring was full.
+        let full = took >= plain && s.until.is_some_and(|u| there < u);
+        s.pace = if full { (s.pace.max(plain) * 3 + took) / 4 } else { s.pace.min(took) };
+        if let Some((why, hole, came, took_before)) = s.suspect.take() {
+            let (came, took) = (came + 1, took_before + took);
+            if took > BURST {
+                // It was never short of anything: the title asks as soon as the ring has room for one more.
+                counts.slow += 1;
+                s.pace = took / came;
+                s.until = Some(last + s.ring(plain));
+            } else if came < JUDGES {
+                s.suspect = Some((why, hole, came, took));
+            } else {
+                counts.prove(why, hole);
+            }
+        }
         if let Some(until) = s.until {
             let hole = there.saturating_duration_since(until);
             if hole >= HOLE {
                 let decoder = there.saturating_duration_since(asked.max(until));
-                if decoder * 2 >= hole {
-                    counts.late.add(hole);
-                } else if hole >= STOOD {
-                    counts.stood += 1;
+                let why = if decoder * 2 >= hole {
+                    Why::Decoder
+                } else if s.back {
+                    Why::Loop
                 } else {
-                    counts.unasked.add(hole);
+                    Why::Title
+                };
+                if why != Why::Decoder && hole >= STOOD {
+                    counts.stood += 1;
+                } else if let Some((why, hole, ..)) = s.suspect.replace((why, hole, 0, Duration::ZERO)) {
+                    // Dry again before the ring was filled.
+                    counts.prove(why, hole);
                 }
             }
         }
-        let ahead = s.until.map_or(there, |u| u.max(there)) + Duration::from_micros(u64::from(frames) * 1000 / 48);
-        s.until = Some(ahead.min(there + AHEAD));
+        s.back = false;
+        let from = *s.from.get_or_insert(there);
+        let ahead = s.until.map_or(there, |u| u.max(there)) + s.pace.max(plain);
+        let most = there + s.ring(plain);
+        s.until = Some(if full { most } else { ahead.min(most) });
         if s.opening.0 < OPENING {
             let mut hash = DefaultHasher::new();
             (s.opening.1, bytes).hash(&mut hash);
             s.opening = (s.opening.0 + 1, hash.finish());
-            if s.opening.0 == OPENING {
-                let before = self.openings.insert(s.opening.1, there);
-                counts.again += u32::from(before.is_some_and(|b| there.saturating_duration_since(b) < AGAIN));
+            if s.opening.0 == OPENING
+                && let Some(before) = self.openings.insert(s.opening.1, Opening { at: there, over: None })
+            {
+                counts.again += u32::from(there.saturating_duration_since(before.at) < AGAIN);
+                if let Some(over) = before.over
+                    && from < over + NEXT
+                    && over < from + AHEAD
+                {
+                    counts.next.add(from.saturating_duration_since(over));
+                }
             }
         }
     }
@@ -164,7 +289,7 @@ impl Watch {
             return None;
         }
         self.since = now;
-        self.openings.retain(|_, at| now.saturating_duration_since(*at) < AGAIN);
+        self.openings.retain(|_, o| now.saturating_duration_since(o.at) < AGAIN || o.over.is_some_and(|over| now < over + NEXT));
         let mut counts = std::mem::take(&mut self.counts);
         counts.streams = self.streams.iter().filter(|s| s.active).count();
         (counts.packets > 0 || counts.bad > 0 || counts.refused > 0).then_some(counts)
@@ -189,6 +314,14 @@ impl Watch {
             dry_decoder_late_ms = ms(c.late.time),
             dry_not_asked = c.unasked.count,
             dry_not_asked_ms = ms(c.unasked.time),
+            dry_at_loop = c.looped.count,
+            dry_at_loop_ms = ms(c.looped.time),
+            slow_voices = c.slow,
+            dry_not_told = c.untold,
+            went_on = c.next.count,
+            went_on_silence_ms = ms(c.next.time),
+            app_stood = c.halts.count,
+            app_stood_ms = ms(c.halts.time),
             stood = c.stood,
             longest_wait_ms = ms(c.longest),
             most_waiting = c.waiting,
@@ -233,6 +366,11 @@ mod tests {
         watch.packet(0, at(asked), at(there), at(there), Some((&asked.to_le_bytes(), 960)));
     }
 
+    /// The burst behind a hole: a packet in each of the mixer's passes of 10 ms.
+    fn fill(watch: &mut Watch, at: &impl Fn(u64) -> Instant, from: u64) {
+        (1..=12).for_each(|i| give(watch, at, from + i * 10, from + i * 10 + 1));
+    }
+
     /// The decoder is held up for as long as the phone's was (129 ms): a voice that has only two packets ahead
     /// runs dry, one with a full ring does not.
     #[test]
@@ -241,9 +379,10 @@ mod tests {
             let (mut watch, at) = begun();
             (0..ahead).for_each(|_| give(&mut watch, &at, 0, 0));
             give(&mut watch, &at, 10, 129);
+            fill(&mut watch, &at, 129);
             let c = watch.due(at(10_000)).unwrap();
             assert_eq!((c.late, c.unasked), (Holes { count: holes, time: Duration::from_millis(time) }, Holes::default()), "{ahead} ahead");
-            assert_eq!((c.packets, c.longest), (ahead + 1, Duration::from_millis(119)));
+            assert_eq!((c.packets, c.longest), (ahead + 13, Duration::from_millis(119)));
         }
     }
 
@@ -254,6 +393,7 @@ mod tests {
         let (mut watch, at) = begun();
         give(&mut watch, &at, 0, 1);
         give(&mut watch, &at, 400, 401);
+        fill(&mut watch, &at, 401);
         let c = watch.due(at(10_000)).unwrap();
         assert_eq!((c.late, c.unasked), (Holes::default(), Holes { count: 1, time: Duration::from_millis(380) }));
 
@@ -262,11 +402,13 @@ mod tests {
         give(&mut watch, &at, 10_000, 10_001);
         watch.reset(0);
         give(&mut watch, &at, 11_000, 11_001);
+        fill(&mut watch, &at, 11_001);
         watch.ended(0);
         watch.begun(0);
         give(&mut watch, &at, 12_000, 12_001);
         let c = watch.due(at(20_000)).unwrap();
         assert_eq!((c.late.count, c.unasked.count, c.begun, c.streams), (0, 0, 2, 1));
+        assert_eq!(c.looped, Holes { count: 1, time: Duration::from_millis(980) }, "between two rounds of a loop");
     }
 
     /// A pause of the game is no hole of the voices it stopped; a decoder that is as late is one.
@@ -276,6 +418,7 @@ mod tests {
         give(&mut watch, &at, 0, 1);
         give(&mut watch, &at, 5_000, 5_001);
         give(&mut watch, &at, 5_010, 8_000);
+        fill(&mut watch, &at, 8_000);
         let c = watch.due(at(10_000)).unwrap();
         assert_eq!((c.unasked, c.stood), (Holes::default(), 1));
         assert_eq!(c.late, Holes { count: 1, time: Duration::from_millis(2_979) });
@@ -338,5 +481,83 @@ mod tests {
         let c = watch.due(at(10_000)).unwrap();
         assert_eq!((c.packets, c.bad, c.waiting, c.busy), (1, 1, 3, Duration::from_millis(3)));
         assert_eq!(watch.due(at(30_000)), None, "nothing was decoded");
+    }
+
+    /// A sound at 0.3 of its speed with a full ring, as the phone's log had it on 25 December 2026: a hole of 47 ms
+    /// was counted in every packet. It has none; when the title then really is late with it, that is one.
+    #[test]
+    fn a_sound_played_slowly_has_no_holes() {
+        // With a ring that was filled at the start, and with one the reckoning takes for empty at once.
+        for (every, first, slow) in [(66, 12, 0..=0), (40, 12, 0..=0), (25, 12, 0..=0), (66, 1, 1..=3), (90, 1, 1..=3)] {
+            let (mut watch, at) = begun();
+            (0..first).for_each(|i| give(&mut watch, &at, i, i));
+            let packets = 9_000 / every;
+            // The mixer looks every 10 ms, so the orders are not quite even.
+            (1..packets).for_each(|i| give(&mut watch, &at, 20 + i * every / 10 * 10, 21 + i * every / 10 * 10));
+            assert_eq!((watch.counts.late, watch.counts.unasked), (Holes::default(), Holes::default()), "one in {every} ms");
+            assert!(slow.contains(&watch.counts.slow), "one in {every} ms: {} times", watch.counts.slow);
+            // The ring lasts 12 packets; the next comes 200 ms after that.
+            let dry = 21 + (packets - 1) * every + 12 * every + 200;
+            give(&mut watch, &at, dry, dry + 1);
+            fill(&mut watch, &at, dry + 1);
+            assert_eq!(watch.counts.unasked.count, 1, "one in {every} ms");
+            let ms = watch.counts.unasked.time.as_millis();
+            assert!((100..=450).contains(&ms), "one in {every} ms: {ms}");
+        }
+    }
+
+    /// A decoder that stays too slow for a voice leaves a hole at each packet, and all are told.
+    #[test]
+    fn a_voice_that_stays_dry_is_counted_each_time() {
+        let (mut watch, at) = begun();
+        give(&mut watch, &at, 0, 1);
+        (0..10).for_each(|i| give(&mut watch, &at, 10 + i * 100, 101 + i * 100));
+        fill(&mut watch, &at, 1_001);
+        assert_eq!(watch.counts.late, Holes { count: 10, time: Duration::from_millis(800) });
+        // One whose sound ends before it can be told is not among them.
+        give(&mut watch, &at, 1_900, 1_901);
+        watch.ended(0);
+        assert_eq!((watch.counts.unasked.count, watch.counts.untold), (0, 1));
+    }
+
+    /// The app is held for a second: no voice asks, none plays, and none has a hole. One voice of eight that asks
+    /// for nothing while the others go on has one.
+    #[test]
+    fn a_halt_of_the_app_is_no_hole_of_its_voices() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut watch = Watch::new(8, start);
+        (0..8).for_each(|s| watch.begun(s));
+        let feed = |watch: &mut Watch, from: u64, till: u64, but: usize| {
+            for t in (from..till).step_by(20) {
+                (0..8).filter(|&s| s != but).for_each(|s| watch.packet(s, at(t), at(t), at(t), Some((&t.to_le_bytes(), 960))));
+            }
+        };
+        feed(&mut watch, 0, 1_000, 8);
+        feed(&mut watch, 2_100, 3_000, 8);
+        assert_eq!((watch.counts.unasked.count, watch.counts.untold, watch.counts.halts.count), (0, 0, 1));
+        assert_eq!(watch.counts.halts.time, Duration::from_millis(1_120));
+        feed(&mut watch, 3_000, 4_000, 5);
+        (0..5).for_each(|i| watch.packet(5, at(4_000 + i * 10), at(4_000 + i * 10), at(4_000 + i * 10), Some((&[1], 960))));
+        assert_eq!((watch.counts.unasked.count, watch.counts.halts.count), (1, 1));
+    }
+
+    /// A sound that begins again as soon as it is over: how often, and the silence between.
+    #[test]
+    fn a_sound_that_goes_on_with_itself_is_told_with_its_pause() {
+        let (mut watch, at) = begun();
+        let play = |watch: &mut Watch, from: u64| {
+            watch.begun(0);
+            for i in 0..50 {
+                let t = at(from + i * PACKET);
+                watch.packet(0, t, t, t, Some((&[i as u8, 7], 960)));
+            }
+            watch.ended(0);
+        };
+        // Each is over 1,000 ms after it began.
+        for (from, next) in [(0, Holes::default()), (1_080, Holes { count: 1, time: Duration::from_millis(80) }), (5_000, Holes { count: 1, time: Duration::from_millis(80) })] {
+            play(&mut watch, from);
+            assert_eq!(watch.counts.next, next, "from {from}");
+        }
     }
 }
