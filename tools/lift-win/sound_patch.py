@@ -8,7 +8,9 @@
           one, as in rebuild.py: give the folder of another patch after the lift's own.
 --only    fast: only the plain forms in the listed functions; own: only the loops written by hand; program: only the
           plain forms in the interpreter of the title's synthesizer programs (a layer of its own: one more unit, for an
-          image that has the others already).
+          image that has the others already). Without --only the interpreter is left as it is: its plain forms have
+          not been compared with the unchanged function (check/sound_check.py has no program to run it with) and
+          nobody has heard them, so they go into a library only when asked for by name.
 
 Writes the changed units into the out folder and nothing else; rebuild.py takes them with a last --units <out folder>.
 The units may be the lifter's or tighten.py's. What changes is in sound_patch.h, how it was checked in
@@ -44,7 +46,7 @@ FAST = {
 # of its 978 loads and stores of four samples has a barrier of its own. It is only called from the two functions that the
 # mixing of a block reaches (f_4e38b40 for a voice, f_4e59c00 for a bus), it holds no lock and no flag another thread waits
 # for, and the steps it calls (tu_00235 above) have had the plain forms since the first version: they work on the same
-# buffers under the same hand-over.
+# buffers under the same hand-over. It is not part of the patch without --only: see there.
 PROGRAM = {
     'tu_00000.c': ['40ec0'],
 }
@@ -139,7 +141,7 @@ def patch(unit: str, text: str, header: str, only=None):
     lines = text.split('\n')
     at = {m[1]: i for i, l in enumerate(lines) if (m := START.match(l))}
     order = sorted(at.values()) + [len(lines)]
-    fast = (FAST.get(unit, []) if only in (None, 'fast') else []) + (PROGRAM.get(unit, []) if only in (None, 'program') else [])
+    fast = (FAST.get(unit, []) if only in (None, 'fast') else []) + (PROGRAM.get(unit, []) if only == 'program' else [])
     part, own = OWN.get(unit, ('', {})) if only in (None, 'own') else ('', {})
     new, add = list(lines), {}
 
@@ -182,6 +184,12 @@ def patch(unit: str, text: str, header: str, only=None):
     return '\n'.join(out), fast, own
 
 
+def units(only=None):
+    """The units a run writes: the mixer's by default or by their layer, the interpreter's only when it is named."""
+    return sorted({**(FAST if only in (None, 'fast') else {}), **(OWN if only in (None, 'own') else {}),
+                   **(PROGRAM if only == 'program' else {})})
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--units', action='append', required=True, type=lambda p: Path(p).resolve())
@@ -195,7 +203,7 @@ def main():
     if a.only != 'program' and got != DIGEST:
         sys.exit(f'{a.exe}: the mixer functions are not the ones these changes were made for (digest {got})')
     got = digest(a.exe, READ_PROGRAM)
-    if a.only in (None, 'program') and got != DIGEST_PROGRAM:
+    if a.only == 'program' and got != DIGEST_PROGRAM:
         sys.exit(f'{a.exe}: the interpreter of the synthesizer programs is not the one this change was made for (digest {got})')
     find = lambda unit: next((d / unit for d in reversed(a.units) if (d / unit).exists()), None)
     for unit, name, places in HANDOVER:
@@ -205,8 +213,7 @@ def main():
             sys.exit(f'the order between the two mixing threads is not certain: {wrong}')
     header = (HERE / 'sound_patch.h').read_text(encoding='utf-8')
     a.out.mkdir(parents=True, exist_ok=True)
-    for unit in sorted({**(FAST if a.only in (None, 'fast') else {}), **(OWN if a.only in (None, 'own') else {}),
-                        **(PROGRAM if a.only in (None, 'program') else {})}):
+    for unit in units(a.only):
         src = find(unit)
         if src is None:
             sys.exit(f'{unit} is in none of the folders')

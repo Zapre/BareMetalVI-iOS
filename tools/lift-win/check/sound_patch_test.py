@@ -55,7 +55,7 @@ def main():
     if S.handover('f_537f810', '\n'.join(OTHER), PLACES['f_537f810']) is None:
         failed.append('function missing: not found')
     failed += program()
-    print('\n'.join(failed) or f'{len(good)} ordered texts pass, {len(bad) + 1} faults found; the program layer changes its function alone')
+    print('\n'.join(failed) or f'{len(good)} ordered texts pass, {len(bad) + 1} faults found; the program layer changes its function alone, and only by name')
     sys.exit(bool(failed))
 
 
@@ -81,8 +81,13 @@ def program():
     want = '\n'.join(['#include "rt.h"', '#define SF_FORMS 1', '/* header */', *OTHER, '}', INTERPRETER[0], *PLAIN, INTERPRETER[-1], *NEIGHBOUR])
     if (new, fast, list(own)) != (want, ['40ec0'], []):
         failed.append('program layer: not the plain forms in f_40ec0 alone')
-    if S.patch('tu_00000.c', unit(INTERPRETER), '/* header */', None)[0] != want:
-        failed.append('program layer: not part of the whole patch')
+    # Without --only the interpreter stays as the lift made it, and its unit is not among those written: the layer
+    # was never run against the unchanged function, so a library gets it only when it is asked for by name.
+    whole = S.patch('tu_00000.c', unit(INTERPRETER), '/* header */', None)
+    if whole[1] or whole[0] != '\n'.join(['#include "rt.h"', '/* header */', *OTHER, '}', *INTERPRETER, *NEIGHBOUR]):
+        failed.append('program layer: in the patch without --only, where nobody asked for it')
+    if 'tu_00000.c' in S.units() or S.units('program') != ['tu_00000.c'] or set(S.units()) != {*S.FAST, *S.OWN}:
+        failed.append('program layer: its unit is written without --only program, or not with it')
     if S.patch('tu_00000.c', unit(INTERPRETER), '/* header */', 'fast')[1] or S.patch('tu_00213.c', unit(INTERPRETER), '/* header */', 'program')[1]:
         failed.append('program layer: in another layer, or another unit')
     for what, line in (('a lock', '{ u32 *p = (u32*)(r1); (void)__atomic_fetch_add(p, (u32)1, __ATOMIC_SEQ_CST); }'), ("another thread's data", 'r0 = sld64((u8*)(c->gs_base + (u64)(s64)88ll));'),
