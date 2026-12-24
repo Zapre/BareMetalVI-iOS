@@ -410,7 +410,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_HELD_WRITES` | bool | off | set | diagnostic | Once a queue head is held on a value for 3 s: where the writes it waits for are, and the held backlogs |
 | `BAREMETAL_TRACE_IC` | int | unset | value | diagnostic | Traces the irradiance cache verify pass one frame in N; empty or 0 is off; a non-number means 16 |
 | `BAREMETAL_TRACE_KIT` | bool | off | set | diagnostic | Logs each console kit feature the title uses that the host does not handle |
-| [`BAREMETAL_TRACE_MEMORY`](#baremetal_trace_memory) | int | unset | value | diagnostic | Seconds between memory-by-kind log lines; 0 or a non-number means 10 |
+| [`BAREMETAL_TRACE_MEMORY`](#baremetal_trace_memory) | int | unset | value | diagnostic | Seconds between memory-by-kind log lines; 0 is off; a non-number means 10. Each report stops the game about a second |
 | `BAREMETAL_TRACE_MESH_COUNTS` | bool | off | set | diagnostic | Logs mesh dispatch group counts and count-buffer values read from title memory, with a tally |
 | `BAREMETAL_TRACE_MISSING` | int | unset | value | diagnostic | Logs the first calls of unimplemented object methods; value: bytes shown behind argument 3 (0x40) |
 | `BAREMETAL_TRACE_MISSING_CALLS` | int | 12 | value | diagnostic | Calls logged per unimplemented method slot; a non-number means 12 (needs `BAREMETAL_TRACE_MISSING`) |
@@ -1635,11 +1635,11 @@ Logs what the host's memory holds, by kind, every few seconds.
 
 ## Default
 
-Unset: off.
+Unset: off, on a phone too. (Until 25 December 2026 the phone's defaults filled in 10 when the settings file had no line for it.)
 
 ## Values
 
-`<seconds>` between samples. `0` or a value that is not a number means 10.
+`<seconds>` between samples. `0` is off. A value that is not a number means 10.
 
 ## What it logs
 
@@ -1673,7 +1673,7 @@ The Metal initialization log gives the residency mode for the run. For a warm co
 
 An M3 Pro, 18 GB (Series S, headless, 1 December, world from about 120 s): the title's pools were 7.7 GB, 97% of it shown, so they hold no slack to give back; the title's C runtime heap stayed near 0; the view table grew by about 10,000 entries a second (1.8 million after 4 minutes, 1.33 million of them views of memory with only 66,000 distinct descriptions once the address is left out), which is #668.
 
-The trace itself adds the cost of its walks once per sample; not measured.
+Each sample stops the submit thread with the title lock held. On an iPhone 17 Pro Max in town: 1.0 to 1.3 s a sample, so 10 to 12 percent of the time with `10` (recordings of build 0050, 25 December 2026). Leave it off when measuring speed or listening for sound drop-outs. With the trace on, the `pool pages under sampled textures only` line is a walk through every texture too (45 ms in one piece); it is made with the period of the trace now, before it was made every 256 submissions whatever the period.
 
 ## Origin
 

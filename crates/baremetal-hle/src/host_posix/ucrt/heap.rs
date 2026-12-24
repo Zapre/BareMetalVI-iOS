@@ -17,10 +17,9 @@ fn checked(p: *mut c_void) -> *mut c_void {
 }
 
 /// Adds (`sign` 1) or takes away (-1) live block `p` from
-/// [`baremetal_core::trace_counters::TITLE_CRT_HEAP`] while `BAREMETAL_TRACE_MEMORY` is set.
+/// [`baremetal_core::trace_counters::TITLE_CRT_HEAP`] while `BAREMETAL_TRACE_MEMORY` is on.
 fn count(p: *mut c_void, sign: i64) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if p.is_null() || !*ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_MEMORY").is_some()) {
+    if p.is_null() || baremetal_core::trace_counters::memory_trace_period().is_none() {
         return;
     }
     let [blocks, bytes] = &baremetal_core::trace_counters::TITLE_CRT_HEAP;

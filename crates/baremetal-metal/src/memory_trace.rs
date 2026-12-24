@@ -15,8 +15,7 @@ pub(crate) enum Activity {
 static ACTIVITY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn record(activity: Activity) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok()) {
+    if traced() {
         ACTIVITY[activity as usize].fetch_add(1, Relaxed);
     }
 }
@@ -53,8 +52,7 @@ pub fn report() {
 
 /// Whether the memory trace (`BAREMETAL_TRACE_MEMORY`) is on.
 pub(crate) fn traced() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_MEMORY").is_ok())
+    baremetal_core::trace_counters::memory_trace_period().is_some()
 }
 
 /// The residency line alone, with no census: from the frame-time trace (`crate::frame_time::report`,

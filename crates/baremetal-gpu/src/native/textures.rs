@@ -5275,13 +5275,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && !self.host.ever_unordered(key)
     }
 
-    /// `BAREMETAL_TRACE_MEMORY=<seconds>` (10 if not a number): what the host's GPU memory holds,
+    /// `BAREMETAL_TRACE_MEMORY=<seconds>` (0: off; 10 if not a number): what the host's GPU memory holds,
     /// by kind, every that many seconds: texture copies (count, host MiB as Metal counts them,
     /// title MiB) by what they are, by format and by size; how many cover the same title memory
     /// (by pool offset: the same range, the same start, any overlap) or hold identical bytes (the
     /// same hash of their last upload); and [`NativeHost::buffer_breakdown`].
     pub(super) fn trace_memory(&mut self) {
-        let Some(period) = memory_period() else { return };
+        let Some(period) = baremetal_core::trace_counters::memory_trace_period() else { return };
         if self.memory_logged.is_some_and(|t| t.elapsed() < period) {
             return;
         }
@@ -5692,15 +5692,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             );
         }
     }
-}
-
-/// `BAREMETAL_TRACE_MEMORY=<seconds>` (10 if not a number): [`Title::trace_memory`].
-fn memory_period() -> Option<std::time::Duration> {
-    static PERIOD: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
-    *PERIOD.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_TRACE_MEMORY").ok()?;
-        Some(std::time::Duration::from_secs(v.trim().parse::<u64>().ok().filter(|&n| n > 0).unwrap_or(10)))
-    })
 }
 
 /// `BAREMETAL_TRACE_STALE=<seconds>`: every that many seconds (5 if not a number), whether what

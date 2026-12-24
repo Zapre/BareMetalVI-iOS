@@ -1,32 +1,50 @@
 //! The title's half of [`crate::native::texture_pages`]: which pool pages only sampled textures
 //! lie on, counted from every texture the title described (made, not made yet, or sharing
 //! another's copy), every 256 submissions, for the host's runs of pages. With the memory trace
-//! on, the count is made and said (every ten seconds at most) whether or not the switch is on: it
-//! says how much of what the GPU holds the switch would let go.
+//! on and the switch off, the count is made only to be said, with that trace's period: it says how
+//! much of what the GPU holds the switch would let go. (It goes through every texture on the submit
+//! thread: 45 ms in one piece in town on the phone, made every 256 submissions also when the trace's
+//! period was a day.)
 
 use super::super::host::DescriptorBackend;
 use super::super::texture_pages::{self, TexturePages};
 use super::super::title::Title;
 use super::TextureInfo;
 use baremetal_backend::resources::PresentBackend;
+use std::time::Duration;
 
 /// Submissions between counts.
 const EVERY: u64 = 256;
+/// The least time between two lines of the log.
+const SAY: Duration = Duration::from_secs(10);
+
+/// Whether to count now, and whether to say it: `trace` is the memory trace's period, `since` the time since the
+/// count was last said.
+fn due(switch: bool, trace: Option<Duration>, since: Option<Duration>) -> (bool, bool) {
+    let every = if switch { Some(SAY) } else { trace.map(|p| p.max(SAY)) };
+    let say = every.is_some_and(|every| since.is_none_or(|t| t >= every));
+    (switch || say, say)
+}
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Counts the pool pages only sampled textures lie on and gives the count to the host.
     pub(super) fn count_texture_pages(&mut self) {
         let switch = texture_pages::on();
-        if !switch && super::memory_period().is_none() {
+        let trace = baremetal_core::trace_counters::memory_trace_period();
+        if !switch && trace.is_none() {
             return;
         }
         if !self.budget.serial.is_multiple_of(EVERY) {
             return;
         }
-        let pages = self.texture_pages_now(texture_pages::owned());
         static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if said.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+        let (count, say) = due(switch, trace, said.map(|t| t.elapsed()));
+        if !count {
+            return;
+        }
+        let pages = self.texture_pages_now(texture_pages::owned());
+        if say {
             *said = Some(std::time::Instant::now());
             let (_, runs) = self.host.texture_pages_bytes();
             tracing::info!(
@@ -80,12 +98,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::due;
     use crate::native::host::mirror_tests::Recording;
     use crate::native::memory::{PoolInfo, PoolObserver};
     use baremetal_formats::texture::{Desc, Swizzle};
 
     const PAGE: usize = 65536;
     const VA: usize = 0x75_0000_0000;
+
+    /// With the switch off the count is only for the log, so it is not made when nothing is said.
+    #[test]
+    fn a_count_only_for_the_log_is_made_when_it_is_said() {
+        let s = |n| Some(std::time::Duration::from_secs(n));
+        assert_eq!(due(false, None, None), (false, false), "no trace");
+        assert_eq!(due(false, s(86400), None), (true, true), "once at the start");
+        assert_eq!(due(false, s(86400), s(3600)), (false, false), "a day is a day");
+        assert_eq!(due(false, s(60), s(60)), (true, true));
+        assert_eq!(due(false, s(1), s(9)), (false, false), "ten seconds at the least");
+        assert_eq!(due(true, None, s(1)), (true, false), "the switch needs every count");
+        assert_eq!(due(true, s(86400), s(10)), (true, true));
+    }
 
     /// The title lets a texture go without a word and maps a model at the same addresses: the
     /// model's pages are not the texture's. With them counted, shaders that look the model up by

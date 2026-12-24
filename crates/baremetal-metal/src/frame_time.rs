@@ -815,8 +815,7 @@ pub fn report(phase: Option<Phase>) {
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
     tracing::warn!("{line}{idle}");
     // The residency line on its own, every 64 frames: the memory trace's census holds the title
-    // lock for seconds, so performance boots give it a long period (on the phone it is never
-    // off: phone-defaults.txt sets it, and 0 reads as 10 s).
+    // lock for seconds, so performance boots leave it off.
     static FRAMES: AtomicU64 = AtomicU64::new(0);
     if FRAMES.fetch_add(1, Relaxed) % 64 == 63 {
         crate::memory_trace::report_residency();

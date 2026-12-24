@@ -138,7 +138,7 @@ describe_title`: title address and length, pool id and offset or span buffer; th
 buffer's base, length, pool flag, offset and the value), and a failed command buffer's fills are
 logged: `gate: failed command buffer #n held k fills: ...`.
 
-`BAREMETAL_TRACE_MEMORY=<seconds>` (10 if not a number): two lines "memory by kind: textures: ..."
+`BAREMETAL_TRACE_MEMORY=<seconds>` (0: off; 10 if not a number): two lines "memory by kind: textures: ..."
 and "memory by kind: buffers: ..." (`Title::trace_memory`, `NativeHost::buffer_breakdown`):
 texture copies by kind, format and size, with Metal's own size of each; copies over the same
 title range, the same start, or with identical bytes; covered copies; span buffers, wraps,
