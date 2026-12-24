@@ -578,6 +578,7 @@ fn say(suspects: usize, refused: usize, kept: &mut kept::Kept) {
     static CLEARED: AtomicU64 = AtomicU64::new(0);
     let cleared = OVERLAP_TRACE[2].load(Relaxed);
     let before = CLEARED.swap(cleared, Relaxed);
+    let once = super::once::take_done();
     tracing::info!(
         written = n(0),
         remapped = n(1),
@@ -600,6 +601,13 @@ fn say(suspects: usize, refused: usize, kept: &mut kept::Kept) {
         covered_made_small = kept.take_made_small(),
         covered_small_used = kept.take_small_used(),
         covered_cleared = cleared.checked_sub(before).unwrap_or(cleared),
+        once_read = once[0],
+        once_coarse = once[1],
+        once_small = once[2],
+        once_behind = once[3],
+        once_empty = once[4],
+        once_again = once[5],
+        once_lost = once[6],
         "texture marks since the last line"
     );
 }
@@ -744,7 +752,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.marks.suspects.remove(&key);
             if !self.read_anew(key) {
                 dirty.insert(key);
-            } else if self.incoming.is_wished(key) {
+            } else if self.incoming.is_wished(key) && !self.once.reads(key, self.sync_serial) {
                 self.marks.found.insert(key);
             }
         }

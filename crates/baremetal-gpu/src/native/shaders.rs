@@ -15,6 +15,7 @@
 
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
+use super::textures::once::Reads;
 use super::title::{why, MeshRefusal, Pipe, Title};
 use super::typed_entries::TypedEntries;
 use std::collections::HashMap;
@@ -514,7 +515,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
-        let binding = Binding { name: name.into(), ..Binding::of(shader) };
+        let binding = Binding { reads: Reads::of(name), name: name.into(), ..Binding::of(shader) };
         let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
             #[cfg(target_vendor = "apple")]
@@ -561,7 +562,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
                     return false;
                 };
-                let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
+                let binding = Binding { reads: Reads::of(name), name: name.as_str().into(), ..Binding::of(shader) };
                 match self.host.backend.start_compute_pipeline(&shader.dxil, binding.layout().as_ref(), longest) {
                     Ok(None) => true,
                     Ok(Some(pso)) => {

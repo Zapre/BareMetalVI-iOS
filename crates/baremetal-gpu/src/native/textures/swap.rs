@@ -361,9 +361,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Whether wish `w` was made for the submission being made, and nothing in flight read the copy it
-    /// takes the place of. The submissions after it do.
-    fn is_unread(&self, w: &Wish<B::Texture>) -> bool {
-        w.unread && self.sync_serial <= w.asked + 1
+    /// takes the place of. The submissions after it do. One it reads and no other will (`once.rs`)
+    /// does not wait either.
+    fn is_unread(&self, key: usize, w: &Wish<B::Texture>) -> bool {
+        w.unread && self.sync_serial <= w.asked + 1 || self.once.reads(key, self.sync_serial)
     }
 
     /// The keys with a wish whose memory this sync reads: while textures wait, only as many more as
@@ -376,7 +377,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         let waits = |k: &usize, w: &Wish<_>| self.incoming.swap.waiting.get(k).is_some_and(|x| x.dropped == w.dropped);
         let mut keys: Vec<_> = unmade
-            .map(|(&k, w)| (w.why != Why::Changed && !w.rewritten && !self.is_unread(w) && !waits(&k, w), w.why != Why::Shrunk, w.asked, k))
+            .map(|(&k, w)| (w.why != Why::Changed && !w.rewritten && !self.is_unread(k, w) && !waits(&k, w), w.why != Why::Shrunk, w.asked, k))
             .collect();
         keys.sort_unstable();
         let mut held = self.incoming.swap.bytes;
@@ -415,7 +416,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// the place of, and that copy is good enough for the work that comes.
     fn may_wait(&self, r: &Ready) -> bool {
         let (Some(w), Some(t)) = (self.incoming.wishes.get(&r.key), self.textures.get(&r.key)) else { return false };
-        r.same_levels && t.uploads > 0 && !t.blank && !self.is_unread(w) && self.work_runs()
+        r.same_levels && t.uploads > 0 && !t.blank && !self.is_unread(r.key, w) && self.work_runs()
     }
 
     /// The turn the texture made for the wish that read `r` has to wait for, if any.
@@ -425,7 +426,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // One filled before goes on with the turn it had.
         let turn = Turn { mark: w.named.or(turn.mark), since: w.since.unwrap_or(turn.since), ..turn };
         let bytes = w.made.as_ref().map_or(0, |(tex, desc)| self.bytes_of(tex, desc));
-        let (waits, runs, unread) = (self.may_wait(r), self.work_runs(), self.is_unread(w) && r.same_levels);
+        let (waits, runs, unread) = (self.may_wait(r), self.work_runs(), self.is_unread(r.key, w) && r.same_levels);
         let named = t.last_named_epoch > self.retired_epoch;
         let swap = &mut self.incoming.swap;
         if !waits {
@@ -559,7 +560,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// The texture that waits for `key` comes to nothing: it keeps the copy it has.
-    pub(super) fn drop_waiting(&mut self, key: usize) {
+    pub(in crate::native::textures) fn drop_waiting(&mut self, key: usize) {
         let Some(w) = self.incoming.swap.take(key) else { return };
         if let Some(t) = self.textures.get(&key) {
             self.kept.resize(key, t.host_bytes);

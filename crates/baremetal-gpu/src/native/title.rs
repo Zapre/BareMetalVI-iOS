@@ -474,6 +474,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) incoming: super::textures::incoming::Incoming<B::Texture>,
     /// What is heard of writes into title memory (`textures/marks.rs`).
     pub(super) marks: super::textures::marks::Marks,
+    /// What the title's work reads once and never again (`textures/once.rs`).
+    pub(super) once: super::textures::once::Once<B>,
     /// `BAREMETAL_TEXTURE_PATIENCE`: what the texture budget waits for (`textures/patience.rs`).
     pub(super) patience: super::textures::patience::Patience,
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
@@ -689,6 +691,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             shrunk: Default::default(),
             incoming: super::textures::incoming::Incoming::from_env(),
             marks: super::textures::marks::Marks::from_env(),
+            once: Default::default(),
             patience: super::textures::patience::Patience::from_env(),
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             shrink_far_over: baremetal_core::switches::TEXTURE_SHRINK_FAR_OVER.var().ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
@@ -896,6 +899,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// and whatever may run goes to the GPU.
     pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         let named = self.keep_named(segments.iter().map(|(l, _)| l));
+        #[cfg(any(test, target_vendor = "apple"))]
+        {
+            let mut once = Vec::new();
+            segments.iter().for_each(|(l, _)| super::textures::once::tables_in(l, &mut once));
+            self.keep_once_sources(once);
+        }
         #[cfg(target_vendor = "apple")]
         self.keep_heap_draw_sources(segments.iter().map(|(l, _)| l));
         self.sync_dirty();
@@ -924,10 +933,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     fn push_segments(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        #[cfg(any(test, target_vendor = "apple"))]
+        let again = {
+            self.watch_once(segments.iter().map(|(l, _)| l));
+            self.once_again()
+        };
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
             self.held.push(queue, Item::Segment(Rc::new(list), waits));
+        }
+        #[cfg(any(test, target_vendor = "apple"))]
+        if let Some(again) = again {
+            self.stats.segments += 1;
+            self.held.push(queue, Item::Segment(Rc::new(again), Vec::new()));
         }
         // After the lists: what they wrote into objects that placed views of other formats read.
         if let Some(copies) = self.alias_copy_list() {
