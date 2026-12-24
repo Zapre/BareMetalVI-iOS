@@ -56,8 +56,9 @@ fn a_tile_program_nobody_listed_is_whole_before_its_copy() {
                         assert!(s.t.shrink(TILE) > 0);
                         s.t.sync_dirty();
                         assert!(s.dropped() > 0);
+                        // The budget makes small only what nothing in flight has named.
                         (s.t.gpu_epoch, s.t.retired_epoch) = (8, 6);
-                        s.t.textures.get_mut(&TILE).unwrap().last_named_epoch = 7;
+                        s.t.textures.get_mut(&TILE).unwrap().last_named_epoch = 6;
                         s.t.host.backend.work.set(Some((5, 4)));
                     }
                     "written" | "stored" => {
@@ -87,6 +88,49 @@ fn a_tile_program_nobody_listed_is_whole_before_its_copy() {
                 }
             }
         }
+    }
+}
+
+/// The finest level comes while work of the last submission still reads the coarser copy. Its entry shows no other host
+/// texture until that work is done: it would find nothing there, and the page it paints would stay black. New contents
+/// do not wait: they go into the copy that is shown.
+#[test]
+fn no_other_texture_is_shown_under_the_work_that_reads_one() {
+    for named_by_epoch in [false, true] {
+        let mut s = scene(true, true, true);
+        let list = s.copy(0);
+        if named_by_epoch {
+            (s.t.gpu_epoch, s.t.retired_epoch) = (8, 6);
+            s.t.textures.get_mut(&TILE).unwrap().last_named_epoch = 7;
+        } else {
+            s.submit(std::slice::from_ref(&list));
+        }
+        s.map_all();
+        let entry = |s: &Scene| s.heap.heap.borrow()[&0].0;
+        let shown = entry(&s);
+        for _ in 0..4 {
+            s.submit(std::slice::from_ref(&list));
+            assert_eq!((s.dropped(), entry(&s)), (1, shown), "under work in flight");
+        }
+        assert!(s.t.once.keeps.counts.flight > 0);
+        // The title stores another tile there meanwhile.
+        let size = s.info.size;
+        watch(|w| w.released(TILE));
+        s.memory[..size].fill(0x44);
+        s.submit(std::slice::from_ref(&list));
+        let first = s.t.host.backend.texels.borrow().get(&(shown, 0, 0)).map(|t| t[0]);
+        assert_eq!((entry(&s), first), (shown, Some(0x44)), "new contents, in the copy that is shown");
+        // That is read once more to be sure, not with every submission.
+        for _ in 0..4 {
+            s.submit(std::slice::from_ref(&list));
+        }
+        assert!(s.t.once.keeps.counts.silent <= 2);
+        s.t.retired_epoch = 8;
+        for mark in 6..12 {
+            s.t.host.backend.work.set(Some((mark, mark - 1)));
+            s.submit(std::slice::from_ref(&list));
+        }
+        assert_eq!((s.dropped(), s.texel()), (0, 0x44), "its turn");
     }
 }
 

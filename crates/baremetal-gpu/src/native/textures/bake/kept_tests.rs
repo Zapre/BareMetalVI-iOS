@@ -76,6 +76,8 @@ fn every_layer_of_a_large_table_is_ready_for_the_painter() {
         }
         p.d.s.memory[at..at + LAYER].fill(0x44);
         in_flight(&mut p);
+        // The budget makes small only what nothing in flight has named.
+        p.d.s.t.textures.get_mut(&small).unwrap().last_named_epoch = 6;
         paint(&mut p.d);
         let t = &p.d.s.t;
         let there = |key: usize| t.host.texture_at(key).is_some() && t.textures.get(&key).is_some_and(|t| t.uploads > 0 && t.dropped == 0);
@@ -83,7 +85,7 @@ fn every_layer_of_a_large_table_is_ready_for_the_painter() {
         assert_eq!((there(emptied), texel(0)), (true, 0x11));
         assert_eq!(texel(1) == 0x44, on, "other bytes in the block, which nobody heard of");
         assert_eq!(there(other), true);
-        assert_eq!(there(small), on, "the fine levels of the small one wait for their turn");
+        assert!(there(small), "nothing in flight reads the small one");
         drop(retained);
     }
 }
@@ -106,6 +108,50 @@ fn a_full_size_draw_into_a_scratch_target_counts_as_keeping() {
         let c = p.d.s.t.once.keeps.counts;
         assert_eq!((c.work, c.sources > 0), if depth { (0, false) } else { (1, true) });
     }
+}
+
+/// At a few pictures a second somebody who drives has pages to paint in every picture, for minutes. Each is painted
+/// once all the same: what composes its pictures of a table's records never counts as done anew.
+#[test]
+fn a_painter_that_paints_in_every_picture_keeps_its_pages() {
+    let mut p = page_of(&[90]);
+    ready(&mut p, true);
+    p.d.b.runs = Default::default();
+    let list = Rc::new(list_of(&p.d));
+    for picture in 1..=600 {
+        crate::frame::FOR_TEST.set(Some(picture));
+        submit(&mut p.d, std::slice::from_ref(&list));
+    }
+    watch(|w| w.released(p.keys[0]));
+    p.d.s.memory[LAYERS[0]..][..LAYER].fill(0x44);
+    crate::frame::FOR_TEST.set(Some(601));
+    submit(&mut p.d, &[list]);
+    crate::frame::FOR_TEST.set(None);
+    assert_eq!(p.d.s.texel(ENTRIES[0]), 0x44);
+}
+
+/// A layer that was never filled, since no page of it is there, is named with every submission. It takes nothing from
+/// what may be read for the others; those have it once a picture, not once a submission.
+#[test]
+fn what_is_not_there_takes_nothing_from_the_rest() {
+    let mut p = page_of(&[40, 90]);
+    ready(&mut p, true);
+    crate::frame::FOR_TEST.set(Some(1));
+    paint(&mut p.d);
+    p.d.s.unmap(LAYERS[0], LAYER);
+    p.d.s.t.textures.get_mut(&p.keys[0]).unwrap().uploads = 0;
+    let store = |p: &mut Page, value: u8| {
+        watch(|w| w.released(p.keys[1]));
+        p.d.s.memory[LAYERS[1]..][..LAYER].fill(value);
+        paint(&mut p.d);
+        (p.d.s.texel(ENTRIES[1]), std::mem::take(&mut p.d.s.t.once.keeps.counts).put_off > 0)
+    };
+    p.d.s.t.once.keeps.left = 1;
+    assert_eq!(store(&mut p, 0x44), (0x44, false));
+    assert!(store(&mut p, 0x55).1, "all of this picture's is read: it goes the usual way");
+    crate::frame::FOR_TEST.set(Some(2));
+    assert_eq!(store(&mut p, 0x66), (0x66, false));
+    crate::frame::FOR_TEST.set(None);
 }
 
 /// A person's colour table is packed into a target once, right after the title stored it in the block of the last

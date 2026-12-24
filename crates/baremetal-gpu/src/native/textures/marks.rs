@@ -636,6 +636,12 @@ fn follows<B: ResourceBackend>(t: &Tracked<B>) -> bool {
 /// Whether the bytes `t` is read from are those it was read from; `None` when some are not mapped
 /// that were then.
 pub(super) fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<bool> {
+    let now = now(pools, t, scratch)?;
+    Some(if t.sync_size() <= LOOK_WHOLE { t.last == Some(now) } else { t.probe == Some(now) })
+}
+
+/// A number of the bytes `t` is read from: of samples, past [`LOOK_WHOLE`]. `None` as for [`same`].
+pub(super) fn now<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<Hash> {
     let (at, size) = (t.info.memory as usize, t.sync_size());
     if pools.any_mapped(at as u64, t.info.size as u64) {
         let mapped = pools.mapped_len(at, size);
@@ -644,8 +650,7 @@ pub(super) fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratc
         }
     }
     let whole = size <= LOOK_WHOLE;
-    let now: Hash = probe_hash(Some(pools), at, size, Some(&t.info.layout), whole, t.partial, scratch);
-    Some(if whole { t.last == Some(now) } else { t.probe == Some(now) })
+    Some(probe_hash(Some(pools), at, size, Some(&t.info.layout), whole, t.partial, scratch))
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {

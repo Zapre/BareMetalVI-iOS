@@ -16,6 +16,8 @@
 //! and shown if it was emptied, with all the levels its pages hold, and read again from title memory if
 //! that was written, whatever the scans, the budget and the turns of `swap.rs` would have it wait for.
 //! One nobody heard a write of is compared with its memory: the title's own stores are heard by nobody.
+//! Only one thing waits all the same: other levels of a picture that work in flight reads. They are in another host
+//! texture, and that work would find nothing where the entry shows it already ([`Title::in_flight`]).
 //! The order is that of the queue: what is read here is uploaded before the submission is committed, and
 //! nothing waits for the GPU or for an event.
 //!
@@ -30,23 +32,26 @@
 use super::super::host::DescriptorBackend;
 use super::super::list::{Binding, Cmd, NativeHeap};
 use super::bake::{HeapDrawScan, RootRef, is_scanned};
-use super::once::Runs;
 use super::{NativeList, Title, mapped_mip_drop, marks};
 use crate::descriptor::{View, view_records};
+use crate::native::content_hash::Hash;
 use baremetal_backend::resources::{HeapKind, PresentBackend};
 use baremetal_core::fast_hash::{HashMap as FastMap, HashSet as FastSet};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Copies one sync compares with their memory, those not compared for the longest time first.
 const LOOKS: usize = 128;
-/// Title bytes one sync makes whole or reads again out of turn (one texture at least): beyond it they
+/// Title bytes one picture has made whole or read again out of turn (one texture at least): beyond it they
 /// go their usual way. The layers of all pages in sight are 30 to 110 MiB.
 const BYTES: usize = 128 << 20;
 /// Of a longer range a dispatch may write it writes a part, as a rule: the textures there are compared.
 const SURE: usize = 4 << 20;
 /// Ranges waited for at a time.
 const WRITES: usize = 4096;
+/// Submissions whose work marks are known, many times what is in flight.
+const MARKS: usize = 256;
 
 /// Since the last line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +69,8 @@ pub(super) struct Counts {
     pub(super) behind: u64,
     pub(super) silent: u64,
     pub(super) turn: u64,
+    /// Those of them that only lacked levels, which wait for the work in flight that reads them.
+    pub(super) flight: u64,
     /// Left to the usual way for want of [`BYTES`], and not compared for want of [`LOOKS`].
     pub(super) put_off: u64,
     pub(super) unseen: u64,
@@ -83,9 +90,19 @@ pub(in crate::native) struct Keeps<B: PresentBackend + DescriptorBackend> {
     scratch: Option<KeptWork<B>>,
     /// The sync a texture was last compared for, by its key.
     looked: FastMap<usize, u64>,
+    /// What was read for those that wait for their turn: the copy they have is not known to hold it until then, and
+    /// they are not to be read again, and wait anew, with every submission.
+    asked: FastMap<usize, Hash>,
     /// What such dispatches write near a texture: until which work it is done, once that is with the
     /// queue, and the range.
     writes: Vec<(Option<u64>, usize, usize)>,
+    /// The mark of the work that was with the queue before each of the last submissions, by the sync it had.
+    marks: VecDeque<(u64, Option<u64>)>,
+    /// For textures that lack levels or wait: the submission being made, and the last one before it that read
+    /// them through the heap.
+    before: FastMap<usize, (u64, u64)>,
+    /// What is left of [`BYTES`] for this picture.
+    pub(super) left: usize,
     pub(super) counts: Counts,
     said: Instant,
 }
@@ -98,7 +115,11 @@ impl<B: PresentBackend + DescriptorBackend> Default for Keeps<B> {
             picture: 0,
             scratch: None,
             looked: FastMap::default(),
+            asked: FastMap::default(),
             writes: Vec::new(),
+            marks: VecDeque::new(),
+            before: FastMap::default(),
+            left: BYTES,
             counts: Counts::default(),
             said: Instant::now(),
         }
@@ -159,10 +180,10 @@ impl<B: PresentBackend + DescriptorBackend> KeptWork<B> {
     /// The same for all such work in `list`.
     pub(in crate::native) fn visit_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         let picture = self.picture;
-        self.visit_those(title, list, |runs| runs.keeps(picture));
+        self.visit_those(title, list, |b| keeps_result(b, picture));
     }
 
-    fn visit_those(&mut self, title: &Title<B>, list: &NativeList<B>, kept: impl Fn(&Runs) -> bool) {
+    fn visit_those(&mut self, title: &Title<B>, list: &NativeList<B>, kept: impl Fn(&Binding) -> bool) {
         for cmd in &list.cmds {
             let (b, root, heap, indirect, dispatch) = match cmd {
                 Cmd::Dispatch { pso, root, heaps, indirect, .. } => {
@@ -172,12 +193,23 @@ impl<B: PresentBackend + DescriptorBackend> KeptWork<B> {
                 Cmd::Draw { binding: Some(b), root, heaps, targets, indirect, .. } if targets.depth.is_none() => (&**b, root, &heaps.0, *indirect, false),
                 _ => continue,
             };
-            if kept(&b.runs) {
+            if kept(b) {
                 let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?))));
                 self.visit(title, b, heap.as_ref(), roots, indirect, dispatch);
             }
         }
     }
+}
+
+/// Whether the result of a draw or dispatch of pipeline `b` in picture `picture` is taken to be kept.
+pub(in crate::native) fn keeps_result(b: &Binding, picture: u64) -> bool {
+    b.runs.keeps(picture) || composes(b)
+}
+
+/// Whether `b` composes pictures of the textures of a table's records: at a few pictures a second there are pages
+/// to paint in every one of them for as long as somebody drives, and each page is painted once all the same.
+fn composes(b: &Binding) -> bool {
+    b.texture_records.of_records() || b.ps.as_ref().is_some_and(|p| p.texture_records.of_records())
 }
 
 /// How many entries the shaders reach of the table at root `slot`.
@@ -207,8 +239,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         let frame = crate::frame::current();
         if keeps.frame != frame || keeps.picture == 0 {
-            (keeps.frame, keeps.picture) = (frame, keeps.picture + 1);
+            (keeps.frame, keeps.picture, keeps.left) = (frame, keeps.picture + 1, BYTES);
         }
+        keeps.marks.truncate(MARKS - 1);
+        keeps.marks.push_front((self.sync_serial.saturating_add(1), self.host.backend.work_mark()));
         let (picture, scratch) = (keeps.picture, keeps.scratch.take());
         let (memory, maps) = (self.host.memory(), self.host.mapping_list().1);
         let mut work = match scratch {
@@ -229,7 +263,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         (work.picture, work.since) = (picture, Instant::now());
         work.scan.name_all_again();
         for list in self.held.segments() {
-            work.visit_those(self, list, Runs::is_kept);
+            work.visit_those(self, list, |b| b.runs.is_kept() || composes(b));
         }
         work.waiting = work.work;
         Some(work)
@@ -257,6 +291,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         counts.time += time;
         counts.longest = counts.longest.max(time);
         let keeps = &mut self.once.keeps;
+        keeps.before.clear();
         keeps.scratch = Some(work);
         keeps.counts = counts;
         keeps.say();
@@ -312,7 +347,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.once.keeps.writes.append(&mut writes);
         let stamp = self.sync_serial.saturating_add(1);
         self.once.forget_before(stamp);
-        let (mut seen, mut looks, mut left) = (FastSet::default(), Vec::new(), BYTES);
+        let (mut seen, mut looks, mut left) = (FastSet::default(), Vec::new(), self.once.keeps.left);
         for (&(heap, index), shown) in entries.iter().zip(shown) {
             let Some((key, placed)) = shown else { continue };
             // A buffer of the title's, or a texture that is neither made nor to be made.
@@ -339,18 +374,50 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.keep_source(key, owner, gone, stamp, &mut left, &mut looks, counts);
         }
         self.keep_unheard(looks, stamp, &mut left, counts);
+        self.once.keeps.left = left;
+    }
+
+    /// The submission being made reads texture `key` through the heap, which sync `last` was the last to before it.
+    pub(super) fn read_before(&mut self, key: usize, last: Option<u64>) {
+        let stamp = self.sync_serial.saturating_add(1);
+        let lacks = || self.trimmed.contains(&key) || self.shrunk.contains(&key) || self.incoming.is_coming(key);
+        if self.once.keeps.on
+            && let Some(last) = last.filter(|&l| l < stamp)
+            && lacks()
+        {
+            self.once.keeps.before.insert(key, (stamp, last));
+        }
+    }
+
+    /// Whether work the GPU still has to do reads the copy of texture `key`, which sync `last` was the last to name in
+    /// a heap: it would meet another host texture in that entry before it has it, and read nothing (`swap.rs`).
+    fn in_flight(&self, key: usize, last: Option<u64>) -> bool {
+        if !self.incoming.swap.on || !self.work_runs() {
+            return false;
+        }
+        if self.textures.get(&key).is_some_and(|t| t.last_named_epoch > self.retired_epoch) {
+            return true;
+        }
+        // The first look after it had its work's mark, or a later one.
+        let marks = &self.once.keeps.marks;
+        let mark = last.and_then(|last| marks.get(marks.partition_point(|m| m.0 > last).checked_sub(1)?)?.1);
+        mark.is_some_and(|m| !self.host.backend.work_done(m))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn keep_source(&mut self, key: usize, owner: usize, gone: bool, stamp: u64, left: &mut usize, looks: &mut Vec<(u64, usize)>, counts: &mut Counts) {
+    fn keep_source(&mut self, key: usize, owner: usize, gone: bool, stamp: u64, left: &mut usize, looks: &mut Vec<(u64, usize, bool)>, counts: &mut Counts) {
         let Some(t) = self.textures.get_mut(&owner) else {
             counts.empty += u64::from(gone);
             return;
         };
         t.used = self.budget.serial.saturating_add(1);
         let (own, bytes) = (t.kept_from_memory() || t.info.render_target() || t.info.written_kind(), t.sync_size());
-        self.heap_read.insert(owner, stamp);
+        let last = self.heap_read.insert(owner, stamp);
         self.heap_read.insert(key, stamp);
+        let last = match last {
+            Some(at) if at == stamp => self.once.keeps.before.get(&owner).filter(|b| b.0 == stamp).map(|b| b.1),
+            last => last,
+        };
         if own {
             // What the GPU drew there is no copy of title memory.
             return;
@@ -374,41 +441,64 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         ] {
             *n += u64::from(lacks);
         }
-        if t.uploads > 0 && !lack.behind && !lack.turn {
-            looks.push((self.once.keeps.looked.get(&owner).copied().unwrap_or(0), owner));
+        // Of one never filled no more is read than there is, submission after submission.
+        let bytes = if t.uploads > 0 { bytes } else { self.host.memory().mapped_len(t.info.memory as usize, bytes) };
+        let flies = !lack.empty && self.in_flight(owner, last);
+        // What waits for its turn, as far as anybody heard, is the same picture with other levels.
+        let turn = lack.turn && !(flies && self.incoming.swap.is_current(owner));
+        if t.uploads > 0 && !lack.behind && !turn {
+            looks.push((self.once.keeps.looked.get(&owner).copied().unwrap_or(0), owner, flies));
         }
-        if lack.empty || lack.small || lack.coarse || lack.behind || lack.turn {
-            self.keep_whole(owner, lack.behind || lack.turn, bytes, stamp, left, counts);
+        if flies && !lack.behind && !turn {
+            if lack.small || lack.coarse || lack.turn {
+                counts.flight += 1;
+                self.make_whole(owner, false);
+            }
+        } else if lack.empty || lack.small || lack.coarse || lack.behind || lack.turn {
+            self.keep_whole(owner, lack.behind || lack.turn, flies, bytes, stamp, left, counts);
         }
     }
 
-    /// The sync of `stamp` makes texture `key` whole, and reads it again with `read`, out of turn.
-    fn keep_whole(&mut self, key: usize, read: bool, bytes: usize, stamp: u64, left: &mut usize, counts: &mut Counts) {
+    /// The sync of `stamp` makes texture `key` whole, and reads it again with `read`, out of turn. If it `flies`,
+    /// new contents go into the copy that is shown, and finer levels wait.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_whole(&mut self, key: usize, read: bool, flies: bool, bytes: usize, stamp: u64, left: &mut usize, counts: &mut Counts) {
         if *left == 0 {
             counts.put_off += 1;
             return;
         }
         *left = left.saturating_sub(bytes);
         counts.bytes += bytes as u64;
-        self.once.read_out_of_turn(key, stamp);
+        if !flies {
+            self.once.read_out_of_turn(key, stamp);
+        }
         self.make_whole(key, read);
     }
 
     /// Compares the sources nothing was heard of with their memory: a changed one is read again.
-    fn keep_unheard(&mut self, mut looks: Vec<(u64, usize)>, stamp: u64, left: &mut usize, counts: &mut Counts) {
+    fn keep_unheard(&mut self, mut looks: Vec<(u64, usize, bool)>, stamp: u64, left: &mut usize, counts: &mut Counts) {
         looks.sort_unstable();
         counts.unseen += looks.len().saturating_sub(LOOKS) as u64;
         looks.truncate(LOOKS);
         let pools = self.host.memory();
-        for (_, key) in looks {
+        for (_, key, flies) in looks {
             let Some(t) = self.textures.get(&key) else { continue };
             let bytes = t.sync_size();
             let same = marks::same(&pools, t, &mut self.marks.scratch);
             self.once.keeps.looked.insert(key, stamp);
-            if same == Some(false) {
-                counts.silent += 1;
-                self.keep_whole(key, true, bytes, stamp, left, counts);
+            let mut changed = same == Some(false);
+            if !changed {
+                self.once.keeps.asked.remove(&key);
+            } else if let Some(now) = marks::now(&pools, t, &mut self.marks.scratch) {
+                changed = self.once.keeps.asked.insert(key, now) != Some(now) || !self.incoming.is_coming(key);
             }
+            if changed {
+                counts.silent += 1;
+                self.keep_whole(key, true, flies, bytes, stamp, left, counts);
+            }
+        }
+        if self.once.keeps.asked.len() > 1024 {
+            self.once.keeps.asked.clear();
         }
         let looked = &mut self.once.keeps.looked;
         if looked.len() > 4096 {
@@ -436,6 +526,7 @@ impl<B: PresentBackend + DescriptorBackend> Keeps<B> {
             kept_behind = c.behind,
             kept_silent = c.silent,
             kept_turn = c.turn,
+            kept_flight = c.flight,
             kept_put_off = c.put_off,
             kept_unseen = c.unseen,
             kept_kib = c.bytes >> 10,

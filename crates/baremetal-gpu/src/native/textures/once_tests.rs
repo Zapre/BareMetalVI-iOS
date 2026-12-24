@@ -23,7 +23,7 @@ pub(in crate::native::textures) struct Scene {
     pub(in crate::native::textures) pool: PoolInfo,
     pub(in crate::native::textures) memory: Vec<u8>,
     pub(in crate::native::textures) info: TextureInfo,
-    heap: Rc<NativeHeap<Recording>>,
+    pub(in crate::native::textures) heap: Rc<NativeHeap<Recording>>,
     pub(in crate::native::textures) records: Box<[[u32; 8]; 2 * ENTRIES]>,
     pub(in crate::native::textures) pso: Rc<ComputePso<Recording>>,
     _retained: Box<dyn std::any::Any>,

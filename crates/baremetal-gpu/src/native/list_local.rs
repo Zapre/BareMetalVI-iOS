@@ -1352,8 +1352,8 @@ fn visit_kept_cmds(t: &MetalTitle, l: &MetalList, work: &mut super::textures::ke
     let fast = &l.fast;
     let picture = work.picture;
     // Asked once for each pipeline of the list, not for each command.
-    let compute: Vec<bool> = fast.compute_pipes.iter().map(|p| p.get(t).binding.as_ref().is_some_and(|b| b.runs.keeps(picture))).collect();
-    let render: Vec<bool> = fast.render_pipes.iter().map(|(_, b)| b.as_ref().is_some_and(|b| b.get(t).runs.keeps(picture))).collect();
+    let compute: Vec<bool> = fast.compute_pipes.iter().map(|p| p.get(t).binding.as_ref().is_some_and(|b| super::textures::keeps::keeps_result(b, picture))).collect();
+    let render: Vec<bool> = fast.render_pipes.iter().map(|(_, b)| b.as_ref().is_some_and(|b| super::textures::keeps::keeps_result(b.get(t), picture))).collect();
     if !compute.contains(&true) && !render.contains(&true) {
         return;
     }
