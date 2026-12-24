@@ -179,6 +179,12 @@ pub fn set_longest_step(ms: u32) {
     LONGEST_MS.store(granted(ms, LIBRARY_MS.load(Ordering::Relaxed)), Ordering::Relaxed);
 }
 
+/// The longest step in force, for those who judge the title's pictures by it ([`baremetal_core::world_step`]): what was
+/// granted if the title's reading of the time is answered here (`answered`), else 0 for the title's own.
+fn in_force(answered: bool, granted: u32) -> u32 {
+    if answered { granted } else { 0 }
+}
+
 /// How far apart rounds of the title's sound start, from now on: `ms` milliseconds, 0 for its own 15.
 pub fn set_sound_round(ms: u32) {
     ROUND_MS.store(if ms <= OWN_ROUND_MS { 0 } else { ms.min(MOST_ROUND_MS) }, Ordering::Relaxed);
@@ -576,10 +582,12 @@ mod imports {
                 Err(e) => tracing::warn!("title clock: no thunk for {name}: {e:#}"),
             }
         }
+        let step = in_force(ours.contains(&"QueryPerformanceCounter"), LONGEST_MS.load(Ordering::Relaxed));
+        baremetal_core::world_step::say(step);
         let own = |ms: u32| if ms == 0 { "the title's own".to_owned() } else { format!("{ms} ms") };
         tracing::info!(
             "title clock: the world's longest step in a frame is {}, the sound's rounds are {} apart (the executable's {} are watched; BAREMETAL_WORLD_STEP_MS, BAREMETAL_SOUND_ROUND_MS)",
-            own(LONGEST_MS.load(Ordering::Relaxed)),
+            own(step),
             own(ROUND_MS.load(Ordering::Relaxed)),
             ours.join(" and ")
         );
@@ -909,6 +917,21 @@ mod tests {
         // The setter goes by the library in use: until one has said otherwise, that is the title's code.
         set_longest_step(250);
         assert_eq!(LONGEST_MS.swap(0, Ordering::Relaxed), 100);
+    }
+
+    /// The smoothing's limits go by the step that is there, not by the one that was asked for: 200 with the title's
+    /// code as it is are 100, and none where the title's clock is not answered.
+    #[test]
+    fn what_is_said_of_the_step_is_what_is_in_force() {
+        for (asked, said, answered, want) in [
+            (200, Some(250), true, 200),
+            (200, None, true, 100),
+            (200, Some(250), false, 0),
+            (60, Some(250), true, 0),
+            (0, None, true, 0),
+        ] {
+            assert_eq!(in_force(answered, granted(asked, library_most(said))), want, "{asked} {said:?} {answered}");
+        }
     }
 
     #[test]
