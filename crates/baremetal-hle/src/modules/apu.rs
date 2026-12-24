@@ -178,6 +178,10 @@ struct State {
     refused: u32,
     /// Deactivations that wait for the decoding thread, per stream.
     stopping: Vec<u32>,
+    /// `BAREMETAL_SOUND_TAKE_OVER`: a deactivation over its stream's count is taken, up to [`MOST_PER_STREAM`].
+    take_over: bool,
+    /// Deactivations taken over their stream's count, since the decoding thread last looked.
+    over: u32,
     closing: bool,
 }
 
@@ -188,12 +192,14 @@ struct Lean {
     skip_stopped: bool,
     /// `BAREMETAL_SOUND_REPEATS`: packets that were decoded before are counted for the log.
     repeats: bool,
+    /// `BAREMETAL_SOUND_TAKE_OVER`: a deactivation over its stream's count is taken, not refused.
+    take_over: bool,
 }
 
 impl Lean {
     fn of_switches() -> Lean {
         use baremetal_core::switches;
-        Lean { skip_stopped: switches::SOUND_STOPPED_SKIP.on(), repeats: switches::SOUND_REPEATS.on() }
+        Lean { skip_stopped: switches::SOUND_STOPPED_SKIP.on(), repeats: switches::SOUND_REPEATS.on(), take_over: switches::SOUND_TAKE_OVER.on() }
     }
 }
 
@@ -284,6 +290,8 @@ fn connect(input: *const ConnectInput, output: *mut ConnectOutput, handle: *mut 
             dequeued: 0,
             refused: 0,
             stopping: vec![0; streams],
+            take_over: lean.take_over,
+            over: 0,
             closing: false,
         }),
         work: Condvar::new(),
@@ -376,15 +384,37 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
+/// The most commands a stream may have waiting when a deactivation over its count is taken: the most a title can
+/// connect for.
+const MOST_PER_STREAM: u32 = 16;
+
 /// Puts a command at the end of the queue, with the place of its result.
+///
+/// The title connects for two commands a stream and never looks at what this returns (its calls at +0x4ee9978,
+/// +0x4f20bb8, +0x483d5 and +0x4f2092d). Its own order keeps to two only while each result is there by the next
+/// block it mixes. A sound that is stopped before its own end is reset (+0x43a770b, which asks nothing first) and
+/// then let go (+0x4f2092d, which asks nothing either): with a packet or the activation still waiting these are
+/// three. The console's decoder is hardware; ours is a thread that can be blocks behind. A deactivation that is refused never gives its result, and only that
+/// result gives the title its stream and the packet's place in the memory back (+0x4eaa97b): one of 256 and one of
+/// 128 are gone until the title is started again. With `BAREMETAL_SOUND_TAKE_OVER` it is taken, as the title
+/// believes it was.
+///
+/// The one other command that can come over the count is a second reset behind one that waits. It stays refused:
+/// the first one's result does all the title waits for, and the result of a second would come when the title has
+/// gone on. If it resets once more then, that late result (+0x4eaa923) lets go of the next packet's place while
+/// the packet still waits for the decoder, and another sound is written there.
 fn file(state: &mut State, per_stream: u32, id: CommandId, job: Command, now: Instant) -> Result<(), HRESULT> {
     let stream = id.stream as usize;
     if stream >= state.streams {
         return Err(INVALID_STREAM);
     }
     if state.queued[stream] >= per_stream {
-        state.refused = state.refused.saturating_add(1);
-        return Err(QUEUE_FULL);
+        let last = matches!(job, Command::Deactivate);
+        if !(state.take_over && last) || state.queued[stream] >= MOST_PER_STREAM {
+            state.refused = state.refused.saturating_add(1);
+            return Err(QUEUE_FULL);
+        }
+        state.over = state.over.saturating_add(1);
     }
     state.queued[stream] += 1;
     state.stopping[stream] += u32::from(matches!(job, Command::Deactivate));
@@ -399,8 +429,10 @@ fn file(state: &mut State, per_stream: u32, id: CommandId, job: Command, now: In
 ///
 /// The queue is in the order the commands came, so a deactivation that waits for a stream is behind every packet
 /// of that stream taken before it. The title has let the sound go by then: it marks the stream as going at the
-/// call that deactivates it (+0x4f20900) and from there on takes no packet's result for it (+0x4eaa8b8), and it
-/// gives the packet's place in the connection's memory to the next sound at once. Decoding it is work for nothing.
+/// call that deactivates it (+0x4f2093d, in the function that destroys the voice) and from there on takes no
+/// packet's result for it (+0x4eaa8b8); the stream leaves that state only with the deactivation's own result
+/// (+0x4eaa8ff), which comes behind the packet's. Decoding it is work for nothing. The packet's place in the
+/// connection's memory stays the stream's until that result too (+0x4eaa97b), so nothing else is there meanwhile.
 fn take(state: &mut State) -> Option<(u64, CommandId, Command, Instant, bool)> {
     let (number, id, job, asked) = state.commands_waiting.pop_front()?;
     let stopping = &mut state.stopping[id.stream as usize];
@@ -444,6 +476,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
                 return watch;
             }
             watch.taken(state.commands_waiting.len(), std::mem::take(&mut state.refused));
+            left_out.over += std::mem::take(&mut state.over);
             let Some(next) = take(&mut state) else {
                 continue;
             };
@@ -539,15 +572,17 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
 /// Time between two lines of [`LeftOut`] and of [`Repeats`].
 const TOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Packets of stopped sounds that were not decoded (`BAREMETAL_SOUND_STOPPED_SKIP`), for a line when there were any.
+/// Packets of stopped sounds that were not decoded (`BAREMETAL_SOUND_STOPPED_SKIP`) and deactivations taken over
+/// their stream's count (`BAREMETAL_SOUND_TAKE_OVER`), for a line each when there were any.
 struct LeftOut {
     since: Instant,
     packets: u32,
+    over: u32,
 }
 
 impl LeftOut {
     fn new(now: Instant) -> LeftOut {
-        LeftOut { since: now, packets: 0 }
+        LeftOut { since: now, packets: 0, over: 0 }
     }
 
     fn packet(&mut self) {
@@ -562,6 +597,9 @@ impl LeftOut {
         }
         if self.packets > 0 {
             tracing::info!(packets = self.packets, "audio decoder: packets of sounds the title had stopped were not decoded (BAREMETAL_SOUND_STOPPED_SKIP)");
+        }
+        if self.over > 0 {
+            tracing::info!(ends = self.over, "audio decoder: ends of sounds over their stream's count were taken; refused, each loses the title a stream for good (BAREMETAL_SOUND_TAKE_OVER)");
         }
         *self = LeftOut::new(now);
     }
@@ -1257,14 +1295,14 @@ mod tests {
     }
 
     /// The title stops a sound while a packet of it still waits for the decoder: with the switch that packet is
-    /// not decoded and its place in the memory, which the title gives to the next sound at once, is not written;
+    /// not decoded and its place in the memory is not written;
     /// the result still comes, in its turn, and the stream's next sound decodes as on a new decoder. Without the
     /// switch the packet is decoded as before.
     #[test]
     fn a_packet_of_a_sound_stopped_behind_it_is_not_decoded() {
         let packet = tone_packet(700.0);
         for skip in [true, false] {
-            let (handle, base) = connected(4, 2, Lean { skip_stopped: skip, repeats: false });
+            let (handle, base) = connected(4, 2, Lean { skip_stopped: skip, ..Lean::default() });
             // SAFETY: inside the connection memory.
             unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, packet.len()) };
             let give = |command: *const CommandId| assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
@@ -1318,11 +1356,16 @@ mod tests {
         }
     }
 
+    /// What a connection of so many streams shares before its first command.
+    fn idle(streams: usize, take_over: bool) -> State {
+        State { streams, queued: vec![0; streams], results: VecDeque::new(), first: 0, commands_waiting: VecDeque::new(), commands: 0, dequeued: 0, refused: 0, stopping: vec![0; streams], take_over, over: 0, closing: false }
+    }
+
     /// Only a packet with its own stream's deactivation behind it is one of a stopped sound: not one of another
     /// stream, not one of the stream's next sound, and no command but a packet.
     #[test]
     fn only_packets_in_front_of_their_streams_end_are_of_a_stopped_sound() {
-        let mut state = State { streams: 3, queued: vec![0; 3], results: VecDeque::new(), first: 0, commands_waiting: VecDeque::new(), commands: 0, dequeued: 0, refused: 0, stopping: vec![0; 3], closing: false };
+        let mut state = idle(3, false);
         let packet = |stream| Command::Process(Process { id: id(PROCESS, stream), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 0, frame_count: 960, input_length: 0, input: std::ptr::null(), output_length: 0, output: std::ptr::null_mut() });
         let now = Instant::now();
         // Stream 0: a packet, its end, the next sound with a packet, its end. Stream 1 goes on. Stream 2 only ends.
@@ -1352,6 +1395,192 @@ mod tests {
         state.queued[1] = 2;
         assert_eq!(file(&mut state, 2, id(DEACTIVATE, 1), Command::Deactivate, now), Err(QUEUE_FULL));
         assert_eq!(state.stopping, [0, 0, 0]);
+    }
+
+    /// The decoder is behind: a packet of a sound still waits when the title resets the stream and then lets the
+    /// sound go, three commands on a stream it connected two for. Refused, the deactivation never gives its result,
+    /// which alone gives the title its stream and the packet's place back. With the switch it is taken: every
+    /// result comes in its turn and the stream's next sound decodes as on a new decoder. Without it the command is
+    /// refused as before, and counted.
+    #[test]
+    fn a_sounds_end_over_its_streams_count_is_taken_on_request() {
+        let packet = tone_packet(700.0);
+        for take_over in [true, false] {
+            let (handle, base) = connected(4, 2, Lean { take_over, ..Lean::default() });
+            // SAFETY: inside the connection memory.
+            unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, packet.len()) };
+            let give = |command: *const CommandId| assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
+            let packet_into = |stream, at: usize| Process { id: id(PROCESS, stream), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 0, frame_count: 960, input_length: packet.len() as u32, input: base, output_length: 960 * 4, output: base.wrapping_add(at) };
+            let samples = |at: usize| {
+                // SAFETY: 960 mono frames inside the connection memory.
+                unsafe { std::slice::from_raw_parts(base.wrapping_add(at).cast::<f32>(), 960) }.to_vec()
+            };
+            let (first, fresh_packet) = (activation(1), packet_into(1, 0x20000));
+            give((&raw const first).cast());
+            give((&raw const fresh_packet).cast());
+            assert_eq!((result_of(handle).error, { result_of(handle).frames }), (S_OK, 960));
+            let fresh = samples(0x20000);
+
+            let begin = activation(0);
+            give((&raw const begin).cast());
+            assert_eq!({ result_of(handle).error }, S_OK);
+            let end = {
+                // All under one lock, as with a decoder that has not come to the first of them yet.
+                // SAFETY: a connection from `XApuConnect`.
+                let connection = unsafe { &*handle };
+                let mut state = lock(connection);
+                let now = Instant::now();
+                file(&mut state, 2, id(PROCESS, 0), Command::Process(packet_into(0, 0x30000)), now).unwrap();
+                file(&mut state, 2, id(RESET, 0), Command::Reset, now).unwrap();
+                let end = file(&mut state, 2, id(DEACTIVATE, 0), Command::Deactivate, now);
+                assert_eq!((state.over, state.refused, state.queued[0]), if take_over { (1, 0, 3) } else { (0, 1, 2) });
+                // A second reset stays refused, and there is a most even for an end.
+                state.queued[3] = 2;
+                assert_eq!(file(&mut state, 2, id(RESET, 3), Command::Reset, now), Err(QUEUE_FULL));
+                state.queued[3] = MOST_PER_STREAM;
+                assert_eq!(file(&mut state, 2, id(DEACTIVATE, 3), Command::Deactivate, now), Err(QUEUE_FULL));
+                state.queued[3] = 0;
+                drop(state);
+                connection.shared.work.notify_one();
+                end
+            };
+            let kinds = |n: usize| -> Vec<(u32, HRESULT)> { (0..n).map(|_| result_of(handle)).map(|r| (r.id.kind, r.error)).collect() };
+            if take_over {
+                assert_eq!(end, Ok(()));
+                assert_eq!(kinds(3), [(PROCESS, S_OK), (RESET, S_OK), (DEACTIVATE, S_OK)]);
+                // The title has its stream back: the next sound on it begins and decodes as on a new decoder.
+                let (again, next) = (activation(0), packet_into(0, 0x40000));
+                give((&raw const again).cast());
+                give((&raw const next).cast());
+                assert_eq!((result_of(handle).error, { result_of(handle).frames }), (S_OK, 960));
+                assert_eq!(samples(0x40000), fresh);
+            } else {
+                assert_eq!(end, Err(QUEUE_FULL));
+                assert_eq!(kinds(2), [(PROCESS, S_OK), (RESET, S_OK)]);
+                // No third result ever comes: to the title the stream stays one that is going.
+                wait_for_results(handle, 0);
+                let mut none = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                assert_eq!(XApuDequeueResult(handle, none.as_mut_ptr()), PENDING_RESULTS);
+            }
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// The title's own bookkeeping of its streams and places (+0x4eaa840, +0x4eaa940, +0x4eaa9b0, +0x4f20a60) over
+    /// a decoder that is up to some blocks behind, with sounds that are reset and let go at any moment. With the
+    /// switch no stream and no place is ever lost, none is given to another sound while a packet of it waits, and
+    /// a packet is only left out when the title has let its sound go. Without it streams are lost.
+    ///
+    /// A sound that goes on is not reset twice at once here: the title resets it where its loop begins again
+    /// (+0x48387), and it comes there only with nothing waiting (+0x4e6421c). One that is stopped may be.
+    #[test]
+    fn the_title_keeps_its_streams_and_places_with_a_late_decoder() {
+        const STREAMS: usize = 24;
+        const PLACES: usize = 12;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Is {
+            Free,
+            Activating,
+            Resetting,
+            Going,
+            Idle,
+            Full,
+        }
+        /// Streams and places the title has at the end of a run, and the ends that were taken over the count.
+        fn run(take_over: bool, seed: u64) -> (usize, usize, u32) {
+            let mut seed = seed;
+            let mut random = move |below: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % below
+            };
+            let mut state = idle(STREAMS, take_over);
+            let mut is = [Is::Free; STREAMS];
+            let mut place: [Option<usize>; STREAMS] = [None; STREAMS];
+            let mut free: Vec<usize> = (0..PLACES).collect();
+            // A voice that has asked for a packet asks again only when it has got it.
+            let mut asked = [false; STREAMS];
+            let now = Instant::now();
+            for block in 0..4_000 {
+                let ending = block >= 3_900;
+                // The decoder does some of what waits, or nothing for a while; at the end all of it.
+                let steps = if ending { 1_000 } else { [0, 0, 1, 3, 8, 40][random(6) as usize] };
+                for _ in 0..steps {
+                    let Some((number, id, job, _, stopped)) = take(&mut state) else { break };
+                    let stream = id.stream as usize;
+                    if let Command::Process(p) = job {
+                        assert!(!stopped || is[stream] == Is::Going, "a packet the title still wants is left out");
+                        assert_eq!(place[stream], Some(p.first_frame as usize), "the packet's place was given away before it was decoded");
+                    }
+                    let at = (number - state.first) as usize;
+                    state.results[at] = Some(empty_result(id));
+                }
+                // The title takes the results at the start of a block (+0x4eaa840).
+                while let Some(Some(result)) = state.results.front().copied() {
+                    state.results.pop_front();
+                    state.first += 1;
+                    let (kind, s) = (result.id.kind, result.id.stream as usize);
+                    state.queued[s] -= 1;
+                    match (kind, is[s]) {
+                        (DEACTIVATE, _) => {
+                            free.extend(place[s].take());
+                            (is[s], asked[s]) = (Is::Free, false);
+                        }
+                        (ACTIVATE, Is::Activating) => is[s] = Is::Idle,
+                        (RESET, Is::Resetting) => {
+                            free.extend(place[s].take());
+                            is[s] = Is::Idle;
+                        }
+                        (PROCESS, Is::Idle) => is[s] = Is::Full,
+                        _ => {}
+                    }
+                }
+                // It mixes: each voice is let go, reset, read or fed.
+                for s in 0..STREAMS {
+                    let mut give = |kind, job| {
+                        let _ = file(&mut state, 2, id(kind, s as u32), job, now);
+                    };
+                    match is[s] {
+                        Is::Free if !ending => {
+                            give(ACTIVATE, Command::Activate(1));
+                            is[s] = Is::Activating;
+                        }
+                        Is::Free | Is::Going => {}
+                        _ if random(20) == 0 || ending => {
+                            // Most are stopped, which resets them; some have come to their end.
+                            if random(4) != 0 {
+                                give(RESET, Command::Reset);
+                            }
+                            give(DEACTIVATE, Command::Deactivate);
+                            is[s] = Is::Going;
+                        }
+                        Is::Idle | Is::Full if random(6) == 0 => {
+                            give(RESET, Command::Reset);
+                            (is[s], asked[s]) = (Is::Resetting, false);
+                        }
+                        Is::Full => {
+                            free.extend(place[s].take());
+                            (is[s], asked[s]) = (Is::Idle, false);
+                        }
+                        Is::Idle if !asked[s] && place[s].is_none() => {
+                            let Some(p) = free.pop() else { continue };
+                            (place[s], asked[s]) = (Some(p), true);
+                            give(PROCESS, Command::Process(Process { id: id(PROCESS, s as u32), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: p as u32, frame_count: 960, input_length: 0, input: std::ptr::null(), output_length: 0, output: std::ptr::null_mut() }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (is.iter().filter(|i| **i == Is::Free).count(), free.len(), state.over)
+        }
+        for seed in 1..=40 {
+            let (streams, places, over) = run(true, seed * 0x9E37_79B9_7F4A_7C15);
+            assert_eq!((streams, places), (STREAMS, PLACES), "seed {seed}");
+            assert!(over > 0, "seed {seed}: no end came over the count");
+        }
+        let (streams, places, _) = run(false, 0x9E37_79B9_7F4A_7C15);
+        assert!(streams < STREAMS && places < PLACES, "refused ends lost no stream: {streams} streams, {places} places");
     }
 
     /// A loop gives its packets again behind the same ones; the same packet in another place is told from that;
@@ -1474,7 +1703,7 @@ mod tests {
             ends: u64,
         }
         for skip in [false, true] {
-            let (handle, base) = connected(256, 2, Lean { skip_stopped: skip, repeats: false });
+            let (handle, base) = connected(256, 2, Lean { skip_stopped: skip, ..Lean::default() });
             let mut streams = [Stream::Free; 256];
             let mut places: Vec<usize> = (0..128).rev().collect();
             let mut playing: Vec<Voice> = Vec::new();

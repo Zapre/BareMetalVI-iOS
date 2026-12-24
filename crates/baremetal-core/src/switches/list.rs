@@ -51,6 +51,8 @@ super::switches! {
         "Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15";
     SOUND_STOPPED_SKIP: Bool = "off", Host, Experimental, OnlyOne,
         "1: a sound packet that waits for the decoder when the title stops its sound is not decoded (its result is unused)";
+    SOUND_TAKE_OVER: Bool = "off", Host, Experimental, OnlyOne,
+        "1: a sound's end over its stream's count of 2 commands is taken, not refused (refused, that stream is lost for good)";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
         "1: test 256 MiB files under the 3977 MiB stream pool, requiring CPU and Metal alias checks before use";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
