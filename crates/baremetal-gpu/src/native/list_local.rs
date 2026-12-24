@@ -1072,8 +1072,8 @@ pub(super) fn own_mark(l: &mut MetalList, compute: bool, plan: &'static Plan, pr
     l.fast.cmds.push((seg, pos, FastCmd::Own { plan, programs, left, run, roots, targets }));
 }
 
-/// `smooth::after` for the dispatch recorded just before.
-fn planes_compute(l: &mut MetalList) {
+/// `smooth::after` for the dispatch recorded just before, or left out.
+pub(super) fn planes_compute(l: &mut MetalList) {
     let Some(number) = super::smooth::recorded(l) else { return };
     let (seg, pos) = (l.done.len(), l.list.cmds_len());
     let roots = record_compute_roots(l);

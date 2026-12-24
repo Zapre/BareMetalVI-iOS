@@ -530,11 +530,21 @@ mod recording {
     /// Whether the command `l` is about to record is left out, by the plan or by the skip switches
     /// ([`skips::left_out`]): then it is counted, and the words for it are returned. `fast`: the title's
     /// lock is not held; that is the list-local path, which asks about every command first.
+    ///
+    /// The planes the smoothing takes behind the title's upscaler (`smooth::after`) are kept also where
+    /// that one is left out: what it would have read is bound all the same.
     #[inline]
     pub(in crate::native) fn left_out(l: &mut MetalList, kind: Kind, fast: bool) -> Option<&'static str> {
         match crate::pipeline::skip(l.pipeline as This) {
             0 => None,
-            why if why & skips::OWN != 0 && record(l, kind, fast) => Some("a command BAREMETAL_OWN_LIGHT leaves out"),
+            why if why & skips::OWN != 0 && record(l, kind, fast) => {
+                match (kind, fast) {
+                    (Kind::Draw, _) => {}
+                    (_, true) => super::super::list_local::planes_compute(l),
+                    (_, false) => super::super::smooth::after(l),
+                }
+                Some("a command BAREMETAL_OWN_LIGHT leaves out")
+            }
             _ => skips::left_out(l.pipeline, kind, fast),
         }
     }
