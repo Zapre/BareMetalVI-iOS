@@ -260,7 +260,7 @@ cannot be undone to the input.
 
 The thread that loads streamed textures and geometry sleeps on an event only while no request waits for memory. On the
 phone the lowered budget is used up during play, so a request always waits, and the thread repeats the same refused
-requests and the same walk over all groups 600 to 700 times a second. `stream_patch.py` writes three changed units:
+requests and the same walk over all groups 600 to 700 times a second. `stream_patch.py` writes four changed units:
 
 ```
 python tools\lift-win\stream_patch.py <units> <lift input>\<stem>.exe <patched>
@@ -275,6 +275,20 @@ a group is added; the two walks skip groups they would leave as they are. `BAREM
 unset or 0 gives the title's own loop. The tool checks a digest of the title's functions the changes were derived from.
 `check/stream_check.py` runs the changed functions beside the unchanged ones on this PC, with models in place of the
 functions they call.
+
+The fourth unit, and a line in the third, change why requests are refused at all. In every pass the title gives its textures the highest levels
+the budget has room for (f_3e44840), so the free room it aims at is 0: on a place that wants more than the budget the
+next request of any kind is refused, a level is lowered for it, given back two pictures later, and raised again with the
+first room there is. With `BAREMETAL_STREAM_MARGIN_MIB=32` the fit leaves 32 MiB free, counts what waiting jobs will give
+back as free, and leaves the levels alone while the room is within 16 MiB of that. It still fits at once when a request
+was refused, under the title's pressure state, and otherwise at least every 8 pictures, so that levels follow the view.
+Unset or 0 gives the title's own fit. The price is texture detail worth 32 to 48 MiB of the budget.
+
+The title makes no fit at all while no level is lowered, unless its pressure byte is set, and that byte can stay clear
+while a full pool refuses for minutes. With the margin the first fit comes as soon as less than half of it is free.
+
+Two units hold this: `--only tu_00003.c,tu_00167.c` writes just these, for a lift whose other units stay as they are. A
+unit that has an earlier form of the changes (`hot_patch.py` keeps them) gets the new one in its place.
 
 ## Long steps of the title's world: `step_patch.py`
 

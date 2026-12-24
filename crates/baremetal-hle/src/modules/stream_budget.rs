@@ -545,6 +545,7 @@ pub(crate) fn seen(after: std::time::Duration) -> Option<grow::Look> {
         used,
         budget,
         refused,
+        margin: grow::margin(baremetal_core::switches::STREAM_MARGIN_MIB.var().ok().as_deref()),
         pool: pool as u64,
         wired: wired.now?,
         ceiling: wired.ceiling,

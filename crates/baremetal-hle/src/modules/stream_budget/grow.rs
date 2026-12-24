@@ -10,6 +10,9 @@
 //! menu, loading screens) no frame had more than 53 draws, and that first frame had 2,102 at the least. Time counts
 //! only while frames come: one that stands says nothing, and its flag of a refusal is an old one.
 //!
+//! With `BAREMETAL_STREAM_MARGIN_MIB` the title's fit of its texture levels leaves that much free, so that it refuses
+//! nothing: a pool filled up to about that margin counts as a refusal then ([`full_to_margin`]), or no budget would grow.
+//!
 //! **Only the pool's budget grows**, not the ten category budgets below it. The refusal goes by the pool alone
 //! (+0x14c6cb). With the categories left at 51 % of the title's own and room in the pool the use came to rest at
 //! 2,278 to 2,317 MiB, at 64 % at 2,290 to 2,430, at 77 % at 2,104 to 2,251: they do not decide what a scene holds.
@@ -84,6 +87,19 @@ pub(crate) fn parse(raw: Option<&str>) -> Result<Option<u64>, String> {
     }
 }
 
+/// `BAREMETAL_STREAM_MARGIN_MIB` in bytes, read as the lift reads it (`stream_patch.h`): the digits it begins with, 256
+/// at the most.
+pub(crate) fn margin(raw: Option<&str>) -> u64 {
+    let digits = raw.unwrap_or("").bytes().take_while(u8::is_ascii_digit);
+    digits.fold(0, |n: u64, d| (n * 10 + u64::from(d - b'0')).min(256)) * MIB
+}
+
+/// Whether the pool is as full as the title's fit makes it when it leaves `margin` free (0: it leaves none). The fit
+/// rests within half of the margin of it, and what let-go textures give back comes two frames later.
+fn full_to_margin(free: u64, margin: u64) -> bool {
+    margin != 0 && free <= margin + margin / 2 + 16 * MIB
+}
+
 /// What the names of `title_values` say about the budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ByHand {
@@ -106,6 +122,8 @@ pub(crate) struct Look {
     pub budget: u64,
     /// The title refused a hand-out since its last frame.
     pub refused: bool,
+    /// What the title's fit of its texture levels leaves free ([`margin`]).
+    pub margin: u64,
     /// The pool's size: a budget cannot be larger.
     pub pool: u64,
     /// The phone's wired memory as it counts and its ceiling (0: none); `hidden`: it is or just was past it, but the phone has
@@ -125,7 +143,8 @@ pub(crate) struct Look {
 #[derive(Debug, Clone, Copy)]
 struct Weighed {
     after: Duration,
-    /// The title drew its world and refused its own streaming with less than a step of its budget left.
+    /// The title drew its world and refused its own streaming with less than a step of its budget left, or had filled
+    /// the budget up to its margin.
     refused: bool,
     room: bool,
 }
@@ -200,7 +219,8 @@ impl Growth {
         if self.wish == 0 {
             self.start = l.budget;
         }
-        let refused = world && l.refused && l.budget.saturating_sub(l.used) < STEP;
+        let free = l.budget.saturating_sub(l.used);
+        let refused = world && (l.refused && free < STEP || full_to_margin(free, l.margin));
         let room = (l.ceiling == 0 || l.wired + MARGIN <= l.ceiling) && l.left >= LEAST_LEFT;
         self.weigh(Weighed { after, refused, room });
 
@@ -249,10 +269,11 @@ impl Growth {
         self.wish = to;
         self.looks.clear();
         Some(format!(
-            "pool raised from {} to {} MiB (at most {}): the title refused its streaming in {} of the last {} looks ({} s) with {} MiB in use, {} s in the world; wired {} MiB of {}, {} MiB left for the app",
+            "pool raised from {} to {} MiB (at most {}): the title refused its streaming{} in {} of the last {} looks ({} s) with {} MiB in use, {} s in the world; wired {} MiB of {}, {} MiB left for the app",
             l.budget / MIB,
             to / MIB,
             self.most / MIB,
+            if l.margin == 0 { "" } else { " or had filled its pool up to the margin" },
             looks.0,
             looks.1,
             all.as_secs(),

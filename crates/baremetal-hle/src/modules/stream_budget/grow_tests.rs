@@ -88,6 +88,7 @@ fn replay(rows: &[Row], most: u64) -> Replay {
             used: used * MIB,
             budget: budget * MIB,
             refused,
+            margin: 0,
             pool: POOL * MIB,
             wired: wired * MIB,
             ceiling: CEILING * MIB,
@@ -274,6 +275,7 @@ fn calm() -> Look {
         used: 2047 * MIB,
         budget: 2048 * MIB,
         refused: true,
+        margin: 0,
         pool: POOL * MIB,
         wired: 5700 * MIB,
         ceiling: CEILING * MIB,
@@ -366,6 +368,44 @@ fn a_refusal_counts_with_a_full_budget_in_half_of_the_looks() {
     assert_eq!(grow(&|at| at % 5 == 0, 2047), 0);
     assert_eq!(grow(&|_| false, 2048), 0);
     assert_eq!(grow(&|_| true, 1920), 0);
+}
+
+/// With a margin the title's fit leaves room and nothing is refused: the pool that is full up to it is the need.
+#[test]
+fn a_pool_filled_up_to_the_margin_grows_without_a_refusal() {
+    let grow = |margin: u64, used: u64| {
+        let (mut growth, mut look) = (Growth::new(2560 * MIB), calm());
+        (look.margin, look.refused) = (margin * MIB, false);
+        let mut lines = Vec::new();
+        for _ in 0..200 {
+            look.frame += 6;
+            look.draws += 6 * 2500;
+            // The title's fit fills what there is, less the margin, as far as the scene wants it.
+            look.used = (used * MIB).min(look.budget - margin * MIB);
+            lines.extend(growth.look(&look, ByHand::Nothing));
+            look.budget = look.budget.max(growth.wish());
+        }
+        (look.budget / MIB, lines)
+    };
+    // A scene that wants more than there is: to the most, as with refusals.
+    let (budget, lines) = grow(32, 4000);
+    assert_eq!((budget, lines.len()), (2560, 4));
+    assert!(lines[0].contains("the title refused its streaming or had filled its pool up to the margin in 5 of the last 5 looks"), "{}", lines[0]);
+    // One that wants less than that: only as far as it wants, and one that has room: not at all.
+    assert_eq!(grow(32, 2230).0, 2304);
+    assert_eq!(grow(32, 1983).1, Vec::<String>::new());
+    // Without the margin a full pool alone is no need.
+    assert_eq!(grow(0, 4000).1, Vec::<String>::new());
+    // The fit rests within half of the margin; a step more is room.
+    assert!(full_to_margin(16 * MIB, 32 * MIB) && full_to_margin(48 * MIB, 32 * MIB) && !full_to_margin(65 * MIB, 32 * MIB));
+}
+
+/// The host has to read the margin as the lift does (`tools/lift-win/stream_patch.h`, `check/stream_check.c`).
+#[test]
+fn the_margin_is_read_as_the_lift_reads_it() {
+    let read = |raw| margin(raw) / MIB;
+    assert_eq!([Some("32"), Some("0"), Some("999"), Some(""), Some("x"), Some("7,3"), None].map(read), [32, 0, 256, 0, 0, 7, 0]);
+    assert_eq!(read(Some("99999999999999999999999")), 256);
 }
 
 #[test]

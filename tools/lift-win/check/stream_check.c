@@ -10,7 +10,11 @@
  * pass      the thread's loop f_2592c50 over scripted passes. Both sides must make the same calls apart from the new
  *           wait, and the new wait must come exactly when the script says that nothing can go on, and end when it says
  *           something can.
- * registers sb_idle leaves the Cpu as it was. */
+ * registers sb_idle leaves the Cpu as it was.
+ * fit       f_3e44840 with the title's own functions below it and a model of its table of sizes: inside the margin's band
+ *           every level stays; outside it, and whenever something asks for a fit, the result is the title's own with a
+ *           limit smaller by the margin and larger by what waiting jobs give back; without the setting it is the title's.
+ * pool      the same function in a loop with a model of the pool, the jobs and the small requests: how many are refused. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "rt.h"
@@ -45,6 +49,14 @@ static Call calls[2][65536];
 static u32 ncalls[2];
 static int side;                     /* 0 before, 1 after */
 static u64 script;                   /* seeds what a stub does by its place in the order of calls */
+#define FITS 64
+#define MIB (1ull << 20)
+#define FIT_STATE G(0x146c392e8ull)
+#define FIT_CUTS G(0x1498cc2a8ull)
+#define JOBS G(0x149c3d808ull)
+#define PRESSURE G(0x1498cc2a6ull)
+#define RESERVE G(0x1498cc298ull)
+#define PICTURE G(0x14a9437acull)
 static void note(u32 what, u64 a, u64 b) {
   if (ncalls[side] < 65536) calls[side][ncalls[side]] = (Call){what, a, b};
   ncalls[side]++;
@@ -235,6 +247,7 @@ void rt_dispatch(Cpu *c, u64 target) {
 #define SB_PASS_UNIT 1
 #define SB_REQUEST_UNIT 1
 #define SB_GROUPS_UNIT 1
+#define SB_FIT_UNIT 1
 #include "stream_patch.h"
 #include "functions.h"
 
@@ -378,8 +391,11 @@ static void groups_table(u8 *base, u32 n) {
     M64(g + 16) = rnd(); M64(g + 24) = 0;
   }
 }
+/* Half of the scans have the margin on: with no level lowered and no pressure the changed function must then make the
+ * title's whole pass when less than half of the margin is free, as the title's own does under pressure (which is what
+ * the other side is given for it), and else what the title's does. */
 static void walks(u64 cases) {
-  u64 ncall = 0, ngroup = 0;
+  u64 ncall = 0, ngroup = 0, begun = 0, idle = 0, use = M64(USE), budget = M64(BUDGET);
   u8 *base = arena + 0x10000, *spare = arena + 0x80000, *list = arena + 0x100000, *nodes = arena + 0x120000, *next = arena + 0x130000, *bits = arena + 0x140000, *tls = arena + 0x150000;
   u64 *pool = (u64 *)(arena + 0x160000);
   for (u64 n = 0; n < cases; n++) {
@@ -390,7 +406,14 @@ static void walks(u64 cases) {
     class_mask = one_in(3) ? 0 : (u16)rnd();
     u8 after[2][16]; u32 counts[2][4]; static u8 mem[2][32 * 256], lists[2][8 * 256];
     script = rnd();
-    int which = rnd() & 1;
+    int which = rnd() & 1, margin = rnd() & 1 ? 32 : 0;
+    u64 back = (rnd() % 400) << 16, job = (u64)(arena + 0x178000);
+    s64 off = one_in(3) ? 0 : one_in(2) ? -1 : (s64)(rnd() % (64 * MIB)) - (s64)(32 * MIB);
+    M64(JOBS) = job; M64(job) = 0; M32(job + 0x7c) = (u32)-(s32)(back >> 16);
+    M64(BUDGET) = 2560 * MIB; M64(USE) = 2544 * MIB + back - (u64)off; /* off: how much more than half of 32 MiB is free */
+    int begins = !which && margin && flagval == 4 && !second && off < 0;
+    begun += begins; idle += !which && margin && flagval == 4 && !second && off >= 0;
+    rt_stream_fit.margin_mib = margin;
     for (side = 0; side < 2; side++) {
       ncalls[side] = 0;
       memcpy(base, spare, 32 * (count + queued));
@@ -402,7 +425,7 @@ static void walks(u64 cases) {
       for (u32 i = 0; i < queued; i++) { M16(next + 2 * i) = i ? i - 1 : 0xffff; M64(nodes + 16 * i) = (u64)(base + 32 * (count + i)); }
       pool[0] = (u64)base; M32(pool + 1) = 32; M32(pool + 2) = 200; pool[3] = second; M32(pool + 4) = 0; pool[5] = (u64)bits; memset(bits, 0xff, 64);
       M64(G(0x1498cc208ull)) = (u64)pool;
-      M8(G(0x146c392e8ull)) = (u8)flagval; M8(G(0x1498cc2a6ull)) = (u8)second; M32(G(0x146e08b2cull)) = 0; M32(G(0x1498cc2bcull)) = 0; M64(G(0x1498cc2c0ull)) = (u64)(arena + 0x170000);
+      M8(G(0x146c392e8ull)) = (u8)flagval; M8(G(0x1498cc2a6ull)) = (u8)(second || begins && !side); M32(G(0x146e08b2cull)) = 0; M32(G(0x1498cc2bcull)) = 0; M64(G(0x1498cc2c0ull)) = (u64)(arena + 0x170000);
       M64(tls + 0x58) = (u64)(tls + 0x100); M64(tls + 0x100) = (u64)(tls + 0x200); M8(tls + 0x208) = (u8)(tlsval != 0); M64(tls + 0x200 + 0x1448) = tlsval == 1;
       cpu.gs_base = (u64)tls;
       enter(&cpu, 0, 0, 0);
@@ -418,7 +441,9 @@ static void walks(u64 cases) {
           "%s case %llu: another table", which ? "walk" : "scan", n);
     ncall += ncalls[0]; ngroup += count + queued;
   }
-  printf("walk, scan: %llu cases, %llu groups, %llu calls to other functions on each side\n", cases, ngroup, ncall);
+  rt_stream_fit.margin_mib = 0; M64(JOBS) = 0; M64(USE) = use; M64(BUDGET) = budget;
+  CHECK(cases < 1000 || (begun && idle), "scan: a kind of case is missing");
+  printf("walk, scan: %llu cases, %llu groups, %llu calls to other functions on each side; %llu first fits for a full pool, %llu left alone with room\n", cases, ngroup, ncall, begun, idle);
 }
 
 static void loops(u64 cases) {
@@ -452,6 +477,145 @@ static void loops(u64 cases) {
   }
 }
 
+/* ---- the fit of the levels ---- */
+static u8 *fit_base; static u32 fit_n; static u64 fit_size[FITS][8]; static u32 fit_zones[16];
+static u32 level_of(u8 *g) { u32 want = g[0xd] >> 1 & 7, limit = g[0xe] >> 1 & 7; return want < limit ? want : limit; }
+/* The title's table of sizes: what a group takes more at a level than at the one it has. */
+void f_3e42ff0(Cpu *c) {
+  u8 *g = (u8 *)arg1(c); u32 i = (u32)(g - fit_base) / 16, to = c->r[2] & 7, want = g[0xd] >> 1 & 7;
+  leave(c, fit_size[i][to < want ? to : want] - fit_size[i][level_of(g)]);
+}
+typedef struct { u8 groups[16 * FITS]; u32 cuts[3]; u8 state; } Levels;
+static Levels levels_now(void) { Levels l; memset(&l, 0, sizeof l); memcpy(l.groups, fit_base, 16 * fit_n); memcpy(l.cuts, (void *)FIT_CUTS, 12); l.state = M8(FIT_STATE); return l; }
+static void levels_set(const Levels *l) { memcpy(fit_base, l->groups, 16 * fit_n); memcpy((void *)FIT_CUTS, l->cuts, 12); M8(FIT_STATE) = l->state; }
+static int same_levels(const Levels *x, const Levels *y) { return !memcmp(x, y, sizeof *x); }
+static void fit(int s, u64 n) {
+  side = s;
+  enter(&cpu, (u64)fit_zones, 0, 0);
+  (s ? a_f_3e44840 : b_f_3e44840)(&cpu);
+  left(&cpu, "fit", n);
+}
+/* Groups in the order of their importance, in up to four zones, as f_3e43fe0 and f_3e44630 leave them. */
+static void fit_table(void) {
+  u32 *list = (u32 *)(arena + 0x20000), at = 0, zones = 1 + rnd() % 4;
+  fit_base = arena + 0x10000; fit_n = zones + rnd() % (FITS - zones + 1);
+  memset(fit_base, 0, 16 * FITS);
+  for (u32 i = 0; i < fit_n; i++) {
+    u32 want = one_in(8) ? 1 : one_in(4) ? 2 : 3;
+    u64 size = (1 + rnd() % 8) << 16;
+    for (u32 k = 0; k < 8; k++) { fit_size[i][k] = size; if (k < 3) size *= 3; } /* up to 13.5 MiB */
+    fit_base[16 * i + 0xc] = 2; fit_base[16 * i + 0xd] = (u8)(want << 1 | want << 4); fit_base[16 * i + 0xe] = (u8)(6 | (rnd() & 0xf) << 4);
+    list[i] = (i + 1) | (200 - i) << 16;
+  }
+  fit_zones[0] = 4; fit_zones[1] = zones;
+  for (u32 k = 0; k < zones; k++) { at = k + 1 == zones ? fit_n : at + 1 + rnd() % (fit_n - at - (zones - k - 1)); fit_zones[2 + k] = at; }
+  M64(G(0x1498cc2c0ull)) = (u64)list; M64(G(0x1498cc2c8ull)) = (u64)fit_base; M32(G(0x1498cc2bcull)) = fit_n;
+  M8(FIT_STATE) = 4; for (u32 i = 0; i < 3; i++) M32(FIT_CUTS + 4 * i) = 4;
+}
+static u64 jobs_back;
+static void jobs_make(u32 n) {
+  u8 *at = arena + 0x30000;
+  jobs_back = 0; M64(JOBS) = n ? (u64)at : 0;
+  for (u32 i = 0; i < n; i++, at += 0x100) {
+    s32 pages = (s32)(rnd() % 1000) - 500;
+    M64(at) = i + 1 < n ? (u64)(at + 0x100) : 0; M32(at + 0x7c) = (u32)pages;
+    if (pages < 0) jobs_back += (u64)-pages * 0x10000;
+  }
+}
+static void fits(u64 cases) {
+  u64 held = 0, moved = 0, refused = 0, aged = 0, pressed = 0, open = 0, off_cases = 0;
+  static const char *given[] = {"32", "0", "999", "", "x", "7,3"}; static const s32 read[] = {32, 0, 256, 0, 0, 7};
+  for (int i = 0; i < 6; i++) {
+    _putenv_s("BAREMETAL_STREAM_MARGIN_MIB", given[i]); rt_stream_fit.margin_mib = -1; sb_margin();
+    CHECK(rt_stream_fit.margin_mib == read[i], "fit: the setting '%s' was read as %d", given[i], rt_stream_fit.margin_mib);
+  }
+  for (u64 n = 0; n < cases; n++) {
+    fit_table();
+    u64 budget = one_in(8) ? (64 + rnd() % 256) * MIB : (1024 + rnd() % 3072) * MIB;
+    M8(PRESSURE) = 0; M64(RESERVE) = 0; M8(STARVED) = 0; M64(JOBS) = 0;
+    M64(BUDGET) = budget;
+    for (u32 i = 0, k = rnd() % 4; i < k; i++) { M64(USE) = budget - (rnd() % 400) * MIB + 200 * MIB; fit(0, n); }
+    Levels start = levels_now(), title, got;
+    jobs_make(one_in(3) ? 0 : rnd() % 6);
+    u64 setting = one_in(6) ? 0 : one_in(2) ? 32 : 1 + rnd() % 256, margin = setting * MIB;
+    if (margin > budget / 8) margin = budget / 8;
+    s64 band = (s64)margin / 2, off = one_in(3) ? band : one_in(3) ? -band : one_in(2) ? (s64)(rnd() % (2 * band + 1)) - band : (s64)(rnd() % (200 * MIB)) - (s64)(100 * MIB);
+    if (one_in(4)) off += one_in(2) ? 1 : -1;
+    u64 use = budget - margin + jobs_back - (u64)off;   /* the free room, less the margin, is off */
+    u32 press = one_in(5) ? 1 : one_in(5) ? 2 : 0, starved = one_in(6), now = (u32)rnd(), since = one_in(5) ? 8 + rnd() % 99 : rnd() % 8;
+    M64(USE) = use; M8(PRESSURE) = (u8)press; M8(STARVED) = (u8)starved; M32(PICTURE) = now;
+    M64(RESERVE) = press == 1 ? (rnd() % 300) * MIB : 0;
+    rt_stream_fit.margin_mib = (s32)setting; rt_stream_fit.picture = now - since;
+    int inside = setting && off >= -band && off <= band, hold = inside && press != 1 && !starved && since < 8;
+    M64(BUDGET) = budget - margin + (setting ? jobs_back : 0);
+    fit(0, n); title = levels_now();                    /* the title's own with the limit the repair stands for */
+    M64(BUDGET) = budget; levels_set(&start);
+    fit(1, n); got = levels_now();
+    if (hold) {
+      held++; moved += !same_levels(&title, &start);
+      CHECK(same_levels(&got, &start), "fit case %llu: %lld bytes from the margin, and the levels changed", n, off);
+    } else {
+      if (!setting) off_cases++; else if (!inside) open++; else if (press == 1) pressed++; else if (starved) refused++; else aged++;
+      CHECK(same_levels(&got, &title), "fit case %llu: setting %llu, %lld bytes from the margin, %llu given back: not the title's result for that limit", n, setting, off, jobs_back);
+      CHECK(!setting || rt_stream_fit.picture == now, "fit case %llu: the picture of the fit was not kept", n);
+    }
+    CHECK(M64(USE) == use && M64(BUDGET) == budget && M8(STARVED) == starved && M8(PRESSURE) == press, "fit case %llu: the pool's numbers changed", n);
+  }
+  CHECK(!cases || cases < 1000 || (held && moved && refused && aged && pressed && open && off_cases), "fit: a kind of case is missing");
+  printf("fit: %llu cases, %llu held (the title would have changed levels in %llu), fits: %llu outside the band, %llu for a refusal, %llu after 8 pictures, %llu under pressure, %llu without the setting\n",
+         cases, held, moved, open, refused, aged, pressed, off_cases);
+}
+
+/* A place that wants more than the pool holds. Each pass: jobs that are due give their pages back (two passes later), one
+ * small request for something else than a texture, the fit, and one job for the levels it allows. */
+typedef struct { u64 refused, asked, changes, let_go; } Pool;
+static Pool pool_run(int s, u64 seed, u32 passes, u32 warm) {
+  static struct { u64 pages, due; } back[4096];
+  Pool out = {0}; u32 nback = 0; u64 other[24] = {0}, keep = rng; u8 now[FITS]; u8 *job = arena + 0x30000;
+  rng = seed; fit_table();
+  u64 use = 300 * MIB, least = use, most = use; /* the rest of the pool: models, map */
+  for (u32 i = 0; i < fit_n; i++) { now[i] = 0; use += fit_size[i][0]; least += fit_size[i][0]; most += fit_size[i][fit_base[16 * i + 0xd] >> 1 & 7]; }
+  u64 budget = (least + (most - least) * 3 / 4 + 40 * MIB) & ~0xffffull;
+  M64(BUDGET) = budget; M8(PRESSURE) = 0; M64(RESERVE) = 0; M8(STARVED) = 0; rt_stream_fit.picture = 0;
+  for (u32 p = 1; p <= passes; p++) {
+    int count = p > warm;
+    M32(PICTURE) = p; M8(STARVED) = 0;
+    for (u32 i = 0; i < nback;) if (back[i].due <= p) { use -= back[i].pages << 16; back[i] = back[--nback]; } else i++;
+    u64 need = (1 + rnd() % 32) << 16; u32 slot = p % 24;
+    use -= other[slot]; other[slot] = 0;
+    out.asked += count;
+    if (use + need <= budget) { use += need; other[slot] = need; } else { out.refused += count; M8(STARVED) = 1; }
+    M64(JOBS) = nback ? (u64)job : 0;
+    for (u32 i = 0; i < nback; i++) { M64(job + 0x80 * i) = i + 1 < nback ? (u64)(job + 0x80 * (i + 1)) : 0; M32(job + 0x80 * i + 0x7c) = (u32)-(s32)back[i].pages; }
+    M64(USE) = use;
+    fit(s, p);
+    u64 less = 0;
+    for (u32 i = 0; i < fit_n; i++) {
+      u32 to = level_of(fit_base + 16 * i);
+      if (to < now[i]) { less += fit_size[i][now[i]] - fit_size[i][to]; now[i] = (u8)to; out.changes += count; }
+      else if (to > now[i] && use + fit_size[i][to] - fit_size[i][now[i]] <= budget) { use += fit_size[i][to] - fit_size[i][now[i]]; now[i] = (u8)to; out.changes += count; }
+    }
+    if (less) { back[nback].pages = less >> 16; back[nback++].due = p + 2; if (count) out.let_go += less; }
+  }
+  rng = keep;
+  return out;
+}
+static void pools(u64 runs) {
+  Pool sum[2] = {{0}};
+  rt_stream_fit.margin_mib = 32;
+  for (u64 n = 0; n < runs; n++) {
+    u64 seed = rnd() | 1;
+    for (int s = 0; s < 2; s++) {
+      Pool p = pool_run(s, seed, 600, 100);
+      sum[s].refused += p.refused; sum[s].asked += p.asked; sum[s].changes += p.changes; sum[s].let_go += p.let_go;
+    }
+  }
+  for (int s = 0; s < 2; s++) printf("pool, %s: %llu runs, %.1f %% of %llu requests refused, %.2f level changes and %.2f MiB let go in a pass\n", s ? "margin 32" : "title's own", runs,
+                                     100. * sum[s].refused / sum[s].asked, sum[s].asked, (double)sum[s].changes / sum[s].asked, (double)sum[s].let_go / MIB / sum[s].asked);
+  CHECK(sum[0].refused * 5 > sum[0].asked, "pool: the title's own fit hardly refuses: the model is not the place it is meant for");
+  CHECK(sum[1].refused * 50 < sum[1].asked, "pool: requests are still refused with the margin");
+}
+
 static void idle_keeps_cpu(u64 cases) {
   side = 1;
   for (u64 n = 0; n < cases; n++) {
@@ -471,6 +635,7 @@ static void idle_keeps_cpu(u64 cases) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, 0, _IONBF, 0);
   u64 cases = strtoull(argv[1], 0, 10);
   rng = strtoull(argv[2], 0, 10) * 0x9e3779b97f4a7c15ull | 1;
   IMG = VirtualAlloc(0, 0xB000000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -484,6 +649,8 @@ int main(int argc, char **argv) {
   walks(cases / 20 + 1);
   loops(cases / 100 + 1);
   idle_keeps_cpu(cases / 100 + 1);
+  fits(cases / 5 + 1);
+  pools(cases / 10000 + 1);
   printf("%llu checks, %llu failed\n", checks, bad);
   return bad != 0;
 }
