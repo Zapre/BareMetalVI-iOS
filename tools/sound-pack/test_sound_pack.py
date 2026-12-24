@@ -101,6 +101,12 @@ class Packing(unittest.TestCase):
                 got += b + bytes(int(e['osz']) - len(b))
             self.assertEqual(got, orig[:off] + new + bytes(50_000) + orig[off + 120_000:]); self.assertEqual([int(e['flags']) for e in rows if e['flags']], [9])
             self.assertEqual(open(p('out.gpk.new.cmd')).read().split(), ['crc', str(off), '120000', str(zlib.crc32(new + bytes(50_000)))])
+            # one of the new files exchanged for the original's bytes: the reader's answer is the original again, the rest is untouched
+            r = subprocess.run([sys.executable, '-B', os.path.join(HERE, 'sound_patch.py'), p('out.gpk'), p('o'), '--awc', p('awc'), '--original', str(off)], capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            after = P.read_pack(p('out.gpk'))[2]; q = open(p('out.gpk'), 'rb').read(); i = int(np.flatnonzero(after['orig'] == off)[0]); e = after[i]
+            self.assertEqual([k for k in range(len(rows)) if after[k] != rows[k]], [i]); b = q[e['at']:e['at'] + e['len']]; w = struct.unpack_from('<I', b)[0]; self.assertEqual(P.unpack(w >> 30, b[4:]), orig[off:off + 120_000])
+            end = min(int(x['at']) for x in after[i:i + 1]); self.assertEqual(q[48:end], pack[48:end]); self.assertEqual(open(p('out.gpk.new.cmd')).read().split()[3], str(zlib.crc32(orig[off:off + 120_000])))
+            pack = q
             m = json.load(open(p('out.gpk.done'))); self.assertEqual((m['n film'], m['pack'], m['original'], m['n CPU ms']), (7, len(pack), len(orig), 5))
 
     def test_a_new_file_never_goes_over_a_packed_stream(self):

@@ -12,6 +12,8 @@ python -B sound_pack.py IN.gpk ORIGINAL OUT.gpk --awc OUTDIR [--seconds N]
 echo whole | gpk_check OUT.gpk OUT.gpk.more ORIGINAL 4
 gpk_check OUT.gpk OUT.gpk.more ORIGINAL 4 < OUT.gpk.new.cmd      # the reader gives the encoder's files
 sound_check OUT.gpk ORIGINAL 4 < OUT.gpk.new.cmd                 # lengths, blocks, levels and clicks, by the phone's decoder
+# 4. files sound_check refuses: take their lines out of OUTDIR/manifest.jsonl, encode them at a higher rate, exchange them
+python -B sound_patch.py OUT.gpk ORIGINAL --awc OUTDIR OFFSET ... [--original OFFSET ...]
 python -B test_sound_pack.py                                     # no game data
 ```
 
