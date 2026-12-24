@@ -11,27 +11,27 @@ use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
 use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
 use std::sync::Arc;
 
-const TILE: usize = 0x61f40;
+pub(in crate::native::textures) const TILE: usize = 0x61f40;
 const MAP: usize = 0x61f80;
 const TILE_COPY: &str = "compute 947b28df8f05e62f";
 
 /// A tile of 512 x 512 floats with 4 mips in title memory, the map it goes into, and the table and
 /// constants of its copy. Work is in flight all the time, as on the phone.
-struct Scene {
-    t: Title<Recording>,
-    pools: Arc<PoolTable>,
-    pool: PoolInfo,
-    memory: Vec<u8>,
-    info: TextureInfo,
-    heap: Rc<NativeHeap<Recording>>,
-    records: Box<[[u32; 8]; 2 * ENTRIES]>,
-    pso: Rc<ComputePso<Recording>>,
+pub(in crate::native::textures) struct Scene {
+    pub(in crate::native::textures) t: Title<Recording>,
+    pub(in crate::native::textures) pools: Arc<PoolTable>,
+    pub(in crate::native::textures) pool: PoolInfo,
+    pub(in crate::native::textures) memory: Vec<u8>,
+    pub(in crate::native::textures) info: TextureInfo,
+    pub(in crate::native::textures) heap: Rc<NativeHeap<Recording>>,
+    pub(in crate::native::textures) records: Box<[[u32; 8]; 2 * ENTRIES]>,
+    pub(in crate::native::textures) pso: Rc<ComputePso<Recording>>,
     _retained: Box<dyn std::any::Any>,
 }
 
 impl Scene {
     /// `coarse`: the pages of the finest mip are not mapped yet.
-    fn new(program: &str, coarse: bool, swap: bool) -> Self {
+    pub(in crate::native::textures) fn new(program: &str, coarse: bool, swap: bool) -> Self {
         let retained = Box::new(retained::force(false));
         let desc = Desc {
             dimension: Dimension::Tex2d,
@@ -75,6 +75,8 @@ impl Scene {
         t.incoming.fill_first = true;
         t.incoming.swap.on = swap;
         t.marks = marks::Marks::new(true);
+        // The gate for all work whose result is kept (`keeps_tests.rs` has it on).
+        t.once.keeps.on = false;
         t.host.backend.ahead.set(true);
         t.host.backend.keep_steps.set(true);
         t.texture_created(TILE, info.clone());
@@ -96,7 +98,7 @@ impl Scene {
         s
     }
 
-    fn write_table(&mut self, table: usize) {
+    pub(in crate::native::textures) fn write_table(&mut self, table: usize) {
         let at = |i: usize| self.records[table * ENTRIES + i].as_ptr() as u64;
         crate::descriptor::create_srv(std::ptr::null(), TILE as _, std::ptr::null(), at(0));
         crate::descriptor::create_uav(std::ptr::null(), MAP as _, std::ptr::null(), std::ptr::null(), at(1));
@@ -108,7 +110,7 @@ impl Scene {
     }
 
     /// The list of a submission that copies the tile through table `table`.
-    fn copy(&self, table: usize) -> NativeList<Recording> {
+    pub(in crate::native::textures) fn copy(&self, table: usize) -> NativeList<Recording> {
         let mut list = NativeList::default();
         list.set_heaps(Some(&self.heap), None);
         list.set_compute_pipeline(&self.pso);
@@ -118,32 +120,36 @@ impl Scene {
     }
 
     /// A submission of `lists`; the copies the host makes again with it.
-    fn submit(&mut self, lists: &[NativeList<Recording>]) -> usize {
+    pub(in crate::native::textures) fn submit(&mut self, lists: &[NativeList<Recording>]) -> usize {
         let mut tables = Vec::new();
         lists.iter().for_each(|l| tables_in(l, &mut tables));
         self.t.keep_once_sources(tables);
+        if let Some(mut work) = self.t.kept_work() {
+            lists.iter().for_each(|l| work.visit_list(&self.t, l));
+            self.t.keep_work(work);
+        }
         self.t.sync_dirty();
         self.t.watch_once(lists.iter());
         let again = self.t.once_again();
         again.map_or(0, |l| l.cmds.iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).count())
     }
 
-    fn dropped(&self) -> usize {
+    pub(in crate::native::textures) fn dropped(&self) -> usize {
         self.t.textures[&TILE].dropped
     }
 
     /// The first byte of the finest level a texel load finds; 0 where the title's level 0 is not there.
-    fn texel(&self) -> u8 {
+    pub(in crate::native::textures) fn texel(&self) -> u8 {
         let (shown, _) = self.heap.heap.borrow()[&0];
         self.t.host.backend.texels.borrow().get(&(shown, 0, 0)).map_or(0, |t| t[0])
     }
 
-    fn map_all(&self) {
+    pub(in crate::native::textures) fn map_all(&self) {
         let from = kept_end(&self.info.layout, 1);
         self.pools.mapped(self.pool.base + from, self.info.size - from, &self.pool, from);
     }
 
-    fn rest(&mut self) {
+    pub(in crate::native::textures) fn rest(&mut self) {
         for _ in 0..80 {
             self.submit(&[]);
         }
@@ -334,13 +340,13 @@ fn the_trace_shows_a_tile_copy() {
 impl Scene {
     /// What entry 0 shows, by the host's own record of it, and the first byte of that texture's
     /// finest level (`None`: the entry is empty and every texel load reads zero).
-    fn seen(&self) -> (Option<usize>, Option<u8>) {
+    pub(in crate::native::textures) fn seen(&self) -> (Option<usize>, Option<u8>) {
         let shown = self.heap.shows_at(0);
         (shown, shown.and(self.heap.heap.borrow().get(&0).map(|_| self.texel())))
     }
 
     /// The texture under entry 0 given up as the covered sweep (`cover`) or the budget does it.
-    fn give_up(&mut self, key: usize, cover: bool) {
+    pub(in crate::native::textures) fn give_up(&mut self, key: usize, cover: bool) {
         let info = self.t.textures[&key].info.clone();
         if cover {
             self.t.host.cover_texture(key);

@@ -11,19 +11,18 @@ use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
 
 /// Entries of the one heap: the colour table and the row numbers (root table 1), the materials' buffer
 /// (root table 0) and the mask, which only a word of that buffer names.
-const TABLE: usize = 0;
+pub(in crate::native::textures::bake) const TABLE: usize = 0;
 const ROWS: usize = 1;
 const MATERIALS: usize = 2;
-const MASK: usize = 3;
+pub(in crate::native::textures::bake) const MASK: usize = 3;
 /// Where the draw's material is in the buffer.
-const MATERIAL: usize = 0x120;
-const BUFFER: usize = 0x71230;
+pub(in crate::native::textures::bake) const MATERIAL: usize = 0x120;
 /// The name of the pipeline the draw is of.
-const NAME: &str = "mesh 33298f350b29352f";
+pub(in crate::native::textures::bake) const NAME: &str = "mesh 33298f350b29352f";
 
 /// The title makes a view of a table 13 texels wide and `high` high at `at` and writes its record into
 /// entry `entry`, as [`Tables::place`] does for one a texel high. Its key and its description.
-fn place(s: &mut Tables, entry: usize, at: usize, high: u32) -> (usize, [u32; 14]) {
+pub(in crate::native::textures::bake) fn place(s: &mut Tables, entry: usize, at: usize, high: u32) -> (usize, [u32; 14]) {
     if high == 1 {
         return (s.place(entry, at), [13; 14]);
     }
@@ -65,20 +64,27 @@ fn place(s: &mut Tables, entry: usize, at: usize, high: u32) -> (usize, [u32; 14
 
 /// A cloth draw, bound as the host found `aca064965cbaebb7` to be: eight texture indices from the word
 /// root constants 4 give on.
-struct Draw {
-    s: Tables,
-    b: Binding,
-    roots: Vec<(usize, Root<Recording>)>,
+pub(in crate::native::textures::bake) struct Draw {
+    pub(in crate::native::textures::bake) s: Tables,
+    pub(in crate::native::textures::bake) b: Binding,
+    pub(in crate::native::textures::bake) roots: Vec<(usize, Root<Recording>)>,
+    /// The title's buffer object of the materials: each draw its own, for tests run beside each other.
+    buffer: usize,
 }
 
 impl Draw {
-    fn new() -> Self {
+    pub(in crate::native::textures::bake) fn new() -> Self {
         Self::with_table(1)
     }
 
     /// The draw with a colour table `high` texels high.
     fn with_table(high: u32) -> Self {
-        let mut s = Tables::new(true);
+        Self::in_heap(high, crate::native::textures::marks::tests::ENTRIES)
+    }
+
+    /// The same in a heap of `entries` entries.
+    pub(in crate::native::textures::bake) fn in_heap(high: u32, entries: usize) -> Self {
+        let mut s = Tables::with_entries(true, entries);
         s.t.covered_clear = true;
         for (entry, address, high) in [(TABLE, 0x3000, high), (MASK, 0x4000, 1)] {
             let (key, words) = place(&mut s, entry, address, high);
@@ -94,8 +100,10 @@ impl Draw {
         s.memory[0x6000..][..4].copy_from_slice(&(1.0f32 / 256.0).to_le_bytes());
         s.memory[0x6000 + 4..][..4].copy_from_slice(&[7, 9, 255, 0]);
         let at = |entry: usize| s.records[entry].as_ptr() as u64;
-        s.t.host.register_buffer(BUFFER, s.address(0x5000) as u64, 0x1000);
-        descriptor::record(at(MATERIALS), View::Shader(BUFFER, None));
+        static BUFFERS: AtomicU64 = AtomicU64::new(0x71230);
+        let buffer = BUFFERS.fetch_add(0x10, Relaxed) as usize;
+        s.t.host.register_buffer(buffer, s.address(0x5000) as u64, 0x1000);
+        descriptor::record(at(MATERIALS), View::Shader(buffer, None));
         descriptor::record(at(ROWS), View::Constant(s.address(0x6000) as u64, ROWS_BYTES));
         let index = |i: u32| StageTextureIndex {
             table: 0, entry: 0, constants: 4, dword: 1, mask: !0, byte_offset: 4 * i, base_view: None, stride: 0, wide: false,
@@ -106,7 +114,7 @@ impl Draw {
         let b = Binding { ps_heap_access: Some(access), table_entries: vec![(0, 1), (1, 2)], ps: Some(Rc::new(ps)), ..Binding::default() };
         let table = |at| Root::Table(s.heap.clone(), at);
         let roots = vec![(0, table(MATERIALS)), (1, table(TABLE)), (4, Root::Constants(vec![0, MATERIAL as u32]))];
-        Self { s, b, roots }
+        Self { s, b, roots, buffer }
     }
 
     fn roots(&self) -> impl Iterator<Item = (usize, RootRef<'_, Recording>)> + Clone {
@@ -133,7 +141,7 @@ impl Draw {
     }
 
     /// The lists of a submission with this draw alone, of a pipeline called `name`.
-    fn lists(&self, name: &str, call: DrawCall) -> Vec<Vec<Rc<NativeList<Recording>>>> {
+    pub(in crate::native::textures::bake) fn lists(&self, name: &str, call: DrawCall) -> Vec<Vec<Rc<NativeList<Recording>>>> {
         let mut root = vec![None; 5];
         for (slot, r) in &self.roots {
             root[*slot] = Some(r.clone());
@@ -160,7 +168,7 @@ impl Draw {
 
 impl Drop for Draw {
     fn drop(&mut self) {
-        descriptor::forget(BUFFER);
+        descriptor::forget(self.buffer);
     }
 }
 

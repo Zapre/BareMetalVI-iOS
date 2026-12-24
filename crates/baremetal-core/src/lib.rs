@@ -7,6 +7,7 @@
 //! * [`pool_runs`]: what becomes of the GPU's views of title pool pages no shader used lately.
 //! * [`live_table`]: names for the numbers a tool attached to the running app reads.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`owner_mark`]: the marks of whoever plays, for the traces that write what they know of that moment.
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
 //! * [`stripe`]: the GPU side's account of its writes, for the system layer's stripe watch.
 //! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
@@ -21,6 +22,7 @@ pub mod fault_frame;
 pub mod fault_scan;
 pub mod live_table;
 pub mod logging;
+pub mod owner_mark;
 pub mod policy;
 pub mod pool_runs;
 pub mod progress;

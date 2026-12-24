@@ -50,7 +50,7 @@ fn blocks(at: usize, len: usize) -> std::ops::RangeInclusive<usize> {
 
 /// Whether a texture with a copy may share a block with `[at, at + len)`.
 #[cfg(any(target_vendor = "apple", test))]
-fn textured(at: usize, len: usize) -> bool {
+pub(super) fn textured(at: usize, len: usize) -> bool {
     let near = |b: usize| TEXTURED[b % BLOCKS / 64].load(Relaxed) & (1 << (b % 64)) != 0;
     len > 0 && (len >= BLOCKS << BLOCK_BITS || blocks(at, len).any(near))
 }
@@ -304,6 +304,9 @@ pub(in crate::native) struct Marks {
     /// one that is written all the time is ([`LARGE_EVERY`]).
     read: FastMap<usize, u64>,
     pub(super) large_every: u64,
+    /// Textures that pictures the title keeps are composed of (`bake/words.rs`), and the sync they were last named
+    /// at: such a picture keeps what it is composed of, so they are read first and wait for no turn.
+    composed: FastMap<usize, u64>,
     /// The span of [`BESIDE_WITHIN`] syncs new large textures were last made in, and their bytes.
     beside: (u64, usize),
     pub(super) beside_most: usize,
@@ -321,7 +324,7 @@ pub(in crate::native) struct Marks {
     pub(super) refused_longest: u64,
     /// Trimmed textures whose finer levels were written or mapped since the last sync.
     pub(super) finer: Vec<usize>,
-    scratch: Vec<u8>,
+    pub(super) scratch: Vec<u8>,
 }
 
 impl Marks {
@@ -345,6 +348,7 @@ impl Marks {
             changed: FastMap::default(),
             read: FastMap::default(),
             large_every: LARGE_EVERY,
+            composed: FastMap::default(),
             beside: (0, 0),
             beside_most: BESIDE_MOST,
             zeros: FastMap::default(),
@@ -529,7 +533,19 @@ impl Marks {
 
     /// Whether texture `key`, more than [`SMALL`] bytes, was read again too lately to be now.
     fn hold(&self, key: usize, serial: u64) -> bool {
-        self.often(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + self.large_every)
+        self.often(key, serial) && !self.is_composed(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + self.large_every)
+    }
+
+    /// Work named at sync `serial` composes pictures of texture `key`.
+    pub(super) fn composed(&mut self, key: usize, serial: u64) {
+        if self.composed.len() > 4096 {
+            self.composed.retain(|_, at| serial <= *at + HEAP_READ_KEEP);
+        }
+        self.composed.insert(key, serial);
+    }
+
+    fn is_composed(&self, key: usize, serial: u64) -> bool {
+        self.composed.get(&key).is_some_and(|&at| serial <= at + HEAP_READ_KEEP)
     }
 
     /// The new contents of texture `key` are shown, at sync `serial`.
@@ -619,7 +635,13 @@ fn follows<B: ResourceBackend>(t: &Tracked<B>) -> bool {
 
 /// Whether the bytes `t` is read from are those it was read from; `None` when some are not mapped
 /// that were then.
-fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<bool> {
+pub(super) fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<bool> {
+    let now = now(pools, t, scratch)?;
+    Some(if t.sync_size() <= LOOK_WHOLE { t.last == Some(now) } else { t.probe == Some(now) })
+}
+
+/// A number of the bytes `t` is read from: of samples, past [`LOOK_WHOLE`]. `None` as for [`same`].
+pub(super) fn now<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<Hash> {
     let (at, size) = (t.info.memory as usize, t.sync_size());
     if pools.any_mapped(at as u64, t.info.size as u64) {
         let mapped = pools.mapped_len(at, size);
@@ -628,8 +650,7 @@ fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec
         }
     }
     let whole = size <= LOOK_WHOLE;
-    let now: Hash = probe_hash(Some(pools), at, size, Some(&t.info.layout), whole, t.partial, scratch);
-    Some(if whole { t.last == Some(now) } else { t.probe == Some(now) })
+    Some(probe_hash(Some(pools), at, size, Some(&t.info.layout), whole, t.partial, scratch))
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
@@ -705,7 +726,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Something happened to these title bytes (sorted, apart).
-    fn touched(&mut self, ranges: &[(usize, usize)], why: Suspect) {
+    pub(super) fn touched(&mut self, ranges: &[(usize, usize)], why: Suspect) {
         let mut over = Vec::new();
         self.marks.index.over_all(ranges, &mut over);
         for (key, lo, hi) in over {
@@ -761,6 +782,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if looks.len() > LOOKS {
             // What the submission reads does not wait behind views nobody uses yet.
             looks.sort_by_cached_key(|&key| !self.named_now(key));
+        }
+        if looks.len() > 1 && !self.marks.composed.is_empty() {
+            // Nor do those a page is composed of, once, behind what is drawn anew in each picture.
+            looks.sort_by_key(|&key| !self.marks.is_composed(key, self.sync_serial));
         }
         for key in looks {
             match self.differs(key, &mut left) {

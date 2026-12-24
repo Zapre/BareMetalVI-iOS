@@ -169,7 +169,7 @@ impl<T> Swap<T> {
     }
 
     /// Whether the texture that waits for `key` holds what was last heard of its memory.
-    pub(super) fn is_current(&self, key: usize) -> bool {
+    pub(in crate::native::textures) fn is_current(&self, key: usize) -> bool {
         self.waiting.get(&key).is_some_and(|w| !w.stale)
     }
 
@@ -266,7 +266,7 @@ impl<T> Swap<T> {
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Whether committed work may still be running, as far as the backend can tell.
-    fn work_runs(&self) -> bool {
+    pub(in crate::native::textures) fn work_runs(&self) -> bool {
         self.host.backend.work_mark().is_some_and(|mark| !self.host.backend.work_done(mark))
     }
 
@@ -344,6 +344,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// of it read the small copy: the budget shrinks only what nothing has read for longer than work is
     /// in flight. A covered copy that is held waits: it is held for work the host does not see (`kept.rs`).
     pub(in crate::native) fn restore_for_work(&mut self, key: usize, last: Option<u64>) {
+        #[cfg(any(test, target_vendor = "apple"))]
+        self.read_before(key, last);
         if !self.shrunk.contains(&key) {
             return;
         }

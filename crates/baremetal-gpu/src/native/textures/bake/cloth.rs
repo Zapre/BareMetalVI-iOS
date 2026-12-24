@@ -751,7 +751,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// What has the texels of texture `key`.
-    fn tracked(&self, key: usize) -> Option<&super::super::Tracked<B>> {
+    pub(super) fn tracked(&self, key: usize) -> Option<&super::super::Tracked<B>> {
         let owner = self.owner_of(key);
         self.textures.get(&self.sharing_object(owner).unwrap_or(owner))
     }
@@ -783,7 +783,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// The host texture entries of `key` show, the first level it has, and that level's size in bytes
     /// a row and in rows.
-    fn host_level(&self, key: usize, t: &super::super::Tracked<B>, last: bool) -> Option<(Rc<B::Texture>, usize, usize, usize)> {
+    pub(super) fn host_level(&self, key: usize, t: &super::super::Tracked<B>, last: bool) -> Option<(Rc<B::Texture>, usize, usize, usize)> {
         let desc = t.info.host_desc_without(t.dropped)?;
         if desc.dim == TexDim::D3 || desc.format.is_depth() {
             return None;
@@ -884,4 +884,4 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
 #[cfg(test)]
 #[path = "cloth_tests.rs"]
-mod tests;
+pub(super) mod tests;

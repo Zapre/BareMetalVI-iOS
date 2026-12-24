@@ -912,6 +912,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         #[cfg(target_vendor = "apple")]
         self.keep_heap_draw_sources(segments.iter().map(|(l, _)| l));
+        #[cfg(any(test, target_vendor = "apple"))]
+        if let Some(mut work) = self.kept_work() {
+            segments.iter().for_each(|(l, _)| work.visit_list(self, l));
+            self.keep_work(work);
+        }
         self.sync_dirty();
         self.submit_synced(queue, segments);
         self.let_named_go(named);
@@ -1406,6 +1411,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
             self.trace_cloth(&executed);
+            self.trace_black(&executed);
+            self.trace_ground(&executed);
             // Their commands' vectors are used again, as those of lists no trace read are.
             for lists in executed {
                 self.host.keep_commands(lists);
