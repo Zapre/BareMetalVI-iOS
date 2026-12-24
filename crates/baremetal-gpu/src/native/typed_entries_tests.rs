@@ -601,6 +601,15 @@ fn the_rule_asks_for_what_both_stages_open() {
     assert_eq!(on.opened(Some(&Binding { ps: Some(unknown), ..draw.clone() })), None);
     assert_eq!(on.opened(Some(&Binding { typed_entries: None, ..draw })), None);
     assert_eq!(on.opened(None), None);
+    // One that also computes the index of a typed buffer: with it go the entries it declares and never
+    // names. Of a program whose reads nobody knows, all.
+    let mut far = both;
+    far.elsewhere = true;
+    let table = Binding { typed_buffers: true, typed_entries: Some(far), table_entries: vec![(0, 73)], ..Binding::default() };
+    assert_eq!(on.opened(Some(&table)), None);
+    let reads = of(&(0..73).filter(|n| ![5, 71].contains(n)).collect::<Vec<_>>());
+    let table = Binding { table_reads: reads, bake_meta_cache: Default::default(), ..table };
+    assert_eq!(on.opened(Some(&table)).unwrap().list(), [(0, 1), (0, 2), (0, 5), (0, 70), (0, 71)]);
     // A program nobody knows gets every entry, one without a typed buffer none.
     assert!(TypedPromote::of(true, None, 0, 5).wants(1000) && !TypedPromote::of(false, None, 0, 5).wants(5));
 }

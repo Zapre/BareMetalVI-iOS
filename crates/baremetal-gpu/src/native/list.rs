@@ -985,6 +985,8 @@ pub(crate) struct BakeMeta {
     /// The entries the stages declare of each root slot's table, if all that their code reads of
     /// tables is known and lies in them (`table_reach`).
     pub table_declared: Option<[u16; 16]>,
+    /// The entries opened as typed buffers and the declared ones no code names, if both are known.
+    pub typed_or_unnamed: Option<TypedEntries>,
 }
 
 #[doc(hidden)]
@@ -1042,6 +1044,7 @@ impl Binding {
             let reads = self.table_reads.filter(|r| fits && r.within(&declared));
             BakeMeta {
                 table_declared: reads.map(|_| declared),
+                typed_or_unnamed: reads.zip(self.typed_entries).and_then(|(reads, typed)| typed.with_unnamed(&reads, &declared)),
                 is_heap_draw,
                 has_tex_idx,
                 root_cbv_mask,
