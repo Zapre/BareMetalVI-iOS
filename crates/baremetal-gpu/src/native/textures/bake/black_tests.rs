@@ -178,23 +178,129 @@ fn the_time_of_a_picture_is_bounded_and_the_next_goes_on() {
     assert_eq!((run.trace.counts.draws, run.trace.counts.looked), (8, 8));
     run.spec.budget = Duration::ZERO;
     run.look(&d, &lists);
-    assert_eq!((run.trace.counts.draws, run.trace.counts.looked, run.trace.stopped), (16, 8, Some(0)));
-    run.trace.stopped = Some(5);
+    assert_eq!((run.trace.counts.draws, run.trace.counts.looked, run.trace.rounds[1].stopped), (16, 8, Some(0)));
+    run.trace.rounds[1].stopped = Some(5);
     run.spec.budget = Duration::from_secs(10);
     run.look(&d, &lists);
-    assert_eq!((run.trace.counts.looked, run.trace.start), (8 + 3, 5));
+    assert_eq!((run.trace.counts.looked, run.trace.rounds[1].start), (8 + 3, 5));
     run.look(&d, &lists);
-    assert_eq!((run.trace.counts.looked, run.trace.start), (8 + 3 + 8, 0));
+    assert_eq!((run.trace.counts.looked, run.trace.rounds[1].start), (8 + 3 + 8, 0));
+}
+
+/// A program of people's is what `pixel` is called in the names; the draw is of it.
+fn of_people(run: &mut Run, lists: &[Vec<Rc<NativeList<Recording>>>]) {
+    run.trace.names = Some(read_names("aa PS_PedSkin"));
+    for l in lists.iter().flatten() {
+        let Cmd::Draw { binding: Some(b), .. } = &l.cmds[0] else { panic!("a draw") };
+        PIXELS.lock().unwrap().get_or_insert_default().insert(Rc::as_ptr(b) as usize, "aa".into());
+    }
+}
+
+/// Many draws of things never keep people's from being looked at: each has its own round.
+#[test]
+fn people_are_looked_at_whatever_else_there_is() {
+    let ((d, _), mut run) = (person(), Run::new());
+    let (things, people) = (material(&d), material(&d));
+    run.look(&d, &things);
+    of_people(&mut run, &people);
+    // The things come first, and there is no time left for them.
+    let lists: Vec<Vec<_>> = (0..8).map(|_| things[0].clone()).chain([people[0].clone()]).collect();
+    run.look(&d, &lists);
+    run.trace.counts = Counts::default();
+    // The same picture again.
+    run.trace.rounds[1].spent = run.spec.budget;
+    run.picture -= 1;
+    run.look(&d, &lists);
+    assert_eq!((run.trace.counts.draws, run.trace.counts.looked, run.trace.counts.people), (9, 1, 1));
+}
+
+/// A road is multiplied by a colour its mesh program reads: with that one emptied everything its pixels
+/// sample is right, and it is black.
+#[test]
+fn what_the_mesh_stage_reads_counts() {
+    let ((mut d, mask), mut run) = (person(), Run::new());
+    let ps = d.b.ps.take().unwrap();
+    d.b.texture_words = ps.texture_words.clone();
+    d.b.ps_heap_access = None;
+    run.pictures(&d, 5);
+    d.s.t.host.cover_texture(mask);
+    let lines = run.pictures(&d, 5);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("reason=emptied_as_covered entry=3 from=MeshWord "), "{}", lines[0]);
+}
+
+/// What the chip writes (skin is composed there) is told when it goes dark, and counted when it was never anything
+/// else; a target bound in a table is not looked at.
+#[test]
+fn what_the_chip_wrote_black_is_no_nothing_wrong() {
+    for lit in [true, false] {
+        let ((mut d, mask), mut run) = (person(), Run::new());
+        d.s.t.gpu_written(mask);
+        let dark = |d: &Draw| d.s.t.host.backend.texels.borrow_mut().values_mut().for_each(|t| if t[0] == 0x11 { t.fill(0) });
+        if !lit {
+            dark(&d);
+        }
+        let lines = run.pictures(&d, 20);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        dark(&d);
+        let lines = run.pictures(&d, 110);
+        let told = with(&lines, "reason=chip_written_went_dark entry=3 from=Word ");
+        assert_eq!(told.len(), usize::from(lit), "{lines:?}");
+        let count = with(&lines, "written on the chip: chip_written_");
+        assert!(!count.is_empty(), "{lines:?}");
+        let nothing = with(&lines, "nothing was wrong");
+        assert_eq!(nothing.len(), usize::from(!lit), "{lines:?}");
+        assert!(lit || nothing[0].contains(" 1 black textures written on the chip"), "{lines:?}");
+    }
+    let ((mut d, mask), mut run) = (person(), Run::new());
+    d.s.t.gpu_written(mask);
+    let t = d.s.t.tracked(mask).unwrap();
+    let mut why = |from| d.s.t.contents(&d.s.heap, MASK, from, mask, t, None, &mut run.trace, run.start);
+    d.s.t.host.backend.texels.borrow_mut().values_mut().for_each(|t| t.fill(0));
+    assert_eq!((why(From::Table(0, 3)), why(From::Index(0))), (None, Some(Why::ChipZeros)));
+}
+
+/// A page of the ground or a skin is composed once and kept: what its draw read wrong is told at once.
+#[test]
+fn a_composing_draw_has_its_line_at_once() {
+    let ((d, mask), mut run) = (person(), Run::new());
+    let mut lists = material(&d);
+    let Cmd::Draw { targets, .. } = &mut Rc::get_mut(&mut lists[0][0]).unwrap().cmds[0] else { panic!("a draw") };
+    targets.color.truncate(1);
+    run.look(&d, &lists);
+    d.s.t.host.cover_texture(mask);
+    let lines = run.look(&d, &lists);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("black: read by a composing draw: reason=emptied_as_covered entry=3 "), "{}", lines[0]);
+    assert!(run.look(&d, &lists).is_empty(), "once");
+}
+
+/// Where a round takes several pictures, a state that lasts is told at the second look.
+#[test]
+fn two_looks_are_enough_when_they_are_far_apart() {
+    let ((d, mask), mut run) = (person(), Run::new());
+    let lists = material(&d);
+    run.look(&d, &lists);
+    d.s.t.host.cover_texture(mask);
+    run.picture += 9;
+    assert!(run.look(&d, &lists).is_empty());
+    run.picture += 9;
+    assert_eq!(run.look(&d, &lists).len(), 1);
 }
 
 #[test]
 fn no_more_than_a_few_lines_a_second() {
     let (mut t, at, mut out) = (Trace::default(), Instant::now(), Vec::new());
-    (0..50).for_each(|n| t.say(format!("{n}"), at, &mut out));
+    (0..50).for_each(|n| t.say(false, format!("{n}"), at, &mut out));
     assert_eq!((out.len(), t.counts.left_out, t.lately.len()), (LINES as usize, 50 - u64::from(LINES), 50));
-    t.say("later".to_owned(), at + Duration::from_secs(1), &mut out);
+    t.say(true, "somebody's".to_owned(), at, &mut out);
+    assert_eq!(out.last().unwrap(), "somebody's", "people's lines have room of their own");
+    t.lately.pop_back();
+    (0..1000).for_each(|_| t.keep(at, false, "short".to_owned()));
+    assert_eq!(t.lately.len(), LATELY);
+    t.say(false, "later".to_owned(), at + Duration::from_secs(1), &mut out);
     assert_eq!(out.last().unwrap(), "later");
-    t.say("last".to_owned(), at + Duration::from_secs(20), &mut out);
+    t.say(false, "last".to_owned(), at + Duration::from_secs(20), &mut out);
     assert_eq!(t.lately.len(), 1, "what is older than the time before a mark is forgotten");
 }
 
@@ -221,6 +327,8 @@ fn black_is_told_from_dark_blocks_and_texels() {
     bc3[9] = 1;
     assert!(!is_black(Format::Bc3, &bc3));
     assert!(is_black(Format::Rgba8Unorm, &[0, 0, 0, 255]) && !is_black(Format::Rgba8Unorm, &[0, 1, 0, 255]));
+    let mode6 = |colours: u128| (0x40u128 | colours << 7 | 0x3fff << 49).to_le_bytes();
+    assert!(is_black(Format::Bc7, &mode6(0)) && is_black(Format::Bc7, &[0; 16]) && !is_black(Format::Bc7, &mode6(1 << 41)));
     assert!(WHYS.iter().enumerate().all(|(n, (w, _))| *w as usize == n));
 }
 
