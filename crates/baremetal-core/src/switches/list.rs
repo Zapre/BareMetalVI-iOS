@@ -79,6 +79,8 @@ super::switches! {
         "Numbers held in the title's data: names (sun_min=1e9), @<hex offset>:<f32|i32|u32|u64|u8>=<n>, task:...; off = none";
     TITLE_VALUES_FILE: String = "title-values.txt in Documents on iOS, else unset", Host, Experimental, Value,
         "File with more of them, read again in play when it changes; an item in it wins over the switch's; off = no file";
+    TRACE_PLACE: Bool = "off", Host, Diagnostic, Number,
+        "Logs the camera's place every 5 s and its drops, the title's distance factors, loading waits and the owner's pad mark";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,

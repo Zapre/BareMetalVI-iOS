@@ -13,6 +13,9 @@
 
 pub mod abi;
 pub mod footprint;
+/// Where the title's camera is, when it drops, and what its loading does (`BAREMETAL_TRACE_PLACE`).
+#[cfg(any(test, all(target_vendor = "apple", target_arch = "aarch64")))]
+mod place;
 /// Pipelines earlier runs made, made again at boot (`baremetal_core::warm`).
 mod pipeline_warm;
 /// Which cores each thread asks for on the phone (`BAREMETAL_THREAD_CLASSES`).
