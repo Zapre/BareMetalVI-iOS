@@ -72,6 +72,13 @@ impl ViewPages {
         !self.fresh.is_empty()
     }
 
+    /// Whether the page of title address `addr` lies under a view the heaps hold, as far as the
+    /// passes over them have seen (a view of at most [`LONGEST`] bytes).
+    pub fn has(&self, addr: u64) -> bool {
+        let (word, bit) = (addr / PAGE / 64, addr / PAGE % 64);
+        [&self.now, &self.before].iter().any(|bits| bits.get(&word).is_some_and(|b| b >> bit & 1 != 0))
+    }
+
     /// The pages of views written since the last call count as used in frame `frame`
     /// (`pool_ranges`: the pool ranges under a title range; `only`: of one pool). Those the policy had let go get their
     /// run at the next follow, which this asks for: returns how many there were.
@@ -157,6 +164,23 @@ mod tests {
         v.add(AT + 128 * PAGE, 64 * PAGE, true);
         assert_eq!(v.ranges().last(), Some(&(AT + 128 * PAGE, 64 * PAGE)));
         assert!(v.has_fresh());
+    }
+
+    /// For the policy's line: a page is under a view while the pass under way or the last whole
+    /// one saw a view over it.
+    #[test]
+    fn a_page_is_under_a_view_while_a_pass_saw_one_over_it() {
+        let mut v = ViewPages::default();
+        assert!(!v.has(AT));
+        v.add(AT + 63 * PAGE + 5, 3 * PAGE, false);
+        assert!(v.has(AT + 63 * PAGE) && v.has(AT + 66 * PAGE + 9));
+        assert!(!v.has(AT + 62 * PAGE) && !v.has(AT + 67 * PAGE));
+        v.passed();
+        assert!(v.has(AT + 64 * PAGE), "the last whole pass saw it");
+        v.passed();
+        assert!(!v.has(AT + 64 * PAGE), "two passes without it");
+        v.add(AT, LONGEST + 1, false);
+        assert!(!v.has(AT), "a longer view keeps no pages");
     }
 
     /// A page no lookup came to for longer than the policy waits has its run all the same while a

@@ -138,6 +138,11 @@ impl Seen {
         }
     }
 
+    /// The frame a sweep last found the page at `address` marked in, if it was within the frames kept.
+    pub(crate) fn marked_in(&self, address: u64) -> Option<u64> {
+        self.pages.get(&(address & !0xffff)).map(|&(frame, _)| frame)
+    }
+
     /// Runs and their bytes, and of the stream pool's, marked since frame `since`.
     pub(crate) fn since(&self, since: u64) -> Window {
         let mut w = Window::default();
