@@ -207,8 +207,10 @@ fn people_are_looked_at_whatever_else_there_is() {
     let lists: Vec<Vec<_>> = (0..8).map(|_| things[0].clone()).chain([people[0].clone()]).collect();
     run.look(&d, &lists);
     run.trace.counts = Counts::default();
-    // The same picture again.
-    run.trace.rounds[1].spent = run.spec.budget;
+    // The same picture again, in which the things have used all that is theirs.
+    run.trace.rounds.iter_mut().for_each(|r| *r = Round::default());
+    run.trace.first = run.spec.budget / 2;
+    run.trace.rounds[1].spent = run.spec.budget / 2;
     run.picture -= 1;
     run.look(&d, &lists);
     assert_eq!((run.trace.counts.draws, run.trace.counts.looked, run.trace.counts.people), (9, 1, 1));
@@ -349,4 +351,27 @@ fn the_trace_of_black_surfaces_runs_alone() {
     if heap_draw_trace_spec().is_none() {
         assert_eq!(pumped(None), 0);
     }
+}
+
+/// Going through a town's draws takes longer than a small budget: what is left for looking does not depend on it.
+/// A texture many draws share counts once a picture.
+#[test]
+fn many_draws_leave_the_time_for_looking() {
+    let ((d, _), mut run) = (person(), Run::new());
+    let one = material(&d);
+    // As many draws of nothing to look at as take more than the whole budget.
+    let mut none = material(&d);
+    let Cmd::Draw { targets, .. } = &mut Rc::get_mut(&mut none[0][0]).unwrap().cmds[0] else { panic!("a draw") };
+    targets.color.clear();
+    let lists: Vec<Vec<_>> = std::iter::repeat_n(none[0].clone(), 200_000).chain(std::iter::repeat_n(one[0].clone(), 50)).collect();
+    run.spec.budget = Duration::from_micros(200);
+    // The first picture begins the counting.
+    run.look(&d, &one);
+    run.look(&d, &lists);
+    assert!(run.trace.counts.spent > run.spec.budget, "the walk alone is longer: {:?}", run.trace.counts.spent);
+    assert!(run.trace.counts.looked >= 2, "looked {}", run.trace.counts.looked);
+    run.look(&d, &one);
+    let before = run.trace.counts.textures;
+    run.look(&d, &std::iter::repeat_n(one[0].clone(), 50).collect::<Vec<_>>());
+    assert_eq!(run.trace.counts.textures - before, 1, "its texture once, not fifty times");
 }
