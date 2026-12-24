@@ -43,7 +43,7 @@ fn a_plan_file_says_what_goes_and_what_comes() {
     assert_eq!(shade.anchor, Anchor { programs: vec![B], side: Side::Before, nth: 2 });
     assert_eq!(shade.inputs[0], Input { programs: vec![A], place: Place::Table { slot: 3, entry: 12 }, kind: InputKind::Read });
     assert_eq!(shade.inputs[1].place, Place::Depth);
-    assert_eq!(shade.textures[2], TextureArg { index: 2, write: true, maybe: false, from: Origin::Image(0) });
+    assert_eq!(shade.textures[2], TextureArg { index: 2, write: true, when: None, from: Origin::Image(0) });
     assert_eq!(shade.inputs[shade.buffers[0].input].kind, InputKind::Buffer { offset: 0, bytes: 0 });
     assert_eq!(shade.inputs[shade.buffers[1].input].kind, InputKind::Buffer { offset: 0x20, bytes: 256 });
     assert_eq!(shade.words.len(), 25, "up to the frame's number");
@@ -100,7 +100,8 @@ fn a_line_that_cannot_be_used_refuses_the_file_and_says_where() {
         ("texture 31 read 0011223344556677 o1", "index"),
         ("texture 1 read 0011223344556677 r1", "root slot"),
         ("texture 1 read image none", "no image"),
-        ("texture 1 read 0011223344556677 o1 perhaps", "only maybe"),
+        ("texture 1 read 0011223344556677 o1 perhaps", "if <word>"),
+        ("texture 1 read 0011223344556677 o1 if", "which word"),
         ("texture 1 read 0011223344556677 x1", "no place"),
         ("number 1024 1", "0 to 1023"),
         ("number 1 one", "is no number"),
@@ -325,6 +326,22 @@ fn the_example_in_the_repository_is_a_plan() {
     }
 }
 
+/// A texture the title binds only at times is asked for by a word the constants have.
+#[test]
+fn a_texture_may_be_missing_by_a_word_of_the_constants() {
+    let plan = |more: &str| {
+        Plan::parse(&format!(
+            "source s\npass p\nkernel k\nbefore 0011223344556677 each\ntexture 0 write 0011223344556677 r1.0 unless 3\n{more}"
+        ))
+    };
+    assert!(plan("integer 2 1").unwrap_err().contains("do not have"));
+    let pass = &plan("integer 3 0").unwrap().passes[0];
+    assert_eq!(pass.anchor.nth, 0);
+    let when = pass.textures[0].when.unwrap();
+    assert_eq!(when, When { word: 3, set: false });
+    assert!(when.uses(&[0, 0, 0, 0]) && !when.uses(&[0, 0, 0, 5]));
+}
+
 /// The upscale's plan gives its kernel every texture and buffer it has, each the way it uses it, and its
 /// constants are the title's 48 words and four of its own.
 #[test]
@@ -345,8 +362,10 @@ fn the_upscales_plan_and_its_kernel_fit() {
     assert_eq!([0].into_iter().chain(pass.buffers.iter().map(|b| b.index)).collect::<Vec<_>>(), buffers);
     assert_eq!(pass.words.len(), 52);
     // What the title binds only in some of its ways, and nothing else, may be missing.
-    let maybe: Vec<_> = pass.textures.iter().filter(|t| t.maybe).map(|t| t.index).collect();
-    assert_eq!(maybe, [1, 2, 10, 11]);
+    let when: Vec<_> = pass.textures.iter().filter_map(|t| Some((t.index, t.when?.word * 4, t.when?.set))).collect();
+    assert_eq!(when, [(1, 0x68, false), (2, 0x68, true), (10, 0x48, true), (11, 0x48, true)]);
+    // The title's own is left out each time, so ours stands in for it each time.
+    assert!(pass.anchor.at(1) && pass.anchor.at(2));
     // Both builds of the title's program are left out, and stand for each other everywhere.
     assert_eq!(plan.programs.len(), 2);
     for program in &plan.programs {

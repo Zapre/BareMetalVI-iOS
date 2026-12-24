@@ -2,7 +2,8 @@
 // tests/upscale_shader.rs. Reads one file and writes one, both plain 32-bit words:
 //   in:  the sizes (uint) of this frame's textures, the picture and the masks, the constants, both exposures (4 floats
 //        each), the scene's brightness, then the texels, 4 floats each: colour, motion, depth, the kept
-//        picture, the masks of four and of two
+//        picture, the masks of four and of two (one texel each),
+//        and how much of the kept picture may count
 //   out: the picture, the kept picture as floats and packed (one uint), the masks of four and of two
 #define _CRT_SECURE_NO_WARNINGS
 #include <stddef.h>
@@ -24,7 +25,7 @@ template <typename T, typename F> static T as_type(F from) {
 
 // Where the title has them, and as long as the plan's constants.
 static_assert(offsetof(Up, output) == 0x20 && offsetof(Up, shake) == 0x40 && offsetof(Up, masks) == 0x48, "Up");
-static_assert(offsetof(Up, packed) == 0x68 && offsetof(Up, level) == 0xb4 && offsetof(Up, share_far) == 0xc0, "Up");
+static_assert(offsetof(Up, trust) == 0x9c && offsetof(Up, packed) == 0x68 && offsetof(Up, level) == 0xb4 && offsetof(Up, share_far) == 0xc0, "Up");
 static_assert(sizeof(Up) == 52 * 4, "Up");
 
 template <typename T> static T *taken(FILE *f, size_t n) {
@@ -50,6 +51,7 @@ int main(int count, char **args) {
     depth.h = size[1];
     texture2d<float> before{taken<float4>(in, large), size[2], size[3]};
     texture2d<float> four{taken<float4>(in, masks), size[4], size[5]}, two{taken<float4>(in, masks), size[4], size[5]};
+    texture2d<float> sure{taken<float4>(in, small), size[0], size[1]};
     texture2d<float, access::write> made[4];
     for (auto &t : made) {
         t.texels = (float4 *)calloc(large, sizeof(float4));
@@ -61,7 +63,7 @@ int main(int count, char **args) {
     texture2d<uint, access::write> packed{(uint4 *)calloc(large, sizeof(uint4)), size[2], size[3]};
     for (uint y = 0; y < size[3]; y++) {
         for (uint x = 0; x < size[2]; x++) {
-            own_upscale(made[0], made[1], packed, made[2], made[3], colour, motion, depth, before, scene, four, two,
+            own_upscale(made[0], made[1], packed, made[2], made[3], colour, motion, depth, before, scene, four, two, sure,
                         *up, exposure, exposure_before, uint2(x, y));
         }
     }

@@ -30,7 +30,7 @@ fn main() -> std::process::ExitCode {
             Run::Draw { vertex, fragment, .. } => vertex.iter().chain([fragment]).map(String::as_str).collect(),
         };
         let side = if pass.anchor.side == Side::Before { "before" } else { "after" };
-        let (nth, programs) = (pass.anchor.nth, pass.anchor.programs.len());
+        let (nth, programs) = (if pass.anchor.nth == 0 { "each".into() } else { pass.anchor.nth.to_string() }, pass.anchor.programs.len());
         println!("pass {}: {} {side} command {nth} of {programs} program(s), {} bytes of constants", pass.name, names.join(" + "), pass.words.len() * 4);
         for name in names {
             let there = plan.text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == name);
@@ -48,8 +48,8 @@ fn main() -> std::process::ExitCode {
             }
         };
         for t in &pass.textures {
-            let maybe = if t.maybe { ", if it is there" } else { "" };
-            println!("  texture {} {}: {}{maybe}", t.index, if t.write { "write" } else { "read" }, from(t.from));
+            let when = t.when.map(|w| format!(", while word {} is {}", w.word, if w.set { "not 0" } else { "0" }));
+            println!("  texture {} {}: {}{}", t.index, if t.write { "write" } else { "read" }, from(t.from), when.unwrap_or_default());
         }
         for t in &pass.targets {
             println!("  target {}: {}", t.index, from(t.from));

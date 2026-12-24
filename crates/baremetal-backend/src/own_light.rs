@@ -93,9 +93,24 @@ pub struct Image {
 pub struct TextureArg {
     pub index: usize,
     pub write: bool,
-    /// The title binds it only at times: where it is not there, nothing is bound and the pass runs.
-    pub maybe: bool,
+    /// The title binds it only at times.
+    pub when: Option<When>,
     pub from: Origin,
+}
+
+/// `if <word>` or `unless <word>`: the function uses a texture only while that word of its constants is not
+/// 0, or is 0. Else it may be missing: nothing is bound then, and the pass runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct When {
+    pub word: usize,
+    pub set: bool,
+}
+
+impl When {
+    /// Whether the function uses the texture with these constants.
+    pub fn uses(&self, words: &[u32]) -> bool {
+        words.get(self.word).is_some_and(|&word| word != 0) == self.set
+    }
 }
 
 /// What a draw does with what a target held.
@@ -155,7 +170,7 @@ pub enum Side {
 }
 
 /// Where in the title's frame a pass runs: at the `nth` command (from 1) of `programs`, counted
-/// together.
+/// together, or at each of them (0).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
     pub programs: Vec<u64>,
@@ -196,6 +211,13 @@ pub struct Program {
     /// The passes that run at its commands.
     pub before: Vec<usize>,
     pub after: Vec<usize>,
+}
+
+impl Anchor {
+    /// Whether the pass runs at the `count`th of these commands in a frame.
+    pub fn at(&self, count: u32) -> bool {
+        self.nth == 0 || self.nth == count
+    }
 }
 
 impl Program {
@@ -437,6 +459,7 @@ impl Draft {
                 }
                 let programs = hashes(words.next())?;
                 let nth = match words.next() {
+                    Some("each") => 0,
                     Some(n) => n.parse().ok().filter(|&n| n > 0).ok_or("which of its commands is counted from 1")?,
                     None => 1,
                 };
@@ -454,12 +477,15 @@ impl Draft {
                     _ => return Err("read or write".into()),
                 };
                 let from = self.from(images, words, if write { InputKind::Write } else { InputKind::Read })?;
-                let maybe = match (words.next(), from) {
-                    (None, _) => false,
-                    (Some("maybe"), Origin::Title(_)) => true,
-                    _ => return Err("only maybe, for a texture of the title's".into()),
+                let when = match (words.next(), from) {
+                    (None, _) => None,
+                    (Some(key @ ("if" | "unless")), Origin::Title(_)) => {
+                        let word = words.next().and_then(whole).filter(|&word| word < MAX_WORDS);
+                        Some(When { word: word.ok_or("which word of the constants?")?, set: key == "if" })
+                    }
+                    _ => return Err("if <word> or unless <word>, for a texture of the title's".into()),
                 };
-                self.textures.push(TextureArg { index, write, maybe, from });
+                self.textures.push(TextureArg { index, write, when, from });
             }
             "target" => {
                 let index = index(words.next())?;
@@ -539,6 +565,9 @@ impl Draft {
         let wrong = |what: &str| format!("pass {name}: {what}");
         let anchor = self.anchor.ok_or_else(|| wrong("no place in the frame (before or after)"))?;
         let mut run = self.run.ok_or_else(|| wrong("no function (kernel or draw)"))?;
+        if self.textures.iter().any(|t| t.when.is_some_and(|w| w.word >= self.words.len())) {
+            return Err(wrong("if and unless ask a word the constants do not have"));
+        }
         match &mut run {
             Run::Kernel { group, grid, .. } => {
                 if self.blend.is_some() || !self.targets.is_empty() {

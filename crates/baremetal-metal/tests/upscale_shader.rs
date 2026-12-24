@@ -68,6 +68,9 @@ struct Frame {
     before: Texels,
     four: [f32; 4],
     two: [f32; 4],
+    /// How much of the frame before may count: by texel, and everywhere.
+    sure: Texels,
+    trust: f32,
 }
 
 impl Frame {
@@ -91,6 +94,8 @@ impl Frame {
             before,
             four: [0.0; 4],
             two: [0.0; 4],
+            sure: vec![[1.0; 4]; all],
+            trust: 1.0,
         }
     }
 }
@@ -122,6 +127,7 @@ fn run(program: &Path, name: &str, f: &Frame) -> Made {
         put(at, &[w, h, 1.0 / w, 1.0 / h]);
     }
     put(0x40, &f.shake);
+    put(0x9c, &[f.trust]);
     put(0xb4, &[0.25, 0.1]);
     put(0xc0, &numbers());
     words[0x48 / 4] = f.masks.into();
@@ -132,7 +138,7 @@ fn run(program: &Path, name: &str, f: &Frame) -> Made {
     let light = |e: f32| [e, 1.0 / e, 0.0, 0.0];
     let small = [light(f.exposure[0]), light(f.exposure[1]), [2.0, 0.0, 0.0, 0.0]];
     let masks = [f.four, f.two];
-    for texels in [&small[..], &f.colour, &f.motion, &f.depth, &f.before, &masks] {
+    for texels in [&small[..], &f.colour, &f.motion, &f.depth, &f.before, &masks, &f.sure] {
         bytes.extend(texels.as_flattened().iter().flat_map(|v| v.to_le_bytes()));
     }
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -228,6 +234,43 @@ fn nothing_of_the_frame_before_stays_where_it_does_not_belong() {
     let dark = run(program, "outside", &f).picture;
     f.before.fill([9.0; 4]);
     assert!(run(program, "outside", &f).picture == dark);
+}
+
+/// After a cut the title lets nothing of the kept picture count, and nothing where a thing has just come into
+/// view: then ours shows this frame alone, whatever was kept.
+#[test]
+fn nothing_kept_counts_where_the_title_lets_none_of_it() {
+    let Some(program) = program() else { return };
+    let mut f = Frame::of(bars, [0.3, 0.4], vec![[0.0; 4]; OUTPUT[0] * OUTPUT[1]]);
+    let mut shown = |sure: fn(usize) -> f32, trust: f32, kept: f32| {
+        f.sure = (0..TEXTURE[0] * TEXTURE[1]).map(|i| [sure(i % TEXTURE[0]), 0.0, 0.0, 0.0]).collect();
+        f.trust = trust;
+        f.before.fill([kept; 4]);
+        run(program, "cut", &f).picture
+    };
+    let differ = |a: &Texels, b: &Texels, columns: std::ops::Range<usize>| {
+        places(OUTPUT).filter(|p| columns.contains(&p.0)).filter(|&(x, y)| (0..3).any(|i| (a[y * OUTPUT[0] + x][i] - b[y * OUTPUT[0] + x][i]).abs() > 1e-4)).count()
+    };
+    let all = 0..OUTPUT[0];
+    assert!(differ(&shown(|_| 1.0, 1.0, 0.0), &shown(|_| 1.0, 1.0, 9.0), all.clone()) > 1000, "it counts else");
+    assert_eq!(differ(&shown(|_| 1.0, 0.0, 0.0), &shown(|_| 1.0, 0.0, 9.0), all), 0, "a cut");
+    let half = |x: usize| if x < TEXTURE[0] / 2 { 0.0 } else { 1.0 };
+    let (dark, bright) = (shown(half, 1.0, 0.0), shown(half, 1.0, 9.0));
+    assert_eq!(differ(&dark, &bright, 0..OUTPUT[0] / 2 - 8), 0, "come into view");
+    assert!(differ(&dark, &bright, OUTPUT[0] / 2 + 8..OUTPUT[0]) > 300, "seen before");
+}
+
+/// What is no number, in the kept picture (a texture nobody has written yet) or in this frame, is gone from what
+/// is kept one frame later.
+#[test]
+fn what_is_no_number_does_not_stay() {
+    let Some(program) = program() else { return };
+    let mut f = Frame::of(bars, [0.3, 0.4], vec![[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]; OUTPUT[0] * OUTPUT[1]]);
+    let whole = |t: &Texels| t.iter().flatten().all(|v| v.is_finite());
+    assert!(whole(&run(program, "nan", &f).kept));
+    f.colour[10 * TEXTURE[0] + 10] = [f32::INFINITY, f32::NAN, 1.0, 1.0];
+    let made = run(program, "nan", &f);
+    assert!(whole(&made.kept), "a texel of this frame");
 }
 
 /// The frame before is looked up where the motion of the nearest thing says: a picture that went 3 pixels of

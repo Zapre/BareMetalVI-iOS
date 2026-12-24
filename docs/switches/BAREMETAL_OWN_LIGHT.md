@@ -67,8 +67,8 @@ In a pass:
 | `grid <x> <y> <z>`, `grid written`, `grid written/2` | its threads: a number, or as many as the first texture it writes has texels (without the line), or half of that each way |
 | `draw <fragment>` or `draw <vertex> <fragment>` | one triangle over the whole target. Without a vertex function ours is used, which gives `float4 [[position]]` and `float2 [[user(uv)]]` |
 | `blend none`, `add`, `over`, `multiply` | how a draw goes onto its targets |
-| `before <hash> [<n>]`, `after <hash> [<n>]` | where it runs: at the n-th command of that program in the frame (the first without a number), in the order the queue runs them. The program may be one that is left out. `<hash>\|<hash>`: several, counted together |
-| `texture <index> read\|write <what> [maybe]` | a texture of the function; `maybe`: where the title has none bound there, nothing is bound and the pass runs all the same, so the function must know by itself when to leave it alone |
+| `before <hash> [<n>]`, `after <hash> [<n>]` | where it runs: at the n-th command of that program in the frame (the first without a number; `each`: at every one, for a pass that stands in for a program left out), in the order the queue runs them. The program may be one that is left out. `<hash>\|<hash>`: several, counted together |
+| `texture <index> read\|write <what> [if\|unless <word>]` | a texture of the function; `if 18`: it uses it only while word 18 of the constants is not 0, `unless 18`: only while that is 0. Else the title may have none bound there, and the pass runs without it |
 | `target <index> <what> [load\|any\|clear]` | a colour target of a draw; `any`: every pixel is drawn, so nothing is read |
 | `buffer <index> <hash> <place> [<bytes>]` | a title buffer to read, index 1 or more |
 | `number <at> <n>...`, `integer <at> <n>...` | constants from word `at` on |
@@ -108,8 +108,10 @@ output's size, so a smaller render size does not make it cheaper. Copy the folde
 the switch, and compare with `on 0` and `on 1` while the title runs.
 
 - For each pixel it reads this frame once between texels and five texels around, five depths, one motion and the
-  picture kept of the frame before once: 13 reads for the title's 45. The kept picture is held in the range of the five
+  picture kept of the frame before once: 14 reads for the title's 45. The kept picture is held in the range of the five
   texels, and this frame counts for more where one of its texels lies on the pixel.
+- How much of the kept picture may count at most is the title's to say, as in its own program: a texture made before it
+  (r1.13, 0 where something has just come into view) times a constant (word 39, 0 after a cut).
 - It writes what the title's program writes: the picture, the kept picture in the form the title's flag says (its glow
   and its own next upscale read that), and the two masks. It does not write the title's lock mask, which only the title's
   own upscale reads. The masks are those of this frame, not smoothed over time.

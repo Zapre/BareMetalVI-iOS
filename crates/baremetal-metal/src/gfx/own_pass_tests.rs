@@ -119,7 +119,10 @@ fn the_upscale_takes_what_the_title_binds_in_either_form() {
         });
         let (textures, buffer) = (given.collect(), Rc::new(metal.host_buffer(256).unwrap().0));
         let buffers = vec![(buffer.clone(), buffer.base), (buffer.clone(), buffer.base)];
-        OwnPass { plan, pass: 0, textures, targets: vec![], buffers, words: plan.passes[0].words.clone() }
+        // The title's flag at 0x68: which of the two forms it keeps.
+        let mut words = plan.passes[0].words.clone();
+        words[26] = packed.is_some().into();
+        OwnPass { plan, pass: 0, textures, targets: vec![], buffers, words }
     };
     checked(&metal, &pass(Some(Format::Rgba16Float), None)).unwrap();
     checked(&metal, &pass(None, Some(Format::R32Uint))).unwrap();

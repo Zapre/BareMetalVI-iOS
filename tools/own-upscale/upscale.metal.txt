@@ -19,7 +19,10 @@ struct Up {
     uint2 unused_60;
     uint packed;        // 0x68: the kept picture is packed 9-9-9-5; 0: four 16-bit floats
     uint unused_6c;
-    float4 unused_70[4];
+    float4 unused_70[2];
+    float unused_90[3];
+    float trust;        // 0x9c: how much of the kept picture may count anywhere; 0: nothing of it
+    float4 unused_a0;
     float unused_b0;
     float2 level;       // 0xb4: from the scene's brightness to what bright colours are pressed together by
     float unused_bc;
@@ -61,6 +64,7 @@ kernel void own_upscale(texture2d<float, access::write> picture [[texture(0)]],
                         texture2d<float> scene [[texture(9)]],
                         texture2d<float> now_four [[texture(10)]],
                         texture2d<float> now_two [[texture(11)]],
+                        texture2d<float> sure [[texture(12)]],
                         constant Up &c [[buffer(0)]],
                         device const float *exposure [[buffer(1)]],
                         device const float *exposure_before [[buffer(2)]],
@@ -109,7 +113,9 @@ kernel void own_upscale(texture2d<float, access::write> picture [[texture(0)]],
         float3 old = squeeze(max(before.sample(between, was).xyz, float3(0.0f)) * exposure_before[0], e);
         float2 off = place - (float2(middle) + 0.5f);
         float share = mix(c.share_far, c.share_near, exp2(-c.fall * dot(off, off)));
-        result = mix(clamp(old, low, high), now, share);
+        // The title's own limit: nothing after a cut, little where something has just come into view.
+        float most = clamp(sure.sample(between, float2(from) * c.render_part).x * c.trust, 0.0f, 1.0f);
+        result = mix(clamp(old, low, high), now, max(share, 1.0f - most));
     }
     float3 shown = widen(result, e) * exposure[1];
     picture.write(float4(shown, max(here.w, 0.0f) * exposure[0]), at);

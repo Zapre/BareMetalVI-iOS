@@ -10,10 +10,10 @@ pass upscale
   kernel own_upscale
   group 8 8 1
   grid written
-  before 22f4971293b8fdcc|df11dcd012cd7382
+  before 22f4971293b8fdcc|df11dcd012cd7382 each
   texture 0 write 22f4971293b8fdcc|df11dcd012cd7382 r1.20         # the picture
-  texture 1 write 22f4971293b8fdcc|df11dcd012cd7382 r1.17 maybe   # the picture as it is kept, as floats
-  texture 2 write 22f4971293b8fdcc|df11dcd012cd7382 r1.19 maybe   # or packed; the title uses one of the two
+  texture 1 write 22f4971293b8fdcc|df11dcd012cd7382 r1.17 unless 26   # the picture as it is kept, as floats
+  texture 2 write 22f4971293b8fdcc|df11dcd012cd7382 r1.19 if 26       # or packed; the title uses one of the two
   texture 3 write 22f4971293b8fdcc|df11dcd012cd7382 r1.15         # its masks, four values
   texture 4 write 22f4971293b8fdcc|df11dcd012cd7382 r1.16         # and two
   texture 5 read 22f4971293b8fdcc|df11dcd012cd7382 r1.7           # this frame
@@ -21,8 +21,9 @@ pass upscale
   texture 7 read 22f4971293b8fdcc|df11dcd012cd7382 r1.4           # its depth
   texture 8 read 22f4971293b8fdcc|df11dcd012cd7382 r1.14          # what was kept of the frame before
   texture 9 read 22f4971293b8fdcc|df11dcd012cd7382 r1.9           # the scene's brightness, one texel
-  texture 10 read 22f4971293b8fdcc|df11dcd012cd7382 r1.12 maybe   # this frame's masks, where they are in use
-  texture 11 read 22f4971293b8fdcc|df11dcd012cd7382 r1.6 maybe
+  texture 10 read 22f4971293b8fdcc|df11dcd012cd7382 r1.12 if 18   # this frame's masks, where they are in use
+  texture 11 read 22f4971293b8fdcc|df11dcd012cd7382 r1.6 if 18
+  texture 12 read 22f4971293b8fdcc|df11dcd012cd7382 r1.13         # how much of the kept picture may count; 0 where something came into view
   buffer 1 22f4971293b8fdcc|df11dcd012cd7382 r0.4 16              # exposure and 1 / it
   buffer 2 22f4971293b8fdcc|df11dcd012cd7382 r0.7 16              # exposure of the frame before
   words 0 48 22f4971293b8fdcc|df11dcd012cd7382 r1.22              # the title's constants

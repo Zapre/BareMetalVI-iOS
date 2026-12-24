@@ -259,14 +259,14 @@ number 0 0.5\nwords 1 2 0011223344556677 r2+4\nwords 3 1 8899aabbccddeeff r4+8\n
     crate::descriptor::forget(written.0);
 }
 
-/// A texture the title binds only at times does not hold the pass up while it is not there; without the
-/// word for it, it does.
+/// A texture the title binds only at times does not hold the pass up while its constants say that it is not
+/// used. Where they say that it is, a pass without it would write nothing there and nobody would hear of it.
 #[test]
-fn a_texture_that_may_be_missing_is_left_unbound() {
-    let runs = |word: &str| {
+fn a_texture_may_be_missing_only_while_the_constants_say_so() {
+    let runs = |used: u32, word: &str| {
         let mut f = Frame::new(&format!(
             "source s\nleave 0011223344556677\npass p\nkernel k\nbefore 0011223344556677
-texture 0 write 0011223344556677 o0\ntexture 1 write 0011223344556677 o1 {word}"
+texture 0 write 0011223344556677 o0\ntexture 1 write 0011223344556677 o1 {word}\ninteger 4 {used}"
         ));
         let [lit, more] = [Format::Rg11b10Float, Format::R8Unorm].map(target);
         let mut frame = |targets: &[Rc<TextureDesc>]| {
@@ -282,8 +282,43 @@ texture 0 write 0011223344556677 o0\ntexture 1 write 0011223344556677 o1 {word}"
         (ran, seen)
     };
     let (lit, more) = (Some(Format::Rg11b10Float), Some(Format::R8Unorm));
-    assert_eq!(runs("maybe"), ([false, true, true], vec![vec![lit, None], vec![lit, more]]));
-    assert_eq!(runs(""), ([false; 3], vec![]));
+    let without = || ([false, true, true], vec![vec![lit, None], vec![lit, more]]);
+    assert_eq!(runs(0, "if 4"), without());
+    assert_eq!(runs(7, "unless 4"), without());
+    for (used, word) in [(7, "if 4"), (0, "unless 4"), (0, "")] {
+        assert_eq!(runs(used, word), ([false; 3], vec![]), "{used} {word}");
+    }
+}
+
+/// Every command of a program that is left out needs ours in its place: a frame that has two of them, or two
+/// frames with one present between them, would else show what the picture held before.
+#[test]
+fn a_pass_for_each_command_stands_in_for_every_one_left_out() {
+    for (word, ours) in [("", 1), (" each", 2)] {
+        let mut f = Frame::new(&INSTEAD.replace("before 0011223344556677", &format!("before 0011223344556677{word}")));
+        let lit = target(Format::Rg11b10Float);
+        let mut frame = || {
+            f.list.set_render_targets(std::slice::from_ref(&lit), None);
+            f.draw(LIGHT);
+            f.draw(LIGHT);
+            let passes = f.submit();
+            f.present();
+            passes
+        };
+        assert_eq!(frame(), [("render", 2)], "watching");
+        assert_eq!(frame(), vec![("own", 0); ours]);
+        assert_eq!(f.left, 2);
+    }
+}
+
+/// The smoothing's planes are kept behind a dispatch that is left out, on the path that was asked.
+#[test]
+fn the_planes_follow_a_dispatch_that_is_left_out() {
+    use crate::native::skips::Kind;
+    for kind in [Kind::Dispatch, Kind::IndirectDispatch] {
+        assert_eq!([true, false].map(|fast| behind(kind, fast)), [Behind::ListLocal, Behind::Locked]);
+    }
+    assert_eq!([true, false].map(|fast| behind(Kind::Draw, fast)), [Behind::Nothing; 2]);
 }
 
 /// The sun maps are gone while frames without the title's light are recorded already: ours goes on with
