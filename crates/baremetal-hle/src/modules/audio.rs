@@ -864,6 +864,13 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("baremetal XMA decoder".into())
                 .spawn(|| {
+                    // With the word `sound` this thread stands right under the title's mixer, like the one that
+                    // decodes its Opus packets: a voice whose ring it fills late is silent for that long.
+                    if let Some(class) = crate::thread_class::sound_decoder() {
+                        tracing::info!(class, "XMA decoder: its thread stands right under the title's mixer (BAREMETAL_THREAD_CLASSES=sound)");
+                    }
+                    #[cfg(test)]
+                    CLASS_ASKED.store(true, Ordering::Release);
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz
@@ -879,6 +886,10 @@ fn wake_decoder() {
         })
         .unpark();
 }
+
+/// Whether the decoding thread has asked for its class.
+#[cfg(test)]
+static CLASS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Runs an XMA command; false for one this does not know.
 fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
@@ -1976,6 +1987,22 @@ mod tests {
         release(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
         assert_eq!(answer, Ok(S_OK), "the XMA command waited for the state lock");
+    }
+
+    /// The thread that fills the XMA voices' rings asks for the class of a sound decoder as it starts, so that the
+    /// word `sound` of BAREMETAL_THREAD_CLASSES puts it over the job workers like the Opus one.
+    #[test]
+    fn the_xma_decoding_thread_asks_for_the_class_of_a_sound_decoder() {
+        let before = crate::thread_class::SOUND_DECODERS.load(Ordering::Relaxed);
+        let started = CLASS_ASKED.load(Ordering::Acquire);
+        wake_decoder();
+        let begun = Instant::now();
+        while !CLASS_ASKED.load(Ordering::Acquire) {
+            assert!(begun.elapsed() < Duration::from_secs(5), "the thread never asked");
+            std::thread::yield_now();
+        }
+        // It asks once, when it starts: here, or in a test that ran before in this process.
+        assert!(started || crate::thread_class::SOUND_DECODERS.load(Ordering::Relaxed) > before);
     }
 
     /// A voice whose input ran out goes on when the title refills it within
