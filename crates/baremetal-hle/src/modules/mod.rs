@@ -36,6 +36,10 @@ pub(crate) mod load_waits;
 #[cfg(any(test, target_vendor = "apple"))]
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod sound_watch;
+/// Decoded sound packets kept for the next time (`BAREMETAL_SOUND_STORE_MB`).
+#[cfg(any(test, target_vendor = "apple"))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) mod sound_store;
 /// The device's queue of sound after the app was held up (`BAREMETAL_SOUND_HALTS`).
 #[cfg(any(test, target_vendor = "apple"))]
 pub(crate) mod sound_halts;
