@@ -383,9 +383,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         let limit = self.budget_limit();
         // A texture waiting for CPU ownership, or for its pages, must not monopolize a slot on
-        // every check.
+        // every check, nor one covered that is not held yet: its memory is another's (`kept.rs`).
         let keys: Vec<usize> = self.shrunk.iter().copied()
-            .filter(|&k| self.textures.get(&k).is_none_or(|t| !t.kept_from_memory()) && !self.kept.contains(k))
+            .filter(|&k| self.textures.get(&k).is_none_or(|t| !t.kept_from_memory()) && !self.kept.contains(k) && !self.is_anothers(k))
             .filter(|&k| !self.fills_first(k) || self.may_wish(k))
             .take(RESTORE_PER_CHECK).collect();
         // Restores that count once they are filled (`incoming.rs`).

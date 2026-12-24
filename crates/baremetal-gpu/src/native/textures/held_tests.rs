@@ -11,6 +11,9 @@ use crate::native::memory::{PoolInfo, PoolObserver};
 use baremetal_backend::resources::HeapKind;
 use baremetal_formats::texture::{Desc, Swizzle};
 
+#[path = "held_meet_tests.rs"]
+mod meet;
+
 /// Bytes of a block of the title's memory: a large texture, or a small one in the middle of it.
 const BLOCK: usize = 1 << 19;
 /// A placement over a large texture begins here.

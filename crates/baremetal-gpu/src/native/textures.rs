@@ -2436,14 +2436,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// With `BAREMETAL_PLACED_SHARE` a GPU-written copy is shared too: it is that memory's
     /// texture on the console, and a view of it made after a GPU copy went into it (a
     /// compressor's result) must show the result, which title memory never gets here.
-    /// Never a kept covered copy: it shows what its memory held before (`kept.rs`).
+    /// Never a covered copy, kept or to be: it shows what its memory held before (`kept.rs`).
     fn identical_copy(&self, info: &TextureInfo, pool_origin: Option<(usize, u64)>) -> Option<usize> {
         let desc = info.desc()?;
         if info.render_target() || desc.format.is_depth() {
             return None;
         }
         let matches = |k: &usize| -> bool {
-            let Some(texture) = self.textures.get(k).filter(|_| !self.kept.contains(*k)) else {
+            let Some(texture) = self.textures.get(k).filter(|_| !self.is_covered(*k)) else {
                 return false;
             };
             let o = &texture.info;
@@ -3098,6 +3098,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.give_up_overlapped(address, key, size as u64);
         }
         self.placed_reach = self.placed_reach.max(size as u64);
+        // The copy it shares may be one covered at another address of this memory, which is its own again.
+        let owner = self.owner_of(key);
+        if owner != key {
+            self.uncover_used(owner);
+        }
         self.placed_again(key);
         if let Some((old, _)) = self.placed.insert(address, (key, pool))
             && old != key
