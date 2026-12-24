@@ -51,6 +51,8 @@ mod emptied;
 mod ground;
 mod words;
 #[cfg(test)]
+mod ahead_tests;
+#[cfg(test)]
 mod scan_tests;
 #[cfg(test)]
 mod kept_tests;
@@ -234,6 +236,13 @@ pub(crate) fn is_heap_draw(b: &Binding) -> bool {
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn is_scanned(b: &Binding) -> bool {
     is_heap_draw(b) || emptied::reads(b)
+}
+
+/// Whether a draw or dispatch with `b` reads something only the submit thread can name, so that it looks at it also
+/// when the rest was found ahead of it ([`HeapDrawScan::visit_covered`]).
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn needs_title(b: &Binding) -> bool {
+    emptied::reads(b) || (is_heap_draw(b) && words::on() && words::of(b).next().is_some())
 }
 
 fn is_root_cbv(b: &Binding, slot: usize) -> bool {
@@ -1671,6 +1680,41 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     ) where
         B: 'a,
     {
+        self.visit_in(title, b, heap, roots, draw_record, (work, false));
+    }
+
+    /// A draw or dispatch of a list whose indices `native::submit_ahead` found: only what its scan does not know, for
+    /// that needs the title's state. These are the entries of its tables that were emptied (`emptied.rs`), and the
+    /// textures it reaches through words further away and through the records of a table (`words.rs`). The rest,
+    /// and the count of the commands, come with [`Self::absorb`].
+    #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+    pub(crate) fn visit_covered<'a>(
+        &mut self,
+        title: &Title<B>,
+        b: &Binding,
+        heap: &Rc<NativeHeap<B>>,
+        roots: impl Iterator<Item = (usize, RootRef<'a, B>)> + Clone,
+        work: Work,
+    ) where
+        B: 'a,
+    {
+        if needs_title(b) {
+            self.visit_in(title, b, heap, roots, None, (work, true));
+        }
+    }
+
+    /// [`Self::visit`], or with `covered` [`Self::visit_covered`].
+    fn visit_in<'a>(
+        &mut self,
+        title: &Title<B>,
+        b: &Binding,
+        heap: &Rc<NativeHeap<B>>,
+        roots: impl Iterator<Item = (usize, RootRef<'a, B>)> + Clone,
+        draw_record: Option<u64>,
+        (work, covered): (Work, bool),
+    ) where
+        B: 'a,
+    {
         // Entries of its tables whose texture was emptied as covered, and which it reads.
         let mut emptied = emptied::Found::default();
         if !self.probe_only {
@@ -1723,7 +1767,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let entry = by_heap
             .entry(heap.start)
             .or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0));
-        entry.3 += 1;
+        // The helper counts the commands that index the heap, and does not look at others.
+        entry.3 += u64::from(!covered || !is_heap_draw(b));
         let count = heap.count;
         let heap_start = heap.start;
         let seen_bits = if fast {
@@ -1750,7 +1795,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             hashes.iter().any(|h| b.name.contains(h)) && crate::frame::current().is_multiple_of(17)
         });
         let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
-        if prepare || trace {
+        if (prepare || trace) && !covered {
             let has_tex_idx = b.bake_meta().has_tex_idx;
             let _tex_idx_timer = (deps.is_none() && has_tex_idx)
                 .then(|| ft::Timer::new(Metric::SyncNamedScanTexIdx));
@@ -1911,6 +1956,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             if ground::on() && !far_words.again {
                 title.ground_before(memory, heap, far_words.layers());
             }
+        }
+        if covered {
+            return;
         }
         let hash_mode = deps.as_ref().map_or(HeldHashMode::Legacy, |d| d.hash_mode);
         let has_bufs = bufs.is_some();

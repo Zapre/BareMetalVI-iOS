@@ -1391,17 +1391,25 @@ fn fast_roots<'a>(t: &'a MetalTitle, fast: &'a FastState<Metal>, roots: Span) ->
     })
 }
 
-/// The heap-reading draws and dispatches among `l`'s fast commands.
-fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::bake::HeapDrawScan<Metal>) {
-    use super::textures::bake::{RootRef, is_scanned};
+/// The heap-reading draws and dispatches among `l`'s fast commands; if the list is `covered`, only what the scan
+/// ahead of the submit thread does not know of them.
+fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::bake::HeapDrawScan<Metal>, covered: bool) {
+    use super::textures::bake::{RootRef, Work, is_scanned, needs_title};
     let fast = &l.fast;
+    // Asked once for each pipeline of the list, not for each command. Most have nothing of the kind.
+    let asked = |b: &Binding| !covered || needs_title(b);
+    let compute: Vec<bool> = fast.compute_pipes.iter().map(|p| p.get(t).binding.as_ref().is_some_and(asked)).collect();
+    let render: Vec<bool> = fast.render_pipes.iter().map(|(_, b)| b.as_ref().is_some_and(|b| asked(b.get(t)))).collect();
+    if !compute.contains(&true) && !render.contains(&true) {
+        return;
+    }
     for (_, _, cmd) in &fast.cmds {
         let (b, roots, heap, indirect, dispatch) = match cmd {
-            FastCmd::Draw { pipe, roots, heaps: (Some(heap), _), indirect, .. } => {
+            FastCmd::Draw { pipe, roots, heaps: (Some(heap), _), indirect, .. } if render[*pipe as usize] => {
                 let Some(b) = &fast.render_pipes[*pipe as usize].1 else { continue };
                 (&**b.get(t), *roots, heap, indirect, false)
             }
-            FastCmd::Dispatch { pso, roots, heaps: (Some(heap), _), indirect, .. } => {
+            FastCmd::Dispatch { pso, roots, heaps: (Some(heap), _), indirect, .. } if compute[*pso as usize] => {
                 let Some(b) = &fast.compute_pipes[*pso as usize].get(t).binding else { continue };
                 (b, *roots, heap, indirect, true)
             }
@@ -1412,7 +1420,9 @@ fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::ba
         }
         let heap = fast.heaps[*heap as usize].get(t);
         let roots = fast_roots(t, fast, roots);
-        if dispatch {
+        if covered {
+            scan.visit_covered(t, b, heap, roots, if dispatch { Work::Dispatches } else { Work::Draws });
+        } else if dispatch {
             scan.visit_dispatch(t, b, heap, roots, *indirect);
         } else {
             scan.visit_draw(t, b, heap, roots, *indirect);
@@ -1439,9 +1449,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             for (i, l) in recordings.iter().enumerate() {
                 l.done.iter().for_each(|(seg_list, _)| scan.visit_native_list(t, seg_list));
                 scan.visit_native_list(t, &l.list);
-                if !covered.get(i).is_some_and(|&c| c) {
-                    visit_fast_cmds(t, l, scan);
-                }
+                visit_fast_cmds(t, l, scan, covered.get(i).is_some_and(|&c| c));
             }
         };
         let with = |scan: &mut HeapDrawScan<Metal>, ahead: &submit_ahead::Draws| {
@@ -1455,8 +1463,10 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                 scan.found_sorted_by_work()
             };
             let made = found(&|scan| with(scan, &ahead));
+            // Both by a scan of their own: the one that is kept leaves out for some submissions what it has named
+            // (`words::name`).
+            let own = found(&|scan| visit(scan, &[]));
             visit(&mut scan, &[]);
-            let own = scan.found_sorted_by_work();
             let sum = |f: &[Vec<(u64, Vec<usize>)>; 2]| f.iter().flatten().map(|(_, v)| v.len()).sum();
             let (n, n_made) = (sum(&own), sum(&made));
             let again = || submit_ahead::draws_again().map(|ahead| found(&|scan| with(scan, &ahead)));
