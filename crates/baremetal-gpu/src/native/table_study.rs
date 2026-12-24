@@ -28,9 +28,9 @@ const FAR: usize = 0x8000_0000;
 const BUFFERS: usize = 600;
 const TEXTURES: usize = 1_500;
 
-struct Random(u64);
+pub(super) struct Random(pub u64);
 impl Random {
-    fn next(&mut self) -> usize {
+    pub fn next(&mut self) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -39,7 +39,7 @@ impl Random {
 }
 
 #[cfg(windows)]
-mod sampler {
+pub(super) mod sampler {
     use std::ffi::c_void;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
     #[link(name = "kernel32")]

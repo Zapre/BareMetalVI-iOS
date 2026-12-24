@@ -2841,6 +2841,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror_bound_index(heap, index).is_ok_and(|done| done)
     }
 
+    /// Whether entry `index` of `heap` was last mirrored from `record`.
+    pub(super) fn shows_record(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12]) -> bool {
+        heap.mirrored.borrow().get(&index).is_some_and(|s| s.record == *record)
+    }
+
     /// Keep a known binding through refresh, even if another heap covers
     /// the same address. Preserve the caller's stamp and retry policy.
     fn mirror_bound_index(&self, heap: &NativeHeap<B>, index: usize) -> Result<bool, String> {
@@ -4074,7 +4079,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && self.slot_current(heap, index, stamp, dependencies.memory, dependencies.resources,
                             || views.get_or_insert_with(crate::descriptor::view_records).get(record).is_ok())
                 }
-                None => same_record(&record, &[0; 12]),
+                None => same_record(&record, &[0; 12]) && !super::table_reach::emptied(pending.get(&index)),
             };
             if !current
                 && pending.get(&index)
@@ -4902,6 +4907,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut causes = super::descriptor_trace::Causes::default();
             let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
+            if end == *at && super::table_reach::mode() == super::table_reach::Mode::Declared { continue; }
             // The trace (#15): how far the shaders can read this table when they are all known,
             // what the draw needs of it (as far as they read, even past what is checked), and the
             // attempts past that bound.
@@ -4929,6 +4935,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
+            if super::table_reach::mode() == super::table_reach::Mode::Check { self.left_out(h, slot, *at, end, binding); }
             let mut gaps = self.clean_tables.gaps(table, dependencies);
             if !live {
                 gaps.clear();
@@ -5085,7 +5092,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.
                 let res_gen = self.resources_epoch.get();
-                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index)
+                    && !super::table_reach::emptied(h.pending_mirror.borrow().get(&index)))
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
                 {
@@ -8793,6 +8801,12 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
         return count;
     };
     // The binding keeps the longest range of its first slots, at least 16.
+    if floor >= 16
+        && super::table_reach::mode() == super::table_reach::Mode::Declared
+        && let Some(n) = super::table_reach::declared(binding, slot)
+    {
+        return n;
+    }
     if let Some(&n) = binding.and_then(|b| b.bake_meta().table_max_entries.get(usize::from(slot)))
         && floor >= 16
         && n < u16::MAX
@@ -9221,6 +9235,10 @@ mod table_life_tests;
 #[cfg(test)]
 #[path = "table_study.rs"]
 mod table_study;
+
+#[cfg(test)]
+#[path = "table_town_study.rs"]
+mod table_town_study;
 
 /// With windows, the length of the chunks of a pool that shaders computing addresses are given
 /// views of ([`addr::Pairs::chunked`]) and that are live or not ([`super::live`]):

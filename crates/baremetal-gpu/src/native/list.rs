@@ -940,6 +940,9 @@ pub struct Binding {
     /// The table entries the shader (of a draw: both stages) opens as typed buffers; `None`: not
     /// known, so any its tables reach may be one (`BAREMETAL_TYPED_VIEWS`).
     pub typed_entries: Option<super::typed_entries::TypedEntries>,
+    /// The table entries the shader (of a draw: both stages) takes any view from or reads the words
+    /// of; `None`: not known, so it may be any its tables reach (`BAREMETAL_TABLE_READS`).
+    pub table_reads: Option<super::typed_entries::TypedEntries>,
     /// Whether the shader takes views from the resource heap at indices it computes
     /// (`HostShader::heap`): which ones, no table says (`bake.rs`).
     pub heap: bool,
@@ -979,6 +982,11 @@ pub(crate) struct BakeMeta {
     pub root_cbv_mask: u64,
     pub table_max_entries: [u16; 16],
     pub ps_sbuf_masks: [u64; 16],
+    /// The entries the stages declare of each root slot's table, if all that their code reads of
+    /// tables is known and lies in them (`table_reach`).
+    pub table_declared: Option<[u16; 16]>,
+    /// The entries opened as typed buffers and the declared ones no code names, if both are known.
+    pub typed_or_unnamed: Option<TypedEntries>,
 }
 
 #[doc(hidden)]
@@ -1025,7 +1033,18 @@ impl Binding {
                     }
                 }
             }
+            let mut declared = [0u16; 16];
+            let mut fits = !self.split_mesh;
+            for &(slot, n) in self.table_entries.iter().chain(self.ps.iter().flat_map(|p| p.table_entries.iter())) {
+                match (declared.get_mut(usize::from(slot)), u16::try_from(n)) {
+                    (Some(cur), Ok(n)) => *cur = n.max(*cur),
+                    _ => fits = false,
+                }
+            }
+            let reads = self.table_reads.filter(|r| fits && r.within(&declared));
             BakeMeta {
+                table_declared: reads.map(|_| declared),
+                typed_or_unnamed: reads.zip(self.typed_entries).and_then(|(reads, typed)| typed.with_unnamed(&reads, &declared)),
                 is_heap_draw,
                 has_tex_idx,
                 root_cbv_mask,
@@ -1163,6 +1182,7 @@ impl Binding {
             typed_buffers,
             heap_typed_buffers: typed_buffers && shader.heap,
             typed_entries: info.typed_entries,
+            table_reads: info.table_reads,
             heap: shader.heap,
             heap_access: info.heap_access,
             buffer_only: info.buffer_only,
@@ -1234,6 +1254,7 @@ impl Binding {
 struct DxilInfo {
     typed_buffers: bool,
     typed_entries: Option<TypedEntries>,
+    table_reads: Option<TypedEntries>,
     buffer_only: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
@@ -1244,7 +1265,9 @@ struct DxilInfo {
 ///    on `ResourceProperties` kind `10`), and
 /// 2. Every resource `dx.op.createHandleFromHeap` / `dx.op.annotateHandle` call, proving which heap
 ///    entries are statically bounded (`Table`, `Pairs`, `Fixed`) vs unbounded (`unbounded`), and
-///    which table entries are opened as typed buffers (`typed_entries`).
+///    which table entries are opened as typed buffers (`typed_entries`), and
+/// 3. Every read of the view addresses, which with 2 gives the table entries the program can
+///    read at all (`table_reads`).
 ///
 /// Defaults conservatively on unrecognized or abbreviated bitcode.
 fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], prove_buffer_only: bool) -> DxilInfo {
@@ -1261,6 +1284,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             typed_entries: None,
+            table_reads: None,
             buffer_only: false,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
@@ -1313,6 +1337,8 @@ fn scan_dxil_info(
         UserCbv,
         Or(u32, u32),
         MemoryTable,
+        /// The view addresses (`t1` of the memory space): the words of the heap's entries.
+        ViewWords,
         UserRow(u32),
         UserDword(u32),
         MemLoadVec,
@@ -1375,6 +1401,7 @@ fn scan_dxil_info(
     let mut has_get_dims = false;
     let mut buffer_only = prove_buffer_only;
     let mut typed_set = Some(TypedEntries::default());
+    let mut read_set = Some(TypedEntries::default());
     let mut seen_symtab = false;
     let mut fn_create_from_binding: Option<u64> = None;
     let mut fn_create_from_heap: Option<u64> = None;
@@ -1558,6 +1585,7 @@ fn scan_dxil_info(
                                         } else if scratch.starts_with(b"dx.op.createHandle") {
                                             buffer_only = false;
                                             typed_set = None;
+                                            read_set = None;
                                         } else if scratch == b"dx.op.annotateHandle" {
                                             fn_annotate = Some(val_id);
                                         } else if scratch == b"dx.op.cbufferLoadLegacy.i32" {
@@ -1590,6 +1618,7 @@ fn scan_dxil_info(
                         func_idx += 1;
                         if fn_create_from_heap.is_none() {
                             typed_set = None;
+                            read_set = None;
                         }
                         if fn_create_from_heap.is_none() && !buffer_only {
                             r.bit = sub_end;
@@ -1605,6 +1634,8 @@ fn scan_dxil_info(
                         let mut heap_handles: Vec<HeapHandle> = Vec::new();
                         let mut unannotated = Vec::new();
                         let mut root_handles = typed_entries::RootHandles::default();
+                        // The byte offsets of the dwords read from the view addresses.
+                        let mut word_reads: Vec<u32> = Vec::new();
                         // The values each cast, extracted value and call is made of (the others
                         // have theirs in their node), one after another, and where each ends.
                         let (mut parts, mut parts_end) = (Vec::new(), Vec::new());
@@ -1731,6 +1762,22 @@ fn scan_dxil_info(
                                             let arg = |k: usize| -> Option<u64> {
                                                 inst_id.checked_sub(*ops.get(4 + k)?)
                                             };
+                                            // The view addresses are only given their kind and read a dword at a
+                                            // time; a heap handle has the form of the one kind of call known.
+                                            if Some(callee) == fn_create_from_heap {
+                                                read_set = read_set.filter(|_| ops.len() == 8);
+                                            } else if Some(callee) == fn_annotate {
+                                                read_set = read_set.filter(|_| ops.len() == 7);
+                                            } else if ops[4..].iter().any(|&o| {
+                                                inst_id.checked_sub(o).and_then(|id| u32::try_from(id).ok())
+                                                    .and_then(|id| node_at(id, &nodes))
+                                                    .is_some_and(|n| matches!(n, Node::ViewWords))
+                                            }) {
+                                                let dword = Some(callee) == fn_raw_buf_load_f32 && ops.len() == 10
+                                                    && const_raw(arg(4)?) == Some(1);
+                                                read_set = read_set.filter(|_| dword);
+                                                word_reads.push(u32::try_from(arg(2).unwrap_or(0)).ok()?);
+                                            }
                                             // A typed buffer that is no heap entry, or a call
                                             // of another form: the entries are not known.
                                             if Some(callee) == fn_create_from_binding {
@@ -1764,6 +1811,7 @@ fn scan_dxil_info(
                                                 match bind_raw(arg(1)?) {
                                                     Some((0, USER_DATA_SPACE, 2)) => Node::UserCbv,
                                                     Some((0, MEMORY_SPACE, 0)) => Node::MemoryTable,
+                                                    Some((1, MEMORY_SPACE, 0)) => Node::ViewWords,
                                                     _ => Node::Other,
                                                 }
                                             } else if Some(callee) == fn_annotate && ops.len() == 7 {
@@ -1786,6 +1834,7 @@ fn scan_dxil_info(
                                                 match node_at(h_val, &nodes) {
                                                     Some(Node::UserCbv) => Node::UserCbv,
                                                     Some(Node::MemoryTable) => Node::MemoryTable,
+                                                    Some(Node::ViewWords) => Node::ViewWords,
                                                     _ if !is_uav && matches!(kind, Some(1..=9)) => {
                                                         Node::TextureHandle(h_val)
                                                     }
@@ -2204,7 +2253,7 @@ fn scan_dxil_info(
                                     out.extend(of);
                                     return !of.is_empty();
                                 }
-                                Node::UserCbv | Node::UserRow(_) | Node::MemoryTable => return false,
+                                Node::UserCbv | Node::UserRow(_) | Node::MemoryTable | Node::ViewWords => return false,
                             }
                             true
                         };
@@ -2250,12 +2299,48 @@ fn scan_dxil_info(
                                 };
                                 typed_set = named.then_some(set);
                             }
+                            if let Some(mut set) = read_set {
+                                let named = if bounded {
+                                    local.iter().all(|e| match *e {
+                                        StageHeapElem::Table { slot, offset, .. } => set.add(slot, offset),
+                                        _ => true,
+                                    })
+                                } else {
+                                    !typed_entries::in_a_table(idx_id, made_of)
+                                };
+                                read_set = named.then_some(set);
+                            }
                             if bounded {
                                 stage_bounded.extend_from_slice(&local);
                             } else {
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
                             }
+                        }
+                        // A dword of an entry's words: at `index << 5` and a constant.
+                        for at in word_reads {
+                            let Some(mut set) = read_set else { break };
+                            let entry = strip_adds(at, node_of, constant).and_then(|(base, add)| match node_of(base)? {
+                                Node::Shl(index, five) if constant(five) == Some(5) => Some((skip_null_guard(index), add >> 5)),
+                                _ => None,
+                            });
+                            visiting.clear();
+                            seen.clear();
+                            local.clear();
+                            let named = if let Some((index, add)) = entry
+                                && resolve_index(
+                                    index, false, user_data, value_base, &const_int, inst_base, &nodes, &phi_args,
+                                    &mut visiting, &mut seen, &mut local,
+                                )
+                            {
+                                local.iter().all(|e| match *e {
+                                    StageHeapElem::Table { slot, offset, .. } => set.add(slot, offset.wrapping_add(add)),
+                                    _ => true,
+                                })
+                            } else {
+                                constant(at).is_some() || !typed_entries::in_a_table(at, made_of)
+                            };
+                            read_set = named.then_some(set);
                         }
                     }
                     _ => r.bit = sub_end,
@@ -2272,6 +2357,7 @@ fn scan_dxil_info(
     Some(DxilInfo {
         typed_buffers,
         typed_entries: if typed_buffers { typed_set.filter(|_| complete) } else { Some(TypedEntries::default()) },
+        table_reads: read_set.filter(|_| complete),
         buffer_only: buffer_only && complete,
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
