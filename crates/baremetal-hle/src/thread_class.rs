@@ -38,9 +38,10 @@ pub(crate) enum Class {
     /// The next four only with `path` ([`on_path`]). What the submit thread or the frame waits for: right under
     /// the submit thread.
     Path,
-    /// The title's audio mixer, in a class of its own: it has a deadline and takes 70 to 80% of a core. With the
-    /// word `sound` ([`of_sound_decoder`]) the thread that decodes what it mixes as well.
+    /// The title's audio mixer, in a class of its own: it has a deadline and takes 70 to 80% of a core.
     Audio,
+    /// With the word `sound` ([`of_sound_decoder`]): our thread that decodes what the mixer mixes, right under it.
+    SoundDecoder,
     /// The title's job workers.
     Jobs,
     /// The DirectStorage workers.
@@ -61,6 +62,7 @@ impl Class {
             Class::Bookkeeping => "bookkeeping (utility)",
             Class::Path => "path (user-interactive, under the submit thread)",
             Class::Audio => "audio (user-initiated)",
+            Class::SoundDecoder => "sound decoder (user-initiated, under the mixer)",
             Class::Jobs => "jobs (default)",
             Class::Storage => "storage (default, low)",
             Class::Loading => "loading (default)",
@@ -167,15 +169,23 @@ fn streaming() -> bool {
 }
 
 /// The class of the thread that decodes the title's sounds (`modules::apu`) by the switch's words (`raw`): with
-/// `sound` the mixer's, which plays silence where a packet comes too late; without it the thread is left alone.
+/// `sound` right under the mixer, which plays silence where a packet comes too late; without it the thread is left
+/// alone.
+///
+/// Under it, not level with it: the mixer has 50 ms before the device runs dry, a voice 240 ms. On a PC with four
+/// cores, 13 busy threads and 120 sounds, both were whole while other threads took 1.7 of the cores, what they took
+/// in a recording of the phone of 24 December 2026. At 2.2 (six runs of 8 s each) the device had nothing for 150 to
+/// 380 ms with the two level, and for 30 to 170 ms, one run 1.9 s, with the decoder under; that costs the sounds some
+/// 2% of theirs. Level with the job workers they lacked 46 to 72%.
 ///
 /// That thread was level with the title's job workers. In eleven recordings of the phone's scheduler (23 and 24
 /// December 2026) it worked for 0.5 to 7.5% of the time; in ten of them it stood ready without a core for 12 to
 /// 47%, up to 152 ms on end. With all of the title's sounds mixed (24 December, build 2000, 819 s) it was in
 /// packets for 80% of the time and more in 169 s: 351 us for each and 2,500 a second, against 63 us otherwise and
-/// 7,400 a second when it had a core.
+/// 7,400 a second when it had a core. The seconds beside those show what was asked for: at least 5,300 a second,
+/// so on average more than half of a sound was missing.
 pub(crate) fn of_sound_decoder(raw: Option<&str>) -> Option<Class> {
-    raw.is_some_and(|v| baremetal_core::switches::has_word(v, "sound")).then_some(Class::Audio)
+    raw.is_some_and(|v| baremetal_core::switches::has_word(v, "sound")).then_some(Class::SoundDecoder)
 }
 
 /// Decoding threads that asked for their class.
@@ -322,6 +332,8 @@ fn level(class: Class, io: bool) -> (Qos, i32) {
         Class::Frame => (Qos::Interactive, 0),
         Class::Path => (Qos::Interactive, -2),
         Class::Work | Class::Audio => (Qos::Initiated, 0),
+        // -1 and -2 change nothing there: one step of base priority under the mixer, over all that has the default.
+        Class::SoundDecoder => (Qos::Initiated, -3),
         // Not in the mixer's class, which it has for itself: it has a deadline.
         Class::Jobs | Class::Streaming | Class::Loading => (Qos::Default, 0),
         // Under a raised worker and over one that is not.
@@ -642,9 +654,9 @@ mod tests {
     }
 
     /// With `sound` the thread that decodes the title's sounds goes over the job workers, whatever the other words
-    /// are, and no higher than the mixer; without it nothing changes.
+    /// are, and stays under the mixer, which must not wait for it; without it nothing changes.
     #[test]
-    fn the_sound_decoder_stands_with_the_mixer() {
+    fn the_sound_decoder_stands_between_the_mixer_and_the_job_workers() {
         for (raw, raised) in [
             (Some("io,path,sound"), true),
             (Some("sound"), true),
@@ -660,8 +672,7 @@ mod tests {
         let jobs = [on_path_with(Some(JOBS), 2, false, false), on_path_with(Some(JOBS), 2, true, false)];
         for io in [false, true] {
             assert!(jobs.iter().all(|j| base(decoder, io) > base(j.unwrap(), io)));
-            assert_eq!(level(decoder, io), level(on_path(Some(JOBS), 15).unwrap(), io), "the mixer's");
-            assert!(base(decoder, io) < base(Class::Path, io), "under what the frame waits for");
+            assert!(base(decoder, io) < base(on_path(Some(JOBS), 15).unwrap(), io), "under the mixer");
         }
     }
 

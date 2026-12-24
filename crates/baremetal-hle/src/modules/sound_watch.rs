@@ -17,6 +17,9 @@ const EVERY: Duration = Duration::from_secs(10);
 const AHEAD: Duration = Duration::from_millis(240);
 /// A shorter hole is not counted: a sound played at a lower pitch makes 20 ms last for longer.
 const HOLE: Duration = Duration::from_millis(40);
+/// A voice that asked for nothing this long stood still: it is not among the holes, of which one pause of the game
+/// would make a hundred.
+const STOOD: Duration = Duration::from_secs(2);
 /// The packets of a sound's opening (half a second): files begin with the same few packets of silence.
 const OPENING: u32 = 25;
 /// The same opening again within this time counts.
@@ -55,12 +58,16 @@ pub(super) struct Counts {
     /// Sounds whose first half second had been played within the last 30 s: heard twice, or meant to be.
     pub(super) again: u32,
     pub(super) packets: u32,
-    /// Packets that gave an error or nothing.
+    /// Packets that gave an error or nothing, and sounds that could not begin.
     pub(super) bad: u32,
+    /// Commands the title was not let give, as those before them on the same stream had not come back.
+    pub(super) refused: u32,
     /// Voices that ran dry while the packet they had asked for waited for the decoder.
     pub(super) late: Holes,
     /// Voices that ran dry because the next packet was asked for too late.
     pub(super) unasked: Holes,
+    /// Voices that asked for nothing for [`STOOD`] and longer and then went on.
+    pub(super) stood: u32,
     /// From a packet's order to its sound, the longest; and the orders that waited at the most.
     pub(super) longest: Duration,
     pub(super) waiting: usize,
@@ -101,9 +108,16 @@ impl Watch {
         self.streams[stream].opening.0 = OPENING;
     }
 
-    /// A command was taken while `waiting` were there, itself among them.
-    pub(super) fn taken(&mut self, waiting: usize) {
+    /// A command was taken while `waiting` were there, itself among them, and `refused` more were not let in since
+    /// the last.
+    pub(super) fn taken(&mut self, waiting: usize, refused: u32) {
         self.counts.waiting = self.counts.waiting.max(waiting);
+        self.counts.refused += refused;
+    }
+
+    /// A sound could not begin, or a packet came for one that had not.
+    pub(super) fn failed(&mut self) {
+        self.counts.bad += 1;
     }
 
     /// The packet of `stream` that was `asked` for then, that the decoder began at `begun`, is `there` now: its
@@ -122,7 +136,13 @@ impl Watch {
             let hole = there.saturating_duration_since(until);
             if hole >= HOLE {
                 let decoder = there.saturating_duration_since(asked.max(until));
-                if decoder * 2 >= hole { &mut counts.late } else { &mut counts.unasked }.add(hole);
+                if decoder * 2 >= hole {
+                    counts.late.add(hole);
+                } else if hole >= STOOD {
+                    counts.stood += 1;
+                } else {
+                    counts.unasked.add(hole);
+                }
             }
         }
         let ahead = s.until.map_or(there, |u| u.max(there)) + Duration::from_micros(u64::from(frames) * 1000 / 48);
@@ -138,7 +158,7 @@ impl Watch {
         }
     }
 
-    /// The counts of the last ten seconds, once they are over; none when nothing was decoded.
+    /// The counts of the last ten seconds, once they are over; none when nothing was asked for.
     pub(super) fn due(&mut self, now: Instant) -> Option<Counts> {
         if now.saturating_duration_since(self.since) < EVERY {
             return None;
@@ -147,7 +167,7 @@ impl Watch {
         self.openings.retain(|_, at| now.saturating_duration_since(*at) < AGAIN);
         let mut counts = std::mem::take(&mut self.counts);
         counts.streams = self.streams.iter().filter(|s| s.active).count();
-        (counts.packets > 0).then_some(counts)
+        (counts.packets > 0 || counts.bad > 0 || counts.refused > 0).then_some(counts)
     }
 
     /// The line itself, when it is due.
@@ -164,10 +184,12 @@ impl Watch {
             again = c.again,
             packets = c.packets,
             bad = c.bad,
+            refused = c.refused,
             dry_decoder_late = c.late.count,
             dry_decoder_late_ms = ms(c.late.time),
             dry_not_asked = c.unasked.count,
             dry_not_asked_ms = ms(c.unasked.time),
+            stood = c.stood,
             longest_wait_ms = ms(c.longest),
             most_waiting = c.waiting,
             busy_ms = ms(c.busy),
@@ -247,6 +269,31 @@ mod tests {
         assert_eq!((c.late.count, c.unasked.count, c.begun, c.streams), (0, 0, 2, 1));
     }
 
+    /// A pause of the game is no hole of the voices it stopped; a decoder that is as late is one.
+    #[test]
+    fn a_voice_that_stood_still_is_no_hole() {
+        let (mut watch, at) = begun();
+        give(&mut watch, &at, 0, 1);
+        give(&mut watch, &at, 5_000, 5_001);
+        give(&mut watch, &at, 5_010, 8_000);
+        let c = watch.due(at(10_000)).unwrap();
+        assert_eq!((c.unasked, c.stood), (Holes::default(), 1));
+        assert_eq!(c.late, Holes { count: 1, time: Duration::from_millis(2_979) });
+    }
+
+    /// What was refused or failed is told, also when no packet was decoded beside it.
+    #[test]
+    fn refusals_and_failures_are_told_without_a_packet() {
+        let (mut watch, at) = begun();
+        watch.taken(1, 2);
+        watch.taken(1, 1);
+        watch.failed();
+        let c = watch.due(at(10_000)).unwrap();
+        assert_eq!((c.packets, c.refused, c.bad), (0, 3, 1));
+        watch.taken(1, 0);
+        assert_eq!(watch.due(at(20_000)), None);
+    }
+
     /// Packets that come as they are used up make no hole, over ten seconds and at a pitch of a half as well.
     #[test]
     fn a_voice_that_is_fed_has_no_holes() {
@@ -285,7 +332,7 @@ mod tests {
     #[test]
     fn the_line_comes_every_ten_seconds_while_there_is_sound() {
         let (mut watch, at) = begun();
-        watch.taken(3);
+        watch.taken(3, 0);
         watch.packet(0, at(0), at(1), at(4), None);
         assert_eq!(watch.due(at(9_999)), None);
         let c = watch.due(at(10_000)).unwrap();
