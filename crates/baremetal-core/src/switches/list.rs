@@ -139,6 +139,8 @@ super::switches! {
         "Set by run-native.sh: file holding the saved remember-window-frame setting";
     SETTINGS_WINDOW_MODE: Enum = "windowed", App, Stable, Value,
         "Set by run-native.sh: fullscreen opens the game window in full screen; anything else is windowed";
+    START_ROOM_MB: Int = "7000", App, Experimental, Value,
+        "iOS app: with fewer MB (10^6) really empty on the phone the start page asks before it starts the game; 0: never";
     STATS_HUD: Bool = "off", App, Stable, Number,
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
     TRAP_TLS: Bool = "off", App, Diagnostic, Set,
