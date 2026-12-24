@@ -1394,7 +1394,7 @@ fn fast_roots<'a>(t: &'a MetalTitle, fast: &'a FastState<Metal>, roots: Span) ->
 /// The heap-reading draws and dispatches among `l`'s fast commands; if the list is `covered`, only what the scan
 /// ahead of the submit thread does not know of them.
 fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::bake::HeapDrawScan<Metal>, covered: bool) {
-    use super::textures::bake::{RootRef, Work, is_scanned, needs_title};
+    use super::textures::bake::{Work, is_scanned, needs_title};
     let fast = &l.fast;
     // Asked once for each pipeline of the list, not for each command. Most have nothing of the kind.
     let asked = |b: &Binding| !covered || needs_title(b);
