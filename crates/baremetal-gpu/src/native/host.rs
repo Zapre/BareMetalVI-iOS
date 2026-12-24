@@ -8175,8 +8175,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     texture
                 }
             };
-            let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
-            Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
+            let [depth, fresh] = [request.depth, request.fresh]
+                .map(|at| at.and_then(|at| self.ambient_image(root, at, false)));
+            Some(AmbientPass { stage: request.stage, image, depth, fresh, constants: request.constants, gather: true })
         }).collect();
         #[cfg(target_vendor = "apple")]
         let upscale: Vec<_> = groups.iter().filter(|_| super::metalfx::on()).map(|group| {

@@ -9,6 +9,14 @@ use std::sync::OnceLock;
 
 type Entry = (usize, usize);
 
+/// Where the resolve has the light of this frame's rays, in the table of its output: read in the
+/// stream profile's program, and taken to be the same in the console profile's, whose output and
+/// depth have the same places (#54). An image that is not a light's is not used.
+const FRESH_ENTRY: usize = 15;
+/// Light in the resolve's output counts as the title's own up to this many times that light. Above
+/// 1, because the history is brighter than a frame whose rays found little.
+const FRESH_PART: f32 = 4.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Table {
     Root(usize),
@@ -60,6 +68,8 @@ pub struct Request {
     pub(super) stage: AmbientStage,
     pub(super) output: Option<Entry>,
     pub(super) depth: Option<Entry>,
+    /// The light the resolve takes in before its history.
+    pub(super) fresh: Option<Entry>,
     pub(super) constants: AmbientConstants,
 }
 
@@ -268,7 +278,7 @@ impl Settings {
                 AmbientStage::Raise if self.keep => -(1.0 + self.keep_cap),
                 _ => 0.0,
             };
-            let mut words = [0; 18];
+            let mut words = [0; 19];
             words[..13].copy_from_slice(
                 &[
                     self.level,
@@ -287,8 +297,12 @@ impl Settings {
                 ]
                 .map(f32::to_bits),
             );
-            if matches!(stage, AmbientStage::Hold) && self.keep {
-                words[17] = self.reflect_keep.to_bits();
+            if self.keep {
+                match stage {
+                    AmbientStage::Hold => words[17] = self.reflect_keep.to_bits(),
+                    AmbientStage::Raise => words[18] = FRESH_PART.to_bits(),
+                    _ => {}
+                }
             }
             AmbientConstants::Constant(words)
         }
@@ -394,6 +408,7 @@ pub(super) fn after(
                     // UAV range at dword 24 of root table 1, with eight dwords per descriptor.
                     output: Some((1, 3)),
                     depth: None,
+                    fresh: None,
                     constants: AmbientConstants::VolumeScale([scale.to_bits()]),
                 },
                 previous_len,
@@ -455,10 +470,12 @@ pub(super) fn request(role: Role, pso: Option<&ComputePso<Metal>>) -> Option<Req
         };
         output = Some((slot, binding.entry));
     }
+    let fresh = matches!(stage, AmbientStage::Raise) && settings.keep && !settings.estimate;
     Some(Request {
         stage,
         output,
         depth,
+        fresh: output.filter(|_| fresh).map(|(table, _)| (table, FRESH_ENTRY)),
         constants: settings.constants(stage),
     })
 }
@@ -508,21 +525,22 @@ mod tests {
             let AmbientConstants::Constant(words) = settings.unwrap().constants(stage) else {
                 panic!("the constant stand-in");
             };
-            // The bound of the kept light or the reflections', and what the reflections add to it.
-            [f32::from_bits(words[10]), f32::from_bits(words[17])]
+            // The bound of the kept light or the reflections', what the reflections add to it, and
+            // how far the light of this frame's rays bears the kept light out.
+            [10, 17, 18].map(|at| f32::from_bits(words[at]))
         };
         use AmbientStage::{Hold, Raise};
-        assert_eq!(words(&[], Raise), [-17.0, 0.0]);
-        assert_eq!(words(&[], Hold), [0.5, 4.0]);
+        assert_eq!(words(&[], Raise), [-17.0, 0.0, 4.0]);
+        assert_eq!(words(&[], Hold), [0.5, 4.0, 0.0]);
         let off = &[("BAREMETAL_AMBIENT_KEEP", "0")];
-        assert_eq!(words(off, Raise), [0.0, 0.0]);
-        assert_eq!(words(off, Hold), [0.5, 0.0]);
+        assert_eq!(words(off, Raise), [0.0; 3]);
+        assert_eq!(words(off, Hold), [0.5, 0.0, 0.0]);
         let set = &[
             ("BAREMETAL_AMBIENT_KEEP_CAP", "8"),
             ("BAREMETAL_AMBIENT_REFLECT_KEEP", "0"),
         ];
-        assert_eq!(words(set, Raise), [-9.0, 0.0]);
-        assert_eq!(words(set, Hold), [0.5, 0.0]);
+        assert_eq!(words(set, Raise), [-9.0, 0.0, 4.0]);
+        assert_eq!(words(set, Hold), [0.5, 0.0, 0.0]);
     }
 
     /// The stand-in steps aside whenever the builder runs: both read `BAREMETAL_BVH_BUILDER` under

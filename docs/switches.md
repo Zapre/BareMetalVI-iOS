@@ -180,7 +180,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_AMBIENT_RADIANCE_PASS`](#baremetal_ambient_radiance_pass) | string | unset | value | stable | Estimate mode: &lt;hash&gt;:&lt;sgpr&gt;.&lt;entry&gt; of the pass that updates the radiance cache; unset matches by name (#54) (needs `BAREMETAL_AMBIENT`) |
 | [`BAREMETAL_AMBIENT_REFLECT`](#baremetal_ambient_reflect) | float | 0.5 | value | stable | Bound on the reflection history, as a multiple of ambient light; 0 turns both reflection bounds off (#54) (needs `BAREMETAL_AMBIENT`) |
 | [`BAREMETAL_AMBIENT_REFLECT_FLOOR`](#baremetal_ambient_reflect_floor) | float | 0.15 | value | stable | Least reflection, as a multiple of ambient light, capped at BAREMETAL_AMBIENT_REFLECT (#54) (needs `BAREMETAL_AMBIENT`) |
-| `BAREMETAL_AMBIENT_REFLECT_KEEP` | float | 4 | value | stable | Keep mode: reflections may add this many times the kept light's excess over the stand-in; 0: none (#54) (needs `BAREMETAL_AMBIENT_KEEP`) |
+| [`BAREMETAL_AMBIENT_REFLECT_KEEP`](#baremetal_ambient_reflect_keep) | float | 4 | value | stable | Keep mode: reflections may add this many times the kept light's excess over the stand-in; 0: none (#54) (needs `BAREMETAL_AMBIENT_KEEP`) |
 | [`BAREMETAL_AMBIENT_REFLECT_PASS`](#baremetal_ambient_reflect_pass) | string | per pipeline profile | value | stable | &lt;hash&gt;:&lt;sgpr&gt;.&lt;entry&gt; of the pass that last writes the reflection history; unset in estimate mode (#54) (needs `BAREMETAL_AMBIENT`) |
 | [`BAREMETAL_AMBIENT_SHADE`](#baremetal_ambient_shade) | list | 1,0.6,0.1,0.45 | value | stable | strength,radius,near,tan_half_fov of the depth shading in creases; strength 0 turns it off (#54) (needs `BAREMETAL_AMBIENT`) |
 | [`BAREMETAL_AMBIENT_SKY`](#baremetal_ambient_sky) | list | 0.36,0.05,0.4 | value | stable | gain,minimum,power of the light sampled from the sky reflection image; off uses the fixed level (#54) (needs `BAREMETAL_AMBIENT`) |
@@ -722,7 +722,9 @@ On.
 
 ## Values
 
-`0` puts the stand-in in the place of the title's light, as before 24 December 2026. Anything else keeps, in constant mode, the title's light at each texel where it is brighter than the stand-in: from 1.5 times the stand-in on, and in full from 2.5 times. Below that it may be the stand-in itself, which the title mixes into its next frame, scaled by what is taken to be the change of the exposure.
+`0` puts the stand-in in the place of the title's light, as before 24 December 2026. Anything else keeps, in constant mode, the title's light at each texel where it is brighter than the stand-in.
+
+A little above the stand-in it may be the stand-in itself, which the title mixes into its next frame, scaled by what is taken to be the change of the exposure. So up to 2.5 times the stand-in (nothing below 1.5 times) light counts only as far as this frame's rays bear it out: up to 4 times the light that the title's resolve has just mixed into its history. A surface that comes out of a room starts from the stand-in and has the sky's light within a few seconds. The log line of the stage `ambient_raise` says in `fresh` whether the picture of that light was found (`true` at its end). Without it such a surface stays as dark as the room until its history is lost.
 
 While the structure builder is off the title's rays hit nothing, and its own passes give each of them the light of the sky outdoors and none in a room. So a shaded side outdoors gets the sky's light, and a room stays with the stand-in.
 
@@ -850,6 +852,26 @@ Give surfaces a minimum reflection when the ray-tracing structure builder is off
 A finite multiple of ambient light at least zero. The host caps it at `BAREMETAL_AMBIENT_REFLECT`.
 
 See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+
+## Origin
+
+The native ambient port extends the dispatch hooks from #246. See #54.
+
+### BAREMETAL_AMBIENT_REFLECT_KEEP
+
+Let reflections follow the title's own light where it is kept.
+
+## Default
+
+`4`.
+
+## Values
+
+A finite number of at least zero. The bound of `BAREMETAL_AMBIENT_REFLECT` grows at each texel by this many times what the kept light has over the stand-in. That is nothing in a room, where a window's reflection stays bounded as before. `0` leaves the bound alone. So does `BAREMETAL_AMBIENT_KEEP=0`.
+
+## Measurement
+
+As in [BAREMETAL_AMBIENT_KEEP](BAREMETAL_AMBIENT_KEEP.md), the mean over all surfaces: in the six pictures outdoors at 14:00 the title's reflections are 6.5 to 12.0, with `0` 0.41 to 0.43, with `4` 6.5 to 11.7. In the two rooms they are 0.17 and 0.18 with `0`, 0.22 and 0.20 with `4`.
 
 ## Origin
 

@@ -8,7 +8,9 @@ On.
 
 ## Values
 
-`0` puts the stand-in in the place of the title's light, as before 24 December 2026. Anything else keeps, in constant mode, the title's light at each texel where it is brighter than the stand-in: from 1.5 times the stand-in on, and in full from 2.5 times. Below that it may be the stand-in itself, which the title mixes into its next frame, scaled by what is taken to be the change of the exposure.
+`0` puts the stand-in in the place of the title's light, as before 24 December 2026. Anything else keeps, in constant mode, the title's light at each texel where it is brighter than the stand-in.
+
+A little above the stand-in it may be the stand-in itself, which the title mixes into its next frame, scaled by what is taken to be the change of the exposure. So up to 2.5 times the stand-in (nothing below 1.5 times) light counts only as far as this frame's rays bear it out: up to 4 times the light that the title's resolve has just mixed into its history. A surface that comes out of a room starts from the stand-in and has the sky's light within a few seconds. The log line of the stage `ambient_raise` says in `fresh` whether the picture of that light was found (`true` at its end). Without it such a surface stays as dark as the room until its history is lost.
 
 While the structure builder is off the title's rays hit nothing, and its own passes give each of them the light of the sky outdoors and none in a room. So a shaded side outdoors gets the sky's light, and a room stays with the stand-in.
 

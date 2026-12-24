@@ -108,9 +108,10 @@ inline bool3 isfinite(float3 v) { return {v.x - v.x == 0, v.y - v.y == 0, v.z - 
 inline bool all(bool2 v) { return v.x && v.y; }
 inline bool all(bool3 v) { return v.x && v.y && v.z; }
 
+// Of a number and a NaN Metal takes the number.
 #define LEAST(T) \
-    inline T max(T a, T b) { return a < b ? b : a; } \
-    inline T min(T a, T b) { return b < a ? b : a; } \
+    inline T max(T a, T b) { return a < b || a != a ? b : a; } \
+    inline T min(T a, T b) { return b < a || a != a ? b : a; } \
     inline T clamp(T v, T lo, T hi) { return min(max(v, lo), hi); }
 LEAST(float)
 LEAST(int)

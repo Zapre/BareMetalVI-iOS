@@ -103,10 +103,20 @@ const BEFORE: Set = Set {
     reflect_keep: 0.0,
 };
 
-/// One run of the kernel under a sky of one light.
-fn run(held: f32, kept: f32, light: &[u32], raised: Option<&[u32]>, sky: V3) -> Option<Vec<u32>> {
+/// What the kernel reads beside the image it changes: the light raised before (`Hold`), the light
+/// of this frame's rays (`Raise`), and a sky of one light.
+#[derive(Clone, Copy)]
+struct Reads<'a> {
+    raised: Option<&'a [u32]>,
+    rays: Option<&'a [V3]>,
+    sky: V3,
+}
+
+/// One run of the kernel.
+fn run(held: f32, kept: f32, light: &[u32], reads: Reads) -> Option<Vec<u32>> {
+    let Reads { raised, rays, sky } = reads;
     let programs = programs()?;
-    let mut floor = [0u32; 18];
+    let mut floor = [0u32; 19];
     let numbers = [
         0.6, 1.0, 0.98, 0.94, 1.0, 0.6, 0.1, 0.45, 0.36, 0.05, held, 0.15, 0.4,
     ];
@@ -114,16 +124,19 @@ fn run(held: f32, kept: f32, light: &[u32], raised: Option<&[u32]>, sky: V3) -> 
         *to = f32::to_bits(v);
     }
     floor[13..17].copy_from_slice(&[SIDE as u32; 4]);
-    // As the encoder leaves it where there is no raised light.
+    // As the encoder leaves them where there is no raised light and no light of the rays.
     floor[17] = raised.map_or(0.0, |_| kept).to_bits();
+    floor[18] = rays.map_or(0.0f32, |_| 4.0).to_bits();
     let mut words = floor.to_vec();
-    words.push(u32::from(raised.is_some()));
+    words.extend([raised.is_some(), rays.is_some()].map(u32::from));
     words.extend(light);
     words.extend(raised.map_or_else(|| vec![0; light.len()], <[u32]>::to_vec));
     // A flat wall straight ahead: nothing shuts light out.
     words.extend([0.05f32.to_bits(); SIDE * SIDE]);
-    let texel = [sky[0], sky[1], sky[2], 1.0].map(f32::to_bits);
-    words.extend(texel.repeat(SIDE * SIDE));
+    let texel = |c: V3| [c[0], c[1], c[2], 1.0].map(f32::to_bits);
+    words.extend(texel(sky).repeat(SIDE * SIDE));
+    let rays = rays.map_or_else(|| vec![[0.0; 3]; light.len()], <[V3]>::to_vec);
+    words.extend(rays.into_iter().flat_map(texel));
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     static RUNS: AtomicU32 = AtomicU32::new(0);
     let made = programs.each_ref().map(|program| {
@@ -144,13 +157,55 @@ fn run(held: f32, kept: f32, light: &[u32], raised: Option<&[u32]>, sky: V3) -> 
     Some(made)
 }
 
-/// The light and the reflections of a picture as the title's lighting then reads them.
+/// The light and the reflections of a picture as the title's lighting then reads them, where its
+/// rays have long brought the light it holds.
 fn frame(set: Set, light: &[u32], reflections: &[u32], sky: V3) -> Option<[Vec<u32>; 2]> {
+    let rays: Vec<V3> = light.iter().map(|&v| unpack(v)).collect();
+    frame_of(set, light, &rays, reflections, sky)
+}
+
+/// The same, where this frame's rays brought other light than the title's history holds.
+fn frame_of(
+    set: Set,
+    light: &[u32],
+    rays: &[V3],
+    reflections: &[u32],
+    sky: V3,
+) -> Option<[Vec<u32>; 2]> {
     let held = set.keep_cap.map_or(0.0, |cap| -(1.0 + cap));
-    let raised = run(held, 0.0, light, None, sky)?;
+    let rays = set.keep_cap.map(|_| rays);
+    let raised = run(
+        held,
+        0.0,
+        light,
+        Reads {
+            raised: None,
+            rays,
+            sky,
+        },
+    )?;
     let kept = set.keep_cap.map(|_| raised.as_slice());
-    let bound = run(0.5, set.reflect_keep, reflections, kept, sky)?;
+    let reads = Reads {
+        raised: kept,
+        rays: None,
+        sky,
+    };
+    let bound = run(0.5, set.reflect_keep, reflections, reads)?;
     Some([raised, bound])
+}
+
+/// The title's resolve (`CS_ScreenProbes_TemporalResolve`, read in its stream profile): its image of
+/// the frame before, as the kernel left it, times the change of the exposure, mixed with a sixteenth
+/// of the light of this frame's rays, in square roots where it is above 1.
+fn resolve(before: &[u32], change: f32, rays: V3) -> Vec<u32> {
+    let mixed = |v: u32| {
+        let was = unpack(v);
+        std::array::from_fn(|i| {
+            let root = (was[i] * change).sqrt() * 15.0 / 16.0 + rays[i].sqrt() / 16.0;
+            root * root
+        })
+    };
+    before.iter().map(|&v| pack(mixed(v))).collect()
 }
 
 const NOON: V3 = [147.0, 341.0, 601.0];
@@ -252,8 +307,9 @@ fn a_room_does_not_light_up_while_the_exposure_falls() {
     let mut light = all([0.0; 3]);
     let glint = all([9.0; 3]);
     let before = frame(BEFORE, &light, &glint, NOON);
+    let none = [[0.0; 3]; SIDE * SIDE];
     for n in 0..20 {
-        let Some(now) = frame(NOW, &light, &glint, NOON) else {
+        let Some(now) = frame_of(NOW, &light, &none, &glint, NOON) else {
             return;
         };
         assert_eq!(Some(&now), before.as_ref(), "frame {n}");
@@ -273,4 +329,72 @@ fn kept_light_and_what_follows_from_it_stay_bounded() {
     };
     assert!(luma(unpack(light[0])) < 16.1 * 0.88);
     assert!(luma(unpack(shine[0])) < 4.0 * 16.1 * 0.88);
+}
+
+/// A surface whose history is the stand-in (one who comes out of a room, a spot a shadow has left)
+/// gets the sky's light in a few seconds. While light below 1.5 times the stand-in never counted,
+/// the sixteenth a frame could not lift it past that, and it stayed as dark as the room.
+#[test]
+fn what_comes_out_of_a_room_gets_the_skys_light() {
+    let dark = all([0.0; 3]);
+    let rays = [SHADE; SIDE * SIDE];
+    let Some([mut light, _]) = frame(NOW, &dark, &dark, NOON) else {
+        return;
+    };
+    let mut before = luma(unpack(light[0]));
+    for n in 0..60 {
+        let mixed = resolve(&light, 1.0, SHADE);
+        [light, _] = frame_of(NOW, &mixed, &rays, &dark, NOON).unwrap();
+        let now = luma(unpack(light[0]));
+        assert!(
+            (-0.01..0.6).contains(&(now - before)),
+            "frame {n}: {before} to {now}"
+        );
+        before = now;
+    }
+    assert!(before > 0.9 * luma(SHADE), "{before} of {}", luma(SHADE));
+}
+
+/// Light a little above the stand-in stays what it is too: it does not sink to it frame by frame.
+#[test]
+fn light_a_little_above_the_stand_in_stays() {
+    for times in [1.2, 1.6, 2.0, 2.4] {
+        let own = [0.84, 0.88, 0.95].map(|v| v * times);
+        let rays = [own; SIDE * SIDE];
+        let mut light = all(own);
+        for n in 0..20 {
+            let Some([now, _]) = frame_of(NOW, &light, &rays, &all([0.0; 3]), NOON) else {
+                return;
+            };
+            let left = luma(unpack(now[0])) / luma(own);
+            assert!(
+                (left - 1.0).abs() < 0.02,
+                "{times} times, frame {n}: {left}"
+            );
+            light = resolve(&now, 1.0, own);
+        }
+    }
+}
+
+/// A sky picture that is not written yet, or holds numbers that are none, gives a bounded stand-in,
+/// and light of the rays that is no number bears nothing out.
+#[test]
+fn wild_numbers_make_no_wild_light() {
+    let (none, inf) = (f32::NAN, f32::INFINITY);
+    let dark = all([0.0; 3]);
+    for sky in [[none; 3], [inf; 3], [-inf; 3], [1e30, 0.0, none], [0.0; 3]] {
+        for rays in [[none; 3], [0.0; 3]] {
+            let little = all([1.0; 3]);
+            let rays = [rays; SIDE * SIDE];
+            let Some([light, _]) = frame_of(NOW, &dark, &rays, &dark, sky) else {
+                return;
+            };
+            assert!(
+                (0.03..0.95).contains(&luma(unpack(light[0]))),
+                "under {sky:?}"
+            );
+            let lit = frame_of(NOW, &little, &rays, &dark, NOON).unwrap();
+            assert_eq!(lit[0], frame(BEFORE, &dark, &dark, NOON).unwrap()[0]);
+        }
+    }
 }

@@ -317,7 +317,7 @@ struct Floor {
     float strength; float radius; float near_z; float tan_y;
     float gain; float least; float held; float floor_part;
     float power; uint width; uint height; uint sky_width;
-    uint sky_height; float kept_part;
+    uint sky_height; float kept_part; float fresh_part;
 };
 // The light, from the sky's mean when it follows the sky (gain above 0).
 float3 from_around(texture2d<float, access::read> sky, constant Floor &s) {
@@ -361,7 +361,7 @@ float open_to_light(Depth depth, constant Floor &s, int2 p, float2 size) {
 kernel void constant_light(constant Floor &s [[buffer(0)]],
     texture2d<uint, access::read_write> light [[texture(0)]], Depth depth [[texture(1)]],
     texture2d<float, access::read> sky [[texture(2)]], texture2d<uint, access::read> raised [[texture(3)]],
-    uint3 at [[thread_position_in_grid]]) {
+    texture2d<float, access::read> fresh [[texture(4)]], uint3 at [[thread_position_in_grid]]) {
     if (at.x >= s.width || at.y >= s.height) return;
     const float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);
     float3 around = from_around(sky, s);
@@ -397,6 +397,12 @@ kernel void constant_light(constant Floor &s [[buffer(0)]],
         // above 1 (a room that lights up as one comes in from the day). So light counts as the
         // title's own from 1.5 times the stand-in on, and in full from 2.5 times.
         float kept = min(lw, 2.5f * max(lw - 1.5f * level, 0.0f));
+        // Below that, as far as the light of this frame's rays (`fresh`, what the resolve has just
+        // mixed in) bears it out. Without this a surface whose history is the stand-in stays with
+        // it for good: the sky's light, a sixteenth of it a frame, never gets it past the 1.5
+        // (who comes out of a room, a spot a shadow has left).
+        if (s.fresh_part > 0.0f)
+            kept = max(kept, min(lw, s.fresh_part * dot(max(fresh.read(at.xy).rgb, float3(0.0f)), LUMA)));
         // held = -(1 + cap): the kept light is no brighter than cap times the stand-in.
         float cap = -s.held - 1.0f;
         if (cap > 0.0f) kept = min(kept, cap * level);

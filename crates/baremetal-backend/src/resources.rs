@@ -967,6 +967,8 @@ pub struct AmbientPass<T> {
     pub stage: AmbientStage,
     pub image: T,
     pub depth: Option<T>,
+    /// The light of this frame's rays, which the title's pass mixed into its history (`Raise`).
+    pub fresh: Option<T>,
     /// Root constants in the order shared with the D3D12 shaders.
     pub constants: AmbientConstants,
     pub gather: bool,
@@ -974,7 +976,7 @@ pub struct AmbientPass<T> {
 
 #[derive(Clone, Copy)]
 pub enum AmbientConstants {
-    Constant([u32; 18]),
+    Constant([u32; 19]),
     Estimate([u32; 29]),
     VolumeScale([u32; 1]),
 }

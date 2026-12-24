@@ -221,6 +221,17 @@ impl Metal {
             _ => None,
         };
         let raised = raised.filter(|r| [r.width(), r.height()] == [grid[0], grid[1]]);
+        let fresh = pass.fresh.as_ref().map(|t| &t.tex).filter(|t| {
+            t.textureType() == MTLTextureType::Type2D
+                && t.width() >= grid[0]
+                && t.height() >= grid[1]
+                && matches!(
+                    t.pixelFormat(),
+                    MTLPixelFormat::RGB9E5Float
+                        | MTLPixelFormat::RG11B10Float
+                        | MTLPixelFormat::RGBA16Float
+                )
+        });
 
         type Step = (&'static str, [usize; 3], [usize; 3]);
         let steps: &[Step] = match pass.stage {
@@ -282,6 +293,9 @@ impl Metal {
                 if raised.is_none() {
                     words[17] = 0;
                 }
+                if fresh.is_none() {
+                    words[18] = 0;
+                }
                 words
             }
         };
@@ -310,6 +324,7 @@ impl Metal {
             encoder.setTexture_atIndex(Some(sky.as_ref().unwrap_or(&dummy)), 2);
             // Without raised light the kernel reads none (`kept_part` is 0).
             encoder.setTexture_atIndex(Some(raised.as_ref().unwrap_or(&image)), 3);
+            encoder.setTexture_atIndex(Some(fresh.unwrap_or(&dummy)), 4);
         }
         for (i, ((_, grid, group), pipeline)) in steps.iter().zip(pipelines).enumerate() {
             if i != 0 {
@@ -334,6 +349,7 @@ impl Metal {
                 stage = pass.stage.label(),
                 ?grid,
                 depth = depth.is_some(),
+                fresh = ?pass.fresh.as_ref().map(|t| (t.tex.width(), t.tex.height(), t.tex.pixelFormat(), fresh.is_some())),
                 input_depth = ?depth_source.map(|t| (t.width(), t.height(), t.textureType(), t.pixelFormat())),
                 "native ambient pass encoded"
             );
@@ -383,6 +399,7 @@ mod tests {
                 stage: AmbientStage::Alpha,
                 image: image.clone(),
                 depth: None,
+                fresh: None,
                 constants: AmbientConstants::VolumeScale([scale.to_bits()]),
                 gather: false,
             };
@@ -438,6 +455,7 @@ mod tests {
             stage,
             image,
             depth,
+            fresh: None,
             constants: AmbientConstants::Estimate(words),
             gather: true,
         };
@@ -486,7 +504,7 @@ mod tests {
             0,
         );
         metal.upload_texture(&sky, 0, 1, &[0; 8 * 8 * 8], 64, 0);
-        let mut words = [0; 18];
+        let mut words = [0; 19];
         words[4..8].copy_from_slice(&[1.0f32, 0.6, 0.1, 0.45].map(f32::to_bits));
         words[8] = 0.25f32.to_bits();
         words[12] = 1.0f32.to_bits();
@@ -494,6 +512,7 @@ mod tests {
             stage: AmbientStage::Sky,
             image: sky,
             depth: None,
+            fresh: None,
             constants: AmbientConstants::Constant(words),
             gather: false,
         };
@@ -511,6 +530,7 @@ mod tests {
             stage: AmbientStage::Raise,
             image: light.clone(),
             depth: Some(depth.clone()),
+            fresh: None,
             constants: AmbientConstants::Constant(words),
             gather: false,
         };
@@ -538,19 +558,25 @@ mod tests {
         let metal = Metal::new().unwrap().with_residency_sets(false);
         // Shared-exponent words: 256 in each 9-bit mantissa, exponent 16 is 1.0, 12 is 0.0625.
         let packed = |exponent: u32| exponent << 27 | 256 << 18 | 256 << 9 | 256;
-        let run = |title: u32, held: f32| {
-            let light = texture(&metal, Format::R32Uint, TexDim::D2);
-            metal.upload_texture(&light, 0, 0, &title.to_le_bytes().repeat(8 * 8), 8 * 4, 0);
-            let mut words = [0; 18];
+        let frame = |title: u32, held: f32, rays: Option<u32>| {
+            let filled = |format, word: u32| {
+                let image = texture(&metal, format, TexDim::D2);
+                metal.upload_texture(&image, 0, 0, &word.to_le_bytes().repeat(8 * 8), 8 * 4, 0);
+                image
+            };
+            let light = filled(Format::R32Uint, title);
+            let mut words = [0; 19];
             // Level 0.25 of a white tint, not shaded, not following the sky.
             words[..4].copy_from_slice(&[0.25f32, 1.0, 1.0, 1.0].map(f32::to_bits));
             words[10] = held.to_bits();
             words[12] = 1.0f32.to_bits();
             words[13..15].copy_from_slice(&[8, 8]);
+            words[18] = 4.0f32.to_bits();
             let raise = AmbientPass {
                 stage: AmbientStage::Raise,
                 image: light.clone(),
                 depth: None,
+                fresh: rays.map(|word| filled(Format::Rgb9e5Float, word)),
                 constants: AmbientConstants::Constant(words),
                 gather: false,
             };
@@ -569,6 +595,7 @@ mod tests {
             assert!(metal.wait(&fence, 1, 5000));
             unpack(packed_pixel(&metal, &light))
         };
+        let run = |title, held| frame(title, held, None);
         assert_eq!(run(packed(16), -1.0), [1.0; 3], "brighter title light kept");
         assert_eq!(
             run(packed(12), -1.0),
@@ -586,6 +613,19 @@ mod tests {
             [0.5; 3],
             "kept light capped at twice the stand-in"
         );
+        // 0.3125, a little above the stand-in: kept if this frame's rays bring light, else not.
+        let little = 14 << 27 | 320 << 18 | 320 << 9 | 320;
+        assert_eq!(run(little, -1.0), [0.25; 3], "no picture of the rays");
+        assert_eq!(
+            frame(little, -1.0, Some(0)),
+            [0.25; 3],
+            "rays without light"
+        );
+        assert_eq!(
+            frame(little, -1.0, Some(packed(16))),
+            [0.3125; 3],
+            "rays with light"
+        );
     }
 
     /// The reflections may follow the title's own light that the Raise before them kept, and that
@@ -601,7 +641,7 @@ mod tests {
             image
         };
         let pass = |stage, image: &Rc<Texture>, held: f32| {
-            let mut words = [0; 18];
+            let mut words = [0; 19];
             words[..4].copy_from_slice(&[0.25f32, 1.0, 1.0, 1.0].map(f32::to_bits));
             words[10] = held.to_bits();
             words[12] = 1.0f32.to_bits();
@@ -610,6 +650,7 @@ mod tests {
                 stage,
                 image: image.clone(),
                 depth: None,
+                fresh: None,
                 constants: AmbientConstants::Constant(words),
                 gather: false,
             }
