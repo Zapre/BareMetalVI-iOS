@@ -126,30 +126,39 @@ static LONGEST_MS: AtomicU32 = AtomicU32::new(0);
 static LIBRARY_MS: AtomicU32 = AtomicU32::new(MOST_OWN_CODE_MS);
 static ROUND_MS: AtomicU32 = AtomicU32::new(0);
 
-/// The longest step while the world comes in (`BAREMETAL_WORLD_STEP_WAITS`): the title's own, so that it does not go
-/// further in a frame than its reads can follow. From more than `from` waiting reads on, until none has waited for
-/// [`LOADED_FOR`]; `from` is 0 where the switch is off.
+/// The longest step while the world comes in (`BAREMETAL_WORLD_STEP_WAITS`), so that it does not go further in a frame
+/// than its reads can follow: [`MOST_OWN_CODE_MS`] where more is asked for, else the title's own. From more than `from`
+/// waiting reads on, until no more than a [`FEW`]th of that have waited for [`LOADED_FOR`]; `from` is 0 where the
+/// switch is off.
+///
+/// Somebody who drives has a read or two waiting in most frames. Were the world held until there is none for a second,
+/// one burst would hold it for a minute; and at four frames a second the title's own step is a quarter of real speed.
 #[derive(Debug, Default)]
 struct Loading {
     on: bool,
-    /// Since when no read has waited.
-    empty: Option<std::time::Duration>,
+    /// Since when only few reads have waited.
+    few: Option<std::time::Duration>,
 }
 
 const LOADED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+const FEW: usize = 8;
 
 impl Loading {
     fn longest(&mut self, asked: u32, from: usize, waiting: usize, now: std::time::Duration) -> u32 {
         if from == 0 {
             return asked;
         }
-        if waiting > 0 {
-            self.empty = None;
+        if waiting > from / FEW {
+            self.few = None;
             self.on |= waiting > from;
-        } else if self.on && now.saturating_sub(*self.empty.get_or_insert(now)) >= LOADED_FOR {
+        } else if self.on && now.saturating_sub(*self.few.get_or_insert(now)) >= LOADED_FOR {
             self.on = false;
         }
-        if self.on { 0 } else { asked }
+        match (self.on, asked > MOST_OWN_CODE_MS) {
+            (false, _) => asked,
+            (true, true) => MOST_OWN_CODE_MS,
+            (true, false) => 0,
+        }
     }
 }
 
@@ -410,7 +419,7 @@ mod imports {
     static WAITED_FOR: AtomicBool = AtomicBool::new(false);
     /// `BAREMETAL_WORLD_STEP_WAITS`, and the state of what it asks for.
     static WAITS: AtomicUsize = AtomicUsize::new(0);
-    static LOADING: Mutex<(Option<Instant>, Loading)> = Mutex::new((None, Loading { on: false, empty: None }));
+    static LOADING: Mutex<(Option<Instant>, Loading)> = Mutex::new((None, Loading { on: false, few: None }));
 
     /// The longest step of this frame.
     fn longest() -> u32 {
@@ -712,16 +721,37 @@ mod tests {
         (got - want).abs() <= want.abs() * 1e-5
     }
 
-    /// The step is the title's own from the first long queue on until no read has waited for a second.
+    /// The step is the title's own from the first long queue on until few reads have waited for a second.
     #[test]
     fn the_world_steps_as_the_titles_own_while_it_comes_in() {
         let ms = std::time::Duration::from_millis;
         let mut l = Loading::default();
-        let steps = [(0, 0), (90, 100), (400, 200), (30, 300), (0, 400), (5, 900), (0, 1000), (0, 1900), (0, 2000), (90, 2100)]
+        let steps = [(0, 0), (90, 100), (400, 200), (30, 300), (0, 400), (15, 900), (0, 1000), (0, 1900), (0, 2000), (90, 2100)]
             .map(|(waiting, at)| l.longest(100, 100, waiting, ms(at)));
         assert_eq!(steps, [100, 100, 0, 0, 0, 0, 0, 0, 100, 100]);
         let mut off = Loading::default();
         assert_eq!(off.longest(100, 0, 4000, ms(0)), 100, "off: whatever waits");
+    }
+
+    /// Asked for more than the title's code takes as it is, a world that comes in steps by that much: never slower
+    /// than it went before there was more. And the few reads of a drive do not hold it once the burst is over.
+    #[test]
+    fn a_world_at_real_speed_slows_to_100_ms_while_it_comes_in_and_no_longer() {
+        let ms = std::time::Duration::from_millis;
+        for asked in [101, 150, 200, MOST_STEP_MS] {
+            let mut l = Loading::default();
+            // A frame each 250 ms: a burst, and then a dozen reads or fewer in every frame.
+            let steps: Vec<u32> = [90, 700, 300, 13, 12, 1, 0, 7, 2, 12, 101, 0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, waiting)| l.longest(asked, 100, waiting, ms(i as u64 * 250)))
+                .collect();
+            let (real, slow) = (asked, MOST_OWN_CODE_MS);
+            assert_eq!(steps, [real, slow, slow, slow, slow, slow, slow, slow, real, real, slow, slow]);
+        }
+        // Up to that, the title's own as before.
+        let mut l = Loading::default();
+        assert_eq!([l.longest(100, 100, 101, ms(0)), l.longest(67, 100, 101, ms(250))], [0, 0]);
     }
 
     #[test]

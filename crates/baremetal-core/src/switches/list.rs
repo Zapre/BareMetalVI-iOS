@@ -84,7 +84,7 @@ super::switches! {
     WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,
         "Longest step of the title's world in a frame in ms, 67 to 250 (over 100: game library with step_patch.py); 0 = its own";
     WORLD_STEP_WAITS: Int = "0", Host, Experimental, Value,
-        "With more reads waiting than this (100) WORLD_STEP_MS is the title's own, until none has waited for 1 s; 0 off";
+        "With more reads waiting than this WORLD_STEP_MS is 100 at most (the title's own if 100) till few wait for 1 s; 0 off";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 
