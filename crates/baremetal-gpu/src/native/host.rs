@@ -4874,7 +4874,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// they were last mirrored. The title copies records into its shader-visible heaps with plain
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
-    fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+    pub(in crate::native) fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
         self.remirror_tables_with_batch(root, binding, None);
     }
 
