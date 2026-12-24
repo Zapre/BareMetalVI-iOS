@@ -36,6 +36,9 @@ pub(crate) mod load_waits;
 #[cfg(any(test, target_vendor = "apple"))]
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod sound_watch;
+/// The device's queue of sound after the app was held up (`BAREMETAL_SOUND_HALTS`).
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) mod sound_halts;
 pub(crate) mod offline_objects;
 pub mod rpcrt4;
 pub mod speech;

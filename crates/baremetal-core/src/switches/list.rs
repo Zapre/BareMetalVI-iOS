@@ -45,6 +45,8 @@ super::switches! {
         "The title's job queue gives its core away while it waits for another thread's push; 0 = it spins; needs a new lift";
     SAVES_KEPT: Int = "0", Host, Experimental, Value,
         "Copies of the game's saves, one per start that finds them changed: so many of the newest stay, and the last day's";
+    SOUND_HALTS: Bool = "on", Host, KillSwitch, UnlessZero,
+        "0: after the app was held up the title is asked for the sound of that time too, which the device throws away, as before";
     SOUND_REPEATS: Bool = "off", Host, Diagnostic, OnlyOne,
         "1: logs every 10 s how many decoded sound packets were decoded in the minute before too (what keeping them saves)";
     SOUND_ROUND_MS: Int = "the title's", Host, Experimental, Value,
