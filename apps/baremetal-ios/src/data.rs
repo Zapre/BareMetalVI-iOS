@@ -349,23 +349,22 @@ pub fn inventory() {
         }
     }
     if let Some(free) = free_bytes() {
-        logln!("data: {} GB free on the phone", free >> 30);
+        logln!("data: {} GB really empty on the phone", free >> 30);
     }
 }
 
-/// Bytes free on the phone for the app's files: what iOS offers a download it is asked for
-/// (`volumeAvailableCapacityForImportantUsage`, which counts the purgeable space iOS frees for it), or
-/// the file system's own figure when that cannot be read. The file system's alone said 22.0 GB on
-/// 2026-12-19 while iOS Settings showed 89.25 GB free: it leaves the purgeable space out.
+/// Bytes the app's files can still take on the phone: what is really empty. Until 24 December 2026 this was what iOS
+/// offers for important use, which counts what it could clear: 55 GB more, of which it cleared nothing while the
+/// really empty room fell from 56 to 7 GB. That figure counts only where the file system does not tell.
 pub fn free_bytes() -> Option<u64> {
-    important_free().or_else(file_system_free)
+    really_empty().or_else(important_free)
 }
 
-/// Both free-space figures, for the compile-once stage (which guards on the first and logs both).
+/// Both free-space figures, for the compile-once stage (which goes by what is really empty and logs both).
 pub fn free_both() -> baremetal_gpu::native::compile_once::Free {
     baremetal_gpu::native::compile_once::Free {
         important: important_free(),
-        file_system: file_system_free(),
+        file_system: really_empty(),
     }
 }
 
@@ -401,7 +400,7 @@ fn important_free() -> Option<u64> {
 }
 
 /// The file system's free blocks for the Documents folder (`statfs`): purgeable space not counted.
-fn file_system_free() -> Option<u64> {
+pub fn really_empty() -> Option<u64> {
     let path = std::ffi::CString::new(documents().to_string_lossy().as_bytes()).ok()?;
     let mut buf = [0u8; 4096];
     // SAFETY: `statfs` fills the buffer it is given; 4 KiB is larger than the structure.

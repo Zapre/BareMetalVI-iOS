@@ -45,6 +45,12 @@ const PAUSE: Duration = Duration::from_secs(10);
 const SETTLED: Duration = Duration::from_secs(45);
 /// The draws of a frame of a world, at the least (module docs).
 const WORLD_DRAWS: u64 = 300;
+
+/// Whether `frames` new frames with `draws` draws in all are a world's (module docs).
+pub(crate) fn draws_a_world(frames: u64, draws: u64) -> bool {
+    frames > 0 && draws >= frames.saturating_mul(WORLD_DRAWS)
+}
+
 /// Time with other frames only after which the world is gone. A load takes 61 to 123 s.
 const GONE: Duration = Duration::from_secs(20);
 /// Wired memory that stays free under the ceiling (`BAREMETAL_TEXTURE_WIRED_CEILING_MB`), past which our side cuts
@@ -261,7 +267,7 @@ impl Growth {
     /// Counts the time in the world and out of it: whether this look found new frames of one.
     fn count(&mut self, l: &Look, after: Duration) -> bool {
         let frames = l.frame.saturating_sub(self.frame);
-        let world = frames > 0 && l.draws.saturating_sub(self.draws) >= frames.saturating_mul(WORLD_DRAWS);
+        let world = draws_a_world(frames, l.draws.saturating_sub(self.draws));
         // The draws of a frame that still stands count for it once it is over.
         let stands = l.frame == self.frame;
         if !stands {

@@ -101,6 +101,7 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
         LAST_RUN_UNFINISHED.store(true, Ordering::SeqCst);
     }
     crate::thermal::start();
+    crate::room_watch::start();
     #[cfg(feature = "pgo-record")]
     crate::pgo::start();
     register_classes();
@@ -142,6 +143,16 @@ pub fn metal_layer() -> *mut AnyObject {
 
 fn ns(text: &str) -> Retained<NSString> {
     NSString::from_str(text)
+}
+
+/// The page's view, or null before there is one.
+pub fn root_view() -> *mut AnyObject {
+    let controller = ROOT_CONTROLLER.load(Ordering::Acquire);
+    if controller.is_null() {
+        return controller;
+    }
+    // SAFETY: a live UIViewController; its view is made.
+    unsafe { msg_send![controller, view] }
 }
 
 /// `view.<anchor>` pinned to `other.<anchor>` plus `constant`.
@@ -198,6 +209,7 @@ unsafe fn make_ui(scene: *mut AnyObject, target: *mut AnyObject) {
 
         crate::pad::start(target);
         crate::status::start(target);
+        crate::room_ask::start(target);
         let status = crate::status::make_label();
         let sync_button = button("Sync", target, sel!(sync:));
         let stages = stack(&[
@@ -347,6 +359,8 @@ enum Stage {
     Sync,
     Checks,
     Boot,
+    /// 'Start anyway': a boot whatever room there is.
+    BootAnyway,
     /// The compile-once stage (`baremetal_gpu::native::compile_once`): the title's pipelines made
     /// ahead into archive files, never while a title runs. Also after a sync, while the synced
     /// list is not gone through.
@@ -377,14 +391,14 @@ fn start_stage(stage: Stage) {
                     false
                 }
                 Stage::Checks => checks(layer, true),
-                Stage::Boot => true,
+                Stage::Boot | Stage::BootAnyway => true,
                 Stage::Compile => {
                     compile_once_stage();
                     false
                 }
             };
             if boot_next {
-                boot(layer);
+                boot(layer, stage == Stage::BootAnyway);
             }
             STARTED.store(false, Ordering::SeqCst);
         });
@@ -780,8 +794,13 @@ fn launch_checks(layer: *mut AnyObject) -> bool {
     failed == 0 && missing.is_empty() && autoboot && !BOOTED.load(Ordering::SeqCst)
 }
 
-/// The boot stage: starts the title and waits for it.
-fn boot(layer: *mut AnyObject) {
+/// 'Start anyway' on the page's question.
+pub fn start_anyway() {
+    start_stage(Stage::BootAnyway);
+}
+
+/// The boot stage: starts the title and waits for it. `anyway`: with however little room.
+fn boot(layer: *mut AnyObject, anyway: bool) {
     let missing = crate::boot::missing_pieces();
     if !missing.is_empty() {
         logln!("boot: not possible with what is on the phone:");
@@ -790,13 +809,20 @@ fn boot(layer: *mut AnyObject) {
         }
         return;
     }
-    if BOOTED.swap(true, Ordering::SeqCst) {
+    // Only the one stage at a time comes here, so nothing sets it between this look and the store below.
+    if BOOTED.load(Ordering::SeqCst) {
         logln!(
             "boot: a title was already started in this process; close the app and open it again to boot again"
         );
         return;
     }
     fetch_settings();
+    // After the settings: the limit is one of them.
+    if let Err(short) = crate::room_watch::may_start(anyway) {
+        crate::room_ask::show(short);
+        return;
+    }
+    BOOTED.store(true, Ordering::SeqCst);
     crate::log::stage_begin("boot");
     crate::vpad::show_at_boot();
     audio_session();
@@ -1361,6 +1387,7 @@ unsafe fn add_actions(class: &mut ClassBuilder) {
         );
         crate::pad::add_method(class);
         crate::status::add_method(class);
+        crate::room_ask::add_methods(class);
     }
 }
 

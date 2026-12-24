@@ -148,6 +148,7 @@ pub fn run(layer: *mut std::ffi::c_void) -> Result<u32, String> {
         baremetal_platform::mem::footprint() >> 20,
         baremetal_platform::mem::available().map_or(0, |a| a >> 20)
     );
+    crate::room_watch::game_starts();
     let mut start = launch::Start::new(
         layer,
         &crate::data::documents(),

@@ -23,8 +23,9 @@ pub const NO_LOAD: &str = "no-load";
 pub const PREFIX: &str = "once-";
 /// The most bytes of archive files the stage writes, unless [`LIMITS`] says other.
 pub const ARCHIVE_GB: f64 = 4.0;
-/// The free space the stage leaves on the phone, unless [`LIMITS`] says other.
-pub const KEEP_FREE_GB: f64 = 6.0;
+/// The free space the stage leaves on the phone, unless [`LIMITS`] says other. More than the 7,000 MB the app asks for
+/// before it starts the game (`BAREMETAL_START_ROOM_MB`; a GB is 2^30 here): the stage must not take the room for it.
+pub const KEEP_FREE_GB: f64 = 7.0;
 
 const GB: f64 = (1u64 << 30) as f64;
 
@@ -130,12 +131,13 @@ mod tests {
     #[test]
     fn limits_take_their_defaults_unless_the_file_names_others() {
         let gib = 1u64 << 30;
-        assert_eq!(Limits::parse(""), Limits { archive_bytes: 4 * gib, keep_free: 6 * gib });
+        assert_eq!(Limits::parse(""), Limits { archive_bytes: 4 * gib, keep_free: 7 * gib });
+        assert!(Limits::parse("").keep_free > 7_000_000_000, "what the stage leaves is enough to start the game");
         let l = Limits::parse("# from the PC\narchive_gb = 8\nkeep_free_gb=2.5\nother=1\n");
         assert_eq!(l, Limits { archive_bytes: 8 * gib, keep_free: 5 * gib / 2 });
         // Not understood, negative or not finite: the default; the last good line wins.
         let l = Limits::parse("archive_gb=lots\nkeep_free_gb=-1\narchive_gb=NaN\n");
-        assert_eq!(l, Limits { archive_bytes: 4 * gib, keep_free: 6 * gib });
+        assert_eq!(l, Limits { archive_bytes: 4 * gib, keep_free: 7 * gib });
         assert_eq!(Limits::parse("archive_gb=1\narchive_gb=2").archive_bytes, 2 * gib);
         assert_eq!(Limits::parse("archive_gb=0").archive_bytes, 0);
     }

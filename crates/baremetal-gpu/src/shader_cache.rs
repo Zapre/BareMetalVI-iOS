@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use baremetal_metal::packed_cache::{Counts, PackedCache, Served, Source};
 use baremetal_pipeline::{Cache, Converter};
 use baremetal_shader::emit::HostShader;
 
@@ -44,14 +45,20 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// This translator's folder of the translation map (module docs), if there is a map.
 struct TranslationMap {
     root: PathBuf,
-    packed: Option<baremetal_metal::packed_cache::PackedCache>,
+    packed: Option<PackedCache>,
     used: Option<MapUse>,
+    /// Where the look-ups ended.
+    served: Served,
 }
 
 impl TranslationMap {
     fn open(root: PathBuf, direct: Option<&Path>) -> Self {
-        let packed = baremetal_metal::packed_cache::PackedCache::in_dir(&root);
-        Self { root, packed, used: direct.map(MapUse::new) }
+        let packed = PackedCache::in_dir(&root);
+        Self { root, packed, used: direct.map(MapUse::new), served: Served::new() }
+    }
+
+    fn served(&self) -> Counts {
+        self.served.now(self.packed.as_ref().map(PackedCache::entries))
     }
 
     fn present(&self, key: &baremetal_pipeline::CacheKey, include_unused: bool) -> bool {
@@ -200,6 +207,12 @@ fn from_map_in(map: &std::path::Path, key: &baremetal_pipeline::CacheKey) -> Opt
 /// Entries taken from the translation map since the start.
 pub fn map_hits() -> u64 {
     MAP_HITS.load(Ordering::Relaxed)
+}
+
+/// Where the look-ups of translations ended since the start; `None` without a map. One that is not found is
+/// translated on the phone.
+pub fn served() -> Option<Counts> {
+    MAP.get().map(TranslationMap::served)
 }
 
 /// The containers the native host bound, by their short hash, one per line, in the order of
@@ -398,12 +411,17 @@ fn native_cached(
             let bytes = p.read(&key.to_hex())?;
             decode(unseal(&bytes)?)
         });
+        if packed.is_none() && map.packed.as_ref().is_some_and(|p| p.contains(&key.to_hex())) {
+            map.served.count_unusable();
+        }
         if packed.is_none() && map.used.is_some()
             && let Some(shader) = std::fs::read(cache.path_for(&key)).ok().and_then(|b| decode(unseal(&b)?))
         {
             HITS.fetch_add(1, Ordering::Relaxed);
+            map.served.count(Source::Own);
             return (shader, true);
         }
+        let source = if packed.is_some() { Source::Packed } else { Source::Loose };
         let mapped = packed.or_else(|| {
             map.used.as_ref()?;
             let bytes = std::fs::read(map_path_in(&map.root, &key)).ok()?;
@@ -415,13 +433,16 @@ fn native_cached(
             }
             map_hit();
             HITS.fetch_add(1, Ordering::Relaxed);
+            map.served.count(source);
             return (shader, true);
         }
     }
     // The direct path already tried the map. A malformed entry must
     // never get copied through the converter during a repair attempt.
     let import = map.used.is_none().then_some(map.root.as_path());
-    cached_importing(cache, &native_key(settings), container, translate, import)
+    let made = cached_importing(cache, &native_key(settings), container, translate, import);
+    map.served.count(if made.1 { Source::Own } else { Source::Nowhere });
+    made
 }
 
 /// What the slow-translation line names a translation by: the container's short hash (as the
@@ -888,6 +909,41 @@ mod tests {
         assert_eq!(std::fs::read(&loose).unwrap(), bad);
         assert_eq!(read(), (Ok(shader()), true));
         assert_eq!(decode(unseal(&std::fs::read(&native).unwrap()).unwrap()), Some(Ok(shader())));
+    }
+
+    /// The same order, as the app's line of the shader files counts it: one that falls back from a damaged pack must
+    /// not look like one that never needed it.
+    #[test]
+    fn a_translation_is_counted_where_it_was_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, root) = (temp.path().join("build"), temp.path().join("map"));
+        let cache = Cache::open(dir.join("translated")).unwrap();
+        let key = lookup_key(b"input", "settings");
+        let (native, loose) = (cache.path_for(&key), map_path_in(&root, &key));
+        for file in [&native, &loose] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let sealed = seal(encode(&Ok(shader())));
+        // What one look-up of `map` counts: packed, made here, loose, not found, unusable in the pack.
+        let read = |map: &TranslationMap| {
+            let before = map.served();
+            assert_eq!(native_cached(&cache, Some(map), b"input", "settings", |_| Ok(shader())).0, Ok(shader()));
+            let came = map.served().since(&before);
+            let [packed, own, away, missing] = [Source::Packed, Source::Own, Source::Loose, Source::Nowhere].map(|s| came.of(s));
+            [packed, own, away, missing, came.unusable]
+        };
+        let open = || TranslationMap::open(root.clone(), Some(&dir));
+        std::fs::write(&loose, &sealed).unwrap();
+        assert_eq!(read(&open()), [0, 0, 1, 0, 0]);
+        write_packed(&root, &key, &sealed);
+        let map = open();
+        assert_eq!((read(&map), read(&map)), ([1, 0, 0, 0, 0], [1, 0, 0, 0, 0]));
+        assert_eq!(map.served().to_string(), "2 packed (pack of 1, 0 unusable), 0 made here, 0 loose, 0 not found");
+        write_packed(&root, &key, b"cut");
+        assert_eq!(read(&open()), [0, 0, 1, 0, 1]);
+        std::fs::remove_file(&loose).unwrap();
+        assert_eq!(read(&open()), [0, 0, 0, 1, 1], "translated on the phone");
+        assert_eq!(read(&open()), [0, 1, 0, 0, 1], "and found there the next time");
     }
 
     #[test]
