@@ -25,8 +25,8 @@ none is: the title keeps the records of all things in the world in one of 65,535
 table is read once a submission, whichever programs pick from it. Its textures are named every 8 submissions, and at once
 when its bytes or one of the heap entries it names changed; a copy of it at another address is the same table. A texture
 named this way is read again whenever its memory changed, however often that is, and before others: a page keeps what it is
-composed of. A list that waits and is scanned on its own names them once itself. Submissions prepared on helper threads (`BAREMETAL_SUBMIT_AHEAD`) do
-not follow them.
+composed of. A list that waits and is scanned on its own names them once itself. The helper thread of
+`BAREMETAL_SUBMIT_AHEAD` does not follow them; the submit thread does so for its lists.
 
 ## Measured effect
 

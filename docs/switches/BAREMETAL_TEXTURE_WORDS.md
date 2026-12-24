@@ -17,8 +17,8 @@ On. The analysis of the programs runs either way.
 `0`: these indices are not followed, as before.
 
 An index picked per pixel is followed for the first 16 material slots, as the other stepped indices are. The textures of one
-material are named every 8 submissions, not at each draw. Submissions prepared on helper threads
-(`BAREMETAL_SUBMIT_AHEAD`) do not follow them.
+material are named every 8 submissions, not at each draw. The helper thread of
+`BAREMETAL_SUBMIT_AHEAD` does not follow them; the submit thread does so for its lists.
 
 ## Measured effect
 
