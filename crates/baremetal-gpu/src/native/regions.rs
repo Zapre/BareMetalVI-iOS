@@ -95,8 +95,9 @@ pub fn reachable(pieces: &[Piece]) -> FxHashMap<usize, Vec<u64>> {
 }
 
 /// The pages of a piece, and its place among those of its pool.
-struct Span {
-    pool: u32,
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pub(super) pool: u32,
     /// The shortest CPU-only piece over a page decides, so they come by length: twice that and one. A
     /// piece for the GPU counts over CPU-only ones of `pages / SPECIFIC + 1` pages and more, and comes
     /// right before those.
@@ -106,7 +107,7 @@ struct Span {
 }
 
 impl Span {
-    fn of(pool: u32, p: &Piece) -> Self {
+    pub(super) fn of(pool: u32, p: &Piece) -> Self {
         // A pool has fewer than 2^31 pages: that would be 128 TiB.
         let (first, last) = ((p.offset / PAGE) as u32, ((p.offset + (p.len - 1)) / PAGE) as u32);
         let pages = last - first + 1;
@@ -114,8 +115,22 @@ impl Span {
         Self { pool, order, first, last }
     }
 
+    /// The next piece in order, over what those before it left.
+    fn over(&self, seen: &mut [[u64; 2]], reach: &mut [u64]) {
+        if self.order.is_multiple_of(2) {
+            self.words().for_each(|(i, w)| seen[i][0] |= w);
+        } else {
+            for (i, w) in self.words() {
+                let [gpu, cpu] = &mut seen[i];
+                // The first CPU-only piece over a page: the GPU has it if it counts over this one.
+                reach[i] |= w & !*cpu & *gpu;
+                *cpu |= w;
+            }
+        }
+    }
+
     /// The words of a pool's bits the pages are in, with their bits.
-    fn words(&self) -> impl Iterator<Item = (usize, u64)> {
+    pub(super) fn words(&self) -> impl Iterator<Item = (usize, u64)> {
         let (lo, hi) = ((self.first / 64) as usize, (self.last / 64) as usize);
         let (left, right) = (u64::MAX << (self.first % 64), u64::MAX >> (63 - self.last % 64));
         (lo..hi + 1).map(move |i| {
@@ -125,22 +140,42 @@ impl Span {
     }
 }
 
+/// The order of a piece for the GPU under [`SPECIFIC`] pages, which counts over every CPU-only one,
+/// and of a CPU-only piece of one page, which counts over every other for the GPU.
+pub(super) const SHORT: u32 = 2;
+pub(super) const ONE_HIDDEN: u32 = 3;
+
+impl Span {
+    pub(super) fn order(&self) -> u32 {
+        self.order
+    }
+
+    pub(super) fn word_range(&self) -> std::ops::RangeInclusive<usize> {
+        (self.first / 64) as usize..=(self.last / 64) as usize
+    }
+}
+
+/// [`shown`] where the pages of the [`SHORT`] and [`ONE_HIDDEN`] pieces are given as bits a word,
+/// `[short, hidden]`, and `rest` holds the others, in any order.
+pub(super) fn shown_of(mut words: Vec<[u64; 2]>, rest: &mut [Span]) -> Vec<u64> {
+    let len = rest.iter().map(|s| s.last as usize / 64 + 1).max().unwrap_or(0).max(words.len());
+    words.resize(len, [0; 2]);
+    let mut reach: Vec<u64> = words.iter().map(|[short, hidden]| short & hidden).collect();
+    rest.sort_unstable_by_key(|s| s.order);
+    for s in rest {
+        s.over(&mut words, &mut reach);
+    }
+    reach.iter_mut().zip(&words).for_each(|(reach, [gpu, cpu])| *reach |= gpu & !cpu);
+    reach
+}
+
 /// The pages of one pool the GPU can reach, of its pieces in order.
 fn shown(spans: &[Span]) -> Vec<u64> {
     let len = spans.iter().map(|s| s.last / 64 + 1).max().unwrap_or(0) as usize;
     // Of each word of pages: those of a piece for the GPU so far, and those of a CPU-only one.
     let (mut seen, mut reach) = (vec![[0u64; 2]; len], vec![0u64; len]);
     for s in spans {
-        if s.order % 2 == 0 {
-            s.words().for_each(|(i, w)| seen[i][0] |= w);
-        } else {
-            for (i, w) in s.words() {
-                let [gpu, cpu] = &mut seen[i];
-                // The first CPU-only piece over a page: the GPU has it if it counts over this one.
-                reach[i] |= w & !*cpu & *gpu;
-                *cpu |= w;
-            }
-        }
+        s.over(&mut seen, &mut reach);
     }
     reach.iter_mut().zip(&seen).for_each(|(reach, [gpu, cpu])| *reach |= gpu & !cpu);
     reach

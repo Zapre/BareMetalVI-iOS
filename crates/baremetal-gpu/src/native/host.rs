@@ -5744,6 +5744,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (views_changed, views) = super::give_back::pager_views();
         let made_for = (generation, views_changed);
         let views = if hide_free { views } else { Vec::new() };
+        let mode = page_chunks::Mode::read();
+        let mut by_groups = None;
         if maps.len() >= 8192 {
             // The mapping slice may already be older than the live table.
             // Take only edits through this slice. Classify the dirty groups
@@ -5760,12 +5762,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else { 0 };
                     Some((view.as_ref(), edits, visibility))
                 });
-                self.page_chunks.borrow_mut().update(maps, &views, prior, |starts| {
+                let mut cache = self.page_chunks.borrow_mut();
+                cache.mode = mode;
+                cache.update(maps, &views, prior, |starts| {
                     if hide_cpu { super::cpu_kind::cpu_only_snapshot(starts.iter().copied()) }
                     else { (0, vec![false; starts.len()]) }
                 })
             };
-            if let Some(next) = next {
+            if mode == page_chunks::Mode::Verify {
+                by_groups = next;
+            } else if let Some(next) = next {
                 let view = Rc::new(next);
                 *self.page_view.borrow_mut() = Some((made_for, view.clone()));
                 return view;
@@ -5797,6 +5803,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for_gpu.shrink_to_fit();
         }
         let view = Rc::new(PageView { visibility, reach: super::regions::reachable(&pieces), for_gpu: Rc::new(for_gpu), paged });
+        // `verify`. A protection between the two walks says nothing of either.
+        if by_groups.is_some_and(|v| v.visibility == visibility && !page_chunks::same(&v, &view)) {
+            *self.page_chunks.borrow_mut() = page_chunks::Cache::default();
+        }
         *self.page_view.borrow_mut() = Some((made_for, view.clone()));
         view
     }
