@@ -3,22 +3,27 @@
 pub mod board;
 pub mod judge;
 pub mod pace;
+pub mod turn;
 pub mod view;
 pub mod warp;
 
-/// What `BAREMETAL_SMOOTH` asks for: `<pictures a second>[:<steps behind>]`.
+/// What `BAREMETAL_SMOOTH` asks for: `<pictures a second>[:<steps behind>[:<late turn>]]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub per_second: f64,
     /// How many of the title's steps the moment shown is behind a picture when that comes
     /// ([`pace::Timeline::new`]).
     pub behind: f64,
+    /// Whether a picture is turned by the stick as it goes to the screen ([`turn`]).
+    pub late: turn::Late,
 }
 
 /// The title's camera follows its player from about this far (metres), until its pictures tell
 /// ([`judge::Fit::follow`]). A guess of ours: it only matters for what goes along with a camera while
 /// its turn changes.
 pub const FOLLOW: f32 = 4.0;
+
+const WANT: &str = "<10-120>[:<0-1>[:watch|turn|turn<2-25>]]";
 
 impl Settings {
     /// `Ok(None)`: not asked for.
@@ -27,15 +32,20 @@ impl Settings {
         if matches!(text, "" | "0" | "off") {
             return Ok(None);
         }
-        let mut parts = text.splitn(2, ':');
+        let mut parts = text.splitn(3, ':');
         let number = |part: Option<&str>, or: f64, from: f64, to: f64| match part.map(str::parse) {
             None => Ok(or),
             Some(Ok(v)) if (from..=to).contains(&v) => Ok(v),
-            Some(_) => Err(format!("BAREMETAL_SMOOTH={text}: want <10-120>[:<0-1>]")),
+            Some(_) => Err(format!("BAREMETAL_SMOOTH={text}: want {WANT}")),
         };
         Ok(Some(Settings {
             per_second: number(parts.next(), 30.0, 10.0, 120.0)?,
             behind: number(parts.next(), 1.0, 0.0, 1.0)?,
+            late: match parts.next().map(turn::Late::parse) {
+                None => turn::Late::Off,
+                Some(Some(late)) => late,
+                Some(None) => return Err(format!("BAREMETAL_SMOOTH={text}: want {WANT}")),
+            },
         }))
     }
 }
@@ -69,7 +79,7 @@ impl Kernels {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kernels, Settings};
+    use super::{Kernels, Settings, turn};
 
     /// One step that goes wrong is enough, whichever it is.
     #[test]
@@ -87,15 +97,47 @@ mod tests {
 
     #[test]
     fn the_switch_names_a_rate_and_how_far_behind() {
-        let some = |per_second, behind| Ok(Some(Settings { per_second, behind }));
+        let late = turn::Late::Off;
+        let some = |per_second, behind| {
+            Ok(Some(Settings {
+                per_second,
+                behind,
+                late,
+            }))
+        };
         // Alone, a rate shows moments between two pictures only.
         assert_eq!(Settings::parse("30"), some(30.0, 1.0));
         assert_eq!(Settings::parse(" 60:0.25 "), some(60.0, 0.25));
         assert_eq!(Settings::parse("30:0.5"), some(30.0, 0.5));
+        // A third word turns the pictures by the stick; without it nothing of that is on.
+        let turned = |text: &str| Settings::parse(text).map(|s| s.map(|s| s.late));
+        assert_eq!(
+            turned("30:1:turn"),
+            Ok(Some(turn::Late::Turn { share: turn::SHARE }))
+        );
+        assert_eq!(
+            turned("24:1:turn15"),
+            Ok(Some(turn::Late::Turn { share: 0.15 }))
+        );
+        assert_eq!(turned("30:1:watch"), Ok(Some(turn::Late::Watch)));
+        assert_eq!(
+            Settings::parse("30:0.8:turn").map(|s| s.map(|s| s.behind)),
+            Ok(Some(0.8))
+        );
         for off in ["", "0", "off"] {
             assert_eq!(Settings::parse(off), Ok(None));
         }
-        for bad in ["yes", "5", "30:2", "30:", "NaN", "30:0.5:4"] {
+        for bad in [
+            "yes",
+            "5",
+            "30:2",
+            "30:",
+            "NaN",
+            "30:0.5:4",
+            "30:1:",
+            "30:1:turn:2",
+            "30:turn",
+        ] {
             assert!(Settings::parse(bad).is_err(), "{bad}");
         }
     }

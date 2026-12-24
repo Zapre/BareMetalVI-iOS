@@ -903,11 +903,14 @@ pub fn set_live_pad(snapshot: ControllerSnapshot) {
     if !LIVE_INPUT.load(Ordering::Relaxed) {
         return;
     }
+    // The pictures shown may turn with the stick before the title's own do.
+    baremetal_gpu::native::smooth::stick(snapshot.right_x, snapshot.right_y);
     *lock(&LIVE_PAD) = pad_from_snapshot(snapshot);
 }
 
 /// Clears the live macOS controller state (on disconnect or window focus loss).
 pub fn release_live_pad() {
+    baremetal_gpu::native::smooth::stick(0.0, 0.0);
     *lock(&LIVE_PAD) = PadState::default();
 }
 

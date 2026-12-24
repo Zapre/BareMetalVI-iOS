@@ -163,6 +163,8 @@ impl<S: Shot> Board<S> {
             .map(|(now, was)| Warp::new(&now, &was, -1.0, follow));
         let believed = view.filter(|_| inner.trust.believed);
         let number = inner.line.handed_over(now, believed, seen.is_some());
+        // The late turn learns from the cameras the pictures agree with (`turn.rs`).
+        super::turn::frame(number, believed);
         inner.handed.push_back(Handed {
             number,
             planes: seen.map(|s| s.0),
@@ -298,7 +300,9 @@ impl<S: Shot> Board<S> {
         let mut inner = self.lock();
         let mut shown = inner.line.show(now)?;
         let at = inner.pictures.iter().position(|p| p.0 == shown.number)?;
-        if last.replace((shown.number, shown.ahead)) == Some((shown.number, shown.ahead)) {
+        let same = last.replace((shown.number, shown.ahead)) == Some((shown.number, shown.ahead));
+        // A picture that stands is drawn again only while the stick turns it (`turn.rs`).
+        if same && !super::turn::busy() {
             return None;
         }
         let shot = inner.pictures[at].1.clone();
