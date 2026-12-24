@@ -639,7 +639,22 @@ impl Field<'_> {
         cell: [i32; 2],
     ) -> Way {
         let mut way = self.leads(warp, older, marks, cell);
-        way.trust *= self.steady(loose, cell);
+        let mut steady = self.steady(loose, cell);
+        if steady < 1.0 {
+            // The nearer picture as it is would show what is here in it, which may be shown where it
+            // is at this moment too, beside what is not explained: a lamp post stood there twice.
+            let (thing, carries) = if 1.0 + warp.ahead < 0.5 {
+                (older.flows[self.index(cell)], older.warp)
+            } else {
+                (self.flow_at(cell), warp)
+            };
+            let (at, grown) = carries.lands(centre(self.size, cell), thing);
+            let at = self.cell(at);
+            if thing.explained() && grown > 0.0 && self.holds(at) {
+                steady = steady.max(self.steady(loose, at));
+            }
+        }
+        way.trust *= steady;
         way
     }
 
@@ -1396,8 +1411,44 @@ mod tests {
                 }
             }
             assert_eq!(all, 432);
-            let fits = if walls == 100 { wall > walls } else { wall == walls };
+            let fits = if walls == 100 {
+                wall > walls
+            } else {
+                wall == walls
+            };
             assert!(fits, "{ahead}: {wall} of {all}");
+        }
+    }
+
+    /// A lamp post the camera drives past, beside much that no movement explains: it is told well, so
+    /// it is where it is at each moment, and nowhere else, not even in what stays as it is around.
+    #[test]
+    fn a_thing_told_well_stands_nowhere_twice() {
+        let by = 0.15;
+        let post = |p: [f32; 2], t: f32| (p[0] - 0.35 - by * t).abs() < 0.03;
+        // Right of it everything changes, whatever the vectors say.
+        let paint = |p: [f32; 2], t: f32| match post(p, t) {
+            true => [0.9, 0.1, 0.1],
+            false if p[0] > 0.6 => cloth([p[0] * (1.0 + t), p[1]]).map(|c| 0.2 + 0.2 * c),
+            false => [0.3, 0.3, 0.3],
+        };
+        let says = |p: [f32; 2], t: f32| match post(p, t) {
+            true => (0.5, Some([-by, 0.0])),
+            false => (0.1, Some([0.0, 0.0])),
+        };
+        let two = Two::new(paint, says);
+        for ahead in [-0.4, -0.25] {
+            let shown = two.shown(ahead, false);
+            let red = |(_, c): &&([f32; 2], [f32; 3])| c[0] > 0.6;
+            let is = shown.iter().filter(red).count();
+            let is_there = shown.iter().filter(red);
+            let off = |q: [f32; 2]| (q[0] - 0.35 - by * (1.0 + ahead)).abs();
+            let elsewhere = is_there.filter(|(q, _)| off(*q) > 0.05).count();
+            assert!(is > 0, "{ahead}: gone");
+            assert!(
+                elsewhere * 20 < is,
+                "{ahead}: {elsewhere} of {is} elsewhere"
+            );
         }
     }
 
