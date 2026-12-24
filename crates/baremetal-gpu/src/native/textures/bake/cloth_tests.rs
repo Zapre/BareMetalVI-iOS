@@ -143,3 +143,13 @@ fn the_switch_lists_shaders() {
         assert!(named(off).is_empty(), "{off:?}");
     }
 }
+
+/// People are drawn with mesh pipelines, whose name has the mesh shader alone (`render_pipe`): the pixel
+/// shader's hash finds none of them.
+#[test]
+fn a_mesh_pipeline_is_named_by_its_mesh_shader() {
+    let programs = named(Some("aca064965cbaebb7,33298f350b29352f"));
+    assert_eq!(program_of(&programs, "mesh 33298f350b29352f"), Some(1));
+    assert_eq!(program_of(&programs[..1], "mesh 33298f350b29352f"), None);
+    assert_eq!(program_of(&programs, "vertex 51ff151f75cd5759 pixel aca064965cbaebb7"), Some(0));
+}

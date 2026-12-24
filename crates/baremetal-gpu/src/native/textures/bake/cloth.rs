@@ -1,7 +1,11 @@
 //! `BAREMETAL_TRACE_CLOTH=<hash>[,<hash>...]` (diagnostics, off by default): what draws with those
-//! pixel shaders take the colour of people's cloth from.
+//! shaders take the colour of people's cloth from.
 //!
-//! Such a shader (`aca064965cbaebb7` is one) samples a mask, whose heap index is the first word of the
+//! The hashes are looked for in the pipeline's name ([`Binding::name`]), and a mesh pipeline's name has
+//! its mesh shader only: a cloth pixel shader drawn from a mesh one is named by the mesh shader it is
+//! linked with (the "first bind" lines of any log have both).
+//!
+//! Such a pixel shader (`aca064965cbaebb7`, with mesh `33298f350b29352f`, is one) samples a mask, whose heap index is the first word of the
 //! material's block in a raw buffer, and looks up its green in a row of a small colour table, with two
 //! more rows blended over it by red and blue. The colour table is in a bound table, and beside it is a
 //! 48-byte constant buffer with the three row numbers in the bytes at 4 (255: no row). A shirt went from
@@ -100,6 +104,11 @@ fn named(list: Option<&str>) -> Vec<String> {
     list.unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| h.len() >= 4).collect()
 }
 
+/// Place in `programs` of the first shader the pipeline called `name` has in its name.
+fn program_of(programs: &[String], name: &str) -> Option<usize> {
+    programs.iter().position(|h| name.contains(h.as_str()))
+}
+
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Looks at the cloth draws of what was just encoded (module docs).
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -117,7 +126,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for cmd in executed.iter().flatten().flat_map(|l| &l.cmds) {
             let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), .. } = cmd else { continue };
             if last.0 != Rc::as_ptr(b) {
-                last = (Rc::as_ptr(b), programs.iter().position(|h| b.name.contains(h.as_str())));
+                last = (Rc::as_ptr(b), program_of(programs, &b.name));
             }
             let Some(program) = last.1 else { continue };
             let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?))));

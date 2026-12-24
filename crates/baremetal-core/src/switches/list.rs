@@ -677,7 +677,7 @@ super::switches! {
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CLOTH: List = "unset", Gpu, Diagnostic, Value,
-        "Comma list of shader hashes: a line when a cloth draw's rows, colour table or mask change (at most 8 a second)";
+        "Hashes of mesh shaders (no mesh: vertex or pixel): a line when a cloth draw's rows, colour table or mask change";
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
     TRACE_CREATE: Int = "off", Gpu, Diagnostic, Value,
