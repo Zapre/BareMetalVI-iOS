@@ -898,16 +898,28 @@ pub fn set_live_input(front: bool) {
     }
 }
 
+/// The right stick as far as it turns the title's camera. While LB or an arrow is held it does not:
+/// they open something for as long as they are down (the weapons, the partner, the radio, the way,
+/// the phone's camera), and the stick points into that. It then counts as let go.
+fn looking_stick(s: &ControllerSnapshot) -> [f32; 2] {
+    let elsewhere = s.left_shoulder || s.up || s.down || s.left || s.right;
+    if elsewhere { [0.0; 2] } else { [s.right_x, s.right_y] }
+}
+
 /// Updates the live macOS controller state from a `GCExtendedGamepad` snapshot.
 pub fn set_live_pad(snapshot: ControllerSnapshot) {
     if !LIVE_INPUT.load(Ordering::Relaxed) {
         return;
     }
+    // The pictures shown may turn with the stick before the title's own do.
+    let [x, y] = looking_stick(&snapshot);
+    baremetal_gpu::native::turn_stick(x, y);
     *lock(&LIVE_PAD) = pad_from_snapshot(snapshot);
 }
 
 /// Clears the live macOS controller state (on disconnect or window focus loss).
 pub fn release_live_pad() {
+    baremetal_gpu::native::turn_stick(0.0, 0.0);
     *lock(&LIVE_PAD) = PadState::default();
 }
 
@@ -2169,6 +2181,30 @@ mod tests {
         lock(&LIVE_MOUSE).look.motion(10.0, 0.0);
         release_live_mouse();
         assert_eq!(read().right_x, 0.0);
+    }
+
+    /// A wheel held open takes the right stick: the pictures shown must not turn with it, and the title
+    /// still gets it.
+    #[test]
+    fn the_stick_turns_no_picture_while_something_is_held_open() {
+        let stick = ControllerSnapshot { right_x: 1.0, right_y: -0.5, ..Default::default() };
+        assert_eq!(looking_stick(&stick), [1.0, -0.5]);
+        // Aiming, shooting and running, the stick still looks.
+        let busy = ControllerSnapshot { left_trigger: 1.0, right_trigger: 1.0, a: true, ..stick };
+        assert_eq!(looking_stick(&busy), [1.0, -0.5]);
+        let held: [fn(&mut ControllerSnapshot); 5] = [
+            |s| s.left_shoulder = true,
+            |s| s.up = true,
+            |s| s.down = true,
+            |s| s.left = true,
+            |s| s.right = true,
+        ];
+        for hold in held {
+            let mut open = stick;
+            hold(&mut open);
+            assert_eq!(looking_stick(&open), [0.0, 0.0]);
+            assert_eq!(pad_from_snapshot(open).right_x, 1.0);
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //! again only once nobody holds it.
 
 mod check;
+mod late;
+mod late_shader;
 mod screen;
 mod shader;
 
@@ -18,6 +20,8 @@ use crate::gfx::{Encoding, Texture};
 use crate::metal::{Metal, Queue};
 use baremetal_backend::smooth::board::{Board, FlowOf, Kept, PICTURES, Shot};
 use baremetal_backend::smooth::judge::{Fit, ROWS, fit, half, row};
+use baremetal_backend::smooth::pace::STEP;
+use baremetal_backend::smooth::turn;
 use baremetal_backend::smooth::view::View;
 use baremetal_backend::smooth::warp::{Flow, ONE_SHOT, Warp};
 use baremetal_backend::smooth::{FOLLOW, Settings};
@@ -607,7 +611,13 @@ fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings) -> Result<(), Strin
         taken: AtomicU32::new(0),
         tally: Mutex::default(),
     }));
-    screen::spawn(hub, m, layer, library, settings.per_second)?;
+    // The longest step of the title's world in a frame: what a slow frame turns its camera for.
+    let step = baremetal_core::switches::WORLD_STEP_MS.var().ok();
+    let step = step.and_then(|ms| ms.trim().parse::<f64>().ok());
+    let step = step.filter(|ms| *ms > 0.0).map_or(STEP[1], |ms| ms / 1.0e3);
+    turn::start(settings.late, step);
+    let turner = late::Turner::new(&m.dev, settings.late, layer.pixelFormat());
+    screen::spawn(hub, m, layer, library, settings.per_second, turner)?;
     // Only now that there is somebody to show them do the title's pictures go there.
     let _ = HUB.set(hub);
     Ok(())

@@ -159,6 +159,11 @@ pub mod memory;
 pub use memory::{set_pool_release_hook, watch_value_writes, what_covers};
 /// The title's camera, for `smooth::set_camera`.
 pub use baremetal_backend::smooth::view::View;
+
+/// The right stick as the controller gives it, for the late turn of the pictures shown
+/// (`BAREMETAL_SMOOTH=<rate>:<behind>:turn`). Off, one load of a pointer that is not set. Here and not
+/// in `smooth`, which is not built without Metal: the pad's side is.
+pub use baremetal_backend::smooth::turn::stick as turn_stick;
 #[cfg(any(test, target_vendor = "apple"))]
 pub(crate) mod off_lock;
 #[cfg(target_vendor = "apple")]

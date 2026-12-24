@@ -183,6 +183,8 @@ struct Screen {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Library,
     carrier: Carrier,
+    /// Turns each picture by the stick as it is drawn, if asked for (`late.rs`).
+    turner: Option<late::Turner>,
     drawings: Vec<(MTLPixelFormat, Drawing)>,
     drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
     /// Seconds from one picture to the next.
@@ -259,11 +261,16 @@ impl Screen {
         }
         let interface = f32::from(u8::from(shot.interface.is_some()));
         let planes = [interface, 0.0, 0.0, 0.0];
+        let (dev, format) = (&self.dev, target.pixelFormat());
+        let turner = self.turner.as_mut();
+        let turned = turner.is_some_and(|t| t.set(dev, &e, format, next, planes));
         // SAFETY: the 16 bytes of `planes`, copied before the call returns; then three vertices, no
         // vertex buffers.
         unsafe {
-            let bytes = NonNull::from(&planes).cast();
-            e.setFragmentBytes_length_atIndex(bytes, size_of_val(&planes), 0);
+            if !turned {
+                let bytes = NonNull::from(&planes).cast();
+                e.setFragmentBytes_length_atIndex(bytes, size_of_val(&planes), 0);
+            }
             e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }
         e.end();
@@ -344,6 +351,7 @@ pub(super) fn spawn(
     layer: &CAMetalLayer,
     library: Library,
     per_second: f64,
+    turner: Option<late::Turner>,
 ) -> Result<(), String> {
     let queue = m.dev.newCommandQueue().ok_or("no command queue")?;
     queue.setLabel(Some(&NSString::from_str("smooth")));
@@ -356,6 +364,7 @@ pub(super) fn spawn(
         queue,
         library,
         carrier,
+        turner,
         drawings: Vec::new(),
         drawable: None,
         interval: 1.0 / per_second,
