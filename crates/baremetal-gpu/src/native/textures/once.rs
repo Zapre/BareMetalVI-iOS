@@ -21,7 +21,8 @@
 
 use super::super::host::DescriptorBackend;
 use super::super::list::{Cmd, NativeHeap, Root};
-use super::{NativeList, Title, watch};
+use super::marks::Suspect;
+use super::{FastMap, NativeList, Title, watch};
 use crate::descriptor::{View, view_records};
 use baremetal_backend::resources::{HeapKind, PresentBackend};
 use std::rc::Rc;
@@ -129,6 +130,11 @@ impl<B: PresentBackend + DescriptorBackend> Once<B> {
     /// Whether texture `key` is read once by the submission sync `serial` is for.
     pub(super) fn reads(&self, key: usize, serial: u64) -> bool {
         self.sources.iter().any(|&(k, at)| k == key && serial >= at && serial < at + NAMED)
+    }
+
+    /// The sources of the watched copies that are among `suspects`: nearly always none.
+    pub(super) fn watched_among(&self, suspects: &FastMap<usize, Suspect>) -> Vec<usize> {
+        self.copied.iter().map(|c| c.source).filter(|source| suspects.contains_key(source)).collect()
     }
 }
 

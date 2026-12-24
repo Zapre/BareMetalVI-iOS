@@ -782,6 +782,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             // Nor do those a page is composed of, once, behind what is drawn anew in each picture.
             looks.sort_by_key(|&key| !self.marks.is_composed(key, self.sync_serial));
         }
+        if looks.len() > 1 {
+            // Before all of them a tile whose copy into the title's map is watched: that is made again only for so
+            // many syncs, and while the ground streams in its layers are more than a sync reads.
+            let late = self.once.watched_among(&self.marks.suspects);
+            if !late.is_empty() {
+                looks.sort_by_key(|key| !late.contains(key));
+            }
+        }
         for key in looks {
             match self.differs(key, &mut left) {
                 Some(true) if !self.read_anew(key) => _ = dirty.insert(key),

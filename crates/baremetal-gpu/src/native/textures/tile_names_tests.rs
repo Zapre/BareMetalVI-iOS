@@ -529,3 +529,41 @@ fn a_tile_whose_copy_is_held_back() {
         }
     }
 }
+
+// --- beside the layers the ground's pages are composed of (`bake/words.rs`) ---
+
+/// A tile is placed over a layer that a table of records still names: the scan brings the layer back at every
+/// submission, the copies take the tile. Neither takes the place of the other in turns.
+#[test]
+fn a_tile_over_a_layer_that_is_still_named() {
+    let _retained = retained::force(false);
+    let mut c = Cells::new(SOURCES[0], Reads::of("compute 947b28df8f05e62f"), Mode::On);
+    c.neighbour();
+    let layer = c.neighbour_key();
+    c.rest(2);
+    c.fill(0x22, Fill::Read);
+    c.view();
+    c.rest(200);
+    assert!(c.t.host.is_covered(layer), "nobody named it for a while");
+    let name = |c: &mut Cells| {
+        c.t.make_for_heap_read(layer, None);
+        c.t.heap_read.insert(layer, c.t.sync_serial + 1);
+        c.t.marks.composed(layer, c.t.sync_serial);
+    };
+    let of = |c: &Cells| [layer, c.key].map(|k| c.t.textures.get(&k).map(|t| (t.serial, t.uploads)));
+    let mut was = None;
+    for i in 0..200 {
+        name(&mut c);
+        if i % 5 == 0 {
+            assert_eq!(c.copied(2 + i / 5 % 8, true), Some(0x22), "submission {i}");
+        } else {
+            c.rest(1);
+        }
+        assert!(!c.t.host.is_covered(layer) && !c.t.host.is_covered(c.key), "submission {i}");
+        if i >= 5 {
+            assert_eq!(*was.get_or_insert(of(&c)), of(&c), "made or read again at submission {i}");
+        }
+    }
+    c.t.host.release_resource(layer);
+    c.t.texture_released(layer);
+}

@@ -495,3 +495,91 @@ fn a_tile_whose_pages_all_come_late_is_copied_again() {
         s.t.texture_released(key);
     }
 }
+
+/// The layers of the ground's materials while a region streams in: every submission the title writes them all and
+/// composes pages of them, and the scan names them (`bake/words.rs`).
+struct Ground {
+    memory: Vec<u8>,
+    layers: Vec<(usize, usize)>,
+}
+
+/// As many as the table of the title's ground has, together more bytes than a sync reads again; and those of each.
+const LAYERS: usize = 321;
+const LAYER: usize = 72 << 10;
+
+impl Ground {
+    fn new(s: &mut Scene) -> Self {
+        let memory = vec![0x11u8; (LAYERS + 1) * LAYER];
+        let at = (memory.as_ptr() as usize).next_multiple_of(256);
+        let pool = PoolInfo { id: 2, base: at, len: LAYERS * LAYER, memory_entry: None };
+        s.pools.pool_created(&pool);
+        s.pools.mapped(pool.base, pool.len, &pool, 0);
+        let desc = Desc {
+            dimension: Dimension::Tex2d, width: 128, height: 140, depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        assert!(layout.size as usize > 64 << 10 && layout.size as usize <= LAYER);
+        let layers = (0..LAYERS).map(|i| {
+            let memory = (at + i * LAYER) as *const u8;
+            let info = TextureInfo { format: 28, width: 128, height: 140, size: layout.size as usize, layout: layout.clone(), memory, ..s.info.clone() };
+            let key = 0x7000_0000 + i;
+            s.t.texture_created(key, info);
+            assert!(s.t.realize(key));
+            (key, memory as usize)
+        });
+        Self { layers: layers.collect(), memory }
+    }
+
+    /// Before a submission; `first`: as `bake/words.rs` has it, they are read before what is drawn.
+    fn compose(&mut self, s: &mut Scene, value: u8, first: bool) {
+        self.memory.fill(value);
+        for &(key, at) in &self.layers {
+            marks::note(at, LAYER);
+            s.t.heap_read.insert(key, s.t.sync_serial + 1);
+            if first {
+                s.t.marks.composed(key, s.t.sync_serial);
+            }
+        }
+    }
+}
+
+/// The bytes of a tile come a moment after its copy, while the ground's layers stream in: these are read first, and
+/// are more than a sync reads. The tile does not stand behind them until nobody watches it any more: its hole
+/// in the map would stay.
+#[test]
+fn a_tile_whose_bytes_come_late_does_not_wait_behind_the_grounds_layers() {
+    for first in [false, true] {
+        let mut s = Scene::new(TILE_COPY, false, true);
+        for _ in 0..4 {
+            s.rest();
+        }
+        let mut ground = Ground::new(&mut s);
+        for value in 0..4 {
+            ground.compose(&mut s, value, first);
+            s.submit(&[]);
+        }
+        let list = s.copy(0);
+        ground.compose(&mut s, 0x71, first);
+        assert_eq!(s.submit(&[list]), 0);
+        let size = s.info.size;
+        s.memory[..size].fill(0x44);
+        marks::note(s.memory.as_ptr() as usize, size);
+        // As on the phone some 1,300 wait that nobody names, of which a sync looks at a few.
+        s.t.hear_marks();
+        for other in 0x9_0000_0000..0x9_0000_0000 + 1300 {
+            s.t.marks.suspects.insert(other, marks::Suspect::Written);
+            s.t.marks.waiting.push(other);
+        }
+        let again = (0..2 * WATCHED as u8).position(|i| {
+            ground.compose(&mut s, 0x72 + i, first);
+            // The scanner takes half a minute for its round on the phone, and is not waited for here.
+            super::super::watch(|w| w.released(TILE));
+            s.submit(&[]) > 0
+        });
+        for (key, _) in ground.layers {
+            s.t.texture_released(key);
+        }
+        assert!(again.is_some_and(|n| n < 8), "layers first {first}: copied again after {again:?} submissions");
+        assert_eq!(s.texel(), 0x44);
+    }
+}
