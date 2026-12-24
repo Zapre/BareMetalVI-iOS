@@ -76,6 +76,9 @@ const MOST: usize = 128;
 const WATCHED: u64 = 64;
 /// The same for one whose source was not.
 const WATCHED_LACKING: u64 = 1024;
+/// What a dispatch read whose source had no texture on the host at all: a view the title placed where
+/// no page is mapped yet.
+const NOTHING: (u64, u64, usize) = (0, 0, usize::MAX);
 /// Syncs a source counts as named by the submission being made: its probes and its reads are one each.
 const NAMED: u64 = 3;
 
@@ -162,6 +165,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for i in 0..self.once.copied.len() {
             let source = self.once.copied[i].source;
             self.heap_read.insert(source, stamp);
+            if self.once.copied[i].read == NOTHING {
+                let (heap, at) = self.once.copied[i].table.clone();
+                if let Some((key, placed)) = self.view_at(&heap, at) {
+                    self.make_for_heap_read(key, placed);
+                }
+            }
             if !self.once.copied[i].whole {
                 self.make_whole(source, false);
             }
@@ -200,8 +209,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// Counts what the copy of texture `key` would have lacked.
     fn count_lacking(&self, key: usize) {
-        let Some(t) = self.textures.get(&key).filter(|t| !t.kept_from_memory()) else { return };
-        if t.uploads == 0 || t.blank {
+        let Some(t) = self.textures.get(&key) else { return done(4) };
+        if t.kept_from_memory() {
+        } else if t.uploads == 0 || t.blank {
             done(4);
         } else if self.shrunk.contains(&key) {
             done(2);
@@ -279,8 +289,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let Some((key, _)) = self.view_at(&heap, at) else { continue };
             let owner = self.owner_of(key);
             let source = self.sharing_object(owner).unwrap_or(owner);
-            let Some(t) = self.textures.get(&source).filter(|t| !t.kept_from_memory()) else { continue };
-            let read = (t.serial, t.uploads, t.dropped);
+            let read = match self.textures.get(&source) {
+                Some(t) if t.kept_from_memory() => continue,
+                Some(t) => (t.serial, t.uploads, t.dropped),
+                None => NOTHING,
+            };
             if self.once.copied.len() >= MOST {
                 self.once.copied.remove(0);
             }
@@ -298,7 +311,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut list = NativeList::default();
         let mut kept = Vec::new();
         for mut c in std::mem::take(&mut self.once.copied) {
-            let Some(read) = self.textures.get(&c.source).map(|t| (t.serial, t.uploads, t.dropped)) else { continue };
+            let read = match self.textures.get(&c.source) {
+                Some(t) => (t.serial, t.uploads, t.dropped),
+                None if c.read == NOTHING => NOTHING,
+                None => continue,
+            };
             // Not from a copy the budget made small since.
             let filled = read.1 > 0 && read.2 <= c.read.2 && !self.incoming.is_coming(c.source);
             if read != c.read && filled {

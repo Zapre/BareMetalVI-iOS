@@ -330,3 +330,168 @@ fn the_trace_shows_a_tile_copy() {
     assert!(matches!(parts[1].against, Against::After), "{}", parts[1].name);
     assert!(parts[0].name.contains("512x512 R32Float of 512 uploads=1 left_off=0"), "{}", parts[0].name);
 }
+
+impl Scene {
+    /// What entry 0 shows, by the host's own record of it, and the first byte of that texture's
+    /// finest level (`None`: the entry is empty and every texel load reads zero).
+    fn seen(&self) -> (Option<usize>, Option<u8>) {
+        let shown = self.heap.shows_at(0);
+        (shown, shown.and(self.heap.heap.borrow().get(&0).map(|_| self.texel())))
+    }
+
+    /// The texture under entry 0 given up as the covered sweep (`cover`) or the budget does it.
+    fn give_up(&mut self, key: usize, cover: bool) {
+        let info = self.t.textures[&key].info.clone();
+        if cover {
+            self.t.host.cover_texture(key);
+        } else {
+            self.t.host.evict_texture(key);
+        }
+        self.t.texture_released(key);
+        self.t.pending.insert(key, info);
+        assert_eq!(self.heap.shows_at(0), None);
+        // The title's record is mirrored again meanwhile, and the empty entry gets a valid stamp.
+        let _ = self.t.host.mirror(self.records[0].as_ptr() as u64);
+        assert_eq!(self.heap.shows_at(0), None);
+    }
+
+    /// Entry 0 as a view the title placed itself at the tile's memory.
+    fn place(&mut self) -> usize {
+        let (address, at) = (self.memory.as_ptr() as u64, self.records[0].as_ptr() as u64);
+        let res = crate::resource::test_texture_at(address, (512, 512), 4, 41, Swizzle::SW_64KB_S.0, 0);
+        let words = crate::resource::texture_desc(res).unwrap();
+        let mut view = [0u32; 16];
+        (view[0], view[1], view[5]) = (41, 4, u32::MAX);
+        (view[10], view[11]) = (address as u32, (address >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, at);
+        crate::native::textures::placed_key(address, &words)
+    }
+}
+
+/// A tile whose copy is not on the host at all when its submission is made: given up as covered (its
+/// entry empty, and stamped as if that were right), given up by the budget, never made. The heap entry
+/// the dispatch reads must show it, with its texels, after the whole way of a submission.
+#[test]
+fn a_tile_that_is_not_on_the_host_is_there_for_its_copy() {
+    for form in ["covered", "budget", "never made"] {
+        let mut s = Scene::new(TILE_COPY, false, true);
+        match form {
+            "never made" => {
+                let info = s.info.clone();
+                s.t.host.forget_resource(TILE);
+                s.t.texture_released(TILE);
+                s.t.texture_created(TILE, info);
+                assert!(!s.t.textures.contains_key(&TILE));
+            }
+            _ => s.give_up(TILE, form == "covered"),
+        }
+        let list = s.copy(0);
+        s.t.submit(0x10, vec![(list, Vec::new())]);
+        assert_eq!(s.seen(), (Some(TILE), Some(0x33)), "{form}");
+        assert_eq!(s.t.textures[&TILE].uploads, 1, "{form}");
+    }
+}
+
+/// The same for a tile the title shows with a view it placed itself, which has no object.
+#[test]
+fn a_placed_tile_that_is_not_on_the_host_is_there_for_its_copy() {
+    for form in ["covered", "budget", "never seen"] {
+        let mut s = Scene::new(TILE_COPY, false, true);
+        s.t.host.forget_resource(TILE);
+        s.t.texture_released(TILE);
+        let key = s.place();
+        if form != "never seen" {
+            let list = s.copy(0);
+            s.t.submit(0x10, vec![(list, Vec::new())]);
+            assert_eq!(s.seen(), (Some(key), Some(0x33)), "made");
+            s.rest();
+            s.give_up(key, form == "covered");
+        }
+        let list = s.copy(0);
+        s.t.submit(0x10, vec![(list, Vec::new())]);
+        assert_eq!(s.seen(), (Some(key), Some(0x33)), "{form}");
+        s.t.texture_released(key);
+    }
+}
+
+/// The tile shares the host copy of an older texture over the same memory, which holds what was there
+/// before.
+#[test]
+fn a_tile_that_shares_an_old_copy_is_read_again_for_its_copy() {
+    const LATER: usize = 0x61fc0;
+    let mut s = Scene::new(TILE_COPY, false, true);
+    s.rest();
+    let (size, info) = (s.info.size, s.info.clone());
+    s.memory[..size].fill(0x44);
+    s.t.texture_created(LATER, info);
+    crate::descriptor::create_srv(std::ptr::null(), LATER as _, std::ptr::null(), s.records[0].as_ptr() as u64);
+    let list = s.copy(0);
+    s.t.submit(0x10, vec![(list, Vec::new())]);
+    assert_eq!(s.t.owner_of(LATER), TILE);
+    assert_eq!(s.seen(), (Some(LATER), Some(0x44)));
+    s.t.texture_released(LATER);
+    crate::descriptor::forget(LATER);
+}
+
+/// Another placement covers the tile's memory as far as the host sees, and its copy is held with what
+/// that memory had before (`kept.rs`), whole or made small. The title reads what is there now.
+#[test]
+fn a_held_covered_tile_is_read_again_for_its_copy() {
+    for (program, now) in [("compute other", 0x33), (TILE_COPY, 0x44)] {
+        for small in [false, true] {
+            let mut s = Scene::new(program, false, true);
+            s.t.covered_clear = true;
+            s.t.kept.hold = 128 << 20;
+            s.t.host.backend.work.set(None);
+            if small {
+                assert!(s.t.shrink(TILE) > 0);
+                s.t.sync_dirty();
+            }
+            s.t.cover(TILE, MAP);
+            for _ in 0..200 {
+                s.submit(&[]);
+            }
+            assert!(s.t.kept.contains(TILE), "{program}, small {small}");
+            let size = s.info.size;
+            s.memory[..size].fill(0x44);
+            s.t.host.backend.work.set(Some((5, 4)));
+            let list = s.copy(0);
+            s.t.submit(0x10, vec![(list, Vec::new())]);
+            assert_eq!((s.texel(), now == 0x44 && s.dropped() > 0), (now, false), "{program}, small {small}");
+        }
+    }
+}
+
+/// No page of the tile is there yet when it is copied: a view the title placed there has no texture on
+/// the host then, and an object has an empty one. Both copies are made again once the pages are.
+#[test]
+fn a_tile_whose_pages_all_come_late_is_copied_again() {
+    for placed in [false, true] {
+        let mut s = Scene::new(TILE_COPY, false, true);
+        let (base, size, info) = (s.pool.base, s.info.size, s.info.clone());
+        s.t.host.forget_resource(TILE);
+        s.t.texture_released(TILE);
+        s.pools.unmapped(base, size);
+        s.memory[..size].fill(0);
+        let key = if placed {
+            s.place()
+        } else {
+            s.t.texture_created(TILE, info);
+            TILE
+        };
+        let list = s.copy(0);
+        s.t.submit(0x10, vec![(list, Vec::new())]);
+        s.submit(&[]);
+        s.memory[..size].fill(0x33);
+        s.pools.mapped(base, size, &s.pool, 0);
+        let mut again = 0;
+        for mark in 6..40 {
+            s.t.host.backend.work.set(Some((mark, mark - 1)));
+            again += s.submit(&[]);
+        }
+        // As the work made again does when it is encoded.
+        s.t.host.mirror(s.records[0].as_ptr() as u64).unwrap();
+        assert_eq!((s.seen(), again), ((Some(key), Some(0x33)), 1), "placed {placed}");
+        s.t.texture_released(key);
+    }
+}
