@@ -1194,9 +1194,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // Not made yet ([`Unmade`]): at its initial value or a CPU Signal's.
             None => unmade.waits.get(&f).map_or(0, |w| unmade.value(w)),
         };
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         let trace_heap = super::textures::bake::tracing_heap_draws();
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
         // Both closures below read the held actions: `run` the Signals it takes, `signal` the rest.
         let actions = std::cell::RefCell::new(actions);
@@ -1288,7 +1288,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 .push_back((epoch, queue_fences.values().cloned().collect()));
                         }
                     }
-                    #[cfg(target_vendor = "apple")]
+                    #[cfg(any(test, target_vendor = "apple"))]
                     let lists = if trace_heap {
                         executed.push(lists);
                         Vec::new()
@@ -1376,10 +1376,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             waiting.remove(&token);
             unmade.waits.remove(&token);
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(test, target_vendor = "apple"))]
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
             self.trace_cloth(&executed);
+            // Their commands' vectors are used again, as those of lists no trace read are.
+            for lists in executed {
+                self.host.keep_commands(lists);
+            }
         }
     }
 
