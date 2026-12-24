@@ -359,7 +359,7 @@ fn kept() -> std::sync::MutexGuard<'static, Kept> {
     static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
     KEPT.get_or_init(|| {
         // megabytes; 0 keeps nothing (every read decodes again)
-        let budget = std::env::var("BAREMETAL_GPK_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(CACHE_DEFAULT, |mb| mb.saturating_mul(1 << 20));
+        let budget = baremetal_core::switches::GPK_CACHE_MB.var().ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(CACHE_DEFAULT, |mb| mb.saturating_mul(1 << 20));
         Mutex::new(Kept { budget, bytes: 0, peak: 0, clock: 0, hits: 0, misses: 0, items: HashMap::new(), order: BTreeMap::new() })
     })
     .lock()

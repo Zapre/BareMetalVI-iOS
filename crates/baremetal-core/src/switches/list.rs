@@ -181,6 +181,8 @@ super::switches! {
         "Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files";
     FILMS: Enum = "off", Hle, Experimental, Value,
         "Films from <BAREMETAL_GPK_DIR>/films/films.bin by the video hardware: on = only if its pictures are exact; any; off";
+    GPK_CACHE_MB: Int = "32", Hle, Experimental, Value,
+        "MiB of unpacked pack data kept between reads, all packs together; over 32 also streams stored alone as xz; 0 = none";
     GUESS_DSP: Bool = "off", Hle, Experimental, Set,
         "Values combine (ir,suspend): ir = reverb from the title's IR; suspend = title suspend notice (not DSP); else synthetic";
     HANDLES_RWLOCK: Bool = "on", Hle, KillSwitch, UnlessZero,
