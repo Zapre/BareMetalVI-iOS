@@ -395,6 +395,8 @@ super::switches! {
         "`<dir>,<seconds>[,<every>]`: writes drawn colour targets as images once (or every N s) after that time", requires TRACE_TARGETS;
     DUMP_TITLE: List = "unset", Gpu, Diagnostic, Value,
         "`<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images", requires TRACE_TARGETS;
+    ENTRIES_BITS: Enum = "1", Gpu, Experimental, Value,
+        "1 walks the twin tables of a heap by a bit per held slot, not slot by slot; verify: both, counts differences";
     ENTRIES_PAGE_LIVE: Enum = "1", Gpu, Experimental, Value,
         "1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16)";
     FAST_HASH: Enum = "1", Gpu, Experimental, Value,
